@@ -124,14 +124,14 @@ def _format_context_at(value: Any) -> str:
 #   id=oc-claude@load_strict_context_profile,
 #   slice_labels=opc-claude-seats,opc-basic,
 #   kind=ast,
-#   comment=Read config/context_profiles.json for each G7 lookup and match the supplied model by exact case-insensitive ids on non-fallback rows; no regex, variant stripping, fallback row or code default supplies a policy.,
+#   comment=Read config/context_profiles.json for each G7 lookup and match exact case-insensitive ids on non-fallback rows; validate the returned row's optional refuse as null or a number in (0, 1]. No regex, variant stripping, fallback row or code default supplies policy.,
 # ]
 def load_strict_context_profile(
     model: str | None,
     *,
     profiles_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Read G7 policy by exact non-fallback ids; do not normalize variants or use regex defaults."""
+    """Read exact non-fallback policy and validate its optional refusal authority."""
     if not isinstance(model, str) or not model.strip():
         return None
     needle = model.strip().casefold()
@@ -152,6 +152,13 @@ def load_strict_context_profile(
             continue
         for item in ids:
             if isinstance(item, str) and item.strip().casefold() == needle:
+                refuse = row.get("refuse")
+                if refuse is not None and (
+                    isinstance(refuse, bool)
+                    or not isinstance(refuse, (int, float))
+                    or not 0 < refuse <= 1
+                ):
+                    raise ValueError(f"{source}: refuse must be null or a number in (0, 1]")
                 return dict(row)
     return None
 
@@ -160,19 +167,14 @@ def load_strict_context_profile(
 #   id=oc-claude@evaluate_context_guard,
 #   slice_labels=opc-claude-seats,opc-basic,
 #   kind=ast,
-#   comment=Evaluate G7 from Room facts and exact-ids profiles: OpenCode uses live_context.window without a cap; Claude/Neon use min(recorded window, positive profile.window). Compose stamped targets by role, collapse Conductor warning/refusal onto one line, then refuse at land_by before warning at handoff; missing required facts stay not_known.,
+#   comment=Evaluate G7 once from Room facts and exact-ids policy, returning raw profile_window and profile_name: null refuse never refuses any role or stamped target; numeric refuse preserves existing role composition. OpenCode uses live_context.window without a cap; other engines use min(recorded, positive profile_window). Missing facts stay not_known.,
 # ]
 def evaluate_context_guard(
     session_row: Mapping[str, Any],
     *,
     profiles_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Compute G7's effective window and role-composed warning/refusal lines from confirmed facts.
-
-    OpenCode uses its live denominator; Claude/Neon may be capped by the profile.
-    Conductors share one warning/refusal line, while other roles compose a stamped
-    target differently. Return a refusal at land_by before testing the warning line.
-    """
+    """Compose the sole G7 verdict, retaining profile provenance and separate refusal authority."""
     is_opencode = str(session_row.get("engine") or "").strip().lower() == "opencode"
     role = str(session_row.get("role") or "").strip().lower()
     context_target = _valid_fraction(session_row.get("context_target"))
@@ -201,6 +203,10 @@ def evaluate_context_guard(
                 "fraction": None,
                 "handoff": None,
                 "land_by": None,
+                "refuse": None,
+                "refusal_line": None,
+                "profile_window": None,
+                "profile_name": None,
                 "crossed_line": None,
                 "state": "not_known",
                 "reason": reason,
@@ -226,6 +232,10 @@ def evaluate_context_guard(
         "fraction": None,
         "handoff": None,
         "land_by": None,
+        "refuse": None,
+        "refusal_line": None,
+        "profile_window": None,
+        "profile_name": None,
         "crossed_line": None,
     }
 
@@ -243,28 +253,40 @@ def evaluate_context_guard(
         return {**base, "state": "not_known", "reason": "context_tokens or context_window is not known"}
 
     profile = load_strict_context_profile(model if isinstance(model, str) else None, profiles_path=profiles_path)
-    effective_window = window
-    if not is_opencode and profile is not None:
-        prof_win = profile.get("window")
-        if isinstance(prof_win, int) and not isinstance(prof_win, bool) and prof_win > 0:
-            effective_window = min(window, prof_win)
+    prof_win = profile.get("window") if profile else None
+    profile_window = (
+        prof_win if isinstance(prof_win, int) and not isinstance(prof_win, bool) and prof_win > 0 else None
+    )
+    base.update(
+        profile_window=profile_window,
+        profile_name=profile.get("name") if profile else None,
+    )
+    effective_window = min(window, profile_window) if not is_opencode and profile_window is not None else window
 
     prof_conductor = _valid_fraction(profile.get("conductor")) if profile else None
     prof_handoff = _valid_fraction(profile.get("handoff")) if profile else None
     prof_land_by = _valid_fraction(profile.get("land_by")) if profile else None
+    refuse_raw = _valid_fraction(profile.get("refuse")) if profile else None
+    refusal_line = None
 
     if role == "conductor":
         handoff = context_target if context_target is not None else prof_conductor
-        land_by = handoff
+        land_by = handoff if refuse_raw is not None else prof_land_by
+        if refuse_raw is not None:
+            refusal_line = handoff
     elif role in _WORKER_ROLES:
         handoff = prof_handoff
         land_by = context_target if context_target is not None else prof_land_by
+        if refuse_raw is not None:
+            refusal_line = context_target if context_target is not None else refuse_raw
     else:
         handoff = context_target if context_target is not None else prof_handoff
-        if context_target is not None and prof_land_by is not None:
-            land_by = max(context_target, prof_land_by)
-        else:
-            land_by = context_target if context_target is not None else prof_land_by
+        land_by = prof_land_by
+        if refuse_raw is not None:
+            land_by = max(context_target, prof_land_by) if context_target is not None and prof_land_by is not None else (
+                context_target if context_target is not None else prof_land_by
+            )
+            refusal_line = max(context_target, refuse_raw) if context_target is not None else refuse_raw
 
     fraction = tokens / effective_window
     base.update(
@@ -272,9 +294,11 @@ def evaluate_context_guard(
         fraction=fraction,
         handoff=handoff,
         land_by=land_by,
+        refuse=refuse_raw,
+        refusal_line=refusal_line,
     )
 
-    if land_by is None and handoff is None:
+    if land_by is None and handoff is None and refusal_line is None:
         reason = (
             f"model {model!r} has no exact ids row in config/context_profiles.json"
             if profile is None
@@ -282,18 +306,71 @@ def evaluate_context_guard(
         )
         return {**base, "state": "not_known", "reason": reason}
 
-    if land_by is not None and fraction >= land_by:
-        return {**base, "state": "refuse", "crossed_line": land_by, "reason": "context_target_crossed"}
+    if refusal_line is not None and fraction >= refusal_line:
+        return {**base, "state": "refuse", "crossed_line": refusal_line, "reason": "context_target_crossed"}
+    if refuse_raw is None and land_by is not None and fraction >= land_by:
+        return {**base, "state": "warn", "crossed_line": land_by, "reason": "land_by_crossed"}
     if handoff is not None and fraction >= handoff:
         return {**base, "state": "warn", "crossed_line": handoff, "reason": "handoff_line_crossed"}
     return {**base, "state": "ok", "reason": None}
 
 
 # @beacon[
+#   id=oc-claude@format_context_status,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=The only supported-window formatter: call evaluate_context_guard once and read profile_window and profile_name from that reading without another profile lookup. Keep supported_window distinct from effective_window and recorded size, and label crossed advice or refusal lines from the verdict.,
+# ]
+def format_context_status(
+    session_row: Mapping[str, Any],
+    *,
+    profiles_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Label recorded, supported and effective sizes from one guard evaluation."""
+    reading = evaluate_context_guard(session_row, profiles_path=profiles_path)
+    recorded = reading["context_window"]
+    profile_window = reading["profile_window"]
+    is_opencode = str(session_row.get("engine") or "").strip().lower() == "opencode"
+    if is_opencode:
+        supported = recorded
+        lc = session_row.get("live_context")
+        basis = lc.get("window_basis") if isinstance(lc, Mapping) else None
+        source = f"room.session(live_context:{basis})" if basis else "room.session(live_context)"
+    elif profile_window is not None:
+        supported = profile_window
+        source = reading["profile_name"]
+    else:
+        supported = recorded
+        source = "sessions.context_window"
+    state = reading["state"]
+    used = reading["context_tokens"]
+    effective = reading["effective_window"]
+    if state == "not_known" or effective is None or reading["fraction"] is None:
+        text = f"context: not known ({reading['reason']})"
+    elif supported != recorded:
+        text = (
+            f"context: {used:,} / {effective:,} ({reading['fraction']:.0%})"
+            f" · supported window {supported:,} ({source}) · recorded engine size {recorded:,}"
+        )
+    else:
+        text = f"context: {used:,} / supported window {supported:,} ({source}) ({reading['fraction']:.0%})"
+    line = reading["crossed_line"]
+    if state == "warn" and line is not None:
+        line_name = "strong-landing" if reading["reason"] == "land_by_crossed" else "handoff"
+        text += f" · at or past its {line_name} line ({line:.0%}) (advice, not a refusal)"
+    elif state == "refuse":
+        text += f" · past its refusal line ({line:.0%})"
+    return {
+        **reading, "recorded_window": recorded, "supported_window": supported,
+        "source": source, "guard_state": state, "text": text,
+    }
+
+
+# @beacon[
 #   id=oc-claude@enforce_context_guard,
 #   slice_labels=opc-claude-seats,opc-basic,
 #   kind=ast,
-#   comment=Apply evaluate_context_guard for Claude follow_up: obey its refuse state with context_target_crossed exit 3 unless --force, print the composed land_by in the refusal and crossed_line for warnings, and let not_known send; unlike oc_ask.context_guard this adapter does not repeat threshold math.,
+#   comment=Apply evaluate_context_guard for follow_up: obey its refuse state with context_target_crossed exit 3 unless --force, cite crossed_line as the refusal line, and label warnings as advice. Let not_known send; never repeat threshold math.,
 # ]
 def enforce_context_guard(
     eid: str,
@@ -312,17 +389,20 @@ def enforce_context_guard(
     fill = f"{reading['context_tokens']:,} / {reading['effective_window']:,} ({reading['fraction']:.0%})"
     when = _format_context_at(reading.get("context_at"))
     if state == "refuse" and not force:
-        line = reading["land_by"]
+        line = reading["crossed_line"]
         raise SeatError(
-            f"context_target_crossed: {eid} fill {fill} as of {when} crossed line {line:.0%}; "
+            f"context_target_crossed: {eid} fill {fill} as of {when} past its refusal line ({line:.0%}); "
             "pass --force to send anyway",
             EXIT_CONTEXT,
             code="context_target_crossed",
         )
     if state in ("warn", "refuse"):
         line = reading["crossed_line"]
-        suffix = " (--force passed)" if state == "refuse" else ""
-        out(f"⚠️  {eid}: fill {fill} as of {when} at or past line {line:.0%}{suffix}")
+        line_name = "refusal" if state == "refuse" else (
+            "strong-landing" if reading["reason"] == "land_by_crossed" else "handoff"
+        )
+        suffix = " (--force passed)" if state == "refuse" else " (advice, not a refusal)"
+        out(f"⚠️  {eid}: fill {fill} as of {when} at or past its {line_name} line ({line:.0%}){suffix}")
     return reading
 
 

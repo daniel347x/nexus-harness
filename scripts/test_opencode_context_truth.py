@@ -762,20 +762,136 @@ def test_opencode_g7_exact_native_window_no_profile_cap_and_preserved_claude_neo
     assert nk_ev["effective_window"] is None
     assert "not known" in (nk_ev["reason"] or "")
 
-    # Regression: Neon keeps min(window, prof_win) -> 498,303 planning reference, and Claude keeps stored-column min policy.
-    neon_ev = oc_claude.evaluate_context_guard(
+    # Neon keeps min(recorded, profile window) with the supported 500,000 window, and refuse null
+    # means every role crosses its advisory lines with warn only, never refuse.
+    neon_base = {
+        "engine": "antigravity",
+        "model": "antigravity/gemini-4-neon",
+        "role": "worker",
+        "context_tokens": 475_000,
+        "context_window": 1_048_576,
+        "context_at": _NOW,
+        "context_target": None,
+    }
+    neon_ev = oc_claude.evaluate_context_guard(neon_base)
+    assert neon_ev["effective_window"] == 500_000
+    assert neon_ev["profile_window"] == 500_000
+    assert neon_ev["profile_name"] == "Gemini 4 Neon"
+    assert neon_ev["fraction"] == pytest.approx(0.95)
+    assert neon_ev["state"] == "warn"
+    assert neon_ev["crossed_line"] == 0.95
+    assert neon_ev["reason"] == "land_by_crossed"
+    assert neon_ev["refusal_line"] is None
+    assert neon_ev["refuse"] is None
+    assert neon_ev["handoff"] == 0.9
+    assert neon_ev["land_by"] == 0.95
+
+    # Neon worker past 95% (96%) warns only.
+    neon_worker_hi = oc_claude.evaluate_context_guard({**neon_base, "context_tokens": 480_000})
+    assert neon_worker_hi["state"] == "warn"
+    assert neon_worker_hi["crossed_line"] == 0.95
+    assert neon_worker_hi["reason"] == "land_by_crossed"
+    assert neon_worker_hi["refusal_line"] is None
+
+    # Neon conductor at 91% warns at its 90% handoff line and never refuses.
+    neon_cond_handoff = oc_claude.evaluate_context_guard({**neon_base, "role": "conductor", "context_tokens": 455_000})
+    assert neon_cond_handoff["state"] == "warn"
+    assert neon_cond_handoff["crossed_line"] == 0.9
+    assert neon_cond_handoff["reason"] == "handoff_line_crossed"
+    assert neon_cond_handoff["handoff"] == 0.9
+    assert neon_cond_handoff["land_by"] == 0.95
+    assert neon_cond_handoff["refusal_line"] is None
+
+    # Neon conductor past 95%: null refuse keeps the 95% strong-landing line visible and warns only.
+    neon_cond_hi = oc_claude.evaluate_context_guard({**neon_base, "role": "conductor", "context_tokens": 475_000})
+    assert neon_cond_hi["state"] == "warn"
+    assert neon_cond_hi["crossed_line"] == 0.95
+    assert neon_cond_hi["reason"] == "land_by_crossed"
+    assert neon_cond_hi["refusal_line"] is None
+
+    # Neon worker with stamped target 0.6 at 70%: warn only, never refuse.
+    neon_worker_tgt = oc_claude.evaluate_context_guard({**neon_base, "context_target": 0.6, "context_tokens": 350_000})
+    assert neon_worker_tgt["fraction"] == pytest.approx(0.7)
+    assert neon_worker_tgt["state"] == "warn"
+    assert neon_worker_tgt["crossed_line"] == 0.6
+    assert neon_worker_tgt["reason"] == "land_by_crossed"
+    assert neon_worker_tgt["refusal_line"] is None
+
+    # Neon conductor with stamped target 0.8 at 85%: warn at the target, reading land_by stays 0.95.
+    neon_cond_tgt = oc_claude.evaluate_context_guard(
+        {**neon_base, "role": "conductor", "context_target": 0.8, "context_tokens": 425_000}
+    )
+    assert neon_cond_tgt["fraction"] == pytest.approx(0.85)
+    assert neon_cond_tgt["state"] == "warn"
+    assert neon_cond_tgt["crossed_line"] == 0.8
+    assert neon_cond_tgt["reason"] == "handoff_line_crossed"
+    assert neon_cond_tgt["handoff"] == 0.8
+    assert neon_cond_tgt["land_by"] == 0.95
+    assert neon_cond_tgt["refusal_line"] is None
+
+    # Numeric-refuse rows do not move: Claude conductor ok at 66% and refuses at 70%;
+    # a stamped target still lowers a worker line and raises another role's line.
+    claude_cond_66 = oc_claude.evaluate_context_guard(
         {
-            "engine": "antigravity",
-            "model": "antigravity/gemini-4-neon",
-            "role": "worker",
-            "context_tokens": 475_000,
-            "context_window": 1_048_576,
+            "engine": "claude",
+            "model": "claude-sonnet-5-5",
+            "role": "conductor",
+            "context_tokens": 660_000,
+            "context_window": 1_000_000,
             "context_at": _NOW,
             "context_target": None,
         }
     )
-    assert neon_ev["effective_window"] == 498_303
-    assert neon_ev["state"] == "refuse"
+    assert claude_cond_66["state"] == "ok"
+    assert claude_cond_66["refusal_line"] == 0.7
+    assert claude_cond_66["refuse"] == 0.65
+
+    claude_cond_70 = oc_claude.evaluate_context_guard(
+        {
+            "engine": "claude",
+            "model": "claude-sonnet-5-5",
+            "role": "conductor",
+            "context_tokens": 700_000,
+            "context_window": 1_000_000,
+            "context_at": _NOW,
+            "context_target": None,
+        }
+    )
+    assert claude_cond_70["state"] == "refuse"
+    assert claude_cond_70["crossed_line"] == 0.7
+    assert claude_cond_70["refusal_line"] == 0.7
+    assert claude_cond_70["reason"] == "context_target_crossed"
+
+    claude_worker_tgt = oc_claude.evaluate_context_guard(
+        {
+            "engine": "claude",
+            "model": "claude-sonnet-5-5",
+            "role": "worker",
+            "context_tokens": 550_000,
+            "context_window": 1_000_000,
+            "context_at": _NOW,
+            "context_target": 0.5,
+        }
+    )
+    assert claude_worker_tgt["state"] == "refuse"
+    assert claude_worker_tgt["crossed_line"] == 0.5
+    assert claude_worker_tgt["refusal_line"] == 0.5
+
+    claude_mgr_tgt = oc_claude.evaluate_context_guard(
+        {
+            "engine": "claude",
+            "model": "claude-sonnet-5-5",
+            "role": "manager",
+            "context_tokens": 660_000,
+            "context_window": 1_000_000,
+            "context_at": _NOW,
+            "context_target": 0.6,
+        }
+    )
+    assert claude_mgr_tgt["state"] == "refuse"
+    assert claude_mgr_tgt["crossed_line"] == 0.65
+    assert claude_mgr_tgt["refusal_line"] == 0.65
+    assert claude_mgr_tgt["handoff"] == 0.6
 
 
 def test_all_six_direct_opencode_routes_in_ask_and_steer_upgrade_via_live_room_session(
@@ -804,7 +920,7 @@ def test_all_six_direct_opencode_routes_in_ask_and_steer_upgrade_via_live_room_s
         monkeypatch.setattr(room_mod, "read_process", lambda *_a: "alive")
         monkeypatch.setattr(room_mod, "_read_opencode_active", lambda: set())
 
-        # Live OpenCode reading: 650,000 / 922,000 = 70.5% >= 70% land_by on openai/gpt-6.2-sol -> MUST REFUSE without --force-context!
+        # Live OpenCode reading: 650,000 / 922,000 = 70.5% >= 70% refusal line on openai/gpt-6.2-sol -> MUST REFUSE without --force-context!
         live_tokens = {"inp": 650_000, "fail": False}
 
         def fake_recent(_sid: str, *, n: int = 20, type: str | None = None) -> list[dict[str, Any]]:  # noqa: A002
@@ -845,6 +961,8 @@ def test_all_six_direct_opencode_routes_in_ask_and_steer_upgrade_via_live_room_s
                 oc_ask.ask(ask_ns(target), store=store, env=caller_env, out=lambda _m: None)
             assert "context_past_land_by" in str(exc.value)
             assert "922,000" in str(exc.value)
+            assert "past its refusal line (70%)" in str(exc.value)
+            assert "land-by" not in str(exc.value)
             # --force-context overrides cleanly.
             rc_force = oc_ask.ask(ask_ns(target, force_context=True), store=store, env=caller_env, out=lambda _m: None)
             assert rc_force == 0
@@ -868,8 +986,9 @@ def test_all_six_direct_opencode_routes_in_ask_and_steer_upgrade_via_live_room_s
             ns_ref = oc_steer.build_parser().parse_args(steer_argv(route_args, extra=extra))
             rc = oc_steer.run(ns_ref, store=store, env=caller_env)
             captured = capsys.readouterr()
-            assert rc == oc_steer.EXIT_ATTENTION, f"route {route_args} did not refuse past land_by: err={captured.err}"
+            assert rc == oc_steer.EXIT_ATTENTION, f"route {route_args} did not refuse past its refusal line: err={captured.err}"
             assert "context_past_land_by" in captured.err and "922,000" in captured.err, captured.err
+            assert "past its refusal line (70%)" in captured.err and "land-by" not in captured.err, captured.err
 
             # --force-context passes cleanly.
             ns_ok = oc_steer.build_parser().parse_args(steer_argv(route_args, force_context=True, extra=extra))

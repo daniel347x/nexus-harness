@@ -341,11 +341,25 @@ def test_context_consumers_share_location_window_and_unknown(native, monkeypatch
     assert oc_seat.read_opencode_self_fork_fill(SID, before="msg_calling", room=room) == (0.75, None)
     guard = oc_claude.evaluate_context_guard(data)
     assert guard["state"] == "refuse" and guard["effective_window"] == 600_000
+    assert guard["refusal_line"] == 0.7
+    assert guard["crossed_line"] == 0.7
+    assert guard["refuse"] == 0.7
+    assert guard["profile_window"] is None
+    assert guard["profile_name"] == "GPT-6 / GPT-6.1 (Astra, Sol, Luna)"
     reading = oc_ask.context_reading(session=data)
     assert reading["fraction"] == 0.75 and reading["window"] == 600_000
-    with pytest.raises(oc_ask.Refused, match="context_past_land_by"):
+    assert reading["refusal_line"] == 0.7
+    assert reading["crossed_line"] == 0.7
+    assert reading["refuse"] == 0.7
+    assert reading["profile_window"] is None
+    assert reading["profile_name"] == "GPT-6 / GPT-6.1 (Astra, Sol, Luna)"
+    with pytest.raises(oc_ask.Refused, match="context_past_land_by") as exc_info:
         oc_ask.context_guard(SID, reading)
-    assert oc_ask.context_guard(SID, reading, force=True) is None
+    assert "past its refusal line (70%)" in str(exc_info.value)
+    assert "land-by" not in str(exc_info.value)
+    forced_lines: list[str] = []
+    assert oc_ask.context_guard(SID, reading, force=True, out=forced_lines.append) is None
+    assert len(forced_lines) == 1 and "70%" in forced_lines[0] and "refusal line" in forced_lines[0]
 
     transport.session = (200, {"data": {"id": SID}})
     unknown = room.session(SID, live=True)["data"]
@@ -353,6 +367,9 @@ def test_context_consumers_share_location_window_and_unknown(native, monkeypatch
     assert oc_claude.evaluate_context_guard(unknown)["state"] == "not_known"
     unknown_reading = oc_ask.context_reading(session=unknown)
     assert unknown_reading["state"] == "not_known"
+    assert unknown_reading["refusal_line"] is None
+    assert unknown_reading["profile_window"] is None
+    assert unknown_reading["profile_name"] is None
     assert oc_ask.context_guard(SID, unknown_reading, force=False) is None
     fill, reason, used, denominator = oc_seat._read_opencode_self_fork_fill_detail(
         SID, before="msg_calling", room=room,

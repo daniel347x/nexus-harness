@@ -100,7 +100,7 @@ def _valid_fraction(value: Any) -> float | None:
 #   id=opc@ask_context_reading,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the ask/steer context reading: the Room-session path projects evaluate_context_guard state, effective window and composed lines; the explicit report path validates used/window/lines and returns no state. The downstream context_guard still makes its own refusal comparison.,
+#   comment=Build the ask/steer context reading from one evaluate_context_guard verdict, passing through refusal authority and raw profile provenance without another lookup. The explicit report path returns facts without state and cannot authorize a refusal.,
 # ]
 def context_reading(
     *,
@@ -150,6 +150,10 @@ def context_reading(
         "context_at": ev["context_at"],
         "handoff": ev["handoff"],
         "land_by": ev["land_by"],
+        "refuse": ev["refuse"],
+        "refusal_line": ev["refusal_line"],
+        "profile_window": ev["profile_window"],
+        "profile_name": ev["profile_name"],
         "fraction": ev["fraction"],
         "crossed_line": ev["crossed_line"],
         "model": ev["model"],
@@ -196,7 +200,7 @@ def _direct_context_reading(
 #   id=oc_ask@context_guard,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Ask/steer refusal adapter: honor not_known, otherwise recompute used/window and independently refuse at land_by with context_past_land_by exit 4 unless --force-context; do not consume the evaluator's refuse state. Warn on crossed lines and print missing facts while sending unknown readings.,
+#   comment=Ask/steer adapter for the one G7 verdict: refuse only on state refuse unless --force-context, retain context_past_land_by exit 4 and cite crossed_line as the refusal line. Warn at the evaluator's handoff or strong-landing line as advice; absent state and not_known send with an explicit unknown reading.,
 # ]
 def context_guard(
     sid: str,
@@ -205,12 +209,15 @@ def context_guard(
     force: bool = False,
     out: Callable[[str], Any] = print,
 ) -> None:
-    """Allow not_known; otherwise compare fractions, not the evaluator's refusal state."""
+    """Obey the single G7 verdict; report facts without a state never authorize refusal."""
     if reading is None:
         out(f"context: {sid} reading is not known (sending anyway)")
         return
-    if reading.get("state") == "not_known":
-        reason = reading.get("reason") or "context reading is not known"
+    state = reading.get("state")
+    if state is None or state == "not_known":
+        reason = reading.get("reason") or (
+            "context verdict is not known" if state is None else "context reading is not known"
+        )
         out(f"context: {sid} not known ({reason}); sending anyway")
         return
     used = reading.get("used")
@@ -225,37 +232,30 @@ def context_guard(
     ):
         out(f"context: {sid} not known (context_tokens or context_window is not known); sending anyway")
         return
-    fraction = used / window
-    handoff = _valid_fraction(reading.get("handoff"))
-    land_by = _valid_fraction(reading.get("land_by"))
-    if handoff is None and land_by is None:
-        reason = reading.get("reason") or "context threshold lines are not known"
-        out(f"context: {sid} not known ({reason}); sending anyway")
-        return
+    fraction = reading.get("fraction")
+    if fraction is None:
+        fraction = used / window
     when = oc_claude._format_context_at(reading.get("context_at"))
     at = f"{sid} is at {fraction:.0%} of its window ({used:,} / {window:,} tokens, context_at {when})"
-    if land_by is not None and fraction >= land_by and not force:
+    if state == "refuse":
+        line = reading["crossed_line"]
+        if line is None:
+            raise ValueError("refuse reading has no crossed_line")
+    if state == "refuse" and not force:
         raise Refused(
-            f"context_past_land_by: {at}, past its land-by line ({land_by:.0%})",
+            f"context_past_land_by: {at}, past its refusal line ({line:.0%})",
             after=[
                 "   An answer could be cut off mid-turn. Pass --force-context to send anyway.",
             ],
         )
-    if land_by is not None and fraction >= land_by:
-        line = handoff if handoff is not None else land_by
-        line_name = "handoff" if handoff is not None else "land-by"
-        out(
-            f"⚠️ {at}, at or past its {line_name} line ({line:.0%}): --force-context sends anyway"
-        )
+    if state == "refuse":
+        out(f"⚠️ {at}, past its refusal line ({line:.0%}): --force-context sends anyway")
         return
-    if handoff is not None and fraction >= handoff:
-        missing = "; land-by line is not known" if land_by is None else ""
-        out(f"⚠️ {at}, at or past its handoff line ({handoff:.0%}){missing}: sending anyway")
+    if state == "warn":
+        line = reading["crossed_line"]
+        line_name = "strong-landing" if reading.get("reason") == "land_by_crossed" else "handoff"
+        out(f"⚠️ {at}, at or past its {line_name} line ({line:.0%}) (advice, not a refusal): sending anyway")
         return
-    if handoff is None:
-        out(f"context: {sid} handoff line is not known (land-by {land_by:.0%}); sending anyway")
-    elif land_by is None:
-        out(f"context: {sid} land-by line is not known (handoff {handoff:.0%}); sending anyway")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -312,7 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--force-context",
         action="store_true",
-        help="send even if the target session is at or past its land-by context line",
+        help="send even if the target session is at or past its refusal line",
     )
     ap.add_argument(
         "--no-record",
@@ -384,8 +384,14 @@ def _capture_workflowy_qa(parent_ap: str, title: str, body: str) -> str:
     return cites[0]
 
 
+# @beacon[
+#   id=oc_ask@advisory_program_context_note,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Project the open program holder's one G7 verdict into an advisory-only receipt note: label crossed refusal, strong-landing or handoff lines from state and reason, without adding a refusal to program sends.,
+# ]
 def advisory_program_context_note(disp: Mapping[str, Any]) -> str | None:
-    """Return an advisory-only context note for an open program holder via oc_claude.evaluate_context_guard."""
+    """Label the open holder's crossed G7 line truthfully; program sends remain advisory-only."""
     if disp.get("target_kind") != "program":
         return None
     holder_state = disp.get("holder_state")
@@ -412,7 +418,9 @@ def advisory_program_context_note(disp: Mapping[str, Any]) -> str | None:
         and isinstance(line, (int, float))
     ):
         when = oc_claude._format_context_at(ev.get("context_at"))
-        line_name = "land-by" if state == "refuse" else "handoff"
+        line_name = "refusal" if state == "refuse" else (
+            "strong-landing" if ev.get("reason") == "land_by_crossed" else "handoff"
+        )
         return (
             f"⚠️ context (advisory): {target} holder {holder_id} is at {frac:.0%} of its window "
             f"({tokens:,} / {eff_win:,} tokens, context_at {when}), at or past its {line_name} line "

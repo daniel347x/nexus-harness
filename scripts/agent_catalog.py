@@ -410,11 +410,11 @@ def antigravity_agents(*, path: Path | None = None,
 #   id=agent-catalog@native_quick_workers_projection,
 #   slice_labels=opc-agents-prompts,opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Project Antigravity agents into the eight-key native quick-worker shape with bare model ids and managed doctrine_source; copy the validated catalog context_reference as carried data, not a tool or guard denominator, with no production consumer of that projected key.,
+#   comment=Project Antigravity agents into the seven-key native quick-worker shape with bare model ids and managed doctrine_source; carries no catalog context reference copy and no projected key is a tool or guard denominator.,
 # ]
 def native_quick_workers_projection(*, path: Path | None = None,
                                     models_path: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Project native agent declarations, including a carried but unused context_reference copy."""
+    """Project native agent declarations into the native quick-worker shape, with no catalog context reference key."""
     models = model_catalog.antigravity_models(path=models_path)
     projection: dict[str, dict[str, Any]] = {}
     for spec in _load_state(path, models_path).agents.values():
@@ -432,7 +432,6 @@ def native_quick_workers_projection(*, path: Path | None = None,
             "launch": list(spec.launch_modes),
             "quota_note": model_entry["quota_note"],
             "doctrine_source": MANAGED_QUICK_WORKER_DOCTRINE,
-            "context_reference": dict(model_entry["context_reference"]),
         }
     return projection
 

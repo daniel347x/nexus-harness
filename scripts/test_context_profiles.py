@@ -2,21 +2,27 @@
 
 Every model declared in config/agents.toml gets its own exact-ids non-fallback row; Conductors target 70% (90% on
 Grok and Neon), primary/worker pairs retain 60% / 65% (GPT 65% / 70%, Grok 90% / 90% in its 500K window, Neon 90% /
-95% in its 498,303 planning reference window); no row carries a token price line; Opus 5 and Opus 5.5 are told apart;
+95% in its 500,000 supported window, both advisory); no row carries a token price line; Opus 5 and Opus 5.5 are told apart;
 strict G7 lookup (`oc_claude.load_strict_context_profile` / `evaluate_context_guard`) resolves Neon and Sonnet 5.5
 without regex or fallback.
 """
 from __future__ import annotations
 
 import subprocess
+import inspect
+import json
 import sys
 import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import oc_claude  # noqa: E402
+import oc_common  # noqa: E402
 from oc_common import context_profile, context_profiles, context_role, profile_target  # noqa: E402
 
 AGENTS_TOML = HERE.parent / "config" / "agents.toml"
@@ -102,7 +108,11 @@ class ContextProfiles(unittest.TestCase):
             prof = oc_claude.load_strict_context_profile(neon_id)
             self.assertIsNotNone(prof, neon_id)
             self.assertFalse(prof.get("fallback"), neon_id)
-            self.assertEqual(prof["window"], 498303)
+            self.assertEqual(prof["window"], 500000)
+            self.assertIn("refuse", prof)
+            self.assertIsNone(prof["refuse"])
+            for text in ("498,303", "544,628", "not the window"):
+                self.assertIn(text, prof["note"])
             self.assertEqual((prof["conductor"], prof["handoff"], prof["land_by"]), (0.9, 0.9, 0.95))
 
         for sonnet_id in (
@@ -127,7 +137,7 @@ class ContextProfiles(unittest.TestCase):
             }
         )
         self.assertEqual(neon_warn["state"], "warn")
-        self.assertEqual(neon_warn["effective_window"], 498303)
+        self.assertEqual(neon_warn["effective_window"], 500000)
         self.assertEqual((neon_warn["handoff"], neon_warn["land_by"]), (0.9, 0.95))
 
         neon_refuse = oc_claude.evaluate_context_guard(
@@ -140,9 +150,11 @@ class ContextProfiles(unittest.TestCase):
                 "context_target": None,
             }
         )
-        self.assertEqual(neon_refuse["state"], "refuse")
-        self.assertEqual(neon_refuse["effective_window"], 498303)
+        self.assertEqual(neon_refuse["state"], "warn")
+        self.assertEqual(neon_refuse["effective_window"], 500000)
         self.assertEqual(neon_refuse["crossed_line"], 0.95)
+        self.assertIsNone(neon_refuse["refusal_line"])
+        self.assertEqual(neon_refuse["reason"], "land_by_crossed")
 
         neon_conductor_refuse = oc_claude.evaluate_context_guard(
             {
@@ -154,9 +166,10 @@ class ContextProfiles(unittest.TestCase):
                 "context_target": None,
             }
         )
-        self.assertEqual(neon_conductor_refuse["state"], "refuse")
-        self.assertEqual(neon_conductor_refuse["effective_window"], 498303)
+        self.assertEqual(neon_conductor_refuse["state"], "warn")
+        self.assertEqual(neon_conductor_refuse["effective_window"], 500000)
         self.assertEqual(neon_conductor_refuse["crossed_line"], 0.9)
+        self.assertIsNone(neon_conductor_refuse["refusal_line"])
 
         sonnet_warn = oc_claude.evaluate_context_guard(
             {
@@ -190,7 +203,7 @@ class ContextProfiles(unittest.TestCase):
                 if r["match"] == "grok-4":
                     self.assertEqual((r["handoff"], r["land_by"], r["window"]), (0.9, 0.9, 500000))
                 elif r["match"] == "gemini-4-neon":
-                    self.assertEqual((r["handoff"], r["land_by"], r["window"]), (0.9, 0.95, 498303))
+                    self.assertEqual((r["handoff"], r["land_by"], r["window"]), (0.9, 0.95, 500000))
                 elif r["match"].startswith("gpt-"):
                     self.assertEqual((r["handoff"], r["land_by"]), (0.65, 0.70))
                 else:
@@ -236,6 +249,242 @@ class ContextProfiles(unittest.TestCase):
 
     def test_unknown_model_gets_the_fallback(self):
         self.assertTrue(context_profile("some-new-model-9").get("fallback"))
+
+def _row(*, model="antigravity/gemini-4-neon", role="worker", used=400000,
+         window=1048576, target=None, engine="antigravity"):
+    return {
+        "model": model, "role": role, "engine": engine,
+        "context_tokens": used, "context_window": window,
+        "context_at": 1797354000.0, "context_target": target,
+    }
+
+
+def test_only_the_null_refuse_row_changes_refusal_authority():
+    for row in context_profiles():
+        assert "refuse" in row
+        if row["name"] == "Gemini 4 Neon":
+            assert row["refuse"] is None
+        else:
+            assert not isinstance(row["refuse"], bool)
+            assert 0 < row["refuse"] <= 1
+            assert row["refuse"] == row["land_by"]
+
+
+def test_catalog_and_native_projection_load_without_a_second_context_authority():
+    import agent_catalog
+    import model_catalog
+
+    models = model_catalog.antigravity_models()
+    assert models["gemini-4-neon"]["label"]
+    assert set(models["gemini-4-neon"]) == {
+        "label", "family", "efforts", "transcript_model_format",
+        "include_bare_transcript_model", "quota_note",
+    }
+    projection = agent_catalog.native_quick_workers_projection()
+    assert projection
+    for row in projection.values():
+        assert set(row) == {
+            "backend", "model", "effort", "family", "launch", "quota_note", "doctrine_source",
+        }
+
+
+@pytest.mark.parametrize("role,used,target,crossed,land_by", [
+    ("worker", 475000, None, 0.95, 0.95),
+    ("conductor", 455000, None, 0.9, 0.95),
+    ("conductor", 475000, None, 0.95, 0.95),
+    ("worker", 500000, None, 0.95, 0.95),
+    ("conductor", 500000, None, 0.95, 0.95),
+    ("worker", 350000, 0.6, 0.6, 0.6),
+    ("conductor", 425000, 0.8, 0.8, 0.95),
+    ("manager", 475000, 0.99, 0.95, 0.95),
+])
+def test_null_refuse_is_advice_for_every_role(role, used, target, crossed, land_by):
+    reading = oc_claude.evaluate_context_guard(_row(role=role, used=used, target=target))
+    assert reading["state"] == "warn"
+    assert reading["effective_window"] == 500000
+    assert reading["refuse"] is None and reading["refusal_line"] is None
+    assert reading["crossed_line"] == crossed
+    assert reading["land_by"] == land_by
+    assert reading["reason"] == ("land_by_crossed" if crossed == land_by else "handoff_line_crossed")
+
+
+@pytest.mark.parametrize("role,used,target,state,line", [
+    ("conductor", 660000, None, "ok", None),
+    ("conductor", 700000, None, "refuse", 0.7),
+    ("worker", 660000, None, "refuse", 0.65),
+    ("worker", 550000, 0.5, "refuse", 0.5),
+    ("manager", 660000, 0.6, "refuse", 0.65),
+    ("manager", 720000, 0.75, "ok", None),
+])
+def test_numeric_refuse_preserves_sonnet_role_composition(role, used, target, state, line):
+    reading = oc_claude.evaluate_context_guard(_row(
+        model="anthropic/claude-sonnet-5-5", engine="claude",
+        role=role, used=used, window=1000000, target=target))
+    assert reading["state"] == state
+    assert reading["crossed_line"] == line
+    assert reading["refuse"] == 0.65
+
+
+@pytest.mark.parametrize("value", [True, False, 0, -0.1, 1.01, "0.9"])
+def test_invalid_refuse_is_rejected_by_all_three_loaders(tmp_path, monkeypatch, value):
+    data = json.loads(oc_claude.CONTEXT_PROFILES_PATH.read_text(encoding="utf-8"))
+    data["profiles"][0]["refuse"] = value
+    source = tmp_path / "context_profiles.json"
+    source.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(oc_common, "CONTEXT_PROFILE_FILE", source)
+    with pytest.raises((RuntimeError, ValueError), match="refuse"):
+        context_profiles()
+    with pytest.raises(ValueError, match="refuse"):
+        oc_claude.load_strict_context_profile(data["profiles"][0]["ids"][0], profiles_path=source)
+
+    # Execute the actual TypeScript loader under a real, private bound source root.
+    import shutil
+    root = tmp_path / "bound"
+    (root / "plugins").mkdir(parents=True)
+    (root / "config").mkdir()
+    for name in ("companion-schema.ts", "source-context.ts"):
+        shutil.copyfile(HERE.parent / "plugins" / name, root / "plugins" / name)
+    shutil.copyfile(source, root / "config" / "context_profiles.json")
+    (root / ".published-source.json").write_text(json.dumps({
+        "schema": 1, "repository": "opencode-companion", "remote": "origin",
+        "branch": "main", "commit": "a" * 40, "tree": "b" * 40,
+        "root": str(root), "checkout": str(HERE.parent), "mode": "checkout_local",
+    }), encoding="utf-8")
+    probe = root / "probe.mjs"
+    probe.write_text(
+        'import { loadContextProfiles } from "./plugins/companion-schema.ts";\n'
+        'try { loadContextProfiles(); process.exitCode = 2; }\n'
+        'catch (error) { if (!error.message.includes("refuse")) throw error; }\n',
+        encoding="utf-8")
+    result = subprocess.run(["node", str(probe)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("omit", [False, True])
+def test_null_or_absent_refuse_never_inherits_land_by(tmp_path, omit):
+    profile = {"name": "Synthetic policy", "ids": ["synthetic"], "window": 1000,
+               "conductor": 0.7, "handoff": 0.6, "land_by": 0.8}
+    if not omit:
+        profile["refuse"] = None
+    source = tmp_path / "profiles.json"
+    source.write_text(json.dumps({"schema": "context-profiles/1", "profiles": [profile]}))
+    for role in ("conductor", *oc_claude._WORKER_ROLES, "manager", "manager_sub",
+                 "standing", "primary", "inbox", "desk", "allocator"):
+        reading = oc_claude.evaluate_context_guard(
+            _row(model="synthetic", role=role, used=1000, window=1000, target=0.5),
+            profiles_path=source)
+        assert reading["state"] == "warn"
+        assert reading["refuse"] is None and reading["refusal_line"] is None
+
+
+@pytest.mark.parametrize("row", [
+    {}, _row(used=None), _row(model="unknown"),
+    {"engine": "opencode"}, {"engine": "opencode", "live_context": {"state": "not_known"}},
+])
+def test_every_reading_has_policy_provenance_and_refusal_keys(row):
+    reading = oc_claude.evaluate_context_guard(row)
+    assert reading["state"] == "not_known"
+    for key in ("refuse", "refusal_line", "profile_window", "profile_name"):
+        assert key in reading
+    assert reading["refusal_line"] is None
+
+
+def test_one_formatter_lookup_preserves_raw_profile_window_below_the_min():
+    with patch.object(oc_claude, "load_strict_context_profile",
+                      wraps=oc_claude.load_strict_context_profile) as lookup:
+        result = oc_claude.format_context_status(_row(window=400000, used=100000))
+    assert lookup.call_count == 1
+    assert "load_strict_context_profile(" not in inspect.getsource(oc_claude.format_context_status)
+    assert result["profile_window"] == 500000
+    assert result["profile_name"] == "Gemini 4 Neon"
+    assert result["effective_window"] == 400000
+    assert result["supported_window"] == 500000
+    assert result["recorded_window"] == 400000
+    assert result["source"] == "Gemini 4 Neon"
+    assert "supported window 500,000 (Gemini 4 Neon)" in result["text"]
+
+
+def test_formatter_labels_distinct_sizes_without_claiming_a_true_window():
+    result = oc_claude.format_context_status(_row())
+    assert result["recorded_window"] == 1048576
+    assert result["effective_window"] == result["supported_window"] == 500000
+    assert "supported window 500,000" in result["text"]
+    assert "recorded engine size 1,048,576" in result["text"]
+    assert "true window" not in result["text"]
+    equal = oc_claude.format_context_status(_row(window=500000))
+    assert equal["text"].count("500,000") == 1
+    assert "recorded engine size" not in equal["text"]
+    unknown = oc_claude.format_context_status(_row(used=None))
+    assert unknown["text"].startswith("context: not known (")
+    assert "500,000" not in unknown["text"]
+
+
+def test_opencode_formatter_keeps_the_live_denominator_not_the_profile_window():
+    row = _row(engine="opencode")
+    row["live_context"] = {
+        "state": "measured", "tokens": 400000, "window": 1048576,
+        "model": row["model"], "measured_at": 1797354000.0,
+        "window_source": "limit.context",
+    }
+    result = oc_claude.format_context_status(row)
+    assert result["profile_window"] == 500000
+    assert result["effective_window"] == result["supported_window"] == 1048576
+    assert result["recorded_window"] == 1048576
+    assert result["source"] != "Gemini 4 Neon"
+
+
+@pytest.mark.parametrize("engine,model,used,guard_state,line", [
+    ("antigravity", "antigravity/gemini-4-neon", 455000, "warn", 0.9),
+    ("antigravity", "antigravity/gemini-4-neon", 475000, "warn", 0.95),
+    ("claude", "anthropic/claude-sonnet-5-5", 700000, "refuse", 0.7),
+    ("claude", "anthropic/claude-sonnet-5-5", 100000, "ok", None),
+])
+def test_model_visible_json_keeps_measurement_state_and_adds_guard_advice(
+        tmp_path, engine, model, used, guard_state, line):
+    import hashlib
+    import _test_u3_host_fixture
+    import claude_context_mcp as adapter
+    import agy_context_mcp
+    from engine.room import Room
+    from test_u23_c1a_host_and_mcp import _seed_row
+
+    store = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    try:
+        token = "private-context-policy-test-binding"
+        recorded = 1048576 if engine == "antigravity" else 1000000
+        sid = _seed_row(store, tmp_path, engine=engine, model=model, role="conductor",
+                        context_tokens=used, context_window=recorded, context_at=123.5,
+                        context_target=None, binding_sha256=hashlib.sha256(token.encode()).hexdigest())
+        prefix = "AGY" if engine == "antigravity" else "CC"
+        env = adapter.context_binding_from_env({
+            f"{prefix}_CONTEXT_EXECUTION_ID": sid,
+            f"{prefix}_CONTEXT_GENERATION": "1", f"{prefix}_CONTEXT_BINDING": token,
+        }, engine=engine)
+        handle = agy_context_mcp.handle if engine == "antigravity" else adapter.handle_message
+        report = handle({
+            "id": "context", "method": "tools/call",
+            "params": {"name": "context_status", "arguments": {}},
+        }, env, room=Room(store))["result"]["structuredContent"]
+        assert report["state"] == "ok"
+        assert report["context_window"] == report["recorded_engine_size"] == recorded
+        assert report["context_target"] is None
+        assert report["guard_state"] == guard_state
+        assert report["crossed_line"] == line
+        if engine == "antigravity":
+            assert report["supported_window"] == 500000
+            assert report["supported_window_source"] == "Gemini 4 Neon"
+            assert report["refusal_line"] is None and report["refuse"] is None
+            assert report["handoff"] == 0.9 and report["land_by"] == 0.95
+            assert "advice, not a refusal" in report["text"]
+            assert "past its refusal" not in report["text"]
+            if line == 0.95:
+                assert "strong-landing line" in report["text"]
+        elif guard_state == "refuse":
+            assert "refusal line (70%)" in report["text"]
+            assert "advice, not a refusal" not in report["text"]
+    finally:
+        store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,127 +1,119 @@
 # Context measurements, target advice, and send-time refusal
 
 **Beacon tags:** `opc-basic`, `opc-claude-seats`, `opc-neon-host`, `opc-host-callers`, `opc-proxy-plugins`, `opc-agents-prompts`, `opc-v2-reader`.
-**Scope:** the context paths within these broader topics, not their whole slices.
-**Source baseline:** `cc2934039db61c77cf824855e7895f40ef112655`.
-**Status:** current source architecture, including competing decisions and unused catalog data. This is not a proposed repair or a claim about installed processes.
+**Scope:** context paths within these broader topics, not their whole slices.
+**Contract:** [ap:ZXFCXC] rev 2. Source architecture, not installed-process proof.
 
-One profile file feeds readers with different rules. A recorded engine size, G7's
-effective denominator, and a tool's advisory target are not interchangeable.
+A recorded engine size, the supported profile window, and G7's effective
+denominator are separate facts. One profile file owns policy; one evaluation
+composes the verdict; one formatter labels the sizes and the crossed line.
 
 ```mermaid
 flowchart TB
-    subgraph FACTS["Recorded facts and the separate OpenCode live measurement"]
-        CL["Claude NativeSession._project_frame<br/>primary usage; result modelUsage with one entry<br/>contextWindow is the engine-reported size"]
-        NE["Neon Native.stdout -> Native._project_frame<br/>ACP usage_update.used and usage_update.size<br/>ignore load replay; no profile cap here"]
-        WRITE["sessions.record_output<br/>generation-fenced spool commit<br/>stores host-supplied tokens, window, timestamp"]
-        BIRTH["F1 _record_f1_session_columns<br/>validated caller context_target at birth only<br/>resume does not replace it"]
-        DB[("engine.sqlite3 sessions<br/>context_tokens · context_window · context_at<br/>context_target · model · role")]
-        OC["Room.opencode_live_context<br/>completed assistant usage and executed model<br/>window from the exact session's current Location<br/>no stored context copy"]
-        ROOM["Room.session<br/>recorded columns; live_context on OpenCode live reads<br/>stored OpenCode context_window remains NULL"]
-        CL & NE --> WRITE --> DB
-        BIRTH --> DB --> ROOM
-        OC --> ROOM
-    end
-
-    subgraph POLICY["Shared declaration, different loaders and consumers"]
-        JSON["config/context_profiles.json · context-profiles/1<br/>Neon: window 498303 · conductor 0.90<br/>handoff 0.90 · land_by 0.95"]
-        STRICT["oc_claude.load_strict_context_profile<br/>read file per evaluation; exact case-insensitive ids<br/>skip fallback rows; no regex or variant stripping"]
-        TSLOAD["companion-schema.loadContextProfiles -> loadSchema<br/>bound-root cached JSON and row validation"]
-        MIRROR["context-status.ts CONTEXT_PROFILES<br/>module-load projection, not another policy file<br/>drops fallback rows; no window field"]
-        RESOLVE["resolveProfile<br/>strip variant; exact full id, then bare id<br/>no regex or fallback row"]
-        COMMON["oc_common.context_profiles -> context_profile<br/>read file each call; exact ids then regex/fallback<br/>profile_target has its own role and default rules<br/>not the G7 or plugin policy path"]
-        JSON --> STRICT
-        JSON --> TSLOAD --> MIRROR --> RESOLVE
-        JSON --> COMMON
-    end
-
-    subgraph G7["Send-time G7: role composition and two refusal decisions"]
-        EV["oc_claude.evaluate_context_guard<br/>OpenCode: tokens / live_context.window, no profile cap<br/>Claude and Neon: tokens / min(recorded, positive profile.window)<br/>compose handoff and land_by by role and context_target"]
-        VERDICT["Reading: recorded context_window + effective_window<br/>fraction · handoff · land_by · crossed_line · state · reason<br/>fraction >= land_by: refuse; else >= handoff: warn; else ok<br/>missing required model, size or both lines: not_known<br/>raw profile window and profile name are not returned"]
-        ENFORCE["oc_claude.enforce_context_guard / follow_up<br/>obeys state == refuse; SeatError context_target_crossed<br/>exit 3 unless --force; wording uses land_by<br/>warn and forced refuse print crossed_line"]
-        ASKREAD["oc_ask.context_reading<br/>session path projects evaluator state and effective window<br/>explicit report path returns used/window/lines without state"]
-        ASK["oc_ask.context_guard for direct-session ask and steer<br/>honors not_known, otherwise recomputes used / window<br/>independent fraction >= land_by refusal, not state == refuse<br/>Refused context_past_land_by, exit 4 unless --force-context"]
-        ENG["oc_engage._guard_context_view<br/>past = evaluator state == refuse<br/>conductor_card / workers_of / moves_of<br/>close context-full ask/offer choices; no second threshold math"]
-        ROOM --> EV
-        STRICT --> EV --> VERDICT
-        VERDICT --> ENFORCE
-        VERDICT --> ASKREAD --> ASK
-        VERDICT --> ENG
-    end
-
-    subgraph TOOLS["Model-visible context tools are not the send guard"]
-        PLUGIN["OpenCode ContextStatusPlugin / setupContextStatus<br/>one oc.sh room session SID --json door<br/>live window on OpenCode, recorded window otherwise<br/>optional window_override; never profile.window<br/>target: threshold argument > context_target > role profile target<br/>LAND / HANDOFF advice, not a context refusal<br/>door and argument errors remain tool errors"]
-        BOUND["agy_context_mcp.handle or claude_context_mcp.handle<br/>shared handle_message -> tool_result -> bound_call<br/>I-3 check_caller and Room.session(live=False)<br/>one read-only snapshot; no host socket"]
-        RAW["Bound MCP text JSON and structuredContent<br/>id · engine · generation · model · role<br/>context_tokens · context_window · context_at<br/>state means measurement availability, not a G7 verdict<br/>no profile window, target lines or guard evaluation"]
-        ROOM --> PLUGIN
-        RESOLVE --> PLUGIN
-        ROOM --> BOUND --> RAW
-    end
-
-    subgraph DISPLAYS["Recorded-size displays, not G7's effective denominator"]
-        CLI["oc_agy.context_of -> context_line<br/>recorded tokens / window plus optional stamped target<br/>oc_room session text: separate stored and live_context lines"]
-        META["manager-v2.reader.session_context -> session_meta<br/>window_tokens = sessions.context_window<br/>no planning_reference field; context_at absent means not recorded"]
-        DESKTOP["v2-conversation-core.js paintContext<br/>prefers planning_reference.tokens if supplied<br/>current reader does not supply it, so uses window_tokens"]
-        PHONE["transcription-pane/static/m.js<br/>context meters use window_tokens"]
-        ROOM --> CLI & META
-        META --> DESKTOP & PHONE
-    end
-
-    subgraph CATALOG["Separate carried catalog reference, not a live denominator"]
-        MODELS["config/models.json antigravity.models.*.context_reference<br/>planning_reference 498303 · first_checkpoint 544628<br/>preparation_fraction 0.90 · strong_landing_fraction 0.95"]
-        VALID["model_catalog validation requires context_reference"]
-        ACCESS["neon_context_reference accessor<br/>no production caller"]
-        PROJECTION["agent_catalog.native_quick_workers_projection<br/>copies context_reference -> oc_backend.native_quick_workers<br/>no production consumer of the projected key"]
-        MODELS --> VALID
-        VALID --> ACCESS & PROJECTION
-    end
+  subgraph FACTS["Recorded facts, unchanged writers, and the separate OpenCode live measurement"]
+    WRITE["sessions.record_output<br/>host-supplied size only"]
+    BIRTH["F1 birth stamp<br/>context_target at start only"]
+    DB[("sessions.context_window = engine size<br/>context_target = birth stamp")]
+    OC["Room.opencode_live_context<br/>completed assistant usage and executed model<br/>window from the exact session's current Location<br/>no stored context copy"]
+    ROOM["Room.session<br/>recorded columns; live_context on OpenCode live reads<br/>stored OpenCode context_window remains NULL"]
+    WRITE --> DB
+    BIRTH --> DB --> ROOM
+    OC --> ROOM
+  end
+  subgraph POLICY["One profile file: one G7 lookup, separate helper and plugin loaders"]
+    JSON["context_profiles.json context-profiles/1<br/>Neon window 500000 · refuse null<br/>handoff 0.9 · land_by 0.95 · conductor 0.9<br/>other rows: refuse = today's land_by"]
+    STRICT["load_strict_context_profile<br/>exact ids, once per evaluation"]
+    TSLOAD["companion-schema.loadContextProfiles -> loadSchema<br/>bound-root cached JSON and row validation<br/>refuse absent, null or in (0, 1]"]
+    MIRROR["context-status.ts CONTEXT_PROFILES<br/>module-load projection, not another policy file<br/>drops fallback rows; no window or refuse field"]
+    RESOLVE["resolveProfile<br/>strip variant; exact full id, then bare id<br/>no regex or fallback row"]
+    COMMON["oc_common.context_profiles -> context_profile<br/>read file each call; validates refuse<br/>exact ids then regex/fallback<br/>profile_target has its own role and default rules<br/>not the G7 or plugin policy path"]
+    JSON --> STRICT
+    JSON --> TSLOAD --> MIRROR --> RESOLVE
+    JSON --> COMMON
+  end
+  subgraph G7["One verdict"]
+    EV["evaluate_context_guard<br/>OpenCode: live_context.window, no cap<br/>else min(recorded, profile_window)<br/>reading returns profile_window and profile_name<br/>refuse null: warn only, every role<br/>refuse number: today's role composition"]
+    ASK["context_guard and enforce_context_guard<br/>obey state; no second land_by refusal"]
+    ROOM --> EV
+    STRICT --> EV --> ASK
+  end
+  subgraph TOOLS["Model-visible tool, not a second lookup"]
+    BOUND["agy_context_mcp.handle or claude_context_mcp.handle<br/>shared handle_message -> tool_result -> bound_call<br/>I-3 check_caller and Room.session(live=False)<br/>one read-only snapshot: recorded facts plus context_target<br/>no host socket"]
+    FMT["format_context_status<br/>calls evaluate_context_guard once<br/>reads the one reading; no profile call"]
+    RAW["tool_result JSON<br/>context_window stays recorded<br/>state stays measurement ok/not_known<br/>adds supported window, guard_state,<br/>handoff, land_by, crossed_line, text"]
+    ROOM --> BOUND --> RAW
+    EV --> FMT -->|"tool_result calls it once"| RAW
+  end
+  subgraph DISPLAYS["Same formatter, no planning_reference"]
+    CLI["oc_agy.info · oc_room stored line on non-OpenCode rows<br/>the one format_context_status sentence<br/>oc_room still prints live_context separately"]
+    META["manager-v2.reader.session_context -> session_meta<br/>one format_context_status call<br/>window_tokens = effective_window<br/>recorded_window_tokens = recorded engine size"]
+    DESKTOP["v2-conversation-core.js paintContext<br/>divides by window_tokens<br/>title labels a distinct recorded engine size"]
+    PHONE["transcription-pane/static/m.js<br/>meters divide by window_tokens<br/>chip titles label a distinct recorded engine size"]
+    ROOM --> CLI & META
+    FMT --> CLI & META
+    META --> DESKTOP & PHONE
+  end
+  subgraph ADVISORY["OpenCode advisory plugin, outside the refusal path"]
+    PLUGIN["OpenCode ContextStatusPlugin / setupContextStatus<br/>one oc.sh room session SID --json door<br/>live window on OpenCode, recorded window otherwise<br/>optional window_override; never profile.window<br/>target: threshold argument > context_target > role profile target<br/>LAND / HANDOFF advice, not a refusal and not this formatter"]
+    ROOM --> PLUGIN
+    RESOLVE --> PLUGIN
+  end
 ```
 
-## G7's current role composition
+## G7 role composition
 
-Let `T` be a valid stamped `sessions.context_target`; profile fractions below
-mean valid fractions in `(0, 1]`. A missing value remains unknown, not zero.
+Let `T` be a valid stamped `sessions.context_target`. Strict lookup uses exact,
+case-insensitive `ids` on non-fallback rows, never `match` or a default. The
+optional `refuse` field is null, absent, or a number in `(0, 1]`; all three
+profile loaders reject other values, including booleans.
 
-| Role | Warning line (`handoff`) | Refusal line (`land_by`) |
+When `refuse` is null or absent, every role is advisory and `refusal_line` is
+null. The strong-landing line is checked before the handoff line.
+
+| Role | Handoff advice | Strong landing (`land_by`) |
 |---|---|---|
-| `conductor` | `T`, else profile `conductor` | The same line as `handoff`, even when the profile has a different `land_by` |
-| Worker roles | Profile `handoff` | `T`, else profile `land_by`; a stamp can lower this line |
-| Every other role | `T`, else profile `handoff` | `max(T, profile.land_by)` when both exist; otherwise whichever exists |
+| `conductor` | `T`, else profile `conductor` | Profile `land_by`, not collapsed |
+| Worker roles | Profile `handoff` | `T`, else profile `land_by` |
+| Every other role | `T`, else profile `handoff` | Profile `land_by`, not raised by `T` |
 
-Worker roles are `worker`, `helper`, `seat`, `base`, `relay-leg`,
+When `refuse` is numeric, the existing refusal points remain:
+
+| Role | Handoff | Refusal line |
+|---|---|---|
+| `conductor` | `T`, else profile `conductor` | The same line; conductor collapse remains |
+| Worker roles | Profile `handoff` | `T`, else profile `refuse`; a stamp can lower it |
+| Every other role | `T`, else profile `handoff` | `max(T, profile.refuse)` when both exist, otherwise whichever exists |
+
+Worker roles remain `worker`, `helper`, `seat`, `base`, `relay-leg`,
 `relay-auditor`, `desk-run`, `desk-explain`, `desk-grill`, `manager_fork` and
-`conductor_fork`. Refusal is checked before warning. `not_known` does not
-refuse; neither send adapter treats an unknown measurement as zero.
-The two refusal comparisons currently agree on the session path because
-`context_reading` passes through the evaluator's effective window and composed
-lines. They are nevertheless two decisions; the report path need not carry a
-verdict at all.
+`conductor_fork`. Refusal is checked before handoff warning on numeric rows.
+`not_known` never refuses. Ask, steer, enforcement and engagement obey this
+verdict; report-form readings without `state` are not refusal inputs.
 
-The plugin instead selects one advisory target: `conductor` for Conductors,
-`land_by` for worker roles, and `handoff` for registered primary roles. A stored
-target replaces that target outright. For handoff or land-by policy, a declared
-token target takes precedence over the fraction and is divided by the tool's
-window. None of the current profile rows declares a token target. An unknown
-role or missing target is reported as unknown unless an explicit or stored
-target supplies the fraction.
+## Sizes and model-visible state
 
-## What the different sizes mean today
+OpenCode's effective and supported windows are `live_context.window`, without
+a profile cap. Its existing plugin remains a separate advisory surface.
+For other engines, the effective window is `min(recorded, profile.window)`
+when the profile declares a positive integer window. The reading carries raw
+`profile_window` and `profile_name`, even when the recorded window is smaller.
+The formatter never reconstructs the profile window from that minimum.
 
-For a Neon session reporting `1,048,576`, the bound tool and recorded-size
-displays expose `1,048,576`; G7 divides by `498,303`. With no stamped target,
-G7 refuses a Neon Conductor at `90%` and a worker at `95%` of that effective
-window. Claude Conductors similarly collapse onto their profile's `70%`
-Conductor line rather than its separate land-by fraction. These are current
-refusals, not advice-only behavior.
+The bound native tool reads recorded Room facts and `context_target` in one
+attested snapshot. `tool_result` calls the formatter once, preserves measurement
+`state` and recorded `context_window`, and adds labelled policy fields and
+`guard_state`. A Neon conductor sees advice at 90% (450,000 tokens) and strong
+landing at 95% (475,000 tokens) of the supported 500,000 window, never a hard
+context refusal. A numeric-row Claude conductor still refuses at its conductor
+fraction, not its separate profile `land_by`.
 
-`models.json` carries another reference but supplies neither the bound tool nor
-G7 nor the current chip denominator. There is no `agy_context.py` production
-consumer. The desktop chip's alternate denominator preference is latent, not a
-live edge from that catalog.
+The CLI and App reader use the same formatter. App `window_tokens` is the
+effective denominator; a distinct `recorded_window_tokens` is labelled
+`recorded engine size` in both chip titles. There is no catalog window
+authority or alternate chip denominator.
 
-Related views: [plugin wiring](opc-proxy-plugins.md) is the advisory plugin
-view, [OpenCode sessions](opc-opencode-sessions.md) owns live measurement
-details, [host callers](opc-host-callers.md) separates the bound Room read from
-the native hook's host IPC, and [agents and prompts](opc-agents-prompts.md)
-owns the catalog and prompt composition. This file is the context-module
-replacement target; those broader views are not alternative policy definitions.
+Related views: [plugin wiring](opc-proxy-plugins.md) covers the advisory plugin;
+[OpenCode sessions](opc-opencode-sessions.md) owns live measurement;
+[host callers](opc-host-callers.md) separates the bound Room tool from hook
+host IPC; [agents and prompts](opc-agents-prompts.md) owns the remaining
+model and prompt catalog. These are not alternative context-policy definitions.

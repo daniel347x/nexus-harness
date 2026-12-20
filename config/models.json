@@ -36,14 +36,7 @@
         "efforts": ["low", "medium", "high", "xhigh"],
         "transcript_model_format": "{model}-{effort}",
         "include_bare_transcript_model": true,
-        "quota_note": "Unmetered; quota is unknown, not free or unlimited. Dan switches the native accounts by hand.",
-        "context_reference": {
-          "planning_reference": 498303,
-          "first_checkpoint": 544628,
-          "source": "[ap:DDJT7J] section 4",
-          "preparation_fraction": 0.9,
-          "strong_landing_fraction": 0.95
-        }
+        "quota_note": "Unmetered; quota is unknown, not free or unlimited. Dan switches the native accounts by hand."
       }
     }
   },

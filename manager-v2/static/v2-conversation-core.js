@@ -1008,10 +1008,11 @@
         return;
       }
       const used = (typeof ctx.occupancy_tokens === 'number' && Number.isFinite(ctx.occupancy_tokens) && ctx.occupancy_tokens >= 0) ? ctx.occupancy_tokens : NaN;
-      const rawPlanRef = ctx.planning_reference && ctx.planning_reference.tokens;
-      const planRef = (typeof rawPlanRef === 'number' && Number.isFinite(rawPlanRef) && rawPlanRef > 0) ? rawPlanRef : NaN;
       const winTok = (typeof ctx.window_tokens === 'number' && Number.isFinite(ctx.window_tokens) && ctx.window_tokens > 0) ? ctx.window_tokens : NaN;
-      const cap = Number.isFinite(planRef) ? planRef : (Number.isFinite(winTok) ? winTok : 0);
+      const recordedTok = (typeof ctx.recorded_window_tokens === 'number' && Number.isFinite(ctx.recorded_window_tokens) && ctx.recorded_window_tokens > 0) ? ctx.recorded_window_tokens : NaN;
+      const cap = Number.isFinite(winTok) ? winTok : 0;
+      const recordedLabel = Number.isFinite(recordedTok) && recordedTok !== winTok
+        ? `recorded engine size ${recordedTok.toLocaleString()}` : null;
       const measuredLabel = M.fmtMeasuredAt(ctx.measured_at);
       const modelText = ctx.model ? M.formatModelLabel(ctx.model, state.engine || state.selectedSession?.engine || state.selectedSession?.runtime) : null;
       if (ctx.state === 'measured' && Number.isFinite(used)) {
@@ -1025,8 +1026,7 @@
           ctxChip.title = [
             `Context used: ${used.toLocaleString()} / ${cap.toLocaleString()} (${usedPct}%)`,
             `Context left: ${left.toLocaleString()} tokens (${leftPct}%)`,
-            Number.isFinite(planRef) && Number.isFinite(winTok) && winTok !== planRef
-              ? `Planning ref: ${planRef.toLocaleString()} (reported window: ${winTok.toLocaleString()})` : null,
+            recordedLabel,
             modelText ? `Model: ${modelText}` : null,
             measuredLabel ? `Measured: ${measuredLabel}` : null,
             ctx.source ? `Source: ${ctx.source}` : null,
@@ -1034,7 +1034,7 @@
         } else {
           ctxChip.textContent = `${M.fmtTok(used)} used`;
           ctxChip.dataset.level = 'ok';
-          ctxChip.title = [`Context used: ${used.toLocaleString()} tokens`, modelText ? `Model: ${modelText}` : null, measuredLabel ? `Measured: ${measuredLabel}` : null].filter(Boolean).join('\n');
+          ctxChip.title = [`Context used: ${used.toLocaleString()} tokens`, recordedLabel, modelText ? `Model: ${modelText}` : null, measuredLabel ? `Measured: ${measuredLabel}` : null].filter(Boolean).join('\n');
         }
         return;
       }

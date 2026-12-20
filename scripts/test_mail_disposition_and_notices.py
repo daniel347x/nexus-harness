@@ -544,7 +544,7 @@ def test_steer_ask_room_send_answer_surface_holder_closed_without_dropping_rulin
             holds_seat=1,
             close_requested_at=1050.0,
         )
-        # Program with open Conductor past land-by -> advisory context warning ONLY (never refuses!)
+        # Program with open Conductor past its refusal line -> advisory context warning ONLY (never refuses!)
         _seed_program(store, "[ap:P22CTX]", lifecycle="open")
         _seed_session(
             store,
@@ -590,7 +590,7 @@ def test_steer_ask_room_send_answer_surface_holder_closed_without_dropping_rulin
         assert len(out_s3) == 1
         assert "holder_closed" not in out_s3[0]
 
-        # 4. oc_steer -> open program holder past land-by: advisory context warning ONLY (never refuses!)
+        # 4. oc_steer -> open program holder past its refusal line: advisory context warning ONLY (never refuses!)
         out_ctx: list[str] = []
         args_ctx = ap_steer.parse_args(["[ap:P22CTX]", "--rules", "--key", "r22-ctx", "--file", str(msg_file)])
         assert oc_steer._run_impl(args_ctx, store=store, env=mgr_env, out=out_ctx.append) == 0
@@ -671,7 +671,7 @@ def test_engage_closed_opencode_conductor_is_not_live_and_opens_resume(
             close_requested_at=1050.0,
         )
 
-        # Open busy Neon Conductor (passed unreplied prompt) + open busy worker past Neon profile land_by (498,303!)
+        # Open busy Neon Conductor (passed unreplied prompt) + open worker past the Neon strong-landing line
         _seed_program(store, "[ap:P23NEO]", lifecycle="open", title="Busy Neon Prog")
         _seed_session(
             store,
@@ -691,7 +691,8 @@ def test_engage_closed_opencode_conductor_is_not_live_and_opens_resume(
         )
         _seed_passed_seat_input(store, "agy-p23-cond", "program:[ap:P23NEO]", key="m1:p23neo", replied_at=None)
         # Worker at 480_000 / 1_048_576: under old _room_context (45% < 95%) it looked roomy,
-        # under oc_claude.evaluate_context_guard + context_profiles.json (effective window 498,303 -> 96% >= 95%) it is PAST land_by!
+        # under oc_claude.evaluate_context_guard + context_profiles.json (effective window 500,000 -> 96% >= 95% strong-landing line)
+        # it is past its strong-landing line, but refuse is null so it warns only and stays askable.
         _seed_session(
             store,
             "agy-p23-worker",
@@ -725,7 +726,8 @@ def test_engage_closed_opencode_conductor_is_not_live_and_opens_resume(
         assert "launch" in moves_cls["follow-up"]["command"]
 
         # Case 2: Open busy Neon Conductor -> deliverable, status='mid-turn', live=True, next-pause note intact;
-        # worker uses oc_claude.evaluate_context_guard (effective window 498,303 -> past land-by 95%!)
+        # Neon worker at 96% of the 500,000 supported window warns at its strong-landing line only:
+        # null refuse keeps past False, states advice rather than a refusal, and leaves the worker askable.
         look_neo = oc_engage.read_program(room, "[ap:P23NEO]")
         assert look_neo["recipient_disposition"]["disposition"] == "deliverable"
         card_neo = oc_engage.build_card(look_neo)
@@ -735,8 +737,35 @@ def test_engage_closed_opencode_conductor_is_not_live_and_opens_resume(
         assert moves_neo["ask"]["open"] is True
         assert "next native pause" in moves_neo["ask"]["note"]
         assert len(card_neo["workers"]) == 1
-        assert card_neo["workers"][0]["room"]["past"] is True
-        assert card_neo["workers"][0]["askable"] is False
+        neon_worker = card_neo["workers"][0]
+        assert neon_worker["session"] == "agy-p23-worker"
+        assert neon_worker["room"]["state"] == "warn"
+        assert neon_worker["room"]["past"] is False
+        assert neon_worker["room"]["refusal_line"] is None
+        assert "96% of its window" in neon_worker["room"]["text"]
+        assert "at its strong-landing line" in neon_worker["room"]["text"]
+        assert "advice, not a refusal" in neon_worker["room"]["text"]
+        assert "land-by" not in neon_worker["room"]["text"]
+        assert "past its refusal" not in neon_worker["room"]["text"]
+        assert neon_worker["askable"] is True
+
+        # Numeric-refuse rows keep past=True and cite their refusal line in the view text.
+        refused_view = oc_engage._guard_context_view(
+            {
+                "engine": "claude",
+                "model": "claude-opus-5-5",
+                "role": "worker",
+                "context_tokens": 660_000,
+                "context_window": 1_000_000,
+                "context_at": 1797354000.0,
+                "context_target": None,
+            }
+        )
+        assert refused_view["state"] == "refuse"
+        assert refused_view["past"] is True
+        assert refused_view["refusal_line"] == 0.65
+        assert refused_view["text"] == "66% of its window, past its refusal line 65%"
+        assert "land-by" not in refused_view["text"]
 
         # Negative postcondition: _room_context deleted from oc_engage
         assert not hasattr(oc_engage, "_room_context")
@@ -917,7 +946,7 @@ def test_neon_midturn_steer_explicit_queue_uncertainty_holds_and_g7_preserved(
             context_tokens=50_000,
             context_window=1_048_576,
         )
-        # Direct G7 full session (past land-by)
+        # Direct G7 full session (past its refusal line)
         _seed_session(
             store,
             "cc-r26-g7full",
@@ -1094,7 +1123,7 @@ def test_neon_midturn_steer_explicit_queue_uncertainty_holds_and_g7_preserved(
             )
             assert r_ps_hold["claimed"] is False and r_ps_hold["reason"] == "session_has_passing"
 
-        # 4. Direct-session G7 context_past_land_by refusal preserved!
+        # 4. Direct-session G7 context_past_land_by refusal preserved, citing its refusal line!
         err_g7: list[str] = []
         rc_g7 = oc_steer._run_impl(
             oc_steer.build_parser().parse_args(["--sid", "cc-r26-g7full", "--writes", "--file", str(txt_file)]),
@@ -1104,6 +1133,9 @@ def test_neon_midturn_steer_explicit_queue_uncertainty_holds_and_g7_preserved(
         )
         assert rc_g7 == oc_steer.EXIT_ATTENTION
         assert any("context_past_land_by" in line for line in err_g7)
+        g7_text = "\n".join(err_g7)
+        assert "past its refusal line (65%)" in g7_text
+        assert "land-by" not in g7_text
     finally:
         store.close()
 

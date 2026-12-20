@@ -13,6 +13,7 @@ import uuid
 
 from claude_headless.client import Client, HostError, HostNotSent, HostReplyLost
 from claude_headless.host import SOCKET_PATH
+import oc_claude
 import session_ids
 
 
@@ -157,7 +158,7 @@ def _open_room(room: Any = None) -> tuple[Any, Any]:
 #   id=oc-agy@context_of,
 #   slice_labels=opc-neon-host,opc-claude-seats,
 #   kind=ast,
-#   comment=Read one Neon session's host-written context columns through Room.session: context_window is the recorded engine size, not G7's profile cap; context_line divides by that size and can show the stamped target. No host context RPC or default window supplies missing facts.,
+#   comment=Read one Neon session's host-written context columns through Room.session: context_window is the recorded engine size, not G7's profile cap; context_line returns the one format_context_status sentence instead of dividing by it, and info prints that sentence. No host context RPC or default window supplies missing facts.,
 # ]
 def context_of(execution_id: str, *, room: Any = None) -> dict[str, Any]:
     """Read one Neon session's recorded engine size and context facts from Room, without G7 math."""
@@ -213,31 +214,17 @@ def context_of(execution_id: str, *, room: Any = None) -> dict[str, Any]:
 
 
 def context_line(ctx: Mapping[str, Any] | None) -> str:
-    """Format recorded tokens over recorded engine size, plus a stamp if present; do not apply G7."""
-    if not isinstance(ctx, Mapping) or ctx.get("state") != "measured":
-        reason = (ctx or {}).get("reason") if isinstance(ctx, Mapping) else None
-        return f"context: not known ({reason or 'no reading'})"
-    tokens = ctx.get("context_tokens")
-    window = ctx.get("context_window")
-    if (
-        isinstance(tokens, bool)
-        or not isinstance(tokens, int)
-        or isinstance(window, bool)
-        or not isinstance(window, int)
-        or window <= 0
-    ):
-        return "context: not known (invalid reading)"
-    pct = tokens / window
-    target = ctx.get("context_target")
-    suffix = f" · target {float(target):.0%}" if isinstance(target, (int, float)) and not isinstance(target, bool) else ""
-    return f"context: {tokens:,} / {window:,} ({pct:.0%}){suffix}"
+    """Return the one format_context_status sentence for a session row; no second denominator or target math."""
+    if not isinstance(ctx, Mapping):
+        return "context: not known (no reading)"
+    return oc_claude.format_context_status(ctx)["text"]
 
 
 # @beacon[
 #   id=oc-agy@info,
 #   slice_labels=opc-neon-host,opc-claude-seats,
 #   kind=ast,
-#   comment=Concise Antigravity session status read strictly from Room.session(S) with zero legacy card, transcript, or host RPC calls.,
+#   comment=Concise Antigravity session status read strictly from Room.session(S), printing the one format_context_status sentence for its context line, with zero legacy card, transcript, or host RPC calls.,
 # ]
 def info(execution_id: str, *, room: Any = None, out: Callable[[str], Any] = print) -> dict[str, Any]:
     """Print and return Room.session(S) facts for one Antigravity session."""
@@ -274,19 +261,7 @@ def info(execution_id: str, *, room: Any = None, out: Callable[[str], Any] = pri
     if data.get("stop_kind"):
         bits.append(f"stop={data['stop_kind']}")
     out(f"{eid} · " + " · ".join(bits))
-    tokens = data.get("context_tokens")
-    window = data.get("context_window")
-    ctx_view = (
-        {
-            "state": "measured",
-            "context_tokens": tokens,
-            "context_window": window,
-            "context_target": data.get("context_target"),
-        }
-        if isinstance(tokens, int) and not isinstance(tokens, bool) and isinstance(window, int) and not isinstance(window, bool) and window > 0
-        else {"state": "not_known", "reason": "no context recorded"}
-    )
-    out("   " + context_line(ctx_view))
+    out("   " + oc_claude.format_context_status(data)["text"])
     return data
 
 
