@@ -441,7 +441,7 @@ def test_build_launch_ordinary_worker_and_manager_unchanged(
     monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
-    for role in ("worker", "Manager"):
+    for role in ("worker", "manager", "manager_sub"):
         rdir = tmp_path / f"ordinary-{role}"
         rdir.mkdir()
         spec = launch_mod.build_launch(

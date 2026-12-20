@@ -348,10 +348,12 @@ def test_c1_manager_quick_retired_and_carried_snapshot_compatible(
     assert "manager_quick_variants" not in models_cfg
 
     roles_cfg = json.loads((ROOT / "config" / "claude-headless-roles.json").read_text(encoding="utf-8"))
-    mgr_tools = roles_cfg["Manager"]["tools"]
-    assert "Agent" not in mgr_tools
-    assert "SendMessage" not in mgr_tools
-    assert len(mgr_tools) == 9
+    for mgr_role in ("manager", "manager_sub"):
+        mgr_tools = roles_cfg[mgr_role]["tools"]
+        assert "Agent" not in mgr_tools
+        assert "SendMessage" not in mgr_tools
+        assert len(mgr_tools) == 9
+    assert "Manager" not in roles_cfg
 
     assert prompt_composer.check_all_profiles() == []
     composed = manager_mod.compose_manager_prompt()
@@ -368,7 +370,7 @@ def test_c1_manager_quick_retired_and_carried_snapshot_compatible(
         model="claude-opus-5-5",
         effort="high",
         system_prompt="Fresh Manager prompt.\n",
-        role="Manager",
+        role="manager",
         account={"label": "primary-login", "config_dir": None},
     )
     assert not (run_dir / "agents.json").exists()
@@ -400,8 +402,8 @@ def test_c1_manager_quick_retired_and_carried_snapshot_compatible(
     (carried_dir / "launch.json").write_text(
         json.dumps(
             {
-                "role": "Manager",
-                "role_policy": roles_cfg["Manager"],
+                "role": "manager",
+                "role_policy": roles_cfg["manager"],
                 "agents_sha256": agents_sha,
                 "workflowy_url_source": "config",
                 "workflowy_url": "http://127.0.0.1:8766/mcp",
@@ -420,7 +422,7 @@ def test_c1_manager_quick_retired_and_carried_snapshot_compatible(
         system_prompt="Carried Manager prompt.\n",
         resume=True,
         snapshot_source=str(carried_dir),
-        role="Manager",
+        role="manager",
         account={"label": "primary-login", "config_dir": None},
     )
     assert "--agents" in resumed["argv"]

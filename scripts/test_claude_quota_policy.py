@@ -76,7 +76,7 @@ def launch(host, cwd, role):
     )["execution_id"]
 
 
-@pytest.mark.parametrize("role", ["manager", "Manager", "manager_sub"])
+@pytest.mark.parametrize("role", ["manager", "manager_sub"])
 def test_manager_admission_and_resume_are_subscription_only(tmp_path, monkeypatch, role):
     with running(tmp_path, monkeypatch) as (store, host, facts, cfg, cwd):
         _, caller_env = f1._seed_caller(store)

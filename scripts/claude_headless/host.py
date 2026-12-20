@@ -43,6 +43,7 @@ from engine.room import Room
 from engine.state import StateRefused, sessions as session_writers
 from engine.state.process import BOOT_ID_PATH, PROC, _read_boot_id, capture_witness, read_process
 from engine.store import Store as EngineStore
+import seat_roles
 
 from . import accounts, adoption, channels, close_task, controls, launch as launch_mod, metrics
 from .delete_guard import check as check_delete
@@ -1825,8 +1826,7 @@ class Host:
                 "program": program,
                 "socket": socket_handle,
                 "parent": parent,
-                # The host launches a Manager under its launch-config key "Manager"; the engine row is always "manager".
-                "role": "manager" if role == "Manager" else role,
+                "role": role,
                 "model": None,
                 "requested_model": canonical_model,
                 "requested_ladder": requested_ladder,
@@ -2205,7 +2205,7 @@ class Host:
 
         if self.stopping:
             raise SendBusy("host_exiting", "host is exiting; fork refused")
-        if role == "Manager":
+        if role in seat_roles.manager_conversation_roles():
             raise ValueError("a fork never runs as a Manager (a Manager is forked only into a worker)")
 
         base_ans = Room(self.engine_store).session(source_execution_id, live=False)
@@ -2290,8 +2290,7 @@ class Host:
                 "program": program,
                 "socket": socket_handle,
                 "parent": parent,
-                # The host launches a Manager under its launch-config key "Manager"; the engine row is always "manager".
-                "role": "manager" if role == "Manager" else role,
+                "role": role,
                 "model": None,
                 "requested_model": canonical_model,
                 "requested_ladder": requested_ladder,

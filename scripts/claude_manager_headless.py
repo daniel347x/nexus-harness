@@ -8,7 +8,7 @@ Composes the body-only Manager prompt (:mod:`claude_headless.manager`) and suppo
            [--parent P] [--workflowy-url URL] [--store-path PATH] [--strict]
            checks ``Room.seat("role:primary")`` before any host call (refusing
            ``primary_already_seated`` when a live holder exists), requests one fresh host
-           ``launch`` with role ``Manager`` and zero label stamps, and binds ``role:primary``
+           ``launch`` with role ``manager`` and zero label stamps, and binds ``role:primary``
            through ``engine.state.sessions.seat`` (case 4: ``caller=None, env={}``) with
            ``--number`` and ``seat_input``.
   prepare  [--out FILE] [--strict]
@@ -31,7 +31,7 @@ from claude_headless.manager import (
     publish_manager_prompt,
 )
 
-MANAGER_ROLE = "Manager"
+MANAGER_ROLE = "manager"
 """The only host role this launcher starts: the native Manager seat."""
 
 PRIMARY_SEAT = "role:primary"
@@ -155,7 +155,7 @@ def host_client(args: argparse.Namespace):
 #   id=opc@claude_manager_headless.run_launch,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=Case-4 cold bootstrap of role:primary only: normalizes --model via oc_backend.canonical_model_id, checks Room.seat('role:primary') refusing primary_already_seated before any host call, launches with seat='role:primary', zero labels and honest prompt_source from published_source, and binds role:primary via I-6 sessions.seat(caller=None, env={}) under engine_state.seat_write_modules() with --number and seat_input.,
+#   comment=Case-4 cold bootstrap of role:primary only: normalizes --model via oc_backend.canonical_model_id, checks Room.seat('role:primary') refusing primary_already_seated before any host call, launches with role='manager', seat='role:primary', zero labels and honest prompt_source from published_source, and binds role:primary via I-6 sessions.seat(caller=None, env={}) under engine_state.seat_write_modules() with --number and seat_input.,
 # ]
 def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
     """Bootstrap ``role:primary`` via case 4 only when no live holder exists."""

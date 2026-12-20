@@ -29,6 +29,7 @@ import urllib.request
 
 from engine.login import schema as login_schema
 from engine.state import StateRefused
+import seat_roles
 
 PRIVATE = {
     ".credentials.json",
@@ -614,7 +615,7 @@ def subscription_eligibility(
     app_act: str | None = None,
 ) -> dict[str, Any]:
     """Decide room from normalized provider facts and explicit role/act, never from a caller's prompt or mode."""
-    subscription_only = role in ("manager", "Manager", "manager_sub", "manager_fork") or app_act == "note_writer"
+    subscription_only = role in (*seat_roles.manager_conversation_roles(), "manager_fork") or app_act == "note_writer"
     limit = 0.99 if subscription_only else seven_day_limit
     if metrics is None:
         return {
@@ -922,7 +923,7 @@ def _read_login_preflight_candidate(
     if config_path is not None:
         preflight["config_path"] = str(config_path)
 
-    if role in ("manager", "Manager", "manager_sub"):
+    if role in seat_roles.manager_conversation_roles():
         if engine_auth_error is not None:
             preflight["account_mismatch"] = f"login {label}: {engine_auth_error}"
         elif not auth_ok:

@@ -90,7 +90,7 @@ class FakeHostClient:
         assert method == "launch"
         assert "labels" not in params
         assert params["resume"] is False
-        assert params["role"] == "Manager"
+        assert params["role"] == "manager"
         assert params["seat"] == "role:primary"
         assert "prompt_source" in params
         sid = "cc-" + params["native_uuid"]
