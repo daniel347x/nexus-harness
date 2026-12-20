@@ -126,7 +126,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
             [
                 "own_failure", "mail", "close", "seal", "reopen", "pause", "pairing",
                 "new_manager", "interrupt", "account_default", "account_switch",
-                "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer",
+                "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate",
             ],
         ),
         "oc-opencode-restart": ("job", ["own_failure", "notice", "opencode_restart"]),
