@@ -126,9 +126,11 @@ def start_instance(tag, port, mcp_port, with_plugin):
         'plugins': []}))
     if with_plugin:
         shutil.copyfile(REPO / 'plugins/mcp-fetch-timeout.ts', cfg / 'plugins/mcp-fetch-timeout.ts')
+    # A standalone `opencode serve` adopts its password from OPENCODE_PASSWORD (cli/src/env.ts); service.json is read
+    # only by `opencode service` commands.
     password = secrets.token_urlsafe(16)
-    (cfg / 'service.json').write_text(json.dumps({'password': password}), encoding='utf-8')
-    env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'))
+    env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'),
+               OPENCODE_PASSWORD=password)
     out = (root / 'serve.log').open('wb')
     proc = subprocess.Popen([str(BINARY), 'serve', '--hostname', '127.0.0.1', '--port', str(port),
                              '--print-logs', '--log-level', 'info'], cwd=str(root), env=env,

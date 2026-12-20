@@ -174,6 +174,13 @@ def capture_turn(root, args, capture):
     (cfg / "plugins").mkdir(parents=True)
     for name in (PLUGIN.name, "companion-schema.ts", "source-context.ts"):
         shutil.copyfile(REPO / "plugins" / name, cfg / "plugins" / name)
+    # The companion plugins bind their source identity from ../.published-source.json (source-context.ts), whose root
+    # must be the folder holding plugins/: the copy carries the published snapshot's own identity at the copy's root.
+    from published_source import identity_from_file
+    identity = identity_from_file(PLUGIN)
+    if identity is None:
+        raise ProbeError(f"{PLUGIN} is not inside a published snapshot; run the probe through oc.sh")
+    (cfg / ".published-source.json").write_text(json.dumps({**identity, "root": str(cfg)}), encoding="utf-8")
     (cfg / "config").mkdir(parents=True)
     for source in PLUGIN_CONFIG:
         shutil.copyfile(source, cfg / "config" / source.name)
