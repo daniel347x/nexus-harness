@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Which conversations does 📦 History not hold? Read-only. Run through ``oc.sh uncaptured``.
+"""Read recorded gaps between the usage ledger and 📦 History through ``oc.sh uncaptured``.
 
-A conversation's content is safe from the loss of its live store (OpenCode's database,
-Claude's transcripts, Antigravity's native store) only once History holds a copy at least
-as new as its last activity. This report lists the rest, grouped by program, from local
-stores opened read-only:
+This read-only comparison is not a census of every native conversation and is
+not a lossless-backup or successful-capture certificate. A row's clocks alone
+do not verify its content.
+The report groups recorded gaps by program using:
 
 - the usage ledger (``usage.sqlite``: every session the ledger saw, with its first and last
   model call, role, agent, model and socket),
@@ -13,10 +13,15 @@ stores opened read-only:
   first-class birth rows via ``Room.sessions_born(since, until)``.
 
 ``never``: the ledger knows the session and History has no row for it.
-``stale``: History's copy is older than the ledger's last call (more than a minute).
+``stale``: both activity clocks are known and the ledger's last call, or its first
+call when the last is absent, exceeds History's activity clock by more than 60 seconds.
 ``born``: with ``--include-born``, a session born in the requested window that neither
 ``usage.sqlite`` nor ``archive.sqlite3`` holds.
 
+The default backend is OpenCode; ``--backend all`` selects all three recorded backends.
+Birth lookup requires explicit ``--since`` and ``--until`` bounds and pages Room,
+not native folders. ``--all`` removes only the text display cap; ``--json`` emits
+the complete selected report. Neither expands the backend or time selection.
 Nothing is written anywhere.
 """
 from __future__ import annotations

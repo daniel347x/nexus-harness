@@ -52,6 +52,35 @@ Use the exact key the command prints. A session's engine comes from its recorded
 
 The 15-minute `oc-history-capture.timer` and daily `oc-history-sweep.timer` run independently of the App. Capture keeps changed conversation content; sweep runs the owned capture/export/purge work. Each watched run has its own systemd deadline and stop report. The combined installer (`scripts/history_capture_units.py`) handles capture, sweep, daily archive and census timer pairs, validating their declared managers and paths against `config/field_ownership.toml` via `oc_tripwire.check_timer_registry_for_enable`. Installation and enabling are the authorized operator's act, not a side effect of reading History.
 
+### Read the recorded capture gaps
+
+`oc.sh uncaptured --backend all` compares the usage ledger with reduced History.
+The default backend is `opencode`; `--backend all` selects OpenCode, Claude and
+Antigravity. `never` means a ledger session has no History row. `stale` means
+both activity clocks are known and the ledger's last call, falling back to its
+first call, exceeds History's activity clock by more than 60 seconds. A row
+whose relevant clock is absent is not thereby classified as stale.
+
+Optional `--include-born` requires both `--since` and `--until`. It pages
+`Room.sessions_born` for recorded births inside that inclusive interval and
+adds selected-backend sessions absent from both databases. This is not a
+native-store census or proof that every conversation was captured. For example:
+
+```text
+oc.sh uncaptured --backend all --include-born --since 2026-12-19T00:00:00Z --until 2026-12-20T00:00:00Z --all
+```
+
+For ledger rows, `--since` filters the last call, falling back to the first,
+while `--until` filters the first call; it is not a last-call upper bound.
+These ISO times use Eastern time when no offset is supplied. Source horizons
+describe all rows for the selected backend, not just the time-filtered gaps.
+
+Text keeps all stale rows and rows less than 24 hours old, then fills toward
+20 displayed rows with the newest remaining rows; the first group can exceed
+20. `--all` removes that display cap and `--json` emits every selected row.
+They do not enlarge the selected backend or time window. A gap report writes
+nothing and verifies neither reduced content nor a lossless backup.
+
 ## Purging a live copy
 
 The F2 purge is the one deletion route for rowed conversations. A close request records purge work through X6; a later sweep plans it, sends the plan to `role:inbox`, and executes only under Design §3.9's locked conditions. `history purge --key` is the explicit one-key door. A returned plan stays held until an explicit replan or apply; it is not silently reissued.

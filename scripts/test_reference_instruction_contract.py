@@ -8,6 +8,34 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "docs" / "REFERENCE.md"
 
 
+def test_uncaptured_source_describes_recorded_gaps_not_a_native_backup_census():
+    import ast
+
+    module = ast.parse((ROOT / "scripts" / "oc_uncaptured.py").read_text(encoding="utf-8"))
+    text = " ".join(ast.get_docstring(module).split())
+    assert "recorded gaps" in text
+    for required in (
+        "not a census of every native conversation",
+        "not a lossless-backup or successful-capture certificate",
+        "60 seconds", "``--backend all``", "``--include-born``",
+        "explicit ``--since`` and ``--until`` bounds",
+    ):
+        assert required in text
+
+
+def test_history_guide_names_uncaptured_birth_bounds_and_display_limits():
+    text = " ".join((ROOT / "docs" / "session-history.md").read_text(encoding="utf-8").split())
+    assert "uncaptured --backend all" in text
+    for required in (
+        "default backend is `opencode`", "`never`", "`stale`", "60 seconds",
+        "`--include-born` requires both `--since` and `--until`",
+        "not a native-store census", "`--all`", "`--json`",
+        "all stale rows", "24 hours", "20 displayed rows",
+        "do not enlarge the selected backend or time window",
+    ):
+        assert required in text
+
+
 def test_relay_guide_delegated_checks_consume_typed_verdicts_during_explicit_steps():
     text = " ".join((ROOT / "docs" / "relay.md").read_text(encoding="utf-8").split())
     checks = text.split("`--piece-check-ruling` and `--piece-check-agent` arm", 1)[1].split(
