@@ -323,12 +323,15 @@ The separate `oc.sh subscriptions snapshot [--provider P] [--all]` command print
 account JSON, omitting disabled accounts unless `--all` is supplied. These are different output
 shapes, not interchangeable paths or a guarantee of a new network request for every read.
 
-Claude quota reads are stateless owner reads: `oc_usage.claude_usage` verifies native authentication and
-uses the same token bytes for bound profile and usage, checking the enrolled identity and billing scope.
+Claude quota reads through `oc_usage.claude_usage` verify native authentication and
+use the same token bytes for bound profile and usage, checking the enrolled identity and billing scope.
 The shared bound reader has one 60 s memo per exact token; it launches no native renewal and provides
 no annual-token fallback. Renew the named Claude login with `oc.sh claude_accounts login LABEL`.
 The usage command's only explicit renewal is `oc.sh usage --provider grok --renew`.
 Unknown room stays unknown, never zero or another account's number.
+In a successful raw Claude result, `observed_at` is this call's chosen read time,
+`age_seconds` is 0 and `stale` is false. The bound reader's `memo_age_seconds` is not forwarded
+by `claude_usage`. Those stamps describe this call, not a new provider request or the bound answer's age.
 The current restart command runs synchronously and prints its operation result. Its CLI sends a
 terminal Windows pop-up for restart outcomes, not for status/history reads. Account restart
 records the actual `selection_answer`; a refused selection after the old host stops still

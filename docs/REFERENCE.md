@@ -71,23 +71,27 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   EOF
   ```
 - **ChatGPT accounts:** `bash scripts/oc.sh chatgpt_accounts use LABEL` selects a label mapped in
-  `~/.config/opencode-companion/chatgpt-accounts.json`, waits for observed running/default/probe Location catalogs
-  and requires one exact Sol Fast `OK`. Failure restores and verifies the previous login, exiting nonzero.
-  `--timeout 30` bounds each catalog pass, `--probe-timeout 180` each probe; rollback has its own budgets.
-  `status --json` is catalog-only and read-only; `list --json` shows the public logins and mapping. No restart or
-  fleet halt, and no atomic guarantee for prepared requests or idle/new Locations. Details: [account switching](claude-headless-manager.md#one-weekly-watch-every-subscription).
-- **Every subscription in one call:** `bash scripts/oc.sh usage` prints every enabled account in adapter order:
-  Claude Max, ChatGPT, Kimi Code, z.ai, Grok and OpenRouter (nine accounts on Dan's machine), then any ledger
-  estimates. `--json` prints `subscriptions`, the full normalized
-  snapshot with registry metadata, per-provider active ids and one reading per account (focused `--provider`/`--account`
-  calls keep legacy raw keys). `bash scripts/oc.sh subscriptions snapshot [--provider P] [--all]`
-  prints a concise, actionable JSON view of enabled accounts (`--all` includes disabled accounts). A focused read uses
-  `--account P:LABEL`, or `--provider P --account LABEL`, and adds `subscription`; a bare `--account LABEL` still
-  means Claude. The private `~/.config/opencode-companion/subscriptions.json` holds labels, order, settings and
+  `~/.config/opencode-companion/chatgpt-accounts.json`. It reads `GET /api/integration`, activates the saved
+  credential and reads the live selection back, with no verification turn and no automatic retry or rollback.
+  Optional `--expected-active ID` checks the observed preflight selection, not an engine compare-and-swap;
+  `--model` is context only, and `--json` prints the result. A lost reply stays not known.
+  `status --json` separates live selection from recorded Room proxy exchanges; neither proves present model access.
+  `list --json` shows configured bindings and live active selection. No restart or fleet halt is required.
+  Details: [account switching](claude-headless-manager.md#one-weekly-watch-every-subscription).
+- **Usage account readings:** `bash scripts/oc.sh usage` summarizes enrolled Claude, ChatGPT and Neon
+  account rows and active registered-provider readings. Default `--json` returns `observed_at`, `claude_accounts`,
+  `chatgpt`, `chatgpt_accounts`, `neon_accounts` and `providers`, with no top-level `claude` or `subscriptions`.
+  A focused read uses `--account P:LABEL`, or `--provider P --account LABEL`, and returns the raw provider key;
+  it does not add `subscription`. Without `--provider`, a bare `--account LABEL` means Claude.
+  Claude's bound profile/usage network path shares a locked 60 s memo per exact token, including failures;
+  native authentication is separate, and another CLI read need not make a new provider request.
+  `bash scripts/oc.sh subscriptions snapshot [--provider P] [--all]` is the separate concise normalized-account
+  JSON command (`--all` includes disabled accounts). The private `~/.config/opencode-companion/subscriptions.json` holds labels, order, settings and
   credential references only; `oc.sh subscriptions list` and `check` inspect it without reading quota.
 - **Kimi Code and z.ai:** the plain output includes Kimi's five-hour/monthly windows and z.ai's five-hour/weekly
   credit windows, read with the account's saved OpenCode credential in memory. Focus one with `--provider kimi`
-  or `--provider zai`; the raw `kimi` and `zai` JSON keys remain beside the normalized snapshot.
+  or `--provider zai`; focused JSON uses `kimi` or `zai`, while default JSON uses `providers.kimi`
+  and `providers.zai`.
 - **Grok subscription quota:** the plain output shows the account-wide weekly pool, or focus it with `--provider grok`.
   The meter uses whole points, rounded up, and resets at the billing period end; above 100% it reads 100 used / 0 left
   with an exhaustion note. At 100% Grok refuses (overage off); no overage balance is shown. The reader uses the saved

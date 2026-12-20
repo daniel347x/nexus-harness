@@ -1364,7 +1364,7 @@ def render(
     chatgpt: Mapping[str, Any] | None,
     api_readings: Mapping[str, dict[str, Any]] | None = None,
 ) -> list[str]:
-    """Render live Claude, ChatGPT, and registered provider meter blocks."""
+    """Render supplied Claude, ChatGPT and registered provider readings without taking another observation."""
     lines: list[str] = []
     if claude is not None:
         if claude.get("ok"):
@@ -1402,7 +1402,7 @@ def render(
 
 
 def render_claude_accounts(rows: list[dict[str, Any]]) -> list[str]:
-    """Render one live Claude block per enrolled account."""
+    """Render one supplied Claude reading per enrolled account; rendering does not bypass the bound memo."""
     lines: list[str] = []
     for row in rows:
         lines.extend(render(row.get("reading") or {}, None))
@@ -1501,7 +1501,7 @@ def _compact_row(provider: str, reading: Mapping[str, Any]) -> str:
 #   id=oc-usage@render_compact_table,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Compact one-line-per-account live usage table for default oc.sh usage: renders every enrolled Claude, ChatGPT, and Neon row alongside all active registered providers with explicit account labels or credential identities (never main/default), status, live reported windows/balances, and explicit error details with zero projected pace or cache age.,
+#   comment=Compact one-line-per-account table over supplied Claude, ChatGPT, Neon and registered-provider readings, with labels, status, reported windows/balances and errors; rendering takes no new observation and Claude's underlying bound answer can use the shared 60 s memo.,
 # ]
 def _render_compact_table(
     claude_rows: list[dict[str, Any]] | None = None,
@@ -1511,7 +1511,7 @@ def _render_compact_table(
     chatgpt_rows: list[dict[str, Any]] | None = None,
     neon_rows: list[dict[str, Any]] | None = None,
 ) -> list[str]:
-    """Compact one-line-per-account summary over direct live readings."""
+    """Summarize supplied readings; Claude's bound answer can use the shared 60 s memo."""
     rows: list[str] = []
     for item in claude_rows or []:
         reading = item.get("reading")
@@ -1536,7 +1536,7 @@ def _render_compact_table(
                 rows.append(_compact_row("neon", reading))
     if not rows:
         return []
-    header = "Account                  Status       Usage (live used · resets)  (* = active)"
+    header = "Account                  Status       Usage (reported used · resets)  (* = active)"
     return [header, *rows]
 
 

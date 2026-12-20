@@ -72,3 +72,62 @@ def test_manager_guide_names_raw_usage_rows_not_a_subscription_envelope():
     assert "`subscriptions.accounts`" not in section
     assert "adds the normalized" not in section
     assert "subscriptions snapshot [--provider P] [--all]" in section
+
+
+def test_compact_usage_heading_describes_reported_not_guaranteed_live_values():
+    source = (SCRIPTS / "oc_usage.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    function = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_render_compact_table"
+    )
+    constants = [node.value for node in ast.walk(function) if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+    assert any("reported used" in text for text in constants)
+    assert "supplied readings" in ast.get_docstring(function)
+    assert "60 s memo" in ast.get_docstring(function)
+    prefix = "\n".join(source.splitlines()[function.lineno - 8:function.lineno - 1])
+    assert "60 s memo" in prefix
+    for name in ("render", "render_claude_accounts"):
+        owner = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+        assert "supplied" in ast.get_docstring(owner)
+
+
+def test_manager_guide_distinguishes_read_time_stamps_from_bound_memo_age():
+    guide = (ROOT / "docs/claude-headless-manager.md").read_text(encoding="utf-8")
+    section = guide.split("Claude quota reads", 1)[1].split(
+        "The current restart command", 1
+    )[0]
+    assert "`observed_at` is this call's chosen read time" in section
+    assert "`age_seconds` is 0" in section
+    assert "`stale` is false" in section
+    assert "`memo_age_seconds` is not forwarded" in section
+    assert "not a new provider request" in section
+
+
+def test_reference_usage_summary_names_actual_default_and_focused_shapes():
+    guide = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
+    assert "`observed_at`, `claude_accounts`" in guide
+    section = guide.split("- **Usage account readings:**", 1)[1].split(
+        "- **Grok subscription quota:**", 1
+    )[0]
+    for field in ("chatgpt", "chatgpt_accounts", "neon_accounts", "providers"):
+        assert f"`{field}`" in section
+    assert "subscriptions snapshot [--provider P] [--all]" in section
+    assert "no top-level `claude` or `subscriptions`" in section
+    assert "does not add `subscription`" in section
+    assert "60 s memo" in section
+    assert "`providers.kimi`" in section and "`providers.zai`" in section
+
+
+def test_reference_chatgpt_switch_uses_current_operands_and_observation_limits():
+    guide = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
+    section = guide.split("- **ChatGPT accounts:**", 1)[1].split(
+        "- **", 1
+    )[0]
+    assert "--expected-active ID" in section
+    assert "--model" in section and "--json" in section
+    assert "no verification turn" in section
+    assert "no automatic retry or rollback" in section
+    assert "`GET /api/integration`" in section
+    assert "recorded Room proxy exchanges" in section
+    assert "--probe-timeout" not in section and "--timeout" not in section
