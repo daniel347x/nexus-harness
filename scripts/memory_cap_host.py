@@ -18,14 +18,14 @@ INIT = "/init.scope"
 #   id=oc-memory-cap@escape_host,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,
 #   kind=ast,
-#   comment=At a wrapped host/daemon exec boundary, re-read the current cgroup and move this PID to /init.scope through sudo -n tee only when inside engine-room-tools.slice or a descendant. Every other cgroup, including a Neon scope, is unchanged. A cgroup-read or migration error prints escape_failed and exits before host exec.,
+#   comment=For non-Claude-host callers such as opencode_server.py, re-read the current cgroup and move this PID to /init.scope through sudo -n tee only inside engine-room-tools.slice or a descendant; every other cgroup is unchanged. A read or migration error exits before exec. The Claude host uses its systemd instance, not this escape.,
 # ]
 def escape_host(parent: str = TOOLS_PARENT) -> None:
     try:
         origin = cgroup()
         if origin == parent or origin.startswith(parent + "/"):
             # PID 1 owns init.scope; AttachProcessesToUnit cannot target this non-delegated unit.
-            # This narrowly scoped re-entry retains the existing host placement rather than adding new units.
+            # Non-Claude-host callers retain this tools-slice escape; Claude uses its template instance.
             move_to(INIT, os.getpid())
     except (OSError, subprocess.SubprocessError) as error:
         os.write(2, f"escape_failed: {error}\n".encode("utf-8", errors="replace"))
@@ -36,7 +36,7 @@ def escape_host(parent: str = TOOLS_PARENT) -> None:
 #   id=oc-memory-cap@host_argv,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Wrap argv through memory_cap_host.py only when this caller is in engine-room-tools.slice or a descendant, so the child rechecks and escapes before exec. Otherwise return argv unchanged: setsid and environment cleaning do not move a host out of a Neon scope. Unreadable cgroup raises OSError.,
+#   comment=For non-Claude-host callers, wrap argv through memory_cap_host.py only inside engine-room-tools.slice or a descendant so the child rechecks and escapes to /init.scope; otherwise return argv unchanged. Unreadable cgroup raises OSError. This is not the Claude host container or start path.,
 # ]
 def host_argv(args: list[str]) -> list[str]:
     origin = cgroup()

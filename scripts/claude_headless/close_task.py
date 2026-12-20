@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+import errno
 import os
 from pathlib import Path
 import select
 import signal
+import subprocess
 import sys
 from typing import Any, Literal
 
@@ -142,7 +144,11 @@ async def _await_scope_emptied(
     boot_id_path: Path = BOOT_ID_PATH,
     cgroup_root: Path = _CGROUP_ROOT,
 ) -> Literal["emptied", "populated", "not_known"]:
-    """Await cgroup v2 ``cgroup.events`` ``EPOLLPRI|EPOLLERR`` off-loop via ``loop.add_reader``."""
+    """Await cgroup v2 ``cgroup.events`` ``EPOLLPRI|EPOLLERR`` off-loop via ``loop.add_reader``.
+
+    ``ENOENT``/``ENODEV`` from ``os.open``/``pread``/``epoll`` defer to ``census.scope_emptied``;
+    any other ``OSError`` remains ``not_known``.
+    """
     state = census.scope_emptied(
         run_scope,
         recorded_boot_id=recorded_boot_id,
@@ -158,14 +164,14 @@ async def _await_scope_emptied(
     events_path = scope_dir / "cgroup.events"
     try:
         fd = os.open(events_path, os.O_RDONLY)
-    except FileNotFoundError:
-        return census.scope_emptied(
-            run_scope,
-            recorded_boot_id=recorded_boot_id,
-            boot_id_path=boot_id_path,
-            cgroup_root=cgroup_root,
-        )
-    except OSError:
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENODEV):
+            return census.scope_emptied(
+                run_scope,
+                recorded_boot_id=recorded_boot_id,
+                boot_id_path=boot_id_path,
+                cgroup_root=cgroup_root,
+            )
         return "not_known"
 
     ep = None
@@ -174,22 +180,38 @@ async def _await_scope_emptied(
             os.pread(fd, 256, 0)
             ep = select.epoll()
             ep.register(fd, select.EPOLLPRI | select.EPOLLERR)
-        except OSError:
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENODEV):
+                return census.scope_emptied(
+                    run_scope,
+                    recorded_boot_id=recorded_boot_id,
+                    boot_id_path=boot_id_path,
+                    cgroup_root=cgroup_root,
+                )
             return "not_known"
 
         loop = asyncio.get_running_loop()
-        done: asyncio.Future[None] = loop.create_future()
+        done: asyncio.Future[str | None] = loop.create_future()
         ep_fd = ep.fileno()
 
         def on_event() -> None:
             try:
                 ep.poll(0)
-            except OSError:
-                pass
-            try:
                 os.pread(fd, 256, 0)
-            except OSError:
-                pass
+            except OSError as exc:
+                cur = (
+                    census.scope_emptied(
+                        run_scope,
+                        recorded_boot_id=recorded_boot_id,
+                        boot_id_path=boot_id_path,
+                        cgroup_root=cgroup_root,
+                    )
+                    if exc.errno in (errno.ENOENT, errno.ENODEV)
+                    else "not_known"
+                )
+                if not done.done():
+                    done.set_result(cur)
+                return
             cur = census.scope_emptied(
                 run_scope,
                 recorded_boot_id=recorded_boot_id,
@@ -218,7 +240,9 @@ async def _await_scope_emptied(
                 and not done.done()
             ):
                 done.set_result(None)
-            await done
+            event_state = await done
+            if event_state is not None:
+                return event_state
         finally:
             timer.cancel()
             loop.remove_reader(ep_fd)
@@ -256,7 +280,7 @@ def _dedupe_unknown(entries: list[dict]) -> list[dict]:
 #   id=claude-headless@stop_generation,
 #   slice_labels=opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=Sole generation stop for reason='close' or 'replace', separate from warm-host drain: verify boot identity and hold frontend pidfd. For run_scope use only census.scope_emptied, SIGTERM the frontend, then directly write cgroup.kill and SIGKILL any remaining frontend; pidfd and cgroup.events waits yield via loop.add_reader with 10 s graces. Unscoped Claude uses off-loop census.by_binding and verified population pidfds. Return the seven-key stop result without writing close intent, park, host.sqlite3 or drained_generation.,
+#   comment=Sole generation stop for reason='close' or 'replace', separate from warm-host drain: verify boot identity and hold frontend pidfd. For run_scope use only census.scope_emptied, SIGTERM the frontend, then escalate with one KillUnit of the recorded scope unit (final run_scope segment ending .scope) off the listener loop via asyncio.to_thread using sudo -n /usr/bin/busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager KillUnit ssi <unit> all 9, plus verified-pidfd SIGKILL of any remaining frontend; pidfd and cgroup.events waits yield via loop.add_reader with 10 s graces. After any KillUnit failure, never read busctl error text: census.scope_emptied on the recorded run_scope alone chooses the existing success path when emptied or the known refusal status=scope_stop_failed code=scope_kill_refused when populated or not_known. Unscoped Claude uses off-loop census.by_binding and verified population pidfds. Return the seven-key stop result without writing close intent, park, host.sqlite3 or drained_generation.,
 # ]
 async def stop_generation(
     owner: Any,
@@ -273,7 +297,7 @@ async def stop_generation(
     boot_id_path: Path = BOOT_ID_PATH,
     cgroup_root: Path = _CGROUP_ROOT,
 ) -> dict:
-    """Stop one session generation via verified pidfd + cgroup.kill (when scoped) or own-UID identity population."""
+    """Stop one session generation via verified pidfd + KillUnit (when scoped) or own-UID identity population."""
     del owner  # Preserved per locked signature; stop_generation never mutates host state or stores records.
     if reason not in ("close", "replace"):
         raise ValueError(f"invalid stop_generation reason: {reason!r} (expected 'close' or 'replace')")
@@ -378,21 +402,53 @@ async def stop_generation(
             if scope_state == "not_known":
                 return _result("not_known", not_known_code, signaled_pids, "not known (run_scope state unreadable)")
 
-            # Escalate: cgroup.kill + SIGKILL on any still-alive frontend.
+            # Escalate: one KillUnit of the recorded scope unit off the listener loop + SIGKILL on any still-alive frontend.
             scope_dir = census._resolve_scope_dir(run_scope, cgroup_root)
-            if scope_dir is None:
+            if scope_dir is None or not scope_dir.name.endswith(".scope"):
                 return _result("not_known", not_known_code, signaled_pids, "not known (invalid run_scope path)")
+            kill_unit_argv = [
+                "sudo",
+                "-n",
+                "/usr/bin/busctl",
+                "--system",
+                "call",
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "KillUnit",
+                "ssi",
+                scope_dir.name,
+                "all",
+                "9",
+            ]
             try:
-                (scope_dir / "cgroup.kill").write_text("1", encoding="ascii")
-            except FileNotFoundError:
-                pass  # Scope may have emptied concurrently; defer to ONE scope-emptied rule below.
-            except OSError as exc:
-                return _result(
-                    "not_known",
-                    not_known_code,
-                    signaled_pids,
-                    f"not known (cgroup.kill failed: {type(exc).__name__}: {exc})",
+                completed = await asyncio.to_thread(
+                    subprocess.run,
+                    kill_unit_argv,
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
+                kill_failed = completed.returncode != 0
+            except OSError:
+                kill_failed = True
+
+            if kill_failed:
+                # The sole scope reader chooses after any bus failure; never inspect busctl error text.
+                scope_state = census.scope_emptied(
+                    run_scope,
+                    recorded_boot_id=effective_boot_id,
+                    boot_id_path=boot_id_path,
+                    cgroup_root=cgroup_root,
+                )
+                if scope_state != "emptied":
+                    return _result(
+                        "scope_stop_failed",
+                        "scope_kill_refused",
+                        signaled_pids,
+                        f"scope_stop_failed (KillUnit failed; scope_state={scope_state})",
+                    )
+                # Emptied follows the existing frontend verification and scope-success path below.
 
             if frontend_alive and frontend_pid is not None and frontend_fd is not None:
                 try:

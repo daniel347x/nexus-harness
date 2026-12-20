@@ -3,8 +3,8 @@
 Simple first-class lifecycle under ``<state_root>/restart.lock``:
 - ``start``: ``planned`` -> ``starting_new`` -> ``completed`` | ``failed_uncertain``.
 - ``warm``: live ``health`` witness once -> ``planned`` -> ``stopping_old`` (verified pidfd SIGTERM + kernel exit
-  event + I-9 ``gone``) -> ``old_stopped`` -> ``starting_new`` (spawn ``serve`` with one ``ready`` pipe, record
-  whole successor witness, block on one ``ready`` line with no deadline) -> ``completed`` | ``failed_uncertain``.
+  event + I-9 ``gone``) -> ``old_stopped`` -> ``starting_new`` (start the operation's systemd instance, wait
+  for notify without deadline, then record its MainPID witness) -> ``completed`` | ``failed_uncertain``.
 - ``account``: exclusive ``account-transition.lock`` inside ``restart.lock`` -> pre-stop ``Room.login_selection``
   CAS (optional ``--expected-active``) + fixed target verification via ``accounts.resolve_account`` + live
   ``health`` witness -> ``planned`` -> ``stopping_old`` -> ``old_stopped`` -> single ``accounts.commit_selection``
@@ -269,52 +269,95 @@ def _default_signal_pidfd(pidfd: int, sig: int) -> None:
     signal.pidfd_send_signal(pidfd, sig)
 
 
+def _install_host_template() -> None:
+    """Render and install through the engine's command owner before stopping the old host."""
+    import oc_engine
+
+    name = "oc-claude-host@.service"
+    text = oc_engine.unit_text(name)
+    for command in oc_engine.install_commands(unit_names=(name,)):
+        try:
+            done = subprocess.run(
+                command,
+                input=text if command[2] == "tee" else None,
+                capture_output=True,
+                text=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RestartError(f"host_unit_install_failed: {exc}", code="host_unit_install_failed") from exc
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout or "").strip()
+            raise RestartError(
+                f"host_unit_install_failed: {' '.join(command)}: {detail}",
+                code="host_unit_install_failed",
+            )
+
+
+# @beacon[
+#   id=opc@default_spawn_host,
+#   slice_labels=opc-claude-restart,opc-host-core,
+#   kind=ast,
+#   comment=Production start only: sudo -n systemctl start oc-claude-host@<held operation_id>.service waits for Type=notify, then one unit-state read supplies MainPID, ControlGroup and the start result; that MainPID's kernel cgroup must match systemd's ControlGroup. The template passes --operation-id %i. No host Popen, ready pipe, phase lookup or tools-slice escape; no timeout or second recovery.,
+# ]
 def _default_spawn_host(
     *,
     operation_id: str,
-    ready_fd: int,
     root: Path,
     socket_path: Path,
 ) -> int:
-    """Spawn ``claude_host.py serve`` with only the ``ready`` pipe write descriptor inherited."""
-    import service_env
-    from memory_cap_host import host_argv
+    """Start the held instance; return its notified MainPID after matching its kernel cgroup to ControlGroup."""
+    import oc_engine
+    from memory_cap_exec import cgroup
 
-    built = service_env.service_environment("claude-host")
-    python = shutil.which("python3", path=built.env["PATH"])
-    if python is None:
-        raise RestartError("Claude host: no python3 on the built PATH", code="python_missing")
-    claude_host_py = Path(__file__).resolve().parents[1] / "claude_host.py"
-    log_path = root / "service.log"
-    with log_path.open("ab") as log:
-        log_path.chmod(0o600)
-        log.write(f"{service_env.summary_line(built.record)}\n".encode("utf-8"))
-        log.flush()
-        proc = subprocess.Popen(
-            host_argv(
-                [
-                    python,
-                    str(claude_host_py),
-                    "--socket-path",
-                    str(socket_path),
-                    "--state-root",
-                    str(root),
-                    "--operation-id",
-                    operation_id,
-                    "--_ready-fd",
-                    str(ready_fd),
-                    "--env-built",
-                    "serve",
-                ]
-            ),
-            pass_fds=(ready_fd,),
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=log,
-            start_new_session=True,
-            env=built.env,
+    del root, socket_path  # The production template uses the host's existing defaults.
+    unit = f"oc-claude-host@{operation_id}.service"
+    returncode = None
+    detail = None
+    try:
+        done = subprocess.run(
+            ["sudo", "-n", "systemctl", "start", unit], capture_output=True, text=True,
         )
-    return int(proc.pid)
+        returncode = done.returncode
+        detail = (done.stderr or done.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+
+    after = oc_engine.unit_state(
+        unit, properties=("ActiveState", "SubState", "Result", "MainPID", "InvocationID", "ControlGroup"),
+    )
+    active = after.get("active_state")
+    result = after.get("result")
+    pid = after.get("main_pid")
+    if returncode == 0 and after.get("ok") and active == "active" and pid:
+        try:
+            actual_cgroup = cgroup(pid)
+        except OSError as exc:
+            raise RestartError(f"host_container_not_known: {exc}", code="host_container_not_known") from exc
+        if actual_cgroup != after.get("control_group"):
+            raise RestartError(
+                f"host_container_mismatch: {actual_cgroup!r} is not the started instance",
+                code="host_container_mismatch",
+            )
+        return int(pid)
+
+    code = "host_start_not_known"
+    if (
+        returncode is not None
+        and after.get("ok")
+        and active in ("failed", "inactive")
+        and not pid
+        and result
+        and result != "success"
+    ):
+        code = (
+            "ready_pipe_eof"
+            if after.get("invocation_id") and result in ("exit-code", "signal", "core-dump", "protocol")
+            else "spawn_failed"
+        )
+    raise RestartError(
+        f"{code}: systemd start returncode={returncode!r}, unit={after!r}, detail={detail!r}",
+        code=code,
+    )
 
 
 def _compact_host_store(
@@ -424,7 +467,7 @@ def _verify_account_target(
 #   id=opc@run_restart,
 #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=Sole start/warm/account/compact driver under restart.lock: record the health witness, SIGTERM only the verified host main, await pidfd exit and I-9 gone, then Popen via tools-slice-only host_argv escape with operation id and ready pipe. Commit the whole successor witness before the unbounded ready read. Account selection uses the exclusive transition lock and CAS at old_stopped, starting a replacement even on selection refusal; compaction holds host.lock offline. Only spawn_failed or ready_pipe_eof after old-host stop admits main's one plain-start recovery.,
+#   comment=Sole Claude host lifecycle driver under restart.lock for start, warm, account and compact: preserves account-transition.lock, Room selection CAS and the selection answer at old_stopped. Install and daemon-reload the template before stopping; old stop stays verified pidfd SIGTERM of the main, kernel exit and I-9 gone. Start sudo -n systemctl start oc-claude-host@<held operation_id>.service (--operation-id %i), no production host Popen, ready pipe, phase lookup or escape. After notify capture MainPID and record_successor_witness before completion. Definitive spawn_failed or ready_pipe_eof uses record_error and main's one existing plain-start recovery; unknown start does not.,
 # ]
 def run_restart(
     kind: str,
@@ -481,7 +524,6 @@ def run_restart(
     signal_pidfd = signal_pidfd_fn if signal_pidfd_fn is not None else _default_signal_pidfd
     wait_pidfd = wait_pidfd_fn if wait_pidfd_fn is not None else _default_wait_pidfd
     read_proc = read_process_fn if read_process_fn is not None else _read_process
-    spawner = spawn_fn if spawn_fn is not None else _default_spawn_host
     cap_witness = capture_witness_fn if capture_witness_fn is not None else _capture_witness
     emit_notice = notice_fn if notice_fn is not None else (lambda msg: print(msg, file=sys.stderr, flush=True))
 
@@ -553,6 +595,11 @@ def run_restart(
                     ) from exc
             else:
                 old_witness = _extract_old_witness(health)
+                if not isinstance(health.get("operation_id"), str) or not health["operation_id"].strip():
+                    raise RestartRefused(
+                        "old_host_operation_id_missing: health has no operation_id",
+                        code="old_host_operation_id_missing",
+                    )
 
         compaction_info: dict[str, Any] | None = None
         selection_refusal: tuple[str, str] | None = None
@@ -569,6 +616,14 @@ def run_restart(
             )
             if phase_hook is not None:
                 phase_hook("planned")
+
+            if spawn_fn is None and (kind != "compact" or warm_after_compact):
+                try:
+                    _install_host_template()
+                except RestartError as exc:
+                    row = restart_record.record_error(store, op_id, str(exc), now=clock())
+                    exc.report = restart_record.envelope(row, namespace=namespace)
+                    raise
 
             if kind in ("warm", "account", "compact"):
                 if old_witness is not None:
@@ -683,31 +738,40 @@ def run_restart(
                         namespace=namespace,
                     )
 
-            # Start the successor / new host with one ready pipe and no deadline.
+            # Production readiness is this instance's notify; only injected test spawns use a pipe.
             restart_record.set_phase(store, op_id, "starting_new", now=clock())
             if phase_hook is not None:
                 phase_hook("starting_new")
 
-            ready_r, ready_w = os.pipe()
+            ready_r, ready_w = os.pipe() if spawn_fn is not None else (-1, -1)
             spawned_pid: int | None = None
             try:
-                try:
-                    spawned = spawner(
-                        operation_id=op_id,
-                        ready_fd=ready_w,
-                        root=state_root,
-                        socket_path=sock_path,
+                if spawn_fn is None:
+                    spawned_pid = _default_spawn_host(
+                        operation_id=op_id, root=state_root, socket_path=sock_path,
                     )
-                    spawned_pid = int(getattr(spawned, "pid", spawned))
-                finally:
-                    os.close(ready_w)
+                else:
+                    try:
+                        spawned = spawn_fn(
+                            operation_id=op_id,
+                            ready_fd=ready_w,
+                            root=state_root,
+                            socket_path=sock_path,
+                        )
+                        spawned_pid = int(getattr(spawned, "pid", spawned))
+                    finally:
+                        os.close(ready_w)
             except Exception as exc:
-                os.close(ready_r)
-                detail = f"spawn_failed: {type(exc).__name__}: {exc}"
+                if ready_r >= 0:
+                    os.close(ready_r)
+                code = exc.code if isinstance(exc, RestartError) else (
+                    "spawn_failed" if spawn_fn is not None else "host_start_not_known"
+                )
+                detail = str(exc) if isinstance(exc, RestartError) else f"{code}: {type(exc).__name__}: {exc}"
                 row = restart_record.record_error(store, op_id, detail, now=clock())
                 raise RestartError(
                     detail,
-                    code="spawn_failed",
+                    code=code,
                     report=restart_record.envelope(row, compaction=compaction_info, namespace=namespace),
                 ) from exc
 
@@ -723,9 +787,14 @@ def run_restart(
                     )
                 restart_record.record_successor_witness(store, op_id, new_witness, now=clock())
 
-                with os.fdopen(ready_r, "rb") as ready_stream:
-                    ready_r = -1
-                    raw_line = ready_stream.readline()
+                if spawn_fn is None:
+                    ready_payload = {
+                        "host_pid": spawned_pid, "process_witness": dict(new_witness), "operation_id": op_id,
+                    }
+                else:
+                    with os.fdopen(ready_r, "rb") as ready_stream:
+                        ready_r = -1
+                        raw_line = ready_stream.readline()
             except RestartError:
                 if ready_r >= 0:
                     os.close(ready_r)
@@ -741,7 +810,7 @@ def run_restart(
                     report=restart_record.envelope(row, compaction=compaction_info, namespace=namespace),
                 ) from exc
 
-            if not raw_line:
+            if spawn_fn is not None and not raw_line:
                 detail = "ready_pipe_eof: new host exited before writing its ready line"
                 row = restart_record.record_error(store, op_id, detail, now=clock())
                 raise RestartError(
@@ -749,16 +818,17 @@ def run_restart(
                     code="ready_pipe_eof",
                     report=restart_record.envelope(row, compaction=compaction_info, namespace=namespace),
                 )
-            try:
-                ready_payload = json.loads(raw_line.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                detail = f"ready_pipe_invalid_json: {exc}"
-                row = restart_record.record_error(store, op_id, detail, now=clock())
-                raise RestartError(
-                    detail,
-                    code="ready_pipe_invalid_json",
-                    report=restart_record.envelope(row, compaction=compaction_info, namespace=namespace),
-                ) from exc
+            if spawn_fn is not None:
+                try:
+                    ready_payload = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    detail = f"ready_pipe_invalid_json: {exc}"
+                    row = restart_record.record_error(store, op_id, detail, now=clock())
+                    raise RestartError(
+                        detail,
+                        code="ready_pipe_invalid_json",
+                        report=restart_record.envelope(row, compaction=compaction_info, namespace=namespace),
+                    ) from exc
             if not isinstance(ready_payload, dict) or ready_payload.get("operation_id") != op_id:
                 detail = (
                     f"ready_pipe_mismatch: expected operation_id={op_id!r}, "
