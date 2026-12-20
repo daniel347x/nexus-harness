@@ -1062,3 +1062,26 @@ def test_steer_reference_does_not_teach_ignored_reminder_or_idle_force_behavior(
     ):
         assert current in text
     assert "`--force` sends even if the worker is idle" not in text
+
+
+def test_ask_refusal_output_does_not_claim_that_an_existing_ask_was_never_sent():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_ask.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    text = ast.get_source_segment(source, main)
+    assert "Nothing sent." not in text
+    assert "REFUSED:" in text
+
+
+def test_ask_refusal_docstring_distinguishes_observation_from_a_no_send_receipt():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_ask.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    refused = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "Refused")
+    text = ast.get_docstring(refused)
+    assert "does not imply" in text
+    assert "observation" in text
+    assert "Mail message committed" in text
