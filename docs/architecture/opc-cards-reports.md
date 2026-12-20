@@ -4,7 +4,7 @@
 **Related diagrams:** [program core](opc-program-core.md) (`opc-program-core`), [programs](opc-programs.md) (`opc-programs`), [boom](opc-boom.md) (`opc-boom`), [Workflowy archiving](opc-archive.md) (`opc-archive`), [nexus-data export](opc-export.md) (`opc-export`), [seat allocator](opc-allocator.md) (`opc-allocator`), [data map](opc-data-map.md) (`opc-data-map`).
 **Status:** Writer and one-way sync coverage (§1–§2) updated in place for Authority Track 2 (`[ap:5PS34L]` rev 6, Piece 3): all five `CardsStore` write entry points (`commit_card`, `upsert_card`, `put_owed`, `close_owed`, `record_card_page(require_hold=True)`) now converge through ONE in-transaction `_authorize_write` gate inside `Store.write('prog')` (removing the unauthenticated `oc.sh room card set` / `owed put|close` bypass and `oc_card`'s duplicate snapshot hold check, threading `env` through `ProgramCards.{write,set_card_page,_mirror,sync}`, and admitting settled Option 2.1a active open non-legacy `desk-run` closure of verified `manager`/`desk`-owned Owed items via core `sessions.active_desk_run`). Range 1 (`[ap:TDTYRZ]` rev 4 / `[ap:8YMOOA]`) updated the `F8 X5`/`X7` `operations.program_waits` edges in §1 in place: `X5` no longer deletes `program_waits`, and `X7` clears it strictly when `caller` is `app:*` or holds `role:primary`. Shared card read and projection seam (§3) preserved unchanged for Track A (`[ap:V7FB2T]` rev 2).
 
-Unit 5 owns the stop verb (`oc_card.py`), program pause (`oc_pause.py`), single-act seal (`oc_seal.py`), promotion (`oc_promote.py`), one-way card rendering (`ProgramCards.sync`), pure HTML report store (`oc_html.py` / `ReportsStore`), and syntax-only `oc_records_check.py`. Manager App Seal and Pause presses (`9h` frontend) are admitted strictly through F4's Dan-door predicate (`engine/app/pairings.py:is_dan_door`). Non-OpenCode engine stops during `oc_seal.finish` route through `oc_seat._stop_session_engine`. Workflowy is strictly a one-way display surface for cards and reports — zero state is read back from Workflowy.
+Unit 5 owns the stop verb (`oc_card.py`), program pause (`oc_pause.py`), single-act seal (`oc_seal.py`), promotion (`oc_promote.py`), one-way card rendering (`ProgramCards.sync`), pure HTML report store (`oc_html.py` / `ReportsStore`), and syntax-only `oc_records_check.py`. Manager App Seal and Pause presses (`9h` frontend) are admitted strictly through F4's Dan-door predicate (`engine/app/pairings.py:is_dan_door`). Non-OpenCode engine stops during `oc_seal.finish` route through `oc_seat._stop_session_engine`. Card pages are whole one-way renders; retained card and report facts are not imported from Workflowy. Report heads and generated human lines are read for exact content-preserving edits.
 
 ## 1. Stop verb, pause, seal (`X7` + `CH-W`), promote, cards, and HTML reports
 
@@ -34,12 +34,12 @@ flowchart LR
 
     S -->|"oc.sh card [ap:P] text / Owed<br/>preflight -> CardsStore.check_write_authority · threads env"| PC
     RCW["oc.sh room card set | owed put|close<br/>(oc_room.py · passes caller=None, env=env directly)"] -->|"CardsStore.upsert_card / put_owed / close_owed"| CS_AUTH
-    S -->|"oc.sh html open | land (--program, --words)"| OH["oc_html / ReportsStore (U5-P11)<br/>I-3 checked inside each write"]
+    S -->|"oc.sh html open --about REF --name-file N --trigger KIND<br/>[--program P] [--words H ...]<br/>oc.sh html land REPORT [--human H] [--also P]"| OH["oc_html / ReportsStore (U5-P11)<br/>I-3 checked inside each write"]
     PC --> CS_AUTH["CardsStore._authorize_write (ONE gate inside Store.write('prog'))<br/>program:P | role:primary -> all card prose, Owed put/clear/close, card_page<br/>active open desk-run (Option 2.1a via core sessions.active_desk_run) -> manager/desk-owned Owed close ONLY"]
     CS_AUTH & OH -->|"Store.write('prog')"| PR[("prog_cards · prog_owed · prog_owed_owners<br/>prog_reports · prog_report_briefs · prog_report_links")]
     OH -->|"after commit: ProgramCards.sync (report lines from Room.reports)"| PC
     PC -. "card page: whole render, one way" .-> WF
-    SEAL & OH -. "read_note + NEXUS search/replace on own region<br/>(report head, human line, board row); never read back" .-> WF
+    SEAL & OH -. "read_note + NEXUS search/replace on own region<br/>(report head, human line, board row); never derive retained facts from the note" .-> WF
     SEAL -. "seal account: capture, one way" .-> WF
 
     RC["oc_records_check.py (U5-P6)<br/>YAML syntax of caller-named handles ONLY"] -.-> WF
