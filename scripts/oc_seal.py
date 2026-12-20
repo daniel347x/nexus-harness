@@ -532,7 +532,7 @@ def compose_seal(
 #   id=oc_seal@finish,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Single post-commit executor for every seal door (oc.sh seal, App Seal press, oc.sh room seal, quick-lead --done): stops non-caller closed pairs via I-8 (an already-parked drained row's already_absent/orphans_ended receipt, or an OpenCode interrupt with no live turn, is success; process_not_known stays a failed receipt), performs one-way seal account capture plus optional board strip and MarkStore clear_star recording each landed write into landed_writes before step 3 and failures as named warnings, and stops caller's own pair last.,
+#   comment=Post-commit seal executor: step 1 calls stop_session_engine for non-caller pairs and lets EngineStopFailed propagate, so the one-way account capture, board strip and star clear, and the caller's own stop, do not run. A re-run refuses already_sealed and does not call finish.,
 # ]
 async def finish(
     answer: Mapping[str, Any],
@@ -553,7 +553,7 @@ async def finish(
     out_meta: dict[str, Any] | None = None,
     landed_writes: list[str] | None = None,
 ) -> list[str]:
-    """Post-commit seal sequence: non-caller stops, one-way writes (warnings only), caller's own stop last."""
+    """Post-commit seal sequence. Step 1's EngineStopFailed currently propagates, so the one-way writes and the caller's own stop do not run."""
     prog_id, core = _parse_program(program)
     closed_pairs = list(answer["closed"])
     others = [(sid, gen) for sid, gen in closed_pairs if sid != caller]

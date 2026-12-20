@@ -27,7 +27,7 @@ flowchart LR
     AP -->|"Seal press (is_dan_door verified; door passed to seal account)"| SEAL
     RS["oc.sh room seal (Unit 2)"] --> SEAL
     SEAL -->|"Store.write(seal_write_modules()): lifecycle='sealed', return waiting,<br/>X6 purge pending, end tenures, F3 X7 Allocator.on_program_sealed,<br/>F8 X7 DELETE operations.program_waits iff caller is app:* or holds role:primary"| ST
-    SEAL -->|"oc_seal.finish: record landed writes, oc_seat._stop_session_engine<br/>for returned non-OpenCode cohort & OpenCode stop, own last"| ENG
+    SEAL -->|"oc_seal.finish step 1: oc_seat._stop_session_engine<br/>EngineStopFailed propagates; account, board strip and star clear do not run<br/>a re-run refuses already_sealed and does not call finish"| ENG
 
     S -->|"oc.sh promote [ap:P]"| OPR["oc_promote (U5-P5 · quick -> full)"]
     OPR -->|"I-11 promote"| ST
@@ -40,7 +40,7 @@ flowchart LR
     OH -->|"after commit: ProgramCards.sync (report lines from Room.reports)"| PC
     PC -. "card page: whole render, one way" .-> WF
     SEAL & OH -. "read_note + NEXUS search/replace on own region<br/>(report head, human line, board row); never read back" .-> WF
-    SEAL -. "seal account: capture, one way" .-> WF
+    SEAL -. "seal account, board strip, star clear: one way, skipped when step 1 raises" .-> WF
 
     RC["oc_records_check.py (U5-P6)<br/>YAML syntax of caller-named handles ONLY"] -.-> WF
     LDG["oc_ledger.py (pure)"] -. "read-only" .-> PR
