@@ -8,7 +8,9 @@ each engine's single native reader (`opencode_records`, `claude_records`, `agy_r
 Workflowy connections read the single declared endpoint from `scripts/workflowy_endpoint.py`
 (`~/.config/opencode/opencode.json`).
 
-Observation only: this script never sends a message to any session.
+Ordinary inspection does not message the observed sessions; its output is not completion or acceptance.
+Enabled NOW account/question work delegates to oc_view_summary, so the full command is not universally
+read-only. --no-summary disables account generation and display while retaining selected observation.
 """
 from __future__ import annotations
 

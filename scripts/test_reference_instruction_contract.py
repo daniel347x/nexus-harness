@@ -1178,3 +1178,18 @@ def test_find_result_hints_do_not_certify_a_historical_fork_as_a_live_reader():
         "this row supplies no current ask recipient",
     ):
         assert current in text
+
+
+def test_view_module_docs_distinguish_inspection_from_enabled_generation():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_view.py").read_text(encoding="utf-8")
+    text = " ".join(ast.get_docstring(ast.parse(source)).split())
+    assert "Observation only: this script never sends a message" not in text
+    for current in (
+        "Ordinary inspection does not message the observed sessions",
+        "not completion or acceptance",
+        "Enabled NOW account/question work delegates to oc_view_summary",
+        "--no-summary", "generation and display",
+    ):
+        assert current in text
