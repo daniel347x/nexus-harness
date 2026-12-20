@@ -1,4 +1,4 @@
-"""Read-only allocator telemetry over declared v7 usage.sqlite ledger facts.
+"""Read-only allocator telemetry over declared usage.sqlite ledger facts on schema v8.
 
 Public readers take a read-only SQLite connection and an inclusive/exclusive UTC
 window. They never migrate, write, create private tables, consult ambient caches
@@ -426,7 +426,7 @@ def _fit_evidence(fits):
 #   id=allocator-telemetry@seat_rates,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Read-only recency-weighted fleet seat rates over recorded v7 calls and quota fits; requested cells without history report label="not known" and value=None with zero donor-role, list-price, or cache synthesis.,
+#   comment=Read-only recency-weighted fleet seat rates over recorded ledger calls and quota fits; requested cells without history report label="not known" and value=None with zero donor-role, list-price, or cache synthesis.,
 # ]
 def seat_rates(db, since, until, *, cells=()):
     """Fleet rates with a seven-day half-life and no minimum-sample gate.
@@ -456,7 +456,7 @@ def seat_rates(db, since, until, *, cells=()):
 #   id=allocator-telemetry@role_blocks,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Read-only inventory of raw recorded (seat_role, row_code) session and call counts directly from declared v7 sessions and session_rows with absent values labelled "not recorded" and zero Meta or schema-fallback inference.,
+#   comment=Read-only inventory of raw recorded (seat_role, row_code) session and call counts directly from declared ledger sessions and session_rows with absent values labelled "not recorded" and zero Meta or schema-fallback inference.,
 # ]
 def role_blocks(db, since, until):
     """Inventory every recorded (seat_role, row_code) pair and its window call/session counts."""
@@ -491,7 +491,7 @@ def role_blocks(db, since, until):
 #   id=allocator-telemetry@seat_speed,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Read-only leg wall clocks, generated tokens, timing coverage, and matched dated-UTC-hour seat speed pairs directly from recorded v7 calls; missing timing stays explicit as not known.,
+#   comment=Read-only leg wall clocks, generated tokens, timing coverage, and matched dated-UTC-hour seat speed pairs directly from recorded ledger calls; missing timing stays explicit as not known.,
 # ]
 def seat_speed(db, since, until):
     """One session is one leg; seat changes split its observations, not its count.
@@ -761,7 +761,7 @@ def _program_multipliers(
 #   id=allocator-telemetry@program_daily_costs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Read-only UTC daily program spend in native units and API dollars with recorded Conductor share directly from v7 usage.sqlite; incomplete prices stay explicit as not known.,
+#   comment=Read-only UTC daily program spend in native units and API dollars with recorded Conductor share directly from usage.sqlite; incomplete prices stay explicit as not known.,
 # ]
 def program_daily_costs(db, since, until):
     """Actual recorded program spend per UTC day and pool; no post-rewrite cut on historical costs."""
@@ -899,7 +899,7 @@ def _command(args):
         if since >= until:
             raise ValueError("--since must precede --until")
         path = Path(args.db).expanduser().resolve()
-        # Never usage_db_store.connect: it migrates schema and writes pragmas.
+        # This reader opens an explicit mode=ro snapshot; migration belongs to usage_db migrate.
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")

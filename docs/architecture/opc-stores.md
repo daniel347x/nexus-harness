@@ -17,7 +17,7 @@ flowchart LR
     end
 
     subgraph ANALYTICS["Derived Read-Only Analytics & Search Stores"]
-        UDB[("usage.sqlite (v7)<br/>sole writer: oc_usage_db.py<br/>usage-db-{build,sample,backup}.{service,timer} (J2)<br/>order-closed fold + refusals + login obs + meter_builds")]
+        UDB[("usage.sqlite (v8)<br/>sole writer: oc_usage_db.py<br/>usage-db-{build,sample,backup}.{service,timer} (J2)<br/>order-closed fold + refusals + login obs + meter_builds")]
         MDB[("index.sqlite3 + vectors/ + claims.sqlite3<br/>sole writer: oc_mem.py<br/>L1–L5 search & hourly claims")]
         WFS[("workflowy-size/status.json + nights/<br/>sole writer: oc_wfsize.py<br/>30-night retention")]
     end

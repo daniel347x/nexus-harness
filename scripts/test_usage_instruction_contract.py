@@ -311,3 +311,65 @@ def test_usage_guide_query_names_the_supplied_sql_commit():
     assert "can write the ledger" in paragraph
     assert "not a SELECT-only reader" in paragraph
     assert "not permission to read the managed store directly" in paragraph
+
+
+def test_allocator_diagram_current_usage_labels_match_declared_schema():
+    store = ast.parse((SCRIPTS / "usage_db_store.py").read_text())
+    version = next(
+        node.value.value for node in store.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "SCHEMA_VERSION" for target in node.targets)
+    )
+    guide = (ROOT / "docs/architecture/opc-allocator.md").read_text()
+    assert f"allocator_telemetry.py (v{version} usage.sqlite" in guide
+    assert f"reads v{version} `usage.sqlite`" in guide
+
+
+def test_stores_diagram_current_usage_label_matches_declared_schema():
+    store = ast.parse((SCRIPTS / "usage_db_store.py").read_text())
+    version = next(
+        node.value.value for node in store.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "SCHEMA_VERSION" for target in node.targets)
+    )
+    guide = (ROOT / "docs/architecture/opc-stores.md").read_text()
+    database = guide.split('UDB[("', 1)[1].split('")]', 1)[0]
+    assert f"usage.sqlite (v{version})" in database
+
+
+def test_allocator_telemetry_docs_name_current_ledger_facts():
+    source = (SCRIPTS / "allocator_telemetry.py").read_text()
+    tree = ast.parse(source)
+    assert "schema v8" in ast.get_docstring(tree)
+    for name in ("seat_rates", "role_blocks", "seat_speed", "program_daily_costs"):
+        owner = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+        prefix = "\n".join(source.splitlines()[owner.lineno - 8:owner.lineno - 1])
+        assert "v7" not in prefix, name
+        assert "Read-only" in prefix, name
+
+
+def test_allocator_telemetry_snapshot_comment_keeps_migration_separate():
+    source = (SCRIPTS / "allocator_telemetry.py").read_text()
+    tree = ast.parse(source)
+    owner = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_command")
+    body = ast.get_source_segment(source, owner)
+    assert "it migrates schema" not in body
+    assert "mode=ro" in body
+    assert "usage_db migrate" in body
+
+
+def test_allocator_diagram_telemetry_synopsis_names_required_figure():
+    guide = (ROOT / "docs/architecture/opc-allocator.md").read_text()
+    paragraph = guide.split("- **Read-only telemetry", 1)[1].split("\n", 1)[0]
+    assert "`oc.sh allocator telemetry FIGURE`" in paragraph
+    assert "required" in paragraph
+    tree = ast.parse((SCRIPTS / "allocator_telemetry.py").read_text())
+    owner = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "add_verb")
+    choices = next(
+        keyword.value.elts for node in ast.walk(owner)
+        if isinstance(node, ast.Call)
+        and any(isinstance(arg, ast.Constant) and arg.value == "figure" for arg in node.args)
+        for keyword in node.keywords if keyword.arg == "choices"
+    )
+    for choice in choices:
+        assert f"`{choice.value}`" in paragraph
