@@ -439,7 +439,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02 + AOSNVP R1 + TDTYRZ R2B) making zero engine/host calls: loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed) resolving sender targets via state_messages.resolve_sender_notice_target for atomic keyed session-closed:<mid>:<target> notices (excluding warm/self/active covered: rings across carry_of), emits snapshot-prechecked and tx-revalidated program-blocked:<mid>:<holder_token>:<target> notices via inspect_recipient and resolve_sender_notice_target on open holder_closed/no_holder programs when holder closed at/after accept or sender is closed/non-session (leaving original program mail strictly waiting), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units inspecting returncode with independent per-item transactions so any raise or launch refusal suppresses WATCHDOG=1. Step 2 returns waiting rows session_closed when the target row is closed through sessions.row_is_closed (flag or everyday park; never idle).,
+    #   comment=Single-job Mail loop with zero engine/host calls: loads the declared provider catalog, leaves claims passing when I-9 is alive or not known, resets dead unmarked claims to waiting or returned/sealed, and settles dead marked Claude or reply-less Neon claims to not known with a notice. In-loop _settle_neon uses recorded replied_at (including error replies) to CAS passed with passed_at, next per-target passed_seq and holder-change carry; dead marked OpenCode claims launch oc-settle only with halt.lock absent. Step 2 returns superseded or session-closed waiting rows via sessions.row_is_closed (flag or everyday park, never idle), resolves sender targets for keyed session-closed notices, and snapshot-prechecks then transactionally revalidates program-blocked notices while leaving program mail waiting. Due-row selection uses read-only X11 and halt.lock/X21; pass, recovery and settlement unit launches check returncode, and per-item transaction or launch failures suppress WATCHDOG=1.,
     # ]
     def step(
         self,
@@ -453,7 +453,12 @@ class Mail:
         catalog: Mapping[str, Any] | None = None,
         oc_sh: Path | str | None = None,
     ) -> dict[str, Any]:
-        """Run one bounded single-job loop pass reading only SQLite rows, `/proc` (I-9), and `halt.lock`."""
+        """Run one Mail loop pass without engine or host calls.
+
+        Settle dead unmarked claims, uncertain marked claims and reply-backed Neon claims
+        in owner transactions; Neon settlement assigns the sequence and holder-change carry.
+        Launch OpenCode settlers and due delivery units under the existing halt gates.
+        """
         ts = float(self.clock()) if now is None else float(now)
         launcher = _default_launch_unit if launch_unit is None else launch_unit
         oc_sh_path = default_oc_sh() if oc_sh is None else Path(oc_sh)

@@ -1526,8 +1526,8 @@ field = "passed_at"
 plane = "managed"
 table = "messages"
 column = "passed_at"
-owner_script = "pass process; OpenCode settler"
-moment = "in transaction recording state = passed"
+owner_script = "engine.msg.worker.pass_one; engine.msg.worker.settle_one (OpenCode); engine.msg.store.Mail.step._settle_neon (Neon)"
+moment = "in the witness-CAS transaction recording state = passed: pass outcome time, OpenCode settlement time, or Mail.step pass timestamp for a dead marked Neon claim with recorded replied_at"
 
 [[fields]]
 block = "engine.state.messages"
@@ -1535,8 +1535,8 @@ field = "passed_seq"
 plane = "managed"
 table = "messages"
 column = "passed_seq"
-owner_script = "pass process; OpenCode settler"
-moment = "in transaction recording state = passed (max + 1 per target session)"
+owner_script = "engine.msg.worker.pass_one; engine.msg.worker.settle_one (OpenCode); engine.msg.store.Mail.step._settle_neon (Neon)"
+moment = "in the witness-CAS transaction recording state = passed, including reply-backed dead marked Neon settlement: max(passed_seq) + 1 for the original passed_to session; holder-change carry is handled in that same transaction"
 
 [[fields]]
 block = "engine.state.messages"
