@@ -1163,3 +1163,18 @@ def test_now_reference_names_three_source_statuses_and_visible_core_errors():
         "core read failure", "error envelope", "not a certified empty inventory",
     ):
         assert current in text
+
+
+def test_find_result_hints_do_not_certify_a_historical_fork_as_a_live_reader():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_view_find.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    function = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "match_lines")
+    text = ast.get_source_segment(source, function)
+    assert "the fork still holds its context" not in text
+    for current in (
+        "--file QUESTION_FILE", "recorded fork id, not proof of a live reader",
+        "this row supplies no current ask recipient",
+    ):
+        assert current in text
