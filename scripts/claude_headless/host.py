@@ -1228,10 +1228,10 @@ class NativeSession:
     #   id=claude-headless@NativeSession._project_frame,
     #   slice_labels=opc-claude-host-sessions,opc-claude-seats,
     #   kind=ast,
-    #   comment=Sole Claude frame projector for resident output and ended nonresident spools: isolate sidechains, commit primary context and model clears with the exact frame end under R32-1, attach that byte offset to every rejected wire event, and resolve live controls or one-shot results without a second state reader.,
+    #   comment=Project resident or ended-spool Claude frames under R32-1: isolate sidechains, commit primary usage and model clears with exact frame ends, and copy result modelUsage.contextWindow only for a single model entry as recorded engine size, never a profile cap. Preserve rejected-wire offsets and live control/one-shot results.,
     # ]
     def _project_frame(self, event: Mapping[str, Any], text: str, end_offset: int) -> None:
-        """Project a parsed frame's effects and exact byte end through the single R32-1 writer."""
+        """Project frame effects through R32-1, keeping reported contextWindow distinct from policy caps."""
         typ = event.get("type")
         is_sidechain = event.get("parent_tool_use_id") is not None or event.get("isSidechain") is True
 
@@ -3526,10 +3526,10 @@ class Host:
     #   id=opc@Host.drain_and_exit,
     #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
     #   kind=ast,
-    #   comment=Wait without time bound for every started Claude and Neon stdin frame to enter its kernel pipe (or its peer to exit) and for every running Neon hook thread, active hook handoff, and conflict stop to finish, close the listener, and record mark_drained on the operation that is stopping this host (stopping_operation_for; its own start operation only as a fallback) naming strictly non-closing live streams whose framing this host knew.,
+    #   comment=Warm-host handoff, not generation stop: await started Claude/Neon stdin frames and Neon hook threads, handoffs and conflict stops without deadline, close the listener, then mark_drained on stopping_operation_for's whole-witness match (own start operation only as fallback). Record only known non-closing live input streams, leave native children running and exit the host main; do not write session drained_generation.,
     # ]
     async def drain_and_exit(self, *, exit_process: bool = True) -> dict[str, Any]:
-        """Finish every started frame and Neon hook thread with NO time bound, then call mark_drained."""
+        """Drain frames and Neon hook work without deadline, record warm input permission, then exit only the host."""
         def owners() -> list[Any]:
             return [*self.sessions.values(), *self.antigravity.sessions.values()]
 

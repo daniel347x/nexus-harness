@@ -76,7 +76,7 @@ def _check_room(answer: Any, verb: str) -> dict[str, Any]:
 
 
 def _guard_context_view(session: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Project G7 context fill strictly via oc_claude.evaluate_context_guard (zero local threshold math)."""
+    """Project G7's effective fill; past means evaluator state refuse, with no local threshold math."""
     if not isinstance(session, Mapping):
         return {"used": None, "land_by": None, "past": False, "state": "not_known", "text": "room not known"}
     ev = oc_claude.evaluate_context_guard(session)
@@ -274,7 +274,7 @@ def read_program(room: Any, handle: str) -> dict[str, Any]:
 #   id=oc-engage@conductor_card,
 #   slice_labels=opc-engage,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Project a program's Conductor strictly from Room.recipient_disposition(delivery='steer') and oc_claude.evaluate_context_guard: checks holder_closed/no_holder/program_sealed/holder_process_gone/process_not_known FIRST so a closed OpenCode Conductor with shows='idle' never reads live=True.,
+#   comment=Project the Conductor from Room.recipient_disposition and evaluate_context_guard: check closed, absent, sealed, gone or unknown holders before live reads; context past comes from the evaluator's refuse state and closes context-full ask/offer choices, not from another threshold comparison.,
 # ]
 def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
     prog = look.get("program") or {}
@@ -351,7 +351,7 @@ def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
 #   id=oc-engage@workers_of,
 #   slice_labels=opc-engage,opc-addressing,
 #   kind=ast,
-#   comment=Project non-lead open sessions from Room newest-first using oc_claude.evaluate_context_guard: idle, background and mid-turn recipients are askable within their recorded context line, using native next-pause delivery.,
+#   comment=Project non-lead open sessions newest-first from Room; idle, background and mid-turn recipients lose askable only when the shared G7 view is past, meaning evaluator state refuse. Use its effective window and composed lines, not recorded-size display math; delivery remains at the next native pause.,
 # ]
 def workers_of(look: Mapping[str, Any], *, limit: int | None = WORKERS_SHOWN) -> tuple[list[dict[str, Any]], int]:
     prog = look.get("program") or {}

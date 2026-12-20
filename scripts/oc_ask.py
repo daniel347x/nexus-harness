@@ -100,7 +100,7 @@ def _valid_fraction(value: Any) -> float | None:
 #   id=opc@ask_context_reading,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Single G7 context reading shared by oc_ask and oc_steer: evaluates Room.session(S) context facts (live_context on OpenCode with native live_context.window denominator; stored columns on Claude/Neon with min(window, profile.window)) read-only through oc_claude.evaluate_context_guard and strict exact-ids config/context_profiles.json with D4-23 (e) role-aware launch-target precedence and zero match regexes, fallback rows, or code defaults; returns structured not_known reason whenever any fill or profile line is missing.,
+#   comment=Build the ask/steer context reading: the Room-session path projects evaluate_context_guard state, effective window and composed lines; the explicit report path validates used/window/lines and returns no state. The downstream context_guard still makes its own refusal comparison.,
 # ]
 def context_reading(
     *,
@@ -110,7 +110,7 @@ def context_reading(
     session: Mapping[str, Any] | None = None,
     profiles_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Return a G7 reading from explicit report facts or first-class Room.session facts.
+    """Return report facts without a verdict, or project the Room session's G7 reading.
 
     Reuses `oc_claude.evaluate_context_guard` read-only over `Room.session` and strict exact-ids
     `config/context_profiles.json` with zero `match` regexes, zero `fallback: true`, and zero code defaults.
@@ -196,7 +196,7 @@ def _direct_context_reading(
 #   id=oc_ask@context_guard,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Single G7 context guard called by both oc_ask and oc_steer: refuses context_past_land_by (exit 4, naming fill, context_at, and line) unless force (--force-context), warns once at or past handoff, and when any required fact or profile line is not known sends anyway and prints explicitly what was not known.,
+#   comment=Ask/steer refusal adapter: honor not_known, otherwise recompute used/window and independently refuse at land_by with context_past_land_by exit 4 unless --force-context; do not consume the evaluator's refuse state. Warn on crossed lines and print missing facts while sending unknown readings.,
 # ]
 def context_guard(
     sid: str,
@@ -205,7 +205,7 @@ def context_guard(
     force: bool = False,
     out: Callable[[str], Any] = print,
 ) -> None:
-    """Enforce the G7 context guard; a not-known reading never refuses and prints what was not known."""
+    """Allow not_known; otherwise compare fractions, not the evaluator's refusal state."""
     if reading is None:
         out(f"context: {sid} reading is not known (sending anyway)")
         return

@@ -480,7 +480,7 @@ def _read_drained_streams_ro(root: str | os.PathLike[str], operation_id: str) ->
 #   id=opc@mark_drained,
 #   slice_labels=opc-host-core,opc-host-store,
 #   kind=ast,
-#   comment=Record exiting host drain completion on its own restart_operations row matched by operation_id and whole old_host witness in one plain inline host.sqlite3 transaction in restart_record.py taking no restart.lock; populates restart_drained_streams only for streams whose framing this host knew, and logs both a SQLite error and a row that does not match, leaving old_host_drained=0.,
+#   comment=Write warm-host drain evidence to the stopping restart_operations row matched by operation id and whole old-host witness, without taking restart.lock. In one inline host.sqlite3 transaction, set old_host_drained and record the supplied known input streams in restart_drained_streams; mismatch or SQLite error leaves drain unproved. This is not a session drained_generation receipt.,
 # ]
 def mark_drained(
     host_store: Store,

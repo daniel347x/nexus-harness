@@ -410,11 +410,11 @@ def antigravity_agents(*, path: Path | None = None,
 #   id=agent-catalog@native_quick_workers_projection,
 #   slice_labels=opc-agents-prompts,opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Project every Antigravity agent into the exact eight-key native quick-worker shape the registry and allocator read, preserving the bare gemini-4-neon model id and pointing doctrine_source at the composer-owned QUICK_WORKER_DIR/AGENTS.md outside home.,
+#   comment=Project Antigravity agents into the eight-key native quick-worker shape with bare model ids and managed doctrine_source; copy the validated catalog context_reference as carried data, not a tool or guard denominator, with no production consumer of that projected key.,
 # ]
 def native_quick_workers_projection(*, path: Path | None = None,
                                     models_path: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Project the Antigravity agents into the native quick-worker registry shape."""
+    """Project native agent declarations, including a carried but unused context_reference copy."""
     models = model_catalog.antigravity_models(path=models_path)
     projection: dict[str, dict[str, Any]] = {}
     for spec in _load_state(path, models_path).agents.values():

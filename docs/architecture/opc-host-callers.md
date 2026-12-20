@@ -1,7 +1,7 @@
 # Host callers, engine readers, and telemetry surfaces
 
 **Beacon tags:** `opc-host-callers`, `opc-seat-lifecycle`, `opc-engine`, `opc-manager`, `opc-pane`.
-**Related diagrams:** [host core](opc-host-core.md) (`opc-host-core`), [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`), [Manager](opc-manager.md) (`opc-manager`), [App surface](opc-app-surface.md) (`opc-app-surface`).
+**Related diagrams:** [host core](opc-host-core.md) (`opc-host-core`), [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`), [Manager](opc-manager.md) (`opc-manager`), [App surface](opc-app-surface.md) (`opc-app-surface`), [context module](opc-context-module.md) (bound context read, recorded sizes and send-time G7).
 **Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_{seat,steer,ask,tripwire,login_watch,session_recover,seal,telemetry,vitals}.py`, `scripts/agy_context_mcp.py`, `scripts/claude_headless/{agy_hooks,metrics}.py`, `transcription-pane/{server,claude_live,claude_launch,pane_telemetry,pane_sampler}.py`, `transcription-pane/static/m.js`; includes Wave 29/30 K2e, H6, and Unit 4 Chain 1 chunks 2–3). Seams `pending final changed-dependency check`: `Unit 4 Chain 1 chunk 1 [ap:A8I9P0]`, `B1 C3`, `account-switch [ap:UC8EUD]`, and `retained seams [ap:OG7C7M]`. The `oc_login_watch.py` and `server.py` `/api/usage` entries in §1 and §2 were re-checked against the current source at `97c972d16`.
 
 Every caller separates **state reads** (always `engine.sqlite3` through `Room`, `I-4`) from **engine actuation** (Claude/Neon Unix IPC via `claude_headless/client.py`, or OpenCode HTTP via `oc_client.py`). No caller uses host RAM, Workflowy notes, or process scans as a substitute for `Room`.
@@ -26,7 +26,8 @@ flowchart LR
     end
 
     subgraph AGY["Neon Context & Hook Callers"]
-        AGYM["agy_context_mcp.py (bound native context_status MCP)<br/>claude_headless/agy_hooks.py"]
+        AGYM["agy_context_mcp.py (bound native context_status MCP)<br/>shared claude_context_mcp tool_result -> bound_call<br/>I-3 check_caller + Room.session(live=False)"]
+        AGYH["claude_headless/agy_hooks.py<br/>native hook callback bridge"]
     end
 
     subgraph AUTH["Authoritative Targets"]
@@ -43,8 +44,15 @@ flowchart LR
     SRV --> CLIVE & CLAUNCH
     SRV -- "GET /api/usage: one oc.sh usage --json child per request" --> USAGE
     CLIVE & CLAUNCH --> ROOM & CHOST
-    AGYM --> CHOST
+    AGYM --> ROOM
+    AGYH --> CHOST
 ```
+
+The bound context tool returns recorded context columns through one read-only
+Room snapshot, not a host context RPC and not a G7 evaluation. The native hook
+bridge remains a separate host caller. Their context ownership and the
+recorded-versus-effective denominators are drawn in the
+[context module](opc-context-module.md).
 
 ## 2. Caller authority matrix (`2a578068a`)
 
@@ -57,3 +65,4 @@ flowchart LR
 | `oc_session_recover.py` | `Room` (`recovery_work`) | `Host.resume(recovery=True)` / `antigravity(resume)` | `SO_PEERPIDFD` `job:oc-session-recover` |
 | `claude_live.py` / `server.py` | `app_room_hub.open_room()` per request; `GET /api/usage` instead spawns one `oc.sh usage --json [--account]` child per request, whose `Room.login_selection` and provider reads run in that child | `PaneHostClient` / `PaneManagerClient` (`send`, `interrupt`, `effort`, `launch`, `close`) | `app:oc-manager-app` + verified Dan door (`is_dan_door`) |
 | `oc_usage.py` (`oc.sh usage`) | `Room.login_selection` through a short `Store.reader()` | None; per enrolled Claude login `claude auth status --json` and the bound provider read (shared 60 s memo), plus ChatGPT and registered providers | None (read-only CLI) |
+| `agy_context_mcp.py` / `claude_context_mcp.py` | Shared `bound_call`: `Room.session(live=False)` in the same read snapshot as caller verification | None; no host socket or profile evaluation | Bound startup identity, generation and private binding verified by `sessions.check_caller` |

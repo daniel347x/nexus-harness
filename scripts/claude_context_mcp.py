@@ -74,10 +74,10 @@ def context_binding_from_env(environ=None, *, engine='claude'):
 #   id=opc@bound_context_call,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Verify the startup identity with sessions.check_caller and read Room.session in one read-only snapshot; return only recorded context/model/role facts with honest nulls and close each owned Room handle, with no host connection, wait, retry or context cache.,
+#   comment=Verify startup identity and read Room.session(live=False) in one read-only snapshot; return recorded engine size, tokens, time, model and role with availability state, not a G7 verdict or profile target. Close owned Room handles; no host connection, retry or context cache.,
 # ]
 def bound_call(bound_env, *, room=None):
-    """Read the attested session's stored context, with identity and facts from the same snapshot."""
+    """Read attested recorded context in one snapshot; state describes availability, not G7."""
     session_id = identity.session_identity(bound_env)
     owned = room is None
     active = Room.open() if owned else room
@@ -182,10 +182,10 @@ def tool_definitions():
 #   id=opc@tool_result,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the no-argument Room-backed tool result as matching text and structuredContent; preserve Room failures and I-3 refusals as structured MCP errors without exposing the private binding.,
+#   comment=Serialize bound_call's recorded-only payload into matching JSON text and structuredContent for the no-argument native tool; add no profile denominator or advisory lines. Preserve Room failures and I-3 refusals as MCP errors without exposing the private binding.,
 # ]
 def tool_result(params, bound_env, *, room=None):
-    """Return (result, error): exactly one side is set for one tools/call."""
+    """Return matching recorded-only JSON or an MCP error; add no context policy evaluation."""
     if not isinstance(params, dict):
         return None, (-32602, 'tools/call params must be an object')
     unexpected = sorted(key for key in params if key not in _CALL_KEYS)

@@ -18,7 +18,7 @@ INIT = "/init.scope"
 #   id=oc-memory-cap@escape_host,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,
 #   kind=ast,
-#   comment=At the exec boundary of host/daemon launchers, moves the current PID out of /engine-room-tools.slice back into /init.scope via sudo -n tee /sys/fs/cgroup/init.scope/cgroup.procs; fails closed on any cgroup or migration error by writing escape_failed to stderr and exiting non-zero without executing the host inside the tools slice.,
+#   comment=At a wrapped host/daemon exec boundary, re-read the current cgroup and move this PID to /init.scope through sudo -n tee only when inside engine-room-tools.slice or a descendant. Every other cgroup, including a Neon scope, is unchanged. A cgroup-read or migration error prints escape_failed and exits before host exec.,
 # ]
 def escape_host(parent: str = TOOLS_PARENT) -> None:
     try:
@@ -36,7 +36,7 @@ def escape_host(parent: str = TOOLS_PARENT) -> None:
 #   id=oc-memory-cap@host_argv,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Checks whether the current process sits inside /engine-room-tools.slice (propagating OSError loudly on unreadable cgroup) and wraps argv through memory_cap_host.py so the child escapes to /init.scope before exec.,
+#   comment=Wrap argv through memory_cap_host.py only when this caller is in engine-room-tools.slice or a descendant, so the child rechecks and escapes before exec. Otherwise return argv unchanged: setsid and environment cleaning do not move a host out of a Neon scope. Unreadable cgroup raises OSError.,
 # ]
 def host_argv(args: list[str]) -> list[str]:
     origin = cgroup()

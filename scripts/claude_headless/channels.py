@@ -374,7 +374,7 @@ class Process:
 #   id=opc-channels@spawn,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=FIFO-only channel preparation and child spawn capturing whole I-9 process witness via capture_witness; raises SetupError on channel setup failure with zero pipe-lane fallback, marks positive pre-exec before_process_ran=True strictly on SetupError or subprocess.Popen failure when spawner is None (distinct from post-spawn capture_witness errors), and supports an optional scoped spawner callable.,
+#   comment=Prepare FIFO stdin and append-only output files, then capture the whole I-9 child witness. Default Popen uses setsid but inherits the host cgroup; an explicit scoped spawner may return the child and attested run_scope. SetupError or default Popen failure proves before_process_ran=True, unlike post-spawn witness errors; no pipe-lane fallback.,
 # ]
 def spawn(
     argv: list[str],
@@ -387,7 +387,7 @@ def spawn(
     proc: Path = PROC,
     boot_id_path: Path = BOOT_ID_PATH,
 ) -> Process:
-    """Prepare private FIFO/append channels, spawn child with close_fds=True, and capture whole I-9 witness."""
+    """Prepare FIFO/append channels and capture the child witness; only an explicit spawner changes cgroup placement."""
     run_path = Path(run_dir)
     fds: list[int] = []
     try:
