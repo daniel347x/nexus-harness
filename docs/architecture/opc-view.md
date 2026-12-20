@@ -1,48 +1,48 @@
-# Program and session View: `Room`, pure engine decoders (`B1 L1`), `workflowy_endpoint`, Boom (`O3`), and `9h` UI
+# Program and session View: Room facts, native decoders and read-only App Boom
 
-**Beacon tags:** `opc-view`, `opc-pane`.
-**Related diagrams:** [Boom](opc-boom.md) (`opc-boom`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [Manager App surface](opc-app-surface.md) (`opc-app-surface`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/workflowy_endpoint.py`, `scripts/oc_view.py`, `scripts/oc_view_sources.py`, `scripts/oc_view_find.py`, `scripts/oc_boom.py`, `scripts/engine/prog/boom.py` v3, `scripts/{opencode,claude,agy}_records.py`, `transcription-pane/claude_glance.py`, `transcription-pane/static/{glimpse,boom,boom-question}.js`; `9b`/`9c`, `O3` Boom, `9h` App View UI, and `B1 L1` `claude_records.read_tail_records` applied).
+**Beacon tags:** `opc-view`, `opc-pane`; related Boom slice: `opc-boom`.
+**Related diagrams:** [Boom execution](opc-boom.md), [addressing](opc-addressing.md), [data map](opc-data-map.md), [runtime source](opc-runtime-code.md).
+**Source pin:** joined commit `0520073103ad3464fdd3d97b7fc4e65d357eadbc`, tree `8a9c3c5b659388e12025edd551822c4b92baf9c0`.
+**Status:** Source-checked private-branch After. Observation, optional generation, test results, acceptance and live activation are distinct. V4 publication and resident uptake remain Manager-controlled.
 
-`oc.sh view` ("one boom") is strictly **observation-only**: it never mutates state or sends messages. All program, seat, report, and session metadata across OpenCode, Claude Code, and Antigravity (Neon) comes strictly from `Room` (`engine.sqlite3`, `I-4`); conversation bodies come strictly from each engine's pure native decoder (including byte-bounded `claude_records.read_tail_records` wired to `claude_glance.py` in `B1 L1`); and Workflowy connections read the single declared endpoint in `scripts/workflowy_endpoint.py` (`~/.config/opencode/opencode.json`), with zero local `_mcp_url` fallback.
-
-## 1. `oc_view` read-only data flow, `workflowy_endpoint`, search index, Boom (`O3`), and `9h` App View
+## Observation and optional generation are separate paths
 
 ```mermaid
 flowchart TB
-    subgraph CLI["Read-Only CLI Surface · scripts/oc_view*.py (Observation Only)"]
-        VIEW["scripts/oc_view.py<br/>oc.sh view [ap:P] | --find QUESTION | --wait | --running --json<br/>(never sends a message · zero local _mcp_url fallback · oc_running_accounts A6)"]
-        FIND["scripts/oc_view_find.py<br/>oc.sh view --find QUESTION<br/>room_programs · room_fork_results · history_programs ·<br/>merged_index -> names zero, one, or a few programs"]
-        SRC["scripts/oc_view_sources.py<br/>stage_entries · policy_entries · consolidate ·<br/>decision_references · session_lines · curated_decisions"]
-    end
-
-    subgraph AUTH["First-Class Read Authorities (Zero Side Caches)"]
-        ROOM["Room (I-4, scripts/engine/room.py · 135 public methods)<br/>Room.program · Room.program_kind · Room.programs<br/>Room.seat · Room.reports · Room.open_sessions<br/>Room.sessions_born · Room.session · Room.session_by_prefix<br/>Room.fork_reports · Room.boom / boom_run / await_boom_runs"]
-        WFEP["scripts/workflowy_endpoint.py (U9-P1 / U9-P8)<br/>single declared Workflowy endpoint &amp; pointer reader<br/>mcp_url · token · endpoint · broker_url · state_dir<br/>reads ~/.config/opencode/opencode.json &amp; config/workflowy_pointers.toml (fail-closed WorkflowyEndpointError)"]
-        DEC["Pure Engine Decoders (read-only, zero state)<br/>scripts/opencode_records.py · scripts/claude_records.py (+ read_tail_records, B1 L1)<br/>scripts/agy_records.py -> transcription-pane/claude_glance.py"]
-        HIST["archive.sqlite3 (read-only reduced History)<br/>history_programs / read_history for --find"]
-    end
-
-    subgraph WAIT["Kept Await & Boom Coupling (O3 & 9h Landed)"]
-        BWAIT["Kept: oc.sh view ... --wait<br/>awaits Boom run TERMINAL_STATES (ready | failed | cancelled)<br/>via post-COMMIT boom.wake & Room.await_boom_runs (O3 · prog.boom v3)"]
-        APP["Manager App desktop & /m View pane (9h landed)<br/>transcription-pane/static/{glimpse,boom,boom-question}.js<br/>NEXUS View render controller + refresh observer"]
-    end
-
-    VIEW --> ROOM
-    VIEW --> WFEP
-    VIEW --> DEC
-    VIEW --> SRC
-    VIEW --> FIND
+    USER["CLI view / NOW / running / recent<br/>named program and saved answers"] --> VIEW["oc_view / oc_view_now / oc_view_reports<br/>recorded grouping and shared phase vocabulary"]
+    VIEW --> ROOM["Room: one managed-state reader<br/>programs, sessions, holders, reports, cards and Boom<br/>paged items/cursors; actual errors and missing facts"]
+    VIEW --> DEC["Pure native conversation decoders<br/>opencode_records / claude_records / agy_records<br/>whole-round current material; qualified display excerpts"]
+    VIEW --> WF["workflowy_endpoint<br/>one declared endpoint and pointer reader<br/>unmanaged authored records and named modal views"]
+    VIEW --> HIST["Read-only History<br/>trimmed program/fork records, explicitly labelled"]
+    VIEW --> NOSUM["Compact or --no-summary<br/>no account generation"]
+    VIEW --> REQUEST["Enabled verbose standing request<br/>or one managed question"]
+    REQUEST --> BOOM["Existing Boom owner and oc-boom.service<br/>full standing packet/shared writer<br/>or one question answerer; prog.boom v4"]
+    VIEW --> WAIT["--wait / --wait-on<br/>Room.await_boom_runs over boom.wake<br/>ready / failed / cancelled, no seconds deadline"]
+    WAIT --> ROOM
+    BOOM --> ROOM
+    VIEW --> FIND["Fresh finder request<br/>Room/History index and one selected stage<br/>separate from account queue"]
     FIND --> ROOM
     FIND --> HIST
-    SRC --> WFEP
-    VIEW -. "--wait" .-> BWAIT
-    WFEP -. "shared endpoint contract" .-> APP
+    APP["Desktop and /m View sheet<br/>shared boom.js model and rendering"] --> BRIDGE["POST /api/boom / BoomBridge<br/>list / program / questions / answer only"]
+    BRIDGE --> LIST["list: one awaited oc.sh view --json child<br/>usable partial data retained; invalid output is an error"]
+    LIST --> VIEW
+    BRIDGE --> ROOM
+    BRIDGE --> QAS["Cache.questions and one verified content owner<br/>standing body or exact permanent record.answer"]
+    ROOM --> QAS
+    QAS --> TOUCH["Non-standing explicit open: Boom.touch<br/>retained use stamp, not generation"]
+    BRIDGE --> APP
+    APP --> ROOT["Handle link opens a fresh View root<br/>no composer, Send target or conversation change"]
 ```
 
-## 2. Verified invariants (`2a578068a`)
+## Presentation and source qualifications
 
-- **Single Workflowy endpoint & pointer reader (`scripts/workflowy_endpoint.py`):** sole source of `mcp_url`, `token`, `endpoint`, `broker_url`, and `state_dir`; raises `WorkflowyEndpointError` fail-closed when unconfigured (`oc_view._mcp_url` fallback removed — 0 occurrences in `scripts/oc_view.py`).
-- **Room-only state across all 3 engines:** `oc_view.py`, `oc_view_find.py`, and `oc_running_accounts.py` (`A6`) never read retired `meta_*` tables, `host.sqlite3`, or Workflowy `#prog-root` tag scrapes to resolve live programs or sessions.
-- **Byte-bounded Claude glance tail (`B1 L1`):** `scripts/claude_records.py:read_tail_records` serves `transcription-pane/claude_glance.py` without full-transcript scans.
-- **Kept `oc.sh view --wait` (`O3` & `9h` landed):** retained per Dan's ruling (`[ap:J0UN2I]`), awaiting `prog.boom` v3 terminal states over post-COMMIT `boom.wake` via `Room.await_boom_runs`.
+- Managed identity, lifecycle, ownership and completion facts come from Room, not titles, elapsed time, proxy activity or native conversation prose. `oc_view_now.phase_token`/`phase_live` preserve actual phrases: `running` / `prompt open` mean busy, recorded waits remain waits, and absent facts stay not known. A live child does not infer its parent's exact wait state; idle is not accepted completion.
+- Native bodies stay in their existing decoders. Current generation material uses whole rounds; fast display can use labelled head/tail excerpts and omitted counts. The existing bounded Claude glance reader remains a read-only decoder seam, not a second managed-state owner.
+- `oc_view_story` reads program pointers, complete Room tenure pages, authored state/policy references and cut-ledger earlier records. It does not discover an invocation reading set from a root registry or message prose. Available recorded pointers are distinct from a complete current Brief assignment.
+- Compact NOW, running/recent, explicit `--no-summary` and stored-answer reads do not start generation. Enabled verbose requests can enqueue due full builds, so the entire `view` command is not described as universally non-mutating. The finder also starts its one existing investigative seat. Ordinary observation never steers or resumes the viewed program.
+- On NOW, the presence of `--wait SECONDS` enables the Room event wait even for zero; the number is not a deadline. The command rereads after selected runs reach terminal state. Waited text failure/cancellation returns exit 4; exit 2 can represent partial observation or invalid input. JSON preserves its source-qualified envelope. No marker is a completion or waiting authority.
+- The App is read-only for generation. Its list alone uses a CLI child; selected program, question list and exact-answer reads are in process. There is no App ask/rebuild/cast/operation route, question asset or command poller. Read refresh is independent of automatic-build cooldown.
+- The selected-program bridge supplies title and `detail.summary`, not the CLI's full Card/Conductor/Busy/Records projection. Richer browser renderers do not prove that the bridge provides those blocks. Source and publication ages remain separate; failed reads retain last-good slots and their old times, and late responses cannot overwrite a newer selection.
+- Question selection uses the permanent record's `record.answer`, never the current standing body or the latest answer to the same words. Room detaches metadata under its snapshot, then the single Boom verifier reads/checks content off-lock. Exact older records remain readable after heavy run/account reclamation; missing managed metadata remains not known.
+
+The diagrams describe the pinned bytes, not a full-suite pass or physical iPhone certificate. App uptake requires its restart first, then desktop and `/m` reload, with actual running-source ancestry verified. No source commit alone supplies that evidence.

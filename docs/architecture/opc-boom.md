@@ -1,46 +1,56 @@
-# Boom: `oc-boom.service`, `prog.boom` v3, `Boom.claim_run` owner fence, `boom.wake`, and `oc.sh view --wait`
+# Boom: Room reads, full builds, owned service lanes and `prog.boom` v4
 
 **Beacon tag:** `opc-boom`.
-**Related diagrams:** [addressing and identity](opc-addressing.md) (`opc-addressing`), [App View](opc-view.md) (`opc-view`), [Manager App surface](opc-app-surface.md) (`opc-app-surface`), [seat allocator](opc-allocator.md) (`opc-allocator`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_boom.py`, `config/boom.json`, `scripts/engine/prog/boom.py` v3, `scripts/systemd/oc-boom.{service,timer}`, `scripts/engine/app/pairings.py` `is_dan_door`, `scripts/oc_view_sources.py`, `transcription-pane/static/{boom,boom-question}.js`; `O3`, `9h`, Desk D-782 21540 s deadline, and Dan Cut 1 `[ap:CDRNX9]` applied).
+**Related diagrams:** [program/session View](opc-view.md), [Program Core](opc-program-core.md), [data map](opc-data-map.md), [runtime source](opc-runtime-code.md).
+**Source pin:** joined commit `0520073103ad3464fdd3d97b7fc4e65d357eadbc`, tree `8a9c3c5b659388e12025edd551822c4b92baf9c0`.
+**Status:** Source-checked private-branch architecture for U01 revision 4. Tests, independent acceptance and live uptake are separate evidence. V4 stays off main pending explicit Manager go and the coordinated engine/App/host restart.
 
-Boom runs standing-account builds and on-demand research views through `engine.sqlite3` (`prog.boom` v3, floors 3/3, 8 `prog_boom_*` tables), supervised by one `pause`-class systemd system timer (`oc-boom.{service,timer}` with literal `TimeoutStartSec=21540` / `TimeoutStopSec=21540` per Desk D-782 and Dan `[ap:ERSQ0A]`), fenced by `I-9` `NOT NULL` owner witnesses in working states, and awaited by kept `oc.sh view --wait` over post-COMMIT `boom.wake`. Manager App Boom presses (`transcription-pane/static/boom.js`, `boom-question.js`) are admitted strictly through `engine/app/pairings.py:is_dan_door` (`cloudflare_access:<email>` | `paired:<credential_id>`). Cut 1's answer-checking model flag (`[ap:CDRNX9]`) is removed.
-
-## 1. Enqueue, `oc-boom` supervision (`O3`), `claim_run` witness, publish recovery, and `view --wait`
+## Request, execution, content and read ownership
 
 ```mermaid
 flowchart TB
-    subgraph CALLERS["Boom Callers (O3 & 9h Landed)"]
-        CLI["CLI: oc.sh view / oc.sh boom step | reclaim<br/>Boom.enqueue_run (scope: program | socket | --programless)<br/>(Cut 1 answer-check flag removed [ap:CDRNX9])"]
-        APP["Manager App Boom press (9h: boom.js · boom-question.js)<br/>admitted via engine/app/pairings.py is_dan_door:<br/>cloudflare_access:<email> | paired:<credential_id><br/>-> Boom.enqueue_run"]
-        WAIT["Kept: oc.sh view ... --wait<br/>oc_view_run.await_boom_runs -> Room.await_boom_runs<br/>(zero engine.sqlite3/WAL path in caller · zero time.sleep · zero deadline;<br/>exits on TERMINAL_STATES: ready | failed | cancelled)"]
-    end
-
-    subgraph SVC["Systemd Supervision · oc-boom.{service,timer} (O3 · Desk D-782)"]
-        TIMER["oc-boom.timer -> oc-boom.service (job:oc-boom, pause-class, I-13 acts 1, 2, 7)<br/>ConditionPathExists=!/var/lib/oc-tripwire/halt.lock · KillMode=control-group<br/>TimeoutStartSec=21540 / TimeoutStopSec=21540 (D-782, Dan [ap:ERSQ0A])<br/>ExecStart=oc.sh boom step · ExecStopPost=oc.sh engine stopped<br/>Boom.drive_step (config/boom.json boom_detail_retention_s=86400 +<br/>I-9 waiter/blob retention + inline reclaim_step)"]
-        CHILD["Awaited non-detached worker child: oc.sh view_run --run <id><br/>2-form CAS Boom.claim_run under its OWN PID I-9 witness (U9L-1)<br/>execute_claimed_run -> publish_claimed_run"]
-        PUBREC["--publish-only / recover_publish (U9M-2)<br/>dead-owner publishing -> failed/owner_died keeping publication_state='pending'<br/>so recover_publish repeats and converges"]
-    end
-
-    subgraph STORE["engine.sqlite3 (prog.boom v3 · 8 tables) + Room (I-4) + boom.wake"]
-        TBL[("prog_boom_{accounts,aliases,meta,operations,programs,reclaim,runs,waiters}<br/>v3 floors 3/3 · working-states-only owner_witness NOT NULL CHECK<br/>(terminal null-owner cohorts preserved, U9M-1)<br/>ZERO no_chinese column -> reads Room.program(P).exclusions")]
-        WAKE["0-byte <store_dir>/boom.wake<br/>touched STRICTLY AFTER Store.write('prog') commits into TERMINAL_STATES<br/>raises non-swallowed BoomWakeSignalError on OSError (U9K-1)"]
-        ROOM["Room.boom · Room.boom_run · Room.boom_runs · Room.boom_answer<br/>Room.await_boom_runs · Room.program(P).exclusions (-> choose_seat)"]
-    end
-
-    CLI --> TBL
-    APP --> TBL
-    TIMER -->|"spawns & awaits child"| CHILD
-    CHILD -->|"Boom.claim_run (I-9 own PID witness)"| TBL
-    CHILD -. "publish crash recovery" .-> PUBREC --> TBL
-    TBL -->|"post-COMMIT terminal transition"| WAKE
-    WAKE -->|"wakes"| ROOM
-    WAIT -->|"read-only await"| ROOM
-    TBL --> ROOM
+    CLI["CLI observation and managed requests<br/>oc_view / oc_view_now / oc_view_run"] --> ID["Recorded program resolution<br/>Boom aliases first, then Room core identity"]
+    APP["Read-only App: BoomBridge and boom.js<br/>list / program / questions / answer"] --> ROOM["Room managed reads<br/>standing default or exact account key<br/>actual run, operation, owner and retry facts"]
+    CLI --> ROOM
+    ID --> ACCOUNT["Pure own key: canonical program + normalized question<br/>Room account freshness/cooldown<br/>actual active or publication-recovery run"]
+    ACCOUNT --> HIT["Verified compatible hit or real pending run<br/>no native call on a hit"]
+    ACCOUNT --> ENQ["Boom.enqueue_run<br/>registration, account/run and operation in one transaction"]
+    ENQ --> WAKE["Existing boom.wake<br/>post-COMMIT hint, never state"]
+    WAKE --> LOOP["Existing oc-boom.service / Boom.drive_step<br/>one standing lane + one question lane<br/>actual child handles and wait tasks"]
+    LOOP --> ST["Awaited view_run --run child<br/>own I-9 claim witness"]
+    LOOP --> Q["Awaited view_run --run child<br/>own I-9 claim witness"]
+    ST --> PACK["Fresh deterministic standing packet<br/>300K soft target; oldest soft notes only<br/>protected core and whole rounds stay whole"]
+    PACK --> WR["One shared note_writer.write call<br/>explicit default-false job-intent seam"]
+    WR --> NATIVE["Existing dispatcher and native owners<br/>admission, birth, result and close"]
+    Q --> FILES["Whole LF packet + exact packet-toc.md<br/>frame, references, source gaps, saved Q&A locators"]
+    FILES --> ANSWER["One tool-enabled answerer<br/>run_stage_seat + _start_one<br/>carried choice, real catalog and actual prepared inputs"]
+    ANSWER --> NATIVE
+    WR --> DRAFT["Retained generation/account/coverage draft"]
+    ANSWER --> DRAFT
+    DRAFT --> PUB["publish_claimed_run<br/>fsync immutable body and exact per-run question<br/>owner-fenced Boom.publish_account"]
+    PUB --> SQL[("engine.sqlite3<br/>prog.boom v4, floors 4/4<br/>8 retained prog_boom tables")]
+    PUB --> CONTENT["Immutable body blobs and permanent questions<br/>saved node relations and checksums retained"]
+    SQL --> ROOM
+    ROOM --> VERIFY["One Boom.verify_and_load_answer<br/>content read off-snapshot<br/>exact run/record identity, including pruned heavy rows"]
+    CONTENT --> VERIFY
+    VERIFY --> APP
+    VERIFY --> CLI
+    LOOP --> RECON["Repeated I-9 reconciliation<br/>gone only: fenced owner failure<br/>retained generation: publication only"]
+    RECON --> LOOP
+    RECON --> PUB
+    LOOP --> MAINT["Existing bounded detail/run/waiter retention<br/>idle sweep and confined reclaim<br/>one-minute opportunity while a child remains live"]
+    FIND["Retained finder: fresh Room/History index<br/>separate run, actual managed caller"] --> ANSWER
 ```
 
-## 2. Locked invariants and retired machinery (`O3`, `[ap:CDRNX9]`)
+## Source seams and invariants
 
-- **Child-owned claim witness (`U9L-1`) & synchronous `oc-boom.service` (`O3`):** `oc.sh boom step` runs `Boom(store).drive_step` synchronously (reconciling I-9 dead owners, spawning and awaiting each `oc.sh view_run --run <id>` child with nothing detached, pruning detail rows past `config/boom.json` `boom_detail_retention_s` = `86400`, pruning I-9 waiters/blobs, and running `reclaim_step` inline); `oc.sh boom reclaim` invokes `Boom.reclaim_step` directly.
-- **Protected-program exclusions:** Boom carries no `no_chinese` column or flag; every gatherer/answerer/finder seat choice reads `Room.program(P).exclusions` and passes `program` through Unit 6 `choose_seat`.
-- **Deleted/retired (`O3`, `[ap:CDRNX9]`):** `engine/prog/boom_migrate.py`, `BoomNotMigrated`, `attach_owner`, `spawn_owner`, `Boom.step`, `Boom._current_boot_id` (replaced by `I-9`), `oc_view_run.wait_runs` polling loop and absent-row-as-`"ready"` coercion, `Room.boom(..., include_questions=...)`, and Cut 1's answer-checking model flag.
+- `oc_view_run.request` reads the exact account through `Room.boom(account_key=...)`; account facts are not reconstructed from historical runs. Actual operation mappings and paged active/recoverable runs keep their recorded identities. Bare-terminal questions fail with existing `no_identity` before enqueue; observation and standing reads remain.
+- `oc_view_story.gather_program` and `_finalize` freshly collect evidence. Only soft working/explanatory history can be omitted, ordered by recorded creation, source order and id. Card, selected SkyView/Brief bodies, FINAL/current PREFIX, reports, decisions, current overlays and whole-round current material remain whole, even above the soft target. Complete invocation Briefs remain explicitly not known rather than inferred.
+- `oc_view_summary.summarize_one` calls the one shared writer. The actual result determines backend/model/account evidence; unconfirmed model remains None. `attested_job_start=True` is explicit service intent, not proof or requester impersonation; existing native admission and the `job:oc-boom` acts decide authority.
+- `oc_view_run._tool_generation` writes the complete packet and its exact TOC, then the existing answerer writes `answer.md` and optional verbatim `unchecked.md`. Size is a context/target preference, not a packet crop. `run_stage_seat` records one attempt; `_start_one` forwards the selected pool/ladder/rung, real provider catalog, explicit exclusions, exact attachment and all actual `prepare_launch_inputs` values into `dispatch_two_tx` once. Normal OpenCode quick preparation supplies the existing quick directory and no explicit system prompt. Finder uses this adapter without borrowing the searched program as its parent.
+- `Boom.drive_step` arms the existing doorbell before queue reads. The in-memory run/form attempt set prevents immediate respawn; child completion is awaited before a lane is released. A return code does not prove durable owner death. Reconciliation uses I-9 `gone` only; `alive` and `not known` hold. A distinct publication-only form can recover retained output without another native generation.
+- The loop runs bounded maintenance while either lane is live. With no owned child, final reconciliation, maintenance and an armed eligible-work read end the oneshot when no unattempted work remains. `oc-boom.{service,timer}`, control-group ownership, tripwire condition and existing `TimeoutStartSec=21540` / `TimeoutStopSec=21540` remain; no detached scheduler or new deadline is introduced.
+- `BoomBridge` has no producer, operation observer, cast chooser or editor. Only its list read starts the existing awaited observation CLI child. Program and exact-answer reads use Room; question history uses `Cache.questions`. An explicit non-standing answer open retains `Boom.touch`, with failed stamps and content errors visible.
+- `BOOM_SCHEMA[3]` performs one FK-safe six-table stage/copy/restore transaction, physically removing dedicated cut columns and obsolete CHECK enumerations. Retained values, aliases, operations, waiter witnesses, indexes, answers and descriptive historical failure labels stay. The step does no filesystem deletion. Permanent Q&A is excluded from confined idle reclamation.
+
+The automatic selector, thread-key preparation, delta/probe/fingerprint planner, gatherer/manifest/trim stages, writer-slot wrapper, synchronous direct request and App initiation assets are deleted, not compatibility routes. JSON generation has no Workflowy marker; non-JSON generation can retain a marker-only receipt. Neither a marker nor a commit establishes completed proof, acceptance or running-source uptake.

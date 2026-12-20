@@ -484,11 +484,11 @@ conversation (`--manager`), labelled with its true sender.
 
 ## The boom
 
-> Contract-based preparation for locked U01 revision 4, `[ap:LGYXOL]`, under `[ap:YZGC0A]`.
-> The committed App input is `82874d9160636ce5caeaae8907b7bd72d769c195`; core integration and final
-> source verification remain owed. The descriptions below are the required target, not proof of a joined
-> implementation or live activation. `prog.boom` v4 stays off main until the Manager's explicit publication go
-> and coordinated engine, App and host restart.
+> Source checked against joined runtime commit `0520073103ad3464fdd3d97b7fc4e65d357eadbc`,
+> tree `8a9c3c5b659388e12025edd551822c4b92baf9c0`, for locked U01 revision 4, `[ap:LGYXOL]`.
+> This is private-branch source delivery, not test acceptance or live activation. `prog.boom` v4 stays off main
+> until the Manager's explicit publication go and coordinated engine, App and host restart.
+> Delivered App input: `82874d9160636ce5caeaae8907b7bd72d769c195`; its source blobs are preserved in the join.
 > Historical source qualification remains `d2/part2 @ c0d11e6e1` (`O3` and Cut 1); that pin does not verify
 > the revision 4 target below.
 
@@ -612,14 +612,15 @@ EOF
 endings become LF, trailing newlines go); whitespace-only is the standing
 account. Case, internal spaces and Unicode separators are preserved. The key is the existing SHA-256 of
 compact UTF-8 JSON `[canonical program key, effective question or null]`, with no thread, tools, model or size
-discriminator. Model/effort/policy remain compatibility properties, not key fields. `--wait SECONDS` observes
-any actual pending replacement. A compatible exact-account answer within its hour returns unchanged;
+discriminator. Model/effort/policy remain compatibility properties, not key fields. A compatible exact-account answer within its hour returns unchanged;
 past it a due request queues a full build, not a source-difference check.
-If the receipt is still pending, it shows the known view and exits 2 (0 for proven Manager text) with one
-`--wait-on RUN` line: run it again (`oc.sh view --wait-on RUN --wait 540`; a Manager, `--wait 3000` in the
-background), never resending the question. A Manager's own foreground wait stops at 30 s (`oc_view_now.manager_call`
-finds its call in its Claude transcript or OpenCode history; any other caller waits as asked), and its line says to
-wait again in the background. A waiting call creates no Workflowy marker. A Manager's **fork boom** is optional: the same call from a fork, its
+On the NOW route, a nonnegative `--wait SECONDS` enables Room's event wait; it is not a deadline of that
+many seconds, and `--wait 0` also enables it. Selected pending runs are awaited until ready, failed or
+cancelled, then the view is read again. There is no automatic 30-second Manager foreground escape.
+Keep waits in the background. For an actual known run, use `oc.sh view --wait-on RUN --wait 3000`
+without a program, new question or `--refresh`; never resend the question to wait.
+Text reports waited failure/cancellation with exit 4. Exit 2 can instead describe a partial observation or
+argument error; it is not a universal pending-answer receipt. A Manager's **fork boom** is optional: the same call from a fork, its
 final LF UTF-8 output appended once, byte-exact (`node.append_note text_file`), to the fork's Result.
 
 **Questions enter under their own key.** A managed question observes only its exact account for retained
@@ -656,8 +657,8 @@ legacy stored provenance remains history, not permission for a new bare-terminal
 names the actual waiting requester and question. The answerer never asks or pauses that requester.
 To copy an answer
 byte for byte, keep it with `--keep-under`, or take its run id (JSON `detail.summary.update.runId`, or `build.runId`
-when `cache.focusMatched`), wait with `oc.sh view --wait-on RUN --no-summary --wait 3000` (a pure wait: 0 ready, 4
-failed, 2 still building), then `oc.sh view --answer RUN --json` (its `answer` field), never `summary.text`, which
+when `cache.focusMatched`), wait with `oc.sh view --wait-on RUN --no-summary --wait 3000` (a pure event wait:
+text exit 4 on failure/cancellation), then `oc.sh view --answer RUN --json` (its verified record/body), never `summary.text`, which
 carries a fallback label or the live messages. Each permanent record identifies its own answer, even after a
 newer answer to the same words or reclamation of its heavy rows. Missing managed metadata stays not known;
 verified historical content does not make a pending run ready.
@@ -767,9 +768,9 @@ history (`questions/`), seat sockets, `🧾 Answer` nodes, or native History.
 The ordinary v4 schema step physically removes only the dedicated cut-state columns and obsolete CHECK
 enumerations, preserving retained values, ids, aliases, operation mappings, waiter witnesses and answer bytes.
 Historical run/failure labels remain descriptive data, not an executable planner. The step performs no
-filesystem deletion. Copy-based preservation proof and final source verification remain required before
+filesystem deletion. Copy-based preservation proof and final technical review remain required before
 publication; never open the live store through candidate migration code to test it. Old v3 residents refuse
-a 4/4 store until the Manager's coordinated restart; this private preparation neither publishes nor migrates it.
+a 4/4 store until the Manager's coordinated restart; this private source delivery neither publishes nor migrates it.
 
 **Every boom seat's lifecycle.** `choose_boom_seat` delegates to the shared `choose_seat` contract:
 `Room.allocator_ladders` supplies the declared `boom_answerers` and finder `helpers` roles,
@@ -856,9 +857,10 @@ not environment-variable aliases or promises of automatic recovery. Current scop
 exclusions and the shared seat-choice owner determine selection; actual native admission still decides
 whether that one start succeeds.
 
-Publication is local through `engine.sqlite3` (`prog_boom_*`) and `boom.wake`. **Neither JSON nor text creates a
-Workflowy marker AP:** callers wait with `oc.sh view --wait-on RUN --wait …` (observing `Room.boom_run` and
-`boom.wake`). A caller closing does not cancel work.
+Publication and readiness are local through `engine.sqlite3` (`prog_boom_*`) and `boom.wake`.
+JSON generation creates no Workflowy marker; a non-JSON generation can create a marker-only receipt socket.
+That marker is not a completion fact or waiting authority. Callers wait through `Room.boom_run` and
+`Room.await_boom_runs` with `oc.sh view --wait-on RUN --wait …`. A caller closing does not cancel work.
 
 **The Manager App is read-only for generation.** `POST /api/boom` retains `list`, `program`, `questions`
 and `answer` at schema version 1. Fetch the latest reads the account and saved selections; it does not build.
