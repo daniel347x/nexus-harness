@@ -103,6 +103,31 @@ flowchart LR
     PARK -. "everyday only, after the park columns change" .-> X22["X22 · everyday park · sole filler F5<br/>deadline_id/base_gone_id retired + Deadlines.after_recipient_close<br/>no History purge-pending; a repeat retires nothing"]
 ```
 
+## 2.1 Lead done-close notice and Room shows order (published pin `55a57f2e6`)
+
+Read on `origin/main` `55a57f2e6`. This is the current split, not a proposed repair. The park writer and X22 above are on this pin; X22 retires the supervision `base-gone:` ring only.
+
+A held lead's `sessions.stop(kind='done')` writes `covered_seq`, `stop_kind='done'`, `stopped_at`, and `stop_note`, then `programs.stance='done'` with `stance_by` that lead, and inserts `stop-done:<program>:<lead>:<passed_seq>` (`kind='notice'`, `to='role:inbox'`). F6 X14 paces that notice to the next `role:inbox` tick (`config/seat_roles.toml`, 300s) because it is not a ring. A closing stop (`--close`, or `--done` with `close_on_done=1`) then parks `everyday` unless quick auto-seal already sealed. The flag stays unset.
+
+`sessions.seat` arms one program-seat ring for a Claude or Neon holder: key `gone:<program seat>:<holder>`, wake `gone:<holder>`, `to='role:inbox'`, body `<holder> (<seat>) process gone`. OpenCode gets no such ring. `programs._seal_attested` returns a waiting ring of that key as `sealed`. Everyday park does not. `messages.evaluate_wake` then finds the still-waiting ring due at once (`rang_on='closed'`) because `sessions.row_is_closed` is true. Rings skip the inbox pace, so inbox receives that ring before `stop-done`. A death with no stop leaves the ring waiting; `evaluate_wake` then fires `rang_on='gone'` from I-9. Idle park does not fire it.
+
+`Room._session_shows` returns `gone` when I-9 process state is `gone`, before `stop_kind`, `parked_reason`, or the close flag. `Room._program_shows` copies that lead `shows` before `programs.stance`. An open full program whose lead done-close has exited therefore shows `gone` on both views while `stance` is `done`.
+
+```mermaid
+flowchart TB
+    DONE["sessions.stop kind=done and closing<br/>full program; quick auto-seal skipped"] --> REC["records stop_kind=done, stopped_at, stop_note, covered_seq"]
+    REC --> STANCE["programs.stance=done, stance_by=lead"]
+    STANCE --> NOTICE["stop-done notice to role:inbox<br/>X14 wake at: next 300s tick"]
+    NOTICE --> PARK["everyday park; flag unset"]
+    PARK --> X22["X22 retires base-gone only"]
+    X22 --> RING["gone:program:P:lead stays waiting"]
+    RING --> EVAL["evaluate_wake: row_is_closed -> rang_on closed, unpaced"]
+    EVAL --> TWO["inbox gets the ring now and stop-done at the tick"]
+    PARK --> SHOWS["Room._session_shows: process gone -> gone"]
+    SHOWS --> PROG["Room._program_shows copies gone before stance"]
+    DIE["process gone, no stop, row not closed"] --> REAL["same ring stays waiting; evaluate_wake rang_on gone; shows stays gone"]
+```
+
 ## 3. Core session facts & honest engine differences (`a5ee68ab0`)
 
 | Fact | Claude Code | Antigravity (Neon) | OpenCode |
