@@ -3400,10 +3400,59 @@ def _format_plan_notice_body(planned_entries, held_entries, *, actor='job:oc-his
 
 
 # @beacon[
+#   id=history-trim@_page_everyday_unclosed,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=The sweep's parked-candidate selection (spec [ap:8A9S5O] rev 14): pages Room.parked_sessions(reason='everyday') to completion and keeps rows whose terminal close flag is still unset. Everyday only; idle-parked rows are never selected (that product question is escalated to the Manager).,
+# ]
+def _page_everyday_unclosed(reading):
+    """Ids of everyday-parked sessions whose close flag is unset, from Room.parked_sessions (bounded keyset)."""
+    found, cursor = [], None
+    while True:
+        page = reading.parked_sessions(reason='everyday', limit=200, cursor=cursor, live=False)
+        if not isinstance(page, dict) or page.get('ok') is not True or not isinstance(page.get('items'), list):
+            raise RuntimeError('Room.parked_sessions refused: ' + history.compact(page))
+        found.extend(row['id'] for row in page['items'] if row['close_requested_at'] is None)
+        if not page['has_more']:
+            return found
+        next_cursor = page['next_cursor']
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+            raise RuntimeError('Room.parked_sessions returned has_more without an advancing next_cursor')
+        cursor = next_cursor
+
+
+# @beacon[
+#   id=history-trim@_close_everyday_target,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=Explicit oc.sh history purge's terminal close (spec [ap:8A9S5O] rev 14): when the rowed target is everyday-parked with its flag unset, calls oc_seat.close_session(..., env=<the same session env>, attested_actor=False) so Core request_close revalidates check_caller in its own write transaction (X6 then inserts the pending purge row). Active and idle rows are left to the existing trim facts; refusals return a held reason, never a flag clear.,
+# ]
+def _close_everyday_target(target, *, store, room, env):
+    """Close an unflagged everyday-parked target as the explicit purge's I-3 session caller; None or a held reason."""
+    ans = room.session(target, live=False)
+    if not isinstance(ans, dict) or ans.get('ok') is not True:
+        if _room_error_code(ans) == 'not_found':
+            return None
+        return 'room_unreadable:' + _room_error_text(ans)
+    row = ans['data']
+    if row['parked_reason'] != 'everyday' or row['close_requested_at'] is not None:
+        return None
+    import oc_backend
+    import oc_seat
+    try:
+        oc_seat.close_session(target, store=store, room=room, env=env, attested_actor=False)
+    except oc_backend.SeatError as error:
+        return f'close_refused:{error.code or "close_refused"}'
+    except RuntimeError as error:
+        return f'engine_stop_failed:{error}'
+    return None
+
+
+# @beacon[
 #   id=history-trim@sweep_purges,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Simplified F2 3-step automatic purge sweep (§3.9.4, skipping foreign:*): attests I-13 job:oc-history-sweep (purge_sweep) or aligned I-3 session caller BEFORE Step 1 recovery and Step 2 deletions (never fabricating a job actor), (1) finishes rowed deleting crash recovery, (2) acts on prior-planned rows checking plan_notice_key ('passed'/'returned'/'waiting') with W_this_run tracking, and (3) evaluates ONLY the planning predicate over pending/withdrawn rows, tracks committed purges.engine for bounded notice display while preserving unclipped result['held'] tuples and stored purges.why, and commits planned + content-keyed Mail.send notice to role:inbox in ONE ('purge','state') BEGIN IMMEDIATE transaction.,
+#   comment=Simplified F2 3-step automatic purge sweep (§3.9.4, skipping foreign:*): attests I-13 job:oc-history-sweep (purge_sweep) or aligned I-3 session caller BEFORE Step 1 recovery and Step 2 deletions (never fabricating a job actor); first, BEFORE the empty-purges return, the attested systemd sweep terminally closes every unflagged everyday-parked row from Room.parked_sessions through oc_seat.close_session(..., attested_actor=True, purge_sweep=True) (everyday only; a session-caller sweep closes none; failures reported per target), then (1) finishes rowed deleting crash recovery, (2) acts on prior-planned rows checking plan_notice_key ('passed'/'returned'/'waiting') with W_this_run tracking, and (3) evaluates ONLY the planning predicate over pending/withdrawn rows, tracks committed purges.engine for bounded notice display while preserving unclipped result['held'] tuples and stored purges.why, and commits planned + content-keyed Mail.send notice to role:inbox in ONE ('purge','state') BEGIN IMMEDIATE transaction.,
 # ]
 def sweep_purges(
     *,
@@ -3433,6 +3482,7 @@ def sweep_purges(
     exports = exports or history.ExportIndex(settings)
     now_iso = _utc_iso(now)
     result = {
+        'parked_closed': [],
         'recovered': [],
         'purged': [],
         'withdrawn': [],
@@ -3467,6 +3517,32 @@ def sweep_purges(
             stack.enter_context(history.history_lock(settings, 'sweep', blocking=eff_blocking))
 
         engine_store, reading = _open_store_and_room(stack, room=room, store=store)
+
+        # ---- Step 0: everyday parked candidates, BEFORE the empty-purges return. Only the attested systemd
+        # sweep holds Core's purge_sweep admission; its terminal close lets X6 insert the pending row that the
+        # steps below plan, announce and delete. Idle-parked rows are never selected.
+        everyday = _page_everyday_unclosed(reading)
+        if everyday:
+            engine_store = _ensure_store(stack, engine_store, room=reading)
+            if caller_id is None:
+                caller_id = history.attest_history_caller(
+                    'oc-history-sweep',
+                    'purge_sweep',
+                    store=engine_store,
+                    room=reading,
+                    env=env,
+                )
+            if caller_id == 'job:oc-history-sweep':
+                import oc_seat
+                for sid in everyday:
+                    try:
+                        oc_seat.close_session(
+                            sid, store=engine_store, room=reading, env=env, attested_actor=True, purge_sweep=True
+                        )
+                        result['parked_closed'].append(sid)
+                    except Exception as error:
+                        result['failures'].append({'target': sid, 'step': 'parked_close', 'reason': str(error)})
+
         initial_active = _page_active_rowed_purges(reading)
         if not initial_active:
             return result
@@ -3721,7 +3797,7 @@ def sweep_purges(
 #   id=history-trim@purge_one,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Explicit single-target purge (--key --apply): attests I-3 caller when required, takes non-blocking history_lock, runs full F2 per-engine checks for rowed targets (bypassing planned/plan_notice_key and fact 4 on null program_kind/lifecycle) or plain delete / live API delete for foreign:* targets.,
+#   comment=Explicit single-target purge (--key --apply): attests I-3 caller when required, takes non-blocking history_lock, on that I-3 arm first closes an unflagged everyday-parked rowed target through _close_everyday_target (oc_seat.close_session, attested_actor=False), runs full F2 per-engine checks for rowed targets (bypassing planned/plan_notice_key and fact 4 on null program_kind/lifecycle) or plain delete / live API delete for foreign:* targets.,
 # ]
 def purge_one(
     target,
@@ -3797,7 +3873,12 @@ def purge_one(
                 )
                 return {'ok': True, **res}
 
-            # Rowed target
+            # Rowed target. The explicit purge's I-3 session caller first closes an unflagged everyday-parked
+            # target (purge still requires the flag); active and idle rows stay with the trim facts below.
+            if require_caller:
+                refusal = _close_everyday_target(norm_target, store=engine_store, room=reading, env=env)
+                if refusal is not None:
+                    return {'ok': False, 'target': norm_target, 'outcome': 'held', 'reason': refusal}
             p_ans = reading.purge(norm_target)
             if not isinstance(p_ans, dict) or p_ans.get('ok') is not True:
                 if _room_error_code(p_ans) == 'not_found':

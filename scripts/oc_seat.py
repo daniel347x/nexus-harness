@@ -5299,7 +5299,7 @@ def cmd_resume(
 #   id=oc-seat@close_session,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=ONE close owner across all three engines: enforces Dan door 1 or 2 when an attested app:* unit closes (dan_door_required), delegates to Core I-8 sessions.request_close (with attested_actor and door) + wait_for_no_passing, and stops the recorded engine (oc_interrupt, host close_session, or host antigravity close) validating structured native stop outcomes (already_absent/orphans_ended) loudly.,
+#   comment=ONE close owner across all three engines: enforces Dan door 1 or 2 when an attested app:* unit closes (dan_door_required), delegates to Core I-8 sessions.request_close (with attested_actor, door and the History sweep's purge_sweep admission of an everyday-parked target) + wait_for_no_passing, and stops the recorded engine (oc_interrupt, host close_session, or host antigravity close) validating structured native stop outcomes (already_absent/orphans_ended) loudly.,
 # ]
 def close_session(
     sid: str,
@@ -5310,8 +5310,12 @@ def close_session(
     env: Mapping[str, Any] | None = None,
     attested_actor: bool = False,
     door: str | None = None,
+    purge_sweep: bool = False,
 ) -> dict[str, Any]:
-    """Close session `sid` through Core I-8 (`request_close`, `wait_for_no_passing`, ONE engine stop)."""
+    """Close session `sid` through Core I-8 (`request_close`, `wait_for_no_passing`, ONE engine stop).
+
+    `purge_sweep=True` is the attested History sweep's terminal close of an everyday-parked row; Core admits it
+    only for `job:oc-history-sweep` and only on the target's stored `parked_reason == 'everyday'`."""
     from engine.app.pairings import is_dan_door
 
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
@@ -5337,6 +5341,7 @@ def close_session(
                     attested_actor=attested_actor,
                     door=door,
                     env=env,
+                    purge_sweep=purge_sweep,
                 )
                 closed_ans = target_room.session(sid, tx=tx, live=False)
         except StateRefused as exc:

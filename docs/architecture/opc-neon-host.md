@@ -40,6 +40,20 @@ flowchart TB
     LAUNCH -. "session/new|fork|resume|load" .-> NATIVE
     NATIVE -. "agy_hooks.py stdin callback" .-> HOOKS
 ```
+Idle park, its drain and its retry on Neon (close spec `[ap:8A9S5O]` rev 14). `sessions.record_process` and `sessions.record_output` are the sole `idle_at` writers; the bound idle-turn reader admits only the exact `no prompt open` answer.
+
+```mermaid
+flowchart LR
+    PARKJOB["oc_park"] -->|"bound idle-turn reader(tx,row,proc_state)"| NT["Room._neon_turn(reader=tx)"]
+    NT -->|"exact no prompt open"| PARK["sessions.park(reason='idle')"]
+    NT -->|"prompt open / not known / passing or not-known message / non-alive"| REFUSE["refuse park"]
+    PARK --> STOP["existing host stop"] --> EXIT["Native.exited"] --> DRAIN["record_drained only"]
+    PARKED["Room.parked_sessions(reason='idle')"] -->|"g alive or undrained"| RETRY["existing attested stop retry"] --> STOP
+    SEND["explicit resume / idle wake"] --> NEXT["sessions.next_generation<br/>same-tx sessions.unpark + cap gates + advance"]
+    PROCESS["sessions.record_process"] --> IDLEAT["idle_at"]
+    OUTPUT["sessions.record_output"] --> IDLEAT
+```
+
 
 An ACP `session/prompt` sent during a running turn natively steers that turn at its next model step. Mail's stored `delivery` chooses this supported path or an explicit queue hold; native queue priority is not fabricated. An older waiting queue does not block a later steer. Passing writes remain serialized, uncertain deliveries remain held, and the first-input gate remains in force.
 

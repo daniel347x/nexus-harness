@@ -68,14 +68,14 @@ flowchart LR
     subgraph CORE["engine.sqlite3 (state v11 + supervision v1) &amp; Single Evaluators"]
         MSG[("messages (36 cols · 12 core indexes incl. idx_messages_to_state_id &amp; idx_messages_sender_id)<br/>state: waiting -> passing -> passed | returned | not known<br/>delivery: steer | queue · stored reply_to exposed on answers &amp; CLI rows")]
         SUP[("session_supervision<br/>deadline_n · deadline_id · base_gone_id<br/>auto_resume_on_mail · last_checkin_at")]
-        SESS[("sessions (52 columns incl. app_act and stop_note; Room = 51 non-secret)<br/>sessions.stop CAS: coverage, kind, timestamp and current stop_note<br/>open: close_requested_at IS NULL · existing indexes unchanged")]
+        SESS[("sessions · state v12: parked_reason/parked_generation/parked_at/idle_at; active, logical-open, parked; sessions.row_is_closed<br/>sessions.stop CAS: coverage, kind, timestamp and current stop_note; its own close is an everyday park")]
         EVAL["engine/msg/worker.py (ONE evaluator + formatter)<br/>inspect_recipient + format_delivery_disposition<br/>claim snapshot reads current last-stop note for covered rings only<br/>stored reply_to on answers and carried answers preserved"]
         ROOM["Room (I-4 · engine/room.py)<br/>Room.recipient_disposition -> inspect_recipient + scheduled_period_s + advisories<br/>Room._resolve_answer_chain -> active_answer_for / answers_for / ask_obligation (Priority 1-7)"]
     end
 
     subgraph LOOP["Single Delivery Loop &amp; Close"]
         KPR["oc-engine.service (Keeper · F5 startup adoption + Mail.step)<br/>Startup: arm_capture -> Deadlines.adopt_covered_reports (finite root+carry set, current-Mail priority) -> READY=1<br/>Step 2: qualifying session_closed returns -> resolve_sender_notice_target -> session-closed:<mid>:<target>;<br/>open program: waiting &amp; due &amp; holder_closed/no_holder (non-F5 mail + owner-verified current F5 reports -> role:primary)<br/>-> KEEP waiting + snapshot key precheck -> tx-revalidated program-blocked:<mid>:<holder_token>:<target><br/>Step 3: check_claim_predicates -> inspect_recipient (Neon steers overlap passed prompts;<br/>explicit queues hold; passing/not known hold; older queues never strand steers)<br/>F6 X14 schedules inbox/desk independently of native delivery"]
-        CLOSE["Manager close act (O22)<br/>oc.sh seat close S | oc.sh room close S<br/>-> request_close + oc_seat._stop_session_engine"]
+        CLOSE["Manager close act (O22) · everyday park<br/>oc.sh seat close S | oc.sh room close S | App Close | oc_claude.cancel | oc_agy.close<br/>-> oc_seat.park_session -> sessions.park(reason='everyday') -> oc_seat._stop_session_engine<br/>Defect 3: flag set AND process alive -> oc_seat.close_session stop retry (no park write, no flag clear)"]
     end
 
     STEER &amp; ASK &amp; QUICK &amp; RING --> MSG
@@ -85,6 +85,21 @@ flowchart LR
     STOP --> SESS &amp; SUP
     MSG --> KPR --> SESS
     SUP -. "deadline / base-gone surfaced" .-> CLOSE --> SESS
+```
+
+Park, its stop and its retry (close spec `[ap:8A9S5O]` rev 14). Active is `close_requested_at IS NULL AND parked_reason IS NULL`; logical-open adds `parked_reason = 'idle'`; everyday is closed for routing while its flag stays unset until the existing terminal-close path (the History sweep, seal, or an explicit purge) sets it. Purge still requires the flag.
+
+```mermaid
+flowchart LR
+    ACTIVE["Room.active_sessions"] -->|"new idle candidates"| PARKJOB["job:oc-park"]
+    PARKED["Room.parked_sessions(reason='idle')"] -->|"committed g alive or undrained"| PARKJOB
+    PARKJOB -->|"bound idle-turn proof"| PARK["sessions.park (sole park writer)"]
+    PARKJOB -->|"existing attested stop retry; no park rewrite or flag clear"| STOP["oc_seat._stop_session_engine"]
+    EVERYDAY["five everyday doors"] --> PARK --> STOP
+    STOP --> EXIT["Native.exited"] --> DRAIN["record_drained only"]
+    PARK -->|"reason=idle; exact engine idle proof"| MAIL["idle remains logically open and recoverable"]
+    PARK -->|"reason=everyday; retire heads + after_recipient_close"| CLOSED["Mail/routing closed; flag still unset"]
+    PARK -. "everyday only, after the park columns change" .-> X22["X22 · everyday park · sole filler F5<br/>deadline_id/base_gone_id retired + Deadlines.after_recipient_close<br/>no History purge-pending; a repeat retires nothing"]
 ```
 
 ## 3. Core session facts & honest engine differences (`a5ee68ab0`)

@@ -667,6 +667,12 @@ def _send_notice(key: str, body: str, *, store_handle=None, env=None, send_notic
             owned.close()
 
 
+# @beacon[
+#   id=memory-claims@_close_claims_session,
+#   slice_labels=opc-memory,opc-trim,
+#   kind=ast,
+#   comment=The one-hour claim-writer timeout's terminal close (spec [ap:8A9S5O] rev 14): calls oc_seat.close_session(..., attested_actor=True) directly as job:oc-mem-claims (its listed close act; never the everyday park) and adapts close_session's dict result; a SeatError refusal keeps its code and a failed engine stop is engine_stop_failed, so a timed-out OpenCode run keeps its terminal close, drain and pruning route.,
+# ]
 def _close_claims_session(
     session_id: str,
     *,
@@ -676,16 +682,15 @@ def _close_claims_session(
     env=None,
     close_session=None,
 ) -> dict:
-    """Invoke the ONE close act (`oc_seat.cmd_close`) as attested `job:oc-mem-claims`."""
+    """Invoke the ONE terminal close owner (`oc_seat.close_session`) as attested `job:oc-mem-claims`."""
     if close_session is not None:
         return close_session(session_id)
-    import argparse
     import oc_backend
     import oc_seat
 
     try:
-        rc = oc_seat.cmd_close(
-            argparse.Namespace(sid=session_id),
+        res = oc_seat.close_session(
+            session_id,
             store=store_handle,
             room=room,
             host=host,
@@ -694,7 +699,14 @@ def _close_claims_session(
         )
     except oc_backend.SeatError as exc:
         return {"ok": False, "code": exc.code or "close_refused", "message": str(exc)}
-    return {"ok": rc == 0, "session": session_id, "exit_code": rc}
+    except RuntimeError as exc:  # the close request is durable; the engine stop failed loudly
+        return {"ok": False, "code": "engine_stop_failed", "message": str(exc)}
+    return {
+        "ok": True,
+        "session": res["session"],
+        "changed": res["changed"],
+        "close_requested_at": res["close_requested_at"],
+    }
 
 
 def _window(since, previous, now) -> tuple[int, int]:
@@ -788,7 +800,7 @@ def _summary(data) -> str:
 #   id=memory-claims@_start_run,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Start one unattended claim-writer run under run.lock with existing bounded predecessor, hourly and one-hour cutoff rules, finished-window and inventory owners. Its M1 uses auto-armed Room rings and explicit non-closing waiting stops for helpers, never a retired shell wait; preserve synchronous U2-P5 birth, keyed notices and monotone run writeback.,
+#   comment=Start one unattended claim-writer run under run.lock with existing bounded predecessor, hourly and one-hour cutoff rules, finished-window and inventory owners; an OpenCode predecessor is closed under Room.session_is_closed (flag or everyday park; idle stays open) and the timeout closes through _close_claims_session. Its M1 uses auto-armed Room rings and explicit non-closing waiting stops for helpers, never a retired shell wait; preserve synchronous U2-P5 birth, keyed notices and monotone run writeback.,
 # ]
 def _start_run(
     args,
@@ -870,7 +882,6 @@ def _start_run(
             sdata = sess_ans["data"]
             engine = sdata.get("engine")
             proc = sdata.get("process")
-            close_req = sdata.get("close_requested_at")
             age = now - _instant(prev["started_at"])
             minutes = int(age.total_seconds() // 60)
 
@@ -943,10 +954,13 @@ def _start_run(
                           f"Claim writer {prev_sid} ({prev_run}) is timed_out and still {proc}; holding.")
                     return 0, None
             elif engine == "opencode":
-                # OpenCode uses ONLY core's sole closure fact close_requested_at and started_at;
-                # never stop_kind and never /api/session/active.
+                # OpenCode uses ONLY core close semantics (Room.session_is_closed: the flag, or an everyday park)
+                # and started_at; never stop_kind and never /api/session/active. An idle park is still open.
+                from engine.room import Room
+
+                closed = Room.session_is_closed(sdata)
                 if prev_state == "running":
-                    if close_req is not None:
+                    if closed:
                         claims.update_run(
                             prev_run,
                             state="failed",
@@ -994,19 +1008,19 @@ def _start_run(
                     return 0, None
                 else:
                     # prev_state == 'timed_out' with finished_at_ms IS NULL
-                    if close_req is not None:
+                    if closed:
                         claims.update_run(prev_run, finished_at_ms=now_ms)
                         continue
                     _send_notice(
                         f"claims-held:{prev_run}",
-                        f"Memory claims: timed_out OpenCode run {prev_run} ({prev_sid}) still has "
-                        "close_requested_at NULL; holding without starting a new run.",
+                        f"Memory claims: timed_out OpenCode run {prev_run} ({prev_sid}) is still open "
+                        "(no close request and no everyday park); holding without starting a new run.",
                         store_handle=target_store,
                         env=env,
                         send_notice=send_notice,
                     )
                     _emit(args, {"held": True, "run": prev_run, "session": prev_sid},
-                          f"Claim writer {prev_sid} ({prev_run}) is timed_out without close_requested_at; holding.")
+                          f"Claim writer {prev_sid} ({prev_run}) is timed_out and still open; holding.")
                     return 0, None
             else:
                 _emit(args, {"error": f"unknown_engine: {engine!r}", "run": prev_run, "session": prev_sid},

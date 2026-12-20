@@ -3139,6 +3139,27 @@ class Handler(BaseHTTPRequestHandler):
             rows = room_items(room, "open_sessions", engine="claude")
         return self._json(200, {"schemaVersion": 1, "sessions": rows, "count": len(rows)})
 
+    # @beacon[
+    #   id=opc-pane@Handler._parked_sessions_route,
+    #   slice_labels=opc-pane,opc-app-surface,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=The App's parked view (spec [ap:8A9S5O] rev 14): GET /api/sessions/parked[?reason=idle|everyday][&engine=claude|opencode|antigravity] drains Room.parked_sessions' bounded keyset and marks each row closed by Room.session_is_closed (an everyday park or the flag; idle is open). Read-only; no new turn read; resume and close stay with their own doors.,
+    # ]
+    def _parked_sessions_route(self, query):
+        if self.command != "GET":
+            raise ReaderError(405, "method", "parked sessions are read-only")
+        args = self._query(query)
+        reason, engine = args.get("reason") or None, args.get("engine") or None
+        if reason not in (None, "idle", "everyday"):
+            raise ReaderError(400, "schema", "reason must be idle or everyday")
+        if engine not in (None, "claude", "opencode", "antigravity"):
+            raise ReaderError(400, "schema", "engine must be claude, opencode or antigravity")
+        with request_room(self) as room:
+            rows = room_items(room, "parked_sessions", reason=reason, engine=engine)
+        sessions = [{**row, "closed": Room.session_is_closed(row)} for row in rows]
+        return self._json(200, {"schemaVersion": 1, "reason": reason, "engine": engine,
+                                "sessions": sessions, "count": len(sessions)})
+
     def _neon_sessions_route(self, query):
         if query or self.command != "GET":
             raise ReaderError(400, "schema", "Neon sessions takes GET without a query")
@@ -3854,6 +3875,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/boom": self._boom_route, "/api/tokens": self._tokens_route,
             "/api/backup/status": self._backup_status_route, "/api/native/status": self._native_status_route,
             "/api/neon/sessions": self._neon_sessions_route,
+            "/api/sessions/parked": self._parked_sessions_route,
             "/api/claude/open-sessions": self._claude_open_sessions_route,
             "/api/desk/history": self._desk_history_route, "/api/desk/explain": self._desk_explain_route,
             "/api/program-seal": self._program_seal_route, "/api/view/roots": self._view_roots_route,

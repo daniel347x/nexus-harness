@@ -488,7 +488,7 @@ function roomTargetFromSession(data, sid) {
   const lifecycle = closed ? 'ended' : processGone ? 'sleeping' : meta.state === 'open' ? 'live' : null;
   const canSend = !archived && isMgr && !closed && !processGone;
   const canControl = !archived && isMgr && !closed && backend === 'claude';
-  const canReconnect = !archived && isMgr && !closed && processGone;
+  const canReconnect = !archived && isMgr && meta.close_requested_at == null && processGone;
   return {
     schemaVersion: 1,
     backend,
@@ -515,12 +515,22 @@ function roomTargetFromSession(data, sid) {
     model: typeof meta.model === 'string' && meta.model ? meta.model : null,
     requestedModel: typeof meta.requested_model === 'string' && meta.requested_model ? meta.requested_model : null,
     closeRequestedAt: meta.close_requested_at ?? null,
+    parkedReason: meta.parked_reason ?? null,
+    closedResumable: meta.parked_reason === 'everyday' && meta.close_requested_at == null,
+    park: parkBadge(meta.parked_reason, meta.close_requested_at),
     gone: false,
     archived,
     copy: archived ? 'historical' : 'live',
     bindingRef: null,
     capabilities: { nativeInput: canSend, controls: canControl, reconnect: canReconnect },
   };
+}
+// The stored park reason as a badge (spec [ap:8A9S5O] rev 14): idle is still open (sleeping, its process freed);
+// everyday is closed for routing yet resumable while its terminal close flag is unset. Never inferred.
+function parkBadge(reason, closeRequestedAt) {
+  if (reason === 'idle') return 'idle · parked';
+  if (reason === 'everyday') return closeRequestedAt == null ? 'closed · parked, resumable' : 'closed';
+  return null;
 }
 function roomOpenCodeTargetFromSession(data, sid) {
   const fail = reason => { throw new Error('OpenCode Manager target validation failed: ' + reason + '; reselect'); };
@@ -1323,6 +1333,7 @@ function renderRoomState() {
     parts.push('Room: ' + (r.id || 'not recorded') + ' · ' + (r.runtime || 'engine not recorded') + ' · ' + (r.state || 'state not recorded') +
       ' · process ' + (r.process || 'not recorded') + ' · turn ' + (r.turn || 'not recorded') +
       (r.generation != null ? ' · generation ' + r.generation : '') +
+      (parkBadge(r.parked_reason, r.close_requested_at) ? ' · ' + parkBadge(r.parked_reason, r.close_requested_at) : '') +
       (r.close_requested_at != null ? ' · close requested' : ''));
   }
   if (state.roomSessionError) parts.push('Room session read failed: ' + state.roomSessionError);
@@ -3958,8 +3969,33 @@ function wire() {
     wireNeonLoginChip();
   }
   let sessionCountRequest = 0;
+  async function readParkedSessions(request) {  // the App's parked view: GET /api/sessions/parked (Room.parked_sessions)
+    const summary = $('parked-session-summary'), list = $('parked-session-list');
+    if (!summary || !list) return;
+    summary.textContent = 'Checking parked sessions…';
+    list.replaceChildren();
+    try {
+      const response = await fetch('/api/sessions/parked', {cache: 'no-store'});
+      const reading = await response.json();
+      if (request !== sessionCountRequest) return;
+      if (!response.ok || reading.schemaVersion !== 1 || !Array.isArray(reading.sessions) || reading.sessions.length !== reading.count)
+        throw Error(reading.error || 'The parked reading was not complete');
+      const idle = reading.sessions.filter(row => row.parked_reason === 'idle').length;
+      summary.textContent = `${reading.count} parked sessions (${idle} idle, ${reading.count - idle} everyday)`;
+      for (const row of reading.sessions) {
+        const item = document.createElement('li');
+        item.textContent = (row.program ? row.program + ' · ' : '') + (row.label || row.id) + ' · ' + row.id + ' · ' + row.engine +
+          ' · ' + parkBadge(row.parked_reason, row.close_requested_at) + (row.process ? ' · process ' + row.process : '');
+        list.append(item);
+      }
+    } catch (error) {
+      if (request !== sessionCountRequest) return;
+      summary.textContent = 'Parked sessions unavailable: ' + (error.message || 'the read did not finish');
+    }
+  }
   if ($('neon-open-check')) $('neon-open-check').onclick = () => {
     const request = ++sessionCountRequest;
+    void readParkedSessions(request);
     return Promise.all([
       ['Neon', 'neon', '/api/neon/sessions'], ['Claude', 'claude', '/api/claude/open-sessions'],
     ].map(async ([backend, id, url]) => {
