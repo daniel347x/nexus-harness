@@ -411,7 +411,7 @@ def test_usage_store_v8_adds_parked_settled_generation_and_migrates_a_v7_ledger(
 # ---------------------------------------------------------------- seal
 
 
-def test_seal_finish_accepts_absent_and_orphans_on_parked_drained_rows_and_fails_not_known(monkeypatch):
+def test_seal_finish_accepts_absent_and_orphans_on_parked_drained_rows_and_warns_not_known(monkeypatch):
     replies = {
         "ses_c": {"status": "already_absent"},
         "ses_n": {"status": "orphans_ended", "pids": [11]},
@@ -443,10 +443,14 @@ def test_seal_finish_accepts_absent_and_orphans_on_parked_drained_rows_and_fails
     warnings = asyncio.run(oc_seal.finish(answer, program="[ap:PROG01]", caller="ses_none", wf=_NoWorkflowy(),
                                           store=object(), room=_Room()))
     assert all("engine stop" not in w for w in warnings)
-    with pytest.raises(RuntimeError, match="process_not_known"):
-        asyncio.run(oc_seal.finish({"closed": [("ses_x", 1)], "returned": [], "tenures_ended": []},
-                                   program="[ap:PROG01]", caller="ses_none", wf=_NoWorkflowy(),
-                                   store=object(), room=_Room()))
+    warnings = asyncio.run(oc_seal.finish({"closed": [("ses_x", 1)], "returned": [], "tenures_ended": []},
+                                        program="[ap:PROG01]", caller="ses_none", wf=_NoWorkflowy(),
+                                        store=object(), room=_Room()))
+    stop_warnings = [warning for warning in warnings if "engine stop" in warning]
+    assert len(stop_warnings) == 1
+    assert all(part in stop_warnings[0] for part in (
+        "ses_x", "process_not_known", "run_scope_unreadable", "pids=[]", "detail='not known'",
+    ))
 
 
 class _NoWorkflowy:

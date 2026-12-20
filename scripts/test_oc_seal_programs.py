@@ -412,10 +412,11 @@ def test_finish_stops_only_the_cohort_own_last(tmp_path: Path) -> None:
         store.close()
 
 
-@pytest.mark.parametrize("failure", ["native", "transport", "row"])
+@pytest.mark.parametrize("failure", ["native", "transport", "row", "state"])
 def test_finish_not_known_still_writes(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     """Failed receipts do not skip later cohort stops, account, Board, star, or caller stop."""
-    import oc_seat
+    import oc_backend
+    from engine.state import StateRefused
 
     events: list[str] = []
     board_note = f"## Board\n- {PROG} Seal Target\n- [ap:OTH002] Other"
@@ -427,15 +428,28 @@ def test_finish_not_known_still_writes(monkeypatch: pytest.MonkeyPatch, failure:
                 return {"ok": False, "code": "store_read_error", "message": "fixture row is unreadable"}
             return {"ok": True, "data": {"engine": "claude"}}
 
-    def stop(engine: str, sid: str, generation: int | None) -> None:
-        events.append(f"stop:{sid}")
-        if sid in ("cc-worker", "cc-caller"):
-            if failure == "transport":
-                raise RuntimeError("fixture host transport failed")
-            raise oc_seat.EngineStopFailed(
-                "fixture native stop failed", status="not_known", code="proc_entries_unreadable",
-                pids=[], detail="unreadable candidate remains",
-            )
+    class Host:
+        def call(self, method: str, *, session_id: str, generation: int | None) -> dict[str, Any]:
+            assert method == "close_session"
+            assert generation == (2 if session_id == "cc-caller" else 1)
+            events.append(f"stop:{session_id}")
+            if session_id in ("cc-worker", "cc-caller"):
+                if failure == "transport":
+                    raise oc_backend.SeatError("fixture host transport failed", lost=True)
+                return {
+                    "status": "not_known", "code": "proc_entries_unreadable",
+                    "pids": [], "detail": "unreadable candidate remains",
+                }
+            return {"status": "already_absent"}
+
+    def connect(*, require_seats: bool, wait: bool) -> Host:
+        assert require_seats is False and wait is True
+        return Host()
+
+    def wait_for_no_passing(store: Any, *, session: str) -> None:
+        events.append(f"wait:{session}")
+        if session in ("cc-worker", "cc-caller"):
+            raise StateRefused("store_read_error", "fixture stop preflight failed")
 
     def capture(params: dict[str, Any]) -> dict[str, Any]:
         events.append("capture")
@@ -457,7 +471,9 @@ def test_finish_not_known_still_writes(monkeypatch: pytest.MonkeyPatch, failure:
                 set_at=100.0, cleared_at=200.0, version=2,
             )
 
-    monkeypatch.setattr(oc_seat, "_stop_session_engine", stop)
+    monkeypatch.setattr(oc_backend, "connect", connect)
+    if failure == "state":
+        monkeypatch.setattr(oc_seal.sessions, "wait_for_no_passing", wait_for_no_passing)
     room = StopRoom(program_row={"id": PROG, "title": "Seal Target", "stance": "done"})
     wf = _FakeWorkflowy({
         ("anchor", "point.capture"): capture,
@@ -471,13 +487,20 @@ def test_finish_not_known_still_writes(monkeypatch: pytest.MonkeyPatch, failure:
             "closed": [("cc-caller", 2), ("cc-worker", 1), ("cc-next", 1)],
         },
         program=PROG, caller="cc-caller", room=room, wf=wf,
+        store=object() if failure == "state" else None,
         board=BOARD, clear_star=True, mark_store=Marks(), landed_writes=writes,
     ))
-    assert events == [
-        "read:cc-worker", *([] if failure == "row" else ["stop:cc-worker"]),
-        "read:cc-next", "stop:cc-next", "capture", "board", "star",
-        "read:cc-caller", "stop:cc-caller",
-    ]
+    if failure == "state":
+        assert events == [
+            "wait:cc-worker", "wait:cc-next", "read:cc-next", "stop:cc-next",
+            "capture", "board", "star", "wait:cc-caller",
+        ]
+    else:
+        assert events == [
+            "read:cc-worker", *([] if failure == "row" else ["stop:cc-worker"]),
+            "read:cc-next", "stop:cc-next", "capture", "board", "star",
+            "read:cc-caller", "stop:cc-caller",
+        ]
     assert writes == ["capture", "board", "star"]
     assert board_note == "## Board\n- [ap:OTH002] Other"
     assert len(warnings) == 2
@@ -491,6 +514,27 @@ def test_finish_not_known_still_writes(monkeypatch: pytest.MonkeyPatch, failure:
         assert "fixture row is unreadable" in warnings[0]
     if failure == "transport":
         assert all("fixture host transport failed" in warning for warning in warnings)
+    if failure == "state":
+        assert all("store_read_error" in warning and "fixture stop preflight failed" in warning
+                   for warning in warnings)
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit])
+def test_finish_does_not_swallow_base_exception(error_type: type[BaseException]) -> None:
+    """Process-level exits are not failed stop receipts."""
+    error = error_type("fixture process exit")
+
+    def stop(sid: str, generation: int | None) -> None:
+        raise error
+
+    wf = _FakeWorkflowy()
+    with pytest.raises(error_type) as caught:
+        asyncio.run(oc_seal.finish(
+            {"closed": [("cc-worker", 1)], "returned": [], "tenures_ended": []},
+            program=PROG, caller="cc-caller", wf=wf, engine_stop=stop,
+        ))
+    assert caught.value is error
+    assert wf.calls == []
 
 
 def test_reopen_brings_nothing_back(tmp_path: Path) -> None:
