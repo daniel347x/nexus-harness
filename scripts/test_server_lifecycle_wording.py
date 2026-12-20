@@ -75,4 +75,4 @@ def test_installer_step_does_not_teach_legacy_plugin_copying():
     assert "removes legacy copied companion plugins" in install
     assert "preserves foreign plugins" in install
     assert "agent_catalog.QUICK_WORKER_DIR/AGENTS.md" in install
-    assert "Phase A" in install
+    assert "quick directory is checked for existence and writability before installed mutations" in install
