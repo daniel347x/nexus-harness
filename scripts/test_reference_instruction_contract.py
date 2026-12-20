@@ -1085,3 +1085,18 @@ def test_ask_refusal_docstring_distinguishes_observation_from_a_no_send_receipt(
     assert "does not imply" in text
     assert "observation" in text
     assert "Mail message committed" in text
+
+
+def test_manager_help_counts_its_declared_linux_job_inventory():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_managers.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    inventory = next(
+        node.value for node in module.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "UNIT8_LINUX_UNITS"
+    )
+    count = len(ast.literal_eval(inventory))
+    assert f"the {count} Unit 8 Linux units" in ast.get_docstring(module)
