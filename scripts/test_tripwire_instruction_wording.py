@@ -52,3 +52,52 @@ def test_trip_popup_points_to_recorded_notice_outcome_without_claiming_receipt()
     assert "Manager notice: check the incident record for its outcome." in strings
     assert "The Manager on duty has been told." not in strings
     assert "recorded Manager notice outcome" in ast.get_docstring(function)
+
+
+def test_interrupt_note_does_not_promise_a_future_neon_interrupt():
+    tree = ast.parse((ROOT / "scripts/oc_tripwire.py").read_text(encoding="utf-8"))
+    function = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "interrupt_turns"
+    )
+    strings = {
+        node.value for node in ast.walk(function)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert "Neon interrupt is not available." in strings
+    assert "pending Unit 3 X-7 Neon interrupt verb" not in strings
+    assert "not_available" in strings
+
+
+def test_skipped_interrupt_note_does_not_promise_a_future_neon_interrupt():
+    tree = ast.parse((ROOT / "scripts/oc_tripwire.py").read_text(encoding="utf-8"))
+    watcher = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "Watcher"
+    )
+    function = next(
+        node for node in watcher.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_complete_halt_phases"
+    )
+    strings = {
+        node.value for node in ast.walk(function)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert "Neon interrupt is not available." in strings
+    assert "pending Unit 3 X-7 Neon interrupt verb" not in strings
+    assert "not_available" in strings
+
+
+def test_sentinel_template_names_halt_mode_without_a_machine_wide_instant_promise():
+    tree = ast.parse((ROOT / "scripts/oc_tripwire.py").read_text(encoding="utf-8"))
+    assignment = next(
+        node for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "SENTINEL_TEXT"
+                for target in node.targets)
+    )
+    text = ast.literal_eval(assignment.value)
+    assert "In halt mode, sentinel loss freezes existing command scopes" in text
+    assert "halts every agent on this machine at once" not in text
+    assert text.startswith("OC SENTINEL: DO NOT DELETE, MOVE OR RENAME THIS FILE.\n\n")
+    assert "oc.sh tripwire mode off" in text

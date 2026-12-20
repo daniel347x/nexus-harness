@@ -89,7 +89,7 @@ _MANAGER_HEADER_RE = re.compile(r'(?im)^\s*#\s*manager\s*[:=]\s*(system|user)\b'
 
 SENTINEL_TEXT = (
     'OC SENTINEL: DO NOT DELETE, MOVE OR RENAME THIS FILE.\n\n'
-    'It is a tripwire. Deleting or moving it halts every agent on this machine at once (Dan\'s sentinel tripwire:\n'
+    'It is a tripwire. In halt mode, sentinel loss freezes existing command scopes for recovery (Dan\'s sentinel tripwire:\n'
     'opencode-companion scripts/oc_tripwire.py, docs/tripwire.md). If you are cleaning up this folder, stop: you\n'
     'are about to delete something that matters. To retire a sentinel, first run: oc.sh tripwire mode off\n')
 
@@ -1347,7 +1347,7 @@ def claude_interrupt_all(socket_path: str, reason: str) -> dict[str, Any]:
 #   id=oc-tripwire@interrupt_turns,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Interrupts active Claude turns (one host.interrupt_all call as cfg.uid inside oc-tripwire.service cgroup; zero retry loop), OpenCode active turns (GET /api/session/active + POST /interrupt), and records Neon honestly as not_available pending Unit 3 X-7.,
+#   comment=Interrupts active Claude turns (one host.interrupt_all call as cfg.uid inside oc-tripwire.service cgroup; zero retry loop), OpenCode active turns (GET /api/session/active + POST /interrupt), and records Neon as not_available without a fabricated interrupt.,
 # ]
 def interrupt_turns(
     cfg: Config,
@@ -1362,7 +1362,7 @@ def interrupt_turns(
         'neon': {
             'status': 'not_available',
             'interrupted': [],
-            'note': 'pending Unit 3 X-7 Neon interrupt verb',
+            'note': 'Neon interrupt is not available.',
         },
     }
     try:
@@ -2699,7 +2699,7 @@ class Watcher:
         return candidate
 
     def _complete_halt_phases(self, incident: dict[str, Any], *, startup_recovery: bool = False) -> None:
-        """Execute every unfinished halt phase synchronously in strict durable WAL order."""
+        """Execute every unfinished halt phase synchronously in strict durable WAL order; record Neon as not_available."""
         cfg = self.cfg
         phases = incident.setdefault('phases', {})
         zone = incident.get('zone') or []
@@ -2802,7 +2802,7 @@ class Watcher:
                         'at': now_iso(),
                         'claude': {'status': 'skipped', 'interrupted': [], 'errors': []},
                         'opencode': {'status': 'skipped', 'interrupted': [], 'errors': []},
-                        'neon': {'status': 'not_available', 'interrupted': [], 'note': 'pending Unit 3 X-7 Neon interrupt verb'},
+                        'neon': {'status': 'not_available', 'interrupted': [], 'note': 'Neon interrupt is not available.'},
                     }
                 self.save(incident)
 
