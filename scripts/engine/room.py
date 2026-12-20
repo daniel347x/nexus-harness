@@ -966,6 +966,12 @@ def _read_claude_turn(row: sqlite3.Row, proc_state: str) -> str:
     return "not known"
 
 
+# @beacon[
+#   id=engine.room@_session_shows,
+#   slice_labels=opc-room-api,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=First-match session summary: I-9 process gone returns gone before turn, waiting rings, stop_kind, parked_reason, or the close flag.,
+# ]
 def _session_shows(
     engine: str,
     proc_state: str,
@@ -1028,6 +1034,12 @@ def _session_overlays(
     }
 
 
+# @beacon[
+#   id=engine.room@_program_shows,
+#   slice_labels=opc-room-api,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=First-match program summary: sealed, paused, then no lead; a lead shows of gone, running, waiting, prompt open, not known, or waiting-on is copied before programs.stance, so a done-close whose process has exited shows gone.,
+# ]
 def _program_shows(
     row: sqlite3.Row,
     lead_id: str | None,

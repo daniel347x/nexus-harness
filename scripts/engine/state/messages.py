@@ -1087,7 +1087,7 @@ def _call_read_proc(
 #   id=engine.state.messages@evaluate_wake,
 #   slice_labels=opc-data-map,opc-mail,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M> via covered_target_message_id, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, due_waiting_messages, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, sessions.row_is_closed (flag or everyday park fires closed), holds an idle-parked target (never gone), then I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'.,
+#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M> via covered_target_message_id, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, due_waiting_messages, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, sessions.row_is_closed (flag or everyday park fires closed), holds an idle-parked target (never gone), then I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'. A still-waiting gone:<session> ring, including the program-seat ring a full-program done close leaves armed, is due at once with rang_on closed when the target is flag-closed or everyday-parked; rings are not paced.,
 # ]
 def evaluate_wake(
     tx: Any,
