@@ -14,7 +14,7 @@
     oc.sh export relocate [--to PATH] [--apply] [--allow-dirty-view] [--pause-view | --unpause-view]
                                              crash-safe move of nexus-data to Linux ext4 with read-only E: clone
     oc.sh export timer --install | --on | --off | --status
-                                             the system timer; --install leaves it OFF; --on is Dan's word
+                                             the system timer; --install does not enable or disable; --on is Dan's word
 
 The layout lives in oc_export_layout.py, manifests in oc_export_manifest.py, Git in oc_export_git.py. The export reads
 Room for program ownership/kind/card/marks, export.json Settings.docks for opted-in Docks, the cut ledger for earlier
@@ -1900,9 +1900,10 @@ def timer_state(*, unit_dir: Path | None = None, registry_path: Path | None = No
 #   id=oc-export@timer,
 #   slice_labels=opc-export,opc-runtime-code,
 #   kind=ast,
-#   comment=X-12 export timer installer: validates oc-export.timer via oc_tripwire.check_timer_registry_for_enable before writing, reloading, or enabling, derives system/user manager and default unit dir solely from its registry row, binds canonical stable_entry oc.sh, and preserves off-by-default --install plus --on/--off/--status.,
+#   comment=X-12 export timer installer: validates oc-export.timer via oc_tripwire.check_timer_registry_for_enable before writing, reloading, or enabling, derives system/user manager and default unit dir solely from its registry row, binds canonical stable_entry oc.sh, and installs without enabling or disabling the timer. --on/--off change enablement; --status reads it.,
 # ]
 def timer(action: str, *, unit_dir: Path | None = None, registry_path: Path | None = None) -> int:
+    """Install without enabling or disabling; on/off change enablement, and status reads the actual state."""
     import pwd
     manager = _resolve_timer_manager(registry_path=registry_path)
     target_dir = _timer_unit_dir(manager, unit_dir=unit_dir)
@@ -1930,7 +1931,7 @@ def timer(action: str, *, unit_dir: Path | None = None, registry_path: Path | No
                 registry_path=registry_path,
             )
         _run_systemctl(manager, "daemon-reload")
-        print("installed; the timer is OFF until `oc.sh export timer --on` (Dan's word)")
+        print("installed; no timer enable or disable requested; read the state below (`oc.sh export timer --on` is Dan's word)")
     elif action == "on":
         timer_target = target_dir / timer_unit
         if timer_target.exists():
@@ -2590,7 +2591,7 @@ def main(argv=None) -> int:
     rel.add_argument("--pause-view", action="store_true", help="pause E: read-only view publication")
     rel.add_argument("--unpause-view", action="store_true", help="resume E: read-only view publication")
     rel.add_argument("--json", action="store_true", help="print structured JSON result")
-    tm = sub.add_parser("timer", help="the system timer: --install (off) | --on | --off | --status")
+    tm = sub.add_parser("timer", help="the system timer: --install (does not enable) | --on | --off | --status")
     group = tm.add_mutually_exclusive_group(required=True)
     for flag in ("install", "on", "off", "status"):
         group.add_argument(f"--{flag}", action="store_const", const=flag, dest="action")
