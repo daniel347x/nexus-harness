@@ -27,7 +27,7 @@ flowchart LR
     SA["Start · helper · fork · adopt · optimizer acts (oc_seat.py K2 L1 · oc_optimizer --ladder · oc_html)<br/>_walk_choose_seat_and_start + _merge_pool_read + prefer_quick=True + F3 X1"] -->|"choose_seat (b1) +<br/>background_seat_policy.check_launch"| CS["oc_seat_posture +<br/>background_seat_policy"]
     CS -->|"Room.program · Room.allocator(P) ·<br/>ladders · one-hop parent/source seat & row"| RM
     SA -->|"F3 X1 gate: Neon -> neon_gate.require_open;<br/>OpenCode -> Desk D-368 OpenRouter preflight +<br/>Kimi R17 pool_start_gate (pool_at_limit)"| F3["engine/alloc/fillers.py (A5)<br/>X1 record writes immutable<br/>sessions.{pool,pool_read} only"]
-    CS -->|"A3/A4 stateless live provider reads at act<br/>(oc_usage_api -> oc_usage_{go,ollama,cmdcode,opendesign};<br/>OpenRouter cash closed at C7 [ap:IS1M0D])"| PV["Provider usage endpoints"]
+    CS -->|"A3/A4 stateless live provider reads for R5 pooled groups<br/>(oc_usage_api -> oc_usage_{go,ollama,cmdcode,opendesign});<br/>declared OpenRouter pool identity continues to F3 admission"| PV["Provider usage endpoints"]
     CS -->|"model_entry · call_families · background_work ·<br/>pool_start_gate"| CT["config/allocator-providers.json<br/>scripts/.oc_config.json"]
 
     RO["Read-only Displays & Telemetry (A2 · A6)<br/>oc_posture.py (Room + meters + 6h usage.sqlite)<br/>allocator_telemetry.py (v7 usage.sqlite rates/speed/costs)<br/>oc_running_accounts.py (Room.open_sessions -> pool_map)"] --> RM

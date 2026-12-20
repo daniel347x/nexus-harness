@@ -63,7 +63,7 @@ Each build reads the declared OpenCode catalog once through `load_catalog` and p
 
 API-equivalent prices are analytical proxies, not subscription invoices. Native source charges, plan credits, token counts and provider allowance percentages are distinct units. Do not add them as though they were one balance. Missing per-call prices and unattributed accounts are coverage gaps, not free usage.
 
-Quota samples preserve the provider's use, reset, original observation time and units. Display-only pace uses that current provider answer; a derived historical pace or a stored sample never selects a new seat. Pool selection is the one `choose_seat` contract described in [subscription providers](subscription-providers.md).
+Quota samples preserve the provider's use, reset, original observation time and units. Display-only `usage_db pace` uses the latest stored quota reading per provider/account/window, not a new provider request. Its optional `--aim` sets the display target; missing percentage/reset data leaves pace not known. A stored sample or its display arithmetic never selects a new seat. Pool selection is the one `choose_seat` contract described in [subscription providers](subscription-providers.md).
 
 The report's existing rate and calibration views remain analytical summaries of recorded cohorts. Rates require available clocks; unknown durations do not become zero. Effective output speed counts reasoning once, according to the engine's token schema. Role, program and segment association use Room's recorded facts and message provenance rather than title or command-text guesses.
 

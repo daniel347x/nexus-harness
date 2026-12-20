@@ -223,3 +223,20 @@ def test_posture_replay_heading_and_reference_name_current_room_facts():
     section = guide.split("## Usage database:", 1)[1].split("## Telemetry:", 1)[0]
     assert "`posture --at TIME`" in section
     assert "not a historical Room snapshot" in section
+
+
+def test_usage_guide_distinguishes_stored_window_pace_from_a_new_provider_read():
+    guide = (ROOT / "docs/usage-db.md").read_text()
+    paragraph = guide.split("Quota samples preserve", 1)[1].split("\n\n", 1)[0]
+    assert "latest stored quota reading" in paragraph
+    assert "`--aim`" in paragraph
+    assert "not a new provider request" in paragraph
+    assert "choose_seat" in paragraph
+
+
+def test_allocator_diagram_provider_edge_preserves_declared_cash_pool_identity():
+    guide = (ROOT / "docs/architecture/opc-allocator.md").read_text()
+    edge = guide.split('CS -->|"A3/A4', 1)[1].split('| PV["', 1)[0]
+    assert "declared OpenRouter pool identity" in edge
+    assert "R5 pooled groups" in edge
+    assert "cash closed at C7" not in edge
