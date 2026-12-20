@@ -117,7 +117,12 @@ def test_oc_agy_library_only_zero_seat_turn_and_room_reads() -> None:
         lines: list[str] = []
         data = oc_agy.info(eid, room=room, out=lines.append)
         assert data["id"] == eid
-        assert any("120,000 / 1,048,576" in line for line in lines)
+        assert any(
+            "context: 120,000 / 500,000 (24%)" in line
+            and "supported window 500,000 (Gemini 4 Neon)" in line
+            and "recorded engine size 1,048,576" in line
+            for line in lines
+        )
         assert [r["id"] for r in oc_agy.sessions_on_socket("[ap:SOCK01]", room=room)] == [eid]
     finally:
         store.close()

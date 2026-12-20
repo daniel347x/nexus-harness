@@ -848,7 +848,7 @@ def test_field_rows_name_each_column_once():
             [
                 "own_failure", "mail", "close", "seal", "reopen", "pause", "pairing",
                 "new_manager", "interrupt", "account_default", "account_switch",
-                "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer",
+                "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate",
             ],
         ),
         "oc-opencode-restart.service": ("job:oc-opencode-restart", ["own_failure", "notice", "opencode_restart"]),

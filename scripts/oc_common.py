@@ -660,13 +660,13 @@ CONTEXT_PROFILE_FILE = Path(__file__).resolve().parent.parent / "config" / "cont
 #   id=oc-common@context_profiles,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Reads shared declared context policy from config/context_profiles.json on every call and validates schema context-profiles/1; matching and target rules belong to each reader and a corrupt or missing table never reads as an empty one.,
+#   comment=Read context-profiles/1 afresh for Python helpers and validate each row's optional refuse as absent/null or a number in (0, 1]; context_profile permits exact ids then regex/fallback and profile_target has its own defaults. G7 uses load_strict_context_profile and the plugin uses its cached exact-ids mirror instead; missing, invalid or corrupt JSON raises.,
 # ]
 def context_profiles() -> list[dict]:
-    """Read shared declared policy from config/context_profiles.json; readers apply their own matching and target rules.
+    """Read policy for Python helpers, not G7's strict lookup or the plugin's cached mirror.
 
-    Read on every call, never cached, so an edited file is followed immediately; a missing, corrupt or
-    wrong-schema file raises instead of yielding an empty table.
+    Read on every call, never cached, so an edited file is followed immediately; a missing, corrupt,
+    wrong-schema file or a non-null refuse outside (0, 1] raises instead of yielding an empty table.
     """
     try:
         data = json.loads(CONTEXT_PROFILE_FILE.read_text(encoding="utf-8"))
@@ -679,6 +679,12 @@ def context_profiles() -> list[dict]:
     profiles = data.get("profiles")
     if not isinstance(profiles, list) or not profiles:
         raise RuntimeError(f"{CONTEXT_PROFILE_FILE}: profiles must be a non-empty list")
+    for index, row in enumerate(profiles):
+        if isinstance(row, dict) and "refuse" in row and row["refuse"] is not None:
+            refuse = row["refuse"]
+            if type(refuse) not in (int, float) or not (0 < refuse <= 1):
+                raise RuntimeError(
+                    f"{CONTEXT_PROFILE_FILE}: profiles[{index}].refuse must be null or a number in (0, 1]")
     return profiles
 
 

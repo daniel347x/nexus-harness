@@ -113,6 +113,7 @@ CLASS_A = frozenset((
     "/api/claude/control", "/api/claude/reconnect",
     "/api/claude/account-default", "/api/claude/account-switch",
     "/api/claude/account-renewal",
+    "/api/neon/gate",
     "/api/chatgpt/account-switch", "/api/opencode/model", "/api/desk/explain",
     "/api/boom", "/api/note-writer", "/api/dictation",
     "/api/read-aloud/audio", "/api/read-aloud/cue", "/api/read-aloud/settings",
@@ -2802,6 +2803,30 @@ class Handler(BaseHTTPRequestHandler):
                 raise _seat_error_to_reader(error) from error
         return self._json(200, {"schemaVersion": 1, "status": "close_requested", **result})
 
+    # @beacon[
+    #   id=opc-pane@Handler._neon_gate_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Admits the Dan door for POST /api/neon/gate and calls set_gate with the Room-read CAS version and attested App env; transport only, never writes the row itself or calls status().,
+    # ]
+    def _neon_gate_route(self, query):
+        """Forward one admitted open press to the existing gate writer without a surrounding transaction."""
+        door = self._admit_write("/api/neon/gate")
+        if self.command != "POST":
+            raise ReaderError(405, "method", "the Neon gate act is POST only")
+        args = self._json_args(query)
+        if args != {"action": "open"}:
+            raise StateRefused("invalid_argument", "the Neon gate act requires action open")
+        from engine.neon_gate.store import set_gate
+
+        with request_store(self) as store:
+            current = room_value(Room.over(store).neon_gate())
+            saved = set_gate(
+                store, state="open", expected_version=0 if current is None else current["version"],
+                attested_actor=True, door=door, env=getattr(self.server, "attestation_env", None),
+            )
+        return self._json(200, saved)
+
     def _program_seal_route(self, query):
         if self.command == "GET":
             with request_room(self) as room:
@@ -3917,6 +3942,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._history_route(path, query)
         if path == "/api/launch-manager":
             return self._launch_manager_route(query)
+        if path == "/api/neon/gate":
+            return self._neon_gate_route(query)
         if path.startswith("/api/claude/"):
             return self._claude_route(path, query)
         if path.startswith("/api/opencode/"):

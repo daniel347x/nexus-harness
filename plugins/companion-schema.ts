@@ -230,7 +230,13 @@ export interface ContextProfiles extends Record<string, any> {
   profiles: Array<Record<string, any> & { name: string; match: string }>
 }
 
-/** config/context_profiles.json ("context-profiles/1"): the window and threshold rows context_status reports. */
+// @beacon[
+//   id=opc-context@loadContextProfiles,
+//   slice_labels=opc-basic,opc-proxy-plugins,
+//   kind=ast,
+//   comment=Load bound-root context-profiles/1 through the shared schema cache and validate non-empty object rows with name and match strings and the optional refuse as absent/null or a number in (0, 1]; context-status builds its module-load target mirror from these rows and does not use their window field as its denominator.,
+// ]
+/** Load declared profile rows; the advisory plugin's mirror selects targets, not profile windows. */
 export function loadContextProfiles(): ContextProfiles {
   return loadSchema<ContextProfiles>("context_profiles.json", "context-profiles/1", "schema", (d, p) => {
     if (!Array.isArray(d.profiles) || !d.profiles.length) {
@@ -242,6 +248,12 @@ export function loadContextProfiles(): ContextProfiles {
       }
       requireString(row, "name", `${p}:profiles[${index}]`)
       requireString(row, "match", `${p}:profiles[${index}]`)
+      const refuse = row.refuse
+      if (refuse !== undefined && refuse !== null) {
+        if (typeof refuse !== "number" || !Number.isFinite(refuse) || !(refuse > 0 && refuse <= 1)) {
+          throw new CompanionSchemaError(`${p}: profiles[${index}].refuse must be null or a number in (0, 1]`)
+        }
+      }
     }
   })
 }

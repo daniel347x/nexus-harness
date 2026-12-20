@@ -32,9 +32,6 @@ _READ_ALOUD_DEFAULT_KEYS = (
     "voice_id", "voice_name", "model_id", "voice_settings", "chunk_chars", "playback_rate",
     "output_format", "continuity_chars", "cache_max_mb", "first_chunk_chars",
 )
-_CONTEXT_REFERENCE_KEYS = (
-    "planning_reference", "first_checkpoint", "source", "preparation_fraction", "strong_landing_fraction",
-)
 _THINK_CLAMP_KINDS = ("substring", "family_or_prefix")
 _cache: tuple[tuple[Path, int, int], MappingProxyType[str, Any], re.Pattern[str]] | None = None
 
@@ -57,10 +54,6 @@ def _is_positive_int(value: Any) -> bool:
 
 def _is_number(value: Any) -> bool:
     return type(value) in (int, float)
-
-
-def _is_fraction(value: Any) -> bool:
-    return type(value) in (int, float) and 0 < value <= 1
 
 
 def _require_mapping(value: Any, where: str, resolved: Path) -> dict[str, Any]:
@@ -159,17 +152,6 @@ def _validate_antigravity(block: Any, canonical: list[str], resolved: Path) -> N
         if type(spec.get("include_bare_transcript_model")) is not bool:
             _fail(resolved, f"{where}.include_bare_transcript_model must be a boolean")
         _require_str(spec.get("quota_note"), f"{where}.quota_note", resolved)
-        reference = _require_mapping(spec.get("context_reference"), f"{where}.context_reference", resolved)
-        if set(reference) != set(_CONTEXT_REFERENCE_KEYS):
-            _fail(resolved, f"{where}.context_reference must carry exactly {sorted(_CONTEXT_REFERENCE_KEYS)}")
-        _require_positive_int(reference.get("planning_reference"), f"{where}.context_reference.planning_reference",
-                              resolved)
-        _require_positive_int(reference.get("first_checkpoint"), f"{where}.context_reference.first_checkpoint",
-                              resolved)
-        _require_str(reference.get("source"), f"{where}.context_reference.source", resolved)
-        for fraction_key in ("preparation_fraction", "strong_landing_fraction"):
-            if not _is_fraction(reference.get(fraction_key)):
-                _fail(resolved, f"{where}.context_reference.{fraction_key} must be a number in (0, 1]")
     launch = _require_mapping(antigravity.get("launch_default"), "antigravity.launch_default", resolved)
     model = _require_str(launch.get("model"), "antigravity.launch_default.model", resolved)
     if model not in models:
@@ -421,14 +403,6 @@ def neon_transcript_models(*, path: Path | None = None) -> frozenset[str]:
         for effort in spec["efforts"]:
             names.add(spec["transcript_model_format"].format(model=model_id, effort=effort))
     return frozenset(names)
-
-
-def neon_context_reference(model: str = "gemini-4-neon", *, path: Path | None = None) -> dict[str, Any]:
-    """Return a fresh copy of one model's context reference, or raise KeyError for an unknown model."""
-    models = load_catalog(path=path)["antigravity"]["models"]
-    if not isinstance(model, str) or model not in models:
-        raise KeyError(model)
-    return _thaw(models[model]["context_reference"])
 
 
 def chatgpt_public_models(*, path: Path | None = None) -> frozenset[str]:

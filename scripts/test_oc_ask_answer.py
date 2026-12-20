@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from pathlib import Path
 import sys
@@ -361,9 +362,35 @@ def test_ask_resolves_no_seat_at_send(tmp_path: Path) -> None:
 
 def test_g7_has_no_code_default_window_or_fraction() -> None:
     src = Path(oc_ask.__file__).read_text(encoding="utf-8")
-    assert "498303" not in src
     assert "0.90" not in src
     assert "0.95" not in src
+
+    # The supported window is a profile fact, never a literal code default:
+    # derive the active Neon policy from config/context_profiles.json and prove oc_ask uses it.
+    profiles = json.loads(
+        (Path(oc_ask.__file__).resolve().parent.parent / "config" / "context_profiles.json").read_text(encoding="utf-8")
+    )
+    neon_row = next(row for row in profiles["profiles"] if row.get("name") == "Gemini 4 Neon")
+    assert "refuse" in neon_row and neon_row["refuse"] is None
+    assert isinstance(neon_row["window"], int) and not isinstance(neon_row["window"], bool) and neon_row["window"] > 0
+    assert str(neon_row["window"]) not in src
+    neon_reading = oc_ask.context_reading(
+        session={
+            "engine": "antigravity",
+            "model": "antigravity/gemini-4-neon",
+            "role": "worker",
+            "context_tokens": 475_000,
+            "context_window": 1_048_576,
+            "context_at": 1797354000.0,
+            "context_target": None,
+        }
+    )
+    assert neon_reading is not None
+    assert neon_reading["window"] == neon_row["window"]
+    assert neon_reading["profile_window"] == neon_row["window"]
+    assert neon_reading["profile_name"] == "Gemini 4 Neon"
+    assert neon_reading["state"] == "warn"
+    assert neon_reading["refusal_line"] is None
 
     # Partial or host-shaped reports lacking explicit declared lines return None (never guess defaults)
     assert oc_ask.context_reading() is None
@@ -376,6 +403,9 @@ def test_g7_has_no_code_default_window_or_fraction() -> None:
     assert sess_no_model["state"] == "not_known"
     assert sess_no_model["handoff"] is None
     assert sess_no_model["land_by"] is None
+    assert sess_no_model["refusal_line"] is None
+    assert sess_no_model["profile_window"] is None
+    assert sess_no_model["profile_name"] is None
 
     sess_unknown = oc_ask.context_reading(
         session={"model": "unlisted-model-x", "context_tokens": 450000, "context_window": 500000}
@@ -384,6 +414,9 @@ def test_g7_has_no_code_default_window_or_fraction() -> None:
     assert sess_unknown["state"] == "not_known"
     assert sess_unknown["handoff"] is None
     assert sess_unknown["land_by"] is None
+    assert sess_unknown["refusal_line"] is None
+    assert sess_unknown["profile_window"] is None
+    assert sess_unknown["profile_name"] is None
 
     # Unknown reading never refuses and explicitly states what was not known
     unknown_out: list[str] = []
@@ -398,19 +431,48 @@ def test_g7_has_no_code_default_window_or_fraction() -> None:
     oc_ask.context_guard("cc-unknown-2", sess_unknown, out=sess_unknown_out.append)
     assert any("not known" in line and "context_profiles.json" in line for line in sess_unknown_out)
 
-    # Complete explicit reading warns at handoff and refuses at land-by unless force=True
-    warnings: list[str] = []
-    reading = oc_ask.context_reading(report={"used": 850, "window": 1000, "handoff": 0.80, "land_by": 0.90})
-    assert reading == {"used": 850, "window": 1000, "handoff": 0.80, "land_by": 0.90}
-    oc_ask.context_guard("cc-warn-1", reading, out=warnings.append)
-    assert len(warnings) == 1
+    # Report-form readings validate numbers but carry no state: they are not a verdict and never refuse.
+    report_warn = oc_ask.context_reading(report={"used": 850, "window": 1000, "handoff": 0.80, "land_by": 0.90})
+    assert report_warn == {"used": 850, "window": 1000, "handoff": 0.80, "land_by": 0.90}
+    report_warn_out: list[str] = []
+    assert oc_ask.context_guard("cc-report-1", report_warn, out=report_warn_out.append) is None
+    assert any("not known" in line for line in report_warn_out)
 
-    past = oc_ask.context_reading(report={"used": 950, "window": 1000, "handoff": 0.80, "land_by": 0.90})
-    with pytest.raises(oc_ask.Refused, match="context_past_land_by"):
-        oc_ask.context_guard("cc-full-1", past)
+    report_past = oc_ask.context_reading(report={"used": 950, "window": 1000, "handoff": 0.80, "land_by": 0.90})
+    report_past_out: list[str] = []
+    assert oc_ask.context_guard("cc-report-2", report_past, out=report_past_out.append) is None
+    assert any("not known" in line for line in report_past_out)
+    forced_report_out: list[str] = []
+    assert oc_ask.context_guard("cc-report-2", report_past, force=True, out=forced_report_out.append) is None
+    assert any("not known" in line for line in forced_report_out)
+
+    # A real refusal comes from a session row evaluated by the guard with numeric refuse.
+    refused_session = oc_ask.context_reading(
+        session={
+            "engine": "claude",
+            "model": "claude-opus-5-5",
+            "role": "worker",
+            "context_tokens": 660_000,
+            "context_window": 1_000_000,
+            "context_at": 1797354000.0,
+            "context_target": None,
+        }
+    )
+    assert refused_session is not None
+    assert refused_session["state"] == "refuse"
+    assert refused_session["refusal_line"] == 0.65
+    assert refused_session["crossed_line"] == 0.65
+    assert refused_session["reason"] == "context_target_crossed"
+    with pytest.raises(oc_ask.Refused, match="context_past_land_by") as exc_info:
+        oc_ask.context_guard("cc-real-refuse", refused_session)
+    refused_message = str(exc_info.value)
+    assert "past its refusal line (65%)" in refused_message
+    assert "land-by" not in refused_message
     forced_warnings: list[str] = []
-    oc_ask.context_guard("cc-full-1", past, force=True, out=forced_warnings.append)
+    assert oc_ask.context_guard("cc-real-refuse", refused_session, force=True, out=forced_warnings.append) is None
     assert len(forced_warnings) == 1
+    assert "65%" in forced_warnings[0] and "refusal line" in forced_warnings[0]
+    assert "land-by" not in forced_warnings[0]
 
 
 def test_g7_reads_only_an_exact_ids_row_never_match_or_fallback() -> None:
@@ -430,6 +492,9 @@ def test_g7_reads_only_an_exact_ids_row_never_match_or_fallback() -> None:
     assert exact["handoff"] == 0.6
     assert exact["land_by"] == 0.65
     assert exact["window"] == 1_000_000
+    assert exact["refusal_line"] == 0.65
+    assert exact["profile_window"] is None
+    assert exact["profile_name"] == "Claude Opus 5.5"
 
     # Matches regex `claude-opus-5[-.]5` and fallback `.*`, NOT in row['ids'] -> MUST be not_known
     regex_only = oc_ask.context_reading(
@@ -461,6 +526,10 @@ def test_g7_reads_only_an_exact_ids_row_never_match_or_fallback() -> None:
     assert capped["window"] == 872_000
     assert capped["state"] == "refuse"
     assert capped["land_by"] == 0.7
+    assert capped["refusal_line"] == 0.7
+    assert capped["crossed_line"] == 0.7
+    assert capped["profile_window"] == 872_000
+    assert capped["profile_name"] == "GPT-6.2 Sol and Astra"
 
 
 def test_g7_launch_target_precedence_conductor_both_lines_worker_land_by_other_handoff() -> None:
@@ -477,6 +546,7 @@ def test_g7_launch_target_precedence_conductor_both_lines_worker_land_by_other_h
     assert cond_prof is not None
     assert cond_prof["handoff"] == 0.7
     assert cond_prof["land_by"] == 0.7
+    assert cond_prof["refusal_line"] == 0.7
     assert cond_prof["state"] == "ok"
 
     # Conductor with launch target -> both lines equal launch target
@@ -492,6 +562,7 @@ def test_g7_launch_target_precedence_conductor_both_lines_worker_land_by_other_h
     assert cond_tgt is not None
     assert cond_tgt["handoff"] == 0.80
     assert cond_tgt["land_by"] == 0.80
+    assert cond_tgt["refusal_line"] == 0.80
     assert cond_tgt["state"] == "ok"
 
     # Worker with launch target -> handoff stays profile's (0.60), land_by becomes launch target (0.80)
@@ -507,6 +578,8 @@ def test_g7_launch_target_precedence_conductor_both_lines_worker_land_by_other_h
     assert worker_tgt is not None
     assert worker_tgt["handoff"] == 0.6
     assert worker_tgt["land_by"] == 0.80
+    assert worker_tgt["refusal_line"] == 0.80
+    assert worker_tgt["crossed_line"] == 0.6
     assert worker_tgt["state"] == "warn"
 
     # Other role (manager) with launch target -> handoff=target, land_by=max(target, profile land_by)
@@ -522,6 +595,8 @@ def test_g7_launch_target_precedence_conductor_both_lines_worker_land_by_other_h
     assert mgr_lo is not None
     assert mgr_lo["handoff"] == 0.55
     assert mgr_lo["land_by"] == 0.65
+    assert mgr_lo["refusal_line"] == 0.65
+    assert mgr_lo["crossed_line"] == 0.55
     assert mgr_lo["state"] == "warn"
 
     mgr_hi = oc_ask.context_reading(
@@ -536,6 +611,7 @@ def test_g7_launch_target_precedence_conductor_both_lines_worker_land_by_other_h
     assert mgr_hi is not None
     assert mgr_hi["handoff"] == 0.75
     assert mgr_hi["land_by"] == 0.75
+    assert mgr_hi["refusal_line"] == 0.75
     assert mgr_hi["state"] == "ok"
 
 
@@ -593,6 +669,30 @@ def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(
             pid=7721,
             pid_start=8821,
         )
+        _seed_session(
+            store,
+            "agy-g7-neon-worker",
+            engine="antigravity",
+            role="worker",
+            model="antigravity/gemini-4-neon",
+            context_tokens=480_000,
+            context_window=1_048_576,
+            context_at=1797354000.0,
+            pid=7721,
+            pid_start=8821,
+        )
+        _seed_session(
+            store,
+            "agy-g7-neon-conductor",
+            engine="antigravity",
+            role="conductor",
+            model="antigravity/gemini-4-neon",
+            context_tokens=475_000,
+            context_window=1_048_576,
+            context_at=1797354000.0,
+            pid=7721,
+            pid_start=8821,
+        )
         qf = _write_q(tmp_path, "qg7.md", "Context guard test.")
         captures: list[str] = []
 
@@ -600,7 +700,7 @@ def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(
             captures.append(parent)
             raise AssertionError("must not capture when G7 refuses")
 
-        # 1. Past land-by refuses without --force-context (both direct sid and socket target)
+        # 1. Past its refusal line refuses without --force-context (both direct sid and socket target)
         for target_arg in ("cc-g7-full", "[ap:SOCKG7]"):
             with pytest.raises(oc_ask.Refused) as exc_info:
                 oc_ask.ask(
@@ -614,12 +714,13 @@ def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(
             assert "66%" in msg
             assert "660,000 / 1,000,000" in msg
             assert "2026-12-15T17:00:00Z" in msg
-            assert "65%" in msg
+            assert "past its refusal line (65%)" in msg
+            assert "land-by" not in msg
             assert any("--force-context" in line for line in exc_info.value.after)
         assert captures == []
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
 
-        # 2. --force-context sends anyway and warns once with fill and context_at
+        # 2. --force-context sends anyway and warns once with fill, context_at and refusal line
         forced_lines: list[str] = []
         rc_forced = oc_ask.ask(
             oc_ask.build_parser().parse_args(
@@ -633,9 +734,10 @@ def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(
         warn_forced = [line for line in forced_lines if "⚠️" in line]
         assert len(warn_forced) == 1
         assert "66%" in warn_forced[0] and "2026-12-15T17:00:00Z" in warn_forced[0] and "--force-context" in warn_forced[0]
+        assert "65%" in warn_forced[0] and "refusal line" in warn_forced[0] and "land-by" not in warn_forced[0]
         assert Room.over(store).message_by_key("ask:ses_g7_asker:g7-forced")["ok"] is True
 
-        # 3. At/past handoff (62%) sends and warns once
+        # 3. At/past handoff (62%) sends and warns once naming the handoff line
         warn_lines: list[str] = []
         rc_warn = oc_ask.ask(
             oc_ask.build_parser().parse_args(
@@ -649,6 +751,8 @@ def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(
         warns = [line for line in warn_lines if "⚠️" in line]
         assert len(warns) == 1
         assert "62%" in warns[0] and "2026-12-15T17:00:00Z" in warns[0] and "60%" in warns[0]
+        assert "handoff line" in warns[0]
+        assert Room.over(store).message_by_key("ask:ses_g7_asker:g7-warn")["ok"] is True
 
         # 4. Below handoff (40%) sends cleanly with zero warnings or not_known messages
         ok_lines: list[str] = []
@@ -662,6 +766,43 @@ def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(
         )
         assert rc_ok == 0
         assert not any("⚠️" in line or "not known" in line for line in ok_lines)
+
+        # 5. Neon past its strong-landing line: null refuse warns only and the ask commits.
+        neon_worker_lines: list[str] = []
+        rc_neon_w = oc_ask.ask(
+            oc_ask.build_parser().parse_args(
+                ["agy-g7-neon-worker", "--no-record", "--key", "g7-neon-w", "--file", str(qf)]
+            ),
+            store=store,
+            env=asker_env,
+            out=neon_worker_lines.append,
+        )
+        assert rc_neon_w == 0
+        neon_w_marks = [line for line in neon_worker_lines if "⚠️" in line]
+        assert len(neon_w_marks) == 1
+        assert "96%" in neon_w_marks[0] and "480,000 / 500,000" in neon_w_marks[0]
+        assert "95%" in neon_w_marks[0] and "strong-landing line" in neon_w_marks[0]
+        assert "land-by" not in neon_w_marks[0]
+        assert not any("context_past_land_by" in line for line in neon_worker_lines)
+        assert Room.over(store).message_by_key("ask:ses_g7_asker:g7-neon-w")["ok"] is True
+
+        neon_cond_lines: list[str] = []
+        rc_neon_c = oc_ask.ask(
+            oc_ask.build_parser().parse_args(
+                ["agy-g7-neon-conductor", "--no-record", "--key", "g7-neon-c", "--file", str(qf)]
+            ),
+            store=store,
+            env=asker_env,
+            out=neon_cond_lines.append,
+        )
+        assert rc_neon_c == 0
+        neon_c_marks = [line for line in neon_cond_lines if "⚠️" in line]
+        assert len(neon_c_marks) == 1
+        assert "475,000 / 500,000" in neon_c_marks[0] and "95%" in neon_c_marks[0]
+        assert "strong-landing line" in neon_c_marks[0]
+        assert "land-by" not in neon_c_marks[0]
+        assert not any("context_past_land_by" in line for line in neon_cond_lines)
+        assert Room.over(store).message_by_key("ask:ses_g7_asker:g7-neon-c")["ok"] is True
     finally:
         store.close()
 

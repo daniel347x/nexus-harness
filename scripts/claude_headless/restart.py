@@ -424,7 +424,7 @@ def _verify_account_target(
 #   id=opc@run_restart,
 #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=Sole Claude host lifecycle driver (start, warm, account, compact [--warm]) over restart_record.py under restart.lock: for account holds exclusive account-transition.lock, checks pre-stop Room.login_selection CAS and accounts.resolve_account before stopping, commits login_selection once at old_stopped recording selection_answer, and unconditionally starts the replacement host so no selection outcome leaves the host down; verified pidfd SIGTERM + kernel exit + I-9 gone, offline compaction under host.lock, single ready-pipe spawn with whole capture_witness committed before blocking ready read. When the new host provably died at start (spawn_failed, ready_pipe_eof) after the old one stopped, main runs one plain start as its own operation and says in the pop-up whether a host is running.,
+#   comment=Sole start/warm/account/compact driver under restart.lock: record the health witness, SIGTERM only the verified host main, await pidfd exit and I-9 gone, then Popen via tools-slice-only host_argv escape with operation id and ready pipe. Commit the whole successor witness before the unbounded ready read. Account selection uses the exclusive transition lock and CAS at old_stopped, starting a replacement even on selection refusal; compaction holds host.lock offline. Only spawn_failed or ready_pipe_eof after old-host stop admits main's one plain-start recovery.,
 # ]
 def run_restart(
     kind: str,

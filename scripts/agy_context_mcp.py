@@ -13,10 +13,10 @@ from claude_context_mcp import handle_message, main as context_main  # noqa: E40
 #   id=opc-neon-host@handle,
 #   slice_labels=opc-neon-host,opc-host-callers,
 #   kind=ast,
-#   comment=Answer Neon's no-argument context_status through the shared Room.session reader and core I-3 verifier, with structured errors and honest null context fields; no host socket, source cache or alternate projection remains.,
+#   comment=Delegate Neon's no-argument context_status to shared handle_message/tool_result/bound_call: one I-3-verified Room snapshot returns recorded size and availability, not G7's effective window or target lines; no host socket or alternate context projection.,
 # ]
 def handle(message, bound_env, *, room=None):
-    """Use the same identity verification, read snapshot and MCP result as the Claude entry point."""
+    """Share Claude's recorded-only Room result and identity check, without a host context RPC."""
     return handle_message(message, bound_env, room=room, server_name="antigravity-context")
 
 
