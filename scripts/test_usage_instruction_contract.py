@@ -392,3 +392,38 @@ def test_stores_diagram_managed_versions_are_current_code_declarations():
     assert f"{len(declarations['MODULES'])} write modules" in database
     kept = sum(status == "kept" for _, status in versions.values())
     assert f"{kept} kept schemas" in database
+
+
+def test_provider_diagram_summary_preserves_the_shared_claude_memo():
+    guide = (ROOT / "docs/architecture/opc-provider-billing.md").read_text()
+    summary = guide.split("\n\n", 2)[2].split("## 1.", 1)[0]
+    assert "shared locked 60 s memo per exact token" in summary
+    assert "including failures" in summary
+    assert "Injected fetches bypass" in summary
+    assert "native auth is checked separately" in summary
+    assert "with zero local meter cache" not in summary
+
+
+def test_provider_diagram_claude_node_does_not_promise_an_uncached_read():
+    guide = (ROOT / "docs/architecture/opc-provider-billing.md").read_text()
+    node = guide.split('CL_M["', 1)[1].split('"]', 1)[0]
+    assert "60 s disk memo" in node
+    assert "including failures" in node
+    assert "injected fetches bypass" in node
+    assert "separate native auth" in node
+    assert "F1 stateless" not in node
+    group = guide.split('subgraph METERS["', 1)[1].split('"]', 1)[0]
+    assert "Provider-Owned Meter Readers" in group
+
+
+def test_provider_diagram_preserves_declared_openrouter_route_and_preflight():
+    guide = (ROOT / "docs/architecture/opc-provider-billing.md").read_text()
+    node = guide.split('OR_M["', 1)[1].split('"]', 1)[0]
+    assert "declared OpenRouter pool identity" in node
+    assert "pool='openrouter'" in node
+    assert "downstream preflight" in node
+    assert "read_openrouter_preflight" in node
+    assert "evaluate_openrouter_admission" in node
+    assert "program exclusions / pool closures apply separately" in node
+    assert "CLOSED at C7" not in node
+    assert "ready if reopened" not in node

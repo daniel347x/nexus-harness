@@ -1,12 +1,12 @@
-# Provider policy, stateless live meters (`A3`/`A4`), `proxy_exchanges` (`R11`), OpenRouter preflight, and exact-id pricing
+# Provider policy, provider-owned meter reads (`A3`/`A4`), `proxy_exchanges` (`R11`), OpenRouter preflight, and exact-id pricing
 
 **Beacon tag:** `opc-provider-billing`.
 **Related diagrams:** [Claude seats](opc-claude-seats.md) (`opc-claude-seats`), [seat allocator](opc-allocator.md) (`opc-allocator`), [DeepSeek pool choice](opc-pool-choice.md) (`opc-pool-choice`), [usage store](opc-usage-store.md) (`opc-usage-store`), [Neon usage](opc-neon-usage.md) (`opc-neon-usage`), [proxy and plugins](opc-proxy-plugins.md) (`opc-proxy-plugins`).
 **Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_usage.py`, `scripts/oc_usage_api.py`, `scripts/oc_usage_{go,ollama,cmdcode,opendesign,zai,kimi,grok,openrouter,neon,ledger}.py`, `scripts/oc_chatgpt_accounts.py`, `scripts/chatgpt_accounts.py`, `scripts/oc_subscriptions.py`, `scripts/oc_provider_check.py`, `scripts/oc_running_accounts.py`, `scripts/engine/proxy/{schema,store}.py` H3, `proxy/oc_payload_proxy.py`, `scripts/engine/alloc/fillers.py` A5, `scripts/allocator_providers.py`, `config/allocator-providers.json`; `A3`/`A4`, `A6`, `O4`, `K1`, `[ap:95BZJ7]`, and `[ap:HAOAN5]` applied).
 
-All subscription meters read directly from their provider at the act through the stateless `oc_usage_api.py` seam (`A3`), with zero local meter cache, zero read-time renewal, and zero per-call OpenCode login-note plugin (`[ap:HAOAN5]`). Account registries and switches (`A4`) run through directory-locked `oc_subscriptions.enroll` (R16), 3-step `oc_chatgpt_accounts.use_account` (R18, zero verification turn), and loud `oc_provider_check` (`--live`, `agent_catalog` only). Wire-level billing attribution lives in the payload proxy's `proxy_exchanges` table in `engine.sqlite3` (`Store.write("proxy")`, H3), with `wire_account_id = NULL` on non-attributed routes.
+Subscription meters follow their provider-owned readers. The `oc_usage_api.py` adapter seam is stateless; F1 Claude in `oc_usage.py` uses `claude_headless.accounts.read_bound_usage_and_profile` and its shared locked 60 s memo per exact token, including failures. Injected fetches bypass the memo; native auth is checked separately. Meter reads do not renew credentials, and no per-call OpenCode login-note plugin remains (`[ap:HAOAN5]`). Account registries and switches (`A4`) run through directory-locked `oc_subscriptions.enroll` (R16), 3-step `oc_chatgpt_accounts.use_account` (R18, zero verification turn), and loud `oc_provider_check` (`--live`, `agent_catalog` only). Wire-level billing attribution lives in the payload proxy's `proxy_exchanges` table in `engine.sqlite3` (`Store.write("proxy")`, H3), with `wire_account_id = NULL` on non-attributed routes.
 
-## 1. Stateless direct meters (`A3`), account registries (`A4`), `proxy_exchanges` (`R11`), OpenRouter gate, and exact-id pricing
+## 1. Direct provider adapters and shared Claude reads (`A3`), account registries (`A4`), `proxy_exchanges` (`R11`), OpenRouter gate, and exact-id pricing
 
 ```mermaid
 flowchart TB
@@ -16,13 +16,13 @@ flowchart TB
         ENROLL["oc_subscriptions.py (snapshot | use | enroll · R16 directory-locked enroll)<br/>fixed ~/.config/opencode-companion/subscriptions.json<br/>oc_chatgpt_accounts.py (use | list | status · R18 3-step switch; zero verification turn)"]
     end
 
-    subgraph METERS["Stateless Direct Provider Meters · oc_usage_api.py (A3 · Read at the Act)"]
-        CL_M["Claude (oc_usage.py F1 stateless): one in-memory token -> bound usage + profile<br/>(account.uuid / organization.uuid scope check · zero annual meter · zero quota_frames)"]
+    subgraph METERS["Provider-Owned Meter Readers · direct adapters and F1 Claude (A3)"]
+        CL_M["Claude (oc_usage.py F1): separate native auth check -> bound profile + usage<br/>shared locked 60 s disk memo per exact token (including failures; injected fetches bypass)<br/>(account.uuid / organization.uuid scope check · zero annual meter · zero quota_frames)"]
         CG_M["ChatGPT Codex (oc_usage.py direct): direct endpoint read per mapped account"]
         DS_M["DeepSeek 4 pools + Z.ai + Kimi (R17 pool_start_gate)<br/>oc_usage_{go,ollama,cmdcode,opendesign,zai,kimi}.py<br/>fail-closed direct fetch via oc_usage_api.register_provider / read_provider"]
         GK_M["Grok subscription meter (oc_usage_grok.py)<br/>direct read + R19 explicit oc.sh usage --provider grok --renew token refresh"]
         AG_M["Antigravity (Neon): oc_usage_neon.py -> stateless host / agy usage --json<br/>live meter read at act (opc-neon-usage.md)"]
-        OR_M["OpenRouter cash: CLOSED at C7 (cash_route_closed [ap:IS1M0D])<br/>oc_usage_openrouter.py + F3 X1 gate ready if reopened: read_openrouter_preflight +<br/>evaluate_openrouter_admission (5-step Desk D-368 check vs openrouter_min_remaining_usd)"]
+        OR_M["OpenRouter cash: declared OpenRouter pool identity<br/>oc_usage_openrouter.py; choose_seat preserves pool='openrouter'<br/>F3 X1 downstream preflight: read_openrouter_preflight + evaluate_openrouter_admission<br/>(5-step Desk D-368 check vs openrouter_min_remaining_usd; program exclusions / pool closures apply separately)"]
     end
 
     subgraph PROXY_R11["Payload Proxy Ledger · H3 (engine/proxy/{schema,store}.py)"]
