@@ -665,8 +665,30 @@
   }, true);
   window.addEventListener?.('resize', fitAccountSheets);
 
+  function mountNeonGate() {
+    const sheet = document.querySelector('#neon-usage');
+    const button = sheet?.querySelector('[data-neon-gate-open]');
+    const status = sheet?.querySelector('[data-neon-gate-status]');
+    if (!button || !status) return; // The phone Neon block remains read-only.
+    button.addEventListener('click', async () => {
+      status.textContent = 'Opening Neon gate…';
+      try {
+        const result = await readJson('/api/neon/gate', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'open' }),
+        });
+        status.textContent = result.ok
+          ? 'Opened · state: ' + result.body.state + ' · version: ' + result.body.version + ' · set_by: ' + result.body.set_by
+          : (result.body?.status || 'request_failed') + ': ' + (result.body?.error || 'Neon gate request failed');
+      } catch (error) {
+        status.textContent = 'Reply not known: ' + error.message;
+      }
+    });
+  }
+
   function autoMount() {
     Array.prototype.forEach.call(document.querySelectorAll('[data-oc-accounts]'), mount);
+    mountNeonGate();
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', autoMount);
   else autoMount();

@@ -324,12 +324,26 @@ def _cmd_quiet(args, *, store: Store | None = None, login_path: str | os.PathLik
 
 
 def _format_check(result: dict[str, Any]) -> str:
+    """Label the live login through fresh subscription status, independently of binary checks."""
+    import oc_subscriptions
+
+    context = oc_subscriptions.Context()
+    rows = oc_subscriptions.status(ctx=context)
+    login = context.neon_login()
+    active = [row for row in rows if row["provider"] == "neon"
+              and row["enabled"] is True and row["active"] is True]
+    if login.get("status") != "known" or not login.get("identity"):
+        account_line = f"account: not known ({login.get('reason')})"
+    elif len(active) == 1:
+        account_line = f"account: {active[0]['id']} ({login['identity']})"
+    else:
+        reason = "login_not_enrolled" if not active else "login_ambiguous"
+        account_line = f"account: not known ({reason}) · {login['identity']}"
     status = "ok" if result.get("ok") else "failed"
-    acct = result.get("account") or {}
     binary = result.get("binary") or {}
     lines = [
         f"neon_switch check: {status}",
-        f"account: {acct.get('label', 'neon:unknown')} ({acct.get('identity') or 'unknown'})",
+        account_line,
         f"expected_key: {result.get('expected_key')} (present={result.get('has_expected_key')})",
         f"keys: {json.dumps(result.get('structure') or {}, sort_keys=True)}",
         f"binary: name={binary.get('program_name')} expected={binary.get('expected')} "

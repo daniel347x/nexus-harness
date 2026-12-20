@@ -245,7 +245,7 @@ acts = ["own_failure", "notice"]
 id = "app:oc-manager-app"
 kind = "app"
 unit = "oc-manager-app.service"
-acts = ["own_failure", "mail", "close", "seal", "reopen", "pause", "pairing", "new_manager", "interrupt", "account_default", "account_switch", "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer"]
+acts = ["own_failure", "mail", "close", "seal", "reopen", "pause", "pairing", "new_manager", "interrupt", "account_default", "account_switch", "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate"]
 
 [[non_session_actors]]
 id = "job:oc-opencode-restart"

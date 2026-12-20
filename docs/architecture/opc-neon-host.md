@@ -13,6 +13,9 @@ Each Antigravity (Neon) session generation is owned by one OS process (`agy acp 
 flowchart TB
     subgraph GATE["H2 Start Gate · engine/neon_gate/{schema,store}.py + scripts/oc_neon_switch.py"]
         OP["I-3 Operator Act (role:primary | role:allocator)<br/>oc.sh neon_switch (gate / drain / status / check)<br/>writes set_gate(state='open'|'closed', version CAS)"]
+        APP["Dan door plus attested app:oc-manager-app<br/>act open_neon_gate"]
+        LOGIN["status observed and used<br/>before Store.write opens"]
+        WRITE["set_gate write<br/>open_sessions, then CAS<br/>status is not called here"]
         NG[("engine.sqlite3 · neon_gate (v1)<br/>singleton row id=1: state · set_at · set_by · version<br/>(zero legacy account/reason/epoch cols · zero host.sqlite3 meta key)")]
         REQ["engine.neon_gate.require_open(store, tx)<br/>enforced by F3 X1 gate & antigravity.py launch/resume<br/>display readers: Room.neon_gate · Runtime.neon_gate · Runtime.health"]
     end
@@ -31,7 +34,8 @@ flowchart TB
         NATIVE["Antigravity native store (~/.gemini/antigravity-cli/)<br/>brain/&lt;cid&gt;/.system_generated/logs/transcript_full.jsonl<br/>conversations/&lt;cid&gt;.db{,-wal,-shm} · annotations/&lt;cid&gt;.pbtxt<br/>read via sessions.transcript_path by pure agy_records.py -> archive.sqlite3<br/>F2 purge-only (ZERO .tar.gz · ZERO host-assisted restore [ap:TNKX15])"]
     end
 
-    OP -->|"Store.write('neon_gate')"| NG --> REQ
+    OP --> WRITE
+    APP --> LOGIN --> WRITE -->|"Store.write('neon_gate')"| NG --> REQ
     REQ -->|"must be open"| LAUNCH
     LAUNCH -->|"engine.state.sessions.*"| EDB
     HOOKS -->|"sessions.record_transcript_path CAS & PreToolUse denial notice"| EDB
