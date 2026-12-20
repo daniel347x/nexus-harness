@@ -660,10 +660,10 @@ CONTEXT_PROFILE_FILE = Path(__file__).resolve().parent.parent / "config" / "cont
 #   id=oc-common@context_profiles,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Reads the per-model context profiles from config/context_profiles.json on every call, validating schema context-profiles/1 fail-closed so a corrupt or missing table never reads as an empty one.,
+#   comment=Reads shared declared context policy from config/context_profiles.json on every call and validates schema context-profiles/1; matching and target rules belong to each reader and a corrupt or missing table never reads as an empty one.,
 # ]
 def context_profiles() -> list[dict]:
-    """The per-model context profiles from config/context_profiles.json (the context_status tool's own table).
+    """Read shared declared policy from config/context_profiles.json; readers apply their own matching and target rules.
 
     Read on every call, never cached, so an edited file is followed immediately; a missing, corrupt or
     wrong-schema file raises instead of yielding an empty table.
@@ -709,9 +709,12 @@ def context_profile(model_id: str) -> dict:
 
 
 def catalog_window(provider_id: str | None, model_id: str | None) -> int:
-    """The model's window as the context_status tool reads it: the catalog's `limit.input` when smaller than
-    `limit.context`, else `limit.context` (the ChatGPT plan's 872K comes from config/opencode.json this way);
-    0 when the server or the model is unavailable."""
+    """Python catalog helper: return `limit.input` when it is smaller than `limit.context`, else `limit.context`.
+
+    Missing models or failed reads return 0. This is not the context_status denominator:
+    that tool reads the session's measured or stored window through Room, with an explicit argument override.
+    A catalog value is not an observation of a session's actual native window.
+    """
     if not model_id:
         return 0
     try:
@@ -751,13 +754,17 @@ def context_role(session: dict) -> str:
 #   id=opc@profile_target,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Reads the selected role target from the shared profile; Conductors default to max of seventy percent and handoff while primary and worker targets retain their own fields.,
+#   comment=Computes a Python caller's selected role target from a supplied profile and window, retaining its conductor and primary/worker defaults; this helper is not the Room-backed context_status tool's exact-id matching or unknown-fact policy.,
 # ]
 def profile_target(prof: dict, window: int, worker: bool = True, *, role: str | None = None) -> float:
-    """A role's target as a fraction of THIS window, matching plugins/context-status.ts.
+    """Compute a Python caller's target from its supplied profile and window.
 
-    `worker` retains the existing caller API; an explicit role selects conductor, primary or worker.
-    Conductor fractions are optional and otherwise default to max(0.70, the primary handoff).
+    `worker` retains the existing caller API; an explicit role selects conductor,
+    primary or worker. Conductor fractions are optional and otherwise use
+    max(0.70, the primary handoff). Primary/worker token targets divide by the
+    supplied window; missing fractions retain 0.60/0.65 respectively.
+    These are this helper's rules, not parity with the Room-backed context_status tool,
+    whose exact-id profile selection, stored target and unknown-fact handling are separate.
     """
     if role == "conductor":
         conductor = prof.get("conductor")
