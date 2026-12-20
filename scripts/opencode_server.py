@@ -43,7 +43,8 @@ without a ticket too. After a stop, settings and maintenance, it attempts ticket
 with no old service, it applies settings and applicable maintenance and starts one. Every service command runs
 on an environment built from named sources (service_env.py), so no name of the calling session reaches the new server
 or its shells. After `opencode service start`/`restart` exits, one HTTP GET /api/info confirms the new server PID,
-one plugin RPC read verifies the loaded bundle, and one GET /api/mcp reports MCP status.
+one plugin RPC read verifies the loaded bundle, and GET /api/mcp reports MCP status (asked again, for up to a minute,
+while the lazily booting location lists Workflowy's server not yet or as pending).
 
   --check           the config check alone: installs nothing, restarts nothing. A foreign plugin that fails to load
                     is moved aside, as on the restart, so the check is not blocked by one.
@@ -1868,6 +1869,26 @@ def install_restart_unit(
     return {'unit_dir': str(dest_dir), 'units': written_paths, 'dry_run': False}
 
 
+MCP_SETTLE_S = 60.0
+"""How long the restart keeps asking GET /api/mcp while Workflowy's server has no settled state."""
+
+
+def read_mcp_states(settle_s: float = MCP_SETTLE_S, *, get=None, sleep=time.sleep,
+                    clock=time.monotonic) -> dict[str, str | None]:
+    """Each MCP server's status from GET /api/mcp, once Workflowy's has settled or `settle_s` has passed.
+
+    A location boots lazily, and OpenCode 2.6 lists its MCP servers only once they register, after the server already
+    answers: an answer without a `workflowy` entry, or with it `pending`, is asked again. Any other state (connected,
+    failed, disabled, needs_auth, ...) is returned as read."""
+    get = oc_get if get is None else get
+    end = clock() + settle_s
+    while True:
+        states = {s.get('name'): (s.get('status') or {}).get('status') for s in (get('/api/mcp', timeout=60) or [])}
+        if states.get('workflowy') not in (None, 'pending') or clock() >= end:
+            return states
+        sleep(1.0)
+
+
 def _run_service_operation(
     args: argparse.Namespace,
     *,
@@ -1967,7 +1988,7 @@ def _run_service_operation(
         flush=True,
     )
     print('Checking MCP servers ...', flush=True)
-    states = {s.get('name'): (s.get('status') or {}).get('status') for s in (oc_get('/api/mcp', timeout=60) or [])}
+    states = read_mcp_states()
     for name, st in states.items():
         print(f'  MCP {name}: {st}', flush=True)
     if handed is not None:
