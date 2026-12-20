@@ -41,3 +41,19 @@ def test_shelves_full_help_describes_the_existing_console_projection():
     )
     help_text = next(keyword.value.value for keyword in full_call.keywords if keyword.arg == "help")
     assert help_text == "print every direct child's note, with each line clipped at 170 characters"
+
+
+def test_shelves_fuzzy_selection_help_allows_multiple_matches():
+    module = _module("oc_shelves.py")
+    assert "matching shelves" in ast.get_docstring(module)
+    assert "--shelf overrides to one" not in ast.get_docstring(module)
+    function = _function(module, "main")
+    shelf_call = next(
+        node for node in ast.walk(function)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "add_argument"
+        and node.args and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "--shelf"
+    )
+    help_text = next(keyword.value.value for keyword in shelf_call.keywords if keyword.arg == "help")
+    assert help_text == "matching shelves by key or label fragment (same as positional KEY)"

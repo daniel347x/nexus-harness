@@ -9,7 +9,7 @@ are clipped at 150 characters. Each row carries its AP-ID or UUID, so the Manage
 program being seeded) can find the clauses, briefs, manuals, guidance pages and audit bars.
 Bare invocation prints only the declared shelf table without fetching Workflowy.
 
-Shelves (default roots; --shelf overrides to one, fuzzy-matched):
+Shelves (declared roots; a key selects matching shelves, exact key first, then a label or key fragment):
     briefs       📨 Brief Templates (Manager Sessions)            [ap:C1AZJS]
     clauses      📜 Worker Clauses — Dan's own (Manager Sessions) [ap:X4QGQO]
     clauses-tk   📜 Worker Clauses — Toolkit generic              [ap:47K1C8]
@@ -255,13 +255,13 @@ async def main_async(args: argparse.Namespace) -> None:
 #   id=oc_shelves@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=THE shelves command: bare prints the declared table without fetching Workflowy; KEY or --shelf KEY selects direct children with capped previews; --all expands child counts for one shelf or selects every shelf; --full expands every direct child note but clips lines at 170 characters; --modal uses the separate live render.,
+#   comment=THE shelves command: bare prints the declared table without fetching Workflowy; KEY or --shelf KEY selects matching shelves by exact key then key or label fragment; direct children have capped previews; --all expands child counts for selected shelves or selects every shelf; --full expands direct child notes but clips lines at 170 characters; --modal uses the separate live render.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Inventory the Program Conductor Toolkit / Manager Sessions shelves (read-only).")
     p.add_argument("shelf_pos", nargs="?", metavar="KEY",
                    help="one shelf key, fuzzy-matched (briefs · clauses · clauses-tk · manuals · manuals-a · guidance · bars · guidance-wc); omit to list shelves")
-    p.add_argument("--shelf", help="one shelf, fuzzy-matched (same as positional KEY)")
+    p.add_argument("--shelf", help="matching shelves by key or label fragment (same as positional KEY)")
     p.add_argument("--all", action="store_true",
                    help="with a shelf KEY: preview every child; without KEY: preview every shelf")
     p.add_argument("--full", action="store_true", help="print every direct child's note, with each line clipped at 170 characters")
