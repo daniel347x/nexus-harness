@@ -129,3 +129,36 @@ sequenceDiagram
 | Stop-gated restart CLI | `restart_oc_server.sh` → `opencode_server.py` | `--after-stop --key KEY`, `--cancel-request ID --reason TEXT`, `--recover-run RUN_ID`, `--request-status [ID]`, `--drain-ready`, `--install-restart-unit` (`scripts/systemd/oc-opencode-restart.{service,timer}`). Read status exclusively via `Room.opencode_restart_request(s)`. |
 | ChatGPT account switch | `scripts/oc_chatgpt_accounts.py` | `use_account` / `_status_payload` over `Room` and OpenCode activation routes (zero private switch database). |
 | Probe cleanup safety | `oc_client.py::probe_delete` | Checks `_require_unrowed_in_room` before deleting a throwaway probe session so no managed `engine.sqlite3` session can be removed. |
+
+## 5. Where the OpenCode server is started, and its cgroup
+
+Before view for `[ap:7A95H3]`, read on `origin/main` `9bf04c9cf`. No unit holds the server: it lives in the cgroup of whatever process ran the OpenCode client that spawned it.
+
+```mermaid
+flowchart TB
+    DIRECT["restart_oc_server.sh (default · --warm · --compact-store)<br/>also reached from oc_upgrade.sh --warm and c7_rollback.sh"]
+    DRAIN["oc-opencode-restart.service --drain-ready<br/>Type=oneshot · KillMode=control-group · system.slice"]
+    BOOT["start_after_reboot.sh step 2"]
+    CLIENT["any OpenCode client when no healthy server is registered<br/>(opencode · opencode api · opencode run)"]
+    RS["opencode_server.replace_service<br/>stop first when warm, handoff or maintenance (stop_service_warm)<br/>ensure_service_settings: opencode service set (stops and writes; starts nothing)"]
+    HA["memory_cap_host.host_argv<br/>wraps only a caller inside engine-room-tools.slice"]
+    CLI["opencode service start | restart (timeout 120 s, env = service_env())<br/>restart = Service.stop, then Service.ensure"]
+    ENS["OpenCode Service.ensure (client/src/effect/service.ts)<br/>spawns detached opencode serve --service contenders<br/>returns when service.json names a healthy server"]
+    SRV["opencode serve --service and its MCP stdio children<br/>cgroup = the cgroup of the process that ran the client"]
+    INFO["GET /api/info pid (service_pid) · plugin RPC · GET /api/mcp"]
+    DIRECT --> RS
+    DRAIN --> RS
+    RS --> HA --> CLI --> ENS --> SRV
+    BOOT -- "memory_cap_host.py -> service_env.py --service opencode" --> CLI
+    CLIENT --> ENS
+    RS --> INFO
+```
+
+| Caller's cgroup | The new server's cgroup |
+|---|---|
+| `engine-room-tools.slice` or below (an agent tool shell) | `/init.scope` (`escape_host`, `sudo -n tee`) |
+| an `oc-neon-*.scope` (a Neon shell) | that Neon scope; observed 2026-12-20: pid 192173 and its `ssh-mcp` children in `oc-neon-65f60f7b…-g2.scope` (`[ap:UIQQB1]` KCX-AUD-3) |
+| `/system.slice/oc-opencode-restart.service` (the drain) | that oneshot's cgroup, which `KillMode=control-group` empties when `--drain-ready` exits; no non-noop run is in the retained journal |
+| `/non-systemd` or `/init.scope` (a Windows `wsl` shell, boot) | the same |
+
+The `opencode-pty` daemon is forked by the server that runs the first shell, so it keeps that server's cgroup; it is handed from server to server and never moves (`opc-pty.md` §1). No column records the server's cgroup; `/proc/<pid>/cgroup` is the kernel fact. When `close_task.stop_generation` escalates on the Neon generation whose scope holds the server, the server survives only because the scope's root-owned `cgroup.kill` refuses the host's write.

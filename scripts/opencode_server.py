@@ -1247,7 +1247,7 @@ def maintain_stopped_store(cfg: dict, *, compact_store: bool = False) -> dict[st
 #   id=oc-server@replace_service,
 #   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,opc-pty,opc-runtime-compat,
 #   kind=ast,
-#   comment=Replaces OpenCode with conditional proxy reload, HTTP-only handoff preparation, verified pidfd stop when selected, settings and offline maintenance, service start/restart and one PID read; printed preparation and job visibility do not certify native-turn or shell continuity.,
+#   comment=Replaces OpenCode with conditional proxy reload, HTTP-only handoff preparation, verified pidfd stop when selected, settings and offline maintenance, opencode service start/restart through host_argv (the new server keeps this caller's cgroup unless the caller is inside engine-room-tools.slice) and one PID read; printed preparation and job visibility do not certify native-turn or shell continuity.,
 # ]
 def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
                     compact_store: bool = False) -> tuple[int, set[str] | None]:
@@ -1594,7 +1594,7 @@ def _list_waiting_restart_requests(room: Room) -> list[dict[str, Any]]:
 #   id=oc-server@drain_ready_opencode_restarts,
 #   slice_labels=opc-basic,opc-opencode-sessions,opc-engine,
 #   kind=ast,
-#   comment=Serial oc-opencode-restart.service executor (--drain-ready): marks prior started runs 'not known', cancels closed or I-9 preflight-gone waiting requesters without guessing 'not known', claims the ready cohort in one short tx, invokes warm restart strictly outside SQLite, records completed/refused/'not known', and fires one non-blocking topmost Windows pop-up on terminal outcome (never on noop).,
+#   comment=Serial oc-opencode-restart.service executor (--drain-ready): marks prior started runs 'not known', cancels closed or I-9 preflight-gone waiting requesters without guessing 'not known', claims the ready cohort in one short tx, invokes warm restart strictly outside SQLite (its new server starts inside this KillMode=control-group oneshot's cgroup), records completed/refused/'not known', and fires one non-blocking topmost Windows pop-up on terminal outcome (never on noop).,
 # ]
 def drain_ready_opencode_restarts(
     *,
