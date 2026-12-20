@@ -98,3 +98,43 @@ def test_history_guide_distinguishes_native_purge_locks_from_capture_locks():
                and node.func.id == "_neon_reduced_history_gate" for node in ast.walk(locks))
     assert not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                    and node.func.attr == "history_session_locks" for node in ast.walk(execute))
+
+
+def test_reference_daily_selection_names_logical_open_not_all_unclosed_rows():
+    section = _text("docs/REFERENCE.md").split("## Archive daily", 1)[1].split("**Surfacing comes first**", 1)[0]
+    assert "logical-open" in section
+    assert "active and idle-parked" in section
+    assert "everyday-parked rows are outside this inventory" in section
+    assert "every unclosed Room session" not in section
+    source = ast.parse(_text("scripts/engine/room.py"))
+    method = next(node for node in ast.walk(source) if isinstance(node, ast.FunctionDef) and node.name == "open_sessions")
+    assert any(isinstance(node, ast.Name) and node.id == "LOGICAL_OPEN_PREDICATE" for node in ast.walk(method))
+
+
+def test_programs_current_opening_uses_the_declared_state_schema():
+    diagram = _text("docs/architecture/opc-programs.md")
+    opening = next(line for line in diagram.splitlines() if line.startswith("Managed program state has"))
+    schema = ast.parse(_text("scripts/engine/state/schema.py"))
+    steps = next(node.value for node in schema.body if isinstance(node, ast.AnnAssign) and node.target.id == "STATE_SCHEMA")
+    assert f"core `state` v{len(steps.elts)}" in opening
+
+
+def test_programs_store_label_keeps_park_columns_separate_from_history():
+    diagram = _text("docs/architecture/opc-programs.md")
+    label = next(line for line in diagram.splitlines() if 'ST[("state' in line)
+    assert "state (v12" in label
+    assert "parked_reason / parked_generation / parked_at / idle_at" in label
+    assert "logical-open indexes" in label
+    assert "**Status:** Replaced whole against merged `2a578068a` source" in diagram
+    assert "## 3. Key invariants verified on `2a578068a`" in diagram
+
+
+def test_history_archive_beacon_includes_the_parked_capture_inventory():
+    source = _text("scripts/oc_history.py")
+    beacon = source.split("id=opc-history@archive,", 1)[1].split("def archive(", 1)[0]
+    assert "Room.parked_sessions" in beacon
+    assert "idle and everyday" in beacon
+    tree = ast.parse(source)
+    inventory = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_neon_inventory_from_room")
+    readers = {node.func.attr for node in ast.walk(inventory) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
+    assert {"open_sessions", "parked_sessions", "purges_active", "session"} <= readers

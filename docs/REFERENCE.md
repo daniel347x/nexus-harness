@@ -1472,8 +1472,9 @@ with `oc.sh archive_daily --status`; a guide's commissioning record is not proof
 The current `run_daily` order is:
 
 1. Read all programs and active program Keep marks through Room. For each open program,
-   `_plan_and_cut_open_program` reads NEXUS freeze facts and every unclosed Room session, including
-   an OpenCode session whose process is not known. A missing or unresolved socket holds the
+   `_plan_and_cut_open_program` reads NEXUS freeze facts and the logical-open `Room.open_sessions`
+   inventory: active and idle-parked rows, including OpenCode with process not known;
+   everyday-parked rows are outside this inventory. A missing or unresolved socket holds the
    candidates; a resolved socket holds a frozen root when it overlaps in either ancestry direction.
    Pins, contested freezes, register problems, failed verification and damaged cut-ledger facts
    are reported as holds. Selection is not restricted to full programs and has no size threshold.

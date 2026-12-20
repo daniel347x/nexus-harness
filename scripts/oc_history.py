@@ -1527,7 +1527,7 @@ def _archive_row(key, backend, ident, core, reduced, **fields):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Copy native conversation bytes with Room-only attribution and exact name marks under the unified history_lock when mutating; guards Claude/OpenCode writes against canonical Room.purge state (purged/deleting skipped on unscoped scan, refused on explicit --session; Room errors and ArchiveWriteRefused older_capture fail loudly); enumerates post-C7 Neon via ordered Room.open_sessions(engine='antigravity', live=False) union paginated Room.purges_active + PK Room.session, capturing non-null transcript_path into archive.sqlite3 and history_captures with zero F_OFD_SETLK on ordinary live capture and reporting post-C7 missing/blank transcript_path rows in neon_without_transcript_path.,
+#   comment=Copy native conversation bytes with Room-only attribution and exact name marks under the unified history_lock when mutating; guards Claude/OpenCode writes against canonical Room.purge state (purged/deleting skipped on unscoped scan, refused on explicit --session; Room errors and ArchiveWriteRefused older_capture fail loudly); enumerates post-C7 Neon through _neon_inventory_from_room: logical-open Room.open_sessions, paginated Room.parked_sessions (idle and everyday), and paginated Room.purges_active + PK Room.session, capturing non-null transcript_path into archive.sqlite3 and history_captures with zero F_OFD_SETLK on ordinary live capture and reporting post-C7 missing/blank transcript_path rows in neon_without_transcript_path.,
 # ]
 def archive(con, selection, *, sources=None, room=None, settings=None, engine_store=None,
             recorded_by=None, require_caller=False, env=None, _lock_held=False):
