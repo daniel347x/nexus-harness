@@ -6,6 +6,7 @@ Call ``by_binding`` off the event loop (``asyncio.to_thread``).
 from __future__ import annotations
 
 from collections.abc import Collection
+import errno
 import os
 from pathlib import Path
 import sys
@@ -211,6 +212,12 @@ def _resolve_scope_dir(run_scope: str | None, cgroup_root: Path) -> Path | None:
     return Path(cgroup_root) / rel
 
 
+# @beacon[
+#   id=opc@scope_emptied,
+#   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,opc-neon-host,
+#   kind=ast,
+#   comment=ONE scope-emptied rule: boot-id change, cgroup.events populated 0, or ENOENT/ENODEV with the immediate parent directory present is emptied; parent missing or is_dir OSError, invalid path, malformed data or any other errno (EACCES, EPERM, EIO, EAGAIN, EBUSY) is not_known.,
+# ]
 def scope_emptied(
     run_scope: str | None,
     *,
@@ -218,8 +225,9 @@ def scope_emptied(
     boot_id_path: Path = BOOT_ID_PATH,
     cgroup_root: Path = _CGROUP_ROOT,
 ) -> Literal["emptied", "populated", "not_known"]:
-    """ONE scope-emptied rule (Design §3.1:27): boot-id change, ``cgroup.events`` ``populated 0``,
-    or ``ENOENT`` under a present immediate parent directory (reads ``cgroup.events`` only).
+    """ONE scope-emptied rule: boot-id change, ``cgroup.events`` ``populated 0``, or
+    ``ENOENT``/``ENODEV`` under a present immediate parent directory (reads ``cgroup.events`` only;
+    any other ``errno`` is ``not_known``).
     """
     current_boot = _read_boot_id(Path(boot_id_path))
     if current_boot is None or not isinstance(recorded_boot_id, str) or not recorded_boot_id.strip():
@@ -233,13 +241,13 @@ def scope_emptied(
     events = scope_dir / "cgroup.events"
     try:
         text = events.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENODEV):
+            return "not_known"
         try:
             return "emptied" if scope_dir.parent.is_dir() else "not_known"
         except OSError:
             return "not_known"
-    except OSError:
-        return "not_known"
 
     populated_value: str | None = None
     for line in text.splitlines():

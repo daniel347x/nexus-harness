@@ -76,6 +76,7 @@ UNITS: tuple[str, ...] = (
     f"{WINDOWS_WATCH}.service",
     f"{WINDOWS_WATCH}.timer",
     NS_PIN_UNIT,
+    "oc-claude-host@.service",
 )
 UNIT_TIMERS: tuple[str, ...] = (
     f"{INFRA_WATCH}.timer",
@@ -257,17 +258,21 @@ def unit_text(
 #   id=oc-engine@install_commands,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Build the exact Destination 2 installation commands for all 15 declared Unit 4 units (oc-engine.service, oc-engine-alert.service, oc-infra-watch, oc-engine-daily, oc-seat-cutoff, oc-access-heal, oc-workflowy-tab, oc-windows-watch, and the root boot pin oc-cgroup-ns-pin.service), verifying all 6 timers against config/field_ownership.toml [[units]] (system manager) with zero sudoers preflight; after daemon-reload it runs enable --now on the pin (a no-op on an already-active oneshot), and the install verb then reads the pin back through engine.identity.pinned_init_cgroup_ns and exits 2 on refusal.,
+#   comment=Build installation commands for all 16 unit files, including the root boot pin and the non-enabled Claude host template, or only explicitly selected files with daemon-reload and no enable. Verify all 6 timers against config/field_ownership.toml [[units]] (system manager), with zero sudoers preflight. A full install runs enable --now on the pin immediately after daemon-reload (a no-op on an already-active oneshot), before enabling the engine service and timers; the install verb then reads the pin through engine.identity.pinned_init_cgroup_ns and exits 2 on refusal.,
 # ]
 def install_commands(
     unit_dir: Path = UNIT_DIR,
     *,
     config_path: str | os.PathLike[str] | None = None,
+    unit_names: Sequence[str] | None = None,
 ) -> list[list[str]]:
-    """Return exact install commands for all 15 declared Unit 4 units after verifying timer rows in `[[units]]`.
+    """Install all 16 unit files or an explicit selection after verifying timer rows in `[[units]]`.
 
-    The root cgroup-namespace boot pin is enabled and started with `enable --now`: a fresh install writes the pin,
-    and an already-active oneshot is left as it is, so the pin never disappears during an install.
+    Selected-only installation writes only the named files and runs daemon-reload, never enabling any unit.
+    A full install includes the Claude host template without enabling it and enables the root cgroup-namespace
+    boot pin with `enable --now` immediately after daemon-reload, before enabling the engine service and timers.
+    A fresh install writes the pin; an already-active oneshot is left as it is, so the pin never disappears
+    during an install. The install verb then reads the pin back and exits 2 on refusal.
     """
     rows = _load_unit_registry_rows(config_path=config_path)
     timer_managers = {
@@ -281,12 +286,14 @@ def install_commands(
                 f"timer {timer_name!r} must be declared with manager='system' in config/field_ownership.toml [[units]]"
             )
     commands: list[list[str]] = []
-    for name in UNITS:
+    for name in UNITS if unit_names is None else unit_names:
         target = unit_dir / name
         commands.append(["sudo", "-n", "tee", str(target)])
         commands.append(["sudo", "-n", "chmod", "0644", str(target)])
+    commands.append(["sudo", "-n", "systemctl", "daemon-reload"])
+    if unit_names is not None:
+        return commands
     return commands + [
-        ["sudo", "-n", "systemctl", "daemon-reload"],
         ["sudo", "-n", "systemctl", "enable", "--now", NS_PIN_UNIT],
         ["sudo", "-n", "systemctl", "enable", f"{UNIT}.service"],
         *(["sudo", "-n", "systemctl", "enable", "--now", timer_name] for timer_name in UNIT_TIMERS),
@@ -297,7 +304,7 @@ def install_commands(
 #   id=oc-engine@unit_state,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Read live systemd unit properties via systemctl show on the unit's owner manager (system or --user, inheriting installed XDG_RUNTIME_DIR with zero code fallback and zero built-in timeout): returns exact LoadState, UnitFileState, ActiveState, SubState, Result, NRestarts, InvocationID (empty -> None), MainPID, ExecMainCode, and ExecMainStatus (absent/0 -> None), or ok=False with error on read failure.,
+#   comment=Read live systemd unit properties via systemctl show on the unit's owner manager (system or --user, inheriting installed XDG_RUNTIME_DIR with zero code fallback and zero built-in timeout): returns exact LoadState, UnitFileState, ActiveState, SubState, Result, NRestarts, InvocationID (empty -> None), MainPID, requested ControlGroup (empty or absent -> None), ExecMainCode, and ExecMainStatus (absent/0 -> None), or ok=False with error on read failure.,
 # ]
 def unit_state(
     name: str = f"{UNIT}.service",
@@ -306,7 +313,7 @@ def unit_state(
     properties: Sequence[str] = SHOWN,
     run: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Read live systemd properties via `systemctl show` on the unit's owner manager (zero timeout of its own)."""
+    """Read live systemd properties, including ControlGroup when requested, on the owner manager with no timeout."""
     cmd = ["systemctl", *(["--user"] if user else []), "show"]
     for prop in properties:
         cmd.extend(["-p", prop])
@@ -361,6 +368,7 @@ def unit_state(
         "n_restarts": int(restarts_raw) if restarts_raw.isdigit() else None,
         "invocation_id": inv_raw if inv_raw else None,
         "main_pid": int(main_raw) if main_raw.isdigit() and int(main_raw) > 0 else None,
+        "control_group": seen.get("ControlGroup") or None,
         "exec_main_code": exec_main_code,
         "exec_main_status": exec_main_status,
         "command": cmd,

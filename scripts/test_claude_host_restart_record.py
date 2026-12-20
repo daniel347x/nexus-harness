@@ -261,7 +261,7 @@ def test_phase_transitions_in_order(tmp_path: Path) -> None:
         socket_path=tmp_path / "w.sock",
         operation_id="op-warm-phases",
         target_commit="1" * 40,
-        health_fn=lambda: {"host_pid": 12001, "process_witness": old_w},
+        health_fn=lambda: {"host_pid": 12001, "process_witness": old_w, "operation_id": "old-test-start"},
         open_pidfd_fn=_open_fake_pidfd,
         signal_pidfd_fn=lambda fd, sig: None,
         wait_pidfd_fn=lambda fd: None,
@@ -298,7 +298,7 @@ def test_phase_transitions_in_order(tmp_path: Path) -> None:
         operation_id="op-compact-warm",
         warm=True,
         target_commit="3" * 40,
-        health_fn=lambda: {"host_pid": 12001, "process_witness": old_w},
+        health_fn=lambda: {"host_pid": 12001, "process_witness": old_w, "operation_id": "old-test-start"},
         open_pidfd_fn=_open_fake_pidfd,
         signal_pidfd_fn=lambda fd, sig: None,
         wait_pidfd_fn=lambda fd: None,
@@ -380,7 +380,8 @@ def test_plain_start_is_kind_start_with_witness(tmp_path: Path, monkeypatch: pyt
         threading.Thread(target=_writer, daemon=True).start()
         return 61001
 
-    monkeypatch.setattr(restart, "_default_spawn_host", _spawn_checking_commit)
+    start_host = restart.start_host
+    monkeypatch.setattr(restart, "start_host", lambda **kwargs: start_host(spawn_fn=_spawn_checking_commit, **kwargs))
     monkeypatch.setattr(
         restart,
         "_capture_witness",
@@ -408,7 +409,7 @@ def test_pidfd_stop_and_ready_pipe_no_sleep_poll_or_receipt(tmp_path: Path) -> N
 
     def _health() -> dict[str, Any]:
         events.append("health")
-        return {"host_pid": 31001, "process_witness": old_w}
+        return {"host_pid": 31001, "process_witness": old_w, "operation_id": "old-test-start"}
 
     def _open_pidfd(pid: int, pid_start: int, boot_id: str) -> tuple[str, int | None]:
         events.append(f"open_pidfd:{pid}:{pid_start}:{boot_id}")

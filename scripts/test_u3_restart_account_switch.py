@@ -243,7 +243,7 @@ def test_account_switch_committed_happy_path_and_pane_row_shape(
 
     def _health() -> dict[str, Any]:
         events.append("health")
-        return {"host_pid": 41001, "process_witness": old_w}
+        return {"host_pid": 41001, "process_witness": old_w, "operation_id": "old-test-start"}
 
     def _on_phase(phase: str) -> None:
         nonlocal transition_locked_at_old_stopped
@@ -376,7 +376,7 @@ def test_account_switch_unchanged_preserves_version_and_uses_i3_caller(
             profile_reader=fx["profile_reader"],
             prepare_dir_fn=lambda *a, **kw: prepare_calls.append((a, kw)),
             target_commit="2" * 40,
-            health_fn=lambda: {"host_pid": 42001, "process_witness": old_w},
+            health_fn=lambda: {"host_pid": 42001, "process_witness": old_w, "operation_id": "old-test-start"},
             open_pidfd_fn=_open_fake_pidfd,
             signal_pidfd_fn=lambda fd, sig: None,
             wait_pidfd_fn=lambda fd: None,
@@ -412,7 +412,7 @@ def test_account_switch_unchanged_preserves_version_and_uses_i3_caller(
             profile_reader=fx["profile_reader"],
             prepare_dir_fn=lambda directory, mirror_preferences=False: None,
             target_commit="2" * 40,
-            health_fn=lambda: {"host_pid": 42002, "process_witness": {"pid": 42002, "pid_start": 4202, "boot_id": "boot-u"}},
+            health_fn=lambda: {"host_pid": 42002, "process_witness": {"pid": 42002, "pid_start": 4202, "boot_id": "boot-u"}, "operation_id": "old-test-start"},
             open_pidfd_fn=_open_fake_pidfd,
             signal_pidfd_fn=lambda fd, sig: None,
             wait_pidfd_fn=lambda fd: None,
@@ -667,7 +667,7 @@ def test_post_stop_selection_moved_race_keeps_newer_choice_and_starts_replacemen
                 profile_reader=fx["profile_reader"],
                 prepare_dir_fn=lambda directory, mirror_preferences=False: None,
                 target_commit="5" * 40,
-                health_fn=lambda: {"host_pid": 45001, "process_witness": old_w},
+                health_fn=lambda: {"host_pid": 45001, "process_witness": old_w, "operation_id": "old-test-start"},
                 open_pidfd_fn=_open_fake_pidfd,
                 signal_pidfd_fn=lambda fd, sig: None,
                 wait_pidfd_fn=lambda fd: None,
@@ -779,7 +779,7 @@ def test_post_stop_folder_target_mismatch_still_starts_replacement_host(tmp_path
                 profile_reader=fx["profile_reader"],
                 prepare_dir_fn=lambda directory, mirror_preferences=False: None,
                 target_commit="6" * 40,
-                health_fn=lambda: {"host_pid": 46001, "process_witness": old_w},
+                health_fn=lambda: {"host_pid": 46001, "process_witness": old_w, "operation_id": "old-test-start"},
                 open_pidfd_fn=_open_fake_pidfd,
                 signal_pidfd_fn=lambda fd, sig: None,
                 wait_pidfd_fn=lambda fd: None,

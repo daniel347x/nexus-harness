@@ -3136,7 +3136,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.close,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Stop the recorded Neon generation through close_task.stop_generation(reason='close'): fill missing generation/witness/scope from the core row, mark the matching resident stream closing, then delegate verified pidfd and direct cgroup.kill effects. No close-intent, park or drained_generation write, and no card or decider read.,
+    #   comment=Stop the recorded Neon generation through close_task.stop_generation(reason='close'): fill missing generation/witness/scope from the core row, mark the matching resident stream closing, then delegate verified pidfd and off-loop KillUnit effects. census.scope_emptied alone chooses after any KillUnit failure. No close-intent, park or drained_generation write, and no card or decider read.,
     # ]
     async def close(
         self,

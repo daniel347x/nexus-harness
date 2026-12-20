@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-host-core`, `opc-claude-host-sessions`, `opc-claude-restart`.
 **Related diagrams:** [Claude host sessions](opc-claude-host-sessions.md) (`opc-claude-host-sessions`), [host store](opc-host-store.md) (`opc-host-store`), [host callers](opc-host-callers.md) (`opc-host-callers`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`).
-**Status:** Host start, containment and warm handoff checked at `8dca464c6`, with the same lifecycle code as `origin/main` at `cebc92e86`. This is the implemented Before, not a proposed systemd host service. The separate close integration `d2/followup-close-integration` at `01c60d583` is a pending baseline, not assumed to be on main. The IPC overview retains its earlier `2a578068a` baseline.
+**Status:** Host start, containment and warm handoff implement KCOMXG rev 5 on the accepted close baseline `01c60d583`, replacing the committed Before `40a3a8377`. The IPC overview retains its earlier `2a578068a` baseline. Publication and live activation are separate from this source diagram.
 
 One local supervisor (`claude_host.sh` → `claude_host.py` → `claude_headless/host.py::Host`) owns native Claude Code and Antigravity child processes over a length-prefixed Unix domain socket (`wire.py`). Every managed session state lives in `engine.sqlite3` (`Room`), while `host.sqlite3` (`claude_headless/store.py`) holds strictly the two restart-lifecycle tables (`restart_record.py`).
 
@@ -40,29 +40,27 @@ flowchart LR
     DG --> EDB
 ```
 
-## 2. Host start and inherited containment
+## 2. Host start and instance containment
 
-`restart.run_restart` is the lifecycle driver for start, warm restart, account switch and offline compaction. It holds `restart.lock` and records its operation in `host.sqlite3`. `_default_spawn_host` builds `service_environment('claude-host')`, then calls `Popen(host_argv(...))` with `--operation-id`, `--_ready-fd`, `--env-built`, `pass_fds=(ready_fd,)` and `start_new_session=True`. Environment cleaning and `setsid` do not change cgroup membership.
+`restart.run_restart` remains the start, warm, account and compact owner under `restart.lock`, recording its operation in `host.sqlite3`. Before stopping an old host, it renders and installs the template through `oc_engine.install_commands`: `sudo -n tee`, `chmod 0644`, then completed `daemon-reload`. The template is not enabled. The starter uses `sudo -n systemctl start` only, never `systemctl stop`.
 
 ```mermaid
 flowchart TB
     ENTRY["claude_host.sh start / oc.sh claude_restart<br/>published source entry -> restart.run_restart"]
     DRIVER["restart.lock + restart_operations row<br/>target commit and operation id held by this driver"]
-    SPAWN["restart._default_spawn_host<br/>service_environment('claude-host')<br/>Popen(host_argv(...), start_new_session=True)"]
-    CHECK{"memory_cap_host.host_argv<br/>caller in engine-room-tools.slice<br/>or a descendant?"}
-    ESCAPE["memory_cap_host.py child<br/>escape_host rechecks cgroup<br/>sudo -n tee /sys/fs/cgroup/init.scope/cgroup.procs<br/>then exec; migration error exits"]
-    INHERIT["Unwrapped argv<br/>host inherits caller's cgroup unchanged<br/>including a Neon generation scope"]
-    HOST["claude_host.py --env-built serve<br/>Host takes host.lock; adoption reads recorded witnesses<br/>serve starts adopted I/O, binds socket, writes ready pipe"]
+    INSTALL["oc_engine.install_commands<br/>render and install template; daemon-reload<br/>before the old-main pidfd stop"]
+    SPAWN["restart._default_spawn_host<br/>sudo -n systemctl start oc-claude-host@id.service<br/>id is the driver's held operation id"]
+    UNIT["Type=notify · NotifyAccess=main<br/>Slice=engine-room.slice · KillMode=process<br/>Restart=no · TimeoutStartSec=infinity<br/>ExecStart claude_host.sh --operation-id %i serve"]
+    HOST["claude_host.py serve<br/>service_environment('claude-host') across exec keeps NOTIFY_SOCKET<br/>host.lock; adoption; adopted I/O; socket bind; READY=1"]
+    RESULT["One direct unit-state read<br/>ActiveState, SubState, Result, MainPID, InvocationID, ControlGroup<br/>match MainPID kernel cgroup to ControlGroup<br/>capture witness after notify; record before completion"]
     CLAUDE["channels.spawn without scoped spawner<br/>Claude child uses setsid, inherits host cgroup<br/>no dedicated Claude generation scope"]
     NEON["Neon scoped spawner<br/>gated child moved to its own engine-room.slice scope<br/>see opc-neon-host.md"]
-    ENTRY --> DRIVER --> SPAWN --> CHECK
-    CHECK -->|"yes"| ESCAPE --> HOST
-    CHECK -->|"no"| INHERIT --> HOST
+    ENTRY --> DRIVER --> INSTALL --> SPAWN --> UNIT --> HOST --> RESULT
     HOST --> CLAUDE
     HOST --> NEON
 ```
 
-The escape is tools-slice-only, not a general host placement guarantee. A restart launched from a Neon generation can therefore leave the new host and later Claude children in that generation's scope. Neither the host nor its Claude children are moved merely by cleaning environment variables or creating a new process session. No systemd host template or notify readiness exists on this path.
+The instance's kernel cgroup under `engine-room.slice` is independent of the caller's Neon scope, tools slice or `/init.scope`. The starter compares the one MainPID's kernel cgroup with that instance's systemd-reported `ControlGroup` from the same unit read, without constructing a slice path or scanning processes. `host_argv` and `escape_host` remain for non-Claude-host callers only. No production host `Popen`, ready pipe, per-start environment file or phase-based operation lookup remains; `spawn_fn` and the rig's pipe are test-only. A missing `health.operation_id` is a named refusal, not a phase lookup.
 
 ## 3. Warm handoff: stop the host, not its native generations
 
@@ -72,8 +70,10 @@ sequenceDiagram
     participant R as restart_record / host.sqlite3
     participant H as Old Host
     participant K as Kernel pidfd
+    participant S as systemd instance
     participant N as Successor Host
     D->>R: Under restart.lock, record operation and health's whole old-host witness
+    D->>D: Install template and complete daemon-reload before old stop
     D->>R: phase = stopping_old
     D->>K: Open verified pidfd; SIGTERM this host main process only
     K->>H: begin_shutdown
@@ -85,37 +85,34 @@ sequenceDiagram
     D->>K: I-9 read_process must say gone
     D->>R: phase = old_stopped; account CAS or compaction if requested
     D->>R: phase = starting_new
-    D->>N: Popen via host_argv, operation id and ready-pipe write fd
-    par Driver records witness before reading ready
-        D->>R: Record captured whole successor witness
-        D->>D: Block on ready-pipe read without deadline
-    and Successor initializes concurrently
-        N->>R: adopted_drained_streams(operation id); match successor witness only when populated
-        N->>N: Adopt recorded generations; start I/O; bind Unix socket
-        N-->>D: Ready-pipe JSON, possibly buffered before parent reads
-    end
-    D->>D: Validate ready JSON and matching operation id
+    D->>S: sudo -n systemctl start oc-claude-host@held-id.service
+    S->>N: ExecStart with --operation-id %i in the instance cgroup
+    N->>R: adopted_drained_streams(passed operation id); match new_host witness only when populated
+    N->>N: Adopt recorded generations; start I/O; bind Unix socket
+    N-->>S: READY=1 through NOTIFY_SOCKET
+    S-->>D: Synchronous start job outcome, without deadline
+    D->>S: One read of ActiveState, SubState, Result, MainPID, InvocationID, ControlGroup
+    D->>K: Match this MainPID's kernel cgroup to the reported ControlGroup
+    D->>K: Capture whole witness from this MainPID
+    D->>R: record_successor_witness before completion
     D->>R: phase = completed, or aborted for a retained account-selection refusal
 ```
 
 `mark_drained` writes the stopping operation found by its old-host witness; the host's own start operation is only a fallback. `restart_drained_streams` permits successor input only for explicitly named streams with valid warm-drain evidence. This host handoff is not `close_task.stop_generation`, and does not set a session's `drained_generation`. Session exit readers own that separate drain receipt.
 
-The driver records start/readiness errors through `record_error`. Only `spawn_failed` or `ready_pipe_eof`, after the old host stopped, cause `restart.main` to attempt one plain `start_host` operation. Witness uncertainty, pipe read errors and mismatched ready JSON do not trigger that recovery. Account switch holds the account-transition lock, checks the target before stopping and records its selection answer at `old_stopped`; even a selection refusal proceeds through replacement start.
+The same verified-pidfd stop works for the already-running Popen host at first activation; its old operation id is not presumed to name a loaded unit. `KillMode=process` leaves setsid native children alive after main exit or a unit stop. No Claude per-session scope is added.
 
-### Session close baseline, separate from host warm drain
+The driver records start outcomes through `record_error`. The command return code and one direct unit result, never message text, distinguish failed-before-active (`spawn_failed`) from main-exited-before-notify (`ready_pipe_eof`). Only those existing codes after old stop permit `restart.main`'s one plain-start recovery. Lost outcome, absent unit read and witness or container uncertainty do not. Account selection and compaction keep their existing owners and ordering.
 
-| Baseline | Close route into the unchanged generation stop |
-|---|---|
-| Current main | Ordinary close uses `sessions.request_close`, waits for no passing writes, then calls the host stop actuator. A closing `sessions.stop` writes the terminal close through its existing close writer. |
-| Pending `d2/followup-close-integration` at `01c60d583` | Ordinary close uses `oc_seat.park_session` and the sole `sessions.park(reason='everyday')` writer before the passing wait and existing stop. A closing `sessions.stop` parks unless quick sealing already closed it. `park_stop_owed` reads the stored parked generation and `drained_generation` to offer the same stop again until drain is proved. Terminal close remains separate. |
+### Session close, separate from host warm drain
 
-That pending baseline changes close admission and stored progress, not host creation, the ready pipe, warm stream handoff, Neon scope creation, `close_task.stop_generation` or `census.scope_emptied`.
+The accepted close baseline `01c60d583` uses `oc_seat.park_session` and the sole `sessions.park(reason='everyday')` writer before passing-write wait and generation stop. `park_stop_owed` reads stored parked and drained generations to retry that existing stop; terminal close remains separate. KCOMXG changes scope escalation inside that actuator, not park or drain ownership. Activation remains Manager-owned, including template authorization and the recorded ending of the four Claude generations already trapped in old Neon scopes; no actuator branch reads that record.
 
 ## 4. Other host boundaries
 
 | Component | Source path | Verified contract |
 |---|---|---|
-| Startup & env | `claude_host.sh`, `restart._default_spawn_host`, `claude_host.main` | Published-source launcher; starter builds `service_environment('claude-host')` and passes `--env-built`. Direct production `serve` rebuilds and execs that environment when not already built. This does not move cgroups. |
+| Startup & env | `claude_host.sh`, `restart._default_spawn_host`, `claude_host.main` | The published-source launcher runs the operation's `oc-claude-host@id.service` through synchronous `systemctl start`; the template passes `--operation-id %i serve`, without a ready pipe or `--env-built`. `serve` builds and re-execs `service_environment('claude-host')`, retaining `NOTIFY_SOCKET`, then binds and notifies READY=1. Systemd supplies containment. |
 | Peer attestation | `host.py::connection`, `host.py::dispatch` | Rejects caller-supplied `attested_peer`, `auto_initialize`, and IPC resume `cwd`/`system_prompt`; attests privileged unit peers solely via `SO_PEERPIDFD`. |
 | Sealed one-shot writer | `host.py` (`one_shot_future`), `launch.py` (`output_tokens`) | Merged in Wave 30 H6 (`af075771f`); single-source `writer_result` and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` forwarding. |
 | Delete guard | `claude_headless/delete_guard.py`, `host.py` | Enforces scratch/temp/worktree containment; emits I-3 attested denial notice with `call_id` to `role:desk` without overturning the denial. |

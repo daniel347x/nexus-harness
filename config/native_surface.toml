@@ -30,8 +30,11 @@ windows_user_tail = ["AppData/Local/Microsoft/WindowsApps"]  # resolved at build
 starter = [
   "TERM", "DISPLAY", "WAYLAND_DISPLAY", "PULSE_SERVER", "WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV",
   "WSL2_GUI_APPS_ENABLED",
+  "NOTIFY_SOCKET",
 ]
 own = []
+[service.claude-host.why]
+NOTIFY_SOCKET = "systemd Type=notify readiness socket forwarded across the serve environment exec so Host.serve sends READY=1 after adoption and binding its Unix socket"
 
 [service.opencode]
 starter = [

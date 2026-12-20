@@ -3623,7 +3623,7 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Start adopted session I/O, bind the single Unix socket under host.lock, notify optional ready_fd without aborting on EPIPE, run channels.tail_tick, and keep the listener serving health and I-8 closes through SIGTERM drain_and_exit.,
+    #   comment=Start adopted session I/O and bind the single Unix socket under host.lock before sending READY=1 to the systemd instance through NOTIFY_SOCKET; optional ready_fd is test-only. Run channels.tail_tick and keep health and I-8 closes available through SIGTERM drain_and_exit, leaving native children alive for adoption.,
     # ]
     async def serve(self) -> None:
         """Start adopted sessions, bind the IPC socket, signal readiness, and serve until drain completes."""
@@ -3645,6 +3645,11 @@ class Host:
                 probe.close()
         self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
         self.socket_path.chmod(0o600)
+        notify_socket = os.environ.get("NOTIFY_SOCKET")
+        if notify_socket:
+            address = "\0" + notify_socket[1:] if notify_socket.startswith("@") else notify_socket
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+                notifier.sendto(b"READY=1", address)
         self._write_ready_pipe()
         self.channel_tail_task = asyncio.create_task(channels.tail_tick(self))
         loop = asyncio.get_running_loop()

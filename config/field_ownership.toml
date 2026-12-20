@@ -321,6 +321,11 @@ kind = "job"
 unit = "oc-park.service"
 acts = ["own_failure", "idle_park"]
 
+# oc-claude-host@.service is installed by oc_engine.install_commands but is not a watched row:
+# this inventory names exact units expected to remain active (or timer jobs), not non-enabled
+# per-operation template instances. Restart=no and run_restart own their lifetime; listing the
+# inactive template as continuous_service would create a false infrastructure failure.
+# No non_session_actors grant or Manager App admission is added for this template.
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
