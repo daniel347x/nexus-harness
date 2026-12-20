@@ -62,7 +62,7 @@ def _environ_matches_generation(raw: bytes, session_bytes: bytes, gen_bytes: byt
 #   id=opc@census.by_binding,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Own-UID /proc scan discovering live processes carrying exact CC_CONTEXT_EXECUTION_ID and CC_CONTEXT_GENERATION for Claude population stop; names every unreadable own-UID /proc entry in unknown_proc_entries with zero swallows or subprocess/uptime fallbacks.,
+#   comment=Own-UID /proc scan for exact CC_CONTEXT_EXECUTION_ID and CC_CONTEXT_GENERATION; every unreadable own-UID environ or stat is unknown_proc_entries with no start-time floor, no cgroup exclusion and no swallow.,
 # ]
 def by_binding(
     session_id: str,
@@ -77,6 +77,7 @@ def by_binding(
     Returns ``{"processes": [{"pid": int, "pid_start": int}, ...], "unknown_proc_entries": [...]}``.
     Vanished entries (``FileNotFoundError`` / ``ProcessLookupError``) are skipped; every other
     ``OSError`` or unparseable ``stat`` on an own-UID entry is recorded in ``unknown_proc_entries``.
+    There is no start-time floor and no cgroup exclusion.
     """
     if not isinstance(session_id, str) or not session_id:
         raise ValueError("session_id must be a non-empty string")

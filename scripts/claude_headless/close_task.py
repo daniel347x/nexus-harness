@@ -256,7 +256,7 @@ def _dedupe_unknown(entries: list[dict]) -> list[dict]:
 #   id=claude-headless@stop_generation,
 #   slice_labels=opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=Sole generation stop for reason='close' or 'replace', separate from warm-host drain: verify boot identity and hold frontend pidfd. For run_scope use only census.scope_emptied, SIGTERM the frontend, then directly write cgroup.kill and SIGKILL any remaining frontend; pidfd and cgroup.events waits yield via loop.add_reader with 10 s graces. Unscoped Claude uses off-loop census.by_binding and verified population pidfds. Return the seven-key stop result without writing close intent, park, host.sqlite3 or drained_generation.,
+#   comment=Sole generation stop for reason='close' or 'replace': verified frontend pidfd, then scoped cgroup.kill or unscoped census.by_binding. A non-empty unknown_proc_entries returns not_known even when no identity-carrying process remains. Writes no close intent, park, host.sqlite3 or drained_generation.,
 # ]
 async def stop_generation(
     owner: Any,
@@ -273,7 +273,7 @@ async def stop_generation(
     boot_id_path: Path = BOOT_ID_PATH,
     cgroup_root: Path = _CGROUP_ROOT,
 ) -> dict:
-    """Stop one session generation via verified pidfd + cgroup.kill (when scoped) or own-UID identity population."""
+    """Stop one session generation via verified pidfd + cgroup.kill (when scoped) or own-UID identity population. A non-empty unknown_proc_entries returns not_known even when that population is already gone."""
     del owner  # Preserved per locked signature; stop_generation never mutates host state or stores records.
     if reason not in ("close", "replace"):
         raise ValueError(f"invalid stop_generation reason: {reason!r} (expected 'close' or 'replace')")
