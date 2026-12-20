@@ -1009,3 +1009,56 @@ def test_phone_chip_guide_does_not_promise_a_cache_or_free_provider_reads():
     for current in ("STRIP_USAGE_MS", "90 s", "15 s", "raw CLI object",
                     "versioned usage envelope", "not a server cache"):
         assert current in phone
+
+
+def test_steer_reference_uses_explicit_recipients_not_coverage_or_prefix_resolution():
+    text = " ".join(_section("Steering: `oc.sh steer`").split())
+    assert "bare `--manager`, `current` and `inbox` address `role:inbox`" in text
+    for current in (
+        "`--manager desk` addresses `role:desk`",
+        "`--manager primary` addresses `role:primary`",
+        "exact recorded session id", "not a unique-prefix lookup",
+        "not watch coverage or a page tag",
+    ):
+        assert current in text
+    for obsolete in ("else the current primary", "standing agent page", "or unique prefix"):
+        assert obsolete not in text
+
+
+def test_steer_reference_separates_recorded_sender_labels_from_ruling_authority():
+    text = " ".join(_section("Steering: `oc.sh steer`").split())
+    assert "other ordinary callers use `session ID`" in text
+    for current in (
+        "recorded primary-seat metadata", "integer seat number",
+        "`manager_fork` alone is non-Manager",
+        "missing session identity is refused",
+        "complete role-specific label projection", "actual ruling grant",
+    ):
+        assert current in text
+    assert "from a Manager or its fork, relays Dan" not in text
+
+
+def test_steer_reference_names_the_optional_record_parent_and_commit_boundary():
+    text = " ".join(_section("Steering: `oc.sh steer`").split())
+    assert "capture requires explicit `--record`" in text
+    for current in (
+        "target's recorded socket", "caller's recorded socket",
+        "program's recorded `notes_ap`", "no root or ConductorState fallback",
+        "post-commit freeze failure", "does not undo the committed message",
+        "keyed retry", "required filing",
+    ):
+        assert current in text
+    for obsolete in ("always recorded", "with or without `--record`", "`in_flight`"):
+        assert obsolete not in text
+
+
+def test_steer_reference_does_not_teach_ignored_reminder_or_idle_force_behavior():
+    text = " ".join(_section("Steering: `oc.sh steer`").split())
+    assert "no current worker-reminder injection" in text
+    for current in (
+        "`--no-reminder` is parsed", "direct-steer reminder remains required",
+        "`--force-context`", "not an idle-worker override",
+        "pre-commit refusal", "replacement command is not guaranteed",
+    ):
+        assert current in text
+    assert "`--force` sends even if the worker is idle" not in text

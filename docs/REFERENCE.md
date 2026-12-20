@@ -436,41 +436,46 @@ program lifecycle and closes its exact cohort returned by the seal transaction.
 
 > Operational `oc.sh steer` / `oc.sh ask` client edges (`M2`) reconcile in `10d`. Dan's cut `[ap:U2PV19]` permanently removed `steer --offer` (`oc.sh ask` offers and Desk `oc.sh desk run --offer-token` stay).
 
-`oc.sh steer` sends a message to a program's live Conductor or worker, a standing agent page, or a Manager
-conversation (`--manager`), labelled with its true sender.
+`oc.sh steer` commits one Mail message addressed by the caller's explicit program, standing-seat or session
+operand. A body label is not delivery, handling or proof of ruling authority.
 
-- **Targets:** give a positional program root or standing agent page (e.g. `[ap:Y3DWY2]`, omitted with `--manager`),
-  or `--manager [NNN|NNN-x|ID|current|inbox|primary]`. Bare `--manager` (or `current`) reaches the Manager on duty:
-  the inbox agent while it covers, else the current primary (a non-Manager naming the current primary by number also
-  reaches the inbox while it covers). `inbox` names the inbox agent itself; `primary` names the current primary itself,
-  never the inbox (used by watch and inbox batches; Seat allocator notices still route to the inbox while it covers).
-  Dan's steering rules decide (`oc.sh managers --help`). `--sid SID` overrides the registry lookup with an explicit
-  OpenCode `ses_…` (or unique prefix), Claude `cc-…` (exact or `cc-` + 8+ hex), or Antigravity `agy-…` (exact or
-  `agy-` + 8+ hex) session id.
-- **Message kinds & sender labels:** `--file FILE` reads UTF-8 text (`-` = stdin). `--rules` sends a ruling
-  (authority): from a Manager or its fork, relays Dan's ruling as `Dan rules:` (or with `--under [ap:X]`, the Manager's
-  own `Manager-Session-‹yours› rules, under [ap:X]:`, never Dan's; from the inbox agent only `[ap:9YT8P2]`, Dan's
-  standing permission); from a Conductor, its own ruling to its program's sessions only. With `--rules` alone (Dan's
-  ruling relayed), `--adds-file F` (`-` = stdin when `--file` is a file) appends the Manager's own reading below his
-  words under `Manager-Session-‹yours› adds (its reading, not Dan's):`. `--asks` sends a correlated question;
-  `--writes` sends a non-ruling steer. Both use the same delivery default and are
-  labelled as the sender's (`Manager-Session-‹yours› writes:`, `Conductor -NNN of [ap:P] writes:`,
-  `worker on [ap:S] writes:`). Questions and steers reach a busy agent at its next supported native pause.
-  Explicit `--queue` requests delivery after the current turn ends. Fixed
-  script identities: `--allocator` (`Seat allocator`, never `--rules`), `--tripwire` (`Sentinel tripwire`,
-  `--manager --asks` to the current primary only, up to 8,000 chars), and `--desk NNN` (`Desk-NNN`, `--rules` only with
-  `--under DESK_PERMISSION` to a program, `--asks` to a program or `--manager primary` up to 64,000 chars for whole
-  stamped rulings; never Dan's). Caller identity and Manager stamps come solely from I-3 session attestation and Room
-  (retired at C7: `--session`/`--remember` stamp persistence in `scripts/.oc_config.json`; remaining Unit 4 Chain 1
-  cleanup on `oc_steer.py` pending-flag stubs waits for the final changed-dependency check).
-- **Recording & worker steers:** `--record` captures the steer as `📨 Steer · …` (`#prog-steer--expand`) in the
-  program's `📁 Working notes` else root (worker steer: under `--socket`, else ConductorState `in_flight`, else root;
-  Manager steer: in the target session's Dock; non-Manager to Manager: always recorded — worker, lead seat or helper
-  under its own socket, Conductor in Working notes else root). Dan's own words (`Dan rules:` / `Dan writes:`) and
-  Manager steers into a program (primary, sub-session, fork; own words, delegated rulings and adds below Dan's
-  words) are recorded with or without `--record`; the report door still gathers only Dan's words. For worker steers,
-  `--force` sends even if the worker is idle (normally refused because nobody awaits an idle worker), and
-  `--no-reminder` omits the one-line `steers_received` reminder appended to the message.
+- **Targets:** a positional `[ap:P]` or `program:[ap:P]` names the program recipient; `--sid ID` selects an
+  exact recorded session id, not a unique-prefix lookup or a socket-to-session resolver. With `--sid`, an optional
+  positional AP does not choose the recipient. Do not combine `--manager` with a positional program or `--sid`.
+  The bare `--manager`, `current` and `inbox` address `role:inbox`; `--manager desk` addresses `role:desk`;
+  `--manager primary` addresses `role:primary`. Selection follows those operands, not watch coverage or a page tag.
+  `--manager NNN` reads the recorded primary-seat number; `NNN-x` reads that primary's recorded `manager_sub`
+  children and exact label, with pagination. `--manager ID` reads the exact session row. Manager-target admission
+  requires the actual primary holder: current or former primary holders and `manager_sub` callers are Managers;
+  `manager_fork` alone is non-Manager. A non-Manager may send `--asks` only to the current primary or an admitted
+  open sub-session, with a 1,500-character body cap. Missing facts and closed targets are reported, not inferred.
+  Intended inbox fallback, complete coverage and notice integration remain required, not effects of this decoder.
+- **Message kinds & sender labels:** `--file FILE` reads UTF-8 text (`-` = stdin). Choose exactly one of
+  `--rules`, `--writes` or `--asks`; `--asks` commits kind `ask`, while the other two commit kind `steer`.
+  Preserve the actual ruling grant: a Manager relays Dan's actual words or its delegation, a Conductor redirects
+  its own program, and a worker or lead seat redirects its own helper. Admission and labels do not certify that
+  complete authority or ownership policy. The composer uses recorded primary-seat metadata and an integer seat
+  number for `Manager-Session-NNN`; `--rules` without `--under` uses `Dan rules:` and the relay suffix.
+  With `--under`, that Manager speaks under the named delegation; other ordinary callers use `session ID`.
+  I-3 missing session identity is refused, not treated as Dan's terminal. Truthful Dan-origin labeling and
+  complete role-specific label projection remain required. `--adds-file F` appends the caller's reading separately;
+  the labelled `Manager-Session-NNN adds (its reading, not Dan's):` prefix belongs to the relayed-Dan composition.
+  Only one file input may use stdin. Named senders end `(from SENDER, not Dan)` without a shell reply command;
+  older `reply with` and role labels remain display/history recognition, not current emission.
+  `--allocator` requires the held allocator seat; `--desk NNN` requires the held Desk seat and matching number.
+  `--tripwire` requires attested `job:oc-tripwire`, `--asks`, the current primary target and at most 8,000 characters:
+  use `--manager primary`, not the inbox route. Speaker flags do not replace the actual ruling grant.
+- **Recording & worker steers:** Workflowy capture requires explicit `--record`, independently of sender label
+  or Manager admission. `--socket` chooses the parent; otherwise an exact-session target needs the target's recorded
+  socket, a standing-seat target needs the caller's recorded socket, and a program target needs the program's recorded
+  `notes_ap`. There is no root or ConductorState fallback. Capture precedes Mail commit, and freeze follows it:
+  a post-commit freeze failure does not undo the committed message. A keyed retry can return the existing receipt
+  before capture; required filing is not supplied by an admission check or a `Dan rules:` label.
+  The CLI has no current worker-reminder injection: `--no-reminder` is parsed, but `_compose_body` supplies no
+  reminder to `compose`. The direct-steer reminder remains required. Direct-session context handling uses
+  `--force-context`, not an idle-worker override; it sends on unknown context and can refuse at a known land-by line.
+  A pre-commit refusal commits no new message; read the actual reason and any supplied remedy. A complete
+  replacement command is not guaranteed.
 - **Delivery, queueing, disposition & dry run:** asks and steers default to the next supported native pause between tool calls.
   Explicit `--queue` holds the message until the current turn ends; it does not change an ask's correlation.
   Post-commit and keyed-retry receipts read `Room.recipient_disposition` (the single delivery-aware evaluator shared with
