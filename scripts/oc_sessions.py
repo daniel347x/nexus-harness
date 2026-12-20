@@ -1468,7 +1468,7 @@ def _shelf_selection(spec: str | None) -> list[tuple[str, str, str]]:
                 seen.add(s[0])
                 out.append(s)
     if not out:
-        raise SystemExit("--shelf matched no shelf; run `oc_shelves.py --list` for the table")
+        raise SystemExit("--shelf matched no shelf; run `oc.sh shelves --list` for the table")
     return out
 
 

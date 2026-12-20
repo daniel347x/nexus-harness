@@ -3,10 +3,11 @@
 
 THE PROBLEM IT KILLS: every program needs the right Brief Templates and Worker Clauses picked,
 and "what exactly is on that shelf?" has always meant hunting through Workflowy by hand. From
-Manager-Session-075 onward that friction is gone: one command prints every shelf's children —
-recursive names, with a first-two-lines note preview per child by default — so the Manager (or
-Dan, or a program being seeded) can see the clauses, briefs, manuals, guidance pages and audit
-bars at a glance and cite them by the AP-ID printed on every row.
+Manager-Session-075 onward one command selects shelves and prints their direct children —
+not recursive descendants — with two non-empty note lines per child by default. Preview lines
+are clipped at 150 characters. Each row carries its AP-ID or UUID, so the Manager (or Dan, or a
+program being seeded) can find the clauses, briefs, manuals, guidance pages and audit bars.
+Bare invocation prints only the declared shelf table without fetching Workflowy.
 
 Shelves (default roots; --shelf overrides to one, fuzzy-matched):
     briefs       📨 Brief Templates (Manager Sessions)            [ap:C1AZJS]
@@ -22,13 +23,13 @@ Subshelves (Manager-Session-076): a shelf may hold child Docks that are shelves 
 (today: HELPER CLAUSES, SEATS, RECON, SEED ROUNDS and FAN FACETS under the Toolkit's Worker Clauses). SUBSHELVES below keys each one to its parent shelf;
 the shelf snapshot nests each subshelf's derivative copy beneath its shelf's copy.
 
-Usage (Windows, from the repo root):
+Usage (WSL, through the oc.sh launcher):
     oc.sh shelves                     # print the shelf table (fast, no Workflowy fetch)
     oc.sh shelves --list              # same shelf table
     oc.sh shelves clauses             # one shelf by key (or --shelf clauses)
     oc.sh shelves clauses --all       # previews for EVERY child of that shelf
     oc.sh shelves --all               # preview every shelf (first --limit children each)
-    oc.sh shelves clauses --full      # full notes instead of 2-line previews
+    oc.sh shelves clauses --full      # every direct child's note; lines clipped at 170 characters
     oc.sh shelves clauses --limit 20  # more previews per shelf (default 8; 0 = all)
     oc.sh shelves --modal             # push every shelf into the Markdown modal (no console fetch)
 
@@ -36,6 +37,8 @@ TWO SURFACES, TWO DEFAULTS (Dan, Manager-Session-075) — a run can serve both a
 has its own independent default, so no flag combinations ever need thinking about:
   · TOOL OUTPUT (the console text an agent reads) — PREVIEWS by default (first 2 note lines per child,
     first --limit children per shelf): context-frugal. `--all` / `--full` / `--limit N` expand it.
+    `--full` removes the child-count and two-line preview caps, but note lines remain clipped at
+    170 characters; it is not an unabridged-note reader.
   · THE MODAL (what Dan reads) — FULL CONTENT by default: `--modal` pushes a LIVE render of the shelf
     subtrees themselves (every child, whole notes, document order) via the same push_to_modal path as
     the boom. Nothing is clipped, because nothing needs to be — it is deterministic and it is Dan's eyes.
@@ -252,7 +255,7 @@ async def main_async(args: argparse.Namespace) -> None:
 #   id=oc_shelves@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=THE shelves command: bare prints the shelf table without fetching Workflowy; positional KEY or --shelf KEY inventories one shelf (capped via oc_common.cap_list, --all for every child); --all inventories every shelf; --modal pushes full shelves to the Markdown modal.,
+#   comment=THE shelves command: bare prints the declared table without fetching Workflowy; KEY or --shelf KEY selects direct children with capped previews; --all expands child counts for one shelf or selects every shelf; --full expands every direct child note but clips lines at 170 characters; --modal uses the separate live render.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Inventory the Program Conductor Toolkit / Manager Sessions shelves (read-only).")
@@ -261,7 +264,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--shelf", help="one shelf, fuzzy-matched (same as positional KEY)")
     p.add_argument("--all", action="store_true",
                    help="with a shelf KEY: preview every child; without KEY: preview every shelf")
-    p.add_argument("--full", action="store_true", help="print each displayed child's FULL note (overrides previews)")
+    p.add_argument("--full", action="store_true", help="print every direct child's note, with each line clipped at 170 characters")
     p.add_argument("--limit", type=int, default=DEFAULT_CHILD_LIMIT,
                    help=f"children previewed per shelf (default {DEFAULT_CHILD_LIMIT}; 0 = all)")
     p.add_argument("--list", action="store_true", help="print the shelf table and exit (same as bare shelves)")
