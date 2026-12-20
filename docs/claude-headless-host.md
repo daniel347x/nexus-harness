@@ -364,15 +364,18 @@ bash scripts/oc.sh claude_accounts use <LABEL> [--expected-version N] [--json]
   `--setting-sources ""`, `--strict-mcp-config`, explicit `--model` and `--effort`,
   `--system-prompt-file` or `--append-system-prompt-file`, `--tools`, `--disable-slash-commands`,
   and `--session-id` / `--resume` / `--resume BASE --fork-session --session-id NEW`.
-- **Role tool policy (`config/claude-headless-roles.json`):** all five named roles (`Manager`,
-  `conductor`, `worker`, `helper`, `base`) carry the exact same nine built-in tools
+- **Role tool policy (`config/claude-headless-roles.json`):** every canonical named role
+  (`manager`, `manager_sub`, `conductor`, `worker`, `helper`, `base`, `desk-run`, `desk-explain`,
+  `desk-grill`) carries the exact same nine built-in tools
   `[Bash, Read, Edit, Write, Grep, Glob, WebFetch, WebSearch, TaskStop]` and
-  `disable_skills: true` (excluding native `Agent` and native messaging tools). `Manager` and
-  `conductor` replace the coding prompt (`system_prompt_mode: "replace"`); `worker`, `helper`,
-  and `base` append (`"append"`). Native Manager quick-worker delegation is retired at C7
+  `disable_skills: true` (excluding native `Agent` and native messaging tools). `manager`,
+  `manager_sub`, and `conductor` replace the coding prompt (`system_prompt_mode: "replace"`);
+  `worker`, `helper`, `base`, `desk-run`, `desk-explain`, and `desk-grill` append (`"append"`).
+  Native Manager quick-worker delegation is retired at C7
   (`[ap:U2PV19]`): fresh Manager launches never generate a native agent-definition file
   (carried pre-C7 snapshots keep their stored files byte-identical on resume/fork solely for
-  prompt-cache compatibility). Manager generations also set `MANAGER_REQUEST_ENV`
+  prompt-cache compatibility). Manager conversation roles (`seat_roles.manager_conversation_roles()`,
+  `manager` and `manager_sub`) also set `MANAGER_REQUEST_ENV`
   (`CLAUDE_CODE_FORK_SUBAGENT="0"`) and record `request_env` so Claude Code's native fork tool
   stays off and Manager forks use `oc.sh seat quick --fork-self --title 'Short title'`.
   The title is the required inline short value. On OpenCode, use the `oc_self_fork` plugin's actual

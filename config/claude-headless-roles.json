@@ -1,6 +1,11 @@
 {
   "default": {"system_prompt_mode": "append", "tools": "default", "disable_skills": false},
-  "Manager": {
+  "manager": {
+    "system_prompt_mode": "replace",
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
+    "disable_skills": true
+  },
+  "manager_sub": {
     "system_prompt_mode": "replace",
     "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
     "disable_skills": true

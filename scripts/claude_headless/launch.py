@@ -56,6 +56,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
 import model_catalog
 from memory_cap_exec import CLAUDE_ID, CLAUDE_PREVIOUS, CLAUDE_SHELL, INSTALL_DIR, REAL_SHELL
 import native_surface
+import seat_roles
 import service_env
 import workflowy_endpoint
 
@@ -73,7 +74,7 @@ ROLE_POLICY_PATH = PROFILE_PATH.with_name("claude-headless-roles.json")
 #   id=claude-headless@role_policy,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Validates repository persona and built-in tool choices per role from startup-pinned config/claude-headless-roles.json (schema-coupled to collector_envelope); stored generations retain their original policy on resume.,
+#   comment=Single owner of Claude role-policy lookup from startup-pinned config/claude-headless-roles.json by exact canonical seat_roles.toml key (manager, manager_sub, conductor, worker, helper, base, desk-*) with zero case-folding or alias fallback (schema-coupled to collector_envelope); stored generations retain their original policy on resume.,
 # ]
 def role_policy(role: str, source: Path | None = None) -> dict:
     """Repository-owned tool/persona policy; resumes retain their original launch choices."""
@@ -1018,7 +1019,7 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and role policy; supports sealed_writer=True (zero built-in tools, empty mcp.json, replace-mode system_prompt, disable_skills, skipping Workflowy endpoint/bearer resolution) and optional positive signed-64-bit output_tokens (materializing CLAUDE_CODE_MAX_OUTPUT_TOKENS into per-run settings.json env and child_env); applies is_route_variable across every surviving path, refuses annual credentials by name (annual_login_refused), and keeps stored snapshots byte-identical on resume/fork.,
+#   comment=Builds fixed native launches from bound settings and exact-key role_policy; recognizes Manager conversation roles via seat_roles.manager_conversation_roles() for fork refusal, MANAGER_REQUEST_ENV, and carried pre-C7 --forward-subagent-text; supports sealed_writer=True (zero built-in tools, empty mcp.json, replace-mode system_prompt, disable_skills, skipping Workflowy endpoint/bearer resolution) and optional positive signed-64-bit output_tokens (materializing CLAUDE_CODE_MAX_OUTPUT_TOKENS into per-run settings.json env and child_env); applies is_route_variable across every surviving path, refuses annual credentials by name (annual_login_refused), and keeps stored snapshots byte-identical on resume/fork.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -1129,7 +1130,7 @@ def build_launch(
             raise ValueError("a fork needs its base's stored snapshot (snapshot_source)")
         if fork_from == session_id:
             raise ValueError('a session cannot fork itself')
-        if role == 'Manager':
+        if role in seat_roles.manager_conversation_roles():
             raise ValueError('a fork never runs as a Manager (a Manager is forked only into a worker)')
 
     base_environ = dict(os.environ) if environ is None else dict(environ)
@@ -1165,7 +1166,11 @@ def build_launch(
     # The request-shaping environment: a Manager's own, else what the snapshot's launch recorded (a fork of a
     # Manager, and that fork's resumes), so every request byte stays the base's.
     saved_launch = json.loads((source / 'launch.json').read_text(encoding='utf-8')) if source else {}
-    request_env = dict(MANAGER_REQUEST_ENV) if role == 'Manager' else dict(saved_launch.get('request_env') or {})
+    request_env = (
+        dict(MANAGER_REQUEST_ENV)
+        if role in seat_roles.manager_conversation_roles()
+        else dict(saved_launch.get('request_env') or {})
+    )
     if any(name not in MANAGER_REQUEST_ENV or not isinstance(value, str) for name, value in request_env.items()):
         raise ValueError("the snapshot's recorded request environment names an unreviewed variable")
     child_env.update(request_env)
@@ -1256,7 +1261,7 @@ def build_launch(
         "--replay-user-messages",
         "--include-partial-messages",
         "--thinking-display", "summarized",
-        *(['--forward-subagent-text'] if (role == 'Manager' and agents_bytes is not None) else []),
+        *(['--forward-subagent-text'] if (role in seat_roles.manager_conversation_roles() and agents_bytes is not None) else []),
         "--permission-prompt-tool", "stdio",
         "--permission-prompts", "host",
         "--permission-mode", "manual",

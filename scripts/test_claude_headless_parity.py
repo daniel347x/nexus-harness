@@ -14,8 +14,9 @@ def _stage_workflowy_config(tmp_path, monkeypatch):
     monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', cfg_path)
 
 
-def test_manager_persona_tools_and_settings(tmp_path):
-    result = build(tmp_path, role='Manager', environ={
+@pytest.mark.parametrize('role', ['manager', 'manager_sub'])
+def test_manager_persona_tools_and_settings(tmp_path, role):
+    result = build(tmp_path, role=role, environ={
         'WORKFLOWY_MCP_BEARER': 'inert', 'ENABLE_TOOL_SEARCH': 'true',
         'CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH': '1',
         'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS': '1'})
@@ -32,7 +33,7 @@ def test_manager_persona_tools_and_settings(tmp_path):
     assert 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS' not in result['env']
 
 
-@pytest.mark.parametrize('role', ['Manager', 'conductor', 'worker', 'helper', 'base'])
+@pytest.mark.parametrize('role', ['manager', 'manager_sub', 'conductor', 'worker', 'helper', 'base'])
 def test_every_role_keeps_edit_and_web_tools_without_permission_preapproval(tmp_path, role):
     result = build(tmp_path, role=role)
     tools = pair(result['argv'], '--tools').split(',')
@@ -45,29 +46,29 @@ def test_policy_can_switch_back_per_role_and_resume_keeps_original(tmp_path, mon
     config = tmp_path / 'roles.json'
     config.write_text(json.dumps({'default': {
         'system_prompt_mode': 'append', 'tools': 'default', 'disable_skills': False},
-        'Manager': {'system_prompt_mode': 'replace', 'tools': ['Bash'], 'disable_skills': True}}))
+        'manager': {'system_prompt_mode': 'replace', 'tools': ['Bash'], 'disable_skills': True}}))
     monkeypatch.setattr(launch, 'ROLE_POLICY_PATH', config)
     old, new, fresh = [tmp_path / name for name in ('old', 'new', 'fresh')]
     for p in (old, new, fresh):
         p.mkdir()
-    first = build(old, role='Manager')
+    first = build(old, role='manager')
     (old / 'launch.json').write_text(json.dumps(first['safe']))
     config.write_text(json.dumps({'default': {
         'system_prompt_mode': 'append', 'tools': 'default', 'disable_skills': False}}))
-    second = build(new, role='Manager', resume=True, snapshot_source=str(old))
+    second = build(new, role='manager', resume=True, snapshot_source=str(old))
     assert second['safe']['role_policy'] == first['safe']['role_policy']
     assert '--system-prompt-file' in second['argv']
-    assert '--append-system-prompt-file' in build(fresh, role='Manager')['argv']
+    assert '--append-system-prompt-file' in build(fresh, role='manager')['argv']
 
 
 def test_pre_policy_resume_retains_append_default(tmp_path):
     old, new = tmp_path / 'old', tmp_path / 'new'
     old.mkdir(); new.mkdir()
-    first = build(old, role='Manager')
+    first = build(old, role='manager')
     first['safe'].pop('role_policy')
     (old / 'launch.json').write_text(json.dumps(first['safe']))
     assert '--append-system-prompt-file' in build(
-        new, role='Manager', resume=True, snapshot_source=str(old))['argv']
+        new, role='manager', resume=True, snapshot_source=str(old))['argv']
 
 
 @pytest.mark.parametrize('policy', [
@@ -79,5 +80,5 @@ def test_invalid_policy_refuses_before_snapshots(tmp_path, monkeypatch, policy):
     config.write_text(json.dumps({'default': policy}))
     monkeypatch.setattr(launch, 'ROLE_POLICY_PATH', config)
     with pytest.raises(ValueError):
-        build(tmp_path, role='Manager')
+        build(tmp_path, role='manager')
     assert not (tmp_path / 'prompt.md').exists()

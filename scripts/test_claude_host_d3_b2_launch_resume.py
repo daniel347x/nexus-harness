@@ -342,9 +342,10 @@ def test_claude_host_fork_and_neon_runtime_fork_inherit_birth_facts(
             c_base_id = c_base["execution_id"]
             c_base_sid = c_base["native_uuid"]
 
-            # Fork as Manager is refused.
-            with pytest.raises(ValueError, match="Manager"):
-                await h.fork(source_execution_id=c_base_id, role="Manager")
+            # Fork as canonical Manager or Manager sub-session is refused.
+            for forbidden_role in ("manager", "manager_sub"):
+                with pytest.raises(ValueError, match="Manager"):
+                    await h.fork(source_execution_id=c_base_id, role=forbidden_role)
 
             c_child = await h.dispatch(
                 {

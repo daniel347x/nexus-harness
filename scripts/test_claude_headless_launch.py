@@ -272,7 +272,8 @@ def test_a_fork_refuses_what_would_not_be_a_fork_of_that_base(tmp_path, manager_
         (dict(fork_from=SESSION_ID, snapshot_source=str(base), resume=True), "never a resume"),
         (dict(fork_from=SESSION_ID), "snapshot_source"),
         (dict(native_uuid=SESSION_ID, fork_from=SESSION_ID, snapshot_source=str(base)), "cannot fork itself"),
-        (dict(fork_from=SESSION_ID, snapshot_source=str(base), role="Manager"), "never runs as a Manager"),
+        (dict(fork_from=SESSION_ID, snapshot_source=str(base), role="manager"), "never runs as a Manager"),
+        (dict(fork_from=SESSION_ID, snapshot_source=str(base), role="manager_sub"), "never runs as a Manager"),
         (dict(fork_from="not-a-uuid", snapshot_source=str(base)), "valid UUID"),
         (dict(fork_from=SESSION_ID, snapshot_source=str(base), system_prompt="another persona\n"),
          "fork prompt differs"),
@@ -500,8 +501,8 @@ PARENT_SESSION_ENVIRONMENT = {
 
 
 @pytest.mark.parametrize("role,mode", [
-    (role, mode) for role in ("Manager", "conductor", "worker", "helper", "base")
-    for mode in ("fresh", "resume", "fork") if (role, mode) != ("Manager", "fork")
+    (role, mode) for role in ("manager", "manager_sub", "conductor", "worker", "helper", "base")
+    for mode in ("fresh", "resume", "fork") if (role, mode) not in (("manager", "fork"), ("manager_sub", "fork"))
 ])
 def test_parent_claude_context_is_stripped_before_envelope_for_every_launch(tmp_path, mode, role):
     old, new = tmp_path / "g000001", tmp_path / "g000002"
@@ -1028,7 +1029,7 @@ def test_forced_collector_gates_are_materialized_and_override_hostile_inheritanc
         "CLAUDE_CODE_SDK_READS_SESSION_STATE": "0",
         "DISABLE_CRON": "0",
     }
-    result = build(tmp_path, environ=hostile, role="Manager")
+    result = build(tmp_path, environ=hostile, role="manager")
     assert set(launch.FORCED_LAUNCH_ENV) == {
         "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "DISABLE_CRON"}
     written = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
@@ -1075,11 +1076,11 @@ def test_collector_envelope_refuses_default_tools_and_monitor(tmp_path, monkeypa
     roles = tmp_path / "roles-monitor.json"
     roles.write_text(json.dumps({
         "default": {"system_prompt_mode": "append", "tools": "default", "disable_skills": False},
-        "Manager": {"system_prompt_mode": "replace", "tools": ["Bash", "Monitor"],
+        "manager": {"system_prompt_mode": "replace", "tools": ["Bash", "Monitor"],
                     "disable_skills": True},
     }), encoding="utf-8")
     monkeypatch.setattr(launch, "ROLE_POLICY_PATH", roles)
-    manager = build(tmp_path, role="Manager")["safe"]["collector_envelope"]
+    manager = build(tmp_path, role="manager")["safe"]["collector_envelope"]
     assert manager["eligible"] is False
     assert any("monitor_offered" in reason for reason in manager["reasons"])
     assert manager["facts"]["tools_policy"] == ["Bash", "Monitor"]
@@ -1092,14 +1093,14 @@ def test_collector_envelope_flags_unknown_enablement_without_refusing_the_launch
     drifted = tmp_path / "profile-enablement.json"
     drifted.write_text(json.dumps(profile), encoding="utf-8")
     monkeypatch.setattr(launch, "PROFILE_PATH", drifted)
-    envelope = build(tmp_path, role="Manager")["safe"]["collector_envelope"]
+    envelope = build(tmp_path, role="manager")["safe"]["collector_envelope"]
     assert envelope["eligible"] is False
     assert any("promptSuggestions" in reason for reason in envelope["reasons"])
     assert any("prompt_suggestions_requested" in reason for reason in envelope["reasons"])
 
     profile["env"]["CLAUDE_CODE_ENABLE_OBSERVER"] = "1"
     drifted.write_text(json.dumps(profile), encoding="utf-8")
-    envelope = build(tmp_path, role="Manager")["safe"]["collector_envelope"]
+    envelope = build(tmp_path, role="manager")["safe"]["collector_envelope"]
     assert envelope["eligible"] is False
     assert any("CLAUDE_CODE_ENABLE_OBSERVER" in reason for reason in envelope["reasons"])
 
@@ -1133,7 +1134,7 @@ def test_unknown_profile_feature_gates_make_the_envelope_ineligible(tmp_path, mo
     profile = json.loads(MAINTAINED_PROFILE.read_text(encoding="utf-8"))
     profile["env"].update({"ENABLE_MONITOR": "1", "DISABLE_OBSERVER_LOOP": "1"})
     monkeypatch.setattr(launch, "_profile_bytes", lambda: json.dumps(profile).encode("utf-8"))
-    envelope = build(tmp_path, role="Manager", environ={
+    envelope = build(tmp_path, role="manager", environ={
         "PATH": "/usr/bin",
         "WORKFLOWY_MCP_BEARER": TOKEN,
     })["safe"]["collector_envelope"]
@@ -1147,7 +1148,7 @@ def test_auxiliary_inference_in_the_effective_environment_is_seen(tmp_path, monk
     profile = json.loads(MAINTAINED_PROFILE.read_text(encoding="utf-8"))
     profile["env"]["ENABLE_PROGRESS_SUMMARIES"] = "1"
     monkeypatch.setattr(launch, "_profile_bytes", lambda: json.dumps(profile).encode("utf-8"))
-    on = build(tmp_path, role="Manager", environ={
+    on = build(tmp_path, role="manager", environ={
         "PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
     })["safe"]["collector_envelope"]
     assert on["eligible"] is False
@@ -1155,7 +1156,7 @@ def test_auxiliary_inference_in_the_effective_environment_is_seen(tmp_path, monk
     assert "progress_summaries_requested" in reasons and "ENABLE_PROGRESS_SUMMARIES" in reasons
 
     profile["env"]["ENABLE_PROGRESS_SUMMARIES"] = "0"
-    off = build(tmp_path, role="Manager", environ={
+    off = build(tmp_path, role="manager", environ={
         "PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
     })["safe"]["collector_envelope"]
     assert off["eligible"] is False  # an unreviewed gate name still fails closed
@@ -1177,7 +1178,7 @@ def test_reviewed_inert_telemetry_optouts_are_permitted(tmp_path, manager_doctri
         "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     }
-    spec = build(tmp_path, role="Manager", environ=fixture_env)
+    spec = build(tmp_path, role="manager", environ=fixture_env)
     envelope = spec["safe"]["collector_envelope"]
     assert envelope["eligible"] is True and envelope["reasons"] == []
     assert launch.ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV <= launch.ENVELOPE_REVIEWED_PROFILE_ENV
@@ -1351,7 +1352,7 @@ def test_resume_injects_the_collector_gates_without_rewriting_stored_settings(
         tmp_path, manager_doctrine):
     old, new = tmp_path / "g000001", tmp_path / "g000002"
     old.mkdir(); new.mkdir()
-    first = build(old, role="Manager")
+    first = build(old, role="manager")
     (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
     # Emulate a pre-change generation whose stored settings never carried the collector gates.
     stored = json.loads((old / "settings.json").read_text(encoding="utf-8"))
@@ -1363,7 +1364,7 @@ def test_resume_injects_the_collector_gates_without_rewriting_stored_settings(
         stored["env"].pop(name, None)
     (old / "settings.json").write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n",
                                        encoding="utf-8")
-    resumed = build(new, role="Manager", resume=True, snapshot_source=str(old))
+    resumed = build(new, role="manager", resume=True, snapshot_source=str(old))
     for name, value in {**launch.FORCED_LAUNCH_ENV, **launch.UNRECOGNIZED_MODEL_ENV}.items():
         assert resumed["env"][name] == value
         assert name not in json.loads(
@@ -1397,13 +1398,13 @@ def test_resume_keeps_a_stored_profile_without_retention_byte_identical(tmp_path
 def test_resume_never_shadows_a_stored_deliberate_gate(tmp_path, manager_doctrine):
     old, new = tmp_path / "g000001", tmp_path / "g000002"
     old.mkdir(); new.mkdir()
-    first = build(old, role="Manager")
+    first = build(old, role="manager")
     (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
     stored = json.loads((old / "settings.json").read_text(encoding="utf-8"))
     stored["env"]["DISABLE_CRON"] = "0"
     (old / "settings.json").write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n",
                                        encoding="utf-8")
-    resumed = build(new, role="Manager", resume=True, snapshot_source=str(old))
+    resumed = build(new, role="manager", resume=True, snapshot_source=str(old))
     assert resumed["env"]["DISABLE_CRON"] == "0"   # never shadowed by an injected "1"
     assert (new / "settings.json").read_bytes() == (old / "settings.json").read_bytes()
     envelope = resumed["safe"]["collector_envelope"]
@@ -1433,11 +1434,16 @@ def test_a_manager_pins_the_native_fork_subagent_off_and_records_it(tmp_path, ma
     """D3: CLAUDE_CODE_FORK_SUBAGENT=0 on every Manager generation, recorded as its request_env; a reviewed name, so the
     launch stays collectable. Other roles carry neither."""
     assert launch.MANAGER_REQUEST_ENV == {"CLAUDE_CODE_FORK_SUBAGENT": "0"}
-    manager = build(tmp_path, role="Manager")
-    assert manager["env"]["CLAUDE_CODE_FORK_SUBAGENT"] == "0"
-    assert manager["safe"]["request_env"] == {"CLAUDE_CODE_FORK_SUBAGENT": "0"}
-    assert manager["safe"]["collector_envelope"]["eligible"] is True
-    worker = build(tmp_path, role="worker")
+    for role in ("manager", "manager_sub"):
+        mgr_dir = tmp_path / role
+        mgr_dir.mkdir()
+        manager = build(mgr_dir, role=role)
+        assert manager["env"]["CLAUDE_CODE_FORK_SUBAGENT"] == "0"
+        assert manager["safe"]["request_env"] == {"CLAUDE_CODE_FORK_SUBAGENT": "0"}
+        assert manager["safe"]["collector_envelope"]["eligible"] is True
+    worker_dir = tmp_path / "worker"
+    worker_dir.mkdir()
+    worker = build(worker_dir, role="worker")
     assert "CLAUDE_CODE_FORK_SUBAGENT" not in worker["env"] and "request_env" not in worker["safe"]
 
 
@@ -1445,7 +1451,7 @@ def test_a_worker_fork_of_a_manager_carries_its_agents_and_request_env(tmp_path,
     """Fresh Manager launches emit no agents.json or --forward-subagent-text ([ap:U2PV19]); a carried pre-C7
     Manager base carrying agents.json forked into a worker still preserves stored agents.json byte-identical
     behind --agents and keeps its recorded request_env and role_policy without --forward-subagent-text."""
-    base, fork, first = base_snapshot(tmp_path, role="Manager")
+    base, fork, first = base_snapshot(tmp_path, role="manager")
     assert not (base / "agents.json").exists()
     assert "--agents" not in first["argv"] and "--forward-subagent-text" not in first["argv"]
     assert "agents_sha256" not in first["safe"]
@@ -1514,7 +1520,7 @@ def test_a_worker_fork_of_a_conductor_keeps_its_replace_mode_policy_and_carries_
 def test_a_manager_fork_refuses_changed_agents_or_an_unreviewed_request_env(tmp_path, manager_doctrine):
     changed, tampered = tmp_path / "changed", tmp_path / "tampered"
     changed.mkdir(); tampered.mkdir()
-    base, fork, first = base_snapshot(changed, role="Manager")
+    base, fork, first = base_snapshot(changed, role="manager")
     carried_agents = b'{"manager-quick":{"prompt":"carried"}}\n'
     (base / "agents.json").write_bytes(b"[]\n")
     (base / "launch.json").write_text(
@@ -1523,7 +1529,7 @@ def test_a_manager_fork_refuses_changed_agents_or_an_unreviewed_request_env(tmp_
     )
     with pytest.raises(ValueError, match="agents.json differs"):
         build(fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base), role="worker")
-    base, fork, first = base_snapshot(tampered, role="Manager")
+    base, fork, first = base_snapshot(tampered, role="manager")
     (base / "launch.json").write_text(json.dumps({**first["safe"], "request_env": {"CLAUDE_CODE_EXTRA": "1"}}),
                                       encoding="utf-8")
     with pytest.raises(ValueError, match="unreviewed variable"):
@@ -1727,3 +1733,42 @@ def test_fork_rebinds_context_tool_path_to_running_host_tree(tmp_path, monkeypat
     delta = launch.mcp_url_only_change(stale_mcp, fork_mcp)
     assert delta["url_only"] is True and delta["context_script_changed"] is True
     assert delta["current_context_script"] == expected_script
+
+
+def test_claude_roles_json_canonical_keys_no_uppercase_manager_and_no_case_fallback():
+    """config/claude-headless-roles.json keys manager/manager_sub directly; retired 'Manager' is gone with zero fallback."""
+    import seat_roles
+
+    roles_cfg = json.loads(launch.ROLE_POLICY_PATH.read_text(encoding="utf-8"))
+    expected_tools = ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"]
+    manager_roles = seat_roles.manager_conversation_roles()
+    assert manager_roles == ("manager", "manager_sub")
+    for role in manager_roles:
+        assert role in roles_cfg
+        policy = roles_cfg[role]
+        assert policy["system_prompt_mode"] == "replace"
+        assert policy["disable_skills"] is True
+        assert policy["tools"] == expected_tools
+        assert launch.role_policy(role) == policy
+    assert "Manager" not in roles_cfg
+    assert launch.role_policy("Manager") != launch.role_policy("manager")
+
+
+def test_carried_pre_c7_manager_resume_keeps_forward_subagent_text_with_lowercase_role(tmp_path):
+    """Carried pre-C7 Manager snapshot resumed with Host.resume's lowercase role='manager' keeps --forward-subagent-text."""
+    old, new = tmp_path / "carried-g1", tmp_path / "carried-g2"
+    old.mkdir()
+    new.mkdir()
+    first = build(old, role="manager")
+    carried_agents = b'{"manager-quick":{"description":"carried","prompt":"carried"}}\n'
+    (old / "agents.json").write_bytes(carried_agents)
+    carried_safe = {
+        **first["safe"],
+        "agents_sha256": hashlib.sha256(carried_agents).hexdigest(),
+    }
+    (old / "launch.json").write_text(json.dumps(carried_safe), encoding="utf-8")
+
+    resumed = build(new, resume=True, snapshot_source=str(old), role="manager")
+    assert "--agents" in resumed["argv"]
+    assert "--forward-subagent-text" in resumed["argv"]
+    assert (new / "agents.json").read_bytes() == carried_agents

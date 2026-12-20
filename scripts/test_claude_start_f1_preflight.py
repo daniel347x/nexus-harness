@@ -4,7 +4,7 @@ Proves the ONE host-side F1 preflight path across:
 - `oc_seat.dispatch_two_tx` (ordinary worker + `sealed_writer=True` App note-writer);
 - `oc_seat._start_engine_session(fork_base=...)` (fork affinity keep, extra-usage/model/error fallback, reuse);
 - `oc_seat.resume_session` (selected login, `follow_up`, `expect_login` CAS, fork-session resume affinity);
-- `oc_seat.launch_manager_session` (`role="manager"`) AND `claude_manager_headless.run_launch` (`role="Manager"`);
+- `oc_seat.launch_manager_session` (`role="manager"`) AND `claude_manager_headless.run_launch` (`role="manager"`);
 - every named F1 refusal (`no_claude_login_selected`, `account_unknown_or_mismatch`, `scope_mismatch`,
   `provider_auth_refused`, `quota_exhausted`, `quota_not_known`, `claude_seat_cap_reached`) and IPC
   `invalid_argument` rejection of caller-supplied `"preflight"` / `"account"`.
@@ -187,6 +187,7 @@ def _write_fake_cli(
         "rec = {\n"
         "    'argv': list(sys.argv),\n"
         "    'claude_config_dir': cfg_dir,\n"
+        "    'fork_subagent': os.environ.get('CLAUDE_CODE_FORK_SUBAGENT'),\n"
         "    'max_output_tokens': os.environ.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS'),\n"
         "    'execution_id': os.environ.get('CC_CONTEXT_EXECUTION_ID'),\n"
         "    'generation': os.environ.get('CC_CONTEXT_GENERATION'),\n"
@@ -1338,14 +1339,14 @@ def test_unassisted_resume_selected_follow_up_expect_login_and_fork_resume(
 
 
 # ---------------------------------------------------------------------------
-# 6. Unassisted Manager launches: BOTH role="manager" (oc_seat) & role="Manager" (claude_manager_headless)
+# 6. Unassisted Manager launches: oc_seat (role="manager") & claude_manager_headless (role="manager")
 # ---------------------------------------------------------------------------
 
 
 def test_unassisted_manager_launches_both_casings_protected_yet_enforce_account_and_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Both Manager launch routes use the 99% subscription line, bypass the seat cap, and enforce account/scope."""
+    """Both canonical Manager launch routes use the 99% subscription line, clean policy, cap exemption, and account/scope checks."""
     _stage_workflowy_config(tmp_path, monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     login_a_dir = tmp_path / "claude-alpha"
@@ -1432,24 +1433,18 @@ def test_unassisted_manager_launches_both_casings_protected_yet_enforce_account_
                 m1_sid = m1["session"]
                 sess1 = rh1.await_initialized(m1_sid)
                 assert sess1.ready is True
-                row1 = eng1.read("SELECT role, login, login_dir, login_scope FROM sessions WHERE id = ?", (m1_sid,))[0]
+                row1 = eng1.read("SELECT role, login, login_dir, login_scope, run_dir FROM sessions WHERE id = ?", (m1_sid,))[0]
                 assert row1["role"] == "manager"
                 assert row1["login"] == ID_A and row1["login_dir"] == str(login_a_dir) and row1["login_scope"] == SCOPE_A
-                assert json.loads(rec_file.read_text(encoding="utf-8"))["claude_config_dir"] == str(login_a_dir)
+                child1 = json.loads(rec_file.read_text(encoding="utf-8"))
+                assert child1["claude_config_dir"] == str(login_a_dir)
+                launch1 = json.loads((Path(row1["run_dir"]) / "launch.json").read_text(encoding="utf-8"))
+                _assert_clean_manager_launch_json(launch1, child1)
                 rh1.stop_and_drain(m1_sid, 1)
         finally:
             eng1.close()
 
-        # (b) The launch-config Manager alias follows the same policy and cap exemption.
-        # Private tmp_path seat_roles.toml copy adding [check_in_s].Manager = 7200 because production
-        # config/seat_roles.toml currently declares only lowercase `manager` (tracked as a C7 finding).
-        import seat_roles
-
-        orig_sr = seat_roles.SEAT_ROLES_PATH.read_text(encoding="utf-8")
-        priv_sr = tmp_path / "seat_roles.toml"
-        priv_sr.write_text(orig_sr.replace("manager = 7200\n", "manager = 7200\nManager = 7200\n", 1), encoding="utf-8")
-        monkeypatch.setattr(seat_roles, "SEAT_ROLES_PATH", priv_sr)
-
+        # (b) claude_manager_headless.run_launch passes canonical role="manager" against unmodified config/seat_roles.toml.
         eng2 = _open_full_engine(tmp_path, name="mgr2.sqlite3")
         _seed_one_open_worker(eng2)
         _seed_selection(eng2, label="alpha", config_dir=str(login_a_dir), identity=ID_A, scope=SCOPE_A)
@@ -1479,15 +1474,18 @@ def test_unassisted_manager_launches_both_casings_protected_yet_enforce_account_
                 m2_sid = m2["session"]
                 sess2 = rh2.await_initialized(m2_sid)
                 assert sess2.ready is True
-                row2 = eng2.read("SELECT role, login, login_dir, login_scope FROM sessions WHERE id = ?", (m2_sid,))[0]
+                row2 = eng2.read("SELECT role, login, login_dir, login_scope, run_dir FROM sessions WHERE id = ?", (m2_sid,))[0]
                 assert row2["role"] == "manager"
                 assert row2["login"] == ID_A and row2["login_dir"] == str(login_a_dir) and row2["login_scope"] == SCOPE_A
-                assert json.loads(rec_file.read_text(encoding="utf-8"))["claude_config_dir"] == str(login_a_dir)
+                child2 = json.loads(rec_file.read_text(encoding="utf-8"))
+                assert child2["claude_config_dir"] == str(login_a_dir)
+                launch2 = json.loads((Path(row2["run_dir"]) / "launch.json").read_text(encoding="utf-8"))
+                _assert_clean_manager_launch_json(launch2, child2)
                 rh2.stop_and_drain(m2_sid, 1)
 
-                # (c) Both "manager" and "Manager" STILL refuse account_mismatch & scope_mismatch!
+                # (c) Both canonical Manager roles ("manager" and "manager_sub") STILL refuse account_mismatch & scope_mismatch!
                 auth_state["mode"] = "wrong"
-                for role_val in ("manager", "Manager"):
+                for role_val in ("manager", "manager_sub"):
                     with pytest.raises(HostError) as exc_acct:
                         rh2.client().call(
                             "launch",
@@ -1501,7 +1499,7 @@ def test_unassisted_manager_launches_both_casings_protected_yet_enforce_account_
 
                 auth_state["mode"] = "ok"
                 routes[TOKEN_A]["/api/oauth/profile"] = (200, _profile_payload(ACCT_A, EMAIL_A, "org-WRONG"))
-                for role_val in ("manager", "Manager"):
+                for role_val in ("manager", "manager_sub"):
                     with pytest.raises(HostError) as exc_scope:
                         rh2.client().call(
                             "launch",
@@ -1639,6 +1637,384 @@ def test_unassisted_fork_parent_model_refused_by_normalizer_uses_selected_login(
 
             rh.stop_and_drain(fork_sid, 1)
             rh.stop_and_drain(base_sid, 1)
+    finally:
+        srv.stop()
+        eng.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Claude Manager canonical lowercase profile key & single-owner regressions ([ap:P57HXZ])
+# ---------------------------------------------------------------------------
+
+_CLEAN_MANAGER_TOOLS = [
+    "Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop",
+]
+_CLEAN_MANAGER_POLICY = {
+    "system_prompt_mode": "replace",
+    "tools": _CLEAN_MANAGER_TOOLS,
+    "disable_skills": True,
+}
+
+
+def _assert_clean_manager_launch_json(launch_doc: dict[str, Any], child_rec: dict[str, Any]) -> None:
+    policy = launch_doc["role_policy"]
+    assert policy == _CLEAN_MANAGER_POLICY
+    assert "Grep" in policy["tools"] and "Glob" in policy["tools"]
+    for excluded in ("Agent", "SendMessage", "Monitor", "Skill"):
+        assert excluded not in policy["tools"]
+    argv = launch_doc["argv"]
+    assert "--system-prompt-file" in argv and "--append-system-prompt-file" not in argv
+    tools_idx = argv.index("--tools")
+    assert argv[tools_idx + 1] == ",".join(_CLEAN_MANAGER_TOOLS)
+    assert "--disable-slash-commands" in argv
+    assert launch_doc.get("request_env") == {"CLAUDE_CODE_FORK_SUBAGENT": "0"}
+    assert child_rec["fork_subagent"] == "0"
+    assert launch_doc["collector_envelope"]["eligible"] is True
+    assert launch_doc["collector_envelope"]["reasons"] == []
+
+
+def test_claude_manager_and_sub_session_match_profile_key_and_request_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Host.launch via oc_seat primary Manager ('manager') and sub-session ('manager_sub') hit exact keys."""
+    _stage_workflowy_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(engine_identity, "attested_unit", lambda **_: ("app", "oc-manager-app"))
+    monkeypatch.setattr(engine_identity, "attested_peer_unit", lambda *a, **kw: ("app", "oc-manager-app"))
+    login_a_dir = tmp_path / "claude-alpha"
+    _write_credentials(login_a_dir, TOKEN_A)
+    cfg = _write_oc_config(tmp_path)
+    cwd_dir = tmp_path / "work"
+    cwd_dir.mkdir()
+    rec_file = tmp_path / "mgr_and_sub_rec.json"
+    fake_cli = _write_fake_cli(
+        tmp_path,
+        record_file=rec_file,
+        email_by_dir={str(login_a_dir): (EMAIL_A, ORG_A)},
+        default_email_org=(EMAIL_A, ORG_A),
+    )
+    monkeypatch.setattr(launch_mod, "CLI", str(fake_cli))
+
+    routes = {
+        TOKEN_A: {
+            "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
+            "/api/oauth/usage": (200, _usage_payload(0.10, 0.05)),
+        }
+    }
+    srv = _LoopbackOAuthServer(routes).start(monkeypatch)
+    eng = _open_full_engine(tmp_path, name="mgr_and_sub.sqlite3")
+    _seed_selection(eng, label="alpha", config_dir=str(login_a_dir), identity=ID_A, scope=SCOPE_A)
+
+    try:
+        with _RunningHost(
+            host_root=tmp_path / "host-mgr-and-sub",
+            engine_store=eng,
+            auth_reader=lambda _d: _auth_ok(EMAIL_A, ACCT_A),
+            f1_config_path=cfg,
+        ) as rh:
+            primary = oc_seat.launch_manager_session(
+                store=eng,
+                room=Room.over(eng),
+                engine="claude",
+                body="start primary manager",
+                m1_key="mgr:profile-key:primary",
+                model="anthropic/claude-opus-5-5",
+                variant="high",
+                cwd=str(cwd_dir),
+                system_prompt="primary manager prompt",
+                number=451,
+                no_wait=True,
+                host=rh.client(),
+            )
+            primary_sid = primary["session"]
+            rh.await_initialized(primary_sid)
+            primary_row = eng.read("SELECT role, run_dir FROM sessions WHERE id = ?", (primary_sid,))[0]
+            assert primary_row["role"] == "manager"
+            primary_launch = json.loads((Path(primary_row["run_dir"]) / "launch.json").read_text(encoding="utf-8"))
+            primary_child = json.loads(rec_file.read_text(encoding="utf-8"))
+            _assert_clean_manager_launch_json(primary_launch, primary_child)
+
+            sub = oc_seat.launch_manager_sub_session(
+                store=eng,
+                room=Room.over(eng),
+                engine="claude",
+                parent_number=451,
+                body="start manager sub-session",
+                m1_key="mgr:profile-key:sub",
+                model="anthropic/claude-opus-5-5",
+                variant="high",
+                cwd=str(cwd_dir),
+                system_prompt="manager sub prompt",
+                no_wait=True,
+                door="cloudflare_access:dan@example.test",
+                env={},
+                host=rh.client(),
+            )
+            sub_sid = sub["session"]
+            rh.await_initialized(sub_sid)
+            sub_row = eng.read("SELECT role, run_dir FROM sessions WHERE id = ?", (sub_sid,))[0]
+            assert sub_row["role"] == "manager_sub"
+            sub_launch = json.loads((Path(sub_row["run_dir"]) / "launch.json").read_text(encoding="utf-8"))
+            sub_child = json.loads(rec_file.read_text(encoding="utf-8"))
+            _assert_clean_manager_launch_json(sub_launch, sub_child)
+
+            rh.stop_and_drain(sub_sid, 1)
+            rh.stop_and_drain(primary_sid, 1)
+    finally:
+        srv.stop()
+        eng.close()
+
+
+def test_claude_manager_fork_inherits_clean_manager_policy_and_request_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Host.fork(..., role='manager_fork') inherits clean policy and request_env from both manager & manager_sub."""
+    _stage_workflowy_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    login_a_dir = tmp_path / "claude-alpha"
+    _write_credentials(login_a_dir, TOKEN_A)
+    cfg = _write_oc_config(tmp_path)
+    cwd_dir = tmp_path / "work"
+    cwd_dir.mkdir()
+    rec_file = tmp_path / "mgr_fork_rec.json"
+    fake_cli = _write_fake_cli(
+        tmp_path,
+        record_file=rec_file,
+        email_by_dir={str(login_a_dir): (EMAIL_A, ORG_A)},
+        default_email_org=(EMAIL_A, ORG_A),
+    )
+    monkeypatch.setattr(launch_mod, "CLI", str(fake_cli))
+
+    routes = {
+        TOKEN_A: {
+            "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
+            "/api/oauth/usage": (200, _usage_payload(0.10, 0.05)),
+        }
+    }
+    srv = _LoopbackOAuthServer(routes).start(monkeypatch)
+    eng = _open_full_engine(tmp_path, name="mgr_fork.sqlite3")
+    _seed_selection(eng, label="alpha", config_dir=str(login_a_dir), identity=ID_A, scope=SCOPE_A)
+
+    try:
+        with _RunningHost(
+            host_root=tmp_path / "host-mgr-fork",
+            engine_store=eng,
+            auth_reader=lambda _d: _auth_ok(EMAIL_A, ACCT_A),
+            f1_config_path=cfg,
+        ) as rh:
+            for base_role in ("manager", "manager_sub"):
+                base_reply = rh.client().call(
+                    "launch",
+                    cwd=str(cwd_dir),
+                    model="anthropic/claude-opus-5-5",
+                    effort="high",
+                    system_prompt=f"{base_role} fork base prompt",
+                    role=base_role,
+                    await_confirmation=True,
+                )
+                base_sid = base_reply["execution_id"]
+                with eng.write("state") as tx:
+                    tx.execute(
+                        "UPDATE sessions SET context_tokens = 10, context_window = 1000 WHERE id = ?",
+                        (base_sid,),
+                    )
+                fork_reply = rh.client().call(
+                    "fork",
+                    source_execution_id=base_sid,
+                    parent=base_sid,
+                    role="manager_fork",
+                    await_confirmation=True,
+                )
+                fork_sid = fork_reply["execution_id"]
+                fork_row = eng.read("SELECT role, run_dir FROM sessions WHERE id = ?", (fork_sid,))[0]
+                assert fork_row["role"] == "manager_fork"
+                fork_launch = json.loads((Path(fork_row["run_dir"]) / "launch.json").read_text(encoding="utf-8"))
+                fork_child = json.loads(rec_file.read_text(encoding="utf-8"))
+                _assert_clean_manager_launch_json(fork_launch, fork_child)
+
+                rh.stop_and_drain(fork_sid, 1)
+                rh.stop_and_drain(base_sid, 1)
+    finally:
+        srv.stop()
+        eng.close()
+
+
+def test_fork_refuses_canonical_manager_and_manager_sub_roles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both launch.build_launch(fork_from=...) and Host.fork refuse canonical manager & manager_sub roles."""
+    _stage_workflowy_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    login_a_dir = tmp_path / "claude-alpha"
+    _write_credentials(login_a_dir, TOKEN_A)
+    cfg = _write_oc_config(tmp_path)
+    cwd_dir = tmp_path / "work"
+    cwd_dir.mkdir()
+    rec_file = tmp_path / "fork_refuse_rec.json"
+    fake_cli = _write_fake_cli(
+        tmp_path,
+        record_file=rec_file,
+        email_by_dir={str(login_a_dir): (EMAIL_A, ORG_A)},
+        default_email_org=(EMAIL_A, ORG_A),
+    )
+    monkeypatch.setattr(launch_mod, "CLI", str(fake_cli))
+
+    # 1. Direct launch.build_launch fork refusal.
+    base_dir = tmp_path / "direct-base"
+    base_dir.mkdir()
+    base_uuid = str(uuid.uuid4())
+    base_spec = launch_mod.build_launch(
+        base_dir,
+        native_uuid=base_uuid,
+        cwd=str(cwd_dir),
+        model="claude-opus-5-5",
+        effort="high",
+        system_prompt="base prompt",
+        role="manager",
+        account={"label": "alpha", "config_dir": str(login_a_dir)},
+    )
+    (base_dir / "launch.json").write_text(json.dumps(base_spec["safe"]), encoding="utf-8")
+    for forbidden_role in ("manager", "manager_sub"):
+        fork_dir = tmp_path / f"direct-fork-{forbidden_role}"
+        fork_dir.mkdir()
+        with pytest.raises(ValueError, match="never runs as a Manager"):
+            launch_mod.build_launch(
+                fork_dir,
+                native_uuid=str(uuid.uuid4()),
+                cwd=str(cwd_dir),
+                model="claude-opus-5-5",
+                effort="high",
+                system_prompt="base prompt",
+                fork_from=base_uuid,
+                snapshot_source=str(base_dir),
+                role=forbidden_role,
+                account={"label": "alpha", "config_dir": str(login_a_dir)},
+            )
+
+    # 2. Real Host.fork refusal.
+    routes = {
+        TOKEN_A: {
+            "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
+            "/api/oauth/usage": (200, _usage_payload(0.10, 0.05)),
+        }
+    }
+    srv = _LoopbackOAuthServer(routes).start(monkeypatch)
+    eng = _open_full_engine(tmp_path, name="fork_refuse.sqlite3")
+    _seed_selection(eng, label="alpha", config_dir=str(login_a_dir), identity=ID_A, scope=SCOPE_A)
+
+    try:
+        with _RunningHost(
+            host_root=tmp_path / "host-fork-refuse",
+            engine_store=eng,
+            auth_reader=lambda _d: _auth_ok(EMAIL_A, ACCT_A),
+            f1_config_path=cfg,
+        ) as rh:
+            base_reply = rh.client().call(
+                "launch",
+                cwd=str(cwd_dir),
+                model="anthropic/claude-opus-5-5",
+                effort="high",
+                system_prompt="host fork base",
+                role="worker",
+                await_confirmation=True,
+            )
+            base_sid = base_reply["execution_id"]
+            for forbidden_role in ("manager", "manager_sub"):
+                with pytest.raises(HostError, match="never runs as a Manager"):
+                    rh.client().call(
+                        "fork",
+                        source_execution_id=base_sid,
+                        role=forbidden_role,
+                    )
+            rh.stop_and_drain(base_sid, 1)
+    finally:
+        srv.stop()
+        eng.close()
+
+
+def test_claude_manager_headless_uses_canonical_manager_role_without_seat_roles_workaround(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """claude_manager_headless.run_launch uses MANAGER_ROLE == 'manager' against unmodified seat_roles.toml."""
+    assert cmh.MANAGER_ROLE == "manager"
+
+    _stage_workflowy_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    login_a_dir = tmp_path / "claude-alpha"
+    _write_credentials(login_a_dir, TOKEN_A)
+    cfg = _write_oc_config(tmp_path)
+    cwd_dir = tmp_path / "work"
+    cwd_dir.mkdir()
+    rec_file = tmp_path / "cmh_rec.json"
+    fake_cli = _write_fake_cli(
+        tmp_path,
+        record_file=rec_file,
+        email_by_dir={str(login_a_dir): (EMAIL_A, ORG_A)},
+        default_email_org=(EMAIL_A, ORG_A),
+    )
+    monkeypatch.setattr(launch_mod, "CLI", str(fake_cli))
+    monkeypatch.setattr(
+        cmh,
+        "manager_launch_spec",
+        lambda *_a, **_kw: {
+            "system_prompt": "Cold bootstrap manager prompt.",
+            "cwd": str(cwd_dir),
+            "prompt": {
+                "text": "Cold bootstrap manager prompt.",
+                "source_path": str(tmp_path / "mgr.md"),
+                "source_sha256": "a" * 64,
+                "prompt_sha256": "b" * 64,
+                "bytes": 30,
+                "warnings": [],
+                "drifted": [],
+            },
+            "latest_prompt_path": str(tmp_path / "latest.md"),
+        },
+    )
+    monkeypatch.setattr(cmh, "_resolve_prompt_source", lambda: "c" * 40)
+
+    routes = {
+        TOKEN_A: {
+            "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
+            "/api/oauth/usage": (200, _usage_payload(0.10, 0.05)),
+        }
+    }
+    srv = _LoopbackOAuthServer(routes).start(monkeypatch)
+    eng = _open_full_engine(tmp_path, name="cmh_canonical.sqlite3")
+    _seed_selection(eng, label="alpha", config_dir=str(login_a_dir), identity=ID_A, scope=SCOPE_A)
+
+    try:
+        with _RunningHost(
+            host_root=tmp_path / "host-cmh-canonical",
+            engine_store=eng,
+            auth_reader=lambda _d: _auth_ok(EMAIL_A, ACCT_A),
+            f1_config_path=cfg,
+        ) as rh:
+            args = argparse.Namespace(
+                uuid=None,
+                cwd=str(cwd_dir),
+                model="anthropic/claude-opus-5-5",
+                effort="high",
+                agent=None,
+                program=None,
+                socket_handle=None,
+                parent=None,
+                workflowy_url=None,
+                first_input="Boot canonical manager.",
+                first_input_file=None,
+                number=452,
+                strict=False,
+            )
+            res = cmh.run_launch(rh.client(), args, store=eng)
+            sid = res["session"]
+            rh.await_initialized(sid)
+            row = eng.read("SELECT role, run_dir FROM sessions WHERE id = ?", (sid,))[0]
+            assert row["role"] == "manager"
+            launch_doc = json.loads((Path(row["run_dir"]) / "launch.json").read_text(encoding="utf-8"))
+            child_rec = json.loads(rec_file.read_text(encoding="utf-8"))
+            assert launch_doc["role_policy"] == launch_mod.role_policy("manager")
+            _assert_clean_manager_launch_json(launch_doc, child_rec)
+            rh.stop_and_drain(sid, 1)
     finally:
         srv.stop()
         eng.close()

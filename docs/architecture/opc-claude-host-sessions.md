@@ -12,7 +12,7 @@ Each live Claude Code generation inside the host is a kernel-held child process 
 flowchart TB
     subgraph CARRIER["Prompt Carriers & Launch Build (launch.py · seat_prompt.py · manager.py)"]
         COMP["prompt_composer.py (4 Claude profiles)<br/>claude_quick_worker · claude_cast_worker · claude_conductor · claude_manager<br/>(zero Manager native-subagent definition)"]
-        BLD["launch.py::build_launch()<br/>writes run_dir/{prompt.md, settings.json, mcp.json}<br/>output_tokens -> CLAUDE_CODE_MAX_OUTPUT_TOKENS<br/>sanitize_environment() strips runtime/harness & OPENCODE_PTY_HANDOFF<br/>resume/fork verifies prompt.md (and inherited agents.json if present) byte-equal"]
+        BLD["launch.py::build_launch()<br/>role_policy reads canonical seat_roles.toml keys (manager, manager_sub, ...) from claude-headless-roles.json<br/>checks seat_roles.manager_conversation_roles() for MANAGER_REQUEST_ENV, fork refusal & carried --forward-subagent-text<br/>writes run_dir/{prompt.md, settings.json, mcp.json}; output_tokens -> CLAUDE_CODE_MAX_OUTPUT_TOKENS<br/>sanitize_environment() strips runtime/harness & OPENCODE_PTY_HANDOFF<br/>resume/fork verifies prompt.md (and inherited agents.json if present) byte-equal"]
         BOOT["scripts/claude_manager_headless.py (case-4 cold bootstrap)<br/>docs/c7-recovery-doors.md (Door 1: start Manager · Door 2: rollback)"]
     end
 
@@ -41,7 +41,7 @@ flowchart TB
 
 | Boundary | Owning module(s) | Verified behavior |
 |---|---|---|
-| Fresh launch vs resume/fork | `launch.py::build_launch`, `host.py` | Fresh launch composes from published snapshot and writes `run_dir/prompt.md`; resume and fork validate snapshot bytes (`prompt.md`, and inherited `agents.json` only if present on source) before spawning. |
+| Fresh launch vs resume/fork | `launch.py::build_launch`, `host.py` | Fresh launch composes from published snapshot, resolves `role_policy` directly by canonical `config/seat_roles.toml` key (`manager`, `manager_sub`, etc.) in `config/claude-headless-roles.json`, checks `seat_roles.manager_conversation_roles()` for `MANAGER_REQUEST_ENV`, fork refusal, and carried `--forward-subagent-text`, and writes `run_dir/prompt.md`; resume and fork validate snapshot bytes (`prompt.md`, and inherited `agents.json` only if present on source) before spawning. |
 | Hook registration & `transcript_path` | `host.py::USER_PROMPT_SUBMIT_HOOK`, `INITIALIZE_HOOKS`, `hook_response`, `NativeSession._handle_hook_callback` | `INITIALIZE_HOOKS` registers `UserPromptSubmit` (`transcript-path-guard`, no `matcher`, `timeout: 3600`) beside unchanged `PreToolUse` (`Bash\|Grep\|Glob`). `_handle_hook_callback` records `sessions.transcript_path` before the first model call on tool-less generations and passes `hook_event` to `hook_response` (`{"decision": "block", "reason": ...}` on `UserPromptSubmit` conflict/mismatch, unchanged `PreToolUse` `hookSpecificOutput` `deny` on `PreToolUse`, `{}` when clean). |
 | One-shot sealed writer | `launch.py`, `host.py` (H6 `af075771f`) | Uses `output_tokens` and `one_shot_future` with single-source `writer_result` and direct `F1 X4` initialize read. |
 | Warm restart adoption | `adoption.py`, `channels.py`, `census.py` | Outgoing host leaves native children running on kernel FIFOs; successor host re-adopts strictly from `engine.sqlite3`, `host.sqlite3`, and `/proc` witnesses. |

@@ -114,7 +114,7 @@ def _require_folder(cwd):
 # Launch parity: the login folder changes the login, nothing the launch reads
 # ---------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("role", ["worker", "Manager"])
+@pytest.mark.parametrize("role", ["worker", "manager", "manager_sub"])
 @pytest.mark.parametrize("cwd", WORKING_FOLDERS)
 def test_second_login_folder_builds_the_identical_launch(tmp_path, cwd, role):
     _require_folder(cwd)
@@ -161,7 +161,7 @@ def test_resume_under_the_second_login_reuses_the_default_snapshot(tmp_path, cwd
     """The real switch resumes the same conversation under the new login: its snapshots must not move."""
     _require_folder(cwd)
     original_dir = tmp_path / "original"
-    first = _build(original_dir, cwd, _default_account(), role="Manager")
+    first = _build(original_dir, cwd, _default_account(), role="manager")
     (original_dir / "launch.json").write_text(json.dumps(first["safe"]))
     second_dir = tmp_path / ".claude-second"
     second_dir.mkdir()
@@ -170,7 +170,7 @@ def test_resume_under_the_second_login_reuses_the_default_snapshot(tmp_path, cwd
     resumed = launch.build_launch(
         resumed_dir, native_uuid=SESSION_ID, cwd=cwd, model=MODEL, effort=EFFORT,
         system_prompt=PROMPT, resume=True, snapshot_source=str(original_dir),
-        environ=dict(INHERITED_ENVIRON), workflowy_url=ENDPOINT, role="Manager",
+        environ=dict(INHERITED_ENVIRON), workflowy_url=ENDPOINT, role="manager",
         account=_second_account(second_dir))
     for key in ("prompt_sha256", "settings_sha256", "mcp_sha256"):
         assert resumed["safe"][key] == first["safe"][key], key

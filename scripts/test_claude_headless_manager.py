@@ -86,7 +86,7 @@ def manager_record(tmp_path, prompt_text=STORED, **overrides):
         "execution_id": "cc-" + CANONICAL,
         "native_uuid": CANONICAL,
         "backend": "claude",
-        "role": "Manager",
+        "role": "manager",
         "cwd": "/mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions",
         "requested_model": "claude-opus-5-5",
         "requested_effort": "high",
