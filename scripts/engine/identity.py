@@ -310,7 +310,7 @@ def attested_peer_unit(
 #   id=engine.identity@load_extension_fillers,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single zero-parameter runtime reader of config/field_ownership.toml extension_fillers and message_key_families via DEFAULT_OWNERSHIP_CONFIG: validates interfaces in {X1-X10, X12-X21} (X11 core), store_modules in {alloc, desk, purge, supervision, operations}, and unique key prefixes, imports declared module:factory callables into immutable CoreExtensions and BoundFillerContext instances, and raises FillerLoadError on malformed config or broken fillers.,
+#   comment=Single zero-parameter runtime reader of config/field_ownership.toml extension_fillers and message_key_families via DEFAULT_OWNERSHIP_CONFIG: validates interfaces in {X1-X10, X12-X22} (X11 core), store_modules in {alloc, desk, purge, supervision, operations}, and unique key prefixes, imports declared module:factory callables into immutable CoreExtensions and BoundFillerContext instances, and raises FillerLoadError on malformed config or broken fillers.,
 # ]
 def load_extension_fillers() -> "CoreExtensions":
     """Read DEFAULT_OWNERSHIP_CONFIG fresh and build the ONE bound CoreExtensions registry."""

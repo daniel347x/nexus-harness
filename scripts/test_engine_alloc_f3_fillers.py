@@ -4,7 +4,7 @@ Proves on real `Store.memory()` + `tmp_path` + local loopback HTTP (zero fake `s
 zero live-store/live-credential contact):
 - Production `config/field_ownership.toml` registers `piece = "F3"` (`X1`, `X7`, `store_modules = ["alloc"]`)
   with every `*_write_modules()` composition inside `ALLOWED_MODULE_COMPOSITIONS`.
-- Kimi R17 unclosed-session start gate (`X1`): counts open Kimi rows via `sessions_open_pool_idx`
+- Kimi R17 unclosed-session start gate (`X1`): counts active Kimi rows via `sessions_open_pool_idx`
   (un-hinted `EXPLAIN QUERY PLAN` uses index, never `SCAN sessions`), refuses `pool_at_limit` at limit 4
   across normal `sessions.start`, `post_create_refusal_mode=True` (writes refused row closed without inflating
   open count), and `sessions.pre_effect_start`, admits after `sessions.request_close`, leaves non-Kimi and
@@ -345,10 +345,11 @@ def test_non_kimi_pools_do_not_count_against_kimi_and_undeclared_pool_is_null():
 def test_kimi_open_pool_query_uses_sessions_open_pool_idx_never_scan():
     store = _make_full_store()
     try:
+        # The exact active read F3 issues through Room.active_sessions(engine='opencode', pool=...).
         sql = (
             "SELECT id FROM sessions "
-            "WHERE engine = 'opencode' AND pool = ? AND close_requested_at IS NULL "
-            "ORDER BY id ASC"
+            "WHERE close_requested_at IS NULL AND (parked_reason IS NULL OR parked_reason = 'idle') "
+            "AND parked_reason IS NULL AND engine = 'opencode' AND pool = ?"
         )
         plans = [r[3] for r in store.read("EXPLAIN QUERY PLAN " + sql, ("kimi",))]
         assert any("SEARCH sessions USING" in p and "sessions_open_pool_idx" in p for p in plans), plans
