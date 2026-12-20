@@ -269,7 +269,7 @@ def has_pending_requests(state_dir: Path) -> bool:
 
 
 def list_requests(state_dir: Path, *, now: float | None = None) -> dict:
-    """Active (pending/committed/delivering/delivered/uncertain) and recent failed requests for desk status."""
+    """Summarize active and failed writer requests; uncertainty is recorded state, not a resend recipe."""
     now_s = time.time() if now is None else float(now)
 
     def summarize(rec: dict) -> dict:
@@ -292,7 +292,7 @@ def list_requests(state_dir: Path, *, now: float | None = None) -> dict:
         if delivery.get("dispatched"):
             row["dispatched"] = deepcopy(delivery["dispatched"])
         if rec.get("state") == "uncertain":
-            row["resolve"] = f"oc.sh desk resolve-delivery {rec.get('id')} --confirmed | --resend-to <sid>"
+            row["resolve"] = "Request is uncertain; no resolution is recorded."
         return row
 
     with requests_lock(state_dir):

@@ -90,7 +90,7 @@ Ingest/prune retain L1, L4 and L6 indefinitely, L2 and L5 for 730 days, L3 for 1
 
 `mem compact` is the explicit index-conversion door, not an ingest-time migration. It preserves a checked copy and reports the result; embedding-space retirement and derived-matrix rebuilding remain explicit operations.
 
-`MemoryWriter` commits exact paths under the exporter's shared writer lock. Claims, `horizon.md` and one-way ruling exports in `nexus-data/memory/` are not an alternate Desk-mode or ruling database; `Room.desk_modes` and the Desk facade answer those questions. See [nexus-data](nexus-data.md).
+`MemoryWriter` commits its retained claim, horizon, seed and artifact requests under the exporter's shared writer lock; it does not write current Desk rulings or modes. Claims topic files and `horizon.md` are one-way renders of `claims.sqlite3`. Current Desk rulings, fates and modes live in `engine.sqlite3`; Room's Desk facade reads those facts. Existing Git ruling and `desk-modes.yaml` files remain historical records, not a second current writer. See [nexus-data](nexus-data.md).
 
 For the veto, Tower, refusal and remediation doctrine, read its live owners: [ap:QBVKQP], [ap:3OYGGK], [ap:6EKDRI] §4.0 and [ap:3XGMY1] §6.
 
