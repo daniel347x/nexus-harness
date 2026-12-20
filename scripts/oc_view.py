@@ -1448,10 +1448,10 @@ def last_words(sid: str | None, budget: int = 1500, *, room: Any = None) -> tupl
 #   id=oc-view@run_result_pages,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Render named manager_fork result pages from Workflowy, History dates, and Room-routed conversation history, surfacing every Workflowy/History/conversation read error visibly by name with zero silent swallows.,
+#   comment=Render named manager_fork result pages from Workflowy, History dates, and Room-routed conversation history with visible named read errors; question-file hints identify recorded forks without claiming a live reader.,
 # ]
 async def run_result_pages(args: argparse.Namespace, handles: list[str], *, room: Any = None) -> int:
-    """Print each named result page's view (or JSON) -> 0; 2 when no page reads."""
+    """Print named result views (or JSON) with recorded-identity hints; 0 when a page reads, otherwise 2."""
     from datetime import datetime
     from oc_view_cache import effective_hint
     from oc_view_find import EASTERN, human_text, page_facts, page_title, read_fork_dates
@@ -1541,16 +1541,19 @@ async def run_result_pages(args: argparse.Namespace, handles: list[str], *, room
             lines.append("Its last words: none recorded in conversation.")
         looks = [f"oc.sh human \"{handle}\""]
         if fork:
-            looks.append(f"oc.sh ask {fork} (the fork still holds its context)")
+            looks.append(
+                f"oc.sh ask {fork} --file QUESTION_FILE (recorded fork id, not proof of a live reader)"
+            )
         looks.append(f"node read \"{handle}\" for the whole report")
         lines.append("Look closer: " + " · ".join(looks))
         if question and fork:
             from published_source import stable_entry
 
             lines.append(
-                f"A question about a fork's result goes to the fork itself, not the boom (it answers about "
-                f"programs): bash {stable_entry('scripts/oc.sh', origin=__file__)} ask {fork} --wait --max 540 "
-                f"<<'EOF' … EOF"
+                f"A question about a fork result uses its recorded fork id, not the program boom; "
+                f"the page alone does not establish a current recipient. Question synopsis: "
+                f"bash {stable_entry('scripts/oc.sh', origin=__file__)} ask {fork} "
+                f"--file QUESTION_FILE --wait --max 540 (or supply the question on stdin)."
             )
     print("\n".join(lines))
     return 0 if any("error" not in v for v in views) else 2

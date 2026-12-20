@@ -1193,3 +1193,18 @@ def test_view_module_docs_distinguish_inspection_from_enabled_generation():
         "--no-summary", "generation and display",
     ):
         assert current in text
+
+
+def test_fork_result_view_hints_do_not_certify_a_recorded_session_as_live():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_view.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    function = next(node for node in module.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "run_result_pages")
+    text = ast.get_source_segment(source, function)
+    assert "the fork still holds its context" not in text
+    for current in (
+        "--file QUESTION_FILE", "recorded fork id, not proof of a live reader",
+        "the page alone does not establish a current recipient",
+    ):
+        assert current in text
