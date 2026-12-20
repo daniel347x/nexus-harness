@@ -467,12 +467,12 @@ def test_settles_only_on_close_and_gone_or_purge(tmp_path: Path) -> None:
 
         room = _TestRoomDouble(
             sessions={
-                "c-close-only": {"id": "c-close-only", "engine": "claude", "close_requested_at": BASE_TS + 5, "process": "alive"},
-                "c-gone-only": {"id": "c-gone-only", "engine": "claude", "close_requested_at": None, "process": "gone"},
-                "c-both": {"id": "c-both", "engine": "claude", "close_requested_at": BASE_TS + 5, "process": "gone"},
-                "n-both": {"id": "n-both", "engine": "antigravity", "close_requested_at": BASE_TS + 5, "process": "gone"},
-                "o-closed-gone": {"id": "o-closed-gone", "engine": "opencode", "close_requested_at": BASE_TS + 5, "process": "gone"},
-                "o-purged": {"id": "o-purged", "engine": "opencode", "close_requested_at": None, "process": "alive"},
+                "c-close-only": {"id": "c-close-only", "engine": "claude", "close_requested_at": BASE_TS + 5, "process": "alive", "generation": 1, "parked_reason": None, "parked_generation": None},
+                "c-gone-only": {"id": "c-gone-only", "engine": "claude", "close_requested_at": None, "process": "gone", "generation": 1, "parked_reason": None, "parked_generation": None},
+                "c-both": {"id": "c-both", "engine": "claude", "close_requested_at": BASE_TS + 5, "process": "gone", "generation": 1, "parked_reason": None, "parked_generation": None},
+                "n-both": {"id": "n-both", "engine": "antigravity", "close_requested_at": BASE_TS + 5, "process": "gone", "generation": 1, "parked_reason": None, "parked_generation": None},
+                "o-closed-gone": {"id": "o-closed-gone", "engine": "opencode", "close_requested_at": BASE_TS + 5, "process": "gone", "generation": 1, "parked_reason": None, "parked_generation": None},
+                "o-purged": {"id": "o-purged", "engine": "opencode", "close_requested_at": None, "process": "alive", "generation": 1, "parked_reason": None, "parked_generation": None},
             },
             purged={"o-purged"},
         )
@@ -483,7 +483,7 @@ def test_settles_only_on_close_and_gone_or_purge(tmp_path: Path) -> None:
             now=BASE_TS + 100.0,
             final_read=lambda sid, eng, _data: final_reads.append((sid, eng)),
         )
-        assert res["settled"] == 3
+        assert res["settled"] == 3 and res["errors"] == [] and res["parked_marked"] == 0
         assert set(final_reads) == {("c-both", "claude"), ("n-both", "antigravity")}
 
         settled = {

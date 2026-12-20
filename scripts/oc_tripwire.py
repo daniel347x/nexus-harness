@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc_tripwire.py — the sentinel tripwire: the instant a sentinel file goes, halt every agent, reversibly.
+"""oc_tripwire.py — the sentinel tripwire: record sentinel loss; halt mode freezes existing command scopes for reversible recovery.
 
 Run in WSL through the launcher (the installed copy at /usr/local/lib/oc-tripwire/commits/<commit>/
 pins only stdlib + engine/state/process.py + config/field_ownership.toml; root verbs re-run via sudo -n):
@@ -89,7 +89,7 @@ _MANAGER_HEADER_RE = re.compile(r'(?im)^\s*#\s*manager\s*[:=]\s*(system|user)\b'
 
 SENTINEL_TEXT = (
     'OC SENTINEL: DO NOT DELETE, MOVE OR RENAME THIS FILE.\n\n'
-    'It is a tripwire. Deleting or moving it halts every agent on this machine at once (Dan\'s sentinel tripwire:\n'
+    'It is a tripwire. In halt mode, sentinel loss freezes existing command scopes for recovery (Dan\'s sentinel tripwire:\n'
     'opencode-companion scripts/oc_tripwire.py, docs/tripwire.md). If you are cleaning up this folder, stop: you\n'
     'are about to delete something that matters. To retire a sentinel, first run: oc.sh tripwire mode off\n')
 
@@ -1347,7 +1347,7 @@ def claude_interrupt_all(socket_path: str, reason: str) -> dict[str, Any]:
 #   id=oc-tripwire@interrupt_turns,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Interrupts active Claude turns (one host.interrupt_all call as cfg.uid inside oc-tripwire.service cgroup; zero retry loop), OpenCode active turns (GET /api/session/active + POST /interrupt), and records Neon honestly as not_available pending Unit 3 X-7.,
+#   comment=Interrupts active Claude turns (one host.interrupt_all call as cfg.uid inside oc-tripwire.service cgroup; zero retry loop), OpenCode active turns (GET /api/session/active + POST /interrupt), and records Neon as not_available without a fabricated interrupt.,
 # ]
 def interrupt_turns(
     cfg: Config,
@@ -1362,7 +1362,7 @@ def interrupt_turns(
         'neon': {
             'status': 'not_available',
             'interrupted': [],
-            'note': 'pending Unit 3 X-7 Neon interrupt verb',
+            'note': 'Neon interrupt is not available.',
         },
     }
     try:
@@ -1731,10 +1731,10 @@ def interrupted_sessions_from_incident(incident: dict[str, Any]) -> dict[str, li
 #   id=oc-tripwire@compose_messages,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Formats popup and Manager trip notice from the durable incident WAL: quotes DAN_WORDS verbatim, names Route (a) halted CLI commands (--halt-recovery fork, backup status/list/restore, seat close, resume --kill-pid/--force, mode off), states per-scope freeze and X-13 mail gating, and includes plain (b)-skipped text when host SO_PEERCRED or spared-process exclusions (OpenCode PID / unit cgroups) could not be read.,
+#   comment=Formats popup and Manager trip notice from the durable incident WAL: the popup points to the recorded Manager notice outcome instead of assuming receipt; quotes DAN_WORDS verbatim, names Route (a) halted CLI commands (--halt-recovery fork, backup status/list/restore, seat close, resume --kill-pid/--force, mode off), states per-scope freeze and X-13 mail gating, and includes plain (b)-skipped text when host SO_PEERCRED or spared-process exclusions (OpenCode PID / unit cgroups) could not be read.,
 # ]
 def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, str]:
-    """→ (popup title, popup text, Manager trip notice Markdown)."""
+    """Format popup title/text and Manager notice; the popup points to the recorded Manager notice outcome."""
     iid, mode, drill = incident['id'], incident['mode'], cfg.drill
     phases = incident.get('phases') or {}
     scopes = _all_frozen_scopes(incident)
@@ -1770,7 +1770,7 @@ def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, s
     else:
         lines.append('OBSERVE mode: nothing was frozen or interrupted.')
     lines.append(f'Record: {record}')
-    lines.append('The Manager on duty has been told.' if not drill else 'Drill: no Manager message was sent.')
+    lines.append('Manager notice: check the incident record for its outcome.' if not drill else 'Drill: no Manager message was sent.')
     lines.append('Resume: oc.sh tripwire resume [--kill-pid P ...] [--force] · Off: oc.sh tripwire mode off')
     popup_text = crop('\n'.join(lines), 1400)
 
@@ -2699,7 +2699,7 @@ class Watcher:
         return candidate
 
     def _complete_halt_phases(self, incident: dict[str, Any], *, startup_recovery: bool = False) -> None:
-        """Execute every unfinished halt phase synchronously in strict durable WAL order."""
+        """Execute every unfinished halt phase synchronously in strict durable WAL order; record Neon as not_available."""
         cfg = self.cfg
         phases = incident.setdefault('phases', {})
         zone = incident.get('zone') or []
@@ -2802,7 +2802,7 @@ class Watcher:
                         'at': now_iso(),
                         'claude': {'status': 'skipped', 'interrupted': [], 'errors': []},
                         'opencode': {'status': 'skipped', 'interrupted': [], 'errors': []},
-                        'neon': {'status': 'not_available', 'interrupted': [], 'note': 'pending Unit 3 X-7 Neon interrupt verb'},
+                        'neon': {'status': 'not_available', 'interrupted': [], 'note': 'Neon interrupt is not available.'},
                     }
                 self.save(incident)
 

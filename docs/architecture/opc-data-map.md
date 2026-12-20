@@ -17,7 +17,7 @@ flowchart TB
     end
 
     subgraph CORE["Core state Module (schema v11 · 4 tables · ZERO records table)"]
-        T_ST[("programs (22 cols incl. export_opt_out)<br/>sessions (52 cols incl. F1/F3, pool, pool_read, cwd, effort, app_act and stop_note)<br/>messages (36 cols incl. F4 provenance and ref)<br/>cutover (3 cols) · existing indexes unchanged; stop_note has no index or default")]
+        T_ST[("state v12 · programs (22 cols incl. export_opt_out)<br/>sessions (56 cols: + four additive park columns parked_reason/parked_generation/parked_at/idle_at)<br/>messages (36 cols incl. F4 provenance and ref) · cutover (3 cols)<br/>logical-open general indexes; idx_sessions_daily_counted open arm active; overlap indexes unchanged; floors 12/12")]
     end
 
     subgraph FEAT["Feature Modules in engine.sqlite3 (19 kept feature write modules / 22 kept schemas)"]
@@ -30,7 +30,7 @@ flowchart TB
     end
 
     subgraph READ["One Read Path · scripts/engine/room.py (I-4 · 131 public methods)"]
-        ROOM["Room.open / Room.over(store)<br/>bounded indexed queries ONLY · zero side tables<br/>Room.session projects 51 non-secret cols including current stop_note and app_act<br/>last_stop.stop_note; binding_sha256 excluded · OpenCode stored model/context_* stay NULL"]
+        ROOM["Room.open / Room.over(store)<br/>bounded indexed queries ONLY · zero side tables<br/>three reads: Room.active_sessions · logical-open Room.open_sessions · keyset Room.parked_sessions<br/>plus Room.sessions_overlapping (un-flag-closed time window) and Room.session_is_closed (delegates to Core)<br/>Room.session projects the non-secret cols incl. the park columns; binding_sha256 excluded"]
         ROOM_LIVE["Single-session live (b) overlays (Context revision 5 · never stored in engine.sqlite3)<br/>Room.session(live=True) & Room.opencode_live_context (off-snapshot OpenCode HTTP)<br/>n=10 assistant + optional idle; executed model → exact oc_session → validated current location.directory<br/>only oc_models(directory=directory), native string unchanged; input + cache.read + cache.write<br/>same JSON and partial tokens/model/time on unavailable denominator; no Location mirror or fallback<br/>current Location is not historical assistant attribution; bulk gains zero per-session context HTTP<br/>independent last_turn_outcome (OpenCode idle/assistant error + Neon messages.reply_error)"]
     end
 
@@ -52,12 +52,26 @@ flowchart TB
     T_EDGE --> ROOM
 ```
 
+State step 12, the floor-12 activation boundary, the one close-semantics helper and the bound resume gates (close spec `[ap:8A9S5O]` rev 14). X22 sits beside `sessions.park`: the one new interface, filled only by F5.
+
+```mermaid
+flowchart TB
+    STEP12["state step 12 · one Store.schema tx<br/>add columns; DROP INDEX IF EXISTS + recreate six changed indexes<br/>idx_sessions_open_label UNIQUE, idx_sessions_open_engine_role, idx_sessions_open_parent_role,<br/>sessions_open_login_idx, sessions_open_pool_idx, idx_sessions_daily_counted<br/>keep idx_sessions_open_started_at and idx_sessions_close_requested_at unchanged"] --> FLOOR["min_reader_version=12; min_writer_version=12"]
+    V11["v11 oc-engine, Claude/Neon host, Manager App, oc-tripwire"] -->|"stop/quiesce"| STEP12
+    FLOOR -->|"start v12 residents only"| V12["coordinated activation boundary"]
+    CORE["sessions.row_is_closed(row)<br/>flag set OR parked_reason='everyday'"] --> ROOMCLOSED["Room.session_is_closed delegates"]
+    CORE --> WRITERS["sessions.seat · begin/complete model switch · messages.drop_body"]
+    F1["F1 claude_max_seats / max_live_manager_forks"] -. "X1 resume-from-parked" .-> UNPARK["sessions.unpark"]
+    F3["F3 pool_start_gate"] -. "X1 resume-from-parked" .-> UNPARK
+    PARK["sessions.park (sole park writer)"] -. "everyday, after the park columns change" .-> X22["X22 · everyday park · sole filler F5<br/>_routing_close: deadline_id/base_gone_id + Deadlines.after_recipient_close<br/>F2 declares no X22: no History purge-pending"]
+```
+
 ## 2. Kept `SCHEMA_CODE_VERSIONS` inventory (`scripts/engine/store.py` at `2a578068a`)
 
 | Write module (`MODULES`) | Kept schema key(s) & version | Owned tables (`_EXACT_MODULE_TABLES` or `<module>_*`) |
 |---|---|---|
 | `engine` | `engine` (11) | `engine_schema` (step 10 dropped `engine_once`, `engine_heartbeat`, `engine_events`, `engine_restore_receipts`) |
-| `state` | `state` (11) | `programs` (22 cols), `sessions` (52 cols including Step 10 `app_act` and Step 11 `stop_note`), `messages` (36 cols including `ref`), `cutover` (3 cols); existing indexes unchanged, floors remain 9/9 |
+| `state` | `state` (12) | `programs` (22 cols), `sessions` (56 cols: Step 12 adds nullable `parked_reason` (CHECK null/idle/everyday), `parked_generation`, `parked_at`, `idle_at`), `messages` (36 cols including `ref`), `cutover` (3 cols); Step 12 drops and recreates the six changed indexes on the logical-open predicate (`idx_sessions_daily_counted` open arm active), keeps the two overlap indexes, and raises floors to 12/12 |
 | `operations` | `operations` (1) | `opencode_restart_runs`, `opencode_restart_requests`, `standing_stand_downs`, `program_waits`, `delete_guard_mode`, `backup_deadlines`, `archive_targets`, `program_archives`, `halt_recovery_sessions` |
 | `desk` | `desk` (4) | `desk_runs`, `desk_run_items`, `desk_rulings`, `desk_ruling_{bodies,notes,evidence,fates}`, `desk_modes`, `desk_relays`, `desk_counters`, `desk_seq_log` |
 | `alloc` | `alloc` (4) | `alloc_program_policy`, `alloc_queue`, `alloc_holds`, `alloc_hold_blockers`, `alloc_spikes`, `alloc_spike_{programs,families}`, `alloc_ladders`, `alloc_ladder_rungs`, `alloc_directives`, `alloc_directive_seats` |

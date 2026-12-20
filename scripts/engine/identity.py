@@ -7,6 +7,7 @@ from collections.abc import Mapping as MappingABC
 from pathlib import Path
 import re
 import socket
+import stat
 import tomllib
 from typing import TYPE_CHECKING, Any, Mapping
 
@@ -19,6 +20,11 @@ SESSION_ENV_VARS: tuple[str, ...] = (
     "OPENCODE_SESSION_ID",
 )
 INIT_CGROUP_NS = "cgroup:[4026531835]"
+# WSL 3.x runs the whole distro, systemd (PID 1) included, in a non-initial cgroup namespace whose inode
+# changes per boot. Service users cannot read /proc/1/ns/cgroup, so root pins PID 1's namespace at boot
+# (scripts/systemd/oc-cgroup-ns-pin.service, ordered before sysinit.target) into this root-owned file.
+DEFAULT_NS_PIN = Path("/run/oc-cgroup-ns-pin/init-cgroup-ns")
+_NS_TARGET_RE = re.compile(r"^cgroup:\[[0-9]+\]$")
 _SYSTEM_UNIT_RE = re.compile(r"^0::/system\.slice/([^/\s]+)\.service$")
 DEFAULT_OWNERSHIP_CONFIG = Path(__file__).resolve().parents[2] / "config" / "field_ownership.toml"
 DEFAULT_CGROUP_FILE = Path("/proc/self/cgroup")
@@ -122,6 +128,61 @@ def load_non_session_actors(config_path: str | os.PathLike[str] | None = None) -
     return by_unit
 
 
+def pinned_init_cgroup_ns(pin_path: str | os.PathLike[str] | None = None, *, owner_uid: int = 0) -> str:
+    """Read PID 1's boot-pinned cgroup namespace; refuse unless the pin and its directory are root-owned,
+    not group/other-writable, not symlinks, and the content is exactly one `cgroup:[<inode>]` value."""
+    path = Path(os.fspath(DEFAULT_NS_PIN if pin_path is None else pin_path))
+    try:
+        dir_st = os.lstat(path.parent)
+    except OSError as error:
+        raise IdentityRefused("not_attested", f"cannot read cgroup namespace pin directory {path.parent}: {error}") from None
+    if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != owner_uid or dir_st.st_mode & 0o022:
+        raise IdentityRefused(
+            "not_attested",
+            f"cgroup namespace pin directory {path.parent} must be a uid-{owner_uid} directory without group/other write",
+        )
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise IdentityRefused("not_attested", f"cannot open cgroup namespace pin {path}: {error}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != owner_uid or st.st_mode & 0o022:
+            raise IdentityRefused(
+                "not_attested",
+                f"cgroup namespace pin {path} must be a uid-{owner_uid} regular file without group/other write",
+            )
+        raw = os.read(fd, 256)
+    finally:
+        os.close(fd)
+    try:
+        value = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise IdentityRefused("not_attested", f"cgroup namespace pin {path} is not ASCII") from None
+    if not _NS_TARGET_RE.match(value):
+        raise IdentityRefused("not_attested", f"cgroup namespace pin {path} holds no cgroup:[<inode>] value: {value!r}")
+    return value
+
+
+def require_system_cgroup_ns(
+    ns_target: str,
+    where: str,
+    *,
+    pin_path: str | os.PathLike[str] | None = None,
+    owner_uid: int = 0,
+) -> None:
+    """Accept only the kernel's initial cgroup namespace or PID 1's root-pinned namespace; refuse anything else."""
+    if ns_target == INIT_CGROUP_NS:
+        return
+    pinned = pinned_init_cgroup_ns(pin_path, owner_uid=owner_uid)
+    if ns_target != pinned:
+        raise IdentityRefused(
+            "not_attested",
+            f"non-system cgroup namespace at {where}: {ns_target!r} "
+            f"(expected {INIT_CGROUP_NS!r} or PID 1's pinned {pinned!r})",
+        )
+
+
 # @beacon[
 #   id=engine.identity@attested_unit,
 #   slice_labels=opc-data-map,opc-program-core,
@@ -141,11 +202,7 @@ def attested_unit(
         ns_target = os.readlink(ns_path)
     except OSError as error:
         raise IdentityRefused("not_attested", f"cannot read cgroup namespace {ns_path}: {error}") from None
-    if ns_target != INIT_CGROUP_NS:
-        raise IdentityRefused(
-            "not_attested",
-            f"non-initial cgroup namespace at {ns_path}: {ns_target!r} (expected {INIT_CGROUP_NS!r})",
-        )
+    require_system_cgroup_ns(ns_target, ns_path)
 
     cg_path = Path(os.fspath(DEFAULT_CGROUP_FILE if cgroup_file is None else cgroup_file))
     try:
@@ -241,11 +298,7 @@ def attested_peer_unit(
             ns_target = os.readlink(ns_path)
         except OSError as error:
             raise IdentityRefused("not_attested", f"cannot read peer cgroup namespace {ns_path}: {error}") from None
-        if ns_target != INIT_CGROUP_NS:
-            raise IdentityRefused(
-                "not_attested",
-                f"non-initial peer cgroup namespace at {ns_path}: {ns_target!r} (expected {INIT_CGROUP_NS!r})",
-            )
+        require_system_cgroup_ns(ns_target, f"peer {ns_path}")
 
         cg_path = _PROC_ROOT / str(pid) / "cgroup"
         try:
@@ -310,7 +363,7 @@ def attested_peer_unit(
 #   id=engine.identity@load_extension_fillers,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single zero-parameter runtime reader of config/field_ownership.toml extension_fillers and message_key_families via DEFAULT_OWNERSHIP_CONFIG: validates interfaces in {X1-X10, X12-X21} (X11 core), store_modules in {alloc, desk, purge, supervision, operations}, and unique key prefixes, imports declared module:factory callables into immutable CoreExtensions and BoundFillerContext instances, and raises FillerLoadError on malformed config or broken fillers.,
+#   comment=Single zero-parameter runtime reader of config/field_ownership.toml extension_fillers and message_key_families via DEFAULT_OWNERSHIP_CONFIG: validates interfaces in {X1-X10, X12-X22} (X11 core), store_modules in {alloc, desk, purge, supervision, operations}, and unique key prefixes, imports declared module:factory callables into immutable CoreExtensions and BoundFillerContext instances, and raises FillerLoadError on malformed config or broken fillers.,
 # ]
 def load_extension_fillers() -> "CoreExtensions":
     """Read DEFAULT_OWNERSHIP_CONFIG fresh and build the ONE bound CoreExtensions registry."""

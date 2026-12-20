@@ -279,8 +279,89 @@ def test_stop_then_seat_with_carries_and_m1(monkeypatch):
         assert seat["holder"] == "ses_succ_2"
         assert seat["seat_number"] == 2
         m1 = room.message(res["message_id"])["data"]
-        assert "You are Conductor -002 of [ap:HND001]." in m1["body"]
-        assert "Handing off cleanly." in m1["body"]
+        body = m1["body"]
+        assert "You are Conductor -002 of [ap:HND001]." in body
+        assert "Handing off cleanly." in body
+        expected_opening = oc_handoff._handoff_m1_body("[ap:HND001]", 2, None)
+        assert body == f"{expected_opening}\n\nHanding off cleanly."
+        assert body.startswith("You are Conductor -002 of [ap:HND001]. ")
+        assert "[ap:QE4RXD]" in expected_opening
+        assert "[ap:XUWU84]" in expected_opening
+        assert "before any default memory read or fixture creation" in expected_opening
+        assert 'oc.sh room program "[ap:HND001]"' in expected_opening
+        assert expected_opening.index("[ap:QE4RXD]") < expected_opening.index('oc.sh room program "[ap:HND001]"')
+        assert body.index(expected_opening) < body.index("\n\nHanding off cleanly.")
+        assert "Resuming from" not in expected_opening
+        assert "read it first" not in expected_opening
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("note_text", "expected_suffix"),
+    [
+        (None, None),
+        ("", None),
+        ("  Line 1: keep exact note.\nLine 2: preserve spaces.  ", "  Line 1: keep exact note.\nLine 2: preserve spaces.  "),
+    ],
+)
+def test_handoff_m1_body_authority_first_note_variants(monkeypatch, note_text, expected_suffix):
+    store, room, env = _seed_program_and_conductor()
+    try:
+        interrupted: list[str] = []
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_succ_m1"})
+        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: interrupted.append(sid))
+
+        res = oc_handoff.execute_handoff(
+            program="[ap:HND001]",
+            covers="M-10",
+            model="openai/gpt-6.1-sol",
+            variant="high",
+            note_text=note_text,
+            no_wait=True,
+            store=store,
+            room=room,
+            catalog=_CATALOG,
+            env=env,
+            now=300.0,
+        )
+        assert res["ok"] is True
+        assert res["covered_seq"] == 1
+        assert res["successor"] == "ses_succ_m1"
+        assert res["seat_number"] == 2
+        assert len(res["carries"]) == 1
+        assert res["carries"][0]["carry_of"] == 11
+        assert interrupted == ["ses_out_1"]
+
+        out_row = room.session("ses_out_1", live=False)["data"]
+        assert out_row["stop_kind"] == "handoff"
+        assert out_row["holds_seat"] is False
+        assert out_row["close_requested_at"] is not None
+
+        seat = room.seat("program:[ap:HND001]")["data"]
+        assert seat["holder"] == "ses_succ_m1"
+        assert seat["seat_number"] == 2
+
+        m1 = room.message(res["message_id"])["data"]
+        body = m1["body"]
+        opening = oc_handoff._handoff_m1_body("[ap:HND001]", 2, None)
+        assert opening.startswith("You are Conductor -002 of [ap:HND001]. ")
+        assert "[ap:QE4RXD]" in opening
+        assert "[ap:XUWU84]" in opening
+        assert "before any default memory read or fixture creation" in opening
+        assert 'oc.sh room program "[ap:HND001]"' in opening
+        assert "Resuming from" not in opening
+        assert "ConductorState page" not in opening
+        assert "read it first" not in opening
+        assert opening.index("You are Conductor -002 of [ap:HND001].") < opening.index("[ap:QE4RXD]")
+        assert opening.index("[ap:QE4RXD]") < opening.index('oc.sh room program "[ap:HND001]"')
+
+        if expected_suffix is None:
+            assert body == opening
+            assert "\n\n" not in body
+        else:
+            assert body == f"{opening}\n\n{expected_suffix}"
+            assert body.endswith(f"\n\n{expected_suffix}")
     finally:
         store.close()
 

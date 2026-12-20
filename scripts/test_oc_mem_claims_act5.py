@@ -835,6 +835,7 @@ def test_opencode_waiting_cover_does_not_close_or_replace_running_run(
                     "ses_oc_wait": {
                         "id": "ses_oc_wait",
                         "engine": "opencode",
+                        "parked_reason": None,
                         "process": "not known",
                         "close_requested_at": None,
                         "stop_kind": stop_kind,
@@ -863,6 +864,7 @@ def test_opencode_waiting_cover_does_not_close_or_replace_running_run(
                 "ses_oc_wait": {
                     "id": "ses_oc_wait",
                     "engine": "opencode",
+                        "parked_reason": None,
                     "process": "not known",
                     "close_requested_at": 1797357500.0,
                 }
@@ -919,6 +921,7 @@ def test_opencode_writer_closes_at_one_hour_and_restarts_next_tick_without_gone_
                 "ses_oc_cutoff": {
                     "id": "ses_oc_cutoff",
                     "engine": "opencode",
+                        "parked_reason": None,
                     "process": "not known",
                     "close_requested_at": None,
                 }
@@ -966,6 +969,7 @@ def test_opencode_writer_closes_at_one_hour_and_restarts_next_tick_without_gone_
                 "ses_oc_cutoff": {
                     "id": "ses_oc_cutoff",
                     "engine": "opencode",
+                        "parked_reason": None,
                     "process": "not known",
                     "close_requested_at": t1.timestamp(),
                 }
@@ -1024,12 +1028,14 @@ def test_timed_out_exits_awaiting_drain_on_gone_or_close_fact_and_becomes_prunab
                 "ses_oc_still_open": {
                     "id": "ses_oc_still_open",
                     "engine": "opencode",
+                        "parked_reason": None,
                     "process": "not known",
                     "close_requested_at": None,
                 },
                 "ses_oc_closed": {
                     "id": "ses_oc_closed",
                     "engine": "opencode",
+                        "parked_reason": None,
                     "process": "not known",
                     "close_requested_at": 1790000000.0,
                 },

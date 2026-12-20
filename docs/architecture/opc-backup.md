@@ -12,7 +12,7 @@ The WSL backup subsystem copies configured store groups to the local vault (`E:\
 flowchart TB
     subgraph UNITS["Six pause-class systemd timer pairs + Windows watchdog"]
         U_WSL["wsl-backup-{15m,1h,6h,daily,library,weekly}.{service,timer}<br/>dynamically discovered by engine.discover_units()<br/>pause-class in config/field_ownership.toml [[units]]<br/>install_or_show_units gates every timer via oc_tripwire.check_timer_registry_for_enable<br/>bound to published_source.stable_entry('scripts/oc.sh') -> materialized snapshot (NO .git)<br/>literal TimeoutStartSec / TimeoutStopSec + ExecStopPost= oc.sh engine stopped · job:wsl-backup-&lt;tier&gt;"]
-        U_WIN["wsl-backup-watchdog (scripts/windows/wsl_backup_watchdog.ps1)<br/>hourly · -MultipleInstances IgnoreNew · -ExecutionTimeLimit 3600 s (PT1H)<br/>reads E:\\WSL-Backup root/health.json, wsl --list --running (errors -> not known),<br/>wsl-backup-*.service Result, and oc.sh backup status --json due rings -> Windows toast"]
+        U_WIN["wsl-backup-watchdog (scripts/windows/wsl_backup_watchdog.ps1)<br/>hourly · -MultipleInstances IgnoreNew · -ExecutionTimeLimit 3600 s (PT1H)<br/>reads E:\\WSL-Backup\\receipts\\health.json, wsl --list --running (errors -> not known),<br/>wsl-backup-*.service Result, and oc.sh backup status --json due rings -> Windows toast"]
     end
 
     subgraph ENGINE["Backup Engine, Catalog, Saved Alarms &amp; Recorded-Fact Health · scripts/backup/{catalog,engine,health}.py"]

@@ -222,7 +222,7 @@ def _pick_recorded(candidates: list[tuple[str, Any]], *, pick: str = "max") -> t
 #   id=opc-v2@session_meta,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,
 #   kind=ast,
-#   comment=Project one Room session dict for /api/v2 endpoints: carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), state, process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, close_requested_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name.,
+#   comment=Project one Room session dict for /api/v2 endpoints: carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), state (closed under Room.session_is_closed: the flag or an everyday park), the stored parked_reason and parked_at, process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, close_requested_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name.,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
     """One Room session row projected for the App: recorded facts only, runtime named by its engine."""
@@ -261,7 +261,9 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
         "seat_number": row.get("seat_number"),
         "holds_seat": holds_seat,
         "is_primary": is_primary,
-        "state": "open" if close_requested_at is None else "closed",
+        "state": "closed" if Room.session_is_closed(row) else "open",
+        "parked_reason": row["parked_reason"],
+        "parked_at": row["parked_at"],
         "shows": row.get("shows"),
         "process": row.get("process"),
         "turn": row.get("turn"),
@@ -871,6 +873,8 @@ def history_meta(sid: str, record: dict[str, Any], marks: dict[str, Any] | None 
         "stop_kind": None,
         "context_at": None,
         "close_requested_at": None,
+        "parked_reason": None,
+        "parked_at": None,
         "last_recorded_at": None,
         "last_recorded_ms": None,
         "last_recorded_basis": None,

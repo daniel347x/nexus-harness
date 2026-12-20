@@ -61,6 +61,7 @@ class InertHost:
         row.setdefault('engine_session_id', row.get('native_uuid', UUID))
         row.setdefault('process', 'alive')
         row.setdefault('close_requested_at', None)
+        row.setdefault('parked_reason', None)
         row['transcript_path'] = str(self.transcript) if self.transcript is not None else row.get('transcript_path')
         return row
 

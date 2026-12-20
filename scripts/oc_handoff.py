@@ -156,12 +156,12 @@ def _close_successor_on_failure(
 
 
 def _handoff_m1_body(program: str, seat_number: int, note_text: str | None) -> str:
-    """Compose Design §10.2 step 4's exact M1 opening plus optional verbatim note text."""
+    """Compose Design §10.2 step 4's INIT/root-authority-first M1 opening plus optional verbatim note text."""
     opening = (
         f"You are Conductor -{int(seat_number):03d} of {program}. "
-        "Your program keeps your continuation in its own record "
-        "(its ConductorState page, or its root's quick_state block): read it first; "
-        "it says how your program runs. "
+        "Read [ap:QE4RXD] (INIT) and follow it: check the program root and its governing authority "
+        "before any default memory read or fixture creation "
+        "(a root with profile: quick routes to [ap:XUWU84], and an expressly appointed sole plan governs under its own contract). "
         "What is in flight, what you wait on and what reached you are in Room: "
         f'oc.sh room program "{program}".'
     )

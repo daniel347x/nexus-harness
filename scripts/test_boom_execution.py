@@ -12,6 +12,7 @@ import sqlite3
 
 import pytest
 
+import oc_view_research as research
 import oc_view_run as view_run
 from engine.state.process import capture_witness
 from test_boom_cleanup_contract import NOW, PROGRAM, publish, request, world
@@ -77,6 +78,31 @@ def test_dead_owner_publishing_recovers_and_converges(world, monkeypatch):
     before = dict(world.store.read("SELECT * FROM prog_boom_accounts")[0])
     assert world.boom.claim_run(run["runId"], witness)["status"] == "not_claimable"
     assert dict(world.store.read("SELECT * FROM prog_boom_accounts")[0]) == before
+
+
+def test_retry_only_after_gone_or_close() -> None:
+    """Stage completion requires I-9 process gone or an OpenCode closed row (flag or everyday park)."""
+    assert research._seat_terminal_end({"id": "cc-1", "engine": "claude", "process": "alive"}) is None
+    assert research._seat_terminal_end({"id": "cc-2", "engine": "claude", "process": "not known"}) is None
+    assert research._seat_terminal_end({"id": "cc-3", "engine": "claude", "process": "gone"}) == {
+        "phase": "gone", "category": "process_gone",
+    }
+    assert research._seat_terminal_end({"id": "agy-1", "engine": "antigravity", "process": "alive"}) is None
+    assert research._seat_terminal_end({"id": "agy-2", "engine": "antigravity", "process": "gone"}) == {
+        "phase": "gone", "category": "process_gone",
+    }
+    assert research._seat_terminal_end({
+        "id": "ses_1", "engine": "opencode", "close_requested_at": None, "parked_reason": None,
+    }) is None
+    assert research._seat_terminal_end({
+        "id": "ses_1i", "engine": "opencode", "close_requested_at": None, "parked_reason": "idle",
+    }) is None
+    assert research._seat_terminal_end({
+        "id": "ses_2", "engine": "opencode", "close_requested_at": 1_700_000_500.0, "parked_reason": None,
+    }) == {"phase": "gone", "category": "close_requested"}
+    assert research._seat_terminal_end({
+        "id": "ses_3", "engine": "opencode", "close_requested_at": None, "parked_reason": "everyday",
+    }) == {"phase": "gone", "category": "parked_everyday"}
 
 
 def test_working_states_only_check_accepts_terminal_null_owner_cohorts(world):

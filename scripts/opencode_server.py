@@ -1874,7 +1874,7 @@ def _run_service_operation(
     on_restart_start: Callable[[], None] | None = None,
     on_outcome: Callable[[str], None] | None = None,
 ) -> int:
-    """Execute the existing service path and report installation separately from native instruction loading."""
+    """Execute the existing service path; distinguish installation, native loading and MCP connection state."""
     check_only, activate, warm = args.check, args.activate, args.warm
     want_json, receipt_file = args.json, args.receipt_file
     lock = open(f'/tmp/opencode-restart-{os.getuid()}.lock', 'a')
@@ -1976,7 +1976,8 @@ def _run_service_operation(
         if gate and not gate[3]:
             print(f'\nREADY WITHOUT WORKFLOWY MCP: OpenCode is up (pid {pid}) and its agents can be reached, but '
                   f'Workflowy MCP is {states.get("workflowy") or "absent"} because {gate[2]} was not reachable. Start '
-                  'the daemon on Windows, then restart OpenCode again.', flush=True)
+                  "the daemon on Windows, inspect the affected Location's MCP state, and reconnect if it remains disconnected.",
+                  flush=True)
             if want_json or receipt_file:
                 _receipt_mod().emit_receipt('degraded', receipt_file=receipt_file)
             if on_outcome is not None:

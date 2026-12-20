@@ -192,8 +192,8 @@ bash "$C/scripts/claude_manager_headless.sh" launch --model anthropic/claude-opu
 
 To replace host code while live sessions keep running, run `bash "$C/scripts/oc.sh" claude_restart`
 (synchronous warm restart over `host.sqlite3` `restart_operations`; `--status ID` and `--operations`
-inspect records read-only). To close open Claude/Antigravity sessions whose core `sessions.owes_work`
-reads false through I-8 `oc_seat.cmd_close`, run `bash "$C/scripts/oc.sh" claude_restart --close-covered`.
+inspect records read-only). To everyday-close active Claude/Antigravity sessions whose core `sessions.owes_work`
+reads false through the everyday-close door `oc_seat.park_session`, run `bash "$C/scripts/oc.sh" claude_restart --close-covered`.
 To change the default Claude Max login for new work, run
 `bash "$C/scripts/oc.sh" claude_accounts use LABEL --json` (`account-switch [ap:UC8EUD]` seam
 pending final changed-dependency check).
@@ -287,7 +287,7 @@ Claude host process itself, use the explicit host maintenance commands (`scripts
 and `scripts/oc_claude_restart.py`):
 
 ```sh
-# Close open Claude/Antigravity sessions whose core sessions.owes_work reads false (via I-8 oc_seat.cmd_close):
+# Everyday-close active Claude/Antigravity sessions whose core sessions.owes_work reads false (via oc_seat.park_session):
 bash scripts/oc.sh claude_restart --close-covered --json
 # Synchronous warm host restart (adopts channel generations; answers from the ready pipe):
 bash scripts/oc.sh claude_restart
@@ -767,7 +767,7 @@ Bash call. The existing rule keeps work owned and observable; it is not a proces
 | Fresh Manager launch | New native UUID/g1, today's prompt/profile/role/MCP snapshots, no user turn. | Select ready row; fresh instructions, separate conversation. |
 | Same-UUID resume (`oc.sh seat resume` / App Send) | Old owner gone/free lock; new generation, same prompt/settings/role/history, URL-only endpoint migration, rotated context binding. | Resuming then normal; previous completed-call context starts unknown until a new call. No original Send replay. |
 | Automatic idle-process collection | No current collector owner or native-settlement certificate is established by this host. | Remains unresolved; explicit close, generation resume and F2 purge are separate acts, not substitutes. |
-| Explicit `oc.sh seat close` / `close_session` | Core I-8 close via `oc_seat.cmd_close` and host `close_session`. | Closed (`close_requested_at` set); core-closed Managers refuse continuation (`target_closed`, Cut 3 `[ap:CDRNX9]`). |
+| Explicit `oc.sh seat close` | The everyday-close door `oc_seat.park_session`: Core `sessions.park(reason='everyday')`, then host `close_session`; on a row whose flag is already set, the `oc_seat.close_session` stop retry. | Closed for routing (`parked_reason = 'everyday'`; the flag stays unset until the terminal close); a flag-closed Manager refuses continuation (`target_closed`, Cut 3 `[ap:CDRNX9]`), an everyday-parked one resumes only through Dan's door (`oc_seat.resume_session`). |
 | Warm host restart (`oc.sh claude_restart`) | Synchronous pidfd SIGTERM, writer drain, replacement, ready-pipe wait, and adoption from committed offsets. | Adoption is not fleet replacement or automatic input replay. The one-attempt client reports a connection gap; it does not wait through it. |
 | Usage-limit lockout (weekly window rejected, overage refused) | The host ends the turn sleeping in its 429 retry with its own authorized interrupt (`cancel_queued`: queued messages are cancelled, their texts stay in the receipts), records `quota_halt` and one `quota_halt` incident for Dan, schedules no session continuation, and closes the process (old login) once it is provably idle. | Manual Send/account switching and `oc.sh seat resume` remain available. Nothing resumes by itself. Generic Manager crash, interrupt and restart continuation stays banned. |
 | Proved stored sign-in expiry | Exact failed generation and grant; ordinary idle close or proved exit, then same UUID on one verified peer. No selector change. | Labelled reconciliation without replay; no peer or failed resume stays in the recovery journal. No healthy session is stopped. |

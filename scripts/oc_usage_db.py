@@ -56,6 +56,7 @@ from usage_db_store import (
     SCHEMA_VERSION,
     UsageSchemaMismatchError,
     connect,
+    migrate_v8,
     record_meter_build,
     schema_version,
     state_get,
@@ -484,10 +485,10 @@ EXIT_LOCKED = 75
 #   id=usage-db@main,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=The v7 usage CLI shares one per-ledger lock between builds and applied horizon passes; fixed DEFAULT_DB (tests pass --db), read-only commands open readonly=True with zero DDL, pace uses pure display_pace, committed builds invoke oc_meter_check.after_build(args.db, through=build_id) directly and loudly, and SQLite lock errors return exit 75.,
+#   comment=The usage CLI shares one per-ledger lock between builds and applied horizon passes; migrate runs the one-shot usage_db_store.migrate_v8 (the activation step for user_version 8); fixed DEFAULT_DB (tests pass --db), read-only commands open readonly=True with zero DDL, pace uses pure display_pace, committed builds invoke oc_meter_check.after_build(args.db, through=build_id) directly and loudly, and SQLite lock errors return exit 75.,
 # ]
 def main(argv=None):
-    """Dispatch v7 usage ledger commands and invoke oc_meter_check.after_build(db, through=build_id) after committed builds."""
+    """Dispatch usage ledger commands and invoke oc_meter_check.after_build(db, through=build_id) after committed builds."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -495,6 +496,8 @@ def main(argv=None):
     group = command.add_mutually_exclusive_group()
     group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
     group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
+    command = sub.add_parser("migrate", help="the one-shot migration to the declared schema version (run once at activation)")
+    command.add_argument("--db", type=Path, default=argparse.SUPPRESS)
     for name in ("build", "report", "rates", "sample", "query", "backup", "phases", "pace", "speed",
                  "reclass", "import_rows", "lines", "horizon"):
         command = sub.add_parser(name)
@@ -548,6 +551,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "timers":
         return timers("install" if args.install else "uninstall" if args.uninstall else "status")
+    if args.command == "migrate":
+        print(json.dumps(migrate_v8(args.db.expanduser()), indent=2))
+        return 0
     now = time.time()
     try:
         if args.command == "horizon" and not args.apply:

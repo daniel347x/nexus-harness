@@ -692,7 +692,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bridge.add_argument("--decisions-dir", default=None, help="explicit backup decisions directory")
     p_bridge.set_defaults(func=cmd_bridge)
 
-    p_check = sub.add_parser("check", help="judge a command's text (never runs it; ignores the mode)")
+    p_check = sub.add_parser("check", help="judge command text without execution; --with-decisions uses live mode")
     p_check.add_argument("--cwd", default=None)
     p_check.add_argument(
         "--with-decisions",

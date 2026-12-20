@@ -13,8 +13,9 @@ Runs as listed system unit `job:oc-login-watch` (`oc-login-watch.service`, zero 
   `login-config-missing:`, `login-recover:`).
 - Runs §5.1 act-9 recovery on provider auth refusal (`expired`) or established exhaustion: switches
   `login_selection` via peer-attested `Host.use_account` when the failed login is selected (most
-  subscription room first, enrollment order breaking ties), moves open non-Manager Claude sessions
-  from `Room.open_sessions(engine='claude', login=L)` through U2-P5 (`expect_login`, `expect_generation`),
+  subscription room first, enrollment order breaking ties), moves active non-Manager Claude sessions
+  from `Room.active_sessions(engine='claude', login=L)` (a parked row is skipped; `login_resume` refuses it too,
+  spec [ap:8A9S5O] rev 14) through U2-P5 (`expect_login`, `expect_generation`),
   and leaves Managers untouched while naming them in a notice to `role:inbox`.
 """
 from __future__ import annotations
@@ -355,7 +356,7 @@ def _pick_recovery_peer(
 #   id=opc@run_once,
 #   slice_labels=opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=One login-watch pass for job:oc-login-watch (timer every 15 min): reads enrollment, evaluates each login with _evaluate_entry, writes login_watch_registry and login_watch_health in one Store.write('login'), and sends keyed role:inbox notices (configuration missing, signed out, expiring, sign-in age from Room.login_signins). Act-9 recovery then reads Room.login_selection and Room.open_sessions per failed login: Managers are only named in a notice; a failed selected login switches to the _pick_recovery_peer choice through Host.use_account and is read back through Room; every other affected session resumes through oc_seat.resume_session with expect_login and expect_generation, then receives a recovery notice through Mail.,
+#   comment=One login-watch pass for job:oc-login-watch (timer every 15 min): reads enrollment, evaluates each login with _evaluate_entry, writes login_watch_registry and login_watch_health in one Store.write('login'), and sends keyed role:inbox notices (configuration missing, signed out, expiring, sign-in age from Room.login_signins). Act-9 recovery then reads Room.login_selection and Room.active_sessions per failed login: Managers are only named in a notice; a failed selected login switches to the _pick_recovery_peer choice through Host.use_account and is read back through Room; every other affected active session resumes through oc_seat.resume_session with expect_login and expect_generation, then receives a recovery notice through Mail.,
 # ]
 def run_once(
     *,
@@ -370,7 +371,7 @@ def run_once(
     mail_sender: Callable[..., Any] | None = None,
     actor: str = SENDER,
 ) -> dict[str, Any]:
-    """Write sign-in health and recover each session using the sole policy, preserving ordinary selection and Manager notices."""
+    """Write sign-in health and recover Room.active_sessions using the sole policy, preserving selection and Manager notices."""
     ts = time.time() if now is None else float(now)
     now_iso = _now_iso(ts)
     login_schema.ensure(store)
@@ -559,11 +560,12 @@ def run_once(
             current_sel.get("label") == failed_label or current_sel.get("identity") == failed_identity
         )
 
-        # Open Claude sessions running on this failed login (via F1 sessions_open_login_idx).
-        open_ans = room.open_sessions(engine="claude", login=failed_identity, live=False)
+        # Active Claude sessions running on this failed login (via F1 sessions_open_login_idx); parked rows hold no
+        # process or slot and are never failed over.
+        open_ans = room.active_sessions(engine="claude", login=failed_identity, live=False)
         if open_ans.get("ok") is not True:
             err = open_ans.get("error") or open_ans
-            raise StateRefused(err.get("code") or "room_error", err.get("message") or "Room.open_sessions failed")
+            raise StateRefused(err.get("code") or "room_error", err.get("message") or "Room.active_sessions failed")
         open_on_failed = [
             session for session in open_ans["items"]
             if row["status"] == "expired" or _session_policy(row, watch_limit, session)["exhausted"] is True

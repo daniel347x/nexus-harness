@@ -673,7 +673,7 @@ async def cmd_list(ctx: Ctx, a: argparse.Namespace) -> int:
 #   id=oc_session_resume@0,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`resume NNN-x`: a NEW chat taking over an existing sub-session confirms it exists and is valid (page found and live, sub-Dock present and named for it), then prints its handles, stamp and uncurated-tail count. Read-only: never creates, never flips an emoji.,
+#   comment=`resume NNN-x`: a NEW chat taking over an existing sub-session confirms it exists and is valid (page found and live, sub-Dock present and named for it), then prints its handles, authored page identifier and uncurated-tail count. Read-only: never creates, never flips an emoji.,
 # ]
 async def cmd_resume(ctx: Ctx, a: argparse.Namespace) -> int:
     async with _open_wf() as wf:
@@ -705,7 +705,7 @@ async def cmd_resume(ctx: Ctx, a: argparse.Namespace) -> int:
         print(f"✅ {sid} is 🟢 live and valid: you may take it over")
     print(f"   page     : {page}  ({p['uuid']}; last touched {when(p['modified_at'])})")
     print(f"   sub-Dock : {p['sub_dock']}  ({dock_name[:80]})")
-    print(f"   stamp    : --session {sid}")
+    print(f"   page id  : {sid}")
     print(f"   tail     : {n} uncurated item(s)  (`oc.sh session tail {sid}`)")
     print(
         "   next     : read the primary's Residue and Board, then this page in full (its Residue and Board "

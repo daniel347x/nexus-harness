@@ -831,7 +831,7 @@ def test_stop_refuses_a_message_not_passed_to_the_caller():
         store.close()
 
 
-def test_stop_close_requests_own_close_in_the_same_transaction(tmp_path, monkeypatch):
+def test_stop_close_parks_own_session_everyday_in_the_same_transaction(tmp_path, monkeypatch):
     mod_name = "_test_2c_w_stop_close"
     x6_calls: list[dict[str, Any]] = []
     _reg_mod(
@@ -857,15 +857,14 @@ def test_stop_close_requests_own_close_in_the_same_transaction(tmp_path, monkeyp
         res = sessions.stop(store, caller="ses_w1", covers=m1["id"], kind="partial", close=True, env={}, now=200.0)
         assert res == {"covered_seq": 1, "changed": True, "closes": [("ses_w1", None)], "seal": None}
         row = store.read(
-            "SELECT covered_seq, stop_kind, close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_w1'"
+            "SELECT covered_seq, stop_kind, close_requested_at, parked_reason, parked_at FROM sessions WHERE id = 'ses_w1'"
         )[0]
         assert row["covered_seq"] == 1
         assert row["stop_kind"] == "partial"
-        assert row["close_requested_at"] == 200.0
-        assert row["close_requested_by"] == "ses_w1"
-        assert len(x6_calls) == 1
-        assert x6_calls[0]["session"] == "ses_w1"
-        assert x6_calls[0]["closer"] == "ses_w1"
+        # The closing stop is an everyday park in the same transaction (spec [ap:8A9S5O] rev 14): flag unset, no X6.
+        assert row["close_requested_at"] is None
+        assert (row["parked_reason"], row["parked_at"]) == ("everyday", 200.0)
+        assert x6_calls == []
     finally:
         store.close()
 
@@ -1728,8 +1727,8 @@ def test_stop_already_covered_input_is_total_noop(tmp_path, monkeypatch):
         store.close()
 
 
-def test_stop_close_on_done_closes_non_quick_lead_in_same_tx(tmp_path, monkeypatch):
-    """Runnable proof of close_on_done=1 without touching Room.marks (non-quick-lead path)."""
+def test_stop_close_on_done_parks_non_quick_lead_everyday_in_same_tx(tmp_path, monkeypatch):
+    """Runnable proof of close_on_done=1 (an everyday park) without touching Room.marks (non-quick-lead path)."""
     mod_name = "_test_2c_w_close_on_done"
     x6_calls: list[dict[str, Any]] = []
     x5_calls: list[dict[str, Any]] = []
@@ -1765,12 +1764,12 @@ def test_stop_close_on_done_closes_non_quick_lead_in_same_tx(tmp_path, monkeypat
         assert x6_calls == []
         assert x5_calls[-1]["close"] is False
 
-        # Done stop triggers close_on_done=1 in the SAME transaction and invokes X6 + X5(close=True).
+        # Done stop with close_on_done=1 parks everyday in the SAME transaction (flag unset, no X6) and X5(close=True).
         sessions.stop(store, caller="ses_cod", covers=m2["id"], kind="done", env={}, now=200.0)
-        row = store.read("SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_cod'")[0]
-        assert row["close_requested_at"] == 200.0
-        assert row["close_requested_by"] == "ses_cod"
-        assert len(x6_calls) == 1 and x6_calls[0]["session"] == "ses_cod"
+        row = store.read("SELECT close_requested_at, parked_reason, parked_at FROM sessions WHERE id = 'ses_cod'")[0]
+        assert row["close_requested_at"] is None
+        assert (row["parked_reason"], row["parked_at"]) == ("everyday", 200.0)
+        assert x6_calls == []
         assert x5_calls[-1]["close"] is True
     finally:
         store.close()
@@ -1922,8 +1921,9 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         assert store.read("SELECT close_requested_at FROM sessions WHERE id = 'ses_w_cod'")[0]["close_requested_at"] is None
         assert x6_calls == []
         sessions.stop(store, caller="ses_w_cod", covers=mw2["id"], kind="done", env={}, now=120.0)
-        assert store.read("SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_w_cod'")[0]["close_requested_at"] == 120.0
-        assert [c["session"] for c in x6_calls] == ["ses_w_cod"]
+        cod = store.read("SELECT close_requested_at, parked_reason FROM sessions WHERE id = 'ses_w_cod'")[0]
+        assert (cod["close_requested_at"], cod["parked_reason"]) == (None, "everyday")  # everyday park, flag unset
+        assert x6_calls == []
         assert x5_calls[-1]["close"] is True
 
         # Scenario 2: quick lead --done without keep mark seals [ap:QS0001] atomically with alloc+state,
@@ -1947,7 +1947,8 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         assert p1["sealed_at"] == 200.0
         assert p1["sealed_by"] == "ses_q1_lead"
         assert p1["stance"] == "done"
-        lead1 = store.read("SELECT holds_seat, close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_q1_lead'")[0]
+        lead1 = store.read("SELECT holds_seat, close_requested_at, close_requested_by, parked_reason FROM sessions WHERE id = 'ses_q1_lead'")[0]
+        assert lead1["parked_reason"] is None  # Step 3 sealed (flag written), so Step 4 skipped the everyday park
         worker1 = store.read("SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_q1_worker'")[0]
         assert lead1["holds_seat"] == 0 and lead1["close_requested_at"] == 200.0 and lead1["close_requested_by"] == "ses_q1_lead"
         assert worker1["close_requested_at"] == 200.0 and worker1["close_requested_by"] == "ses_q1_lead"
@@ -1986,10 +1987,12 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         assert p3["lifecycle"] == "open"
         assert p3["sealed_at"] is None and p3["sealed_by"] is None
         assert p3["stance"] == "done"
-        lead3 = store.read("SELECT holds_seat, close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_q3_lead'")[0]
+        lead3 = store.read("SELECT holds_seat, close_requested_at, parked_reason, parked_at FROM sessions WHERE id = 'ses_q3_lead'")[0]
         assert lead3["holds_seat"] == 1
-        assert lead3["close_requested_at"] == 300.0 and lead3["close_requested_by"] == "ses_q3_lead"
-        assert [c["session"] for c in x6_calls] == ["ses_q3_lead"]
+        # Unsealed, so close_on_done=1 is the lead's everyday park (flag unset, no X6).
+        assert lead3["close_requested_at"] is None
+        assert (lead3["parked_reason"], lead3["parked_at"]) == ("everyday", 300.0)
+        assert x6_calls == []
         assert x7_calls == []
         m3w = store.read("SELECT state, returned_why FROM messages WHERE id = ?", (mq3_wait_prog["id"],))[0]
         assert m3w["state"] == "waiting" and m3w["returned_why"] is None
@@ -3039,7 +3042,8 @@ def test_record_output_closed_passed_error_suppressed_while_progress_advances(tm
                 (m_other["id"],),
             )
 
-        # Clean self-close via real sessions.stop(..., close=True) sets covered_seq=2 and commits close_requested_at.
+        # [ap:8A9S5O] rev 14, "Park and unpark" and "Idle, everyday, crashes":
+        # real sessions.stop(..., close=True) commits an everyday park, and record_output fences any park.
         stop_res = sessions.stop(
             store,
             caller="agy_cp",
@@ -3072,7 +3076,8 @@ def test_record_output_closed_passed_error_suppressed_while_progress_advances(tm
             assert ro == {"updated": True, "neon_replies_updated": 0, "owes_work": False}
 
             srow = dict(tx.execute("SELECT * FROM sessions WHERE id = 'agy_cp'").fetchone())
-            assert srow["close_requested_at"] == 290.0
+            assert srow["close_requested_at"] is None
+            assert (srow["parked_reason"], srow["parked_generation"], srow["parked_at"]) == ("everyday", 1, 290.0)
             assert srow["read_offset"] == 256
             assert srow["context_tokens"] == 4200
             assert srow["context_window"] == 200000

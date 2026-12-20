@@ -494,7 +494,7 @@
       }
     },
     "F": {
-      "title": "Claude host database (every host session, the views, receipts)",
+      "title": "Claude host restart records",
       "kind": "sqlite",
       "source": ".local/state/opencode-companion/claude-headless/host.sqlite3",
       "criticality": "critical",

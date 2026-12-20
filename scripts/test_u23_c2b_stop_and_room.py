@@ -152,7 +152,7 @@ def test_wo1_stop_session_engine_accepts_already_absent_and_orphans_ended(
         assert rc == 0
         assert f"closed {sid} ({engine})" in captured.out
         assert captured.err == ""
-        assert room.session(sid, live=False)["data"]["close_requested_at"] is not None
+        assert room.session(sid, live=False)["data"]["parked_reason"] == "everyday"
         if engine == "claude":
             assert calls == [("close_session", {"session_id": sid, "generation": 3})]
         else:
@@ -229,8 +229,9 @@ def test_wo1_cmd_close_fails_loudly_without_printing_closed_on_bad_native_stop(
         assert "engine_stop_failed" in captured.err
         for token in expected_tokens:
             assert token in captured.err
-        # close_requested_at stays durably committed despite failed engine stop.
-        assert room.session(sid, live=False)["data"]["close_requested_at"] is not None
+        # The everyday park stays durably committed despite the failed engine stop; the flag is never written.
+        data = room.session(sid, live=False)["data"]
+        assert (data["parked_reason"], data["close_requested_at"]) == ("everyday", None)
     finally:
         store.close()
 

@@ -2032,6 +2032,8 @@ class Native:
                 context_window=context_window,
                 context_at=context_at,
                 neon_replies=neon_replies,
+                # A correlated session/prompt reply is Neon's native turn completion: it starts the idle clock.
+                turn_ended=bool(neon_replies),
             )
 
     def _project_frame(self, frame: Mapping[str, Any], end_offset: int) -> None:

@@ -32,6 +32,11 @@ oc.sh delete_guard check --with-decisions -- COMMAND
 
 Use the absolute repository launcher. `off`, `shadow` and `enforce` remain deliberate operator choices; a legitimate approved deletion needs no mode change.
 
+Without `--with-decisions`, `check` uses the pure shell/path judge, ignoring live mode and the approval ledger.
+With `--with-decisions`, it calls the shared check with live N-3 mode and the decision store, but does not supply a hook notice sender.
+Successful decision admission in enforce mode may stamp `admitted_at` and write admission receipts even though the supplied command is never executed.
+Non-execution is not a promise of read-only admission metadata.
+
 ## An approved delete
 
 The shared backup ledger is `~/.local/state/opencode-companion/backup/decisions/`. `backup.decisions.load_active` reads it; a corrupt active record fails by name. `verify_and_admit_for_guard` verifies the recorded target and live-holder evidence before admitting a shell delete. Unknown evidence or a changed witness does not count as approval.

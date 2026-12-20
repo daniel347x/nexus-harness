@@ -358,10 +358,22 @@ def _finalize_open_rows(db, sid: str, *, call_reason: str, tool_reason: str) -> 
 
 
 # @beacon[
+#   id=usage-db-sources@parked_generation_settled,
+#   slice_labels=opc-usage-store,opc-stores,
+#   kind=ast,
+#   comment=The one skip predicate over ingest_sessions.parked_settled_generation (spec [ap:8A9S5O] rev 14): true iff Room's current generation for the session is the generation this ledger already marked parked-settled. ingest_claude, ingest_neon and settle_sessions skip that generation; generation g+1 is not the mark, so the next build reads it.,
+# ]
+def parked_generation_settled(ingest_row, data: dict[str, Any]) -> bool:
+    """True iff Room's current generation equals this ledger's parked_settled_generation mark for the session."""
+    mark = ingest_row["parked_settled_generation"]
+    return mark is not None and data["generation"] == mark
+
+
+# @beacon[
 #   id=usage-db-sources@settle_sessions,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Settles ingest_sessions strictly on owner facts: Claude/Neon only on close_requested_at + I-9 process=='gone' after one final read (never close alone); any engine (including OpenCode) on Room.purge=='purged'.,
+#   comment=Settles ingest_sessions strictly on owner facts: the permanent settled_at for Claude/Neon only on close_requested_at + I-9 process=='gone' after one final read (never close alone), and for any engine (including OpenCode) on Room.purge=='purged'; nothing clears it. As the sole writer of parked_settled_generation (never sessions.park), it marks a parked Claude/Neon generation whose process is gone after one final read, without _finalize_open_rows (that runs only for the permanent mark), and skips a generation equal to that mark.,
 # ]
 def settle_sessions(
     db,
@@ -370,12 +382,15 @@ def settle_sessions(
     *,
     final_read: Callable[[str, str, dict[str, Any]], None] | None = None,
 ) -> dict:
-    """Settle unsettled sessions strictly on close_requested_at + gone (Claude/Neon) or purge (all engines)."""
+    """Settle unsettled sessions strictly on close_requested_at + gone (Claude/Neon) or purge (all engines), and mark
+    a parked Claude/Neon generation whose process is gone as read through (`parked_settled_generation`)."""
     settled_at = time.time() if now is None else float(now)
     rows = db.execute(
-        "SELECT session_id, engine FROM ingest_sessions WHERE settled_at IS NULL ORDER BY discovered_at, session_id"
+        "SELECT session_id, engine, parked_settled_generation FROM ingest_sessions WHERE settled_at IS NULL "
+        "ORDER BY discovered_at, session_id"
     ).fetchall()
     settled = Counter()
+    parked_marked = 0
     errors: list[dict[str, str]] = []
     for row in rows:
         sid, engine = row["session_id"], row["engine"]
@@ -398,23 +413,36 @@ def settle_sessions(
                     continue
                 raise _room_error(resp, f"Room.session({sid})")
             data = resp["data"]
-            if data.get("close_requested_at") is None or data.get("process") != "gone":
+            if data["close_requested_at"] is not None and data["process"] == "gone":
+                if final_read is not None:
+                    final_read(sid, engine, data)
+                with db:
+                    _finalize_open_rows(db, sid, call_reason="ended_incomplete", tool_reason="gone")
+                    db.execute(
+                        "UPDATE ingest_sessions SET settled_at=?, settlement_reason='close_and_gone' WHERE session_id=?",
+                        (settled_at, sid),
+                    )
+                settled["close_and_gone"] += 1
                 continue
-            if final_read is not None:
-                final_read(sid, engine, data)
-            with db:
-                _finalize_open_rows(db, sid, call_reason="ended_incomplete", tool_reason="gone")
-                db.execute(
-                    "UPDATE ingest_sessions SET settled_at=?, settlement_reason='close_and_gone' WHERE session_id=?",
-                    (settled_at, sid),
-                )
-            settled["close_and_gone"] += 1
+            if parked_generation_settled(row, data):
+                continue
+            if (data["parked_reason"] is not None and data["parked_generation"] == data["generation"]
+                    and data["process"] == "gone"):
+                if final_read is not None:
+                    final_read(sid, engine, data)
+                with db:
+                    db.execute(
+                        "UPDATE ingest_sessions SET parked_settled_generation=? WHERE session_id=?",
+                        (data["generation"], sid),
+                    )
+                parked_marked += 1
         except Exception as exc:  # noqa: BLE001 — per-session failure reported loudly without blocking others
             errors.append({"session_id": sid, "error": f"{type(exc).__name__}: {exc}"})
     return {
         "checked": len(rows),
         "settled": sum(settled.values()),
         "by_reason": dict(settled),
+        "parked_marked": parked_marked,
         "errors": errors,
     }
 

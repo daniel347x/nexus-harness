@@ -17,7 +17,7 @@ flowchart TB
     end
 
     subgraph HALT["Watcher.trip (under tripwire.lock) · Route (a) Sequence"]
-        H1["1. Write /var/lib/oc-tripwire/halt.lock + incidents/<iid>.json WAL"]
+        H1["1. Write incidents/<iid>.json WAL first, then /var/lib/oc-tripwire/halt.lock"]
         H2["2. freeze_scopes PASS 1<br/>freeze each existing leaf oc-mem-*.scope (cgroup.freeze=1 -> frozen 1)<br/>parent engine-room-tools.slice STAYS UNFROZEN (Route (a))<br/>memory_cap_exec.shim carries ZERO halt.lock refusal"]
         H3["3. stop_zone (b): pidfd_open + /proc/self/fdinfo Pid: + I-9 -> SIGSTOP<br/>processes outside tools slice with cwd/fd in tripped zone<br/>SPARES: tripwire tree · Claude host (SO_PEERCRED peer) + direct children ·<br/>OpenCode PID · core daemons · ALL pinned registry units (pause & run)<br/>(host peer read failure skips (b) and says so plainly in trip notice)"]
         H4["4. pause_timers via ONE pinned unit registry (config/field_ownership.toml [[units]])<br/>pauses all 29 pause-class units (incl. 6 wsl-backup-*, oc-archive-daily, oc-session-recover, oc-boom)<br/>SPARES all 6 run-class observers: oc-upgrade-watch · usage-db-sample ·<br/>oc-infra-watch · oc-access-heal · oc-workflowy-tab · oc-windows-watch"]

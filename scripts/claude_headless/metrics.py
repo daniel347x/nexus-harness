@@ -113,7 +113,7 @@ def caller_key(packet):
 #   id=opc@VerbCounters,
 #   slice_labels=opc-host-callers,
 #   kind=ast,
-#   comment=Aggregates core IPC timings per top-level method, per operation (antigravity.<operation> checked against the advertised list, else antigravity.(other)) and per caller label (P1 section 5.1; unlabelled and invalid counted apart), each map capped at 64 keys; requests handed to the Reader never enter them. The peer pid is kept only for the slow-step record.,
+#   comment=Aggregates requests timed by Host.connection from parsed request through reply writing, per top-level method, advertised Neon operation and packet caller label; operation and caller maps are capped at 64 keys, packet caller labels are not attested identities, and peer pid is kept only for the slow-step record.,
 # ]
 class VerbCounters:
     def __init__(self, operations=None):
@@ -281,10 +281,10 @@ class StepRecorder:
 #   id=opc@metrics.Metrics,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=Publishes core request duration and reply counters separately from callback wall-time occupancy and slow steps; Reader handoffs bypass the core verb timer, and accumulated request time is not core CPU time.,
+#   comment=Publishes Host.connection request duration and reply counters, including bounded operation and caller maps, separately from callback wall-time occupancy and slow steps; accumulated request time is not core CPU time.,
 # ]
 class Metrics:
-    """K0's metrics seam: begin/end/release around dispatch, one health part, one serve part."""
+    """Host.connection's begin/end/release seam, one health part, and one serving-loop step recorder."""
 
     def __init__(self, threshold_ms=STALL_MS, clock=time.time, operations=None):
         self.clock = clock
@@ -339,8 +339,10 @@ def attach(host):
 
 
 def render(health, *, limit=40):
-    """The verbs table and the slow steps from one ``health`` answer, as plain text (the rig's report, an operator),
-    and below them line B's Reader, when the host has one: what it was handed and what it refused."""
+    """Format one supplied health answer's verb counters and slow steps as plain text.
+
+    A supplied legacy ``reader`` field also receives its existing Reader presentation.
+    """
     lines = []
     load = (health or {}).get('load') or {}
     startup = load.get('startup') or {}
@@ -387,10 +389,10 @@ def render(health, *, limit=40):
 
 
 def render_reader(reader):
-    """Line B's Reader from ``health.reader`` (its own health part, [ap:BQKQDF] item 37): the requests its front door
-    hands off never reach the verbs table, so its hand-offs, refusals and drops are counted here. The core's counts
-    (hand-offs, refusals) carry across a Reader's restart; the Reader's own (answered, busy, cut, dropped) are this
-    Reader's since it started."""
+    """Format a supplied legacy ``health.reader`` record without changing its counters or labels.
+
+    This presentation is not evidence that the current host runs a Reader.
+    """
     if reader.get('state') == 'failed':
         return (f"Reader: failed this run ({reader.get('error')}); every verb is answered by the core · stored switch "
                 f"{reader.get('mode')}")

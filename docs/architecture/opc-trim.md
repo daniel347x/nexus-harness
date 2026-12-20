@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart TD
-    C0["close_requested_at (close, seal, handoff, own stop)<br/>in one (state, purge) tx via core X6"] --> P0["purges: pending"]
+    C0["close_requested_at (terminal close, seal, handoff, sweep purge_sweep of an everyday park,<br/>explicit purge's I-3 close) in one (state, purge) tx via core X6; park never writes it"] --> P0["purges: pending"]
     X12["load / fork pre-effect tx via core X12<br/>refuses deleting; writes purge_uses: active"] -. "fact 8 holds until ended or reboot" .-> PL
     P0 --> PL{"step 3 planning predicate (rowed only)<br/>facts 1-5, fact 7 store half, fact 8<br/>selects pending & withdrawn;<br/>skips plan_returned, deleting & same-run withdrawals"}
     PL -- "P empty" --> NO["no Mail notice sent<br/>(held pairs returned in result['held'] only)"]
@@ -60,6 +60,22 @@ flowchart TD
     Restore --> Archive
     DevWork -. "F2 companion tables in engine.sqlite3" .-> DryPlan
 ```
+Parked capture, everyday-only retention and the two attested close doors (close spec `[ap:8A9S5O]` rev 14). Candidate selection precedes the empty-`purges` return and selects `everyday` only; whether the sweep should ever close idle-parked freestanding keep-open sessions stays escalated to the Manager, neither decided nor cut here.
+
+```mermaid
+flowchart LR
+    OPEN["logical-open Room.open_sessions"] & PARKED["Room.parked_sessions"] & ACTIVE["purges_active"] --> CAPTURE["History capture (set union)"]
+    PARKED -->|"everyday only; before empty-purges return"| SWEEP["sweep_purges candidate selection"]
+    SWEEPJOB["job:oc-history-sweep · purge_sweep"] -->|"explicit request_close admission; no started_by_job equality"| CLOSE["oc_seat.close_session"]
+    CLI["Manager oc.sh history purge<br/>I-3 session caller; attested_actor=False"] --> CLOSE
+    CLOSE --> X6["X6 pending"] --> NOTICE["existing notice"] --> DELETE["existing purge state machine"]
+    MEM["job:oc-mem-claims one-hour timeout"] -->|"direct close_session(attested_actor=True); adapt dict return"| CLOSE
+    CLAIMS["claims.py:946 / claims_store.py:807"] --> ROWCLOSED["Room.session_is_closed -> sessions.row_is_closed"]
+    DROP["messages.drop_body"] --> ROWCLOSED
+```
+
+- **Builder seams:** `history_trim._page_everyday_unclosed` pages `Room.parked_sessions(reason='everyday')` and keeps unflagged rows; the attested systemd sweep closes each through `oc_seat.close_session(..., attested_actor=True, purge_sweep=True)` (Core re-reads the stored `parked_reason == 'everyday'` inside `request_close`), records `result['parked_closed']` and per-target `parked_close` failures, and a session-caller sweep closes none. `history_trim._close_everyday_target` is the explicit purge's close (`purge_one(require_caller=True)`), leaving active and idle rows to the existing trim facts (`purge_row_not_found`). `oc_history._neon_inventory_from_room` adds every `Room.parked_sessions(engine='antigravity')` page to the logical-open and `purges_active` rows.
+
 
 ## 3. Store tables, as-built `[ap:AOSNVP]` 1A–1D state, and retired paths
 

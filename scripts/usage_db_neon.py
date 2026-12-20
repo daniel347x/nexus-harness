@@ -15,6 +15,7 @@ from typing import Any
 
 import agy_records
 import model_catalog
+from usage_db_sources import parked_generation_settled
 from usage_db_store import upsert_call, upsert_session
 
 
@@ -110,14 +111,15 @@ def _extract_neon_call(
 #   id=usage-db-neon@ingest_neon,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Ingests unsettled Antigravity/Neon sessions strictly via Room transcript_path and direct agy_records.read_transcript_delta calls, extracting PLANNER_RESPONSE/MODEL (validated against model_catalog.neon_transcript_models()) and CHECKPOINT/SYSTEM (null model) rows and publishing stable call IDs and the four ingest_sessions read-mark columns atomically per session.,
+#   comment=Ingests unsettled Antigravity/Neon sessions strictly via Room transcript_path and direct agy_records.read_transcript_delta calls (skipping a session whose current generation equals its parked_settled_generation mark), extracting PLANNER_RESPONSE/MODEL (validated against model_catalog.neon_transcript_models()) and CHECKPOINT/SYSTEM (null model) rows and publishing stable call IDs and the four ingest_sessions read-mark columns atomically per session.,
 # ]
 def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> dict:
     """Ingest all unsettled Antigravity sessions in ingest_sessions from their Room-recorded transcript_path."""
     models = model_catalog.neon_transcript_models() if allowed_models is None else allowed_models
     model_map = _neon_transcript_map()
     rows = db.execute(
-        """SELECT session_id, transcript_path, engine_session_id, dev, ino, byte_offset, last_step_index
+        """SELECT session_id, transcript_path, engine_session_id, dev, ino, byte_offset, last_step_index,
+                  parked_settled_generation
            FROM ingest_sessions
            WHERE engine='antigravity' AND settled_at IS NULL
            ORDER BY discovered_at, session_id"""
@@ -126,6 +128,7 @@ def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> di
     warnings: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     unavailable: list[str] = []
+    parked_skipped: list[str] = []
 
     for row in rows:
         sid = row["session_id"]
@@ -134,6 +137,9 @@ def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> di
             errors.append({"session_id": sid, "error": str(resp.get("error") if isinstance(resp, dict) else resp)})
             continue
         data = resp["data"]
+        if parked_generation_settled(row, data):
+            parked_skipped.append(sid)
+            continue
         transcript_path = data.get("transcript_path") or row["transcript_path"]
         native = data.get("engine_session_id") or row["engine_session_id"]
         if not transcript_path or not native:
@@ -238,6 +244,7 @@ def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> di
         "checkpoint_records": totals["checkpoint_records"],
         "changed_calls": totals["changed_calls"],
         "unavailable": unavailable,
+        "parked_skipped": parked_skipped,
         "warnings": warnings,
         "errors": errors,
     }

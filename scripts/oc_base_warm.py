@@ -103,8 +103,9 @@ def _require_claude_session(room: Room, session_id: str, *, tx: Any, require_ope
             "wrong_engine",
             f"base_warm accepts only Claude sessions; {sid} has engine {row.get('engine')!r}",
         )
-    if require_open and row.get("close_requested_at") is not None:
-        raise StateRefused("close_requested", f"session {sid} has close_requested_at recorded")
+    if require_open and Room.session_is_closed(row):
+        # An everyday park is a close like the flag (spec [ap:8A9S5O] rev 14); an idle park stays open.
+        raise StateRefused("close_requested", f"session {sid} is closed (close requested or everyday-parked)")
     return row
 
 
@@ -384,9 +385,9 @@ def _evaluate_session(room: Room, session_id: str, *, now: float) -> dict[str, A
     program_stopped, program_note = program_stop(program, room=room)
     horizon_active = wb is not None and wb.get("until") is not None and float(wb["until"]) > now
 
-    if sess.get("close_requested_at") is not None:
+    if Room.session_is_closed(sess):
         retained = False
-        reason = "close requested"
+        reason = "close requested" if sess.get("close_requested_at") is not None else "everyday-parked"
     elif program_stopped:
         retained = False
         reason = program_note or "program is sealed"

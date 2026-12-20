@@ -75,7 +75,6 @@
   function basisLabel(basis) {
     const map = {
       context_at: 'ctx',
-      stopped_at: 'stopped',
       close_requested_at: 'closed',
       started_at: 'started',
       program_birth: 'birth',
@@ -107,12 +106,21 @@
     }
     if (lastMs && (!startedMs || Math.abs(lastMs - startedMs) >= 60000)) {
       const rel = fmtRel(lastMs);
-      const lbl = basisLabel(basis) || 'recorded';
+      // A covering stop's stopped_at is a recorded time, not a turn: neutral prefix, no state word.
+      const lbl = basis === 'stopped_at' ? 'recorded' : (basisLabel(basis) || 'recorded');
       if (rel) parts.push(`${lbl} ${rel}`);
       const ts = fmtTimestamp(lastMs);
       if (ts) tips.push(`Last recorded (${basis || 'recorded'}): ${ts}`);
     }
     return { compact: parts.join(' · '), title: tips.join(' · ') };
+  }
+
+  // Room's own shown-state word for a live or idle turn, verbatim; anything else
+  // (not known, waiting, gone, missing, other case) is absence, never relabeled.
+  function shownLiveIdle(sess) {
+    const shows = sess ? sess.shows : null;
+    if (shows === 'running' || shows === 'idle' || shows === 'prompt open' || shows === 'no prompt open') return shows;
+    return '';
   }
 
   function computeProgramTimeSpan(prog, closedSessions, fmtRel) {
@@ -143,7 +151,7 @@
         tips.push(`First recorded (${firstBasis}): ${fmtTimestamp(firstMs)}`);
       }
       if (lastMs) {
-        const bLbl = basisLabel(lastBasis);
+        const bLbl = lastBasis === 'stopped_at' ? '' : basisLabel(lastBasis);
         parts.push('Last recorded: ' + fmtTimestamp(lastMs) + (bLbl ? ` (${bLbl})` : ''));
         tips.push(`Last recorded (${lastBasis}): ${fmtTimestamp(lastMs)}`);
       }
@@ -161,7 +169,7 @@
     }
     if (lastMs) {
       const rel = fmtRel(lastMs) || fmtTimestamp(lastMs);
-      const bLbl = basisLabel(prog.last_recorded_basis);
+      const bLbl = prog.last_recorded_basis === 'stopped_at' ? '' : basisLabel(prog.last_recorded_basis);
       parts.push('Last ' + rel + (bLbl ? ` (${bLbl})` : ''));
       tips.push(`Last recorded (${prog.last_recorded_basis || 'recorded'}): ${fmtTimestamp(lastMs)}`);
     }
@@ -756,7 +764,7 @@
           smeta.className = 'v2-dim';
           const modelInfo = formatModelEffort(seat);
           const timeInfo = formatSessionTimes(seat, M.fmtRelTime);
-          smeta.textContent = [seat.role, seat.row, seat.state, modelInfo.text, timeInfo.compact].filter(Boolean).join(' · ');
+          smeta.textContent = [seat.role, seat.row, seat.state, modelInfo.text, shownLiveIdle(seat), timeInfo.compact].filter(Boolean).join(' · ');
           const tip = [modelInfo.title, timeInfo.title].filter(Boolean).join(' · ');
           if (tip) smeta.title = tip;
           sline.append(sname, smeta);
@@ -1018,7 +1026,7 @@
     //   id=opc-v2@buildSessionRow,
     //   slice_labels=opc-v2,opc-v2-programs,
     //   kind=ast,
-    //   comment=Render one program (open or lazy-loaded closed) or recent session row in the V2 Programs pane: displays displayName (name or label or id), rename/star/pin/tag/close actions (omitting close on closed rows), and a subline showing role, verbatim sessions.row when non-null, state, confirmed vs requested (req) model, effort, and truthful session age / last_recorded basis.,
+    //   comment=Render one program (open or lazy-loaded closed) or recent session row in the V2 Programs pane: displays displayName (name or label or id), rename/star/pin/tag/close actions (omitting close on closed rows), and a subline showing role, verbatim sessions.row when non-null, state, confirmed vs requested (req) model, effort, Room's shows word when it is exactly running / idle / prompt open / no prompt open (otherwise no turn word), and truthful session age / last_recorded basis, where a covering stop's stopped_at keeps its time under the neutral recorded prefix and is never labeled stopped.,
     // ]
     function buildSessionRow(sess) {
       const row = doc.createElement('div');
@@ -1152,7 +1160,7 @@
       sub.className = 'v2-sess-sub';
       const modelInfo = formatModelEffort(sess);
       const timeInfo = formatSessionTimes(sess, M.fmtRelTime);
-      const parts = [sess.role, sess.row, sess.state, modelInfo.text, timeInfo.compact].filter(Boolean);
+      const parts = [sess.role, sess.row, sess.state, modelInfo.text, shownLiveIdle(sess), timeInfo.compact].filter(Boolean);
       const metaSpan = doc.createElement('span');
       metaSpan.textContent = parts.join(' · ');
       const subTip = [modelInfo.title, timeInfo.title].filter(Boolean).join(' · ');
@@ -1767,7 +1775,7 @@
               sname.textContent = sDisplayName;
               const smeta = doc.createElement('span');
               smeta.className = 'v2-seat-meta';
-              smeta.textContent = [seat.role, seat.row, seat.state, modelInfo.text, timeInfo.compact].filter(Boolean).join(' · ');
+              smeta.textContent = [seat.role, seat.row, seat.state, modelInfo.text, shownLiveIdle(seat), timeInfo.compact].filter(Boolean).join(' · ');
               srow.append(sname, smeta);
               srow.onclick = e => {
                 e.stopPropagation();

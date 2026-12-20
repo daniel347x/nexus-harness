@@ -1,4 +1,4 @@
-# Usage ledger (`usage.sqlite`): v7 ingest, `meter_builds` (`O4`), `Room.refusals` & `proxy_exchanges`, order-closed fold, and systemd units
+# Usage ledger (`usage.sqlite`): v8 ingest, `meter_builds` (`O4`), `Room.refusals` & `proxy_exchanges`, order-closed fold, and systemd units
 
 **Beacon tag:** `opc-usage-store`.
 **Related diagrams:** [provider policy and billing](opc-provider-billing.md) (`opc-provider-billing`), [Neon usage](opc-neon-usage.md) (`opc-neon-usage`), [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [stores and retention](opc-stores.md) (`opc-stores`), [tripwire](opc-tripwire.md) (`opc-tripwire`).
@@ -41,6 +41,19 @@ flowchart TB
     CAT --> ING_T
     ING_T --> FOLD --> DB --> READ
 ```
+Settlement beside the park (close spec `[ap:8A9S5O]` rev 14): `usage_db_sources`, not `sessions.park`, owns `ingest_sessions.parked_settled_generation` (usage store `user_version` 8; `oc.sh usage_db migrate` runs `usage_db_store.migrate_v8` once at activation).
+
+```mermaid
+flowchart LR
+    ROOM["Room.sessions_overlapping<br/>open_started_at still WHERE close_requested_at IS NULL"] --> SOURCES["usage_db_sources / settle_sessions"]
+    SOURCES -->|"g == parked_settled_generation: skip; never _finalize_open_rows"| INGEST["ingest_sessions"]
+    SOURCES -->|"generation g+1 is not that mark: read"| INGEST
+    INGEST -->|"flag set and process gone, OR purged"| SETTLED["settled_at permanent; nothing clears it"]
+    PARK["sessions.park"] -. "does not own parked_settled_generation" .-> SOURCES
+```
+
+- **Builder seams:** `settle_sessions` marks a parked Claude/Neon generation (`parked_generation == generation`, process `gone`) after one final read, as `parked_settled_generation = g`, without `_finalize_open_rows`; `parked_generation_settled` is the one skip predicate that `ingest_claude`, `ingest_neon` (each reporting `parked_skipped`) and `settle_sessions` apply. The permanent `settled_at` path (flag and gone, or purged) is unchanged and alone finalizes open rows.
+
 
 ## 2. Retention (`O4` N-5, `C0`) and removed side inputs (`[ap:HAOAN5]`, `A3`/`A4`, O27 #9, H3)
 

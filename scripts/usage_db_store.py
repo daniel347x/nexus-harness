@@ -1,4 +1,4 @@
-"""The usage ledger's single declared v7 SQLite schema and shared idempotent writes.
+"""The usage ledger's single declared SQLite schema (user_version 8) and shared idempotent writes.
 
 Source stores are never opened writable. All clocks here are UTC epoch seconds;
 token buckets are disjoint except native Claude output, whose thinking split is
@@ -15,7 +15,7 @@ import time
 from usage_db_login import SCHEMA as CHATGPT_LOGIN_SCHEMA
 
 DEFAULT_DB = Path.home() / ".local/state/opencode-companion/usage.sqlite"
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SCHEMA_VERSION_KEY = "usage_schema_version"
 
 
@@ -263,7 +263,8 @@ INGEST_SESSIONS_SQL = """CREATE TABLE IF NOT EXISTS ingest_sessions (
     fork_created_at INTEGER,
     mark_message_id TEXT,
     mark_cursor_next TEXT,
-    fold_anchor_id TEXT
+    fold_anchor_id TEXT,
+    parked_settled_generation INTEGER
 )"""
 
 INGEST_FILES_SQL = """CREATE TABLE IF NOT EXISTS ingest_files (
@@ -408,7 +409,7 @@ def _create_table_sql(name: str, columns: dict[str, str]) -> str:
 
 
 def _totals_views(db: sqlite3.Connection) -> None:
-    """Publish usage_totals and usage_ledger_calls over the declared v7 schema (final rows only)."""
+    """Publish usage_totals and usage_ledger_calls over the declared schema (final rows only)."""
     selected = ",".join(f"{_DAILY_SELECT_MAP.get(key, 'NULL')} AS {key}" for key in CALL_COLUMNS)
     selected += (
         ",d.calls AS call_count,d.reasoning_null,d.unknown_usage,d.unpriced_calls,"
@@ -436,7 +437,7 @@ def _totals_views(db: sqlite3.Connection) -> None:
 
 
 def _shared_views(db: sqlite3.Connection) -> None:
-    """Publish the shared projection views over the declared v7 tables."""
+    """Publish the shared projection views over the declared tables."""
     db.execute("DROP VIEW IF EXISTS call_details")
     db.execute(
         """CREATE VIEW call_details AS
@@ -460,8 +461,8 @@ def _shared_views(db: sqlite3.Connection) -> None:
     )
 
 
-def _create_v7_schema(db: sqlite3.Connection) -> None:
-    """Create the complete declared v7 schema, indexes, and views inside the active transaction."""
+def _create_schema(db: sqlite3.Connection) -> None:
+    """Create the complete declared schema, indexes, and views inside the active transaction."""
     for name, columns in (
         ("sessions", SESSION_COLUMNS),
         ("calls", CALL_COLUMNS),
@@ -532,7 +533,7 @@ def _create_v7_schema(db: sqlite3.Connection) -> None:
 #   id=usage-db-store@totals_source,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=The one totals seam over the declared v7 schema: returns usage_ledger_calls or usage_totals directly with zero runtime schema probes or view-absent fallbacks.,
+#   comment=The one totals seam over the declared schema: returns usage_ledger_calls or usage_totals directly with zero runtime schema probes or view-absent fallbacks.,
 # ]
 def totals_source(db, *, ledger: bool = False) -> str:
     """Return the declared totals view name directly (usage_ledger_calls or usage_totals)."""
@@ -558,10 +559,10 @@ def schema_version(db: sqlite3.Connection) -> int:
 #   id=usage-db-store@connect,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Opens usage.sqlite checking PRAGMA user_version == 7 once with zero runtime schema probes: brand-new empty files initialize the complete declared v7 schema atomically, existing mismatched versions raise UsageSchemaMismatchError, and readonly=True opens ?mode=ro with query_only=ON.,
+#   comment=Opens usage.sqlite checking PRAGMA user_version == 8 once with zero runtime schema probes: brand-new empty files initialize the complete declared schema atomically, existing mismatched versions raise UsageSchemaMismatchError, and readonly=True opens ?mode=ro with query_only=ON.,
 # ]
 def connect(path: Path | str = DEFAULT_DB, *, readonly: bool = False) -> sqlite3.Connection:
-    """Open usage.sqlite and enforce PRAGMA user_version == 7 once at open."""
+    """Open usage.sqlite and enforce PRAGMA user_version == SCHEMA_VERSION (8) once at open."""
     raw = str(path)
     in_memory = raw == ":memory:"
     resolved = None if in_memory else Path(path).expanduser().resolve()
@@ -601,7 +602,7 @@ def connect(path: Path | str = DEFAULT_DB, *, readonly: bool = False) -> sqlite3
         try:
             db.execute("BEGIN IMMEDIATE")
             try:
-                _create_v7_schema(db)
+                _create_schema(db)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
@@ -640,7 +641,7 @@ def _rebuild_table_dropping(
         return
     if have == set(target_columns):
         return
-    temp_name = f"__v7_mig_{table}"
+    temp_name = f"__mig_{table}"
     db.execute(f"DROP TABLE IF EXISTS {temp_name}")
     db.execute(_create_table_sql(temp_name, target_columns))
     common = [c for c in target_columns if c in have]
@@ -652,13 +653,13 @@ def _rebuild_table_dropping(
 
 
 # @beacon[
-#   id=usage-db-store@migrate_v7,
+#   id=usage-db-store@migrate_v8,
 #   slice_labels=opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Explicit one-shot breaking migration to declared v7 schema: atomically drops deprecated program/line columns, ensures ingest_sessions/ingest_files and v7 finality/order-closure columns, rebuilds views, and stamps PRAGMA user_version = 7.,
+#   comment=Explicit one-shot migration to the declared schema at PRAGMA user_version = 8: from below 7 it atomically drops deprecated program/line columns and ensures ingest_sessions/ingest_files and finality/order-closure columns; from 7 it adds the nullable ingest_sessions.parked_settled_generation (owned by usage_db_sources, spec [ap:8A9S5O] rev 14); then rebuilds views and stamps the version. Idempotent once at 8; run once at the coordinated activation before any usage build opens the ledger.,
 # ]
-def migrate_v7(target: sqlite3.Connection | Path | str) -> dict:
-    """Explicit one-shot breaking migration to schema v7; idempotent once PRAGMA user_version == 7."""
+def migrate_v8(target: sqlite3.Connection | Path | str) -> dict:
+    """Explicit one-shot migration to schema v8; idempotent once PRAGMA user_version == 8."""
     owns_conn = not isinstance(target, sqlite3.Connection)
     if owns_conn:
         db = sqlite3.connect(Path(target).expanduser().resolve(), timeout=60, factory=LedgerConnection)
@@ -688,7 +689,7 @@ def migrate_v7(target: sqlite3.Connection | Path | str) -> dict:
                 _rebuild_table_dropping(db, "programs", PROGRAM_COLUMNS)
                 _rebuild_table_dropping(db, "session_lines", SESSION_LINE_COLUMNS)
                 _rebuild_table_dropping(db, "sessions", SESSION_COLUMNS)
-                # Ensure all other v7 tables and additive columns exist cleanly.
+                # Ensure all other declared tables and additive columns exist cleanly.
                 for table, cols in (
                     ("calls", CALL_COLUMNS),
                     ("turns", TURN_COLUMNS),
@@ -702,7 +703,10 @@ def migrate_v7(target: sqlite3.Connection | Path | str) -> dict:
                         for name, decl in cols.items():
                             if name not in have:
                                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
-                _create_v7_schema(db)
+                ingest_have = _existing_columns(db, "ingest_sessions")
+                if ingest_have is not None and "parked_settled_generation" not in ingest_have:
+                    db.execute("ALTER TABLE ingest_sessions ADD COLUMN parked_settled_generation INTEGER")
+                _create_schema(db)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
@@ -946,10 +950,10 @@ def _upsert(db, table: str, row: dict, columns: dict[str, str]) -> int:
 #   id=usage-db-store@upsert_call,
 #   slice_labels=opc-stores,opc-provider-billing,opc-usage-store,
 #   kind=ast,
-#   comment=Idempotent v7 call write seam: writes finalized/open call rows with zero schema probes and never synthesizes a default billing_account when none was recorded.,
+#   comment=Idempotent call write seam: writes finalized/open call rows with zero schema probes and never synthesizes a default billing_account when none was recorded.,
 # ]
 def upsert_call(db, row: dict) -> int:
-    """Write call row into v7 calls table without synthesizing unrecorded billing accounts."""
+    """Write call row into the calls table without synthesizing unrecorded billing accounts."""
     data = dict(row)
     raw_acct = data.get("billing_account")
     if isinstance(raw_acct, str) and raw_acct.strip():
@@ -972,22 +976,22 @@ def upsert_call(db, row: dict) -> int:
 
 
 def upsert_session(db, row: dict) -> int:
-    """Write session metadata row directly into v7 sessions table."""
+    """Write session metadata row directly into the sessions table."""
     return _upsert(db, "sessions", dict(row), SESSION_COLUMNS)
 
 
 def upsert_refusal(db, row: dict) -> int:
-    """Write refusal event row directly into v7 refusals table."""
+    """Write refusal event row directly into the refusals table."""
     return _upsert(db, "refusals", dict(row), REFUSAL_COLUMNS)
 
 
 def upsert_turn(db, row: dict) -> int:
-    """Write turn / Claude record-text row directly into v7 turns table."""
+    """Write turn / Claude record-text row directly into the turns table."""
     return _upsert(db, "turns", dict(row), TURN_COLUMNS)
 
 
 def upsert_tool_call(db, row: dict) -> int:
-    """Write tool call row directly into v7 tool_calls table."""
+    """Write tool call row directly into the tool_calls table."""
     return _upsert(db, "tool_calls", dict(row), TOOL_CALL_COLUMNS)
 
 

@@ -36,9 +36,9 @@ oc.sh tripwire install [--mode M]
 
 ## The halt path
 
-1. Record the incident's halt and freeze each existing leaf `oc-mem-*.scope`. Keep the parent tools slice unfrozen so later recovery commands can run in new scopes.
+1. Write the incident WAL before halt.lock, then freeze each existing leaf `oc-mem-*.scope`. Keep the parent tools slice unfrozen so later recovery commands can run in new scopes.
 2. Stop the witnessed outside processes working in the tripped zone, sparing the agents and every declared Engine Room service. Unverifiable identity is reported as `not known`, never signalled.
-3. Pause the units declared `pause` in the one pinned registry. Freeze active services and pass/resume units as the contract names them.
+3. Pause the units declared `pause` in the one pinned registry: stop their active timers and freeze their active matching services under the recorded system or user manager. Freeze ordinary active user `oc-pass-[0-9]*` services, sparing `oc-pass-recovery-*` and `run`-class observers.
 4. Interrupt through OpenCode's native interface (`GET /api/session/active` + `POST /interrupt`) and Claude's `Host.dispatch('interrupt_all')`. The host admits the latter only from `job:oc-tripwire` through I-3 peer attestation: kernel `SO_PEERPIDFD`, option 77, plus the declared system-unit and namespace checks. No agent-hosting unit gains job authority. **Neon (Antigravity) honestly records `not_available`** (session-level `engine-room.slice` scope stays; per-command Neon tool wrapping and fabricated Neon interrupts were cut by Dan under `[ap:CDRNX9]` Cut 6).
 5. Freeze existing leaf scopes a second time after the interrupts, before sending the trip notice. Record the exact outcomes.
 6. The watcher runs its notice act as `job:oc-tripwire`: direct keyed `Mail.send` to `role:primary`, with the incident, recovery commands and Dan's standing word [ap:9P73OJ]. The popup and recorded errors do not replace the message row.

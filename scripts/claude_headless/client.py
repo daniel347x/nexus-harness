@@ -177,10 +177,10 @@ class Client:
     #   id=opc@Client.request,
     #   slice_labels=opc-claude-restart,opc-claude-seats,opc-host-core,
     #   kind=ast,
-    #   comment=Writes one explicit method/params packet after one connect and reads one reply. Connect failures raise HostNotSent, possible-write loss raises HostReplyLost and host refusals remain named errors; legacy connect_wait and on_reconnect are unused.,
+    #   comment=Writes one explicit method/params packet after one connect and reads one reply. Connect failures raise HostNotSent, possible-write loss or an oversized reply raises HostReplyLost without a resend remedy, and host refusals remain named errors; legacy connect_wait and on_reconnect are unused.,
     # ]
     def request(self, method, *, connect_wait=False, deadline=None, on_reconnect=None, **params):
-        """One request with no retry. Legacy connect_wait/on_reconnect keywords are unused."""
+        """One request with no retry, including an oversized reply. Legacy connect_wait/on_reconnect keywords are unused."""
         data = json.dumps(host_packet(method, params), ensure_ascii=False).encode('utf-8')
         if len(data) > IPC_LIMIT:
             raise ValueError('IPC request exceeds 64 MiB')
@@ -203,7 +203,7 @@ class Client:
                 connection.sendall(struct.pack('!Q', len(data)) + data)
                 length = struct.unpack('!Q', exact(8))[0]
                 if length > IPC_LIMIT:
-                    raise HostReplyLost('IPC response lost: oversize response; use raw slices, never resend')
+                    raise HostReplyLost('IPC response lost: oversize response; never resend')
                 response = json.loads(exact(length))
                 if not isinstance(response, dict):
                     raise ValueError('host reply is not an object')

@@ -283,14 +283,14 @@ def test_daily_uses_room_open_sessions_with_zero_private_sql_scan(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """WO 6 (F3): daily executes zero private SELECT ... FROM sessions queries and reads open daily rows via Room."""
+    """WO 6 (F3): daily executes zero private SELECT ... FROM sessions queries and reads active daily rows via Room."""
     import re
 
     from engine.room import Room
 
     src = inspect.getsource(oc_engine.daily)
     assert re.search(r"SELECT\s+.*FROM\s+sessions", src, re.IGNORECASE | re.DOTALL) is None
-    assert "open_sessions(live=False)" in src
+    assert "active_sessions(live=False)" in src
 
     store = _open_store(tmp_path)
     try:
@@ -304,13 +304,13 @@ def test_daily_uses_room_open_sessions_with_zero_private_sql_scan(
             lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("daily must not execute raw Store.read SQL")),
         )
         open_calls: list[dict[str, Any]] = []
-        orig_open_sessions = Room.open_sessions
+        orig_active_sessions = Room.active_sessions
 
-        def _spy_open_sessions(self: Any, **kw: Any) -> dict[str, Any]:
+        def _spy_active_sessions(self: Any, **kw: Any) -> dict[str, Any]:
             open_calls.append(dict(kw))
-            return orig_open_sessions(self, **kw)
+            return orig_active_sessions(self, **kw)
 
-        monkeypatch.setattr(Room, "open_sessions", _spy_open_sessions)
+        monkeypatch.setattr(Room, "active_sessions", _spy_active_sessions)
 
         res = oc_engine.daily(
             now=2000.0,

@@ -11,6 +11,11 @@ manager_conversations = ["manager", "manager_sub"]
 [seat_cutoff]
 cutoff_s = 3600
 
+# The hourly idle park (oc-park.service, job:oc-park): an active Claude/Neon row idle this long, with the exact
+# engine idle-turn proof, is parked idle (spec [ap:8A9S5O] rev 14). Required, integer >= 3600; no code default.
+[park]
+idle_s = 3600
+
 [scheduled_seats]
 "role:inbox" = 300
 "role:desk" = 300

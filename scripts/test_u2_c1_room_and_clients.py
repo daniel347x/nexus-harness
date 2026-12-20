@@ -555,7 +555,7 @@ def test_oc_seat_stop_session_engine_opencode_failure_and_unknown_engine(tmp_pat
         assert rc != 0
         assert "OpenCode engine stop failed for ses_lead (HTTP 503)" in captured.err
         assert "closed ses_lead" not in captured.out
-        assert room.session("ses_lead", live=False)["data"]["close_requested_at"] is not None
+        assert room.session("ses_lead", live=False)["data"]["parked_reason"] == "everyday"
 
     # 1b. OpenCode interrupt raising an exception also raises RuntimeError (never swallowed).
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (_ for _ in ()).throw(OSError("conn refused")))

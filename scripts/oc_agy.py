@@ -294,7 +294,7 @@ def info(execution_id: str, *, room: Any = None, out: Callable[[str], Any] = pri
 #   id=oc-agy@close,
 #   slice_labels=opc-neon-host,opc-claude-seats,
 #   kind=ast,
-#   comment=I-8 permanent close for one Antigravity session: commits sessions.request_close under I-3 caller attestation in Store.write(close_write_modules()) with recorded integer generation, waits on wait_for_no_passing, invokes host antigravity close, and validates structured already_absent/orphans_ended status (raising SeatError carrying code/pids/detail on not_known, close_stuck, or malformed replies).,
+#   comment=Everyday-close door for one Antigravity session (spec [ap:8A9S5O] rev 14): delegates under I-3 to the one everyday-close module oc_seat.park_session (park everyday committed first in park_write_modules(), wait_for_no_passing, the owed host antigravity close validated as already_absent/orphans_ended; a flagged row is the Defect-3 close_session stop retry; process not known refuses with nothing retried). Never calls request_close itself.,
 # ]
 def close(
     execution_id: str,
@@ -303,81 +303,22 @@ def close(
     host: Any = None,
     by: str | None = None,
     env: Mapping[str, Any] | None = None,
-    expect_seat: str | None = None,
 ) -> dict[str, Any]:
-    """Record I-8 permanent close on `execution_id`, wait for passing mail, and stop its witnessed Neon frontend."""
-    from engine.room import Room
-    from engine import state as engine_state
-    from engine.state import sessions as state_sessions
-    from engine.store import Store
+    """Everyday-close `execution_id` through oc_seat.park_session and stop its witnessed Neon frontend."""
+    import oc_seat
 
     eid = exact_id(execution_id)
     if eid is None:
         raise SeatError(f"invalid Antigravity execution id: {execution_id!r}", EXIT_ERROR, code="invalid_handle")
-
-    own_store = Store.open() if store is None else None
-    active_store = own_store if own_store is not None else store
-    try:
-        with active_store.write(engine_state.close_write_modules()) as tx:
-            closed_row = state_sessions.request_close(
-                tx,
-                session=eid,
-                by=by,
-                expect_seat=expect_seat,
-                env=env,
-            )
-            closed_ans = Room(active_store).session(eid, tx=tx, live=False)
-        if not isinstance(closed_ans, Mapping) or closed_ans.get("ok") is not True:
-            code = closed_ans.get("code") if isinstance(closed_ans, Mapping) else "room_error"
-            msg = closed_ans.get("message") if isinstance(closed_ans, Mapping) else "Room.session failed"
-            raise SeatError(f"{eid}: {code}: {msg}", EXIT_ERROR, code=str(code or "room_error"))
-        data = closed_ans.get("data")
-        generation = data.get("generation") if isinstance(data, Mapping) else None
-        if isinstance(generation, bool) or not isinstance(generation, int):
-            raise SeatError(
-                f"{eid}: recorded integer generation is missing ({generation!r})",
-                EXIT_ERROR,
-                code="generation_not_known",
-            )
-        state_sessions.wait_for_no_passing(active_store, session=eid)
-    finally:
-        if own_store is not None:
-            own_store.close()
-
     conn = host if host is not None else connect(wait=True)
-    stop_res = call(conn, "close", execution_id=eid, generation=generation)
-    if not isinstance(stop_res, Mapping):
+    try:
+        res = oc_seat.park_session(eid, store=store, host=conn, env=env, by=by)
+    except oc_seat.EngineStopFailed as exc:
         raise SeatError(
-            f"Antigravity host close failed for {eid}: "
-            f"status=None code='malformed_close_reply' pids=[] detail={stop_res!r}",
-            EXIT_ERROR,
-            code="malformed_close_reply",
-            pids=[],
-            detail=stop_res,
-        )
-    stop_status = stop_res.get("status")
-    if stop_status not in ("already_absent", "orphans_ended"):
-        stop_code = stop_res.get("code")
-        stop_pids = stop_res.get("pids")
-        stop_detail = stop_res.get("detail")
-        err_code = (
-            stop_code.strip()
-            if isinstance(stop_code, str) and stop_code.strip()
-            else (
-                stop_status
-                if stop_status in ("not_known", "close_stuck")
-                else "malformed_close_reply"
-            )
-        )
-        raise SeatError(
-            f"Antigravity host close did not stop {eid}: "
-            f"status={stop_status!r} code={stop_code!r} pids={stop_pids!r} detail={stop_detail!r}",
-            EXIT_ERROR,
-            code=err_code,
-            pids=stop_pids,
-            detail=stop_detail,
-        )
-    return {"execution_id": eid, "close": closed_row, "stop": stop_res}
+            f"Antigravity host close did not stop {eid}: {exc.code}: {exc}", EXIT_ERROR, code=exc.code, pids=exc.pids,
+            detail=exc.detail,
+        ) from None
+    return {"execution_id": eid, **res}
 
 
 def sessions_on_socket(socket: str, *, room: Any = None) -> list[dict[str, Any]]:

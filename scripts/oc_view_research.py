@@ -358,8 +358,12 @@ def _seat_terminal_end(session_row: dict[str, Any]) -> dict[str, Any] | None:
     engine = str(session_row.get("engine") or "").strip().lower()
     if engine in ("claude", "antigravity") and seat_process_state(session_row) == "gone":
         return {"phase": "gone", "category": "process_gone"}
-    if engine == "opencode" and session_row.get("close_requested_at") is not None:
-        return {"phase": "gone", "category": "close_requested"}
+    if engine == "opencode":
+        from engine.room import Room
+
+        if Room.session_is_closed(session_row):
+            closed_by = "close_requested" if session_row.get("close_requested_at") is not None else "parked_everyday"
+            return {"phase": "gone", "category": closed_by}
     return None
 
 

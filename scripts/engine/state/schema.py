@@ -21,7 +21,11 @@ generation has not been observed drained). Zero SQL defaults, zero foreign keys,
 `records` table (Dan `[ap:ERM79I]`). Step 10 ([ap:FK68LN], [ap:QAYD7K]) adds nullable,
 birth-immutable sessions.app_act without backfill, bringing managed fact columns to 111. Step 11
 ([ap:X7XMQ5] rev 3 Gate G4a) adds nullable sessions.stop_note TEXT (zero SQL default, zero index, no
-backfill), bringing managed fact columns to 112 while preserving compatibility floors 9.
+backfill), bringing managed fact columns to 112 while preserving compatibility floors 9. Step 12 (close spec
+[ap:8A9S5O] rev 14) adds nullable sessions.parked_reason / parked_generation / parked_at / idle_at (116 managed
+fact columns, no backfill) and drops and recreates six partial indexes on the logical-open predicate (the daily-counted
+open arm on the active predicate), leaving idx_sessions_open_started_at and idx_sessions_close_requested_at unchanged;
+narrowed partial indexes are a breaking change, so both compatibility floors rise to 12 in the same transaction.
 """
 from __future__ import annotations
 
@@ -29,11 +33,17 @@ from ..store import Store
 
 SCHEMA_NAME: str = "state"
 
+# The two open meanings (close spec [ap:8A9S5O] rev 14). Logical-open keeps idle-parked rows (live, unclosed,
+# process freed); active is its subset still holding a process or slot. Partial indexes and Room's reads use these
+# exact texts so SQLite can match every open read to an index; everyday-parked rows are in neither.
+LOGICAL_OPEN_PREDICATE: str = "close_requested_at IS NULL AND (parked_reason IS NULL OR parked_reason = 'idle')"
+ACTIVE_PREDICATE: str = "close_requested_at IS NULL AND parked_reason IS NULL"
+
 # @beacon[
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=11-step state DDL: programs 22, sessions 52 including step-10 nullable birth-immutable app_act and step-11 nullable stop_note, messages 36 and cutover 2+1; 112 managed facts, unchanged indexes, zero SQL defaults or backfill, and no records table.,
+#   comment=12-step state DDL: programs 22, sessions 56 including step-10 app_act, step-11 stop_note and step-12 park columns (parked_reason idle/everyday, parked_generation CHECKed per engine, parked_at, idle_at), messages 36 and cutover 2+1; 116 managed facts; step 12 drops and recreates six partial indexes on the logical-open predicate (daily-counted open arm active), keeps both overlap indexes, zero SQL defaults or backfill.,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -246,6 +256,34 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     ("ALTER TABLE sessions ADD COLUMN app_act TEXT",),
     # Step 11 ([ap:X7XMQ5] rev 3 Gate G4a): additive nullable current last-stop scalar (zero default, zero index).
     ("ALTER TABLE sessions ADD COLUMN stop_note TEXT",),
+    # Step 12 (close spec [ap:8A9S5O] rev 14): four additive nullable park columns, then DROP + recreate the six
+    # narrowed partial indexes. CREATE INDEX IF NOT EXISTS alone would keep a v1-v11 store's old predicates.
+    (
+        "ALTER TABLE sessions ADD COLUMN parked_reason TEXT "
+        "CHECK (parked_reason IS NULL OR parked_reason IN ('idle', 'everyday'))",
+        "ALTER TABLE sessions ADD COLUMN parked_generation INTEGER CHECK ("
+        "parked_reason IS NULL "
+        "OR (engine = 'opencode' AND parked_generation IS NULL) "
+        "OR (engine IN ('claude', 'antigravity') AND parked_generation IS NOT NULL AND parked_generation IS generation))",
+        "ALTER TABLE sessions ADD COLUMN parked_at REAL",
+        "ALTER TABLE sessions ADD COLUMN idle_at REAL",
+        "DROP INDEX IF EXISTS idx_sessions_open_label",
+        f"CREATE UNIQUE INDEX idx_sessions_open_label ON sessions(label) WHERE {LOGICAL_OPEN_PREDICATE}",
+        "DROP INDEX IF EXISTS idx_sessions_open_engine_role",
+        f"CREATE INDEX idx_sessions_open_engine_role ON sessions(engine, role) WHERE {LOGICAL_OPEN_PREDICATE}",
+        "DROP INDEX IF EXISTS idx_sessions_open_parent_role",
+        f"CREATE INDEX idx_sessions_open_parent_role ON sessions(parent, role) WHERE {LOGICAL_OPEN_PREDICATE}",
+        "DROP INDEX IF EXISTS sessions_open_login_idx",
+        f"CREATE INDEX sessions_open_login_idx ON sessions(login) WHERE {LOGICAL_OPEN_PREDICATE} AND login IS NOT NULL",
+        "DROP INDEX IF EXISTS sessions_open_pool_idx",
+        f"CREATE INDEX sessions_open_pool_idx ON sessions(engine, pool) WHERE {LOGICAL_OPEN_PREDICATE} AND pool IS NOT NULL",
+        "DROP INDEX IF EXISTS idx_sessions_daily_counted",
+        "CREATE INDEX idx_sessions_daily_counted ON sessions(started_by_job, id) "
+        "WHERE started_by_job = 'job:oc-engine-daily' "
+        f"AND (({ACTIVE_PREDICATE}) "
+        "OR (engine IN ('claude', 'antigravity') "
+        "AND (drained_generation IS NULL OR generation IS NULL OR drained_generation < generation)))",
+    ),
 )
 
 
@@ -253,13 +291,13 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies state schema 11 through the existing Store.schema owner with compatibility floors 9 for additive nullable app_act and stop_note; recorded floors remain monotonic and old rows receive no guessed backfill.,
+#   comment=Applies state schema 12 through the existing Store.schema owner and raises both compatibility floors to 12 in the same transaction, because step 12 narrows partial indexes that floor-9..11 readers would query; recorded floors remain monotonic and old rows receive no guessed backfill.,
 # ]
 def ensure(store: Store) -> int:
-    """Install state schema 11 with additive-step compatibility floors 9; never lower a recorded floor."""
+    """Install state schema 12 with compatibility floors 12 (narrowed indexes); never lower a recorded floor."""
     return store.schema(
         SCHEMA_NAME,
         STATE_SCHEMA,
-        min_writer_version=9,
-        min_reader_version=9,
+        min_writer_version=12,
+        min_reader_version=12,
     )

@@ -205,6 +205,22 @@ def seat_cutoff_seconds(*, path: Path | str | None = None) -> int:
     return value
 
 
+# @beacon[
+#   id=seat-roles@park_idle_seconds,
+#   slice_labels=opc-session-lifecycle,opc-optimizer-clock,
+#   kind=ast,
+#   comment=Fail-closed reader for [park].idle_s in config/seat_roles.toml, the hourly idle park's threshold (spec [ap:8A9S5O] rev 14): strict non-bool integer >= 3600, zero code default; absent or lower refuses job:oc-park.,
+# ]
+def park_idle_seconds(*, path: Path | str | None = None) -> int:
+    """Return configured [park].idle_s (strict non-bool int >= 3600), or raise InvalidSeatRolesConfig."""
+    document = load_seat_roles(path=path)
+    section = _table(document, "park", InvalidSeatRolesConfig)
+    value = section.get("idle_s")
+    if type(value) is not int or value < 3600:
+        raise InvalidSeatRolesConfig(f"[park].idle_s must be an integer >= 3600, not {value!r}")
+    return value
+
+
 def launch_modes(*, path: Path | str | None = None) -> tuple[str, ...]:
     """Every declared launch mode, in registry order."""
     return tuple(load_launch_modes(path=path)["modes"]["values"])
