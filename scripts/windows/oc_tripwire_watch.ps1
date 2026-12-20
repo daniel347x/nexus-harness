@@ -477,9 +477,10 @@ if ($Run) {
 
 if ($Install) {
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
     $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $action = New-ScheduledTaskAction -Execute $powershell -Argument (
-        "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Run")
+    $action = New-ScheduledTaskAction -Execute $conhost -Argument (
+        "--headless `"$powershell`" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Run")
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     # 15-s15:203 - no ExecutionTimeLimit on oc-tripwire-e (Dan's approved timeout exceptions exclude oc-tripwire-e).

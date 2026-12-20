@@ -428,9 +428,11 @@ def test_e_watcher_error_checks_sentinels_and_trips_first() -> None:
 def test_e_watcher_install_and_forbidden_surface() -> None:
     ps1 = PS1_PATH.read_text(encoding='utf-8')
 
-    # Direct powershell.exe interactive task with ExecutionTimeLimit=0 and basis comment citing 15-s15:203
+    # Headless conhost.exe -> powershell.exe interactive task (avoids Windows Terminal tab pop-up on Win11) with ExecutionTimeLimit=0 and basis comment citing 15-s15:203
     install_section = ps1[ps1.index('if ($Install)'):ps1.index('if ($Uninstall)')]
-    assert 'New-ScheduledTaskAction -Execute $powershell' in install_section
+    assert 'New-ScheduledTaskAction -Execute $conhost' in install_section
+    assert 'conhost.exe' in install_section
+    assert '--headless' in install_section
     assert '-LogonType Interactive' in install_section
     assert '-ExecutionTimeLimit (New-TimeSpan -Seconds 0)' in install_section
     assert '15-s15:203' in install_section
@@ -454,7 +456,7 @@ def test_e_watcher_install_and_forbidden_surface() -> None:
 
     # Zero forbidden pre-D2 tokens anywhere in oc_tripwire_watch.ps1
     forbidden = re.compile(
-        r'state\.json|Write-State|Heartbeat|conhost\.exe|Win32_Process|SilentlyContinue'
+        r'state\.json|Write-State|Heartbeat|Win32_Process|SilentlyContinue'
         r'|WaitForExit\(30000\)|TotalSeconds -lt 60|catch\s*\{\s*\}|Start-Sleep|ExitAfterSeconds|-Timeout\b'
     )
     assert forbidden.search(ps1) is None, f'Forbidden token found: {forbidden.search(ps1)}'
