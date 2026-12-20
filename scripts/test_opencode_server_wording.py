@@ -59,6 +59,13 @@ def test_activate_status_separates_installation_from_native_instruction_loading(
     assert "existing sessions keep instructions they already read" not in body
 
 
+def test_degraded_mcp_remedy_names_location_state_not_another_process_restart():
+    body = FUNCTIONS["_run_service_operation"]
+    assert "affected Location" in body
+    assert "reconnect if it remains disconnected" in body
+    assert "then restart OpenCode again" not in body
+
+
 def test_pre_start_handoff_status_names_preparation_not_shell_continuity():
     body = FUNCTIONS["replace_service"]
     assert "they keep running" not in body
