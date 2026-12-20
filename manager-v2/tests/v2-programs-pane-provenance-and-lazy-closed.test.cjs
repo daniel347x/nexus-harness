@@ -1034,3 +1034,261 @@ for (const mode of ['desktop', 'phone']) {
     h.ctrl.destroy();
   });
 }
+
+// EVMFOY rev 2: every seat line shows Room's own `shows` word for running / idle /
+// prompt open / no prompt open, otherwise no turn word; a covering stop's time stays
+// (neutral `recorded` prefix, `Last recorded (stopped_at)` tooltip) but never the word
+// `stopped`; program spans keep the time with no `(stopped)` parenthetical.
+function showsCase(nowSec, id, name, shows, extra = {}) {
+  const sess = {
+    id,
+    runtime: 'opencode',
+    role: 'worker',
+    row: 'IMPL.primary',
+    state: 'open',
+    model: null,
+    requested_model: 'openai/gpt-6.1-sol',
+    effort: 'xhigh',
+    started_at: nowSec - 900,
+    started_ms: (nowSec - 900) * 1000,
+    stopped_at: nowSec - 180,
+    last_recorded_at: nowSec - 180,
+    last_recorded_ms: (nowSec - 180) * 1000,
+    last_recorded_basis: 'stopped_at',
+    close_requested_at: null,
+    display_name: name,
+    turn: shows,
+    turn_live: shows === 'running' ? true : (typeof shows === 'string' ? false : null),
+    marks: { starred: false, pinned: false, name, tags: [] },
+    ...extra,
+  };
+  if (shows !== undefined) sess.shows = shows;
+  return sess;
+}
+
+function showsPayload() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sessions = [
+    showsCase(nowSec, 'ses_sh_running', 'Shows Running', 'running'),
+    showsCase(nowSec, 'ses_sh_idle', 'Shows Idle', 'idle'),
+    showsCase(nowSec, 'agy_sh_prompt', 'Shows Prompt', 'prompt open', {
+      runtime: 'antigravity', model: 'antigravity/gemini-4-neon', requested_model: 'antigravity/gemini-4-neon',
+      effort: 'high', stopped_at: null, context_at: nowSec - 240,
+      last_recorded_at: nowSec - 240, last_recorded_ms: (nowSec - 240) * 1000, last_recorded_basis: 'context_at',
+    }),
+    showsCase(nowSec, 'agy_sh_noprompt', 'Shows No Prompt', 'no prompt open', {
+      runtime: 'antigravity', model: 'antigravity/gemini-4-neon', requested_model: 'antigravity/gemini-4-neon', effort: 'high',
+    }),
+    showsCase(nowSec, 'ses_sh_notknown', 'Shows Not Known', 'not known'),
+    showsCase(nowSec, 'cc_sh_waitreq', 'Shows Wait Req', 'waiting (requires action)', { runtime: 'claude' }),
+    showsCase(nowSec, 'ses_sh_waiton', 'Shows Wait On', 'waiting on x'),
+    showsCase(nowSec, 'cc_sh_gone', 'Shows Gone', 'gone', { runtime: 'claude' }),
+    showsCase(nowSec, 'ses_sh_missing', 'Shows Missing', undefined),
+    showsCase(nowSec, 'ses_sh_null', 'Shows Null', null),
+    showsCase(nowSec, 'ses_sh_case', 'Shows Wrong Case', 'Running'),
+  ];
+  const prog = (handle, name, basis, extra = {}) => ({
+    handle,
+    name,
+    status: 'RUNNING',
+    lifecycle: 'open',
+    started_at: nowSec - 7200,
+    first_recorded_at: nowSec - 7200,
+    first_recorded_ms: (nowSec - 7200) * 1000,
+    first_recorded_basis: 'program_birth',
+    last_recorded_at: nowSec - 180,
+    last_recorded_ms: (nowSec - 180) * 1000,
+    last_recorded_basis: basis,
+    open_count: 0,
+    session_count: 0,
+    active_sessions: [],
+    marks: { starred: false, pinned: false, bookmarked: false, keep: false, tags: [] },
+    time_spark: { available: false, buckets: [] },
+    token_spark: { available: false, buckets: [] },
+    sessions: [],
+    seat_cards: [],
+    seat_count: 0,
+    ...extra,
+  });
+  return {
+    ok: true,
+    rev: 200,
+    tag_defs: [],
+    capabilities: { card: false, program_cards: true, reports: false, owed: false, program_sessions: true },
+    programs: [
+      prog('[ap:SHW100]', 'Shows Program', 'stopped_at', {
+        open_count: sessions.length,
+        session_count: sessions.length,
+        active_sessions: sessions.map(s => s.id),
+        sessions,
+        seat_cards: sessions.map(s => ({ ...s })),
+        seat_count: sessions.length,
+      }),
+      prog('[ap:SHW200]', 'Session Stop Program', 'open_session_stop'),
+    ],
+    recent: [],
+  };
+}
+
+const TURN_WORDS = /\b(running|idle|prompt open|no prompt open|not known|unknown|waiting|gone|stopped|covered)\b/i;
+
+for (const mode of ['desktop', 'phone']) {
+  test(`EVMFOY (${mode}): seat lines show Room's shows word or nothing; stopped_at keeps its time, never the word stopped; spans drop (stopped)`, async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const payload = showsPayload();
+    const h = buildHarness({
+      mode,
+      programsPayload: payload,
+      sessionsHandler() {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true, program: '[ap:SHW100]', scope: 'closed', count: 1, has_more: false, next_cursor: null,
+            sessions: [{
+              id: 'ses_sh_closed', runtime: 'opencode', role: 'worker', row: 'AUDIT_IMPL.findings',
+              state: 'closed', model: null, requested_model: 'openai/gpt-6.1-sol', effort: 'high',
+              started_at: nowSec - 5000, started_ms: (nowSec - 5000) * 1000,
+              close_requested_at: nowSec - 4000, last_recorded_at: nowSec - 4000,
+              last_recorded_ms: (nowSec - 4000) * 1000, last_recorded_basis: 'close_requested_at',
+              shows: null, turn: null, turn_live: null,
+              display_name: 'Closed Shows', marks: { starred: false, pinned: false, name: 'Closed Shows', tags: [] },
+            }],
+          }),
+        };
+      },
+    });
+    await flush();
+    await flush();
+
+    const cards = h.host.querySelectorAll('.v2-prog-card');
+    const card = cards.find(c => c.dataset.handle === '[ap:SHW100]');
+    const stopCard = cards.find(c => c.dataset.handle === '[ap:SHW200]');
+    assert.ok(card && stopCard);
+
+    // Line 1: program-card seat lines.
+    const cardLine = name => {
+      const srow = card.querySelectorAll('.v2-seat-line').find(r => r.querySelector('.v2-seat-name').textContent === name);
+      assert.ok(srow, 'card seat line for ' + name);
+      return { text: srow.querySelector('.v2-seat-meta').textContent, tip: srow.title };
+    };
+
+    // Line 2: hover / touch-hold program card seat lines.
+    if (mode === 'phone') {
+      card.querySelector('.v2-prog-card-info-btn').onclick({ stopPropagation() {} });
+    } else {
+      card.dispatchEvent({ type: 'pointerenter', pointerType: 'mouse' });
+      const hoverTimer = [...h.timers].reverse().find(t => !t.cleared && t.ms === 220);
+      assert.ok(hoverTimer, 'hover timer armed');
+      hoverTimer.fn();
+    }
+    await flush();
+    const hoverCard = h.doc.body.querySelector('.v2-prog-hover-card');
+    assert.ok(hoverCard, 'program hover card rendered');
+    const hoverLines = new Map();
+    for (const item of hoverCard.querySelectorAll('.v2-card-seat-item')) {
+      const meta = item.children[item.children.length - 1];
+      hoverLines.set(item.querySelector('.v2-card-seat-name').textContent, { text: meta.textContent, tip: meta.title });
+    }
+    const hoverLine = name => {
+      assert.ok(hoverLines.has(name), 'hover seat line for ' + name);
+      return hoverLines.get(name);
+    };
+
+    // Line 3: program detail session rows (buildSessionRow).
+    card.onclick();
+    await flush();
+    const rowLine = id => {
+      const row = h.host.querySelectorAll('.v2-sess-row').find(r => r.dataset.sid === id);
+      assert.ok(row, 'session row for ' + id);
+      const span = row.querySelector('.v2-sess-sub').querySelector('span');
+      return { text: span.textContent, tip: span.title };
+    };
+
+    const lines = (id, name) => [
+      ['card', cardLine(name)],
+      ['hover', hoverLine(name)],
+      ['row', rowLine(id)],
+    ];
+
+    // Words Room shows are printed verbatim, immediately before the time clause.
+    const shown = [
+      ['ses_sh_running', 'Shows Running', 'running'],
+      ['ses_sh_idle', 'Shows Idle', 'idle'],
+      ['agy_sh_noprompt', 'Shows No Prompt', 'no prompt open'],
+    ];
+    for (const [id, name, word] of shown) {
+      for (const [where, line] of lines(id, name)) {
+        const ctx = `${mode}/${where}/${name}: ${line.text}`;
+        assert.ok(line.text.endsWith(` · ${word} · started 15m · recorded 3m`), ctx);
+        const rest = line.text.slice(0, -` · ${word} · started 15m · recorded 3m`.length);
+        assert.doesNotMatch(rest, TURN_WORDS, ctx);
+        assert.doesNotMatch(line.text, /\bstopped\b/, ctx);
+        assert.match(line.tip, /Last recorded \(stopped_at\): /, ctx);
+      }
+    }
+    for (const [where, line] of lines('agy_sh_noprompt', 'Shows No Prompt')) {
+      assert.doesNotMatch(line.text.replace('no prompt open', ''), /\bidle\b/, `${mode}/${where}`);
+    }
+
+    // Neon prompt open stays Room's words with turn_live false; context_at keeps its ctx clause.
+    for (const [where, line] of lines('agy_sh_prompt', 'Shows Prompt')) {
+      const ctx = `${mode}/${where}/prompt: ${line.text}`;
+      assert.ok(line.text.endsWith(' · prompt open · started 15m · ctx 4m'), ctx);
+      assert.doesNotMatch(line.text, /\b(running|idle|stopped)\b/, ctx);
+      assert.match(line.tip, /Last recorded \(context_at\): /, ctx);
+    }
+
+    // Unknown, waiting, gone, missing, null and off-case shows: no turn word, time kept.
+    const silent = [
+      ['ses_sh_notknown', 'Shows Not Known'],
+      ['cc_sh_waitreq', 'Shows Wait Req'],
+      ['ses_sh_waiton', 'Shows Wait On'],
+      ['cc_sh_gone', 'Shows Gone'],
+      ['ses_sh_missing', 'Shows Missing'],
+      ['ses_sh_null', 'Shows Null'],
+      ['ses_sh_case', 'Shows Wrong Case'],
+    ];
+    for (const [id, name] of silent) {
+      for (const [where, line] of lines(id, name)) {
+        const ctx = `${mode}/${where}/${name}: ${line.text}`;
+        assert.ok(line.text.endsWith(' · xhigh · started 15m · recorded 3m') || line.text.endsWith(' · started 15m · recorded 3m'), ctx);
+        assert.doesNotMatch(line.text, TURN_WORDS, ctx);
+        assert.match(line.tip, /Last recorded \(stopped_at\): /, ctx);
+      }
+    }
+
+    // Seat-line dataset and open dot unchanged: still driven by turn_live / state only.
+    const runningSeat = card.querySelectorAll('.v2-seat-line').find(r => r.dataset.sid === 'ses_sh_running');
+    const promptSeat = card.querySelectorAll('.v2-seat-line').find(r => r.dataset.sid === 'agy_sh_prompt');
+    assert.equal(runningSeat.dataset.turnLive, 'true');
+    assert.equal(promptSeat.dataset.turnLive, 'false');
+
+    // Program span, default branch: time kept, no (stopped) / (stopped_at); session stop preserved.
+    const cardTimes = card.querySelector('.v2-prog-times');
+    assert.match(cardTimes.textContent, /Last 3m$/);
+    assert.doesNotMatch(cardTimes.textContent, /\(stopped|stopped_at/);
+    assert.match(cardTimes.title, /Last recorded \(stopped_at\): /);
+    const detailTimes = h.host.querySelector('.v2-detail-times');
+    assert.match(detailTimes.textContent, /Last 3m$/);
+    assert.doesNotMatch(detailTimes.textContent, /\(stopped/);
+    assert.match(stopCard.querySelector('.v2-prog-times').textContent, /Last 3m \(session stop\)$/);
+
+    // Program span, closed-loaded branch: newest basis is an open session's stopped_at.
+    h.host.querySelector('.v2-load-closed-btn').onclick({ stopPropagation() {} });
+    await flush();
+    await flush();
+    await flush();
+    const loadedTimes = h.host.querySelector('.v2-detail-times');
+    assert.match(loadedTimes.textContent, /Last recorded: [^()]+$/);
+    assert.doesNotMatch(loadedTimes.textContent, /\(stopped|stopped_at/);
+    assert.match(loadedTimes.title, /Last recorded \(stopped_at\): /);
+
+    // A closed row whose projection carries no shows gets no turn word; its basis label stays.
+    const closedRow = h.host.querySelector('.v2-closed-sessions-list').querySelectorAll('.v2-sess-row')[0];
+    const closedText = closedRow.querySelector('.v2-sess-sub').querySelector('span').textContent;
+    assert.match(closedText, /· high · started 1h · closed 1h$/);
+    assert.doesNotMatch(closedText, /\b(running|idle|stopped|prompt open)\b/);
+
+    h.ctrl.destroy();
+  });
+}
