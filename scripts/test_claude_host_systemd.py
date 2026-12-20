@@ -35,7 +35,7 @@ class Systemd:
     def __init__(self, monkeypatch, *, result="success", active="active", rc=0):
         self.calls = []
         self.result, self.active, self.rc = result, active, rc
-        self.cgroup = "/engine-room.slice/oc-neon-caller-g1.scope"
+        self.cgroup = "/engine.slice/engine-room.slice/oc-neon-caller-g1.scope"
         self.control_group = None
         self.cgroup_reads = []
         self.unit = None
@@ -436,7 +436,9 @@ def test_failed_template_reload_leaves_old_host_untouched(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("wrong", [
-    "/init.scope", "/engine-room-tools.slice/a.scope", "/engine-room.slice/oc-neon-other-g1.scope",
+    "/init.scope",
+    "/engine.slice/engine-room.slice/engine-room-tools.slice/a.scope",
+    "/engine.slice/engine-room.slice/oc-neon-other-g1.scope",
     "/engine-room.slice/oc-claude-host@the-held-operation.service",
 ])
 def test_notified_host_in_wrong_container_is_not_a_successful_escape(tmp_path, monkeypatch, wrong):
