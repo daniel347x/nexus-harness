@@ -569,6 +569,76 @@ def _standing_writer_case(tmp_path, monkeypatch, confirmed_model, *, omit_result
         store.close()
 
 
+@pytest.mark.parametrize("standing", [True, False])
+def test_service_worker_entry_reaches_controlled_packet(tmp_path, standing):
+    """Real claim and executor in both lanes; stop at the controlled packet boundary."""
+    with Store.open(tmp_path / "engine.sqlite3", create=True) as store:
+        Boom.ensure(store)
+        boom, room = Boom(store), Room(store)
+        boom.register_program(MIGRATED, PROGRAM)
+        cache = cache_mod.Cache(MIGRATED, root=tmp_path / "content", scratch=tmp_path / "scratch")
+        run_id = "standing-entry" if standing else "question-entry"
+        boom.enqueue_run(
+            program_uuid=MIGRATED, program=PROGRAM, account_key=run_id,
+            is_standing=standing, mode="summary" if standing else "tools", kind="full",
+            config_model="test/model", config_effort="high", config_policy="Private entry policy",
+            run_id=run_id,
+            detail={
+                "json": True, "target": PROGRAM, "title": "Private service entry",
+                "hint": None if standing else "Private question",
+                "row": {"card": None, "members": []},
+                "asker": {"kind": "worker", "session": "ses_private"},
+            },
+        )
+        witness = capture_witness(os.getpid())
+        current = {"text": "", "messages": [], "errors": []}
+        calls = []
+
+        class NoLiveWorkflowy:
+            async def call(self, family, verb, params):
+                pytest.fail("The service-entry check must not call live Workflowy")
+
+        wf = NoLiveWorkflowy()
+
+        async def controlled_packet(target, *, wf, card, sessions, current, earlier_records, room,
+                                    soft_target=None):
+            observed = room.boom_run(run_id)["data"]
+            assert target == PROGRAM and wf is transport and room is private_room
+            assert card is None and sessions == [] and current is current_material
+            assert earlier_records is True
+            assert observed["state"] == "gathering" and observed["is_standing"] is standing
+            assert observed["owner_pid"] == witness["pid"]
+            assert str(observed["owner_start"]) == str(witness["pid_start"])
+            assert observed["owner_boot_id"] == witness["boot_id"]
+            calls.append("Packet boundary reached")
+            raise RuntimeError("Controlled packet boundary reached")
+
+        transport, private_room, current_material = wf, room, current
+        outcome = view_run.claim_and_run(
+            run_id, boom=boom, room=room, cache=cache, witness=witness,
+            wf=wf, gather=controlled_packet, current_reader=lambda row: current,
+        )
+        assert calls == ["Packet boundary reached"]
+        assert outcome["status"] == "claimed" and outcome["form"] == "execute"
+        assert outcome["exit_code"] == 1
+        assert outcome["run"]["state"] == "failed"
+        assert outcome["run"]["error"] == "Controlled packet boundary reached"
+        observed = room.boom_run(run_id)["data"]
+        assert observed["state"] == "failed" and observed["owner_pid"] == witness["pid"]
+        assert (observed["config_model"], observed["config_effort"], observed["config_policy"]) == (
+            "test/model", "high", "Private entry policy",
+        )
+        repeated = view_run.claim_and_run(
+            run_id, boom=boom, room=room, cache=cache, witness=witness,
+        )
+        assert repeated["status"] == "not_claimable" and repeated["exit_code"] == 0
+        assert calls == ["Packet boundary reached"]
+        for function in (view_run.claim_and_run, view_run.execute_claimed_run):
+            parameters = inspect.signature(function).parameters
+            assert not ({"researcher", "writer", "quota"} & parameters.keys())
+            assert all(p.kind is not inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+
+
 def test_core_only_and_migrated_identity(world):
     assert view_run.canonical_program(PROGRAM, room=world.room) == PROGRAM.lower()
     assert research.resolve_boom_scope(PROGRAM, room=world.room).program == PROGRAM
