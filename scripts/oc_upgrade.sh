@@ -148,9 +148,9 @@ restart_and_smoke() {
   say ""; say "── smoke test ──"
   v="$("$BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -1)"
   [ "$v" = "$want" ] && ok "binary is $v" || bad "binary is '$v', wanted $want"
-  # `opencode api` can start a missing service. Keep that host outside the tools slice and strip the caller's identity.
-  info="$(python3 "$REPO/scripts/memory_cap_host.py" python3 "$REPO/scripts/service_env.py" --service opencode \
-    "$BIN" api get /api/info 2>/dev/null | tr -d '[:space:]' || true)"
+  # The native HTTP reader never autostarts a missing service.
+  info="$(python3 -c 'import json, sys; sys.path.insert(0, sys.argv[1]); from oc_client import oc_info; print(json.dumps(oc_info()))' \
+    "$REPO/scripts" 2>/dev/null | tr -d '[:space:]' || true)"
   echo "$info" | grep -q "\"version\":\"$want\"" && ok "the service reports $want" || bad "/api/info: ${info:-no answer}"
   return 0
 }

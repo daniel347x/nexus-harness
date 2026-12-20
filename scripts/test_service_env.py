@@ -455,7 +455,7 @@ SPAWNS = {'Popen', 'run', 'call', 'check_call', 'check_output', 'create_subproce
           'create_subprocess_shell', 'spawn', 'popen', 'execve', 'execvpe'}
 DYNAMIC_SPAWN_TARGETS = (ast.BoolOp, ast.IfExp, ast.Call)  # the `(spawn or oc_usage_wake._SPAWN)(...)` form
 V1A_FILES = ('scripts/claude_host.py', 'scripts/claude_headless/restart.py', 'scripts/opencode_server.py')
-V1A_SPAWN_SITES = {'claude_host.py': 1, 'claude_headless/restart.py': 0, 'opencode_server.py': 4}
+V1A_SPAWN_SITES = {'claude_host.py': 1, 'claude_headless/restart.py': 0, 'opencode_server.py': 5}
 HOST_LANE_APPROVED_PASSTHROUGHS = {
     ('accounts.py', 'auth_status'),
     ('antigravity.py', 'spawn_in_transient_scope'), ('antigravity.py', 'launch'), ('antigravity.py', '_attach'),
@@ -638,7 +638,7 @@ def test_np3_every_spawn_environment_in_the_v1a_files_is_built_and_traced():
         counts[str(path.relative_to(HERE))] = checked
         failures += [f'{relpath}: {problem}' for problem in _unapproved_extras(tree)]
     assert failures == []
-    # KCOMXG moves the host spawn into systemd; serve remains the environment exec owner.
+    # KCOMXG moves the host spawn into systemd; OpenCode now has explicit native stop and unit readiness commands.
     assert sum(counts.values()) == sum(V1A_SPAWN_SITES.values())
     assert counts == V1A_SPAWN_SITES
 
@@ -801,11 +801,10 @@ def test_the_boot_upgrade_and_restart_callers_start_through_the_builder():
     boot = (HERE / 'start_after_reboot.sh').read_text()
     assert 'CLEAN=' not in boot and '"${CLEAN[@]}"' not in boot
     assert 'systemctl start oc-engine.service oc-manager-app.service oc-payload-proxy.service' in boot
-    assert ('python3 "$HERE/memory_cap_host.py" python3 "$HERE/service_env.py" --service opencode \\\n'
-            '      "$OPENCODE_BIN" service start') in boot
+    assert 'bash "$HERE/restart_oc_server.sh" --start' in boot
     assert 'systemctl start oc-standing-recover.service' in boot
     upgrade = (HERE / 'oc_upgrade.sh').read_text().replace(' \\\n    ', ' ')
-    assert 'service_env.py" --service opencode "$BIN" api get /api/info' in upgrade
+    assert 'from oc_client import oc_info' in upgrade and '"$BIN" api' not in upgrade
     restart = (HERE / 'claude_restart.sh').read_text()
     assert '--check --service claude-host' in restart
     assert '-h|--help|--status|--status=*|--operations) ;;' in restart

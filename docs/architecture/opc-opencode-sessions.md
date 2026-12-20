@@ -132,33 +132,30 @@ sequenceDiagram
 
 ## 5. Where the OpenCode server is started, and its cgroup
 
-Before view for `[ap:7A95H3]`, read on `origin/main` `9bf04c9cf`. No unit holds the server: it lives in the cgroup of whatever process ran the OpenCode client that spawned it.
+Companion-owned starts converge on `opencode_server.start_service` and one fixed `oc-opencode.service` under `engine-room.slice` (`[ap:7A95H3]` rev 1). The unit is installed before any old-server stop and is never enabled. OpenCode's own readiness runs inside its ExecStart; no caller-owned production starter remains.
 
 ```mermaid
 flowchart TB
-    DIRECT["restart_oc_server.sh (default · --warm · --compact-store)<br/>also reached from oc_upgrade.sh --warm and c7_rollback.sh"]
-    DRAIN["oc-opencode-restart.service --drain-ready<br/>Type=oneshot · KillMode=control-group · system.slice"]
-    BOOT["start_after_reboot.sh step 2"]
-    CLIENT["any OpenCode client when no healthy server is registered<br/>(opencode · opencode api · opencode run)"]
-    RS["opencode_server.replace_service<br/>stop first when warm, handoff or maintenance (stop_service_warm)<br/>ensure_service_settings: opencode service set (stops and writes; starts nothing)"]
-    HA["memory_cap_host.host_argv<br/>wraps only a caller inside engine-room-tools.slice"]
-    CLI["opencode service start | restart (timeout 120 s, env = service_env())<br/>restart = Service.stop, then Service.ensure"]
-    ENS["OpenCode Service.ensure (client/src/effect/service.ts)<br/>spawns detached opencode serve --service contenders<br/>returns when service.json names a healthy server"]
-    SRV["opencode serve --service and its MCP stdio children<br/>cgroup = the cgroup of the process that ran the client"]
-    INFO["GET /api/info pid (service_pid) · plugin RPC · GET /api/mcp"]
-    DIRECT --> RS
-    DRAIN --> RS
-    RS --> HA --> CLI --> ENS --> SRV
-    BOOT -- "memory_cap_host.py -> service_env.py --service opencode" --> CLI
-    CLIENT --> ENS
-    RS --> INFO
+    CALLERS["restart_oc_server.sh modes · oc_upgrade.sh · c7_rollback.sh<br/>oc-opencode-restart --drain-ready"]
+    BOOT["start_after_reboot.sh -> --start<br/>existing server: check only; absent: install and start"]
+    RS["replace_service · install unit first<br/>old stop: stop_service_warm or opencode service stop"]
+    OWN["start_service: sudo -n systemctl start oc-opencode.service<br/>one unit_state + one /api/info read<br/>MainPID == api pid and cgroup(MainPID) == ControlGroup"]
+    UNIT["oc-opencode.service · engine-room.slice<br/>Type=notify · KillMode=process · Restart=no"]
+    US["--unit-start: native service start (service_env, 120 s)<br/>MAINPID=api pid, READY=1"]
+    SRV["opencode serve --service + MCP children (+ pty daemon it forks)"]
+    CLIENT["raw native start or client autostart while absent<br/>manual bypass: owner reports a mismatch, never stops it"]
+    CALLERS --> RS --> OWN --> UNIT --> US --> SRV
+    BOOT --> OWN
+    CLIENT -.-> OWN
 ```
 
-| Caller's cgroup | The new server's cgroup |
+| Companion caller's cgroup | The new server's cgroup |
 |---|---|
-| `engine-room-tools.slice` or below (an agent tool shell) | `/init.scope` (`escape_host`, `sudo -n tee`) |
-| an `oc-neon-*.scope` (a Neon shell) | that Neon scope; observed 2026-12-20: pid 192173 and its `ssh-mcp` children in `oc-neon-65f60f7b…-g2.scope` (`[ap:UIQQB1]` KCX-AUD-3) |
-| `/system.slice/oc-opencode-restart.service` (the drain) | that oneshot's cgroup, which `KillMode=control-group` empties when `--drain-ready` exits; no non-noop run is in the retained journal |
-| `/non-systemd` or `/init.scope` (a Windows `wsl` shell, boot) | the same |
+| `engine-room-tools.slice` or below | systemd's actual `ControlGroup` for `oc-opencode.service` |
+| an `oc-neon-*.scope` | the same OpenCode unit, never the Neon scope |
+| `oc-opencode-restart.service` (the drain) | the same OpenCode unit, outside the drain's `KillMode=control-group` |
+| `/non-systemd` or `/init.scope` | the same OpenCode unit |
 
-The `opencode-pty` daemon is forked by the server that runs the first shell, so it keeps that server's cgroup; it is handed from server to server and never moves (`opc-pty.md` §1). No column records the server's cgroup; `/proc/<pid>/cgroup` is the kernel fact. When `close_task.stop_generation` escalates on the Neon generation whose scope holds the server, the server survives only because the scope's root-owned `cgroup.kill` refuses the host's write.
+The kernel's `0::` membership must equal systemd's actual `ControlGroup`; no path is constructed. A failed or timed-out native start maps to the existing exceptions, and an incomplete read remains not known; nothing retries or stops a foreign server. `KillMode=process` preserves MCP children and a forked PTY daemon across main-process replacement. An already-existing PTY daemon stays where it was and is re-adopted through today's ticket (`opc-pty.md` §1).
+
+The supported manual start is `restart_oc_server.sh --start`. Raw native `service start|restart` and native client autostart while the server is absent remain upstream manual bypasses. The owner detects, but does not prevent or repair, that placement. Upgrade smoke reads use non-autostarting `oc_client.oc_info`; only the isolated handoff check supplies its own `start_fn`.
