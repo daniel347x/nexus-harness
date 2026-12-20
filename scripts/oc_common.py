@@ -660,10 +660,10 @@ CONTEXT_PROFILE_FILE = Path(__file__).resolve().parent.parent / "config" / "cont
 #   id=oc-common@context_profiles,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Reads shared declared context policy from config/context_profiles.json on every call and validates schema context-profiles/1; matching and target rules belong to each reader and a corrupt or missing table never reads as an empty one.,
+#   comment=Read context-profiles/1 afresh for Python helpers; context_profile permits exact ids then regex/fallback and profile_target has its own defaults. G7 uses load_strict_context_profile and the plugin uses its cached exact-ids mirror instead; missing or corrupt JSON raises.,
 # ]
 def context_profiles() -> list[dict]:
-    """Read shared declared policy from config/context_profiles.json; readers apply their own matching and target rules.
+    """Read policy for Python helpers, not G7's strict lookup or the plugin's cached mirror.
 
     Read on every call, never cached, so an edited file is followed immediately; a missing, corrupt or
     wrong-schema file raises instead of yielding an empty table.

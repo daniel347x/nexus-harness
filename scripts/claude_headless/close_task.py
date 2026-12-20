@@ -256,7 +256,7 @@ def _dedupe_unknown(entries: list[dict]) -> list[dict]:
 #   id=claude-headless@stop_generation,
 #   slice_labels=opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=Single two-reason pidfd and cgroup.kill off-loop generation stop actuator for permanent close (reason='close') and live-generation replacement (reason='replace'): checks boot_id, verifies (pid, pid_start, boot_id) while holding pidfd, runs scoped SIGTERM -> cgroup.kill + SIGKILL with epoll cgroup.events wait when run_scope is set or Claude own-UID /proc CC_CONTEXT_EXECUTION_ID + CC_CONTEXT_GENERATION census.by_binding stop when run_scope is None (10 s SIGTERM / 10 s SIGKILL off-loop via loop.add_reader), and returns synchronous 7-key results without writing host.sqlite3, close_requested_at, or drained_generation or storing close_stuck.,
+#   comment=Sole generation stop for reason='close' or 'replace', separate from warm-host drain: verify boot identity and hold frontend pidfd. For run_scope use only census.scope_emptied, SIGTERM the frontend, then directly write cgroup.kill and SIGKILL any remaining frontend; pidfd and cgroup.events waits yield via loop.add_reader with 10 s graces. Unscoped Claude uses off-loop census.by_binding and verified population pidfds. Return the seven-key stop result without writing close intent, park, host.sqlite3 or drained_generation.,
 # ]
 async def stop_generation(
     owner: Any,

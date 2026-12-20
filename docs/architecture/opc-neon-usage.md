@@ -27,6 +27,9 @@ flowchart TB
 
     subgraph GATE["Neon Start Gate · engine.sqlite3 (neon_gate module, F3)"]
         OP["I-3 operator act (role:primary / role:allocator)<br/>writes neon_gate singleton row id=1 via set_gate version CAS"]
+        APP["Dan door plus attested app:oc-manager-app<br/>act open_neon_gate"]
+        LOGIN["status observed and used<br/>before Store.write opens"]
+        WRITE["set_gate write<br/>open_sessions, then CAS<br/>status is not called here"]
         NG[("engine.sqlite3 · neon_gate<br/>sole decider: Neon start act via require_open (X1 F3)<br/>display readers: Room.neon_gate · Runtime.neon_gate · Runtime.health")]
     end
 
@@ -34,7 +37,8 @@ flowchart TB
     ENROLL --> REQ
     SPOOL --> DELTA --> EXT --> UDB
     EXT --> FIN --> UDB
-    OP --> NG
+    OP --> WRITE
+    APP --> LOGIN --> WRITE --> NG
 ```
 
 ## 2. Single-owner delta contract, deleted readers/projections, and explicit tolerated limits

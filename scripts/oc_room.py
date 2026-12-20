@@ -2626,6 +2626,7 @@ def present(answer: dict, verb: str) -> str:
         )
         if shown:
             lines.append(shown)
+        # This line shows recorded engine size, not G7's cap; live_context is printed separately.
         used, window = data.get("context_tokens"), data.get("context_window")
         if (
             isinstance(used, int)

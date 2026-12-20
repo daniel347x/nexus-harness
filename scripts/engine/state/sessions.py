@@ -3066,7 +3066,7 @@ def record_process(
 #   id=engine.state.sessions@record_output,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host output-commit CAS and one of the two idle_at writers (spec [ap:8A9S5O] rev 14), enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, idle_at=now only when the host reports turn_ended (the native turn-completion frame: Claude result, Neon session/prompt reply), and coupled Neon replies pinned by passed_to+generation (when the committed row is closed or parked, any reason, and reply_error is not None, updates only state != 'passed' rows to preserve passing/not-known reply evidence and emits zero notices; open unparked Neon error replies delegate strictly to messages.emit_turn_failure_notice), forwarding the exact spool read_offset and wire_refusal to every bound X13 hook.,
+#   comment=Core host output-commit CAS and one of the two idle_at writers (spec [ap:8A9S5O] rev 14), enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, idle_at=now only when the host reports turn_ended (the native turn-completion frame: Claude result, Neon session/prompt reply), and coupled Neon replies pinned by passed_to+generation (when the committed row is closed or parked, any reason, and reply_error is not None, updates only state != 'passed' rows to preserve passing/not-known reply evidence and emits zero notices; open unparked Neon error replies delegate strictly to messages.emit_turn_failure_notice). context_window stays the host-supplied engine size, never a profile cap. Forward exact spool read_offset and wire_refusal to every bound X13 hook.,
 # ]
 def record_output(
     tx: Any,
@@ -3084,7 +3084,7 @@ def record_output(
     turn_ended: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Commit spool progress, usage and Neon replies under R32-1, delegating error notices to `messages.emit_turn_failure_notice` and forwarding the exact offset to X13.
+    """Commit spool progress, raw engine usage and Neon replies under R32-1, delegating error notices to `messages.emit_turn_failure_notice` and forwarding the exact offset to X13.
 
     `turn_ended` is the host's native turn-completion fact for this frame; only then does the commit write `idle_at`.
     A closed or parked row (any reason) gets the committed-close reply fence and no turn-failure notice.

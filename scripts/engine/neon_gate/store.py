@@ -3,7 +3,9 @@
 - `set_gate`: sole writer inside single-module `Store.write("neon_gate")`, running §3.1 caller
   attestation (`sessions.check_caller`) and role-hold verification (`role:primary` or `role:allocator`)
   atomically inside the write transaction and advancing `version` strictly by compare-and-set
-  (`expected_version = 0` for the first row; `gate_version_mismatch` on mismatch).
+  (`expected_version = 0` for the first row; `gate_version_mismatch` on mismatch). The App open
+  path attests its unit and Dan door, observes one fresh status admission before the write,
+  then repeats authority and reads Room.open_sessions inside the write before the same CAS.
 - `require_open`: sole deciding Neon start/attach gate predicate, reading strictly via
   `Room.neon_gate(tx=tx)` and failing closed (`unknown_coverage` if table absent,
   `no_neon_gate_recorded` on empty table, `neon_gate_closed` on `'closed'`).
@@ -16,6 +18,8 @@ import math
 import time
 from typing import Any
 
+from .. import identity
+from ..app.pairings import is_dan_door
 from ..room import Room
 from ..state import StateRefused, sessions as session_writers
 from ..store import Store
@@ -37,11 +41,28 @@ def _now_iso(now: float | None = None) -> str:
         raise StateRefused("invalid_argument", f"now timestamp out of range: {exc}") from None
 
 
+def _attested_app_open(env: Mapping[str, Any] | None, door: Any) -> str:
+    """Verify this process's existing App actor, listed act and admitted Dan door."""
+    try:
+        kind, unit = identity.attested_unit(environ=env)
+        actors = identity.load_non_session_actors()
+    except identity.IdentityRefused as error:
+        raise StateRefused(error.code, error.message) from None
+    if kind != "app" or unit != "oc-manager-app":
+        raise StateRefused("no_authority", "only app:oc-manager-app may perform open_neon_gate")
+    row = actors.get("oc-manager-app.service")
+    if row is None or "open_neon_gate" not in row["acts"]:
+        raise StateRefused("act_not_listed", "app:oc-manager-app does not list act open_neon_gate")
+    if not is_dan_door(door):
+        raise StateRefused("dan_door_required", "opening the Neon gate requires a Dan door")
+    return "app:oc-manager-app"
+
+
 # @beacon[
 #   id=engine.neon_gate@set_gate,
 #   slice_labels=opc-host-store,opc-neon-host,
 #   kind=ast,
-#   comment=Sole F3 neon_gate writer inside single-module Store.write('neon_gate'): attests caller via sessions.check_caller and verifies role:primary or role:allocator hold atomically in-tx, then advances singleton row version by strict compare-and-set (expected_version=0 for first row; gate_version_mismatch on mismatch).,
+#   comment=Sole neon_gate CAS writer: session callers retain in-tx I-3 and role:primary or role:allocator authority; the App open path attests its unit and Dan door and observes and uses one fresh status() admission before Store.write, then repeats attestation and reads Room.open_sessions inside the write before CAS; status() is never called while the write is open.,
 # ]
 def set_gate(
     store: Store,
@@ -49,10 +70,17 @@ def set_gate(
     state: str,
     expected_version: int,
     caller: str | None = None,
+    attested_actor: bool = False,
+    door: str | None = None,
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Write `'open'` or `'closed'` to singleton `neon_gate` via strict CAS inside `Store.write('neon_gate')`."""
+    """CAS the singleton gate via session authority or the ordered App open act.
+
+    App login admission is fresh and call-local, observed and used before the write;
+    repeated App authority and the logical-open session fact are checked inside it.
+    Session callers never read subscriptions or the open-session inventory.
+    """
     if not isinstance(state, str) or state not in _VALID_STATES:
         raise StateRefused("invalid_argument", f"state must be 'open' or 'closed', got {state!r}")
     if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0:
@@ -65,20 +93,67 @@ def set_gate(
 
     caller_arg = caller.strip() if isinstance(caller, str) else None
     set_at = _now_iso(now)
+    if attested_actor:
+        if state != "open":
+            raise StateRefused("app_open_only", "the App act only opens the Neon gate")
+        _attested_app_open(env, door)
+
+        import oc_subscriptions
+
+        context = oc_subscriptions.Context(store=store)
+        rows = oc_subscriptions.status(ctx=context)
+        login = context.neon_login()
+        if login.get("status") != "known" or not login.get("identity"):
+            reason = login.get("reason")
+            raise StateRefused(
+                "login_not_known", f"native Neon login is not known: {reason}",
+                details={"reason": reason},
+            )
+        neon_rows = [row for row in rows if row["provider"] == "neon"]
+        active = [row for row in neon_rows if row["enabled"] is True and row["active"] is True]
+        if not active:
+            raise StateRefused(
+                "login_not_enrolled", "native Neon login has no enabled active enrolled row",
+                details={"row_ids": [row["id"] for row in neon_rows],
+                         "active_null_ids": [row["id"] for row in neon_rows if row["active"] is None]},
+            )
+        if len(active) > 1:
+            raise StateRefused(
+                "login_ambiguous", "native Neon login matches more than one enabled active row",
+                details={"row_ids": [row["id"] for row in active]},
+            )
+
     ensure(store)
 
     with store.write("neon_gate") as tx:
-        caller_row = session_writers.check_caller(tx, caller_arg, env)
-        caller_id = str(caller_row["id"])
-        if not (
-            session_writers.holds(tx, caller_id, "role:primary")
-            or session_writers.holds(tx, caller_id, "role:allocator")
-        ):
-            raise StateRefused(
-                "no_authority",
-                f"neon_gate requires role:primary or role:allocator hold; session {caller_id!r} holds neither",
-                details={"caller": caller_id},
-            )
+        if attested_actor:
+            caller_id = _attested_app_open(env, door)
+            answer = Room.over(store).open_sessions(engine="antigravity", tx=tx)
+            if not answer.get("ok"):
+                error = answer.get("error") or {}
+                raise StateRefused(
+                    answer.get("code") or error.get("code") or "unknown_coverage",
+                    answer.get("message") or error.get("message") or "Room.open_sessions failed",
+                )
+            blocking = [{"id": row["id"], "process": row.get("process")}
+                        for row in answer["items"] if row.get("process") != "gone"]
+            if blocking:
+                raise StateRefused(
+                    "neon_session_live", "open Antigravity sessions have blocking process facts",
+                    details={"sessions": blocking},
+                )
+        else:
+            caller_row = session_writers.check_caller(tx, caller_arg, env)
+            caller_id = str(caller_row["id"])
+            if not (
+                session_writers.holds(tx, caller_id, "role:primary")
+                or session_writers.holds(tx, caller_id, "role:allocator")
+            ):
+                raise StateRefused(
+                    "no_authority",
+                    f"neon_gate requires role:primary or role:allocator hold; session {caller_id!r} holds neither",
+                    details={"caller": caller_id},
+                )
 
         row = tx.execute("SELECT state, set_at, set_by, version FROM neon_gate WHERE id = 1").fetchone()
         current_version = 0 if row is None else int(row["version"])
