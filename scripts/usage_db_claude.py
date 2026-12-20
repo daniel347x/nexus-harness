@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 import claude_records
+from usage_db_sources import parked_generation_settled
 from usage_db_store import upsert_call, upsert_session, upsert_tool_call, upsert_turn
 from usage_db_turns import capped, class_of, edited_paths, tool_classes, waits_of
 
@@ -515,12 +516,12 @@ def _r11_claude_account(room, sid: str) -> str | None:
 #   id=usage-db-claude@ingest_claude,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Ingests unsettled Claude sessions strictly via Room transcript_path plus sibling subagents/agent-*.jsonl files under per-file ingest_files read marks, maintaining three distinct native populations (calls, record text, tool rows) without folder scans or side-channel stores.,
+#   comment=Ingests unsettled Claude sessions strictly via Room transcript_path plus sibling subagents/agent-*.jsonl files under per-file ingest_files read marks, maintaining three distinct native populations (calls, record text, tool rows) without folder scans or side-channel stores; a session whose current generation equals its parked_settled_generation mark is skipped (parked_skipped) until generation g+1.,
 # ]
 def ingest_claude(db, room) -> dict:
     """Ingest all unsettled Claude sessions in ingest_sessions from their Room-recorded transcript_path."""
     rows = db.execute(
-        """SELECT session_id, transcript_path FROM ingest_sessions
+        """SELECT session_id, transcript_path, parked_settled_generation FROM ingest_sessions
            WHERE engine='claude' AND settled_at IS NULL
            ORDER BY discovered_at, session_id"""
     ).fetchall()
@@ -528,6 +529,7 @@ def ingest_claude(db, room) -> dict:
     warnings: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     unavailable: list[str] = []
+    parked_skipped: list[str] = []
 
     for row in rows:
         sid = row["session_id"]
@@ -536,6 +538,9 @@ def ingest_claude(db, room) -> dict:
             errors.append({"session_id": sid, "error": str(resp.get("error") if isinstance(resp, dict) else resp)})
             continue
         data = resp["data"]
+        if parked_generation_settled(row, data):
+            parked_skipped.append(sid)
+            continue
         transcript_path = data.get("transcript_path") or row["transcript_path"]
         if not transcript_path:
             unavailable.append(sid)
@@ -594,6 +599,7 @@ def ingest_claude(db, room) -> dict:
         "tool_calls_changed": totals["tool_calls_changed"],
         "tool_results_matched": totals["tool_results_matched"],
         "unavailable": unavailable,
+        "parked_skipped": parked_skipped,
         "warnings": warnings,
         "errors": errors,
     }

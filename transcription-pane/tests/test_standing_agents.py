@@ -64,12 +64,13 @@ def seat(session_id=None, number=37):
         return {'ok': True, 'data': {'seat': 'role:x', 'status': 'no_holder', 'holder': None}}
     return {'ok': True, 'data': {'seat': 'role:x', 'status': 'held', 'holder': session_id,
                                  'seat_number': number, 'engine': 'claude', 'program': None,
-                                 'close_requested_at': None, 'seat_input': None}}
+                                 'close_requested_at': None, 'parked_reason': None, 'seat_input': None}}
 
 
 def session_row(process='alive', close_requested_at=None):
     return {'ok': True, 'data': {'id': 'sess-1', 'socket': '[ap:0DDZHV]', 'engine': 'claude',
-                                 'process': process, 'close_requested_at': close_requested_at}}
+                                 'process': process, 'close_requested_at': close_requested_at,
+                                 'parked_reason': None}}
 
 
 class Engine:
@@ -120,7 +121,7 @@ def test_opencode_holder_passes_through_live_context_and_last_turn_outcome_witho
     lc = {'state': 'measured', 'tokens': 200000, 'window': 500000, 'model': 'xai/grok-4.7'}
     lto = {'state': 'observed', 'source': 'opencode_idle', 'outcome': 'failed', 'error': {'type': 'provider.invalid-request', 'message': 'wall'}}
     row = {'ok': True, 'data': {'id': 'ses_1', 'socket': None, 'engine': 'opencode',
-                                'process': 'not known', 'close_requested_at': None,
+                                'process': 'not known', 'close_requested_at': None, 'parked_reason': None,
                                 'live_context': lc, 'last_turn_outcome': lto}}
     room = FakeRoom(seats={'role:inbox': seat('ses_1')}, sessions={'ses_1': row})
     reading = owner(room, roles=('inbox',)).status()[1]['agents']['inbox']['status']

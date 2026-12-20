@@ -50,6 +50,19 @@ flowchart TB
     CLK & OO -->|"oc.sh card --done --close"| ROOM
     TV -->|"oc.sh card --done (warm) · oc.sh seat close when finished"| ROOM
 ```
+The hourly idle-park unit beside the optimizer, and the split between optimizer status and active cutoffs (close spec `[ap:8A9S5O]` rev 14):
+
+```mermaid
+flowchart LR
+    UNIT["oc-park.service · hourly<br/>actor job:oc-park · act idle_park<br/>required park.idle_s >= 3600; no guessed default"] -->|"phase 1; warm_bases(active_after=now) excluded"| ACTIVE["Room.active_sessions"]
+    UNIT -->|"phase 2"| PARKED["Room.parked_sessions(reason='idle')"]
+    ACTIVE -->|"idle_at eligible + bound exact idle-turn proof"| PARK["sessions.park"] --> STOP["existing stop"]
+    PARKED -->|"g alive or undrained; no park rewrite/flag clear"| RETRY["existing attested stop retry"] --> STOP
+    STATUS["oc_optimizer status + open inventories"] --> LOGICAL["Room.open_sessions logical-open"] --> TV["idle Tower/veto visible and warm-resumable"]
+    START["cmd_start / program_status / cmd_resume"] --> CLOSED["everyday treated like set close; idle not closed"]
+    CUTOFF["daily/seat/optimizer cutoffs and caps"] --> ACTIVE
+```
+
 
 ## 2. Declaration kinds (`scripts/engine/optimizer/schema.py`), real-owner chooser/ladder wiring, and removed paths (`2a578068a`)
 

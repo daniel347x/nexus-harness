@@ -114,6 +114,7 @@ def _claude_row(transcript_path: str | None, **overrides) -> dict:
         "role": "Manager",
         "process": "alive",
         "close_requested_at": None,
+        "parked_reason": None,
         "engine_session_id": NATIVE_UUID,
         "transcript_path": transcript_path,
         "cwd": "/private-fixture",

@@ -472,18 +472,27 @@ class ClaudeFacade:
             return False
         return record.get('close_requested_at') is not None or record.get('process') == 'gone'
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._capabilities,
+    #   slice_labels=opc-pane,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=One rule per App capability from Room's recorded row: controls and nativeInput need a live process on a row that Room.session_is_closed does not close (the flag or an everyday park); reconnect follows the terminal flag alone (a Manager, claude or antigravity, process gone), so idle- and everyday-parked Managers stay resumable.,
+    # ]
     @classmethod
     def _capabilities(cls, record):
         """What this recorded row permits right now, one rule per capability.
 
-        ``controls`` needs a live Claude/Neon process and no close request; ``reconnect`` is the
-        locked App rule (a Manager, engine claude or antigravity, not close-requested, process
-        gone); ``history`` and ``context`` need a recorded transcript path; ``subagents`` and
-        ``inspect`` are Claude-only surfaces."""
+        ``controls`` and ``nativeInput`` need a live Claude/Neon process on a row that is not closed under
+        Core close semantics (``Room.session_is_closed``: the flag, or an everyday park, whose stop may still
+        be owed); ``reconnect`` is the locked App rule (a Manager, engine claude or antigravity, no terminal
+        close flag, process gone), so an idle- or everyday-parked Manager stays resumable; ``history`` and
+        ``context`` need a recorded transcript path; ``subagents`` and ``inspect`` are Claude-only surfaces."""
+        from engine.room import Room
+
         engine = record.get('engine')
         process = record.get('process')
         closed = record.get('close_requested_at') is not None
-        alive = process == 'alive' and not closed
+        alive = process == 'alive' and not Room.session_is_closed(record)
         manager = record.get('role') == 'Manager'
         transcript = bool(record.get('transcript_path'))
         return {'history': transcript,

@@ -2,10 +2,10 @@
 
 Contract: schema v7 is stamped in `PRAGMA user_version` and checked once on every open. A brand-new empty file is
 created at v7 atomically; an existing file at any other version is written to by neither a writable nor a read-only
-open until `migrate_v7` is run. That explicit one-shot migration is atomic and idempotent: it drops the deprecated
+open until `migrate_v8` is run. That explicit one-shot migration is atomic and idempotent: it drops the deprecated
 program, line and session columns (`programs.kind`, `session_lines.program_shape`, `session_lines.launched_quick`,
 `sessions.folded_through`), adds the v7 finality/order-closure columns and the `ingest_sessions`/`ingest_files`
-tables, rebuilds the shared views and stamps user_version = 7. Values in the columns that stay are never rewritten.
+tables, rebuilds the shared views and stamps the current user_version (8, which also adds `ingest_sessions.parked_settled_generation`). Values in the columns that stay are never rewritten.
 
 The fixture is a ledger as the v6 build left it: v7's own declarations for the tables the two schemas share, the v6
 shapes of the tables v7 breaks, the v6-only `turns_ingest_state` table, and no `ingest_sessions`/`ingest_files`."""
@@ -74,7 +74,7 @@ def _create_v6_db(path: Path) -> dict:
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
     # v7's own declarations for the shared tables, then the v6 shapes of the tables v7 breaks.
-    store._create_v7_schema(db)
+    store._create_schema(db)
     for view in ("usage_totals", "usage_ledger_calls", "call_details", "session_rows", "refusal_details"):
         db.execute(f"DROP VIEW IF EXISTS {view}")
     db.execute("DROP TABLE ingest_sessions")
@@ -194,32 +194,32 @@ def v6_ledger(tmp_path: Path):
     return path, _create_v6_db(path)
 
 
-def test_at_pb05_v7_open_refuses_a_v6_ledger_and_migrate_v7_is_atomic_and_idempotent(v6_ledger, tmp_path,
+def test_at_pb05_v7_open_refuses_a_v6_ledger_and_migrate_v8_is_atomic_and_idempotent(v6_ledger, tmp_path,
                                                                                     monkeypatch):
-    """AT-PB05 & AT-PB06: an existing ledger at another version is refused until `migrate_v7`; that migration is
+    """AT-PB05 & AT-PB06: an existing ledger at another version is refused until `migrate_v8`; that migration is
     atomic (a mid-transaction crash rolls back completely) and idempotent, drops the deprecated columns, adds the
     v7 finality/order-closure columns and the ingest tables, rebuilds the views, and rewrites no kept value."""
     v6_path, snap = v6_ledger
     for opener in (lambda: store.connect(v6_path), lambda: store.connect(v6_path, readonly=True)):
         with pytest.raises(store.UsageSchemaMismatchError) as refused:
             opener()
-        assert "expected user_version=7, found 6" in str(refused.value)
+        assert "expected user_version=8, found 6" in str(refused.value)
 
     # 1. Atomicity: a crash after the breaking drops rolls the whole migration back.
     crash_path = tmp_path / "usage_crash.sqlite"
     shutil.copy2(v6_path, crash_path)
-    real = store._create_v7_schema
+    real = store._create_schema
 
     def boom(db, *args, **kwargs):
-        raise RuntimeError("injected mid-tx crash during migrate_v7")
+        raise RuntimeError("injected mid-tx crash during migrate_v8")
 
     crash = sqlite3.connect(crash_path)
-    monkeypatch.setattr(store, "_create_v7_schema", boom)
+    monkeypatch.setattr(store, "_create_schema", boom)
     with pytest.raises(RuntimeError, match="injected mid-tx crash"):
-        store.migrate_v7(crash)
-    monkeypatch.setattr(store, "_create_v7_schema", real)
+        store.migrate_v8(crash)
+    monkeypatch.setattr(store, "_create_schema", real)
     assert _schema_version(crash) == 6
-    assert "kind" in _columns(crash, "programs"), "aborted migrate_v7 must restore programs.kind"
+    assert "kind" in _columns(crash, "programs"), "aborted migrate_v8 must restore programs.kind"
     assert "program_shape" in _columns(crash, "session_lines")
     assert "ingest_sessions" not in {r[0] for r in crash.execute("SELECT name FROM sqlite_master")}
     assert crash.execute("SELECT count(*) FROM calls").fetchone()[0] == 3
@@ -228,18 +228,18 @@ def test_at_pb05_v7_open_refuses_a_v6_ledger_and_migrate_v7_is_atomic_and_idempo
     # 2. The full migration, then a clean second run.
     db = sqlite3.connect(v6_path)
     db.row_factory = sqlite3.Row
-    first = store.migrate_v7(db)
-    assert (first["version"], first["migrated"]) == (7, True)
-    assert _schema_version(db) == 7
-    assert store.migrate_v7(db) == {"version": 7, "migrated": False}
-    assert _schema_version(db) == 7
+    first = store.migrate_v8(db)
+    assert (first["version"], first["migrated"]) == (8, True)
+    assert _schema_version(db) == 8
+    assert store.migrate_v8(db) == {"version": 8, "migrated": False}
+    assert _schema_version(db) == 8
 
     # 3. The breaking drops are gone and every kept value is untouched.
     dropped = {"programs": ("kind",), "session_lines": ("program_shape", "launched_quick"),
                "sessions": ("folded_through",)}
     for table, gone_columns in dropped.items():
         for gone in gone_columns:
-            assert gone not in _columns(db, table), f"{table}.{gone} must be dropped by migrate_v7"
+            assert gone not in _columns(db, table), f"{table}.{gone} must be dropped by migrate_v8"
     for before in snap["calls"]:
         after = dict(db.execute("SELECT * FROM calls WHERE id=?", (before["id"],)).fetchone())
         for col, val in before.items():
@@ -344,7 +344,7 @@ def test_at_pb05_readonly_connect_is_v7_only_and_never_writes(v6_ledger, tmp_pat
     fresh.parent.mkdir()
     db = store.connect(fresh)
     try:
-        assert _schema_version(db) == 7
+        assert _schema_version(db) == 8
         assert {"ingest_sessions", "ingest_files", "turns", "tool_calls"} <= {
             r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     finally:

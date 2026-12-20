@@ -39,7 +39,7 @@ class Rooms:
 
 def row(**overrides):
     base = {'id': SESSION, 'engine': 'claude', 'generation': 3, 'role': 'Manager',
-            'process': 'gone', 'close_requested_at': None, 'transcript_path': '/tmp/t.jsonl',
+            'process': 'gone', 'close_requested_at': None, 'parked_reason': None, 'transcript_path': '/tmp/t.jsonl',
             'cwd': '/work', 'started_at': 100.0, 'label': 'Manager-Session-9',
             'native_uuid': SESSION[3:]}
     base.update(overrides)

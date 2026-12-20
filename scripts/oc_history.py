@@ -5,7 +5,7 @@ Room alone supplies managed attribution. Native transcript files and OpenCode
 HTTP supply conversation bytes, not ownership or lifecycle. New bodies carry
 no inferred authorship; older V4 bodies and turn rows remain archival-legacy
 material. Post-C7 Antigravity (Neon) transcripts enumerate via Room's ordered
-open_sessions union purges_active, capture reduced History via pure agy_records
+open_sessions union parked_sessions union purges_active, capture reduced History via pure agy_records
 into archive.sqlite3 and history_captures, and purge purge-only via history_trim.
 """
 from __future__ import annotations
@@ -765,14 +765,33 @@ def _upsert_history_capture(
         )
 
 
+# @beacon[
+#   id=opc-history@_neon_inventory_from_room,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=The exact post-C7 Neon capture inventory as a set union (spec [ap:8A9S5O] rev 14): logical-open Room.open_sessions first, then every Room.parked_sessions(engine='antigravity') page (idle and everyday rows, so an everyday-parked Neon row is never invisible before the sweep), then paginated Room.purges_active rowed targets via Room.session; every refused or non-advancing page fails loudly.,
+# ]
 def _neon_inventory_from_room(reading):
-    """Exact post-C7 Neon capture inventory: open_sessions FIRST, then paginated purges_active + PK session."""
+    """Exact post-C7 Neon capture inventory: logical-open, then parked, then purges_active (set union by id)."""
     open_ans = reading.open_sessions(engine='antigravity', live=False)
     if not isinstance(open_ans, dict) or open_ans.get('ok') is not True or not isinstance(open_ans.get('items'), list):
         raise RuntimeError('Room.open_sessions(engine=antigravity) refused: ' + compact(open_ans))
     by_id = {}
     for row in open_ans['items']:
         by_id[row['id']] = row
+    cursor = None
+    while True:
+        page = reading.parked_sessions(engine='antigravity', limit=200, cursor=cursor, live=False)
+        if not isinstance(page, dict) or page.get('ok') is not True or not isinstance(page.get('items'), list):
+            raise RuntimeError('Room.parked_sessions(engine=antigravity) refused: ' + compact(page))
+        for row in page['items']:
+            by_id.setdefault(row['id'], row)
+        if not page['has_more']:
+            break
+        next_cursor = page['next_cursor']
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+            raise RuntimeError('Room.parked_sessions returned has_more without an advancing next_cursor')
+        cursor = next_cursor
     cursor = None
     while True:
         page = reading.purges_active(limit=200, cursor=cursor)

@@ -23,12 +23,12 @@ import usage_db_prices
 import usage_db_store
 
 
-def test_v7_schema_and_migrate_v7_create_meter_builds_and_partial_index(tmp_path: Path):
-    """Fresh connect() and migrate_v7() both create meter_builds and meter_builds_changed at SCHEMA_VERSION == 7."""
+def test_v7_schema_and_migrate_v8_create_meter_builds_and_partial_index(tmp_path: Path):
+    """Fresh connect() and migrate_v8() both create meter_builds and meter_builds_changed at SCHEMA_VERSION == 8."""
     fresh = tmp_path / "fresh.sqlite"
     with usage_db_store.connect(fresh) as db:
-        assert usage_db_store.SCHEMA_VERSION == 7
-        assert usage_db_store.schema_version(db) == 7
+        assert usage_db_store.SCHEMA_VERSION == 8
+        assert usage_db_store.schema_version(db) == 8
         cols = [d[0] for d in db.execute("SELECT * FROM meter_builds LIMIT 0").description]
         assert cols == ["build_id", "gaps_json", "changed", "finished_at"]
         idx = db.execute(
@@ -50,15 +50,15 @@ def test_v7_schema_and_migrate_v7_create_meter_builds_and_partial_index(tmp_path
         )
         assert "meter_builds_changed" in plan
 
-    # migrate_v7 from v6 creates meter_builds & index atomically at version 7.
+    # migrate_v8 from v6 creates meter_builds & index atomically at version 7.
     legacy = tmp_path / "v6.sqlite"
     raw = sqlite3.connect(legacy)
     raw.execute("CREATE TABLE programs (id TEXT PRIMARY KEY, name TEXT, kind TEXT, attribution TEXT)")
     raw.execute("PRAGMA user_version = 6")
     raw.commit()
     raw.close()
-    res = usage_db_store.migrate_v7(legacy)
-    assert res["migrated"] is True and res["version"] == 7
+    res = usage_db_store.migrate_v8(legacy)
+    assert res["migrated"] is True and res["version"] == 8
     with usage_db_store.connect(legacy, readonly=True) as db:
         assert db.execute("SELECT count(*) FROM meter_builds").fetchone()[0] == 0
 

@@ -746,6 +746,12 @@ class ClaimsStore:
                 raise RunNotRunningError(f"run_not_running: {run_id} is in state {row['state']!r}")
         return self.get_run(run_id)
 
+    # @beacon[
+    #   id=memory-claims-store@ClaimsStore.prune_runs,
+    #   slice_labels=opc-memory,opc-trim,
+    #   kind=ast,
+    #   comment=Prunes aged claim-writer runs under U9H-3's end-fact predicate: a timed_out run stays retained_awaiting_drain until finished_at_ms is stamped, its Claude/Neon writer reads process gone, or its OpenCode writer is closed under Room.session_is_closed (the flag or an everyday park; an idle park is still open).,
+    # ]
     def prune_runs(
         self,
         *,
@@ -754,7 +760,11 @@ class ClaimsStore:
         room: Any = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Prune aged mem_claim_runs rows under U9H-3's exact end-fact predicate (zero code default)."""
+        """Prune aged mem_claim_runs rows under U9H-3's exact end-fact predicate (zero code default).
+
+        A timed_out OpenCode run leaves retained_awaiting_drain once Room.session_is_closed holds for its writer."""
+        from engine.room import Room
+
         total = int(self.db.execute("SELECT count(*) FROM mem_claim_runs").fetchone()[0])
         if keep_days is None:
             return {
@@ -804,7 +814,8 @@ class ClaimsStore:
                 engine = sdata.get("engine")
                 if engine in ("claude", "antigravity") and sdata.get("process") == "gone":
                     eligible.append(rid)
-                elif engine == "opencode" and sdata.get("close_requested_at") is not None:
+                elif engine == "opencode" and Room.session_is_closed(sdata):
+                    # Core close semantics: the flag, or an everyday park; an idle-parked writer is still open.
                     eligible.append(rid)
                 else:
                     retained_awaiting_drain.append(rid)
