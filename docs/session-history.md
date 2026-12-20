@@ -43,12 +43,27 @@ oc.sh history export --month YYYY-MM
 oc.sh history status
 oc.sh history prune --dry-run
 oc.sh history purge --key KEY
+oc.sh history purge --key KEY --replan
+oc.sh history purge --batch BATCH --apply
 oc.sh history restore claude:cc-UUID
 oc.sh history restore opencode:ses_ID
 oc.sh history rebuild --from-exports EXPORTS --to NEW_ARCHIVE
+oc.sh history facts --backfill --limit 20
+oc.sh history compact-month YYYY-MM
 ```
 
 Use the exact key the command prints. A session's engine comes from its recorded row; these example keys illustrate names, not a routing algorithm. `archive` and `verify` retain their explicit selectors and dry-run forms. A failed source or malformed existing backup is reported by name, not interpreted as an empty archive. A complete-line source boundary is not guessed from file age.
+
+These are command shapes; replace the key, batch and month placeholders with
+actual operands. `facts` requires `--backfill`; `--limit` is optional.
+`compact-month` requires a positional month or `--month MONTH`, with `YYYY-MM`
+or `unknown` as the supported month shape. Facts backfill fills missing
+optional facts and publishes period images; month compaction drops cached
+reduced bodies only after its existing export and purged-owner checks.
+They are archive-writing operations, not capture or native restore.
+For purge, `--replan` requires `--key KEY`, and `--batch BATCH` requires `--apply`.
+These conditional operands are not a new required flag for ordinary `capture`
+or `status`; the existing no-apply one-key purge form is a preview.
 
 The 15-minute `oc-history-capture.timer` and daily `oc-history-sweep.timer` run independently of the App. Capture keeps changed conversation content; sweep runs the owned capture/export/purge work. Each watched run has its own systemd deadline and stop report. The combined installer (`scripts/history_capture_units.py`) handles capture, sweep, daily archive and census timer pairs, validating their declared managers and paths against `config/field_ownership.toml` via `oc_tripwire.check_timer_registry_for_enable`. Installation and enabling are the authorized operator's act, not a side effect of reading History.
 

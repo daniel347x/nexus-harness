@@ -8,6 +8,29 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "docs" / "REFERENCE.md"
 
 
+def test_history_guide_names_explicit_facts_and_month_operands():
+    text = " ".join((ROOT / "docs" / "session-history.md").read_text(encoding="utf-8").split())
+    assert "oc.sh history facts --backfill --limit 20" in text
+    for required in (
+        "oc.sh history compact-month YYYY-MM",
+        "`facts` requires `--backfill`", "`--limit` is optional",
+        "positional month or `--month MONTH`", "`YYYY-MM` or `unknown`",
+        "not capture or native restore",
+    ):
+        assert required in text
+
+
+def test_history_guide_names_purge_replan_and_batch_operands():
+    text = " ".join((ROOT / "docs" / "session-history.md").read_text(encoding="utf-8").split())
+    assert "oc.sh history purge --batch BATCH --apply" in text
+    for required in (
+        "oc.sh history purge --key KEY --replan",
+        "`--replan` requires `--key KEY`", "`--batch BATCH` requires `--apply`",
+        "not a new required flag for ordinary `capture` or `status`",
+    ):
+        assert required in text
+
+
 def test_history_guide_distinguishes_capture_exit_state_from_complete_coverage():
     text = " ".join((ROOT / "docs" / "session-history.md").read_text(encoding="utf-8").split())
     capture = text.split("The 15-minute `oc-history-capture.timer`", 1)[1].split(
