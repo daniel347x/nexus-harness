@@ -1244,6 +1244,7 @@ def test_recent_reference_names_projected_labels_and_actual_group_boundaries():
         "complete ownership-aware visualization remains required",
     ):
         assert current in text
+    assert "Recorded Manager conversations are excluded before selecting N." not in text
 
 
 def test_full_reference_does_not_promise_a_parked_base_filter():

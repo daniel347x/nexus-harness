@@ -1063,7 +1063,8 @@ down; an unreadable active list is the
 explicit error envelope with exit 2. No model call.
 `oc.sh view --recent [N]` (or `--r [N]`, default 15) declares selection by latest recorded activity,
 not creation. Sessions with one recorded program group together; programless sessions remain separate entries.
-Recorded Manager conversations are excluded before selecting N. Explicit title/SID selectors are separate
+Only standalone entries whose recorded role is Manager are excluded before selecting N; a Manager row inside
+a recorded program is not separately filtered. Explicit title/SID selectors are separate
 inputs. Grouping uses Room links, not the authored root-note registry, title-derived program ownership or an
 automatic small-root Workflowy verification pass. The current named/recent selector has an unresolved source
 seam: `run_selected` reads `window.failed`, while the returned `Window` supplies `status_ok` and no `failed`
