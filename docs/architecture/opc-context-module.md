@@ -10,34 +10,54 @@ composes the verdict; one formatter labels the sizes and the crossed line.
 
 ```mermaid
 flowchart TB
-  subgraph FACTS["Recorded facts, unchanged writers"]
+  subgraph FACTS["Recorded facts, unchanged writers, and the separate OpenCode live measurement"]
     WRITE["sessions.record_output<br/>host-supplied size only"]
     BIRTH["F1 birth stamp<br/>context_target at start only"]
     DB[("sessions.context_window = engine size<br/>context_target = birth stamp")]
+    OC["Room.opencode_live_context<br/>completed assistant usage and executed model<br/>window from the exact session's current Location<br/>no stored context copy"]
+    ROOM["Room.session<br/>recorded columns; live_context on OpenCode live reads<br/>stored OpenCode context_window remains NULL"]
     WRITE --> DB
-    BIRTH --> DB
+    BIRTH --> DB --> ROOM
+    OC --> ROOM
   end
-  subgraph POLICY["One profile file, one G7 lookup"]
+  subgraph POLICY["One profile file: one G7 lookup, separate helper and plugin loaders"]
     JSON["context_profiles.json context-profiles/1<br/>Neon window 500000 · refuse null<br/>handoff 0.9 · land_by 0.95 · conductor 0.9<br/>other rows: refuse = today's land_by"]
     STRICT["load_strict_context_profile<br/>exact ids, once per evaluation"]
+    TSLOAD["companion-schema.loadContextProfiles -> loadSchema<br/>bound-root cached JSON and row validation<br/>refuse absent, null or in (0, 1]"]
+    MIRROR["context-status.ts CONTEXT_PROFILES<br/>module-load projection, not another policy file<br/>drops fallback rows; no window or refuse field"]
+    RESOLVE["resolveProfile<br/>strip variant; exact full id, then bare id<br/>no regex or fallback row"]
+    COMMON["oc_common.context_profiles -> context_profile<br/>read file each call; validates refuse<br/>exact ids then regex/fallback<br/>profile_target has its own role and default rules<br/>not the G7 or plugin policy path"]
     JSON --> STRICT
+    JSON --> TSLOAD --> MIRROR --> RESOLVE
+    JSON --> COMMON
   end
   subgraph G7["One verdict"]
     EV["evaluate_context_guard<br/>OpenCode: live_context.window, no cap<br/>else min(recorded, profile_window)<br/>reading returns profile_window and profile_name<br/>refuse null: warn only, every role<br/>refuse number: today's role composition"]
     ASK["context_guard and enforce_context_guard<br/>obey state; no second land_by refusal"]
+    ROOM --> EV
     STRICT --> EV --> ASK
-    DB --> EV
   end
   subgraph TOOLS["Model-visible tool, not a second lookup"]
+    BOUND["agy_context_mcp.handle or claude_context_mcp.handle<br/>shared handle_message -> tool_result -> bound_call<br/>I-3 check_caller and Room.session(live=False)<br/>one read-only snapshot: recorded facts plus context_target<br/>no host socket"]
     FMT["format_context_status<br/>calls evaluate_context_guard once<br/>reads the one reading; no profile call"]
     RAW["tool_result JSON<br/>context_window stays recorded<br/>state stays measurement ok/not_known<br/>adds supported window, guard_state,<br/>handoff, land_by, crossed_line, text"]
-    EV --> FMT --> RAW
+    ROOM --> BOUND --> RAW
+    EV --> FMT -->|"tool_result calls it once"| RAW
   end
   subgraph DISPLAYS["Same formatter, no planning_reference"]
-    DISP["oc_agy · oc_room stored line<br/>session_context window_tokens = effective_window<br/>both chips"]
-    FMT --> DISP
+    CLI["oc_agy.info · oc_room stored line on non-OpenCode rows<br/>the one format_context_status sentence<br/>oc_room still prints live_context separately"]
+    META["manager-v2.reader.session_context -> session_meta<br/>one format_context_status call<br/>window_tokens = effective_window<br/>recorded_window_tokens = recorded engine size"]
+    DESKTOP["v2-conversation-core.js paintContext<br/>divides by window_tokens<br/>title labels a distinct recorded engine size"]
+    PHONE["transcription-pane/static/m.js<br/>meters divide by window_tokens<br/>chip titles label a distinct recorded engine size"]
+    ROOM --> CLI & META
+    FMT --> CLI & META
+    META --> DESKTOP & PHONE
   end
-  PLUGIN["context-status.ts stays advisory<br/>live or recorded window, never profile.window<br/>not a refusal and not this formatter"]
+  subgraph ADVISORY["OpenCode advisory plugin, outside the refusal path"]
+    PLUGIN["OpenCode ContextStatusPlugin / setupContextStatus<br/>one oc.sh room session SID --json door<br/>live window on OpenCode, recorded window otherwise<br/>optional window_override; never profile.window<br/>target: threshold argument > context_target > role profile target<br/>LAND / HANDOFF advice, not a refusal and not this formatter"]
+    ROOM --> PLUGIN
+    RESOLVE --> PLUGIN
+  end
 ```
 
 ## G7 role composition

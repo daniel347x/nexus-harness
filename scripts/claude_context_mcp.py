@@ -187,7 +187,7 @@ def tool_definitions():
 #   comment=Build model-visible JSON through one format_context_status call after bound_call: add supported window, guard_state, handoff, land_by, crossed_line and text without overwriting recorded context_window or measurement state. Crossed warnings are advice; refusals name the refusal line. Preserve Room and I-3 errors.,
 # ]
 def tool_result(params, bound_env, *, room=None):
-    """Return matching recorded-only JSON or an MCP error; add no context policy evaluation."""
+    """Return bound_call's JSON plus one format_context_status projection, or an MCP error; recorded state kept."""
     if not isinstance(params, dict):
         return None, (-32602, 'tools/call params must be an object')
     unexpected = sorted(key for key in params if key not in _CALL_KEYS)
