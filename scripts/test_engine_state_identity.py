@@ -91,7 +91,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
     #    + K1's 4 Unit 9 system jobs (oc-census, oc-export, oc-vitals, oc-wfsize).
     raw_prod = tomllib.load(DEFAULT_OWNERSHIP_CONFIG.open("rb"))
     expected_actors = {
-        "oc-boom": ("job", ["own_failure", "notice"]),
+        "oc-boom": ("job", ["own_failure", "notice", "scheduled_start", "close"]),
         "oc-allocator-loop": ("job", ["own_failure"]),
         "oc-memory-cap-watch": ("job", ["own_failure", "notice"]),
         "oc-tripwire": ("job", ["own_failure", "notice", "interrupt_all"]),

@@ -819,7 +819,7 @@ def test_field_rows_name_each_column_once():
     # + K1's 4 Unit 9 system jobs (oc-census, oc-export, oc-vitals, oc-wfsize)
     # (41 landed actors; oc-tripwire carries interrupt_all).
     expected_actors = {
-        "oc-boom.service": ("job:oc-boom", ["own_failure", "notice"]),
+        "oc-boom.service": ("job:oc-boom", ["own_failure", "notice", "scheduled_start", "close"]),
         "oc-allocator-loop.service": ("job:oc-allocator-loop", ["own_failure"]),
         "oc-memory-cap-watch.service": ("job:oc-memory-cap-watch", ["own_failure", "notice"]),
         "oc-tripwire.service": ("job:oc-tripwire", ["own_failure", "notice", "interrupt_all"]),
@@ -875,6 +875,7 @@ def test_field_rows_name_each_column_once():
     assert len(loaded_actors) == 42
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
+        "oc-boom.service",
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",
         "oc-standing-recover.service", "oc-manager-app.service",
     }
