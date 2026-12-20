@@ -44,7 +44,7 @@ oc.sh history status
 oc.sh history prune --dry-run
 oc.sh history purge --key KEY
 oc.sh history purge --key KEY --replan
-oc.sh history purge --batch BATCH --apply
+oc.sh history purge --batch BATCH_FILE --apply
 oc.sh history restore claude:cc-UUID
 oc.sh history restore opencode:ses_ID
 oc.sh history rebuild --from-exports EXPORTS --to NEW_ARCHIVE
@@ -54,14 +54,16 @@ oc.sh history compact-month YYYY-MM
 
 Use the exact key the command prints. A session's engine comes from its recorded row; these example keys illustrate names, not a routing algorithm. `archive` and `verify` retain their explicit selectors and dry-run forms. A failed source or malformed existing backup is reported by name, not interpreted as an empty archive. A complete-line source boundary is not guessed from file age.
 
-These are command shapes; replace the key, batch and month placeholders with
+These are command shapes; replace the key, file and month placeholders with
 actual operands. `facts` requires `--backfill`; `--limit` is optional.
 `compact-month` requires a positional month or `--month MONTH`, with `YYYY-MM`
 or `unknown` as the supported month shape. Facts backfill fills missing
 optional facts and publishes period images; month compaction drops cached
 reduced bodies only after its existing export and purged-owner checks.
 They are archive-writing operations, not capture or native restore.
-For purge, `--replan` requires `--key KEY`, and `--batch BATCH` requires `--apply`.
+For purge, `--replan` requires `--key KEY`, and `--batch BATCH_FILE` requires
+`--apply`. The batch operand is a UTF-8 file of targets, not a batch id; empty
+lines and lines beginning with `#` are skipped.
 These conditional operands are not a new required flag for ordinary `capture`
 or `status`; the existing no-apply one-key purge form is a preview.
 

@@ -22,10 +22,11 @@ def test_history_guide_names_explicit_facts_and_month_operands():
 
 def test_history_guide_names_purge_replan_and_batch_operands():
     text = " ".join((ROOT / "docs" / "session-history.md").read_text(encoding="utf-8").split())
-    assert "oc.sh history purge --batch BATCH --apply" in text
+    assert "oc.sh history purge --batch BATCH_FILE --apply" in text
     for required in (
         "oc.sh history purge --key KEY --replan",
-        "`--replan` requires `--key KEY`", "`--batch BATCH` requires `--apply`",
+        "`--replan` requires `--key KEY`", "`--batch BATCH_FILE` requires `--apply`",
+        "UTF-8 file of targets, not a batch id",
         "not a new required flag for ordinary `capture` or `status`",
     ):
         assert required in text
