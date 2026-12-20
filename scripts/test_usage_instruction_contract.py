@@ -284,3 +284,30 @@ def test_usage_guide_names_migration_as_an_explicit_activation_step():
     assert "coordinated activation" in paragraph
     assert "do not silently migrate" in paragraph
     assert "`--db PATH`" in paragraph and "optional" in paragraph
+
+
+def test_usage_guide_build_window_is_not_a_retention_cutoff():
+    guide = (ROOT / "docs/usage-db.md").read_text()
+    paragraph = guide.split("`--since` accepts", 1)[1].split("\n\n", 1)[0]
+    assert "not a retention cutoff" in paragraph
+    assert "`retire_tap_files`" in paragraph
+    assert "`usage_db_horizon.run_daily`" in paragraph
+    assert "after commit" in paragraph
+    assert "A narrow build does not delete older records" not in paragraph
+
+
+def test_usage_diagram_distinguishes_explicit_sql_from_readers():
+    guide = (ROOT / "docs/architecture/opc-usage-store.md").read_text()
+    consumers = guide.split('READ["', 1)[1].split('"]', 1)[0]
+    assert "query may write" in consumers
+    assert "Read-only consumers" not in consumers
+    assert "report | pace (display-only) | speed | rates | query" in consumers
+
+
+def test_usage_guide_query_names_the_supplied_sql_commit():
+    guide = (ROOT / "docs/usage-db.md").read_text()
+    paragraph = guide.split("`calls`, `turns`, `tool_calls`", 1)[1].split("\n\n", 1)[0]
+    assert "commits the supplied SQL" in paragraph
+    assert "can write the ledger" in paragraph
+    assert "not a SELECT-only reader" in paragraph
+    assert "not permission to read the managed store directly" in paragraph

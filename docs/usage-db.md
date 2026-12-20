@@ -28,7 +28,7 @@ Reports retain program, role, provider, account, model and thinking-level select
 
 The declared ledger schema is `user_version` 8. At coordinated activation, `oc.sh usage_db migrate [--db PATH]` runs the explicit one-shot `usage_db_store.migrate_v8`; `--db PATH` is optional and selects that ledger instead of the default. Normal opens check the declared version and do not silently migrate an existing mismatched ledger.
 
-`--since` accepts a duration or a zoned timestamp, with exclusive `--until`. A narrow build does not delete older records. Counts and coverage remain visible when a price, account or clock is unknown; unknown is SQL NULL, not zero.
+`--since` accepts a duration or a zoned timestamp, with exclusive `--until`. It is not a retention cutoff: after commit, builds call `retire_tap_files` for fully consumed closed-day tap files and `usage_db_horizon.run_daily` for the due daily detail fold and reading / meter-build retention. Counts and coverage remain visible when a price, account or clock is unknown; unknown is SQL NULL, not zero.
 
 ## What a build reads
 
@@ -71,7 +71,7 @@ The report's existing rate and calibration views remain analytical summaries of 
 
 ## Querying and retention
 
-`calls`, `turns`, `tool_calls`, `quota_readings`, `prices`, `refusals` and the detail views remain queryable. `usage_db query --file F` reads this independent ledger; it is not permission to read the managed store directly. Build receipts name source failures and their unchanged marks.
+`calls`, `turns`, `tool_calls`, `quota_readings`, `prices`, `refusals` and the detail views remain queryable. `usage_db query --file F` executes and commits the supplied SQL against this independent ledger: it can write the ledger and is not a SELECT-only reader. It is not permission to read the managed store directly. Build receipts name source failures and their unchanged marks.
 
 `usage_db_horizon.run_daily` folds final, order-closed detail older than 30 days into daily totals, one transaction per session, and thins quota history older than 45 days to six-hour cells. Totals remain. The engine's read position and the OpenCode fold anchor prevent re-admitting folded history; no per-row identity archive is kept beside it.
 
