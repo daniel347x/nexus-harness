@@ -2699,17 +2699,24 @@ expiry) when no expiry is recorded and `signed_in_at` is older than `claude_sign
 
 **💾 The backup box.** On desktop, a compact one-line amber **💾 Backup needs attention ▾** item appears
 in the title bar to the right of the pane toggles—taking no vertical space and never pushing the panes
-down—when `oc.sh backup status` has been red, or History's 15-minute capture failed or stale, for five
-minutes without a break; clicking it expands the full amber **WSL backup needs attention** details
+down—for reported backup problems and History's failed/stale capture. Each problem with an
+owner-recorded onset appears when that timestamp is five minutes old; this is stateless, not a
+browser-held continuous-red timer. A problem with no readable onset appears at once. A failed
+HTTP/network/JSON or owner status read shows its own status-read error immediately, not a backup verdict.
+History's `never` state, `degraded` and an unaccounted count alone stay quiet.
+Clicking the item expands the full amber **WSL backup needs attention** details
 (the problem lines, "and N more", and `oc.sh backup status`) in a fixed overlay over the panes, and
 clicking again, clicking away or pressing Escape closes it. On the phone (`/m`), it joins the one-line
 **⚠️ N warnings ▾** strip under the header, even when it is the only warning. Tap for the original
 cards in a scrollable overlay over the panes; tap again, tap outside or press Escape to close. Either way it
-reports no good run since a time, an alarm latched (check the sources, then `oc.sh backup ack`), a verify
-that failed or is overdue, or a Library copy missing, names the one command `oc.sh backup status`, and
-goes at the first good reading. A failed or late reading shows nothing; the Windows watchdog covers WSL
-itself being down (`docs/backup.md`). The page reads `GET /api/backup/status` once a minute
-(`backup_status.py`: the two `oc.sh` children, bounded to 60 s, a good reading reused 45 s); code:
+names the owner's structured failed-run, unit, alarm, verify, Library, repository-miss or passed-deadline
+facts and the one command `oc.sh backup status`. A passed deadline says no renewal was recorded,
+not that no good copy exists; `last_good_at` remains display-only. A later reading without a
+problem hides it. For a latched alarm, check the sources before `oc.sh backup ack DOMAIN`.
+The Windows watchdog separately covers WSL being down (`docs/backup.md`).
+The page reads `GET /api/backup/status` once a minute while the page is visible and reads again
+on a visibility change. `backup_status.py` reads `oc.sh backup status --json` and
+`oc.sh history status` synchronously per request, with no cache, reuse or child cutoff; code:
 `static/backup-warning.js`; checks: `node --test transcription-pane/tests/backup-warning.test.cjs`,
 browser `--suite backup-warning`, `tests/test_backup_status.py`.
 

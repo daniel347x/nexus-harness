@@ -42,3 +42,24 @@ def test_verify_unit_comments_describe_the_existing_whole_service_deadline():
     assert "verify_lock_wait_seconds" not in text
     assert "whole service" in text
     assert "TimeoutStartSec=7200" in text
+
+
+def test_backup_box_guide_names_recorded_onsets_and_immediate_read_errors():
+    text = (ROOT / "transcription-pane/README.md").read_text(encoding="utf-8")
+    section = text.split("**💾 The backup box.**", 1)[1].split("**🧬", 1)[0]
+    assert "owner-recorded onset" in section
+    assert "status-read error immediately" in section
+    assert "History's failed/stale capture" in section
+    assert "without a break" not in section
+    assert "no renewal was recorded" in section
+    assert "oc.sh backup ack DOMAIN" in section
+
+
+def test_backup_box_guide_names_synchronous_uncached_owner_reads():
+    text = (ROOT / "transcription-pane/README.md").read_text(encoding="utf-8")
+    section = text.split("**💾 The backup box.**", 1)[1].split("**🧬", 1)[0]
+    assert "no cache, reuse or child cutoff" in section
+    assert "synchronously" in section
+    assert "while the page is visible" in section
+    assert "visibility change" in section
+    assert "reused 45 s" not in section
