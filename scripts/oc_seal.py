@@ -174,7 +174,7 @@ def unexpected(error: Exception, reply: Reply) -> Refusal:
 
 
 # @beacon[
-#   id=oc_seal@SealClient,
+#   id=oc_seal@_seal_client_class,
 #   slice_labels=opc-basic,
 #   kind=ast,
 #   comment=Lazy PEP 562 builder for SealClient(WorkflowyHTTP) on a fresh HTTP connection per request with zero resends; preserves the public SealClient export without importing oc_common at module load.,
@@ -532,7 +532,7 @@ def compose_seal(
 #   id=oc_seal@finish,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Post-commit seal executor: step 1 calls stop_session_engine for non-caller pairs and lets EngineStopFailed propagate, so the one-way account capture, board strip and star clear, and the caller's own stop, do not run. A re-run refuses already_sealed and does not call finish.,
+#   comment=Single post-commit seal executor: stop every non-caller pair, keep failed stop and session-read receipts as warnings without skipping one-way account capture or requested board strip and star clear, then attempt the caller's stop last with the same receipt rule. The committed seal stands; already_sealed refuses before finish and is not a re-entry.,
 # ]
 async def finish(
     answer: Mapping[str, Any],
@@ -553,16 +553,26 @@ async def finish(
     out_meta: dict[str, Any] | None = None,
     landed_writes: list[str] | None = None,
 ) -> list[str]:
-    """Post-commit seal sequence. Step 1's EngineStopFailed currently propagates, so the one-way writes and the caller's own stop do not run."""
+    """Finish this fresh seal: failed stop receipts warn, one-way writes run, and caller stop is last; no replay."""
     prog_id, core = _parse_program(program)
     closed_pairs = list(answer["closed"])
     others = [(sid, gen) for sid, gen in closed_pairs if sid != caller]
     own = [(sid, gen) for sid, gen in closed_pairs if sid == caller]
     warnings: list[str] = []
 
+    def _stop_pair(sid: str, gen: int | None) -> None:
+        try:
+            stop_session_engine(store, sid, gen, engine_stop=engine_stop, room=room)
+        except (RuntimeError, StoreError, OSError) as err:
+            warnings.append(
+                f"engine stop failed for {sid}: status={getattr(err, 'status', None)!r}, "
+                f"code={getattr(err, 'code', None)!r}, pids={getattr(err, 'pids', None)!r}, "
+                f"detail={getattr(err, 'detail', str(err))!r}; committed seal stands"
+            )
+
     # Step (1): I-8 engine stop for every closed cohort member except caller.
     for sid, gen in others:
-        stop_session_engine(store, sid, gen, engine_stop=engine_stop, room=room)
+        _stop_pair(sid, gen)
 
     # Step (2): one-way writes; operational failures become named warnings and never roll back the seal.
     active_room = room if room is not None else (Room.over(store) if store is not None else None)
@@ -659,7 +669,7 @@ async def finish(
 
     # Step (3): caller's own engine stop LAST (ends caller's own turn when caller is in the cohort).
     for sid, gen in own:
-        stop_session_engine(store, sid, gen, engine_stop=engine_stop, room=room)
+        _stop_pair(sid, gen)
 
     return warnings
 

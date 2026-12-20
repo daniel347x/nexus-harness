@@ -60,10 +60,10 @@ def _environ_matches_generation(raw: bytes, session_bytes: bytes, gen_bytes: byt
 
 
 # @beacon[
-#   id=opc@census.by_binding,
+#   id=opc@by_binding,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Own-UID /proc scan for exact CC_CONTEXT_EXECUTION_ID and CC_CONTEXT_GENERATION; every unreadable own-UID environ or stat is unknown_proc_entries with no start-time floor, no cgroup exclusion and no swallow.,
+#   comment=Own-UID /proc scan for the exact CC_CONTEXT_EXECUTION_ID and CC_CONTEXT_GENERATION pair; parsed start_ticks strictly older than the passed same-boot integer pid_start are not candidates or unknown entries, before any environ read. No cgroup test; unreadable remaining stat or environ stays unknown_proc_entries.,
 # ]
 def by_binding(
     session_id: str,
@@ -72,19 +72,29 @@ def by_binding(
     proc: Path = PROC,
     host_uid: int | None = None,
     exclude_pids: Collection[int] = (),
+    pid_start: int | None = None,
+    boot_id: str | None = None,
+    boot_id_path: Path = BOOT_ID_PATH,
 ) -> dict:
     """Discover own-UID live processes matching exact ``CC_CONTEXT_EXECUTION_ID`` + ``CC_CONTEXT_GENERATION``.
 
     Returns ``{"processes": [{"pid": int, "pid_start": int}, ...], "unknown_proc_entries": [...]}``.
     Vanished entries (``FileNotFoundError`` / ``ProcessLookupError``) are skipped; every other
-    ``OSError`` or unparseable ``stat`` on an own-UID entry is recorded in ``unknown_proc_entries``.
-    There is no start-time floor and no cgroup exclusion.
+    ``OSError`` or unparseable ``stat`` on a remaining own-UID candidate is recorded in ``unknown_proc_entries``.
+    A parsed start_ticks strictly below an integer ``pid_start`` on the current kernel boot excludes
+    that process before reading environ. Missing or unusable floors exclude nothing. No cgroup test.
     """
     if not isinstance(session_id, str) or not session_id:
         raise ValueError("session_id must be a non-empty string")
     if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
         raise ValueError("generation must be a positive integer")
 
+    floor = (
+        pid_start
+        if isinstance(pid_start, int) and not isinstance(pid_start, bool)
+        and isinstance(boot_id, str) and boot_id == _read_boot_id(Path(boot_id_path))
+        else None
+    )
     uid = os.getuid() if host_uid is None else int(host_uid)
     excluded = {os.getpid()}
     for candidate in exclude_pids:
@@ -135,6 +145,8 @@ def by_binding(
         state, start_ticks = parsed
         if state in ("Z", "X"):
             continue
+        if floor is not None and start_ticks < floor:
+            continue
 
         try:
             raw_env = (entry / "environ").read_bytes()
@@ -166,7 +178,7 @@ def by_binding(
 
 
 # @beacon[
-#   id=opc@census.reap_defunct,
+#   id=opc@reap_defunct,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Immediately reap this host's exited zombie children (state == 'Z', ppid == host_pid) via os.waitpid(pid, os.WNOHANG) with zero age timer and zero /proc.iterdir() swallows.,
