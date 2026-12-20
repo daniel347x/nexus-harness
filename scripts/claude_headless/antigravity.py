@@ -991,7 +991,7 @@ def wait_job_removed(
 #   id=opc-neon-host@spawn_in_transient_scope,
 #   slice_labels=opc-neon-host,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Spawn one Neon child gated before exec in a transient scope under static engine-room.slice: pre-subscribe to unprivileged system D-Bus JobRemoved before busctl StartTransientUnit (zero --timeout, zero polling, zero busctl monitor), wait via FIFO-ordered subscriber, fail closed on non-done or unattested /proc/<pid>/cgroup (killing and reaping the child with before_process_ran=True strictly when use_exec_gate=True fails before releasing the gate).,
+#   comment=Gate one Neon child before native exec, subscribe to system D-Bus JobRemoved before privileged StartTransientUnit under engine-room.slice, require the returned job to finish done and attest /proc/<pid>/cgroup before releasing the gate. Return child and attested run_scope for record_process; no polling or busctl timeout. Failed starts kill and reap any child; before_process_ran distinguishes failures proved before native exec.,
 # ]
 def spawn_in_transient_scope(
     argv: list[str],
@@ -3134,7 +3134,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.close,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=I-8 Neon permanent-close actuator delegating strictly to close_task.stop_generation(reason='close') with verified pidfd and cgroup.kill (zero card or decider reads).,
+    #   comment=Stop the recorded Neon generation through close_task.stop_generation(reason='close'): fill missing generation/witness/scope from the core row, mark the matching resident stream closing, then delegate verified pidfd and direct cgroup.kill effects. No close-intent, park or drained_generation write, and no card or decider read.,
     # ]
     async def close(
         self,

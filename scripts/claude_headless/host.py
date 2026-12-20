@@ -3522,10 +3522,10 @@ class Host:
     #   id=opc@Host.drain_and_exit,
     #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
     #   kind=ast,
-    #   comment=Wait without time bound for every started Claude and Neon stdin frame to enter its kernel pipe (or its peer to exit) and for every running Neon hook thread, active hook handoff, and conflict stop to finish, close the listener, and record mark_drained on the operation that is stopping this host (stopping_operation_for; its own start operation only as a fallback) naming strictly non-closing live streams whose framing this host knew.,
+    #   comment=Warm-host handoff, not generation stop: await started Claude/Neon stdin frames and Neon hook threads, handoffs and conflict stops without deadline, close the listener, then mark_drained on stopping_operation_for's whole-witness match (own start operation only as fallback). Record only known non-closing live input streams, leave native children running and exit the host main; do not write session drained_generation.,
     # ]
     async def drain_and_exit(self, *, exit_process: bool = True) -> dict[str, Any]:
-        """Finish every started frame and Neon hook thread with NO time bound, then call mark_drained."""
+        """Drain frames and Neon hook work without deadline, record warm input permission, then exit only the host."""
         def owners() -> list[Any]:
             return [*self.sessions.values(), *self.antigravity.sessions.values()]
 
