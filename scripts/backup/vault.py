@@ -615,10 +615,13 @@ def refuse_in_syncback_window(now: datetime | None = None) -> None:
 def run_lock(cat: Catalog, wait: bool, tier: str) -> Iterator[dict[str, Any]]:
     """Single-flight run.lock on the Linux state_dir via exact kernel flock (no polling, no sleep).
 
-    When `wait` is False (`15m`, `library --catch-up`): one non-blocking `LOCK_EX | LOCK_NB`
+    When `wait` is False (the `15m` tier or the Library step requested by
+    `run --tier 1h --library-catch-up`): one non-blocking `LOCK_EX | LOCK_NB`
     attempt yields `{busy: True, holder: ...}` immediately on `BlockingIOError`.
-    When `wait` is True (`1h`, `6h`, `daily`, standalone `library`, `verify`, `prune`, `ack`):
-    one blocking `LOCK_EX` bounded solely by the containing unit's systemd `TimeoutStartSec=`.
+    The hourly tier releases its own blocking lock before that Library step.
+    When `wait` is True (`1h`, `6h`, `daily`, standalone `library`, `verify`, `prune --apply`, `ack`):
+    one blocking `LOCK_EX` has no internal wait deadline. When launched by systemd,
+    `TimeoutStartSec=` bounds the whole service; a manual CLI has no containing unit deadline.
     """
     cat.state_dir.mkdir(parents=True, exist_ok=True)
     path = cat.state_dir / "run.lock"

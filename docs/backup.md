@@ -42,6 +42,8 @@ The catalog, not this overview, names every current member. Group C's one `asset
 
 The six system timer pairs keep their schedules: `wsl-backup-15m` at :00/:15/:30/:45; `wsl-backup-1h` at :05 with Library catch-up; `wsl-backup-6h` at 00/06/12/18:20; daily at 05:15; Library at 05:35; weekly verify on Sunday at 09:30. Each watched run has its literal systemd deadline and stop report. The one timer registry classifies backups as `pause`; their services have no tripwire pre-run dependency.
 
+Lock admission is separate from those schedules. The `15m` tier makes one non-blocking `run.lock` attempt and skips a busy holder. `oc.sh backup run --tier 1h --library-catch-up` first runs the hourly tier with its blocking lock, releases the tier lock, then makes a non-blocking Library lock attempt if catch-up is due. Standalone `oc.sh backup library` waits for the lock. Kernel `flock` has no internal wait deadline or polling loop here: a systemd `TimeoutStartSec=` bounds the whole service, while a manual CLI has no containing unit deadline.
+
 SQLite groups use the online backup API and `quick_check`, never a raw live database/WAL copy. Incidental SQLite in tree groups is staged privately when hot-journal recovery is needed; source bytes are not changed. Git capture produces self-contained object packs plus the recorded overlays. Symlinks are stored, not followed.
 
 ## Copies, retention and verification
