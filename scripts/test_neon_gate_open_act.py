@@ -153,6 +153,41 @@ def test_ambiguous_login_names_both_rows(store, facts):
     assert error.details["row_ids"] == ["neon:work", "neon:duplicate"]
 
 
+def test_real_registry_and_native_login_are_fresh_per_press(store, tmp_path, monkeypatch):
+    """The real status adapter and native file reader feed the real writer and label."""
+    from claude_headless import antigravity, census
+
+    registry = tmp_path / "subscriptions.json"
+    registry.write_text(json.dumps({"schemaVersion": 1, "accounts": [
+        {"provider": "neon", "label": "work",
+         "credentials": [{"kind": "local", "id": "dan@example.test"}]},
+    ]}), encoding="utf-8")
+    login_path = tmp_path / "native-login.json"
+    login_path.write_text(json.dumps({"id_token_email": "dan@example.test"}), encoding="utf-8")
+    monkeypatch.setattr(census, "NEON_LOGIN_PATH", login_path)
+    monkeypatch.setattr(subscriptions, "registry_path", lambda path=None: registry)
+    monkeypatch.setattr(identity, "attested_unit", lambda **kw: ("app", "oc-manager-app"))
+    real_status = subscriptions.status
+    contexts = []
+
+    def status(*, ctx):
+        contexts.append(ctx)
+        assert store._tx is None
+        return real_status(ctx=ctx)
+
+    monkeypatch.setattr(subscriptions, "status", status)
+    assert press(store)["set_by"] == "app:oc-manager-app"
+    text = oc_neon_switch._format_check({"ok": True})
+    assert f"account: neon:work ({antigravity.login_account()['identity']})" in text
+    assert len(contexts) == 2 and contexts[0] is not contexts[1]
+    login_path.write_text(json.dumps({"id_token_email": "other@example.test"}), encoding="utf-8")
+    refuses(store, "login_not_enrolled", expected_version=8)
+    assert len(contexts) == 3 and contexts[2] is not contexts[0]
+    login_path.unlink()
+    error = refuses(store, "login_not_known", expected_version=8)
+    assert error.details["reason"]
+
+
 def seed_neon(store, *, parked_reason=None, close_requested_at=None):
     with store.write("state") as tx:
         tx.execute(
@@ -192,6 +227,13 @@ def test_session_read_failure_is_not_empty(store, facts, monkeypatch):
     monkeypatch.setattr(Room, "open_sessions", lambda *a, **kw: {
         "ok": False, "code": "unknown_coverage", "message": "fixture coverage missing"})
     refuses(store, "unknown_coverage")
+
+
+def test_missing_process_field_is_not_gone(store, facts, monkeypatch):
+    monkeypatch.setattr(Room, "open_sessions", lambda *a, **kw: {
+        "ok": True, "items": [{"id": "agy-missing-process"}]})
+    error = refuses(store, "neon_session_live")
+    assert error.details == {"sessions": [{"id": "agy-missing-process", "process": None}]}
 
 
 def test_session_fact_uses_writer_transaction_after_login(store, facts, monkeypatch):
@@ -372,6 +414,16 @@ def test_format_check_uses_fresh_status_not_structure_label(facts, kind):
     assert len(facts.contexts) == 1
 
 
+@pytest.mark.parametrize("structure_ok", [True, False])
+def test_missing_label_does_not_change_check_exit_code(facts, monkeypatch, capsys, structure_ok):
+    from claude_headless import antigravity
+
+    facts.rows = []
+    monkeypatch.setattr(antigravity, "check_login_structure", lambda **kw: {"ok": structure_ok})
+    assert oc_neon_switch.main(["check"], env={}) == (0 if structure_ok else 1)
+    assert "account: not known (login_not_enrolled)" in capsys.readouterr().out
+
+
 def test_no_private_label_or_second_production_writer():
     assert "neon:unknown" not in (REPO / "scripts/oc_neon_switch.py").read_text()
     import ast
@@ -425,6 +477,43 @@ def test_http_press_runs_real_writer(app, store):
     assert code == 200
     assert body == recorded(store)
     assert body["set_by"] == "app:oc-manager-app"
+
+
+def test_http_first_row_uses_zero(app):
+    empty = Store.memory()
+    try:
+        state_schema.ensure(empty)
+        gate_schema.ensure(empty)
+        app[0].store = empty
+        status, saved = app[1]({"action": "open"})
+        assert status == 200
+        assert saved == recorded(empty)
+        assert saved["version"] == 1
+    finally:
+        empty.close()
+
+
+def test_http_real_competing_writer_causes_cas_refusal(app, store, facts, monkeypatch):
+    with store.write("state") as tx:
+        tx.execute("INSERT INTO sessions (id, engine, role, seat, holds_seat, covered_seq, close_on_done) "
+                   "VALUES ('ses_competing', 'opencode', 'manager', 'role:primary', 1, 0, 0)")
+    real_status = subscriptions.status
+    other_saved = []
+
+    def status(*, ctx):
+        other = Store.open(store.path)
+        try:
+            other_saved.append(gate.set_gate(
+                other, state="closed", expected_version=7, env={"OPENCODE_SESSION_ID": "ses_competing"}))
+        finally:
+            other.close()
+        return real_status(ctx=ctx)
+
+    monkeypatch.setattr(subscriptions, "status", status)
+    code, answer = app[1]({"action": "open"})
+    assert (code, answer["status"]) == (409, "gate_version_mismatch")
+    assert recorded(store) == other_saved[0]
+    assert len(facts.contexts) == 1
 
 
 @pytest.mark.parametrize("door, rows, expected, code", [
@@ -497,6 +586,14 @@ vm.runInThisContext(fs.readFileSync(process.argv[1], 'utf8'));
   assert.equal(calls.length, 2);
   assert.match(status.textContent, /neon_session_live/);
   assert.match(status.textContent, /fixture session is alive/);
+  global.fetch = async (url, options) => {
+    calls.push({url, options});
+    throw new Error('fixture connection lost');
+  };
+  await handlers.click();
+  assert.equal(calls.length, 3);
+  assert.match(status.textContent, /not known/);
+  assert.match(status.textContent, /fixture connection lost/);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     subprocess.run(["node", "-e", script, str(REPO / "transcription-pane/static/account-switch.js")],
