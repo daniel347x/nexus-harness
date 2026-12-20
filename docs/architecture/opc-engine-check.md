@@ -58,9 +58,9 @@ flowchart TB
 | **3. Command memory-cap & OOM watch** | `[ap:MGS0KW]` | `scripts/oc_memory_cap.py` + `oc-memory-cap-watch.service` (`WatchdogSec=3600`), enforcing per-command cgroups under `engine-room-tools.slice`. |
 | **4. Bounded 1h seat cutoff** | `[ap:53D8V2]` | `oc-seat-cutoff.{service,timer}` (`oc.sh engine seat-cutoff`) + `F5` `X19` gate (`supervision/hooks.py`). |
 
-## 3. Unit 4 installed units (`scripts/oc_engine.py::UNITS`, 14 files) & single-head `UnitNotices`
+## 3. Unit 4 installed units (`scripts/oc_engine.py::UNITS`, 15 files) & single-head `UnitNotices`
 
-- **14 Unit 4 system unit files (`oc.sh engine install`):** `oc-engine.service`, `oc-engine-alert.service`, `oc-infra-watch.{service,timer}`, `oc-engine-daily.{service,timer}`, `oc-seat-cutoff.{service,timer}`, `oc-access-heal.{service,timer}`, `oc-workflowy-tab.{service,timer}`, `oc-windows-watch.{service,timer}` (every timer validated against `config/field_ownership.toml` `[[units]]`).
+- **15 Unit 4 system unit files (`oc.sh engine install`):** `oc-engine.service`, `oc-engine-alert.service`, `oc-infra-watch.{service,timer}`, `oc-engine-daily.{service,timer}`, `oc-seat-cutoff.{service,timer}`, `oc-access-heal.{service,timer}`, `oc-workflowy-tab.{service,timer}`, `oc-windows-watch.{service,timer}` (every timer validated against `config/field_ownership.toml` `[[units]]`), and the root boot pin `oc-cgroup-ns-pin.service` (`enable --now`, then read back through `engine.identity.pinned_init_cgroup_ns`; exit 2 on refusal; a `continuous_service` row that infra-watch judges active/exited as all-clear).
 - **Four `UnitNotices` verbs (`engine/supervision/notices.py`):** `stopped` (unconditional non-success publish), `completed_run`/`completed_pass` (all-clear only when an open fault stands), `observe` (dedup over canonical fault identity excluding `invocation_id`), and `final_failure` (independent `unit-final:` escalation that never touches `unit_notices`).
 - **Display-only status (`oc.sh engine status --json`):** queries live `systemctl show` and loopback probes (`_probe_loopback`); zero heartbeat files and zero side stores.
 

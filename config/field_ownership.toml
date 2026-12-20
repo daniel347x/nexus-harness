@@ -476,6 +476,14 @@ class = "timer_job"
 timer = "oc-windows-watch.timer"
 halt_class = "run"
 
+# The root boot pin of PID 1's cgroup namespace (Type=oneshot, RemainAfterExit=yes), installed by `oc.sh engine install`:
+# spec [ap:VYSI0C] S1. No timer and no halt_class, so the tripwire never halts it; infra-watch reads active/exited as all-clear.
+[[units]]
+unit = "oc-cgroup-ns-pin.service"
+owner_unit = "unit4"
+manager = "system"
+class = "continuous_service"
+
 [[units]]
 unit = "oc-boom.service"
 owner_unit = "unit8"

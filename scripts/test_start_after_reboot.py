@@ -27,6 +27,9 @@ if name in ("sleep", "seq", "rm", "timeout", "curl", "cmd.exe", "powershell.exe"
 
 if name == "dirname":
     print(os.path.dirname(args[-1]))
+elif name == "sudo":
+    assert args[:1] == ["-n"] and len(args) > 1, args
+    os.execvp(args[1], args[1:])  # dispatch the wrapped command to its own stub on the same PATH
 elif name == "systemctl":
     assert args[:1] == ["start"], args
     if scenario == "systemctl-fail" and "oc-engine.service" in args:
@@ -128,6 +131,7 @@ def _run_boot(
     stub.chmod(0o700)
     for cmd in (
         "dirname",
+        "sudo",
         "systemctl",
         "python3",
         "bash",
@@ -186,6 +190,11 @@ def test_boot_calls_standing_recover_unit_no_wait_ready_poll_or_pid_deletes(tmp_
         ["start", "oc-engine.service", "oc-manager-app.service", "oc-payload-proxy.service"],
         ["start", "oc-standing-recover.service"],
     ]
+    # Both starts arrive through `sudo -n` ([ap:KHJSJP]: polkit refuses a bare systemctl from the service user).
+    assert [args for name, args in wire if name == "sudo"] == [["-n", "systemctl", *c] for c in systemctl_calls]
+    for i, (name, args) in enumerate(wire):
+        if name == "systemctl":
+            assert wire[i - 1] == ["sudo", ["-n", "systemctl", *args]]
 
     # OpenCode started once via service_env, followed by exactly one GET /api/info call.
     assert sum(name == "opencode_service_start" for name, _ in wire) == 1
@@ -250,3 +259,4 @@ def test_starts_no_manager_and_no_poll_loops(tmp_path: Path) -> None:
     # Still completes standing recovery even when pwsh.exe exited non-zero.
     systemctl_calls = [args for name, args in wire if name == "systemctl"]
     assert ["start", "oc-standing-recover.service"] in systemctl_calls
+    assert ["-n", "systemctl", "start", "oc-standing-recover.service"] in [a for n, a in wire if n == "sudo"]

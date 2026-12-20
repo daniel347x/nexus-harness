@@ -4,8 +4,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import select
 import subprocess
 import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -280,6 +282,94 @@ def test_unit_timers_named_infinity_no_watchdog(tmp_path):
     assert "TimeoutStopSec=infinity" in lines
     assert not any(line.startswith("WatchdogSec=") for line in lines)
     assert not any(line.startswith("RuntimeMaxSec=") for line in lines)
+
+
+def test_worker_argv_carries_the_supervisors_invocation_id(tmp_path):
+    """Each spawned worker generation is handed the exact invocation the supervisor writes into supervisor.json."""
+    seen: list[list[str]] = []
+
+    def spawn(*, entry_path, argv, pass_fds, epoch, started_for):
+        seen.append(list(argv))
+        return subprocess.Popen(argv, pass_fds=pass_fds, close_fds=True)
+
+    state_dir = tmp_path / "state"
+    control = proxy._ProxyControl(
+        bind="127.0.0.1",
+        port=0,
+        state_dir=state_dir,
+        invocation_id="inv-argv-1",
+        notify=lambda _msg: None,
+        entry_resolver=lambda _rel: PROXY_PY,
+        spawn_worker=spawn,
+        use_source_entry=False,
+    )
+    try:
+        assert control.start() is True
+        assert control.reload() is True
+        assert len(seen) == 2
+        for argv in seen:
+            assert argv[argv.index("--invocation-id") + 1] == "inv-argv-1"
+        record = json.loads((state_dir / "supervisor.json").read_text(encoding="utf-8"))
+        assert record["invocation_id"] == "inv-argv-1"
+    finally:
+        if control.active is not None:
+            control.active.proc.terminate()
+            control.active.proc.wait(timeout=5)
+        for d in control.draining:
+            d.proc.terminate()
+            d.proc.wait(timeout=5)
+        control.close()
+
+
+def test_worker_with_handed_invocation_never_runs_systemctl(tmp_path, monkeypatch):
+    """A worker given --invocation-id builds its ObservationStore with it: zero systemctl reads over several ticks."""
+    reader_calls: list[str] = []
+    built_with: list[object] = []
+
+    def _systemctl_reader():
+        reader_calls.append("systemctl show -p InvocationID")
+        raise AssertionError("worker re-read the InvocationID through systemctl")
+
+    class _Store(proxy.ObservationStore):
+        def __init__(self, *args, **kwargs):
+            built_with.append(kwargs.get("current_invocation_id"))
+            kwargs["invocation_reader"] = _systemctl_reader
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(proxy, "ObservationStore", _Store)
+    cmd_r, cmd_w = os.pipe()
+    ack_r, ack_w = os.pipe()
+    result: list[int] = []
+    argv = [
+        "worker", "--cmd-fd", str(cmd_r), "--ack-fd", str(ack_w), "--epoch", "e-inv-test",
+        "--port", "0", "--state-dir", str(tmp_path / "state"),
+        "--engine-db", str(tmp_path / "absent" / "engine.sqlite3"),
+        "--invocation-id", "inv-handed-1",
+    ]
+    def _run_worker():
+        try:
+            result.append(proxy.main(argv))
+        except SystemExit as exc:  # the parser refused an argument: release the pipes so the test fails, never hangs
+            result.append(exc.code)
+            os.close(ack_w)
+            os.close(cmd_r)
+
+    worker = threading.Thread(target=_run_worker, daemon=True)
+    worker.start()
+    with os.fdopen(ack_r, "r", encoding="utf-8") as ack, os.fdopen(cmd_w, "w", encoding="utf-8") as cmd:
+        assert select.select([ack], [], [], 15)[0], "worker never answered ready"
+        line = ack.readline()
+        assert line, f"worker exited before ready: {result}"
+        assert json.loads(line)["type"] == "ready"
+        go_at = time.monotonic()
+        while time.monotonic() - go_at < 1.2:  # several 0.25 s observation ticks
+            time.sleep(0.1)
+        cmd.write(json.dumps({"type": "stop"}) + "\n")
+        cmd.flush()
+        worker.join(15)
+    assert result == [0]
+    assert built_with == ["inv-handed-1"]
+    assert reader_calls == []
 
 
 def test_worker_spawned_through_stable_entry_reports_commit(tmp_path):

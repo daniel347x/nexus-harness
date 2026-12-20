@@ -1662,6 +1662,9 @@ class _ProxyControl:
             "--bind", self.bind,
             "--port", str(self.port),
             "--state-dir", str(self.state_dir),
+            # The invocation this worker serves, the value supervisor.json carries: an activation keeps it across
+            # reloads, so the worker's observation never re-reads it from systemctl.
+            "--invocation-id", self.invocation_id,
         ]
         if self.upstream:
             worker_args.extend(["--upstream", self.upstream])
@@ -1957,8 +1960,14 @@ def run_worker(
     upstream: str | None = None,
     engine_db: Path | None = None,
     proxy_store: Store | None = None,
+    invocation_id: str | None = None,
 ) -> int:
-    """Run one worker generation on an inherited listener (or bound port in standalone mode); SIGTERM stays SIG_DFL."""
+    """Run one worker generation on an inherited listener (or bound port in standalone mode); SIGTERM stays SIG_DFL.
+
+    `invocation_id` is the unit invocation the supervisor handed over (`--invocation-id`); the observation store
+    gates supervisor.json on it instead of asking systemctl every tick. A standalone worker run without it reads
+    systemd's current InvocationID as before.
+    """
     global DEFAULT_UPSTREAM, OBSERVATION, LISTENER_INODE, SOURCE, STATE_DIR, LOG_PATH, DUMP_DIR
     STATE_DIR = Path(state_dir)
     LOG_PATH = STATE_DIR / "requests.jsonl"
@@ -1986,7 +1995,12 @@ def run_worker(
         + (HERE / "stream_observation.py").read_bytes()
         + (HERE / "raw_argument_recorder.py").read_bytes()
     ).hexdigest()
-    OBSERVATION = ObservationStore(STATE_DIR, proxy_hash=code_hash, raw_arguments=FEATURES.get("raw_arguments"))
+    OBSERVATION = ObservationStore(
+        STATE_DIR,
+        proxy_hash=code_hash,
+        raw_arguments=FEATURES.get("raw_arguments"),
+        current_invocation_id=invocation_id,
+    )
     OBSERVATION.epoch = epoch
     OBSERVATION.persist_path = OBSERVATION.epoch_dir / (epoch + ".json")
     OBSERVATION.start()
@@ -2103,6 +2117,7 @@ def main(argv: list[str] | None = None) -> int:
     wrk.add_argument("--upstream", default=default_upstream)
     wrk.add_argument("--state-dir", default=str(STATE_DIR))
     wrk.add_argument("--engine-db", default=None)
+    wrk.add_argument("--invocation-id", default=None, help="the unit invocation the supervisor serves (supervisor.json)")
 
     rep = sub.add_parser("report-reload", help="report one systemctl reload from systemd facts + supervisor.json")
     rep.add_argument("--state-dir", default=str(STATE_DIR))
@@ -2138,6 +2153,7 @@ def main(argv: list[str] | None = None) -> int:
             state_dir=Path(args.state_dir),
             upstream=args.upstream,
             engine_db=Path(args.engine_db) if args.engine_db else None,
+            invocation_id=args.invocation_id or None,
         )
     if args.mode == "report-reload":
         rec_before = None
