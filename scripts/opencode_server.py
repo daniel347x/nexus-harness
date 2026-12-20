@@ -6,15 +6,15 @@ Run through restart_oc_server.sh from PowerShell or WSL. The service is OpenCode
 ~/.config/opencode and has the service restart itself:
 
   config/opencode.json → opencode.json (the previous copy kept as opencode.json.bak-prev-sync)
-  prompt_composer     → ~/AGENTS.md, NOT into ~/.config/opencode (any copy left there is removed). The worker
-                         instructions. OpenCode reads it as a PROJECT instruction file for every session located
-                         in the home folder (every conductor, seat, helper and worker), and never for a session
-                         outside home, such as the Manager's in manager-sessions on /mnt/e (Manager-Session-149,
-                          [ap:1UAPGC]). The Manager's own prompt is agents/prompts/manager.md.
+  prompt_composer     → ~/AGENTS.md, NOT into ~/.config/opencode (any copy left there is removed): worker
+                         doctrine output. Installation does not attest effective native instruction loading.
+                         Read actual Location, loaded agent and admitted instruction state separately.
+                         Manager profiles use the shared agents/prompts/manager.md source through their
+                         declared assembly. Manager-Session-149 [ap:1UAPGC] remains historical source context,
+                         not a current loading receipt.
                         → /var/lib/opencode-companion/quick-worker/AGENTS.md (preflighted before any
-                          file mutation; Phase A also keeps legacy
-                          ~/.local/share/opencode-companion/quick-worker/AGENTS.md synced until Phase B
-                          switches launchers).
+                          file mutation; quick doctrine is written only to this managed path,
+                          leaving the existing legacy quick-worker file untouched).
   directory plugin     → rendered config references this repo's plugin bundle; the installer
                           removes legacy copied companion plugins and preserves foreign plugins.
   config/agents.toml   → agents/ (rendered in memory by agent_catalog from agents/prompts/). Claude Code and
