@@ -306,7 +306,7 @@ def test_owner_and_publication_recovery_keep_existing_fences(tmp_path, monkeypat
 def world(tmp_path, monkeypatch):
     for name in ("OPENCODE_SESSION_ID", "CC_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_EXECUTION_ID"):
         monkeypatch.delenv(name, raising=False)
-    store = Store.memory()
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     Boom.ensure(store)
     with store.write("state") as tx:
@@ -330,12 +330,12 @@ def world(tmp_path, monkeypatch):
     store.close()
 
 
-def request(world, *, hint=None, now=NOW, **kwargs):
+def request(world, *, hint=None, now=NOW, row=None, **kwargs):
     return view_run.request(
         world.cache,
         key=cache_mod.account_key(world.cache.program_uuid, hint),
         configuration=CONFIG if hint is None else {"mode": "tools", "policy": cache_mod.POLICY},
-        row={"handle": PROGRAM, "title": "Private Boom program"},
+        row=row or {"handle": PROGRAM, "title": "Private Boom program"},
         hint=hint,
         mode="summary" if hint is None else "tools",
         now=now,
@@ -696,6 +696,13 @@ def test_real_room_reader_matrix(world, monkeypatch):
     monkeypatch.setattr(cache_mod, "ROOT", world.cache.root)
     checked = world.room.boom(PROGRAM, account_key=question["key"], body=True)["data"]
     assert checked["answer"]["record"]["answer"] == "Question answer" and "body" not in checked
+    record = world.cache.load_question(question["runId"])
+    record["partial"] = True
+    world.cache.save_question(record)
+    with world.store.write("prog") as tx:
+        tx.execute("UPDATE prog_boom_accounts SET is_partial=1 WHERE account_key=?", (question["key"],))
+    partial = world.room.boom(PROGRAM, account_key=question["key"], body=True)["data"]
+    assert partial["account"]["is_partial"] == 1 and partial["answer"]["record"]["partial"] is True
     with world.store.write("prog") as tx:
         tx.execute(
             "UPDATE prog_boom_accounts SET retry_eligible_at = ? WHERE account_key = ?",
@@ -707,10 +714,28 @@ def test_real_room_reader_matrix(world, monkeypatch):
     keyed = world.room.boom(PROGRAM, account_key=question["key"])["data"]
     assert keyed["retry_eligibility"]["retry_eligible_at"] == NOW + 1000
     path = world.cache.question_path(question["runId"])
+    path.unlink()
+    missing_content = world.room.boom(PROGRAM, account_key=question["key"], body=True)
+    assert not missing_content["ok"] and missing_content["error"]["code"] == "blob_missing"
     path.write_text("not valid JSON")
     corrupt = world.room.boom(PROGRAM, account_key=question["key"], body=True)
     assert not corrupt["ok"] and corrupt["error"]["code"] == "blob_corrupt"
     _real_view_consumers(world, monkeypatch)
+    # An actual account row, not a newer historical run, owns its publication and retry facts.
+    with world.store.write("prog") as tx:
+        tx.execute(
+            "UPDATE prog_boom_accounts SET published_run_id=NULL, published_at=NULL, retry_eligible_at=? "
+            "WHERE account_key=?", (NOW + 2000, question["key"]),
+        )
+    unpublished = world.room.boom(PROGRAM, account_key=question["key"], body=True)["data"]
+    assert unpublished["account"]["published_run_id"] is None and unpublished["latest_run"]["state"] == "ready"
+    assert "answer" not in unpublished and unpublished["retry_eligibility"]["retry_eligible_at"] == NOW + 2000
+    empty = Store.memory()
+    try:
+        no_schema = Room(empty).boom(PROGRAM)
+        assert not no_schema["ok"] and no_schema["error"]["code"] == "unknown_coverage"
+    finally:
+        empty.close()
 
 
 def _real_view_consumers(world, monkeypatch):
@@ -758,6 +783,12 @@ def _real_view_consumers(world, monkeypatch):
         state="writing", now=NOW - 10,
     )
     assert len(world.room.reports(program=PROGRAM)["items"]) == 1
+    assert world.room.session_by_prefix("cc-")["error"]["code"] == "ambiguous_prefix"
+    args = SimpleNamespace(
+        program=[], full=False, no_modal=True, tags=[], tab=None, modal=None, recent=None,
+        sid=["cc-"], title=[], lines=5, bytes=2000, workers="all", show_tools=False,
+    )
+    assert asyncio.run(oc_view.run_selected(args, room=world.room)) == 1
     before = world.store.read("SELECT total_changes() AS n")[0]["n"]
     window = now_mod.window_inventory((NOW - 100) * 1000, programs=[PROGRAM], room=world.room)
     assert window.status["cc-live"] == "running"
@@ -971,5 +1002,328 @@ def test_selected_stage_reaches_dispatch_once(tmp_path, monkeypatch):
         assert actual["program"] is None and actual["parent"] is None
         assert actual["started_by_job"] == "job:oc-boom" and actual["row"] == "MGR_TOOL.boom"
         assert len(created) == 3
+
+        pool_read = {"chosen": "chatgpt", "candidates": {"chatgpt": {"min_remaining": 0.8}}}
+        carried = {**launch, "pool": "chatgpt", "pool_read": pool_read}
+        pooled = research._start_one(
+            carried, socket="[ap:SOCK85]", title="Carried pool observation", log_path=tmp_path / "native.log",
+            launcher="oc_view.find", default_row="MGR_TOOL.finder", producer_key="boom:selected:pool:1",
+            catalog=catalog,
+        )
+        pooled_row = room.session(pooled, live=False)["data"]
+        assert pooled_row["pool"] == "chatgpt"
+        assert json.loads(pooled_row["pool_read"]) == pool_read
+        assert len(created) == 4
+
+        # Deliberately losing either prepared operand must fail before any managed birth.
+        import inspect
+        source = inspect.getsource(research._start_one)
+        for operand, replacement in (
+            ('cwd=prepared["cwd"]', "cwd=None"),
+            ('requested_model=prepared["requested_model"]', 'requested_model="openai/gpt-6-sol"'),
+        ):
+            assert source.count(operand) == 1
+            namespace = dict(research.__dict__)
+            exec(compile(source.replace(operand, replacement), "<selected stage failing control>", "exec"), namespace)
+
+            def reject_wrong_prepared_inputs(**kwargs):
+                assert kwargs["directory"] == str(oc_seat.QUICK_DIR)
+                assert kwargs["model"] == {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}
+                pytest.fail("The failing control did not lose its prepared operand")
+
+            monkeypatch.setattr(oc_client, "oc_create_session", reject_wrong_prepared_inputs)
+            with pytest.raises(oc_backend.SeatError) as control:
+                namespace["_start_one"](
+                    launch, socket="[ap:SOCK86]", title="Prepared operand failing control",
+                    log_path=tmp_path / "native.log", launcher="oc_view.find", default_row="MGR_TOOL.finder",
+                    producer_key=f"boom:selected:control:{operand}", catalog=catalog,
+                )
+            assert control.value.code == "opencode_create_failed"
+        assert len(created) == 4
     finally:
+        store.close()
+
+
+@pytest.fixture
+def question_native(world, monkeypatch):
+    """Real private owners with controlled external creation and native end observations."""
+    import oc_client
+    import oc_seat
+    from engine import identity
+    from engine.alloc import schema as alloc_schema
+    from engine.operations import ensure as operations_ensure
+    from engine.purge import schema as purge_schema
+    from engine.refusals import schema as refusals_schema
+    from engine.supervision import schema as supervision_schema
+
+    for schema in (alloc_schema, purge_schema, refusals_schema, supervision_schema):
+        schema.ensure(world.store)
+    operations_ensure(world.store)
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_boom_caller")
+    monkeypatch.setattr(identity, "attested_unit", lambda **kwargs: ("job", "oc-boom"))
+    monkeypatch.setattr(oc_seat, "_open_store_and_room", lambda: (world.store, world.room, False))
+    settings = {"output": "One saved answer.\n", "end": "done", "refusal": None, "unchecked": None}
+    created = []
+    picks = []
+    actual_choose = research.choose_boom_seat
+
+    def choose(*args, **kwargs):
+        choice = actual_choose(*args, **kwargs)
+        picks.append(choice)
+        return choice
+
+    monkeypatch.setattr(research, "choose_boom_seat", choose)
+
+    def create(**kwargs):
+        assert not world.store.db.in_transaction
+        if settings["refusal"]:
+            raise RuntimeError(settings["refusal"])
+        created.append(kwargs)
+        folder = world.cache.scratch / "unused"
+        # The external transport writes only the actual prepared attempt's deliverable.
+        attempts = list(world.cache.scratch.glob("*/attempts/answerer-1"))
+        assert len(attempts) == 1
+        folder = attempts[0]
+        if settings["output"] is not None:
+            (folder / "answer.md").write_text(settings["output"], encoding="utf-8")
+        if settings["unchecked"] is not None:
+            (folder / "unchecked.md").write_text(settings["unchecked"], encoding="utf-8")
+        return {"id": f"ses_question_native_{len(created)}"}
+
+    monkeypatch.setattr(oc_client, "oc_create_session", create)
+    monkeypatch.setattr(
+        oc_client, "oc_put_instruction_entry",
+        lambda *a, **k: pytest.fail("Normal quick inputs carry system_prompt=None"),
+    )
+    actual_session = world.room.session
+    actual_watch = world.room.open_state_watch
+
+    def observed_watch():
+        if settings["end"] == "unavailable":
+            raise OSError("Controlled native completion watch unavailable")
+        return actual_watch()
+
+    monkeypatch.setattr(world.room, "open_state_watch", observed_watch)
+
+    def observed_session(sid, **kwargs):
+        if sid.startswith("ses_question_native_") and settings["end"] != "unavailable":
+            with world.store.write("state") as tx:
+                tx.execute(
+                    "UPDATE sessions SET stop_kind=?, stopped_at=? WHERE id=?",
+                    (settings["end"], NOW, sid),
+                )
+        return actual_session(sid, **kwargs)
+
+    # Controlled native completion is projected by the actual Room, not returned as a fake envelope.
+    monkeypatch.setattr(world.room, "session", observed_session)
+    world.native_settings, world.native_created, world.native_picks = settings, created, picks
+    return world
+
+
+def test_single_answerer_uses_packet_toc_and_saved_history(question_native):
+    """T7 joins real question execution, collector, stage owner, dispatcher and private Core."""
+    from test_oc_view_story import FakeWF, node, root
+
+    world = question_native
+    world.cache.save_question(cache_mod.question_record(
+        record="older-record", program=world.cache.program_uuid,
+        key=cache_mod.account_key(world.cache.program_uuid, "Earlier words"),
+        question="Earlier words", answer="An earlier permanent answer.", asked_at=NOW - 100,
+        answered_at=NOW - 90, asker={"kind": "worker"},
+    ))
+    run = request(
+        world, hint="What is the whole answer?",
+        answer_agent="quick-sol61-high", tools=cache_mod.tool_numbers("30K"),
+        row={"handle": PROGRAM, "title": "Private Boom program", "members": [
+            world.room.session("ses_boom_caller", live=False)["data"],
+        ], "conductors": []},
+    )
+    packet_root = root()
+    packet_root["name"] = f"{PROGRAM} Private Boom program"
+    wf = FakeWF([packet_root, node(2, "SKY001", "SkyView", "Whole source\nUnicode: \u2603\n")])
+    captures = []
+    actual_call = wf.call
+
+    async def call(family, verb, params):
+        if (family, verb) == ("anchor", "point.capture"):
+            captures.append(params)
+            return json.dumps({"success": True, "ap_id": "[ap:ANS701]"})
+        if (family, verb) == ("node", "read"):
+            return "Read-only clause body"
+        if (family, verb) == ("node", "ancestors"):
+            return json.dumps({"success": True, "rows": [{"id": "00000000-0000-4000-8000-000000000000"}]})
+        return await actual_call(family, verb, params)
+
+    wf.call = call
+    witness = capture_witness(os.getpid())
+    assert world.boom.claim_run(run["runId"], witness)["status"] == "claimed"
+    checked = {}
+    actual_create = __import__("oc_client").oc_create_session
+
+    def create(**kwargs):
+        folder = world.cache.scratch / run["runId"]
+        packet = (folder / "deterministic-packet.txt").read_bytes()
+        toc = (folder / "packet-toc.md").read_text()
+        checked.update(packet=packet, toc=toc, prompt=(folder / "prompt.txt").read_text())
+        return actual_create(**kwargs)
+
+    import oc_client
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(oc_client, "oc_create_session", create)
+        result = asyncio.run(view_run.execute_claimed_run(
+            run["runId"], witness, cache=world.cache, wf=wf, boom=world.boom, room=world.room,
+            current_reader=lambda row: {"text": "", "messages": [], "errors": []},
+        ))
+    assert result["state"] == "ready", result.get("error")
+    assert len(world.native_created) == 1
+    assert len(world.native_picks) == 1
+    assert b"\r" not in checked["packet"] and b"Whole source" in checked["packet"]
+    assert "older-record" in checked["prompt"] and "--asked --all" in checked["prompt"]
+    assert "An earlier permanent answer." not in checked["prompt"]
+    assert checked["prompt"].endswith(json.dumps(run["hint"], ensure_ascii=True))
+    lines = checked["packet"].decode().splitlines()
+    import re
+    ranges = re.findall(r"(B\d{4}) L(\d+)-(\d+)", checked["toc"])
+    assert ranges
+    for block, first, last in ranges:
+        assert lines[int(first) - 1].startswith(f"### {block} · ")
+        assert 1 <= int(first) <= int(last) <= len(lines)
+    rows = result["seats"]["answerer"]
+    assert len(rows) == 1 and rows[0]["attempt"] == 1
+    assert result["usage"]["answerer"]["model"] is None  # OpenCode's actual model is not recorded here.
+    content = world.room.boom_answer(PROGRAM, run["runId"], root=world.cache.root)["data"]["record"]
+    assert content["answer"] == "One saved answer.\n" and content["question"] == run["hint"]
+    first_input = world.store.read("SELECT body FROM messages WHERE key=?", (rows[0]["attemptKey"],))[0]["body"]
+    assert checked["prompt"] in first_input and str(world.cache.scratch / run["runId"] / "packet-toc.md") in first_input
+    brief = next(item["content"] for item in captures if item["name"].startswith("🧰 Boom answer"))
+    assert "answer.md" in brief and "Who is waiting" in brief
+
+
+@pytest.mark.parametrize("output,refusal,end,unchecked", [
+    (None, None, "done", None),
+    ("  \n", None, "done", None),
+    ("Useful but partial.", None, "partial", "This exact work remains unchecked.\n"),
+    ("Unused.", "Controlled external create refusal", "done", None),
+    ("Outcome not observed.", None, "unavailable", None),
+])
+def test_one_attempt_never_starts_a_second_seat(question_native, output, refusal, end, unchecked):
+    """T9 uses the real stage/dispatch/Core boundary, including missing output and a useful partial."""
+    import oc_view_answer
+
+    world = question_native
+    world.native_settings.update(output=output, refusal=refusal, end=end, unchecked=unchecked)
+    run = request(
+        world, hint="One native attempt", answer_agent="quick-sol61-high",
+    )
+    scratch = world.cache.scratch / run["runId"]
+    run.update(scratch=str(scratch), result="[ap:ANS901]")
+
+    class WF:
+        async def call(self, family, verb, params):
+            if (family, verb) == ("anchor", "point.capture"):
+                return json.dumps({"success": True, "ap_id": "[ap:ANS902]"})
+            return "Read-only clause"
+
+    result = asyncio.run(oc_view_answer.answer(run, "Original exact material", wf=WF(), room=world.room))
+    rows = run["seats"]["answerer"]
+    assert len(rows) == 1 and rows[0]["attempt"] == 1
+    assert len(world.native_created) == (0 if refusal else 1)
+    assert rows[0]["attemptKey"] == f"boom:{run['runId']}:answerer:1"
+    assert len(world.native_picks) == 1
+    if unchecked:
+        assert result["status"] == "ready", result.get("error")
+        assert result["answerer"]["partialReason"] == "unchecked"
+        assert result["text"].endswith(unchecked)
+    else:
+        assert result["status"] == "unavailable" and result["text"] is None
+        assert rows[0].get("failed"), result
+        again = asyncio.run(oc_view_answer.answer(run, "Original exact material", wf=WF(), room=world.room))
+        assert again["status"] == "unavailable" and len(world.native_picks) == 1
+        assert len(world.native_created) == (0 if refusal else 1)
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+def test_selected_stage_reaches_host_core_once(tmp_path, monkeypatch, engine):
+    """T8 native variants use real Host/Core and only controlled child transport and observations."""
+    import importlib.util
+    import sys
+    import oc_backend
+    import oc_seat
+    import _test_u3_host_fixture
+    from test_neon_gate import _fake_neon_script, _plain_scope_spawner
+
+    fixture_path = Path(__file__).resolve().parents[1] / "transcription-pane/tests/test_note_writer.py"
+    spec = importlib.util.spec_from_file_location("boom_selected_host_fixtures", fixture_path)
+    owners = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(owners)
+    config = owners._stage_oc_config(tmp_path, monkeypatch)
+    _test_u3_host_fixture.stage_workflowy_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(owners.identity, "attested_unit", lambda **kwargs: ("job", "oc-boom"))
+    monkeypatch.setattr(owners.identity, "attested_peer_unit", lambda *a, **kwargs: ("job", "oc-boom"))
+    for key in ("CC_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_EXECUTION_ID", "OPENCODE_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    store = owners._open_full_engine(tmp_path)
+    _test_u3_host_fixture.ensure_union_schemas(store)
+    room = Room(store)
+    monkeypatch.setattr(oc_seat, "_open_store_and_room", lambda: (store, room, False))
+    model = "anthropic/claude-opus-5-5" if engine == "claude" else "antigravity/gemini-4-neon"
+    agent = "quick-opus55-high" if engine == "claude" else "quick-neon-xhigh"
+    effort = "high" if engine == "claude" else "xhigh"
+    selected = {
+        "agent": agent, "model": model, "variant": effort, "pool": None, "pool_read": None,
+        "ladder": "selected native ladder", "rung": "selected native rung",
+    }
+    prepared = oc_seat.prepare_launch_inputs(engine, mode="quick", agent=agent, model=model, variant=effort)
+    child = owners._write_fake_writer_cli(tmp_path, applied_model="claude-opus-5-5")
+    native_calls = []
+    claude_builder = owners._real_build_with_fake_cli(child, seen_builder_kwargs=native_calls)
+    neon_script = _fake_neon_script(tmp_path)
+    neon_calls = []
+
+    def neon_builder(**kwargs):
+        assert not store.db.in_transaction
+        neon_calls.append(kwargs)
+        return {"argv": [sys.executable, "-u", str(neon_script)], "env": dict(os.environ), "mcp_servers": []}
+
+    host = owners.host_mod.Host(
+        root=tmp_path / "host", socket_path=tmp_path / "host.sock", engine_store=store,
+        auth_reader=owners._writer_auth_reader, bound_usage_reader=owners._writer_bound_usage_reader,
+        f1_config_path=config, launch_builder=claude_builder,
+        agy_launch_builder=neon_builder, agy_scope_spawner=_plain_scope_spawner,
+        model_catalog=oc_seat.load_provider_catalog(),
+    )
+    connection = owners._SocketpairHostConnection(host)
+    monkeypatch.setattr(oc_backend, "connect", lambda **kwargs: connection)
+    sid = None
+    attachment = "Exact selected native attachment.\nUnicode: \u2603\n"
+    try:
+        sid = research._start_one(
+            selected, socket="[ap:NATIVE8]", title="Selected native stage", log_path=tmp_path / "stage.log",
+            launcher="oc_view.answer", default_row="MGR_TOOL.boom", attachment=attachment,
+            target=0.5, exclusions=("rule:no_chinese",), producer_key=f"boom:selected:{engine}:1",
+            attested_job_start=True,
+        )
+        assert len(connection.calls) == 1
+        verb, rpc = connection.calls[0]
+        assert verb == ("launch" if engine == "claude" else "antigravity")
+        assert rpc["effort"] == prepared["variant"] and rpc["system_prompt"] == prepared["system_prompt"]
+        assert rpc.get("cwd") == prepared["cwd"]
+        assert rpc["model"] == prepared["model"]
+        assert rpc["program"] is None and rpc["parent"] is None and rpc["attested_job_start"] is True
+        assert rpc["requested_ladder"] == selected["ladder"] and rpc["requested_rung"] == selected["rung"]
+        actual = room.session(sid, live=False)["data"]
+        assert actual["engine"] == engine and actual["started_by_job"] == "job:oc-boom"
+        assert actual["requested_model"] == prepared["requested_model"] and actual["effort"] == effort
+        assert actual["context_target"] == 0.5 and actual["row"] == "MGR_TOOL.boom"
+        first = store.read("SELECT body FROM messages WHERE key=?", (f"boom:selected:{engine}:1",))
+        assert len(first) == 1 and first[0]["body"] == "Quick worker for socket [ap:NATIVE8]\n" + attachment
+        assert len(native_calls if engine == "claude" else neon_calls) == 1
+    finally:
+        if sid is not None:
+            if engine == "claude":
+                generation = room.session(sid, live=False)["data"]["generation"]
+                asyncio.run(host.stop_session(sid, generation))
+            else:
+                asyncio.run(host.antigravity.close(session_id=sid))
+        host.close_stores()
         store.close()

@@ -1687,7 +1687,7 @@ def snapshot_wire(snapshot: NowSnapshot) -> dict:
 #   comment=Selects active standing account checks or builds for --wait even on a matching cache hit; a tool question still waits only when the requested answer is missing or explicitly refreshed.,
 # ]
 def pending_builds(snapshot, *, refresh=False) -> list:
-    """Return (program, runId) pairs to wait on, including a standing account's freshness probe and a stored question
+    """Return (program, runId) pairs to wait on, including a standing account's full replacement and a stored question
     answer's update (its records checked, then brought up to date: cache.updating, [ap:NO3P6I] §1.8)."""
     from oc_view_run import TERMINAL
     pending = []

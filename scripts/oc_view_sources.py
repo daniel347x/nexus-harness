@@ -2,8 +2,8 @@
 name, and who its agents are, built by script (specification [ap:GMOCN3] §5, contract [ap:547BDB] §3; the boom input
 changes, Dan 2026-11-15/16).
 
-``references(packet, wf=, packet_path=)`` returns the always-read references block every gatherer and tool mode's
-answering agent get beside the frame (never the standing account's writer): ``{"text", "entries", "decisions",
+``other_sources(packet, wf=, members=, room=)`` returns the question's reference block
+beside its sessions index. The reference block contains ``{"text", "entries", "decisions",
 "measure"}``, Markdown that begins ``### References: …``.
 
   A · the items the program's StageConfiguration names (a quick program: its root note's ``policy:`` block), one
@@ -12,8 +12,8 @@ answering agent get beside the frame (never the standing account's writer): ``{"
   the curated DECISION list · each DECISION that names a reference the packet neither carries nor names elsewhere,
       with only those references (curated_decisions over decision_references).
 
-``other_sources(packet, wf=, members=)`` is tool mode's: the same block (``references``) from the same reads, and the
-index ``text`` that begins ``### Other sources``: B · the program's sessions (every live one, the newest 20
+The same read returns index ``text`` that begins ``### Other sources``:
+B · the program's sessions (every live one, the newest 20
 Conductors, the newest 30 others, one count line). Deterministic for the same inputs and never trimmed.
 
 The parsers (stage_entries, policy_entries, decision_references, curated_decisions, consolidate) are pure;
@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -526,12 +525,11 @@ def session_lines(members, registry, *, usage_db=None, now=None, program=None):
 
 
 def _packet_rows(packet):
-    """The packet's own observed rows, for identity and ownership: {id, name, inProgram} from its cut."""
-    nodes = ((packet or {}).get("cut") or {}).get("nodes") or {}
-    return [{"id": identifier, "name": version.get("name") or "",
-             "ap_id": version.get("handle") if str(version.get("handle") or "").startswith("[ap:") else None,
-             "inProgram": bool(version.get("inProgram", True) or version.get("programRecord"))}
-            for identifier, version in nodes.items() if isinstance(version, dict)]
+    """Observed packet inventory for reference identity and ownership, with no cut lineage."""
+    return [{"id": item["id"], "name": item.get("title") or "",
+             "ap_id": item.get("handle") if str(item.get("handle") or "").startswith("[ap:") else None,
+             "inProgram": bool(item.get("inProgram", True) or item.get("programRecord"))}
+            for item in (packet or {}).get("inventory") or []]
 
 
 def _root_note(packet):
@@ -927,10 +925,10 @@ REFERENCES_INTRO = ("*Built by script from the program's own records, never inte
                     "(a quick program: its root note's `policy:` block) names, and the DECISIONs that bring in a "
                     "reference the packet neither carries nor names. Each entry only points: read one when the "
                     "question turns on it (node.read; a Dock with anchor.dock.peek; a slice group or parcel with "
-                    "glimpse estate); a gatherer hands one over with an `ap`, `dock` or `estate` manifest line.*")
+                    "glimpse estate); read any relevant source directly with its declared locator.*")
 
 
-async def _reference_parts(packet, wf, notes):
+async def _reference_parts(packet, wf, notes, *, room=None):
     """The reads and parses the references block shares with the other-sources index: Part A's source (the
     StageConfiguration as oc_preflight finds it, or a quick program's `policy:` block), one batched headings-only title
     read of the outside handles Part A, the orientation and the DECISIONs name (less unknown bare 8-hex tokens
@@ -940,7 +938,7 @@ async def _reference_parts(packet, wf, notes):
     index = HandleIndex(rows)
     by_id = {row["id"]: row for row in rows}
     owned_rows = {row["id"]: row for row in rows if row["inProgram"]}
-    parsed, stage_handle = await _stage_source(packet, wf, index, notes)
+    parsed, stage_handle = await _stage_source(packet, wf, index, notes, room=room)
     base = parsed.get("workingDirectory")
 
     def packet_row(locator):
@@ -1051,27 +1049,12 @@ def _references_block(parts, notes, packet_path=None):
 
 
 # @beacon[
-#   id=oc-view-sources@references,
-#   slice_labels=opc-boom,
-#   kind=ast,
-#   comment=The always-read references block every gatherer and tool mode's answering agent get beside the frame, never the standing account's writer (Dan, 2026-11-15/16): Part A (every Anchor Point, Dock, slice group, tags/root parcel and file path the StageConfiguration or a quick program's policy: block names, with one batched title read) and the curated DECISION list (curated_decisions: each DECISION with only the references it names that the packet neither carries nor names and Part A does not list; bare locators, its head line naming the packet file for rg -n); reference lines only, never a record's text → {text, entries, decisions, measure}; the standing account's gatherer gets it through prepare_research, tool mode through other_sources.,
-# ]
-async def references(packet, *, wf, packet_path=None) -> dict:
-    """The references block for one packet (the standing account's gatherer; tool mode builds it in other_sources from
-    the same reads): {"text", "entries", "decisions" (the listed DECISIONs' ids), "measure"}. Never raises for a read
-    that fails: its notes say what is missing."""
-    notes = []
-    parts = await _reference_parts(packet, wf, notes)
-    return _references_block(parts, notes, packet_path)
-
-
-# @beacon[
 #   id=oc-view-sources@other_sources,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The tool mode's other-sources index for one packet (gather_program with earlier_records=True): Part B the program's sessions (session_lines), after the frame and the references block it builds from the same reads (Part A from the StageConfiguration, found as oc_preflight finds it, or a quick program's policy: block, one consolidated entry per item; the curated DECISION list in Part C's place: _reference_parts, one batched headings-only, archive-inclusive title read, titles cropped at 180, 📦 confirmed by one ancestry read) → {text (the index: Part B), references (the block), entries (A, B and C rows), measure}, byte-identical for the same inputs; neither part is ever listed twice.,
+#   comment=Build the question's sessions index and reference block from fresh packet inventory, actual Room program facts and authored live configuration pointers; keep exact source gaps, curated outside DECISION references and archive-qualified title reads, with private Room injection following the same path as production.,
 # ]
-async def other_sources(packet, *, wf, members, usage_db=_DEFAULT, now=None, packet_path=None):
+async def other_sources(packet, *, wf, members, usage_db=_DEFAULT, now=None, packet_path=None, room=None):
     """The other-sources index for one packet, and the references block beside it (contract [ap:547BDB] §3; the
     boom input changes): {"text" (the index: Part B), "references" (references' result), "entries", "measure"}.
 
@@ -1080,7 +1063,7 @@ async def other_sources(packet, *, wf, members, usage_db=_DEFAULT, now=None, pac
     (Unix seconds) is the reference for Part B's "active within a day". Never trimmed; never raises for a read that
     fails: the part says what is missing instead."""
     notes = []
-    parts = await _reference_parts(packet, wf, notes)
+    parts = await _reference_parts(packet, wf, notes, room=room)
     block = _references_block(parts, notes, packet_path)
     sessions = session_lines(members, (packet or {}).get("registry") or [],
                              usage_db=_default_usage_db() if usage_db is _DEFAULT else usage_db, now=now,

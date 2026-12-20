@@ -132,49 +132,18 @@ class _FakeRoom:
 def test_program_rows_from_room() -> None:
     import oc_view_now
 
-    room = _FakeRoom(
-        programs={
-            "[ap:AAA111]": {
-                "id": "[ap:AAA111]",
-                "title": "Alpha Program",
-                "kind": "full",
-                "lifecycle": "open",
-                "shows": "running",
-                "lead": "ses_cond1",
-                "started_at": 1_700_000_000.0,
-            }
-        },
-        sessions=[
-            {
-                "id": "ses_cond1",
-                "engine": "opencode",
-                "role": "conductor",
-                "program": "[ap:AAA111]",
-                "seat": "program:[ap:AAA111]",
-                "seat_number": 7,
-                "shows": "running",
-                "label": "Alpha Conductor",
-                "started_at": 1_700_000_100.0,
-            }
-        ],
-        seats={
-            "program:[ap:AAA111]": {
-                "seat": "program:[ap:AAA111]",
-                "status": "held",
-                "holder": "ses_cond1",
-                "seat_number": 7,
-                "engine": "opencode",
-            }
-        },
-    )
-    win = oc_view_now.window_inventory(0.0, room=room)
-    rows = oc_view_now.program_rows(win, room=room)
-    prog_rows = [r for r in rows if r.kind == "program"]
-    assert len(prog_rows) == 1
-    assert prog_rows[0].handle == "[ap:AAA111]"
-    assert prog_rows[0].title == "Alpha Program"
-    assert prog_rows[0].group == "running"
-    assert prog_rows[0].program_kind == "full"
+    store, room, now, ids = _seed_card_owner_world()
+    try:
+        win = oc_view_now.window_inventory(0.0, room=room)
+        rows = {row.handle: row for row in oc_view_now.program_rows(win, room=room) if row.kind == "program"}
+        assert set(rows) == {ids["p1"], ids["p2"], ids["p3"]}
+        for handle, row in rows.items():
+            assert row.title == room.program(handle, live=False)["data"]["title"]
+            assert row.program_kind == room.program(handle, live=False)["data"]["kind"]
+        assert rows[ids["p1"]].group == "needs_you"
+        assert rows[ids["p2"]].group == "finished"
+    finally:
+        store.close()
 
 
 def test_running_list_matches_design_2_3() -> None:

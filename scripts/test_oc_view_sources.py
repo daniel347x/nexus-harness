@@ -213,26 +213,28 @@ def member(sid, *, created, updated=None, title="", agent=None, model=None, kind
         metadata.update({"stamp_v": 1, "row": row, "launcher": "oc_seat.quick"})
     if socket:
         metadata["socket"] = socket
-    session = {"id": sid, "parentID": parent, "title": title, "agent": agent,
-               "model": model or {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
+    model = model or {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}
+    session = {"id": sid, "parent": parent, "title": title, "role": kind or "worker",
+               "model": f"{model['providerID']}/{model['id']}" if isinstance(model, dict) else model,
+               "effort": model.get("variant") if isinstance(model, dict) else None,
                "metadata": metadata, "time": {"created": created * 1000, "updated": (updated or created) * 1000}}
     if row:
         session["row"] = row
     if socket:
         session["socket"] = socket
     if shows is not None:
-        session["shows"] = shows
+        session["shows"] = {"busy": "running", "ended": "gone", "bg-wait": "waiting on background tasks"}.get(shows, shows)
     elif status is not None:
-        session["status"] = status
+        session["shows"] = {"busy": "running"}.get(status, status)
     if claude is not None:
         session.pop("status", None)
         if shows is None:
             phase = claude.get("phase")
             busy_kinds = claude.get("busy_kinds") or []
             if phase == "done":
-                session["shows"] = "done"
+                session["shows"] = "idle"
             elif phase == "running":
-                session["shows"] = "bg-wait" if busy_kinds == ["background_tasks"] else "busy"
+                session["shows"] = "waiting on background tasks" if busy_kinds == ["background_tasks"] else "running"
         session.update(backend="claude", claude=claude)
     return session
 
@@ -295,12 +297,12 @@ def test_session_lines_carry_row_label_agent_or_model_liveness_and_the_title_fal
     members, registry, path = roster(tmp_path)
     lines = {line.split(" · ", 1)[0][2:]: line for line in V.session_lines(members, registry, usage_db=path)["lines"]}
     assert lines["cc-00000025-0000-4000-8000-000000000000"] == (
-        "- cc-00000025-0000-4000-8000-000000000000 · CONDUCTOR · claude-opus-5-5#xhigh · live idle · -025")
-    assert lines["ses_w40"] == "- ses_w40 · IMPL.primary · quick-sol61-xhigh · ended · socket [ap:SOCK40]"
-    assert lines["ses_read"] == "- ses_read · RESEARCH.measure · quick-opus55-max · live idle"
-    assert lines["ses_title"] == "- ses_title · not recorded · gpt-6.1-sol#high · live idle"
+            "- cc-00000025-0000-4000-8000-000000000000 · CONDUCTOR · anthropic/claude-opus-5-5#xhigh · live idle · -025")
+    assert lines["ses_w40"] == "- ses_w40 · IMPL.primary · openai/gpt-6.1-sol#xhigh · ended · socket [ap:SOCK40]"
+    assert lines["ses_read"] == "- ses_read · RESEARCH.measure · openai/gpt-6.1-sol#xhigh · live idle"
+    assert lines["ses_title"] == "- ses_title · worker · openai/gpt-6.1-sol#high · live idle"
     unknown = member("ses_x", created=NOW, title="no role here", status=None)
-    assert V.session_lines([unknown], [])["lines"] == ["- ses_x · not recorded · gpt-6.1-sol#xhigh · not known"]
+    assert V.session_lines([unknown], [])["lines"] == ["- ses_x · worker · openai/gpt-6.1-sol#xhigh · not known"]
     busy = member("cc-1", created=NOW, shows="busy")
     waiting = member("cc-2", created=NOW, shows="bg-wait")
     states = {line.split(" · ", 1)[0][2:]: line.rsplit(" · ", 1)[1] for line in V.session_lines([busy, waiting], [])["lines"]}
@@ -319,7 +321,7 @@ def test_registry_conductors_missing_from_the_snapshot_are_trimmed_and_the_datab
     assert V.session_lines([], registry, usage_db=path)["lines"] == [
         "- ses_gone · Conductor · gpt-6.1-sol#xhigh · trimmed · -003"]
     assert V.session_lines([], registry, usage_db=tmp_path / "missing.sqlite")["lines"] == [
-        "- ses_gone · conductor · model unknown · trimmed · -003"]
+        "- ses_gone · conductor · model not known · trimmed · -003"]
 
 
 def decision(number, core, title, text):
@@ -382,7 +384,9 @@ def airlock_packet():
                  "```yaml\nevidence: ['[ap:DDXU5A]', '[ap:FUQ5BQ]']\n```\nScratch at `/mnt/c/tmp/dbn-airlock/recon`; ruling [ap:DC0003].",
                  tags=["prog-decision--expand"]),
             node(7, "DC0003", "⚖️ DECISION · budget raised", "Dan ruled.", tags=["prog-decision--expand"]),
-            node(8, "SK0001", "⚖️ DISPATCHED · RECON pre-pass", "The RECON's socket.")]
+            node(8, "SK0001", "⚖️ DISPATCHED · RECON pre-pass", "The RECON's socket."),
+            node(9, "STATE1", "⚙️ ConductorState · airlock",
+                 "```yaml\nconductor_state:\n  stage_configuration: '[ap:SC0001]'\n```\n")]
     return S.select_sources(rows, interface)
 
 
@@ -467,7 +471,7 @@ def room_policies(answers):
     return entered()
 
 
-AIRLOCK_POLICY = {"[ap:PR0001]": {"kind": "full", "stage_config_handle": "[ap:SC0001]"}}
+AIRLOCK_POLICY = {"[ap:PR0001]": {"kind": "full"}}
 
 
 def build(wf=None, packet=None, policies=None):
@@ -495,8 +499,8 @@ def test_the_references_block_holds_part_a_and_the_curated_decisions_and_the_ind
     assert "- [ap:H7FOFB] · 📦 Worker Clause · SEATS THROUGH THE PACKAGE MANAGER" in block
     assert '- DECISION [ap:DC0001] "' in block and "→ [ap:8ANYJC], [ap:DDXU5A]\n" in block
     assert "→ [ap:FUQ5BQ], `/mnt/c/tmp/dbn-airlock/recon`" in block
-    assert "- cc-11adeaf6-1280-4c40-98d3-dbcd756aa5db · CONDUCTOR · claude-opus-5-5#xhigh · live idle · -001" in text
-    assert "- ses_impl · IMPL.primary · quick-sol61-xhigh · live busy · socket [ap:UOHDPH]" in text
+    assert "- cc-11adeaf6-1280-4c40-98d3-dbcd756aa5db · CONDUCTOR · anthropic/claude-opus-5-5#xhigh · live idle · -001" in text
+    assert "- ses_impl · IMPL.primary · openai/gpt-6.1-sol#xhigh · live busy · socket [ap:UOHDPH]" in text
     measure = result["measure"]
     assert measure["characters"] == len(text) and measure["estimatedTokens"] == -(-len(text) * 10 // 22)
     assert measure["items"] == {"B": 2} and set(measure["parts"]) == {"B"}
@@ -508,15 +512,6 @@ def test_the_references_block_holds_part_a_and_the_curated_decisions_and_the_ind
     # one batched render (plus the root and one archive check per 📦 title); nothing re-reads the StageConfiguration
     verbs = [(family, verb) for family, verb, _ in wf.calls]
     assert verbs.count(("lightning_rod", "render_nodes")) == 1 and verbs.count(("node", "ancestors")) == 3
-
-
-def test_the_standing_gatherer_s_references_block_is_the_tool_mode_block_byte_for_byte():
-    tool, _ = build(policies=AIRLOCK_POLICY)
-    with room_policies(AIRLOCK_POLICY):
-        alone = asyncio.run(V.references(airlock_packet(), wf=IndexWF(), packet_path="/x/deterministic-packet.txt"))
-    assert alone["text"].replace("the packet file, /x/deterministic-packet.txt", "the packet file") == \
-        tool["references"]["text"]
-    assert alone["entries"] == tool["references"]["entries"] and alone["decisions"] == tool["references"]["decisions"]
 
 
 def test_part_c_names_only_outside_references_first_decision_first_with_paths():

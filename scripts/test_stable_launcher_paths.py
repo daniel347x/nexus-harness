@@ -1,7 +1,7 @@
 """Regression and static guard for canonical launcher paths (`published_source.stable_entry`, U06-L4).
 
 Contract: UnitSpec [ap:C7MJ6Y] rev 4 · LOCKED (§2.7, §6.4, §9, §14).
-Every reusable prompt, socket, message, or printed command emitted by the 15 writers and `oc_ask.OC_SH`
+Every reusable prompt, socket, message, or printed command emitted by the 12 writers and `oc_ask.OC_SH`
 must resolve via `published_source.stable_entry(..., origin=__file__)` rather than embedding a runtime
 snapshot path (`/var/lib/opencode-companion/runtime/…`) or hardcoded checkout path, while internal
 same-snapshot child subprocess calls stay pinned to `HERE`/`REPO`/`Path(__file__)`.
@@ -220,11 +220,9 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
     import oc_view_answer
     import oc_view_find
     import oc_view_now
-    import oc_view_research
 
     for mod, rel in (
         (oc_view_answer, "oc_view_answer.py"),
-        (oc_view_research, "oc_view_research.py"),
         (oc_view_find, "oc_view_find.py"),
         (oc_view_now, "oc_view_now.py"),
         (oc_view, "oc_view.py"),
@@ -232,7 +230,7 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
     ):
         _bind_file(monkeypatch, mod, snap, rel)
 
-    # shlex.quote prompt writers: oc_view_answer, oc_view_research (sealed + tool)
+    # shlex.quote prompt writer: oc_view_answer
     ans_scratch = tmp_path / "ans"
     ans = oc_view_answer.prepare_answer(
         {"runId": "r1", "target": "[ap:PROG01]", "title": "Demo", "scratch": str(ans_scratch)},
@@ -240,20 +238,6 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
         clauses=[],
     )
     assert f"bash {quoted_oc}" in ans["brief"] and str(snap) not in ans["brief"]
-
-    res_scratch = tmp_path / "res"
-    sealed = oc_view_research.prepare_research(
-        {"runId": "r2", "target": "[ap:PROG01]", "title": "Demo", "scratch": str(res_scratch)},
-        {"text": "Packet", "inventory": [], "orientation": "Frame", "toc": ""},
-    )
-    assert f"bash {quoted_oc}" in sealed["prompt"] and str(snap) not in sealed["prompt"]
-
-    tool_res = oc_view_research.prepare_research(
-        {"runId": "r3", "target": "[ap:PROG01]", "title": "Demo", "scratch": str(tmp_path / "res2")},
-        {"text": "Packet", "inventory": [], "orientation": "Frame", "toc": ""},
-        tools={"ceiling": 200_000, "selection": 100_000, "route": "gathered", "job": "select"},
-    )
-    assert f"bash {quoted_oc}" in tool_res["prompt"] and str(snap) not in tool_res["prompt"]
 
     # oc_view_find, oc_view_now
     fp = oc_view_find.find_prompt("where is it?", index_path="/tmp/i", answer_path="/tmp/a", programs=1, recent=0)
@@ -346,7 +330,6 @@ REQUIRED_STABLE_WRITERS: dict[str, tuple[str, ...]] = {
     "oc_optimizer.py": ("<module>", "compose_prompt", "once_over_brief"),
     "oc_engine.py": ("daily_brief",),
     "oc_view_answer.py": ("prepare_answer",),
-    "oc_view_research.py": ("prepare_research", "_prepare_tool_research", "trim_research"),
     "oc_view_find.py": ("find_prompt", "wait_on_line"),
     "oc_view_now.py": ("wait_on_line",),
     "oc_view.py": ("run_result_pages",),
@@ -447,7 +430,7 @@ def _calls_stable_entry(node: ast.AST) -> bool:
 
 
 def test_static_inventory_of_15_writers_oc_ask_and_subprocess_allowlist():
-    """Verify every one of the 15 writers + oc_ask.OC_SH calls stable_entry with zero pinned/hardcoded
+    """Verify every one of the 12 writers + oc_ask.OC_SH calls stable_entry with zero pinned/hardcoded
     reusable paths, internal subprocesses remain pinned, and no unallowlisted pinned writer exists in scripts/."""
     # (A) Every required writer target uses stable_entry and contains no snapshot-pinned launcher expression.
     for rel, scopes in REQUIRED_STABLE_WRITERS.items():

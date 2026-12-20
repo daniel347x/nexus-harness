@@ -4,13 +4,10 @@
 one complete live-only cached scry of the root (archived subtrees under it named,
 never read back in full) and the existing inventory adapter,
 then follows durable references absent from that inventory. ``select_sources``
-is its pure, fixtureable selection/measurement/cut owner. Bodies are self notes,
-never implicit report subtrees; selected windows do not overlap.
-``probe_program`` supplies archive-inclusive identities without AP body reads;
-clock-only changes and growing-assignment purpose changes remain qualified.
-Unrelated outside sources remain context, not program-record triggers. Logical
-registry-report and actual-job ownership is separate from discovery location;
-orientation fingerprints independently retain the purpose/contract exceptions.
+is its pure selection and measurement owner. Bodies are self notes, never
+implicit report subtrees; selected windows do not overlap. Source inventory,
+archive gaps and recorded ownership remain explicit without version diffing,
+packet reuse or purpose fingerprints.
 
 All clocks in this module are Unix seconds. Native message clocks are converted
 from milliseconds at the reader boundary. Selection scales are soft targets:
@@ -31,7 +28,6 @@ import inspect
 import json
 import math
 import re
-import sqlite3
 import time
 
 from oc_archive_inventory import HandleIndex, inventory_from_scry, inventory_row
@@ -40,7 +36,6 @@ from workflowy_read import split_node_read
 
 
 POLICY = "boom-story-v3-4"
-SMALL_TOKENS = 32_000
 STORY_TOKENS = 100_000
 LARGE_TOKENS = 300_000
 RECENT_BYTES = 65_536
@@ -66,8 +61,8 @@ STATE_TITLE = re.compile(r"^\W*ConductorState(?:\s*·|\s*$)")  # `⚙️ Conduct
 CLASSES = ("purpose", "skyview", "brief", "assignment", "report", "decision", "plan", "scope",
            "ledger", "state", "human", "working", "quick_leg", "leg", "consolidation", "program", "messages", "card",
            "stage", "authorization")
-# A block's id in the packet file (B0001 …, the changes file C0001 …): the first field of its own `###` heading.
-BLOCK_HEADING = re.compile(r"^### ([BC]\d{4}) · ", re.M)
+# A block's id in this packet file (B0001 …): the first field of its own `###` heading.
+BLOCK_HEADING = re.compile(r"^### (B\d{4}) · ", re.M)
 
 
 def _get(value, key, default=None):
@@ -179,7 +174,7 @@ def _boom_socket(row):
 
 def without_answers(rows):
     """`rows` without the boom's answer nodes and anything under them, and without the boom's own sockets (`🧰 Boom
-    answer ·`, `🔬 Boom research ·`: an agent's brief), order kept: the packet, its changes and the metadata probe
+    answer ·`, `🔬 Boom research ·`: an agent's brief), order kept: the fresh packet
     leave them out, so a kept answer or a brief is never read back as a program record or counted as a change. A
     socket's children (the 💬 Q&As its agent asked) stay: they are the program's agents' own answers."""
     dropped, kept = set(), []
@@ -328,36 +323,6 @@ def _provenance(row):
                if row.get(key)}}
 
 
-def _version(row):
-    note = row.get("note")
-    return {"createdAt": _seconds(row.get("created_at")), "modifiedAt": _seconds(row.get("modified_at")),
-            "fingerprint": _hash([row.get("name") or "", note]) if isinstance(note, str) else None,
-            "nameFingerprint": _hash(row.get("name") or ""), "selfBytes": row.get("self_bytes"),
-            "name": row.get("name") or "", "handle": row.get("ap_id") or row["id"],
-            "parent": row.get("parent_id"), "inProgram": row.get("in_program", True),
-            "completed": row.get("completed"), "observed": True, "incorporated": False,
-            "pending": not isinstance(note, str), "ranges": [], "omissions": []}
-
-
-def _different(before, after):
-    """Clocks are witnesses, not progress: moving unchanged content is not new work."""
-    if not isinstance(before, dict):
-        return True
-    if before.get("fingerprint") is not None and after.get("fingerprint") is not None:
-        return (before["fingerprint"] != after["fingerprint"] or before.get("completed") != after.get("completed"))
-    if before.get("fingerprint") != after.get("fingerprint"):
-        return True
-    return any(before.get(key) != after.get(key) for key in ("createdAt", "modifiedAt", "completed"))
-
-
-def _contract_text(item):
-    """The text a purpose fingerprint covers. A quick assignment is its prefix before the
-    first Result/PARTIAL heading, without trailing blank lines: appending the first Result
-    (and its blank separator) to a growing socket is not a changed contract."""
-    text = item.get("text") or ""
-    return text.rstrip() if item.get("class") == "assignment" else text
-
-
 def _windows(note, *, plan=False):
     """Actual plan/purpose sections of long specs, with exact inclusive line windows.
 
@@ -436,7 +401,7 @@ def _item(row, kind, section, *, ranges=None, number=None, attribution=None, pri
             "completed": row.get("completed"), "provenance": _provenance(row), "conductor": number,
             "attribution": attribution, "ranges": [list(window) for window in ranges], "lineCount": line_count,
             "full": ranges == [(1, line_count)], "original": _measure(note or ""),
-            "fingerprint": _version(row)["fingerprint"], "text": _body(note, ranges) if isinstance(note, str) else None,
+            "text": _body(note, ranges) if isinstance(note, str) else None,
             "priority": priority, "eligible": eligible, "reason": reason, "inProgram": row.get("in_program", True),
             "origin": _origin(row)}
 
@@ -662,83 +627,23 @@ def card_frame(card, keys=("purpose", "result", "owed")) -> str:
     return "\n\n".join(sections)
 
 
-def _frame_item(item):
-    """One orientation item as the frame shows it: whole (_render), cropped head and tail (fit_frame's crop), or a
-    current Brief by reference (fit_frame's first step)."""
-    if not item.get("byReference"):
-        return _render(item)
-    rev = re.search(r"\brev\s*(\d+)\b", str(item.get("title") or ""), re.I)
-    facts = [str(item["handle"])]
-    if item.get("conductor") is not None:
-        facts.append(f"for -{item['conductor']:03d}")
-    if rev:
-        facts.append(f"rev {rev.group(1)}")
-    facts.append(f"{len(item.get('text') or ''):,} characters")
-    block = f"{item['block']} · " if item.get("block") else ""
-    return (f"### {block}{item['class']} · {item['handle']} · {item['title']} · by reference here\n"
-            f"- {' · '.join(facts)}: a current Brief, not inline because the frame was over its limit; read it with "
-            "node.read offset/limit.")
-
-
 # @beacon[
 #   id=oc-view-story@frame_text,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Join card_frame and the selected orientation items for every boom reader; Room-backed invocation Briefs remain not known rather than discovered here, while explicit non-Room fixture Brief items retain their selected order and fit_frame shaping. Tool mode appends its other-sources index separately.,
+#   comment=Join the whole card and selected whole orientation items for every Boom reader; recorded Briefs retain their order and missing invocation Briefs remain explicitly not known, never discovered from prose or cropped for a model ceiling.,
 # ]
 def frame_text(card, items) -> str:
-    """Join card_frame(card) and the selected orientation items, whole or as fit_frame shaped them.
+    """Join card_frame(card) and the selected orientation items whole.
 
     Selected SkyView and quick assignment items keep their order. Brief items from
     non-Room fixture inputs remain supported; this function does not discover invocation Briefs.
     """
-    return "\n\n".join(part for part in (card_frame(card), *(_frame_item(item) for item in items)) if part)
-
-
-FRAME_FLOOR = 4_000  # the least fit_frame keeps of a cropped Brief or SkyView, head and tail
-
-
-# @beacon[
-#   id=oc-view-story@fit_frame,
-#   slice_labels=opc-boom,
-#   kind=ast,
-#   comment=Long-frame fallback when card, SkyView, current Briefs and quick assignment exceed the caller's limit (half its ceiling): turns older Briefs into reference lines, then head/tail crops the newest Brief and SkyView around a handle pointer while keeping the card, assignment and appended index whole.,
-# ]
-def fit_frame(packet, card, limit_characters):
-    """→ (orientation, record): the packet's orientation within `limit_characters` where §4 can bring it there, and
-    what it did ({"limitCharacters", "beforeCharacters", "afterCharacters", "byReference", "cropped"}), or the
-    orientation untouched and None. The packet's items and its file keep every text whole; only the frame changes."""
-    orientation = str((packet or {}).get("orientation") or "")
-    if len(orientation) <= limit_characters:
-        return orientation, None
-    items = [dict(item) for item in (packet or {}).get("items") or [] if item.get("section") == "orientation"]
-    briefs = [item for item in items if item.get("class") == "brief"]
-    newest = max(briefs, key=lambda item: (item.get("createdAt") or 0, item.get("order") or 0)) if briefs else None
-    record = {"limitCharacters": limit_characters, "beforeCharacters": len(orientation), "byReference": [], "cropped": []}
-    for item in briefs:
-        if item is not newest:
-            item["byReference"] = True
-            record["byReference"].append(item["handle"])
-    text = frame_text(card, items)
-    for item in [newest, *(item for item in items if item.get("class") == "skyview")]:
-        body = str((item or {}).get("text") or "")
-        if item is None or len(text) <= limit_characters or len(body) <= FRAME_FLOOR:
-            continue
-        keep = max(FRAME_FLOOR, len(body) - (len(text) - limit_characters) - 200)
-        if keep >= len(body):
-            continue
-        head = keep * 2 // 3
-        line = (f"\n… [{len(body) - keep:,} characters elided: the whole text is {item['handle']}; read it with "
-                "node.read offset/limit] …\n")
-        item.update(text=body[:head] + line + body[len(body) - (keep - head):], cropped=True)
-        record["cropped"].append({"handle": item["handle"], "class": item["class"], "elidedCharacters": len(body) - keep})
-        text = frame_text(card, items)
-    record["afterCharacters"] = len(text)
-    return text, record
+    return "\n\n".join(part for part in (card_frame(card), *(_render(item) for item in items)) if part)
 
 
 def _leg_list(sockets, candidates, selected, index, classes, root, *, ordered=False):
-    """Every leg of the program, in history order, for the gatherer's brief: handle, title, unit, leg, status
+    """Every leg of the program, in history order, for the packet and TOC: handle, title, unit, leg, status
     ("result", "no Result yet" or "unread"), Conductor, rendered size and whether the packet carries it. A leg
     whose title names no "Leg N" is numbered by its place among its unit's legs. `ordered` keeps the given order
     (a quick program's legs, already in the packet's order)."""
@@ -776,7 +681,7 @@ def _crop(text, width):
 
 
 def _consolidation_list(records, candidates, selected):
-    """Every consolidator's record the packet guarantees (_consolidations), in history order, for the gatherer's brief:
+    """Every consolidator's record the packet guarantees (_consolidations), in history order, for the packet and TOC:
     handle, title, kind (FINAL, PREFIX or a quick program's history summary), form, state, scope, Conductor, rendered
     size and whether the packet carries it (an unread note is listed, not carried)."""
     chosen = {id(item) for item in selected}
@@ -803,16 +708,14 @@ def _consolidation_list(records, candidates, selected):
 #   kind=ast,
 #   comment=Select deterministic evidence with whole protected records, recorded orientation and honest source qualifications; standing finalization drops only oldest soft notes at 300K tokens, while a question can retain the whole packet without a soft target.,
 # ]
-def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None, block_prefix="B",
-                   program_kind=None, policy_data=None, soft_target=LARGE_TOKENS):
-    """Select an ordinary full/delta bundle from complete normalized self-note rows.
+def select_sources(rows, interface, *, card=None, sessions=None,
+                    program_kind=None, policy_data=None, soft_target=LARGE_TOKENS):
+    """Select fresh deterministic evidence from complete normalized self-note rows.
 
     This is the public fixture seam. No hint, clock, I/O, native-session survival
     filter or rendered subtree parser participates in ordinary selection.
-    All changed sources can supply delta context, but ``changed`` means program
-    records only; the independent purpose fingerprint covers outside contracts.
     ``inProgram`` records discovery; ``programRecord`` also recognizes this
-    program's registered reports and actual policy.job, even on direct recovery.
+    program's registered reports and actual policy.job.
     A full program's leg Results and every consolidator's FINAL (or an open scope's
     current PREFIX) are priority 0 like its reports: never dropped by the soft
     target, and counted in the measured packet. ``legs`` lists every leg and
@@ -823,8 +726,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     current; the one live ConductorState is the root's direct child carrying that record, every other copy soft
     history. The live StageConfiguration is a guaranteed overlay from the authored live ConductorState,
     and Dan's Authorization is guaranteed history. Each selected item
-    gets its block id (``block_prefix`` B, the changes file's C, then 0001 … in packet order), the first field of
-    its heading.
+    gets its block id (B0001 … in packet order), the first field of its heading.
     """
     rows = [row for row in without_answers(rows) if not _registry_fixture(row)]
     rows = [inventory_row(dict(row), order) for order, row in enumerate(rows)]
@@ -1095,30 +997,11 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         if item["id"] in explanation_refs and item["class"] in {"human", "working"}:
             item.update(eligible=True, priority=min(item["priority"], 2), reason="Referenced by a selected explanatory account")
 
-    versions = {row["id"]: {**_version(row), "class": "program" if root and row["id"] == root["id"] else classes[row["id"]]} for row in rows}
     primary_records = set(report_ids)
     if job:
         primary_records.add(job["id"])
-    for identifier, version in versions.items():
-        # Location cannot revoke explicit ownership. Conversely, a report/result
-        # tag or an arbitrary outside link does not establish primary ownership.
-        version["programRecord"] = bool(version["inProgram"] or identifier in primary_records)
     for item in candidates:
-        item["programRecord"] = versions[item["id"]]["programRecord"]
-    old_nodes = (previous_cut or {}).get("nodes") or {}
-    changed_ids = {identifier for identifier, version in versions.items() if _different(old_nodes.get(identifier), version)}
-    # A change a gathered delta was offered but did not incorporate stays a change:
-    # it is offered again until an account actually incorporates it. It never makes
-    # an update due on its own (only real record changes do).
-    offered_ids = changed_ids | {identifier for identifier in versions
-                                 if (old_nodes.get(identifier) or {}).get("pendingChange")}
-    # Disappearing from one discovery scope is not proof of new work: archive
-    # relocation or a moved container can change discovery without changing a
-    # source. Direct registry references above still recover those reports.
-    # Do not spend a generation on an outside explanation alone. Keep those
-    # changed identities for selection/cuts when a build is otherwise due.
-    changed = None if previous_cut is None else any(versions[identifier]["programRecord"] for identifier in changed_ids)
-    changed_reports = {item["conductor"] for item in candidates if item["class"] == "report" and item["id"] in changed_ids}
+        item["programRecord"] = bool(item["inProgram"] or item["id"] in primary_records)
     target = soft_target
     selected, omitted = [], []
     total = 0
@@ -1130,12 +1013,6 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
             continue
         if not item["eligible"]:
             reason = item["reason"]
-        elif delta and previous_cut is not None and item["id"] not in offered_ids:
-            # A delta carries changed records only: orientation and overlays (plans,
-            # scopes, Ledger, ConductorState, the root) too, only when they changed.
-            if item["section"] != "history" or not (item["class"] in {"brief", "decision", "human"}
-                                                    and item.get("conductor") in changed_reports):
-                reason = "Unchanged since the base account; the base retains this evidence"
         size = len(_render(item))
         if reason:
             omitted.append({"id": item["id"], "handle": item["handle"], "class": item["class"], "ranges": item["ranges"],
@@ -1156,25 +1033,9 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     for position, item in zip(leg_positions, ordered_legs):
         selected[position] = item
     # Block ids in packet order, the first field of each block's heading (_render): the table of contents (packet_toc)
-    # and `rg -n '^### B[0-9]{4} · '` find every block by it. The changes file's are C… (block_prefix).
+    # and `rg -n '^### B[0-9]{4} · '` find every block by it.
     for number, item in enumerate(selected, 1):
-        item["block"] = f"{block_prefix}{number:04d}"
-    # Preserve an incorporated unchanged version on a delta; metadata alone does
-    # not magically incorporate unread or deliberately omitted sources.
-    for identifier, version in versions.items():
-        if delta and identifier not in changed_ids and identifier in old_nodes:
-            for field in ("incorporated", "pending", "ranges", "omissions", "pendingChange"):
-                if field in old_nodes[identifier]:
-                    version[field] = old_nodes[identifier][field]
-        own = [item for item in selected if item["id"] == identifier]
-        if own:
-            version["ranges"] = [list(window) for window in _merge_ranges([tuple(window) for item in own for window in item["ranges"]])]
-            version["incorporated"], version["pending"] = True, False
-            version.pop("pendingChange", None)
-            count = own[0]["lineCount"]
-            version["omissions"] = _missing_ranges(version["ranges"], count)
-        elif any(item["id"] == identifier for item in omitted):
-            version["deliberatelyOmitted"] = [item["reason"] for item in omitted if item["id"] == identifier]
+        item["block"] = f"B{number:04d}"
     legs = _leg_list(sockets if full_program else
                      [(index.rows[item["id"]], "result") for item in candidates if item["class"] == "quick_leg"],
                      candidates, selected, index, classes, root, ordered=not full_program)
@@ -1182,36 +1043,23 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
 
     purpose_card = (card or {}).get("purpose") or {}
     purpose_card = purpose_card.get("text") if isinstance(purpose_card, dict) else purpose_card
-    # The purpose fingerprint covers every orientation source, selected or not: a delta
-    # (which carries orientation only when it changed) fingerprints the same purpose.
-    orientation = [item for item in candidates if item["section"] == "orientation" and item["eligible"]
-                   and item["text"] is not None]
-    purpose_fingerprint = _hash([purpose_card, [(item["id"], item["class"], _contract_text(item)) for item in orientation]])
     sections = {name: "\n\n".join(_render(item) for item in selected if item["section"] == name)
                 for name in section_order}
     # The frame every reader gets first (frame_text): the card whole, its Result and Owed a dated snapshot, then the
-    # SkyView, the current Briefs and a quick assignment. A delta's frame is the card and its changed orientation.
+    # SkyView, recorded Briefs and the actual quick assignment.
     briefs_unknown_notice = (
         "Current Briefs: not known (no first-class tenure Brief assignment is recorded in Room)."
         if full_program and newest.get("briefs_known") is False
         else None
     )
     sections["orientation"] = frame_text(card, [item for item in selected if item["section"] == "orientation"])
-    if briefs_unknown_notice and not delta:
+    if briefs_unknown_notice:
         sections["orientation"] = (
             f"{sections['orientation']}\n\n{briefs_unknown_notice}"
             if sections["orientation"] else briefs_unknown_notice
         )
     card_overlay = card_text(card, ("result", "owed"))
     reported = [entry for entry in registry if entry.get("report")]
-    highest = max(reported, key=lambda entry: entry["number"], default=None)
-    report_versions = {}
-    for entry in reported:
-        report = index.resolve(entry["report"])
-        report_versions[str(entry["number"])] = {"report": entry["report"], "id": report["id"] if report else None,
-                                                **(versions[report["id"]] if report else {"modifiedAt": None, "fingerprint": None, "incorporated": False, "pending": True})}
-    watermark = {"conductor": highest["number"] if highest else None, "report": highest["report"] if highest else None,
-                 "modifiedAt": report_versions.get(str(highest["number"]), {}).get("modifiedAt") if highest else None}
     measurements = {kind: {"candidate": {"items": 0, "characters": 0, "bytes": 0, "estimatedTokens": 0},
                            "selected": {"items": 0, "characters": 0, "bytes": 0, "estimatedTokens": 0}} for kind in CLASSES}
     for key, items in (("candidate", candidates), ("selected", selected)):
@@ -1231,11 +1079,10 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         qualifications.append(briefs_unknown_notice)
     result = {"program": (root or {}).get("id"), "handle": (root or {}).get("ap_id") or (root or {}).get("id"),
             "title": (root or {}).get("title") or "", "items": selected, "inventory": inventory,
-            "cut": {"nodes": versions, "messages": {}}, "purposeFingerprint": purpose_fingerprint,
-            "watermark": watermark, "reportVersions": report_versions, "measurements": measurements,
+            "measurements": measurements,
             "coverage": {"status": "partial" if missing else "complete", "trimmed": bool(omitted or any(not item["full"] for item in selected)),
                          "missing": missing, "omissions": omitted}, "registry": registry, "quick": quick if not full_program else None,
-            "changed": changed, "selectionTargetTokens": target, "policy": POLICY, "qualifications": qualifications,
+            "selectionTargetTokens": target, "policy": POLICY, "qualifications": qualifications,
             "legs": legs, "consolidations": finals, **sections}
     result["measurements"]["purpose"] = {key: {"items": int(bool(purpose_card)), **_measure(card_text(card, ("purpose",)))}
                                              for key in ("candidate", "selected")}
@@ -1245,16 +1092,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
             measured["items"] += int(bool(card_overlay))
             for field, value in _measure(card_overlay).items():
                 measured[field] += value
-    result = _finalize(result)
-    result["purposeSources"] = [{"id": item["id"], "handle": item["handle"], "class": item["class"],
-                                  "ranges": item["ranges"], "contractFingerprint": _hash(_contract_text(item)),
-                                  **{key: versions[item["id"]].get(key) for key in ("createdAt", "modifiedAt", "nameFingerprint", "selfBytes")}}
-                                 for item in orientation]
-    full = (select_sources(rows, interface, card=card, sessions=sessions, program_kind=program_kind,
-                           policy_data=policy_data) if delta and previous_cut is not None else result)
-    result["fullSelection"] = {key: full["coverage"][key] for key in ("characters", "bytes", "estimatedTokens")}
-    result["fullEstimatedTokens"] = result["fullSelection"]["estimatedTokens"]
-    return result
+    return _finalize(result)
 
 
 def _json_reply(reply):
@@ -1500,44 +1338,15 @@ def _left_out_archives(reply, live):
     return omissions
 
 
-def _packet_items(packet):
-    if not isinstance(packet, dict):
-        return []
-    if isinstance(packet.get("bundle"), dict):
-        return _packet_items(packet["bundle"])
-    return [item for item in packet.get("items") or [] if isinstance(item, dict) and isinstance(item.get("text"), str)]
-
-
-def _apply_packet(result, packet, regather):
-    """Reuse only exactly versioned covered windows; supplement everything else."""
-    previous = _packet_items(packet)
-    if regather or not previous or isinstance(packet, dict) and packet.get("policy", POLICY) != POLICY:
-        return "regather"
-    reused = 0
-    for item in result["items"]:
-        same = next((old for old in previous if old.get("id") == item["id"] and old.get("fingerprint") == item["fingerprint"]
-                     and old.get("ranges") == item["ranges"] and old.get("text") == item["text"]), None)
-        if same:
-            # Item text is self-contained; no scratch pointers survive publication.
-            item["text"] = same["text"]
-            reused += 1
-    return "reuse" if reused == len(result["items"]) else "supplement"
-
-
 def _finalize(result, current=None):
     """Rebuild exact packet text and measurements, dropping only oldest soft notes at the soft target."""
     from oc_view_cache import opus_tokens
 
     result["measurements"].pop("framing", None)
-    old_render = _measure(result.get("text") or "")
     current = current or {"text": "", "messages": [], "errors": []}
     current_text = current.get("text") or ""
     if current_text:
         result["current"] = current_text
-    for message in current.get("messages") or []:
-        key = message.get("id") or _hash([message.get("sessionId"), message.get("at"), message.get("text")])
-        result["cut"]["messages"][key] = {"sessionId": message.get("sessionId"), "at": message.get("at"),
-                                               "fingerprint": _hash(message.get("text") or ""), "incorporated": True}
     for error in current.get("errors") or []:
         result["coverage"]["missing"].append({"class": "messages", "reason": str(error), "pending": True})
     heading = f"# Program evidence · {result.get('handle') or 'unknown'} · {result.get('title') or 'unknown title'}\n"
@@ -1613,11 +1422,6 @@ def _finalize(result, current=None):
             measured[field] -= value
     result["coverage"].update(_measure(result["text"]), status="partial" if result["coverage"]["missing"] else "complete")
     result["estimatedTokens"] = result["coverage"]["estimatedTokens"]
-    if "fullSelection" in result:
-        for field in ("characters", "bytes"):
-            result["fullSelection"][field] += result["coverage"][field] - old_render[field]
-        result["fullSelection"]["estimatedTokens"] = math.ceil(result["fullSelection"]["characters"] / 4)
-        result["fullEstimatedTokens"] = result["fullSelection"]["estimatedTokens"]
     result["measurements"]["messages"] = {key: {"items": len(current.get("messages") or []), **_measure(current_text)} for key in ("candidate", "selected")}
     selected_characters = sum(value["selected"]["characters"] for value in result["measurements"].values())
     selected_bytes = sum(value["selected"]["bytes"] for value in result["measurements"].values())
@@ -1627,7 +1431,7 @@ def _finalize(result, current=None):
     return result
 
 
-TOC_BUDGET = 132_000        # the table's characters inline in a gatherer's first message (about 60K Opus tokens)
+TOC_BUDGET = 132_000        # the table's inline characters; the full TOC stays on disk
 TOC_TITLE = 128             # a block's title is cropped here in the table,
 TOC_DECISION_TITLE = 256    # a DECISION's here (most DECISION titles run past 128)
 # @beacon[
@@ -1644,8 +1448,8 @@ TOC_CONVENTIONS = (
     "an earlier-record Dock, 📦 when archived; by reference: a record of the program's own outside its tree); a size is "
     "in characters, a 📦 before the title an archived node, "
     "`DECISION+` a DECISION the DECISIONs list names. An id (B0001 …) is this run's packet file's block id, the first "
-    "field of the block's own `### B0001 · ` heading: use it to find a block, never as a manifest locator (a manifest "
-    "keeps `ap HANDLE` and `render node read` windows) and never outside this run. Lines are 1-based, as `sed -n` and "
+    "field of the block's own `### B0001 · ` heading: use it to find a block only within this run. "
+    "Lines are 1-based, as `sed -n` and "
     "`rg -n` print them (OpenCode's read tool counts its offset differently). Over its inline budget the table "
     "shortens, never touching the frame or the current plan and record overlays (the live plan, scopes, Ledger, "
     "ConductorState, StageConfiguration and program root): soft lines (human accounts, working notes) fold first, then the largest "
@@ -1720,17 +1524,15 @@ def _toc_origin(origin):
 #   id=oc-view-story@packet_toc,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The gatherer's table of contents of the packet file (and a question's delta's, of its changes file: frame=False), built from exactly the text written to it (line feeds as the file has them) and its selected items in one pass: one line per block (id, 1-based line range, size in characters, kind, handle, title cropped at 128 or a DECISION's at 256; a FINAL's scope, a leg Result's leg, unit and note lines, the StageConfiguration's and the program root's configuration), under one heading per section and Conductor (no Conductor named split by origin: live, an earlier-record Dock with 📦 when archived, or by reference), one line each for the registry spine, the current material and the Source qualifications; the inline form walks back to the budget in three steps, never the orientation or the current overlays, which stay whole even past the budget (soft lines folded into their group's heading, the group with the most first; then the largest groups collapsed, all but their DECISION and FINAL/PREFIX lines; those last, TOC_LAST's kinds, oldest first by creation time, each group's folded ones one line with their counts, ids and dates), the full form lists everything; a block it cannot find, or a note line that looks like a block heading, is named.,
+#   comment=Build an exact LF packet table of contents with 1-based block ranges, measured sizes, kinds, handles, source origin and configuration facts; the full file lists every block while only its inline view folds soft lines and oldest decision/FINAL groups, never orientation or current overlays.,
 # ]
-def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET, listed=(), frame=True) -> dict:
+def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET, listed=()) -> dict:
     """→ {"text" (the whole table, for packet-toc.md), "inline" (within `budget` characters unless what is never
     moved passes it alone), "entries", "measure"}.
 
     `text` is exactly what the packet file holds (default: the bundle's text with its line feeds normalized, as
     oc_view_research._write writes it); `path` and `toc_path` are named in the table's head; `listed` holds the ids
-    of the DECISIONs the curated DECISION list names (their kind reads `DECISION+`). `frame` False (a question's
-    delta: the changes file's table, its C blocks) names the orientation group as the changed orientation, which is
-    not inline in that reader's first message.
+    of the DECISIONs the curated DECISION list names (their kind reads `DECISION+`).
 
     A table within `budget` goes inline whole. Over it, the walk-back (Dan, 2026-11-16: recency decides which
     DECISIONs go) takes one step at a time until it fits, never touching the orientation or the current overlays
@@ -1809,9 +1611,7 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
         for entry in rows:
             kinds[entry["kind"]] += 1
             origins[entry["origin"]] += 1
-        name = (("Orientation · the frame, inline in your first message" if frame else
-                 "Orientation · changed since the earlier answer (the card is always at the file's head)")
-                if key[0] == "orientation" else
+        name = ("Orientation · the frame, inline in your first message" if key[0] == "orientation" else
                 "Current plan and record overlays" if key[0] == "overlays" else
                 f"History · Conductor -{key[1]:03d}" if key[1] is not None else
                 "History · no Conductor named" if registry else "History")
@@ -1922,18 +1722,13 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
 #   kind=ast,
 #   comment=Gather one program's live-only scry and archive-inclusive omission metadata, Room.program/Room.program_kind pointers and complete Room-backed tenures with Briefs explicitly not known; no root-note registry or message prose becomes an invocation reading set. Earlier-record Docks come strictly from Unit 7's cut ledger, with gaps and ledger errors explicit; an injected Room supports offline tests.,
 # ]
-async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
-                         regather=False, delta=False, current=None, changes_cut=None, earlier_records=False,
+async def gather_program(program, *, wf=None, card=None, sessions=None, current=None, earlier_records=False,
                          room=None, soft_target=LARGE_TOKENS):
     """Gather one program with whole large responses; never print on success.
 
     ``current`` may be the owner's already-read current_material dictionary. A
-    packet is a prior self-contained bundle with ``items``; ordinary matching
-    checks identities, versions and windows, never its old hint or model prose.
     Owned connections use the existing fresh-socket stdlib client, not the SDK's
     size-limited SSE decoder; injected clients must support complete source replies.
-    ``changes_cut`` (a base account's cut) adds ``result["changes"]``: the delta
-    selection against that cut from the same rows, without current material.
     ``earlier_records`` (tool mode, specification [ap:GMOCN3] §5.4) adds the
     earlier-record Docks `oc.sh archive_cut` left beside the root, as the
     program's own records placed after the root and before its live rows, with
@@ -1946,16 +1741,15 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     The root's scry is live-only: an archive planted under a live root (a unit
     "archived whole for size") is not read back in full on every gather. One
     metadata-only, archive-inclusive peek finds each such subtree, and the packet
-    names it as a deliberate omission the gatherer can read by handle; a program
+    names it as a deliberate omission the answerer can read by handle; a program
     with none gets the same packet as before. An archived root (a sealed program)
     is archive-served whole by the same live-only scry.
     """
     if wf is None:
         from oc_seal import SealClient
         async with SealClient() as client:
-            return await gather_program(program, wf=client, card=card, sessions=sessions, previous_cut=previous_cut,
-                                        packet=packet, regather=regather, delta=delta, current=current,
-                                        changes_cut=changes_cut, earlier_records=earlier_records, room=room,
+            return await gather_program(program, wf=client, card=card, sessions=sessions, current=current,
+                                        earlier_records=earlier_records, room=room,
                                         soft_target=soft_target)
     missing, rows, left_out, archive_notes = [], [], [], []
     try:
@@ -2041,7 +1835,7 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
                 rows.append(extra)
                 seen.add(extra["id"])
         index = HandleIndex(rows)
-    result = select_sources(rows, interface, card=card, previous_cut=previous_cut, delta=delta, sessions=sessions,
+    result = select_sources(rows, interface, card=card, sessions=sessions,
                             program_kind=program_kind, soft_target=soft_target)
     result["handle"] = result.get("handle") or program
     result["coverage"]["missing"].extend(missing)
@@ -2049,7 +1843,6 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
         result["coverage"]["omissions"].extend(left_out)
         result["coverage"]["trimmed"] = True
     result["qualifications"].extend(archive_notes)
-    result["gatheringAction"] = _apply_packet(result, packet, regather)
     if earlier_records:
         result["earlierRecords"] = earlier
         if earlier:
@@ -2059,12 +1852,6 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
                                                    f" ({record['nodes']} nodes{', archived' if record['archived'] else ''},"
                                                    f" from {record['source']})" for record in earlier) + ".")
         result["qualifications"].extend(earlier_notes)
-    if changes_cut is not None:
-        changes = select_sources(rows, interface, card=card, previous_cut=changes_cut, delta=True, sessions=sessions,
-                                 block_prefix="C", program_kind=program_kind)
-        changes["handle"] = result["handle"]
-        changes["coverage"]["missing"].extend(missing)
-        result["changes"] = _finalize(changes)
     if current is None:
         registry = result["registry"]
         native = _sessions(sessions)
@@ -2072,163 +1859,6 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
                        "card": card, "handle": result["handle"]}
         current = await asyncio.to_thread(current_material, current_row)
     return _finalize(result, current)
-
-
-def _purpose_sources(value):
-    if isinstance(value, dict):
-        value = value.get("purposeSources", value.get("sources", []))
-    return [source for source in value or [] if isinstance(source, dict) and source.get("id")]
-
-
-def _metadata_change(before, after):
-    """True for a changed metadata witness, None when clocks alone moved.
-
-    A clock-only touch may be archive movement. Bodies/fingerprints, gathered
-    later, decide whether that candidate is progress. Equal metadata is an
-    observed cache hit, not a proof against same-size coarse-clock edits.
-    """
-    if before is None:
-        return True
-    known = False
-    for field in ("nameFingerprint", "selfBytes", "completed"):
-        if before.get(field) is not None and after.get(field) is not None:
-            known = True
-            if before[field] != after[field]:
-                return True
-    before_clock, after_clock = before.get("modifiedAt"), after.get("modifiedAt")
-    if before_clock is not None and after_clock is not None:
-        if before_clock != after_clock:
-            return None
-        known = True
-    return False if known else None
-
-
-# @beacon[
-#   id=oc-view-story@probe_program,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Metadata-only archive-inclusive inventory retains discovery location and known logical program ownership on sources and missing locators; unrelated context cannot become progress and unread evidence stays pending while purpose uncertainty remains independent.,
-# ]
-async def probe_program(program, *, wf, previous_cut=None, purpose_sources=None):
-    """Cheap identities-only inventory; no node.read, scry, body or refresh calls.
-
-    ``purpose_sources`` is a full bundle's ``purposeSources`` list (a bundle is
-    also accepted). ``changed`` and ``purposeChanged`` are bool or None. None
-    means metadata cannot settle the question, notably clock-only movement or
-    a changed growing quick assignment: only its prefix fingerprint can prove
-    a contract edit. The owner can retain the known account with that explicit
-    qualification, or verify sources in an eligible background gather.
-
-    The returned inventory deliberately includes lower-priority candidates and
-    known archived locators missing discovery. A research gatherer corresponds
-    these identities to its packet's full/partial windows rather than assuming
-    the previous focus selected every body. Metadata sizes are labelled bytes;
-    no note bodies (including peek's incidental Dock description) are returned.
-    Unrelated outside changes remain in the inventory, not ``changedSources``;
-    an undiscovered source stays uncertain until a qualified background gather.
-    Known logical primary ownership survives metadata projection independently
-    of discovery location; seeing metadata still does not incorporate its body.
-    """
-    errors, metadata = [], []
-    root = {}
-    try:
-        reply = _json_reply(await wf.call("anchor", "dock.peek", {"dock_handle": program, "recursive": True,
-                            "descend_policy": "all", "include_completed": True, "include_archives": True, "detail": "full"}))
-        if not isinstance(reply, dict) or not isinstance(reply.get("rows"), list):
-            raise RuntimeError("Metadata inventory has no structured rows")
-        if reply.get("recursive") is False or reply.get("descend_policy", "all") != "all":
-            raise RuntimeError("Metadata inventory did not traverse child Docks")
-        selection = reply.get("selection") or {}
-        if selection.get("completed_excluded", 0) or selection.get("recent"):
-            raise RuntimeError("Metadata inventory excluded completed or older records")
-        if reply.get("count") is not None and reply["count"] != len(reply["rows"]):
-            raise RuntimeError("Metadata inventory count mismatch")
-        metadata = reply["rows"]
-        if isinstance(reply.get("root"), dict):
-            root = reply["root"]
-        else:
-            ancestry = _json_reply(await wf.call("node", "ancestors", {"node_handle": program, "detail": "full", "metrics": False, "markers": False}))
-            root = ancestry["rows"][-1]
-        root = {**root, "self_bytes": (reply.get("root_metrics") or {}).get("self_bytes", root.get("self_bytes"))}
-        metadata = [root, *without_answers(metadata)]  # a kept 🧾 Answer node is never a change
-    except Exception as error:
-        errors.append(f"Program metadata inventory unavailable: {error}")
-
-    old_nodes = (previous_cut or {}).get("nodes") or {}
-    purpose = _purpose_sources(purpose_sources)
-    purpose_by_id = {source["id"]: source for source in purpose}
-    inventory, versions, changes, uncertain = [], {}, [], []
-    seen = set()
-    for order, source in enumerate(metadata):
-        identifier = source.get("id") or source.get("uuid")
-        if not identifier or identifier in seen:
-            if identifier in seen:
-                errors.append(f"Duplicate metadata identity: {identifier}")
-            else:
-                errors.append("Metadata record has no canonical identity")
-            continue
-        seen.add(identifier)
-        # Project the existing metadata row; never retain a note/description or
-        # re-derive self size from an unread note through inventory_row.
-        normalized = inventory_row({**source, "id": identifier, "note": None}, order)
-        normalized["self_bytes"] = source.get("self_bytes")
-        version = _version(normalized)
-        version.update(pending=True, incorporated=False,
-                       programRecord=bool(version["inProgram"] or old_nodes.get(identifier, {}).get("programRecord")))
-        versions[identifier] = version
-        kind = "program" if identifier == (root.get("id") or root.get("uuid")) else purpose_by_id.get(identifier, {}).get("class") or _class(normalized)
-        if kind == "quick_leg" and previous_cut is not None and not any(source.get("class") == "assignment" for source in purpose):
-            kind = old_nodes.get(identifier, {}).get("class") or "working"
-        change = _metadata_change(old_nodes.get(identifier), version) if previous_cut is not None else None
-        if change is True and version["programRecord"]:
-            changes.append(identifier)
-        elif change is None:
-            uncertain.append(identifier)
-        inventory.append({"id": identifier, "handle": normalized.get("ap_id") or identifier,
-                          "title": normalized.get("title") or normalized.get("name"), "class": kind,
-                          "parent": normalized.get("parent_id"), "order": order, "completed": normalized.get("completed"),
-                          "createdAt": version["createdAt"], "modifiedAt": version["modifiedAt"],
-                          "selfBytes": source.get("self_bytes"), "sizeBasis": "metadata UTF-8 title plus note bytes",
-                           "nameFingerprint": version["nameFingerprint"], "fingerprint": None,
-                           "ranges": None, "full": None, "pending": True, "observed": True,
-                           "inProgram": version["inProgram"], "programRecord": version["programRecord"],
-                           "provenance": _provenance(source), "change": change})
-    for identifier, before in old_nodes.items():
-        if identifier not in versions:
-            # Keep direct locators visible when an archive parent/mount gap
-            # prevents subtree discovery. Absence does not become progress.
-            inventory.append({"id": identifier, "handle": before.get("handle") or identifier,
-                              "title": before.get("name") or "Previously observed source", "class": purpose_by_id.get(identifier, {}).get("class") or before.get("class") or "unknown",
-                              "parent": before.get("parent"), "createdAt": before.get("createdAt"), "modifiedAt": before.get("modifiedAt"),
-                               "selfBytes": before.get("selfBytes"), "fingerprint": None, "ranges": None, "full": None,
-                               "pending": True, "observed": False, "change": None, "inProgram": before.get("inProgram", True),
-                               "programRecord": before.get("programRecord", before.get("inProgram", True)),
-                              "reason": "Known source absent from metadata discovery; direct handle remains available"})
-            uncertain.append(identifier)
-    purpose_changes, purpose_unknown = [], []
-    for identifier, before in purpose_by_id.items():
-        after = versions.get(identifier)
-        difference = _metadata_change(before, after) if after else None
-        if before.get("class") == "assignment" and difference is not False:
-            purpose_unknown.append(identifier)
-        elif difference is True:
-            purpose_changes.append(identifier)
-        elif difference is None:
-            purpose_unknown.append(identifier)
-    for item in inventory:
-        if item["observed"] and item["id"] not in old_nodes and item["id"] not in purpose_by_id and item["class"] in {"skyview", "brief", "assignment"}:
-            purpose_changes.append(item["id"])
-    changed = True if changes else None if errors or uncertain or previous_cut is None else False
-    purpose_changed = True if purpose_changes else None if errors or purpose_unknown or not purpose else False
-    return {"program": root.get("id") or root.get("uuid"), "handle": program,
-            "title": root.get("title") or root.get("name") or "", "inventory": inventory,
-            "changed": changed, "purposeChanged": purpose_changed,
-            "changedSources": changes, "uncertainSources": uncertain,
-            "purposeChangedSources": purpose_changes, "purposeUncertainSources": purpose_unknown,
-            "purposeSources": purpose, "cut": {"nodes": versions, "messages": {}},
-            "coverage": {"status": "partial" if errors or any(not item["observed"] for item in inventory) else "complete",
-                         "missing": [*errors, *(item for item in inventory if not item["observed"])],
-                         "freshness": "metadata-only", "fingerprintsObserved": False}, "errors": errors}
 
 
 def _message(message, sid, number=None):

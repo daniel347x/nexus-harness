@@ -2,17 +2,32 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 import sys
 import pytest
+from engine.prog.boom import Boom
+from engine.room import Room
+from engine.state import schema as state_schema
+from engine.store import Store
 
 SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 
-class _ScopeRoom:
-    """In-memory Room double for Boom scope and exclusion tests (zero live store I/O)."""
+_STORES = []
+
+
+@pytest.fixture(autouse=True)
+def _close_private_stores():
+    yield
+    while _STORES:
+        _STORES.pop().close()
+
+
+class _ScopeRoom(Room):
+    """Real private Room over core program and session fixtures."""
 
     def __init__(
         self,
@@ -21,43 +36,30 @@ class _ScopeRoom:
         aliases: dict[str, str] | None = None,
         sessions: dict[str, dict] | None = None,
     ) -> None:
-        self.programs = programs or {}
-        self.aliases = aliases or {}
-        self.sessions = sessions or {}
-        self.store = self
-
-    def close(self) -> None:
-        return None
-
-    def resolve_boom_program(self, target: str) -> dict:
-        if target in self.programs:
-            return {"ok": True, "data": {"program": target}}
-        if target in self.aliases:
-            return {"ok": True, "data": {"program": self.aliases[target]}}
-        return {"ok": False, "error": {"code": "not_found", "message": f"unresolved: {target}"}}
-
-    def program(self, handle: str, *, live: bool = True) -> dict:
-        del live
-        row = self.programs.get(handle)
-        if row is None:
-            return {"ok": False, "error": {"code": "not_found", "message": handle}}
-        return {"ok": True, "data": dict(row)}
-
-    def open_sessions(self, *, socket=None, **kwargs) -> dict:
-        del kwargs
-        items = [dict(s) for s in self.sessions.values() if socket is None or s.get("socket") == socket]
-        return {"ok": True, "items": items}
-
-    def session(self, sid: str, *, live: bool = True) -> dict:
-        del live
-        row = self.sessions.get(sid)
-        if row is None:
-            return {"ok": False, "error": {"code": "not_found", "message": sid}}
-        return {"ok": True, "data": dict(row)}
-
-    def allocator(self, program: str) -> dict:
-        del program
-        return {"ok": False, "error": {"code": "not_found", "message": "none"}}
+        store = Store.memory()
+        _STORES.append(store)
+        state_schema.ensure(store)
+        Boom.ensure(store)
+        with store.write("state") as tx:
+            for handle, row in (programs or {}).items():
+                tx.execute(
+                    "INSERT INTO programs(id, kind, lifecycle, excluded_families) VALUES (?, 'full', 'open', ?)",
+                    (handle, json.dumps(row["excluded_families"]) if row["excluded_families"] is not None else None),
+                )
+            for sid, row in (sessions or {}).items():
+                values = {
+                    "id": sid, "engine": "opencode", "role": "worker", "program_kind": "freestanding",
+                    "close_on_done": 1, "holds_seat": 0, "covered_seq": 0, "started_at": 100,
+                    "stop_kind": "done", **row,
+                }
+                names = list(values)
+                tx.execute(
+                    f"INSERT INTO sessions ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})",
+                    tuple(values[name] for name in names),
+                )
+        for alias, handle in (aliases or {}).items():
+            Boom(store).register_program(handle.lower(), handle, aliases=[alias])
+        super().__init__(store)
 
 
 def test_three_scope_facts_else_unknown_target_program() -> None:
@@ -76,7 +78,7 @@ def test_three_scope_facts_else_unknown_target_program() -> None:
     assert s1.program == "[ap:PROG01]"
     assert s1.programless is False
     assert s1.exclusions == ("deepseek",)
-    assert s1.source == "program"
+    assert s1.source == "core"
 
     # Fact 2: target is a recorded session socket whose program names P.
     s2 = research.resolve_boom_scope("[ap:SOCK01]", room=room)
@@ -109,7 +111,9 @@ def test_live_exclusions_reread_each_stage() -> None:
     assert research.read_stage_exclusions(run, room=room) == ()
 
     # Tightening excluded_families during a wait governs the next stage read immediately.
-    room.programs["[ap:PROG02]"]["excluded_families"] = ["deepseek", "glm", "kimi"]
+    with room.store.write("state") as tx:
+        tx.execute("UPDATE programs SET excluded_families=? WHERE id=?",
+                   (json.dumps(["deepseek", "glm", "kimi"]), "[ap:PROG02]"))
     assert research.read_stage_exclusions(run, room=room) == ("deepseek", "glm", "kimi")
 
 
@@ -140,7 +144,7 @@ def test_choice_refusal_names_current_exclusion_declaration(monkeypatch) -> None
 
     monkeypatch.setattr(research.posture, "choose_seat", refuse)
     with pytest.raises(research.ScopeError) as exc:
-        research.choose_boom_seat("gatherer", program="[ap:PROG03]", room=room)
+        research.choose_boom_seat("answerer", program="[ap:PROG03]", room=room)
     assert exc.value.code == "exclusions_not_recorded"
     assert "oc.sh room program-meta set [ap:PROG03] --exclusions <families>" in str(exc.value)
     assert "room exclusions set" not in str(exc.value)
@@ -158,7 +162,7 @@ def test_neon_answerer_deliverable_succeeds_when_conversation_unavailable(monkey
                 "id": "agy-test-0001",
                 "engine": "antigravity",
                 "model": "gemini-4-neon",
-                "variant": "xhigh",
+                "effort": "xhigh",
                 "login": "dan@personal",
                 "context_window": 1_048_576,
                 "transcript_path": None,  # conversation copy unavailable!
@@ -181,31 +185,6 @@ def test_neon_answerer_deliverable_succeeds_when_conversation_unavailable(monkey
                 return '{"success": true, "ap_id": "[ap:ANS001]"}'
             return "{}"
 
-    async def fake_run_stage_seat(run, role, *, prepare, start, check, wf, log, progress=None, room=None, start_only=False):
-        del start, wf, log, progress, room, start_only
-        a_dir = research.attempt_folder(run["scratch"], role, 1)
-        row = {
-            "rung": 0,
-            "attempt": 1,
-            "attemptKey": research.attempt_key(run["runId"], role, 1),
-            "attemptDir": str(a_dir),
-            "agent": "quick-neon-xhigh",
-            "model": "antigravity/gemini-4-neon#xhigh",
-            "variant": "xhigh",
-            "session": "agy-test-0001",
-            "socket": "[ap:ANS001]",
-            "end": {"phase": "done", "category": "done"},
-            "nudged": False,
-            "reasons": [],
-        }
-        await prepare(row, None)
-        Path(row["deliverable"]).write_text("Verified standalone Neon answer body.", encoding="utf-8")
-        run.setdefault("seats", {})[role] = [row]
-        val = await check(row)
-        return row, val
-
-    monkeypatch.setattr(research, "run_stage_seat", fake_run_stage_seat)
-
     run = {
         "runId": "run-neon-1",
         "program": "[ap:PROG04]",
@@ -215,6 +194,16 @@ def test_neon_answerer_deliverable_succeeds_when_conversation_unavailable(monkey
         "result": "[ap:RES001]",
         "exclusions": ["deepseek"],
     }
+    folder = research.attempt_folder(run["scratch"], "answerer", 1)
+    path = folder / "answer.md"
+    path.write_text("Verified standalone Neon answer body.", encoding="utf-8")
+    run["seats"] = {"answerer": [{
+        "rung": None, "attempt": 1, "attemptKey": research.attempt_key(run["runId"], "answerer", 1),
+        "attemptDir": str(folder), "agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon",
+        "variant": "xhigh", "session": "agy-test-0001", "socket": "[ap:ANS001]",
+        "end": research._seat_terminal_end(room.session("agy-test-0001", live=False)["data"]),
+        "deliverable": str(path), "unchecked": str(folder / "unchecked.md"), "reasons": [],
+    }]}
     res = asyncio.run(oc_view_answer.answer(run, "Question prompt", wf=_FakeWF(), room=room))
     assert res["status"] == "ready"
     assert "Verified standalone Neon answer body." in res["text"]

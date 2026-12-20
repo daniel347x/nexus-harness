@@ -1,6 +1,6 @@
 """Isolated Unit 9 Chain 1 Chunk B tests: WO-6 real native decoders, WO-8 boom_seat_caller, and WO-5 cut-flag cleanup.
 
-All tests run strictly against private tmp_path fixtures and in-memory Room doubles under conftest.py:
+All tests run strictly against private tmp_path fixtures and real private Room stores under conftest.py:
 zero live stores, zero live hosts/OpenCode/Workflowy calls, zero mock replacements of claude_records or
 agy_records read_conversation, and zero mock replacements of oc_ask/oc_steer/oc_ring argument parsers.
 """
@@ -23,6 +23,9 @@ import allocator_providers  # noqa: E402
 import oc_view  # noqa: E402
 import oc_view_answer as answering  # noqa: E402
 import oc_view_research as research  # noqa: E402
+from engine.room import Room
+from engine.state import schema as state_schema
+from engine.store import Store
 
 NEON_HOST_UUID = "6c50ccaa-ed05-4d9c-a81c-c4bb22493693"
 NEON_SID = "agy-" + NEON_HOST_UUID
@@ -35,25 +38,43 @@ def _iso(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-class _MemRoom:
-    """In-memory Room double for isolated oc_view / oc_view_answer tests (zero live store I/O)."""
+_PRIVATE_STORES = []
+
+
+@pytest.fixture(autouse=True)
+def _close_private_rooms():
+    yield
+    while _PRIVATE_STORES:
+        _PRIVATE_STORES.pop().close()
+
+
+class _MemRoom(Room):
+    """Real in-memory Store and Room over explicitly seeded native observation rows."""
 
     def __init__(self, sessions: dict[str, dict[str, Any]], *, broken: bool = False) -> None:
-        self._sessions = {k: dict(v) for k, v in sessions.items()}
-        self._broken = broken
-        self.store = self
-
-    def close(self) -> None:
-        return None
-
-    def session(self, sid: str, *, live: bool = True) -> dict[str, Any]:
-        del live
-        if self._broken:
-            return {"ok": False, "error": {"code": "store_error", "message": "corrupt store"}}
-        row = self._sessions.get(sid)
-        if row is None:
-            return {"ok": False, "error": {"code": "not_found", "message": f"missing {sid}"}}
-        return {"ok": True, "data": dict(row)}
+        store = Store.memory()
+        _PRIVATE_STORES.append(store)
+        if not broken:
+            state_schema.ensure(store)
+        else:
+            super().__init__(store)
+            return
+        columns = {row["name"] for row in store.read("PRAGMA table_info(sessions)")}
+        with store.write("state") as tx:
+            for sid, observed in sessions.items():
+                row = {
+                    "engine": "opencode", "role": "worker", "program_kind": "freestanding",
+                    "close_on_done": 1, "holds_seat": 0, "covered_seq": 0, "started_at": T0,
+                    "stop_kind": "done", "stopped_at": T0 + 30,
+                    **observed, "id": sid,
+                }
+                assert set(row) <= columns
+                names = list(row)
+                tx.execute(
+                    f"INSERT INTO sessions ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})",
+                    tuple(row[name] for name in names),
+                )
+        super().__init__(store)
 
 
 class _FakeWF:
@@ -248,30 +269,6 @@ def _run_answer_with_seat(
         lambda model_id, path=None: {"window": 1_000_000},
     )
 
-    async def fake_run_stage_seat(run, role, *, prepare, start, check, wf, log, progress=None, room=None, start_only=False):
-        del start, wf, log, progress, room, start_only
-        a_dir = research.attempt_folder(run["scratch"], role, 1)
-        row = {
-            "rung": 0,
-            "attempt": 1,
-            "attemptKey": research.attempt_key(run["runId"], role, 1),
-            "attemptDir": str(a_dir),
-            "agent": agent,
-            "model": model,
-            "variant": "xhigh",
-            "session": sid,
-            "socket": "[ap:ANS001]",
-            "end": {"phase": "done", "category": "done"},
-            "nudged": False,
-            "reasons": [],
-        }
-        await prepare(row, None)
-        Path(row["deliverable"]).write_text(answer_text, encoding="utf-8")
-        run.setdefault("seats", {})[role] = [row]
-        val = await check(row)
-        return row, val
-
-    monkeypatch.setattr(research, "run_stage_seat", fake_run_stage_seat)
     run = {
         "runId": "run-u9-c1b-1",
         "program": "[ap:PROG01]",
@@ -281,6 +278,18 @@ def _run_answer_with_seat(
         "result": "[ap:RES001]",
         "exclusions": [],
     }
+    folder = research.attempt_folder(run["scratch"], "answerer", 1)
+    answer_path = folder / "answer.md"
+    answer_path.write_text(answer_text, encoding="utf-8")
+    observed = room.session(sid, live=False)["data"]
+    run["seats"] = {"answerer": [{
+        "rung": None, "ladder": None, "pool": None, "pool_read": None,
+        "attempt": 1, "attemptKey": research.attempt_key(run["runId"], "answerer", 1),
+        "attemptDir": str(folder), "agent": agent, "model": model.partition("#")[0],
+        "variant": "xhigh", "session": sid, "socket": "[ap:ANS001]",
+        "end": research._seat_terminal_end(observed),
+        "deliverable": str(answer_path), "unchecked": str(folder / "unchecked.md"), "reasons": [],
+    }]}
     return asyncio.run(answering.answer(run, "Question prompt", wf=_FakeWF(), room=room))
 
 
@@ -296,7 +305,7 @@ def test_wo6_claude_real_decoder_reports_counts_tokens_and_timing(monkeypatch: p
                 "id": CLAUDE_SID,
                 "engine": "claude",
                 "model": "claude-opus-5-5",
-                "variant": "xhigh",
+                "effort": "xhigh",
                 "login": "personal",
                 "context_window": 1_000_000,
                 "transcript_path": str(transcript),
@@ -342,7 +351,7 @@ def test_wo6_neon_real_decoder_reports_counts_tokens_and_timing(monkeypatch: pyt
                 "id": NEON_SID,
                 "engine": "antigravity",
                 "model": "gemini-4-neon",
-                "variant": "xhigh",
+                "effort": "xhigh",
                 "login": "dan@personal",
                 "context_window": 1_048_576,
                 "transcript_path": str(transcript),
@@ -395,7 +404,7 @@ def test_wo6_neon_missing_engine_session_id_raises_copy_unavailable_and_preserve
                 "id": NEON_SID,
                 "engine": "antigravity",
                 "model": "gemini-4-neon",
-                "variant": "xhigh",
+                "effort": "xhigh",
                 "login": "dan@personal",
                 "context_window": 1_048_576,
                 "transcript_path": str(transcript),
@@ -438,7 +447,7 @@ def test_wo6_decoder_parse_error_preserves_already_written_answer_md(
                 "id": CLAUDE_SID,
                 "engine": "claude",
                 "model": "claude-opus-5-5",
-                "variant": "xhigh",
+                "effort": "xhigh",
                 "login": "personal",
                 "context_window": 1_000_000,
                 "transcript_path": str(corrupt),
@@ -517,7 +526,7 @@ def test_wo6_neon_idless_planner_calls_fold_generic_clock_without_double_countin
                 "id": NEON_SID,
                 "engine": "antigravity",
                 "model": "gemini-4-neon",
-                "variant": "xhigh",
+                "effort": "xhigh",
                 "transcript_path": str(transcript),
                 "engine_session_id": NEON_NATIVE_UUID,
                 "run_dir": str(tmp_path),
@@ -588,7 +597,7 @@ def test_wo6_claude_outside_declared_shape_raises_decoder_error_and_preserves_an
                 "id": CLAUDE_SID,
                 "engine": "claude",
                 "model": "claude-opus-5-5",
-                "variant": "xhigh",
+                "effort": "xhigh",
                 "login": "personal",
                 "context_window": 1_000_000,
                 "transcript_path": str(transcript),
@@ -668,7 +677,7 @@ def test_wo6_neon_outside_declared_shape_raises_decoder_error_and_preserves_answ
                 "id": NEON_SID,
                 "engine": "antigravity",
                 "model": "gemini-4-neon",
-                "variant": "xhigh",
+                "effort": "xhigh",
                 "login": "dan@personal",
                 "context_window": 1_048_576,
                 "transcript_path": str(transcript),
@@ -735,7 +744,7 @@ def test_wo6_zero_key_fallback_on_neon_tool_input_and_shell_ask_keys(tmp_path: P
                 "id": NEON_SID,
                 "engine": "antigravity",
                 "model": "gemini-4-neon",
-                "variant": "xhigh",
+                "effort": "xhigh",
                 "transcript_path": str(transcript),
                 "engine_session_id": NEON_NATIVE_UUID,
                 "run_dir": str(tmp_path),
@@ -759,10 +768,10 @@ def test_wo8_boom_seat_caller_uses_i3_session_identity_and_room() -> None:
     """WO-8: boom_seat_caller(env={}) returns None (no TypeError) and valid I-3 env resolves Room.session(sid)."""
     room = _MemRoom(
         {
-            "cc-ans-1": {"id": "cc-ans-1", "launcher": "oc_view.answer", "role": "worker"},
-            "ses-res-1": {"id": "ses-res-1", "launcher": "oc_view.research", "role": "worker"},
-            "agy-find-1": {"id": "agy-find-1", "launcher": None, "role": "boom_finder"},
-            "cc-cond-1": {"id": "cc-cond-1", "launcher": "oc_launch", "role": "conductor"},
+            "cc-ans-1": {"id": "cc-ans-1", "row": "MGR_TOOL.boom", "role": "worker"},
+            "ses-res-1": {"id": "ses-res-1", "started_by_job": "job:oc-boom", "role": "worker"},
+            "agy-find-1": {"id": "agy-find-1", "row": "MGR_TOOL.finder", "role": "worker"},
+            "cc-cond-1": {"id": "cc-cond-1", "row": "CONDUCTOR.primary", "role": "conductor"},
         }
     )
 
@@ -779,14 +788,14 @@ def test_wo8_boom_seat_caller_uses_i3_session_identity_and_room() -> None:
     )
 
     # Valid I-3 env resolves Room.session(sid) without AttributeError.
-    assert oc_view.boom_seat_caller(env={"CC_CONTEXT_EXECUTION_ID": "cc-ans-1"}, room=room) == "oc_view.answer"
-    assert oc_view.boom_seat_caller(env={"OPENCODE_SESSION_ID": "ses-res-1"}, room=room) == "oc_view.research"
-    assert oc_view.boom_seat_caller(env={"AGY_CONTEXT_EXECUTION_ID": "agy-find-1"}, room=room) == "boom_finder"
+    assert oc_view.boom_seat_caller(env={"CC_CONTEXT_EXECUTION_ID": "cc-ans-1"}, room=room) == "MGR_TOOL.boom"
+    assert oc_view.boom_seat_caller(env={"OPENCODE_SESSION_ID": "ses-res-1"}, room=room) == "job:oc-boom"
+    assert oc_view.boom_seat_caller(env={"AGY_CONTEXT_EXECUTION_ID": "agy-find-1"}, room=room) == "MGR_TOOL.finder"
     assert oc_view.boom_seat_caller(env={"CC_CONTEXT_EXECUTION_ID": "cc-cond-1"}, room=room) is None
     assert oc_view.boom_seat_caller(env={"CC_CONTEXT_EXECUTION_ID": "cc-missing"}, room=room) is None
 
     # Non-not_found Room errors propagate visibly (zero swallow).
-    with pytest.raises(RuntimeError, match="corrupt store"):
+    with pytest.raises(RuntimeError, match="unknown_coverage"):
         oc_view.boom_seat_caller(env={"CC_CONTEXT_EXECUTION_ID": "cc-ans-1"}, room=_MemRoom({}, broken=True))
 
 
@@ -838,7 +847,7 @@ def _assert_all_commands_parse(text: str, *, require_subcmds: set[str]) -> list[
 
 
 def test_wo5_view_answer_and_research_briefs_parse_cleanly_with_zero_cut_or_retired_flags(tmp_path: Path) -> None:
-    """WO-5: oc_view_answer and oc_view_research emit only currently accepted ask/steer/ring flags."""
+    """The retained answering brief emits only currently accepted ask/steer/ring flags."""
     from oc_view_cache import tool_numbers
 
     run = {
@@ -861,20 +870,6 @@ def test_wo5_view_answer_and_research_briefs_parse_cleanly_with_zero_cut_or_reti
     for forbidden in ("--check-model", "--check-answer", "--when-idle", "seat wait", "--force "):
         assert forbidden not in brief_ans, f"forbidden {forbidden!r} found in answer brief"
     _assert_all_commands_parse(brief_ans, require_subcmds={"ask", "steer", "ring"})
-
-    bundle = {
-        "text": "# Packet\nBody.",
-        "orientation": "SkyView.",
-        "items": [],
-        "currentText": "",
-    }
-    res_run = {**run, "scratch": str(tmp_path / "res")}
-    prepared_res = research._prepare_tool_research(res_run, bundle, tool_numbers("large"))
-    brief_res = prepared_res["prompt"]
-
-    for forbidden in ("--check-model", "--check-answer", "--when-idle", "seat wait", "--force "):
-        assert forbidden not in brief_res, f"forbidden {forbidden!r} found in research brief"
-    _assert_all_commands_parse(brief_res, require_subcmds={"ask", "steer", "ring"})
 
 
 def test_wo5_engage_moves_emit_valid_ask_and_steer_commands_and_keep_force_context() -> None:

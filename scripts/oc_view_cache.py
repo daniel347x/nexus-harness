@@ -41,7 +41,7 @@ TOOL_DEFAULT_SIZE = "large"
 TOOL_MIN_TOKENS, TOOL_MAX_TOKENS = 30_000, 300_000
 ANSWER_ROOM_TOKENS = 150_000
 # The boom's history ([ap:NO3P6I] §1.4–1.6): one slim record per answered question, never swept; the answer node's
-# title; `--asked`'s default row count; the older records offered to the gatherer beyond the newest ten.
+# title and the default row count for the retained `--asked` history read.
 QUESTIONS = "questions"
 QUESTION_VERSION = 1
 RECORD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
