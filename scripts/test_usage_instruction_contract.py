@@ -189,3 +189,37 @@ def test_pool_diagram_filter_names_actual_closures_not_a_cash_route_rule():
     assert "Room.allocator(program).closed_families" in candidate_filter
     assert "OpenRouter retains its declared pool identity" in candidate_filter
     assert "cash_route_closed at C7" not in candidate_filter
+
+
+def test_posture_module_scopes_record_writes_and_preserves_the_claude_memo():
+    tree = ast.parse((SCRIPTS / "oc_posture.py").read_text())
+    doc = ast.get_docstring(tree)
+    assert "shared 60 s memo" in doc
+    assert "no allocator state or usage spend" in doc
+    assert "including failed bound reads" in doc
+    assert "writes nothing" not in doc
+
+
+def test_posture_selected_owner_docs_keep_provider_owned_memo_effects_explicit():
+    source = (SCRIPTS / "oc_posture.py").read_text()
+    tree = ast.parse(source)
+    for name in ("_read_claude_meters", "read_provider_meters", "build_posture", "main"):
+        owner = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+        assert "60 s memo" in ast.get_docstring(owner), name
+        if name in ("build_posture", "main"):
+            prefix = "\n".join(source.splitlines()[owner.lineno - 8:owner.lineno - 1])
+            assert "provider-owned memo" in prefix
+            assert "zero writes" not in prefix
+            assert "write-nothing" not in prefix
+
+
+def test_posture_replay_heading_and_reference_name_current_room_facts():
+    tree = ast.parse((SCRIPTS / "oc_posture.py").read_text())
+    render = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "render")
+    strings = [node.value for node in ast.walk(render) if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+    assert any("current Room facts" in value for value in strings)
+    assert not any("nothing after this moment is read" in value for value in strings)
+    guide = (ROOT / "docs/REFERENCE.md").read_text()
+    section = guide.split("## Usage database:", 1)[1].split("## Telemetry:", 1)[0]
+    assert "`posture --at TIME`" in section
+    assert "not a historical Room snapshot" in section

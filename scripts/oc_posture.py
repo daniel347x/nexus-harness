@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""oc.sh posture: read-only Room, direct provider meter, and recorded spend display.
+"""oc.sh posture: Room records, provider readings, and recorded spend display.
 
     oc.sh posture                              # direct provider meters, Room programs/queue/holds/spikes, 6h spend, drift
     oc.sh posture --json                       # the same as JSON
     oc.sh posture --at 2026-11-18T05:00:19Z    # replay recorded calls before a past UTC moment (no live meter reads)
     oc.sh posture --queue-file PATH            # a saved normalized queue JSON (tests, replays; - for stdin)
 
-Posture decides nothing and writes nothing:
+Posture assembly writes no allocator state or usage spend:
 - Queue, active holds, spikes, program lifecycle/pause/shows, and session roles come from Room (`engine.sqlite3`).
 - Usage spend comes from `usage.sqlite` opened strictly read-only (`?mode=ro`), as recorded with zero projections.
-- Provider meters come directly from F1 `oc_usage.claude_accounts_usage` and registered built-in provider
-  readers (or `not_known` naming the failure); selected logins come directly from `Room.login_selection()`
+- Claude meters use F1 `oc_usage.claude_accounts_usage`, including native auth and the bound reader's
+  shared 60 s memo per exact token on the real network path, including failed bound reads.
+  Registered built-in provider readers supply the other meters (or `not_known` naming the failure).
+  Provider-owned credential and memo effects are separate from posture's record assembly.
+  Selected logins come directly from `Room.login_selection()`
   (Claude) and live `chatgpt_accounts.opencode_active()` matched to `chatgpt-accounts.json` (ChatGPT), or
   `not known` on replay or failure.
 """
@@ -567,7 +570,7 @@ def _read_claude_meters(
     fetch=None,
     auth_runner=None,
 ) -> list[dict]:
-    """Read enrolled Claude accounts directly via F1 oc_usage.claude_accounts_usage."""
+    """Read enrolled Claude accounts via F1, with separate native auth and its bound reader's shared 60 s memo."""
     import oc_usage
 
     try:
@@ -739,7 +742,7 @@ def read_provider_meters(
     claude_fetch=None,
     claude_auth_runner=None,
 ) -> list[dict]:
-    """Query F1 Claude usage and built-in registered provider meters directly at the act."""
+    """Read F1 Claude usage through its shared 60 s memo and the registered built-in provider meters at the act."""
     import oc_usage_api
 
     if providers is None and not oc_usage_api.PROVIDERS:
@@ -818,7 +821,7 @@ def read_provider_meters(
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,opc-neon-usage,opc-allocator,
 #   kind=ast,
-#   comment=Assemble strictly read-only, write-nothing posture from Room (programs, allocator queue/holds/spikes, session roles, Claude login_selection), read-only usage.sqlite spend, direct F1 Claude and built-in provider meters, and live ChatGPT active selection; decides no bands/proposals/runaways/hold releases, marks absent queue rows not recorded and unreadable pauses unknown, keeps replay=True free of live engine calls, and emits drift only for stored contradictions.,
+#   comment=Assemble posture from Room records, read-only usage.sqlite spend, F1 Claude readings through the shared 60 s memo, registered provider meters and live ChatGPT selection; no allocator or usage-ledger writes in assembly, with provider-owned memo effects separate; computes no bands/proposals/runaways/hold releases, keeps absent queue rows and unreadable pauses explicit, omits live meters/selected-login reads on replay while retaining current Room facts, and emits drift only for stored contradictions.,
 # ]
 def build_posture(
     conn: sqlite3.Connection,
@@ -837,7 +840,7 @@ def build_posture(
     chatgpt_registry_path: str | Path | None = None,
     chatgpt_get=None,
 ) -> dict:
-    """Assemble first-class posture values from Room, read-only spend, direct provider meters, and live selected logins."""
+    """Assemble Room, spend, provider and selected-login values, retaining F1 Claude's shared 60 s memo boundary."""
     if queue is None:
         if queue_source == "none":
             queue = {"entries": [], "spikes": [], "warnings": []}
@@ -1070,7 +1073,7 @@ def render(report: dict, *, show_all: bool = False) -> str:
     from oc_common import cap_line
 
     out = [
-        f"Posture · {report['at']} ({'replay: nothing after this moment is read' if report['replay'] else 'live'})"
+        f"Posture · {report['at']} ({'replay: spend before this moment; current Room facts; no live meters' if report['replay'] else 'live'})"
     ]
     out.append("Providers:")
     if not report.get("providers"):
@@ -1187,10 +1190,10 @@ def _fail(message: str, *, as_json: bool, code: str = "unknown_coverage") -> int
 #   id=oc-posture@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=CLI entry point for oc.sh posture: opens usage.sqlite strictly read-only (?mode=ro) and Room (engine.sqlite3) with zero writes and zero swallows, printing first-class posture text or JSON and exiting 2 (or unknown_coverage JSON error) on any Room or DB failure.,
+#   comment=CLI entry point for oc.sh posture: reads usage.sqlite via mode=ro and Room records, keeping provider-owned memo effects (F1 Claude's shared 60 s memo) separate from allocator/usage writes; prints text or JSON and exits 2 (or an unknown_coverage JSON error) on Room or DB failure.,
 # ]
 def main(argv=None) -> int:
-    """Read first-class posture from Room, read-only usage.sqlite, and direct provider meters."""
+    """Display Room, read-only usage.sqlite and provider readings, including F1 Claude's shared 60 s memo."""
     parser = argparse.ArgumentParser(prog="oc.sh posture", description=__doc__.split("\n\n")[0])
     parser.add_argument("--json", action="store_true", help="print JSON")
     parser.add_argument("--all", action="store_true", help="show every program in the six-hour list")

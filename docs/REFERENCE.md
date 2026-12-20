@@ -1742,6 +1742,8 @@ allocator records, and recorded six-hour spend by family and Room session role. 
 pace ratios, login proposals or hold releases. Its display is not a seat-selection cache or a freshness-based
 ranking rule. At a start, `choose_seat` separately evaluates declared ladder candidates and reads live meters
 for eligible pooled DeepSeek groups; failed or partial pool readings remain `not known`.
+`posture --at TIME` bounds recorded spend before a past moment and omits live meter/selected-login
+reads; its program, queue and role facts still come from current Room, not a historical Room snapshot.
 `usage_db query --file PATH` runs
 SQL against the independent ledger. It makes no model calls or runtime changes.
 `usage_db speed` reports effective tokens a second (output plus reasoning over
