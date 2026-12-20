@@ -1117,8 +1117,12 @@ default: only the Navigator's human accounts, falling back to every human accoun
 chronological created-ascending); `--tab` names the target Workflowy tab (default `BOOM`); `--no-modal` skips the modal
 push; `--show-tools` includes one-line tool-call markers in session tails.
 **All three backends:** Claude Code (`cc-…`), OpenCode (`ses_…`) and Antigravity/Neon (`agy-…`) sessions appear wherever
-`oc.sh view` lists sessions. `Room` supplies title, ownership links (program, socket, parent) and recorded `shows`
-status (`busy`, `waiting`, `starting`, `recovering`, `idle`, `attention`, `gone`, `unknown`, with host/engine reasons);
+`oc.sh view` lists sessions. `Room` supplies title and ownership links (program, socket, parent).
+Its `shows` is a display projection, not a lifecycle enum: a gone process wins; an observed `running`,
+`prompt open` or `waiting (requires action)` turn keeps that wording, followed by `not known`,
+then `waiting on WAKE` for a recorded ring. Otherwise a known turn projects `idle`, or `no prompt open`
+on Neon; the result is null when no turn or ring supplies a shown state.
+`passing_since`, `refused`, `last_stop` and `close_requested` are separate overlays, not aliases for `shows`;
 each session's native transcript decoder (`claude_records`, `opencode_records`, `agy_records`) supplies its messages.
 `oc.sh peek --sid cc-…` and `oc.sh search` read the same copies in the same order: live first, then History's
 reduced copy, with `--original` preferring the verified full original over History; every block and summary names

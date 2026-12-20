@@ -1264,3 +1264,15 @@ def test_sid_reference_preserves_exact_then_unique_room_resolution():
         "not an engine inferred from SID spelling",
     ):
         assert current in text
+
+
+def test_view_reference_keeps_room_shows_distinct_from_lifecycle_overlays():
+    text = " ".join(_section("The boom").split())
+    assert "`shows` is a display projection, not a lifecycle enum" in text
+    for current in (
+        "`running`", "`prompt open`", "`waiting (requires action)`", "`not known`",
+        "`waiting on WAKE`", "`no prompt open`", "null when no turn or ring",
+        "`passing_since`", "`refused`", "`last_stop`", "`close_requested`",
+    ):
+        assert current in text
+    assert "status (`busy`, `waiting`, `starting`, `recovering`" not in text
