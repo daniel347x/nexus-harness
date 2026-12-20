@@ -845,7 +845,9 @@ class ViewRootsKind(LegacyKind):
         return view_roots.ViewRoots()
 
     def shard_of(self, args):
-        """GET [?rev=][&key=<root key>] (the one root whose whole inner history comes back); POST set, or an op."""
+        """GET [?rev=][&key=<root key>] returns that root's descriptor card; POST set, or an op.
+
+        The browser keeps the inner-history trail, not this server document."""
         if isinstance(args, Query):
             if set(args) - self.query_fields:
                 raise MarkError(400, 'schema', 'view-roots takes an optional rev=, key=<root key> or uncached=1')

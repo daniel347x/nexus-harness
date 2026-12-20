@@ -52,10 +52,9 @@ def read_marks():
 
     Nothing is kept between requests and no process-wide copy answers a read: the caller asks the engine store's
     own rows and counters through the returned ``MarkStore``, so a write another pane tab or device committed a
-    moment ago is what this read sees. A store that cannot be opened (no engine store at the configured path, an
-    unlisted or older schema) is a :class:`ReadFailure`, which every adapter answers as a 502 read failure naming
-    the reason; a pending mark migration stays ``MarkStore.require_migrated``'s own
-    ``MarkMigrationPendingError``."""
+    moment ago is what this read sees. A ``StoreError`` raised while opening the reader becomes a
+    :class:`ReadFailure` naming the reason. Exceptions from the caller's later row reads propagate;
+    this wrapper closes the reader in ``finally``."""
     from engine.mark import MarkStore
     from engine.store import StoreError
     try:
