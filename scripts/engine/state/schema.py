@@ -43,7 +43,7 @@ ACTIVE_PREDICATE: str = "close_requested_at IS NULL AND parked_reason IS NULL"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=12-step state DDL: programs 22, sessions 56 including step-10 app_act, step-11 stop_note and step-12 park columns (parked_reason idle/everyday, parked_generation CHECKed per engine, parked_at, idle_at), messages 36 and cutover 2+1; 116 managed facts; step 12 drops and recreates six partial indexes on the logical-open predicate (daily-counted open arm active), keeps both overlap indexes, zero SQL defaults or backfill.,
+#   comment=12-step state DDL: programs 22, sessions 56 including step-10 app_act, step-11 stop_note and step-12 park columns (parked_reason idle/everyday, parked_generation CHECKed per engine, parked_at, idle_at), messages 36 and cutover 2+1; 116 managed facts; step 12 drops and recreates six partial indexes on the logical-open predicate (daily-counted open arm active), keeps both overlap indexes, zero SQL defaults or backfill. messages.kind CHECK admits exactly steer, ask, answer, ring, notice and carry; messages declares no foreign keys, while supervision (session_supervision.deadline_id and base_gone_id, unit_notices.message_id) and operations (backup_deadlines.message_id) reference messages(id).,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
