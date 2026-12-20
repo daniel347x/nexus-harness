@@ -23,7 +23,7 @@ Content readers receive the engine and its recorded source, not an id-prefix gue
 
 - Claude uses `claude_records` at the recorded `transcript_path`; subagent attribution comes from the parent's Room row, with unrecorded fields left null.
 - OpenCode uses `opencode_records` and the native message API, with all pages consumed.
-- Neon uses the pure `agy_records` decoder at the recorded `transcript_full.jsonl` path. Unit 7 captures its reduced body and the reduced-History fact in the same archive transaction. That fact is read back before its spool can be purged.
+- Neon uses the pure `agy_records` decoder at the recorded `transcript_full.jsonl` path. Unit 7 writes and verifies its reduced body in `archive.sqlite3`, then records the reduced-History fact in a separate short `engine.sqlite3` transaction. That fact is read back before its spool can be purged.
 
 Post-C7 speaker provenance comes from the sending act. Existing V4 attribution is readable as `archival-legacy`, never recomputed into a new claim about who spoke.
 
@@ -122,7 +122,7 @@ The F2 purge is the one deletion route for rowed conversations. A close request 
 | OpenCode | Capture the native session and descendants, verify the original and live inbox/job/message conditions, then delete leaves first through the native API. | Reduced History plus the verified original; restore imports missing ancestors before descendants. |
 | Neon | Final reduced-History capture and readback under F2's lock order and live-use checks. | Reduced History only for new purges; no new raw-byte tar archive and no new native restore. |
 
-Neon's final purge capture takes `history_lock`, cohort and closure session locks, then the native conversation database's `F_OFD_SETLK`. Ordinary live capture does not take that final-purge lock. Shared native conversations and run-folder-only siblings follow the one F2 cohort rule; absence is not proof that another owner's capture happened.
+Neon's final purge capture takes `history_lock`, then the closure's native conversation database locks through `F_OFD_SETLK`; it does not take per-key `history_session_locks`. Ordinary live capture takes the shared History lock and per-key publication locks, not the final-purge native database locks. Shared native conversations and run-folder-only siblings follow the one F2 cohort rule; absence is not proof that another owner's capture happened.
 
 Unowned foreign Claude and Neon files are plainly deleted after the declared unowned/unmarked and live-use checks. Foreign OpenCode cleanup uses its live HTTP API. No extra undo ritual is required.
 
