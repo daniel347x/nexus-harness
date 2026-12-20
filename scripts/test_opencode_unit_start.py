@@ -110,9 +110,9 @@ def test_install_failure_stops_nothing(world, monkeypatch, failed_at):
 
 
 @pytest.mark.parametrize("changes,group,pid,rc,error", [
-    ({"active_state": "failed", "main_pid": None, "result": "exit-code", "exec_main_status": 124}, GROUP, None, 1,
+    ({"active_state": "failed", "main_pid": None, "result": "exit-code", "exec_main_status": "124"}, GROUP, None, 1,
      "opencode_start_timed_out"),
-    ({"active_state": "failed", "main_pid": None, "result": "exit-code", "exec_main_status": 1}, GROUP, None, 1,
+    ({"active_state": "failed", "main_pid": None, "result": "exit-code", "exec_main_status": "1"}, GROUP, None, 1,
      "opencode_start_failed"),
     ({"main_pid": 999}, GROUP, 456, 0, "server_container_mismatch"),
     ({"main_pid": None}, GROUP, 456, 0, "server_container_mismatch"),
@@ -174,6 +174,35 @@ def test_start_outcomes_never_retry(world, tmp_path, monkeypatch, changes, group
     assert commands(calls) == [START]
 
 
+def test_start_timeout_from_raw_systemctl_show_never_retries(monkeypatch):
+    """Exercise the real unit parser, whose ExecMainStatus is a string, not an integer."""
+    show = ["systemctl", "show"]
+    for prop in PROPERTIES:
+        show.extend(["-p", prop])
+    show.append(UNIT)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(list(argv))
+        if argv == START:
+            return Mock(returncode=1, stdout="", stderr="not classified")
+        assert argv == show
+        return Mock(returncode=0, stderr="", stdout=(
+            "ActiveState=failed\nSubState=failed\nResult=exit-code\nMainPID=0\n"
+            f"InvocationID=fixture\nControlGroup={GROUP}\nExecMainStatus=124\n"))
+
+    monkeypatch.setattr(s.subprocess, "run", run)
+    native_pid = Mock(side_effect=ConnectionRefusedError("No native server"))
+    monkeypatch.setattr(s, "service_pid", native_pid)
+    cgroup = Mock(side_effect=AssertionError("No native pid to inspect"))
+    monkeypatch.setattr(memory_cap_exec, "cgroup", cgroup)
+    with pytest.raises(TimeoutError, match="^opencode_start_timed_out$"):
+        s.start_service()
+    assert calls == [START, show]
+    native_pid.assert_called_once_with()
+    cgroup.assert_not_called()
+
+
 @pytest.mark.parametrize("failure,expected", [("success", 0), ("nonzero", 1), ("timeout", 124), ("http", 1)])
 def test_unit_start_native_readiness_and_one_notification(world, tmp_path, monkeypatch, failure, expected):
     _, calls = world
@@ -223,7 +252,7 @@ def test_boot_start_checks_existing_server_or_installs_and_starts(world, pid, co
     if not contained:
         state["main_pid"] = 999
     if late:
-        state.update(active_state="failed", main_pid=None, result="exit-code", exec_main_status=124)
+        state.update(active_state="failed", main_pid=None, result="exit-code", exec_main_status="124")
     if contained:
         assert s.cli_main(["--start"]) == 0
     else:

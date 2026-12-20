@@ -1327,7 +1327,7 @@ def _install_opencode_unit() -> None:
 
 
 def _read_service_start(returncode: int | None, *, existing_pid: int | None = None) -> int:
-    """One systemd read and one native identity, shared by starts and already-running boot checks."""
+    """Read unit and native identity once, normalizing exit status for starts and already-running boot checks."""
     state = oc_engine.unit_state(SERVICE_UNIT, properties=SERVICE_START_PROPERTIES)
     pid = existing_pid
     if pid is None:
@@ -1339,7 +1339,7 @@ def _read_service_start(returncode: int | None, *, existing_pid: int | None = No
         raise RestartOutcomeUncertainError('opencode_start_not_known: unit read failed')
     if (existing_pid is None and state['active_state'] != 'active'
             and not state['main_pid'] and state['result'] not in (None, 'success')):
-        if state['exec_main_status'] == 124:
+        if oc_engine._normalize_exit_status(state['exec_main_status']) == 124:
             raise TimeoutError('opencode_start_timed_out')
         raise RuntimeError('opencode_start_failed')
     if pid and state['main_pid'] != pid:

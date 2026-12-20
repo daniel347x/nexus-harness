@@ -47,9 +47,10 @@ def test_no_handoff_default_path_keeps_the_offline_maintenance_stop_branch():
     )[0]
     for current in (
         "offline maintenance can also require the verified stop",
-        "`opencode service start`",
-        "no handoff and no stop is needed",
-        "`opencode service restart`",
+        "starts `oc-opencode.service` through `start_service`",
+        "no handoff or verified stop is selected",
+        "native `opencode service stop`",
+        "before settings and the same unit start",
         "not a certificate that every native turn",
     ):
         assert current in steps
