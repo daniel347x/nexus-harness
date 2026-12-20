@@ -8,8 +8,8 @@
 // ones; only a new handle opened from there cuts them. The header row names the root first; the retained source and
 // its pop-up say where a session's socket sits in its program, from the sidebar's own tree (the page around this frame
 // answers; nothing here reads the inventory), one card per session.
-// The outer history, "Recent roots": the roots shown lately, each with its own inner history and Dan's note, shared by
-// the phone and the desktop through the pane server (view_roots.py, through the store glimpse.js hands in). A root is
+// The outer history, "Recent roots": root descriptors and Dan's notes shared by the phone and the desktop
+// through the pane server (view_roots.py, through the store glimpse.js hands in). A root is
 // the server's opaque view:<view_id> (mark_views); its back/forward trail (entries, cursor) is this device's own, in typed
 // localStorage (record_kind view_trail), and never on the server. Opening a root that is already listed brings its
 // digging back on this device; picking one from the list goes back to where it stood.
@@ -513,9 +513,9 @@ const opcViewHistory = (() => {
     }
 
     // ---- Recent roots (the outer history): the pane server's list through the store glimpse.js hands in (the marks
-    // layer's view-roots kind, whose cadence also brings the other device's changes). Every write goes out in order (one
-    // chain), each answered with the list; a root becoming current is a visit, a change to its inner history a save
-    // (debounced), a card picked from the list an open whose inner history is adopted.
+    // layer's view-roots kind, whose cadence also brings the other device's changes). Server writes go out in order
+    // (one chain), each answered with the list; a root becoming current is a descriptor visit. Inner-history changes
+    // save locally, and selecting a card uses this device's trail or its root descriptor.
     const outer = {status: roots ? 'loading' : 'off', list: [], limit: 30, limits: [10, 20, 30, 50, 100], notedMax: null, error: '', note: '',
       chain: Promise.resolve(), gen: 0, reads: 0, timer: null, pending: false, visiting: null, dirty: false, opening: null, filter: '', editing: null};
     // A card from the list, checked as the inner history checks its own root.
@@ -616,7 +616,7 @@ const opcViewHistory = (() => {
       outer.chain = outer.chain.then(send, send);
       return outer.chain;
     }
-    // This page's inner history as Recent roots keeps it (bounded as the page's own store is, and in bytes for the server).
+    // This page's local inner-history snapshot, also used to build note context; not a server save payload.
     function snapshot(inner = false) {
       if (inner) return {v: VERSION, n: state.n, cursor: state.cursor, entries: state.entries.map(wire)};
       const first = root(), key = first ? rootKey(first) : null; if (!key) return null;
@@ -638,10 +638,8 @@ const opcViewHistory = (() => {
       save();
       return Promise.resolve(null);
     }
-    // A root becoming current: listed again on top; a root already listed brings its digging back, ahead of the root
-    // shown (only while the inner history is still that root alone: a tap meanwhile wins).
     // A root becoming current: a typed visit opens (or mints) its mark_views row and answers the opaque view id this
-    // device's trail is keyed by. No entries/cursor trail rides along; opened's own trail, if any, is adopted inward.
+    // device's trail is keyed by. No entries/cursor trail rides along in the current descriptor request.
     function visit(entry) {
       const descriptor = descriptorFromRoot(entry);
       if (!roots || !descriptor.root_ref || outer.status === 'missing') return;
@@ -657,8 +655,8 @@ const opcViewHistory = (() => {
         if (outer.dirty) { outer.dirty = false; queueSave(); }
       });
     }
-    // A card picked from the list: that root's whole inner history, at its cursor, rendered. A typed descriptor
-    // with no server trail opens at this device's own trail for the root, else at the card itself.
+    // A card picked from the list uses this device's own trail for the root when present, else its descriptor.
+    // A returned legacy trail remains readable without making the current server a trail writer.
     async function select(key) {
       const first = root(), vid = isOpaqueViewId(key) ? key : activeViewId(key);
       if (first && (rootKey(first) === key || (vid && state.viewId === vid))) { closeRoots(); return true; }
@@ -930,10 +928,10 @@ const opcViewHistory = (() => {
       return [here, ...rest];
     }
 
-    // ---- Saved views (the marks layer's view-saved kind, which glimpse.js hands in as `saved`): one frozen copy per root
-    // of its whole inner history and cursor, with its own note, kept until unstarred and shared by the phone and the
-    // desktop. Keyed view:‹root key›, so a Recent-roots card's ★ is lit by a join at read time, never a second copy of
-    // its state. A ★ copies the card's note once; after that the two notes are independent.
+    // ---- Saved views (the marks layer's view-saved kind, which glimpse.js hands in as `saved`): a typed root
+    // descriptor with its own note, kept until unstarred and shared by the phone and the desktop. The opaque
+    // view:<view_id> joins the Recent-roots card's ★; inner trails stay on this device.
+    // A ★ copies the card's note once; after that the two notes are independent.
     const SHOW_KEY = 'pane_view_roots_show_v1:' + (device || 'page');
     const savedKey = key => 'view:' + key, savedOn = () => !!saved && !saved.gone?.() && (saved.available || saved.status?.() === 'error' || saved.status?.() === 'unavailable');
     // The only fields a saved view carries on the wire: the opaque id and its typed root descriptor (never a trail).
@@ -949,7 +947,7 @@ const opcViewHistory = (() => {
       openingShow: null, busy: new Set(), undo: null, undoTimer: null};
     // A direct Saved door selects this opening only; Recent roots keeps the switch's remembered choice.
     const savedMode = () => (views.openingShow ?? views.show) === 'saved' && savedOn();
-    // A saved view as a card: the same shape as a Recent-roots card (cleanCard's), from its frozen copy.
+    // A saved view as a card: the same shape as a Recent-roots card (cleanCard's), from its typed descriptor.
     function savedCard(key, value) {
       const entries = Array.isArray(value?.entries) ? value.entries.slice(0, MAX_ENTRIES) : [];
       const kind = value?.root_kind || value?.rootKind || 'node';
@@ -972,8 +970,8 @@ const opcViewHistory = (() => {
       return Object.entries(saved.entries()).filter(([k]) => k.startsWith('view:')).map(([k, v]) => savedCard(k.slice(5), v)).filter(Boolean)
         .sort((a, b) => (b.saved || 0) - (a.saved || 0));
     }
-    // What a ★ on a card saves: the root on screen from this page's own inner history (what its card shows, newer than
-    // the list's copy); any other card from Recent roots' copy, read without a visit (GET ?key=, no reordering).
+    // Trail material for note context: the root on screen, another root's device-local trail, or a descriptor read
+    // without a visit (GET ?key=, no reordering). The star writer separately sends only savedValue's descriptor/note.
     async function trailOf(card) {
       if (card.here) { const snap = snapshot(); return snap ? {entries: snap.entries, cursor: snap.cursor} : null; }
       const vid = isOpaqueViewId(card.key) ? card.key : card.viewId || null;
@@ -1082,7 +1080,7 @@ const opcViewHistory = (() => {
       return adopt(opened);
     }
     // A saved view's own note: the Edit Note window (note-editor.js, from this page or the page around it, with its
-    // Refine, and ✍️ writing from its frozen trail's renders: noteSubject), else the card's note box. Never the Recent-roots note of the same root.
+    // Refine, and ✍️ writing from its saved descriptor: noteSubject), else the card's note box. Never the Recent-roots note of the same root.
     function noteSaved(key) {
       const vid = isOpaqueViewId(key) ? key : activeViewId(key);
       const vkey = vid ? savedKey(vid) : null, value = vkey ? saved?.get(vkey) : null; if (!value) return false;
@@ -1199,7 +1197,7 @@ const opcViewHistory = (() => {
       for (const id of ['saved-open', 'menu-saved', 'empty-saved']) { const door = $(id); if (door) door.hidden = !savedOn(); }
       $('saved-open')?.setAttribute('aria-expanded', String(open && only));
       button.title = outer.status === 'missing' ? 'Recent roots need the pane server restarted once (bash transcription-pane/start.sh restart); the inner history works as before.' :
-        'Recent roots · ' + said + ' (the outer history): the roots you opened lately on the phone and the desktop, each with its own inner history and your note. Tap one to go back to where its digging went.';
+        'Recent roots · ' + said + ' (the outer history): the roots you opened lately on the phone and the desktop. The root and note are shared; inner history stays on this device.';
       button.setAttribute('aria-label', 'Recent roots · ' + said);
       if (open) paintPanel(force);
     }
@@ -1343,7 +1341,7 @@ const opcViewHistory = (() => {
         if (savedOn()) {
           const vkey = cardSavedKey(card), on = !!card.isSaved || (!!vkey && saved.has(vkey)), star = el('button', 'g-rcard-act g-rcard-star', on ? '★' : '☆');
           star.type = 'button'; star.dataset.act = 'star'; star.setAttribute('aria-pressed', String(on)); star.disabled = views.busy.has(card.key);
-          star.title = on ? 'Saved view: tap to unstar it (Undo for a few seconds)' : 'Save this view: a frozen copy of its inner history and where it stands, kept in ★ Saved until you unstar it';
+          star.title = on ? 'Saved view: tap to unstar it (Undo for a few seconds)' : 'Save this view: keep this root and your note in Saved; inner history stays on this device';
           star.setAttribute('aria-label', on ? 'Unstar this saved view' : 'Save this view'); foot.append(star);
         }
         if (card.isSaved && card.here) {
@@ -1413,7 +1411,7 @@ const opcViewHistory = (() => {
         const unknown = !!(saved && !saved.available && (saved.status?.() === 'error' || saved.status?.() === 'unavailable'));
         $('roots-status').textContent = outer.note ? outer.note : unknown ? '⚠ unavailable'
           : q && !shown.length ? 'Nothing matches “' + outer.filter.trim() + '”.'
-          : !all.length ? 'No saved views yet: ★ a card under All, or ⋯ → ★ Save this view. A saved view keeps its whole inner history until you unstar it.'
+          : !all.length ? 'No saved views yet: ★ a card under All, or ⋯ → ★ Save this view. A saved view keeps its root and note until you unstar it; inner history stays on this device.'
           : tagBar && tags.signature() ? shown.length + ' shown · the tag chips filter this saved list only.' : '';
         return;
       }

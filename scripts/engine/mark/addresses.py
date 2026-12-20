@@ -18,7 +18,7 @@ class MarkError(StoreError):
 
 
 class MarkMigrationPendingError(MarkError):
-    """The one-time mark migration has not run; every live path fails closed until it has."""
+    """Domain exception for callers reporting an incomplete one-time mark migration."""
 
 
 class MarkConflictError(MarkError):
