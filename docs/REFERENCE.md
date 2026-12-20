@@ -484,7 +484,13 @@ conversation (`--manager`), labelled with its true sender.
 
 ## The boom
 
-> Reconciled against joined `O3` (`scripts/oc_boom.py`, `config/boom.json`, `scripts/engine/prog/boom.py` schema `prog.boom` v3, `oc-boom.{service,timer}` with D-782 `TimeoutStartSec=21540` / `TimeoutStopSec=21540`) and Dan's `[ap:CDRNX9]` Cut 1 at `d2/part2 @ c0d11e6e1`; `oc_view.py` retains a Unit 9 Cut-1 answer-checker CLI flag cleanup seam for the final changed-dependency check.
+> Contract-based preparation for locked U01 revision 4, `[ap:LGYXOL]`, under `[ap:YZGC0A]`.
+> The committed App input is `82874d9160636ce5caeaae8907b7bd72d769c195`; core integration and final
+> source verification remain owed. The descriptions below are the required target, not proof of a joined
+> implementation or live activation. `prog.boom` v4 stays off main until the Manager's explicit publication go
+> and coordinated engine, App and host restart.
+> Historical source qualification remains `d2/part2 @ c0d11e6e1` (`O3` and Cut 1); that pin does not verify
+> the revision 4 target below.
 
 For burn rather than status, `oc.sh view --usage --since 6h` reads the SQLite ledger in seconds without a model
 or agent. It splits provider spend by named program and Manager lane, gives the window and ledger freshness,
@@ -494,17 +500,17 @@ and takes `--program '[ap:PROG]'` for a role split or `--json` for the same data
 the last 48 hours (`--since 6h`, `2d`, `90m`), one line each. Running programs come first, then the programs
 that need Dan (their 📇 card says halted, stuck or kept), then those Dan has paused (⏸, *paused since …*), then the ten newest finished, each with its card's
 first Owed item; idle Manager jobs collapse into one count line (`--all` lists everything), and starred programs
-halted beyond the window get one line. Sessions and messages come from OpenCode's own database read-only (the
-API when it cannot be read); cards, seals and stars from their local stores; History's program units, through
+halted beyond the window get one line. Managed program and session facts come from `Room`, conversation
+bodies from the native read-only decoders, and cards, seals and stars from their existing owners. History's program units, through
 `--find`'s index, keep a program whose conversations were all trimmed in the list under its real name, marked
 `📦 trimmed (in History)` (in `--json`, one of its `markers`); no Workflowy call. The compact and `-v` lines show
-each program's kind, first and last activity in Eastern time, and total agents across both backends (excluding
+each program's kind, first and last activity in Eastern time, and total agents across all three backends (excluding
 parked seat bases, using History's count when larger, and marked `≥` when a source was unreadable).
 Manager jobs show their kind and observed activity range too; JSON keeps `agentCount`, `updatedAt` and `firstAt`,
 and adds `programKind`, `lastAt` (milliseconds), `firstAtEt` and `lastAtEt` (Eastern time strings).
-Live session states come strictly from `Room`'s recorded `shows` field (`starting`, `busy`, `recovering`, `waiting`,
-`idle`, `attention`, `gone`, `unknown`), never from a shell-registry scan or a ten-minute quiet-grace timer; an
-unreadable source is reported as `unknown` with a note, never as idle or live. `--records`
+Live session states preserve `Room`'s actual phrases: only `running` / `prompt open` mean native busy;
+`waiting on ...` is a recorded wait, not guessed native activity. An explicit close request may display
+`closed`; missing facts stay not known. No shell-registry scan or quiet-grace timer supplies liveness. `--records`
 adds each listed program's cache-only records line. `-v` expands every running or needs-you program (or each
 `oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Progress | Result | Owed, the records pointers,
 the current Conductor's newest five assistant messages (and every one of its newest round) and latest tool call,
@@ -525,26 +531,24 @@ Curation/dispositions, take precedence over stale card/state/status cells. The s
 stay distinct (code: implemented, tested, reviewed, accepted, activated; a document or message: drafted, checked,
 reviewed, approved, sent). `--no-summary` leaves the account out: none is shown or built and no
 model or agent runs, a question or tool mode included (every other account option yields to it), while
-`-v` still shows the rest of each block at once; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the standing account's sealed
+`-v` still shows the rest of each block at once; `--summary-model MODEL[:EFFORT]` selects the standing account's sealed
 writer (default `claude-opus-5-5:high`, an unsuffixed model retains medium; refused beside a question). Explicit flags
-and their environment overrides win over defaults. During Claude-less days, an enabled `crunch_overlay:boom` ladder in
-`engine.sqlite3` (`oc.sh room allocator ladders --scope crunch_overlay:boom`) replaces the boom gatherer/answerer
-ladders without any crunch JSON file. `sealed_opencode` (OpenCode's public `experimental.generate.text` stopgap: one
-stateless combined prompt, explicit model and effort, no tools, MCP or session history, no automatic retry or Claude
-fallback) stays opt-in only.
+win over defaults. The explicit OpenCode writer uses the existing stateless text route, with no tools, MCP,
+session history, automatic retry or Claude fallback. The answerer and finder use their declared seat ladders.
 
-`--research-agent AGENT` explicitly requests a gatherer; `choose_boom_seat` routes the request through the
+`--answer-agent AGENT` explicitly requests an answerer; `choose_boom_seat` routes the request through the
 declared stage ladder and current seat-choice owner. A refused or unknown choice is an actual result, not a
 promise to substitute a default agent. Program-scoped builds read `Room.program(P).excluded_families`, and
 `read_stage_exclusions` reads that policy again before a stage starts. A missing declaration gives
 `exclusions_not_recorded`; only the authorized caller supplies its actual value through
 `oc.sh room program-meta set "[ap:P]" --exclusions FAMILIES`.
 
-Scope must resolve to an actual recorded Boom program or a recorded session/socket's program, or be explicitly
-declared with `--programless --exclusions FAMILIES`. The latter list is caller-supplied, not a program-policy
+Scope resolves through recorded Boom aliases first, then a real `Room.program` hit for a core-only program,
+a recorded session/socket's program, or an explicit
+`--programless --exclusions FAMILIES` declaration. The latter list is caller-supplied, not a program-policy
 override or an inference from the title. An unknown target is not implicitly programless. These scope and seat
-facts do not prove a program-filtered App cast, finder policy inheritance or automatic model recovery; those
-intended features remain unresolved where their current owner is absent. A running or expanded program's Conductors are
+reads do not register a program: only Boom's enqueue transaction owns registration and aliases. They do not prove
+finder policy inheritance or automatic model recovery. The read-only App has no cast chooser. A running or expanded program's Conductors are
 read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
 the last hour with its Conductors' newest words, deterministic and back in seconds (measured 8–10 s, the local
@@ -581,10 +585,11 @@ timestamps are not removed by that selection. It removes only the selected run's
 path matches that run. This is count-based receipt retention, not a seven-day sweep.
 
 **One verbose boom, look or ask.** `-v` with no question shows the program's **standing account** (the empty
-question): the latest stored account plus live context. A look checks its records for eligible changes; nothing
-rebuilds on a schedule. `--hint-file F` asks one
-named program a question (`--hint "…"` for a short one), and every question is a tool question (*Tool mode*, below: agents with tools dig,
-about 15 minutes), with its own cached answer (one per program × question) built from the program's records,
+question): the latest stored account plus live context. A compatible published account is reused within its
+successful-generation hour; a due verbose request queues a full replacement. Nothing builds merely because a
+timer aged. `--hint-file F` asks one
+named program a question (`--hint "…"` for a short one), and every question uses one tool-enabled answerer
+(*Tool mode*, below), with its own cached answer (one per program × question) built from the program's records,
 never on the standing account or another answer; a question with no program named, or several, refuses (*a
 question goes to one program: name it; with no question, -v shows every program's standing account*). The answer
 keeps the boom's account rules, a brief earlier trajectory, material contrary evidence, current obligations and
@@ -592,9 +597,9 @@ source gaps included. Agents pass the question on stdin with a quoted heredoc. *
 question boom, `--find` and any `--wait`/`--wait-on` in the background** (Claude Code: Bash `run_in_background: true`, `timeout: 3600000`;
 OpenCode: the shell tool's `background: true`) and answers Dan meanwhile: the command's end is its doorbell. Only a
 compact `oc.sh view` (no `-v`) stays in the foreground; it returns in seconds. A fork boom may wait in its own
-foreground (`--wait 540`): it blocks nobody. **What each reader receives, stage by stage** (the packet, the
-always-read frame, the references block, the table of contents, each threshold, how the gatherer's list becomes the
-writer's or the answering agent's prompt) is set out for Dan in the Manager App's ❓ Help, *The boom, stage by stage*
+foreground (`--wait 540`): it blocks nobody. **What each reader receives, stage by stage** (the standing
+packet and shared writer, or the question's frame, complete packet, references and table of contents)
+is set out for Dan in the Manager App's ❓ Help, *The boom, stage by stage*
 (`transcription-pane/static/help-content.js`, section `boom-stages`); the paragraphs below are the operator's detail.
 
 ```bash
@@ -604,12 +609,12 @@ EOF
 ```
 
 `--hint TEXT`, `--hint-file PATH` and `--hint-file -` are mutually exclusive and normalized identically (line
-endings become LF, trailing newlines go), so the same words make one key (with the same earlier questions
-attached, below); whitespace-only is the standing
-account; case, internal spaces and Unicode separators are preserved. Model/effort/policy are compatibility
-properties, not key fields. `--wait SECONDS` waits for the standing account's freshness check and any eligible
-replacement, even on a cache hit. A stored tool answer within its hour returns without waiting; past it `--wait`
-waits for its check and any delta (*A question asked again*, below).
+endings become LF, trailing newlines go); whitespace-only is the standing
+account. Case, internal spaces and Unicode separators are preserved. The key is the existing SHA-256 of
+compact UTF-8 JSON `[canonical program key, effective question or null]`, with no thread, tools, model or size
+discriminator. Model/effort/policy remain compatibility properties, not key fields. `--wait SECONDS` observes
+any actual pending replacement. A compatible exact-account answer within its hour returns unchanged;
+past it a due request queues a full build, not a source-difference check.
 If the receipt is still pending, it shows the known view and exits 2 (0 for proven Manager text) with one
 `--wait-on RUN` line: run it again (`oc.sh view --wait-on RUN --wait 540`; a Manager, `--wait 3000` in the
 background), never resending the question. A Manager's own foreground wait stops at 30 s (`oc_view_now.manager_call`
@@ -617,78 +622,50 @@ finds its call in its Claude transcript or OpenCode history; any other caller wa
 wait again in the background. A waiting call creates no Workflowy marker. A Manager's **fork boom** is optional: the same call from a fork, its
 final LF UTF-8 output appended once, byte-exact (`node.append_note text_file`), to the fork's Result.
 
-**Follow-ups.** Before a question's key is computed, one sealed call in the foreground (`oc_view_run.follow_up`,
-`oc_view_summary.combine_questions`; `--combiner-model`, default `claude-opus-5-5:xhigh`, measured at 3–10 s on 5–17K
-tokens) receives the question and the program's last 10 distinct stored questions (oldest first, each with its newest
-whole answer and its time; never the same words), plus Dan's own newest three when agents' questions have
-pushed them out of those ten (`THREAD_HUMAN_RESERVE`), and replies `{"base": N | null, "related": [N, …]}`
-(contract [ap:NO3P6I] §1.7; `COMBINER_RULES`, round 2's Part C with E3's Fix B, [ap:KLWN5E]). `base` is the one
-earlier question the new one repeats or nearly repeats; `related` is every other whose answer looked into what the new
-question asks, or part of it. An explicit reference always counts; an answer that looked into something else never
-does, even when it mentions a name, record, file, number or fact the new question also names. It selects, never
-rewrites: `follow_up` attaches base and related alike, oldest first, under *Earlier questions about this program*,
-and keeps the base's key as the decision's `base` (null on the bypass and on a failed call); a base makes the question
-a near-repeat, answered as a delta on that answer (*A question asked again*, below), its key still including it. The other candidates reach the gatherer
-one line each, with the same test as one choice (`COMBINER_BAR`), and it may add one with an `earlier N` line. Past 80K
-tokens across the ten (`THREAD_GUARD_TOKENS`) no call is made: the gatherer gets all ten (an answer over 4,000
-characters elided around its file's path) and picks with `earlier N`. The attached keys join the question's key in
-order, so the same words in another thread never share an answer; with none attached, the key is a plain question's.
-The decision is kept per question's words (`threads.json`, `words|tools`) until another question is answered, so a
-re-ask, a poll or `--wait-on` makes no new call (a decision kept before `base` reads as base null); a failed call
-answers the question on its own, with a note. The entry
-records the attached and dropped questions (`thread`), projected additively as `detail.summary.thread`.
-Beyond the ten, up to 40 older questions (`OLDER_QUESTIONS`, from the history below, one per distinct words) reach
-the gatherer one line each in the same form, naming their records, under *Older questions about this program*; it
-attaches one with `earlier N` too. **`--standalone`** is accepted and ignored, with one line on stderr: every
-question joins the program's shared history (a stored `standalone` mark no longer keeps one out; `--wait-on` still
-takes a legacy receipt's mark, so its second look keeps its key).
+**Questions enter under their own key.** A managed question observes only its exact account for retained
+freshness and cooldown. When a build is due, it queues immediately with no pre-queue model call or automatic
+selection of earlier answers. The answerer can read the program's permanent Q&A itself through `--asked` and
+`--answer`. A bare terminal retains NOW and standing reads, but a question fails with the existing `no_identity`
+meaning before enqueue; requester provenance comes from the existing I-3 owner, not an environment heuristic.
+**`--standalone`** remains accepted and ignored; every question belongs to the program's shared history.
 
 **The history** (contract [ap:NO3P6I] §1). Every answered question is kept for good as a slim record,
 `view-summaries/v2/‹program›/questions/‹run id›.json` (`v`, `runId`, `program`, `key`, `question`, `answer`,
 `askedAt`, `answeredAt`, `asker`, `nodes`, `size`, `partial`), written at publication beside the entry, one file per
-run (a second publication cycle of one run is `‹run›-2`), so a `--refresh` never loses the earlier answer. The sweep
-never removes it; the heavy entry beside it (cut, manifest, fingerprints) still ages out. `asker` is `{kind, session,
+answered run, so a `--refresh` never loses the earlier answer. The sweep
+never removes it; disposable heavy run/account material can age out. `asker` is `{kind, session,
 runtime, program, own}`: `kind` is `oc_managers.caller_identity` on the receipt's caller (`manager`, `fork`,
 `conductor`, `worker`, `lead_seat`, `helper`, `inbox`, `session`, `unknown`), `prompt_author` with
-`--prompt-author`; `own` when the asker's program is this one. Entries stored before the history are backfilled once,
-on a program's first history read and by every sweep before an entry can go (legacy asker: `prompt_author` when
-marked, else `manager`). `Cache.questions(since, limit)` reads them, newest first. Looking is free (no build, no model,
+`--prompt-author`; `own` when the asker's program is this one. Existing legacy record fields remain readable.
+`Cache.questions(since, limit)` reads them, newest first. Looking is free (no build, no model,
 no Workflowy write): **`oc.sh view "[ap:PROG]" --asked [--since 7d|ISO] [--limit N | --all] [--json]`** lists them, 10 by
 default (`--all` or `--limit 0` for every one; `+N more older · --all` when capped), one row each: `‹run› · ‹YYYY-MM-DD HH:MM›Z · ‹kind›[ own] · "‹question, 100›" · ‹size› ·
 ‹[ap:node] | no node›` (`--json`: the records without their answers); **`oc.sh view --answer RUN [--json]`** prints one
 word for word (a header, `Question:`, `Answer:`; over 400 lines, its head and tail and where the whole text is; an
 unknown run: exit 1, one line). **The answer node** `🧾 Answer · ‹run› · ‹the question's first words›` (its note: the
 header line, `Question:` and the question, `---`, then the answer byte for byte, verified by an exact read) is written
-by the boom under every **`--keep-under S`** (repeatable; also with `--answer RUN`; a joiner's are appended to the
-receipt's `keepUnder`): a build's by its owner at publication, a stored answer's by the command at once; with none,
+by the boom under every **`--keep-under S`** (repeatable; also with `--answer RUN`):
+a build's by its owner at publication, a stored answer's by the command at once; with none,
 under the run's own `🧰 Boom answer` socket. One node per (parent, run): an existing one is verified, never
 duplicated. It prints `🧾 Answer [ap:…] under [ap:S]`, or one `⚠️` line: a failed write never fails the answer. The
-packet, its changes and the metadata probe leave `🧾 Answer ·` nodes out (`oc_view_story.without_answers`).
-**`--prompt-author`** (a quick program's prompt author asking about its own program) is the opposite: an ordinary
-question in the same thread, under the ordinary key, marked `promptAuthor: true` on its receipt and on its entry only
-while every ask was the author's (Dan asking the same words, or joining its build, makes it his). **Who asked**
-(`oc_view_cache.agent_asker`): a question is Dan's from his Manager, a fork or no session, and when it is legacy and
-unmarked; any other `asker.kind` is an agent's, named by its kind and, where its program is known, as this program's own
-or from outside (the new question's from the caller's own identity, or `--prompt-author`). Once an agent's question is
-a candidate or the new one, the combiner, the gatherer choosing with `earlier N` and the answering agent's thread see
-who asked each (`COMBINER_ASKERS`): Dan's bare "following up on that" means his own most recent question it fits, while
-a clearly related agent's question stays selectable; a history of Dan's alone is unmarked. An agent's question is
-headed as that agent's in the answering material and the gatherer's first message (`question_head`), and both briefs
-say who asked it (`waiting_paragraph`); Dan's own prompts are unchanged. The asking session,
-read from its own environment (`callerSession`), and any caller that joins the build are named in the gatherer's and
-the answering agent's briefs, and in the chained-ask request, as waiting: never asked and never paused. This is
-prompt-only: `oc.sh ask` and `steer` do not refuse it. `--wait-on` takes the flag from the receipt. To copy an answer
+packet leaves `🧾 Answer ·` nodes out (`oc_view_story.without_answers`).
+**`--prompt-author`** marks a quick program's prompt author asking about its own program: an ordinary
+question under its own key, marked with the actual author's provenance. **Who asked**
+(`oc_view_cache.agent_asker`) distinguishes recorded Manager/fork callers from agents and unknown callers;
+legacy stored provenance remains history, not permission for a new bare-terminal question. The answering brief
+names the actual waiting requester and question. The answerer never asks or pauses that requester.
+To copy an answer
 byte for byte, keep it with `--keep-under`, or take its run id (JSON `detail.summary.update.runId`, or `build.runId`
 when `cache.focusMatched`), wait with `oc.sh view --wait-on RUN --no-summary --wait 3000` (a pure wait: 0 ready, 4
 failed, 2 still building), then `oc.sh view --answer RUN --json` (its `answer` field), never `summary.text`, which
-carries a fallback label or the live messages.
+carries a fallback label or the live messages. Each permanent record identifies its own answer, even after a
+newer answer to the same words or reclamation of its heavy rows. Missing managed metadata stays not known;
+verified historical content does not make a pending run ready.
 
-**Immediate display and the common background owner.** Without `--wait`, a verbose request displays its requested account first,
-else a labelled fallback: for the standing account, the newest standing account (an earlier boom version's accounts
-stay readable) or the newest answer to a question; for a question, an older answer to the same words if one is
-still kept, else the newest standing account (`oc_view_cache.newest_standing`), else none, never another
-question's answer. Its generation time, writer and coverage remain those of the account actually shown. A cached
-standing account says when a freshness check or replacement is pending, or a replacement has failed.
+**Immediate display and the common background owner.** Without `--wait`, a verbose request displays its requested
+published account when available. While a question is pending, an available standing display is explicitly
+labelled, never substituted for the requested answer. Generation time, writer and coverage belong to the
+account actually shown. A cached account names an actual pending replacement or failed attempt.
 With no account it returns the useful core/card and live messages, `summary.status: skipped` and a pending
 descriptor, not a made-up summary or a wait for the model. Recent messages are collected from the native hour
 set, including relevant handoff Conductors and a quick job's primary worker, deduplicated and chronological, in
@@ -697,45 +674,30 @@ on OpenCode, said when cut), each message marked *written along the way* or *its
 total display starts at 64 KiB UTF-8 including framing; retain the newest suffix and head/tail excerpts with
 explicit omitted counts. It is not an AP-change dump, a model-input cap or a stored model conclusion.
 
-**Budget, ceiling and route (the standing account).** The background owner gathers the deterministic packet (one
-cached scry, seconds), composes the direct prompt (the whole packet) and estimates Opus tokens as characters ÷ 2.2
-(characters ÷ 4 undercounts about 1.7×). **At or under 300K** the sealed writer reads all of it: the *direct*
-route, and every build is a full one. **Over 300K** a gatherer selects the evidence: the *gathered* route.
-(A question has tool mode's sizes, below.) **No writer prompt exceeds 700K**: over it, the gatherer gets one "trim to N" turn with its per-item sizes, then selected
-evidence is dropped oldest-first (never the maps or SkyView), then the current messages are cropped in the middle;
-every omission is recorded in the prompt's coverage section and on the receipt. A frame (the card, SkyView and
-current Briefs) over half the ceiling is shaped first, as in tool mode below. Size is never a failure: the
-sealed writer's time limit is 180 s up to 200K estimated prompt tokens and grows in proportion above (about 630 s
-at 700K).
+**The standing account's packet** is freshly collected for every due full build. The existing
+300,000-token estimate is a soft target: remove only low-priority working notes and explanatory items,
+oldest first by recorded creation time, then source order and id, with unknown dates last. Keep the card,
+SkyView, available recorded Brief bodies, FINAL/current PREFIX, reports, decisions, current overlays and
+current whole-round material whole. Coverage names every omission. If protected core alone exceeds the
+target, the same single writer call receives it; there is no model trim turn, prompt crop or new refusal.
+Room-backed invocation Briefs remain not known as a complete current assignment set; a recorded Brief pointer
+or non-Room fixture item is not a discovered invocation reading set.
 
-**Updates and deltas.** Ordinary source changes (reports, continuations, quick legs and any note-bearing program
-record) wait inside the key's successful-generation hour. If the check sees candidate changes within that hour,
-`--wait` returns the cached account with the next eligible time and up to five newer record handles and titles.
-This metadata-only list can include clock-only edits and does not replace reading the records. New or incompatible keys and changed
-purpose/SkyView/Brief/assignment are exceptions. New native messages alone, outside AP/file changes and
-saved-query changes are **not** generation triggers; age alone spends nothing; unknown freshness is a free
-metadata probe behind the displayed account. A question's delta is its own (*A question asked again*, below). The
-**standing account's** update, when due: under
-the budget it is a full rebuild from the whole packet; over it, a **delta**: its previous account plus what the
-gatherer selects from a deterministic **changes file**, every record changed since that account's cut (plans,
-scopes, Ledger, ConductorState and the root only when they changed). A change offered to a delta but not selected
-stays `pendingChange` and is offered again until an account incorporates it; it never makes an update due by
-itself. A **full rebuild** is owed after a missing or incompatible base, three deltas, 24 hours since the last
-full build, a purpose/SkyView/Brief or collection-policy change, `--refresh`, or a changes file itself over the
-budget. Explicit full work can upgrade unstarted work or remain owed behind a useful running build.
+The standing path calls the existing `note_writer.write` once, without another route-capture or admission
+owner. Its published backend, model, account and usage come from the actual result; an unconfirmed model
+remains None. Request-time account metadata comes from `Room.boom`, with the exact account key when needed,
+and content is verified through the one Boom content owner. No historical run is used to invent an absent
+account's publication, configuration or retry facts.
 
-**Failure and affordability.** A failed or quota-refused attempt, including a cold key, preserves the successful
-account/cut/time/counters but starts a one-hour automatic retry wait. The terminal error and next eligibility stay
+**Failure and affordability.** A failed or quota-refused attempt, including a cold key, preserves the published
+account and its time but starts the retained one-hour failed-attempt cooldown. The terminal error and next eligibility stay
 visible; even a changed question's configuration/purpose exception does not bypass its own failed-attempt wait.
-Explicit `--refresh` retries immediately. Reading a cached account precedes Max quota admission; unknown quota
-retains the existing warning/attempt behavior. A fresh standing account takes one in-memory writer route before the
-early Max quota check and optional gatherer. The writer uses that exact account and annual revision, even if the default
-or enrollment changes before spawn. Unavailable annual capture can use the verified monthly login for that same
-account, with a warning; a rejection never triggers another call. The annual check keeps the existing weekly threshold
-on current evidence without a host seat cap. The foreground question combiner takes its own route only when it runs
-and does not gain a quota check. Cache hits and retained results take no new credential. One sealed tool-free
-`note_writer.write` call produces the standing account. The six writer slots are shared across owners and checkouts;
-preparation and gathering never take one. Native gatherer usage and sealed usage are separate.
+Explicit `--refresh` requests an immediate full build. A cache hit makes no native call. The existing native
+owners retain admission and quota authority; any displayed health reading is advisory, not another early
+guard. The service standing caller explicitly forwards `attested_job_start=True` through the shared writer's
+default-false seam. Ordinary App/I-3 callers and the explicit OpenCode route keep their existing behavior.
+One failed or uncertain generation ends that run, with no automatic model replay. A retained completed draft
+with pending publication can be published by the existing recovery path without another writer or answerer.
 
 **Evidence and storage.** `oc_view_story.gather_program` starts with a live-only scry and archive-inclusive omission
 metadata, then reads Room program pointers and complete Room-backed tenure history. Registered report pointers,
@@ -752,50 +714,65 @@ title) guaranteed history. It preserves completed/child-Dock/archive provenance,
 follows registry handles absent from live discovery, and uses actual ordered quick Result legs rather than
 invented reports/waves. **Every consolidator's FINAL is guaranteed:** each `⚖️ CONSOLIDATION` record (by its title,
 else its own gate record's `artifact: Consolidation`) is a whole `consolidation` record in history order beside its
-scope's legs and decisions, never dropped by the soft target and counted in the one measured total that routes the
-build; so is each open scope's current PREFIX (the newest at a scope with no FINAL; a superseded PREFIX is left out,
+scope's legs and decisions, never dropped by the soft target and counted in the packet's measured total;
+so is each open scope's current PREFIX (the newest at a scope with no FINAL; a superseded PREFIX is left out,
 with its reason) and a quick program's recorded history summary. An unfilled `⚖️ DISPATCHED · CONSOLIDATION`
 socket is only its prompt. **Every leg Result is guaranteed:** on a full program each `prog-result` worker socket's
 Result section (from its first `Result`/`PARTIAL` heading) is a whole `leg` record in history order beside its
-Conductor's reports, never dropped by the soft target and counted in the one measured total that routes the build;
+Conductor's reports, never dropped by the soft target and counted in the packet's measured total;
 the prompt above it stays a soft working note. **Current material comes in whole rounds** (`oc_view_reports.rounds`:
 a prompt or steer opens a round; a tool result or a background notification arriving mid-round is a step in it):
 every assistant text of the current Conductor's or primary worker's newest round with text and of each round with a
 text in the hour, uncropped, so an answer written beside a tool call is never lost to a short final reply. Unicode
 characters, UTF-8 bytes and estimated tokens are separate measurements.
-Selection drops redundant secondary material before the primary chronological spine; cuts and unread sources are
-distinct, with no final assembled-prompt head crop or display-flag history cutoff. Observed source versions, not
-writer completion time, define the successful cut; changes arriving during work remain new. Archive relocation
-of unchanged content is not progress. The background owner and standalone collector reuse the seal path's
+Only the standing packet's soft working-note/explanatory items can be omitted to meet its target;
+omissions and unread sources remain distinct, with no final assembled-prompt crop or display-flag history cutoff.
+Recorded source times describe the evidence actually read, not the writer's completion time or a claim that
+later changes were incorporated. Archive relocation of unchanged content is not progress.
+The background owner and standalone collector reuse the seal path's
 fresh-socket stdlib HTTP client for complete large replies, avoiding the SDK clients' SSE event limit and stale
-sockets after gatherer/writer waits. References absent from the program inventory use whole shallow cached notes
+sockets after native waits. References absent from the program inventory use whole shallow cached notes
 first, retaining archive provenance and the supported whole-note fallback. **The packet renders the program's own
 material only** (Dan, 2026-11-16): reference expansion follows actual Room program pointers and tenure report
 pointers, authored job and state-record references, even outside discovery. Non-Room fixture registry Briefs are
 supported separately; they do not establish live invocation projection. A link a note merely names is never read.
 Both modes request eligible earlier-record Docks from the cut ledger; archive omissions and source gaps stay explicit.
-Every block's heading starts with its id, `### B0001 · ‹class› · ‹handle› · ‹title› …` (the changes file's are
-`C0001` …).
+Every block's heading starts with its id, `### B0001 · ‹class› · ‹handle› · ‹title› …`.
 
-**Destination 2 Boom authority (`O3`, `scripts/engine/prog/boom.py`, `scripts/oc_boom.py`, `config/boom.json`):**
-Boom's managed metadata lives in `engine.sqlite3` (`prog_boom_*` tables, schema `prog.boom` v3): every transition is
+**Destination 2 Boom authority (`scripts/engine/prog/boom.py`, `scripts/oc_boom.py`, `config/boom.json`):**
+Boom's managed metadata lives in `engine.sqlite3` (`prog_boom_*` tables, schema `prog.boom` v4, floors 4/4): every transition is
 one `Store.write("prog")` transaction enforcing single-owner execution under I-9 process witnesses, `(started_at,
-run_id)` CAS publication/failure fencing, and a post-COMMIT 0-byte `boom.wake` doorbell on every transition into a
-terminal state (`ready`, `failed`, `cancelled`). Heavy content blobs stay on disk under
-`~/.local/state/opencode-companion/view-summaries/v2/<program UUID>/` (`gathering.md`, `accounts/`, `questions/`) and
+run_id)` CAS publication/failure fencing, and the existing post-COMMIT 0-byte `boom.wake` doorbell on enqueue
+and terminal transitions (`ready`, `failed`, `cancelled`). Heavy content blobs stay on disk under
+`~/.local/state/opencode-companion/view-summaries/v2/<canonical program key>/` (`accounts/`, `questions/`) and
 `__repos/oc-scratch/opencode-companion/boom-research/<run id>/`, referenced by path and SHA-256. The system timer
 `oc-boom.timer` / `oc-boom.service` (`TimeoutStartSec=21540` and `TimeoutStopSec=21540` per Desk D-782 / Dan
 `[ap:ERSQ0A]`) runs **`oc.sh boom step [--config config/boom.json] [--root PATH] [--scratch PATH] [--json]`**, driving
-one synchronous pass (`Boom.drive_step`: I-9 dead-owner reconciliation, non-detached awaited `oc.sh view_run --run`
-worker children, detail retention configured solely by `config/boom.json`'s `boom_detail_retention_s: 86400` with no
-code default, I-9 waiter/blob retention, and inline reclaim); **`oc.sh boom reclaim [--limit 32] [--root PATH]
+one owned child loop (`Boom.drive_step`) with at most one standing worker and one question worker. A slow
+question does not hold the standing lane or the existing one-minute maintenance opportunity. Occupancy comes
+from actual child handles and wait tasks; all children are non-detached `oc.sh view_run --run` processes and
+are awaited. Queue reads follow an armed doorbell; its events are hints, not state.
+Repeated I-9 reconciliation treats only `gone` as owner death, never a child exit code, elapsed time,
+`alive` or `not known`. Each run/form gets at most one spawn attempt in that step; publication-only recovery
+does not replay generation. After owned children drain, a final reconciliation, bounded maintenance and
+armed eligible-work read finish the oneshot when no unattempted work remains.
+Detail retention remains configured solely by `config/boom.json`'s `boom_detail_retention_s: 86400` with no
+code default, alongside I-9 waiter/blob retention and inline reclaim.
+**`oc.sh boom reclaim [--limit 32] [--root PATH]
 [--scratch PATH] [--json]`** fsyncs permanent question records first and reclaims confined idle blobs directly.
-The cache key serializes `[canonical program UUID, effective question or null]` as compact UTF-8 JSON (a question's key
-adds the attached earlier questions' keys in order and `"tools"`). Seven-day idle sweep never deletes permanent question
+The cache key uses the stored canonical program key, not a guessed UUID or display handle.
+Seven-day idle sweep never deletes permanent question
 history (`questions/`), seat sockets, `🧾 Answer` nodes, or native History.
 
+The ordinary v4 schema step physically removes only the dedicated cut-state columns and obsolete CHECK
+enumerations, preserving retained values, ids, aliases, operation mappings, waiter witnesses and answer bytes.
+Historical run/failure labels remain descriptive data, not an executable planner. The step performs no
+filesystem deletion. Copy-based preservation proof and final source verification remain required before
+publication; never open the live store through candidate migration code to test it. Old v3 residents refuse
+a 4/4 store until the Manager's coordinated restart; this private preparation neither publishes nor migrates it.
+
 **Every boom seat's lifecycle.** `choose_boom_seat` delegates to the shared `choose_seat` contract:
-`Room.allocator_ladders` supplies the declared `boom_gatherers`, `boom_answerers` and finder `helpers` roles,
+`Room.allocator_ladders` supplies the declared `boom_answerers` and finder `helpers` roles,
 with program-scoped role mappings before global ones. [ap:UM3CSW] is a one-way display mirror, not a fixed cast.
 Named-program starts read `Room.program(P).excluded_families` and `Room.allocator(P).closed_families`;
 every stage attempt rereads its exclusions. Selection uses declared models, launch eligibility and prior refusals,
@@ -808,181 +785,100 @@ Unknown or ineligible pooled readings are passed over. A disallowed requested ag
 remaining ladder groups tried, with `passed_over` reasons. An explicit model is a separate admission path and is
 not swapped. With an unmapped role, an explicit agent is evaluated directly; without one, mapping failure is an
 error. Exhausting a mapped ladder raises `ladder_exhausted`. Start-time admission can still fail; a closed native
-gate is not a guarantee of another successful start. Tool-mode planning resolves answerer and gatherer choices
-before gathering; the stage runner chooses again for the actual attempt.
+gate is not a guarantee of another successful start. The selected row is carried unchanged into the one
+attempt, including its actual agent, model, effort, pool, pool reading, ladder and rung. A selection rung
+is not an attempt counter.
 
 `run_stage_seat` observes `Room.session` through `Room.open_state_watch`. A recorded `stop_kind` supplies done
 or attention; otherwise Claude or Neon process disappearance, or OpenCode `close_requested_at`, supplies gone.
 No terminal fact means waiting for a Room state change, with no unknown-state deadline or prose-error classifier.
-After an end, the role checks only its recorded attempt-scoped deliverable: a usable manifest render, nonblank
-`answer.md`, or parseable finder match/none lines. Usable output is retained with its recorded end category.
-There is no same-seat nudge in this runner. An unusable attempt is marked failed before another selection;
-Claude and Neon require `process == 'gone'` before retry, while OpenCode requires a recorded `close_requested_at`.
-Each role has at most two recorded attempts, each with its own output folder and socket. A recorded attempt with
+After an end, the role checks only its recorded attempt-scoped deliverable: nonblank
+`answer.md` or parseable finder match/none lines. Usable output is retained with its recorded end category.
+There is no same-seat nudge in this runner. Each run has one recorded attempt and no second selection,
+resume, fallback seat or automatic retry. A recorded attempt with
 no session after its launcher exited is marked `launcher_exited_before_writeback`; existing session rows are
-observed rather than duplicated. Two unusable attempts raise `stage_exhausted`; an earlier selection or retry
-refusal can end the stage sooner. The optional trim path prepares trim instructions, then attempts the currently
-unexported `seat.backend_supports_resume` helper before extension-socket creation. Its later `seat.cmd_resume` call starts a generation with NO input:
-native resume does not deliver the trim assignment through Mail. Existing ceiling handling records trim failure
-and uses deterministic oldest-first drops if the prompt remains oversized; this is not proof of an assigned trim turn.
+observed rather than duplicated. A failure or uncertain start ends the run with its actual evidence.
+The adapter forwards the real prepared launch inputs from `prepare_launch_inputs` into the existing
+`dispatch_two_tx` once, including its actual cwd and system prompt, exact attachment, provider catalog and
+non-empty exclusions. It never forces historical cwd=None or invents a prompt. Native admission and cleanup
+remain in their existing owners. The service answerer explicitly carries job intent; the finder keeps its
+actual managed caller, not the program being searched as a parent.
 
-**The standing account's gatherer** uses that same lifecycle and ladder as a question.
-`--research-agent AGENT` requests the actual registered gatherer. Stage selection uses the declared ladder,
-current exclusions and recorded eligibility through `choose_boom_seat`; model and level come from the selected
-seat facts, not a company-name heuristic or an environment override. Missing policy and refused choices stay
-explicit. No fixed provider allow-list or Haiku substitution is implied by this guide. Its socket (`🔬 Boom research · …`) goes under
-the caller's Manager Session receipt Dock. It receives the selected frame inline in its first message (the 📇 card
-whole, its Result and Owed a dated snapshot, then selected orientation such as the SkyView or quick assignment).
-Room-backed invocation Briefs remain not known; explicit fixture Brief items are not a discovered invocation reading set.
-Then, for
-the gatherer alone, the **references block** (`oc_view_sources.references`: Part A, every Anchor Point, Dock, slice
-group, `{"tags", "root"}` parcel and file path the StageConfiguration or a quick `policy:` block names; and the
-**curated DECISION list**, each DECISION with only the references it names that the packet neither carries nor
-names elsewhere; reference lines only, never the writer's) and the packet's **table of contents** (below), the
-deterministic packet file, an identities-only inventory, the current messages, and on a delta the base account and
-the changes file, with a **select, never answer** brief and a selection target of about **450K tokens** (`SELECTION_TOKENS`),
-less only what the writer's frame (orientation, current messages, a delta's base) leaves under the 700K
-ceiling, never below 60K; past that the ceiling guard's trim order above applies. The brief gives Dan's order of
-evidence: **the FINALs first**, primary and above the Conductor Reports, selected whole (an open scope's current
-PREFIX counts the same); **leg Results secondary**, watched for what only they hold; then Conductor Reports,
-decisions and the Ledger. It counts the FINALs and leg Results, which the table of contents lists (a FINAL with its
-scope, a leg Result with its leg, unit and note lines; a leg with no Result yet is one count line), and tells it to
-read every assistant message of each round it looks at. **The table of contents** (`oc_view_story.packet_toc`, every
-gatherer in both modes and both tool jobs) has one line per packet block, `‹id› L‹first›-‹last› ‹size› ‹kind›
-‹handle› ‹title›` (size in characters; titles cropped at 128, a DECISION's at 256; `DECISION+` when the curated list
-names it; a 📦 for an archived node), under one heading per section and Conductor saying where its blocks came from
-(live, an earlier-record Dock with 📦 when archived, or by reference), and one line each for the registry spine, the
-current material and the Source qualifications. Inline it walks back to 132,000 characters, one step at a time and
-never the orientation or the current overlays (the live plan, scopes, Ledger, ConductorState, StageConfiguration and
-program root: those two groups stay whole, past the budget if they alone pass it): soft lines fold into one line under their heading (the group with the most first), then the
-largest groups collapse but keep their DECISION and FINAL/PREFIX lines, and those fold last, the oldest first by
-creation time (`TOC_LAST`), each group's into one `(folded: 3 DECISION, 1 FINAL, B0412–B0420, created 2026-10-28 –
-2026-10-30: …)` line. Every folded or collapsed line is in the whole table, `packet-toc.md` beside
-`deterministic-packet.txt`, which the table's head names. Ids are that run's file's block ids, never a manifest locator; lines are 1-based as
-`sed -n` and `rg -n` print them; `rg -n '^### B[0-9]{4} · '` lists exactly the blocks. Earlier boom
-accounts and answer APs, fork Results and human-readable accounts are commentary: it selects the records they
-cite, unless the question is about the account itself; a FINAL is the program's own record.
-It may approve a file whole with one manifest `file` line, read deeper (APs anywhere, archives, maps/slices,
-code/files, session histories, saved queries) and ask the **current Conductor** through `oc.sh ask` (a question's
-agents ask more widely, below), never steers or rulings. Ordered manifests render through `oc_pack` as a library, without a parked seat; per-item gaps do not
-weaken seat-base abort-on-error behavior. Read windows/archive labels/query paging and source hashes remain
-provenance. A bare `symbol` line is `beacon.snippet`'s guarded call, as in a seat base (header, file line numbers;
-past 64 lines a partial item whose elision row names the window that reads the rest); both briefs name its
-arguments: `start_line=`/`end_line=`, `limit=`, `max_lines=0`, and `file_path=` for an ambiguous name. A file-write acknowledgement or guard stub is not an evidence body. A stopped gatherer is not ready.
-The displayed account names the gatherer's actual model.
-
-**Tool mode: every question, answered by agents that dig** (`oc_view_answer.py`, `oc_view_sources.py`; design:
-[ap:GMOCN3]). `oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'` … `EOF` answers one question about one
-program with agents that use tools, in about 15 minutes on a small program or a large one, so a Manager runs it in
-the background; the still-building `--wait-on` line keeps the size and every choice (a proven Manager's pending text notification exits 0; other callers and JSON retain 2). A nonblank question on the verbose path
+**Tool mode: every question, answered by one agent with tools** (`oc_view_answer.py`, `oc_view_sources.py`).
+`oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'` … `EOF` asks one question about one
+program, so a Manager runs it in the background. The still-building `--wait-on` line keeps the actual run
+identity and requested size/choice; it is observation, not a resend. A nonblank question on the verbose path
 (`--json -v` included) implies `--tools` at its default size; `--tools [SIZE]` sets the size, implies `-v`, and goes
 after the one named program. Each refusal is one line: *a question goes to one program: name it; with no question,
 -v shows every program's standing account*; `--tools` with no question, *--tools answers a question: the standing
-account needs no tools*; a handle after the flag is an invalid size, never swallowed; `--summary-model` beside a
-question, *--summary-model names the standing account's writer, which a question never calls: the combiner has
---combiner-model*; `--answer-agent`, `--helper-agent` or `--combiner-model` with no question,
-*… belongs to a question (tool mode)*; `--no-summary` wins. SIZE is `small` 60K, `medium` 150K, `large` 250K (the default) or a token count from
-30K to 300K (`180K`, `180000`): the direct budget D, the selection aim 0.8·D, and the ceiling C = 1.5·D on the
-answering agent's first message. It is a cost knob, never part of the key: a stored answer is shown whatever size
-is asked, and `--refresh --tools 300K` rebuilds it bigger.
+account needs no tools*; a handle after the flag is an invalid size, never swallowed. `--summary-model`
+names only the standing writer; `--answer-agent` belongs to a question. `--no-summary` wins.
+SIZE remains `small` 60K, `medium` 150K, `large` 250K (the default) or a token count from
+30K to 300K (`180K`, `180000`). It is an answerer context/target preference through the existing declared-window
+and seat-target helpers, never part of the key or a truncation rule for the packet file.
 
-The owner reads the packet with the program's earlier-record Docks and builds, from one batched title read, the
-**references block** (Part A and the curated DECISION list, as for the standing gatherer above; `references.md`) and
-the deterministic **other-sources index** (`other_sources`: Part B, the program's sessions with role, model and
-liveness), kept as `other-sources.md`/`.json` in the run's scratch and appended to orientation after the frame, the
-block first: the gatherer and the answering agent read both inline, and neither part is ever listed twice. Then **the gatherer always
-runs** (`quick-grok47sub-xhigh`): at or under D (job `outside`; the receipt's route `direct` says only that the
-packet is not filtered, never that no gatherer ran) the whole packet goes to the
-answering agent and the gatherer brings what lies outside it (the references' items, code, session histories, the
-program's agents' answers), with a packet of at most 264,000 characters (`INLINE_PACKET_CHARACTERS`) also inline in
-its first message under `# The packet`, byte for byte the file; over D (route `gathered`, job `select`) it also selects packet evidence, FINALs first.
-It hands over one manifest, its `dossier.md` (its labelled summaries, every Q&A it used verbatim) and boom-local
-`earlier N` lines (an earlier question it picks, lifted out before oc_pack parses the rest), and measures the result
-before it finishes with `oc.sh view_run --measure RUN` (exit 0 fits, 1 over, 2 the run or manifest missing). An
-extraordinarily long frame, over C ÷ 2 before the references block and the index join it, is shaped first ([ap:GMOCN3] §4): every current
-Brief but the newest goes by reference, then the newest Brief and the SkyView are cropped head and tail around a line
-naming the whole text; the card, the references block and the index are never cropped, and the packet's file keeps every text whole. The
-ceiling is the safety net: one trim turn, oldest-first drops of selected packet evidence (gathered) or the packet's
-oldest history (direct), never a DECISION, orientation, the index or the outside hand-off, then the middle crop of the current
-messages, then the oldest attached earlier answer; still over C, the build fails with a one-line reason. Then one
-fresh programless **answering agent** (`quick-opus55-xhigh`; launcher `oc_view.answer`, row `MGR_TOOL.boom`, target
-(C + 150K) ÷ its window) starts with its brief (the sealed writer's `SYSTEM` and `FOCUS_SYSTEM` verbatim), three
-worker clauses and the material inline: orientation with the index, the packet or selection, the outside hand-off
-under `## Gathered for this question`, the newest Conductor messages, the thread and the question. It reads
-anything, read-only, and writes only its `answer.md` and optional `unchecked.md`; it never steers, starts helpers or
-a summary build. The answer file, not chat, is what Dan receives. The presence of `unchecked.md` marks it partial
-and its contents are shown verbatim; chat markers and answer length decide nothing. Both agents are told to ask the program's agents (the Conductor first;
-`oc.sh ask … --max 540` — active Unit 4 Chain 1 seam on `oc_ask.py`), a running one through its Conductor (a chained ask), each
-answer labelled as that agent's word. Their sockets, `🔬 Boom research · …` and `🧰 Boom answer · …`, go in the
-caller's receipt Dock, each with its brief and its asks' 💬 Q&As; inside the program only a chained ask writes, the
-Conductor's own 💬 Q&A under the asked worker's socket.
+The question owner freshly collects the whole packet, writes LF UTF-8 `deterministic-packet.txt` and its exact
+`packet-toc.md`, and prepares the existing reference and other-sources index. The first input names those
+paths, the always-read frame, actual source gaps, the waiting requester, recent permanent Q&A locators and
+the original question. The answerer chooses what to read with its own tools; no other agent preselects or
+attaches an earlier answer.
 
-A question's key adds a `"tools"` marker, so an older ordinary answer to the same words is another key; its
-follow-ups go through the combiner above.
+**The table of contents** (`oc_view_story.packet_toc`) describes the actual packet bytes: each block has
+its id, 1-based line range, character size, kind, handle and title, grouped by section and Conductor.
+FINAL/current PREFIX, leg Results and source qualifications remain identifiable. `packet-toc.md` sits beside
+the packet it names; `sed -n` and `rg -n` use those same file line numbers. An inline shortened index does not
+remove text from the complete packet.
 
-**A question asked again** (contract [ap:NO3P6I] §1.8; `question_base`, `question_action`, `_delta_generation`). The
-caller only asks; the boom decides, and no row needs a flag:
-- **The same words within the hour** of the stored answer (or of its last check that found nothing changed): the
-  stored answer, no run. "The same words" is the same key, or the newest tool answer to exactly these words whose
-  attached earlier answers are all still attached (the selector may since attach a later one); a bare "tell me more
-  about that" in another thread is never another thread's answer.
-- **Older:** the stored answer is shown at once, labelled, while one update run scries the program and compares every
-  record with the answer's cut (the change finder, no model call). **Nothing changed:** the stored answer with
-  `Nothing in the program's records has changed since this answer (‹when›).`, the check kept on the entry for its
-  hour. **Changed:** a **delta**: one answering seat (`quick-opus55-xhigh`), **no gatherer**, on E2's brief
-  ([ap:10RGBW]: *as an update*, merge never append, re-run what a change touches, close with `## What changed since
-  the earlier answer`); its material the earlier answer verbatim, the changes' table of contents, the changes inline
-  when at most 50K estimated tokens (`DELTA_INLINE_TOKENS`), the other related answers and the question; the changes
-  (`changes.md`) and the whole current packet as files in the run's scratch.
-- **A near-repeat** (the selector's `base`): a delta on that answer, its answer shown, labelled, meanwhile.
-- **A new question:** a full build, the related answers attached. **`--refresh`:** a full build.
-- **A full build replaces the delta** on `--refresh`, a partial or failed base, three deltas in a row, a swept cut
-  (the heavy entry or its fingerprints aged out), a wider scope (a larger `--tools` size than the base's; for a
-  near-repeat, the selector's base already means the same scope) or changes over the size's ceiling C
-  (`question_full_reason`); the old answer is then attached as related (from its slim record when its entry is
-  gone). Age alone never forces one.
-- A delta publishes as its own run (slim record, answer node, `kind: "delta"`); the base's record stays. `--wait`
-  waits on the update of a shown answer (`cache.updating`); `--keep-under` on an unchanged check keeps the stored
-  answer's node.
+The **references block** names StageConfiguration/quick-policy references and the curated DECISION references
+not already carried or named elsewhere. The **other-sources index** names the program's recorded sessions and
+their actual provenance/liveness. They are locators, not evidence bodies or invented current Briefs. The
+answerer investigates read-only, can read relevant saved answers and ask the program's agents through
+`oc.sh ask` (the Conductor first, a running worker through its Conductor), and labels an agent's answer as that
+agent's word. It never steers, starts helpers or initiates another summary build; Boom's own agents observe a
+program with `-v --no-summary`.
 
-While a new answer builds, the stand-in is labelled: a near-repeat's base answer, else an older ordinary answer to the
-same words if one is still kept, else the standing account, else none.
-A complete answer opens `🧰 Answer · ‹model› (‹agent›) on Max · … · context in use: 155K input tokens (largest single
-call; 15.5% of a 1.0M window) · total input: 1.3M tokens summed over all 9 model calls · 17K out`, then the
-gatherer's `Investigated by …` line (its job and asks). Both input figures include cache reads and writes. The
-window share appears only when known; older answers report that the largest single call was not recorded.
-`Partial answer` labels a usable answer with an unchecked file, or one whose typed turn ended in attention or
-gone. `No new answer` names an exhausted role without a usable answer file; any previous saved answer stays available.
-Explicit stage options are `--answer-agent AGENT`, `--research-agent AGENT`, `--helper-agent AGENT` and
-`--combiner-model MODEL[:EFFORT]`. They are actual requests, not environment-variable aliases or a promise
-to recover an invalid choice automatically. Current scope, declared ladders, exclusions and the shared
-seat-choice owner determine admitted seats. Missing or refused facts remain visible; do not infer a replacement
-agent, a fixed provider exception or a company policy from prose. Gatherer lifecycle decisions use the actual
-recorded outcome and named ladder, not a refusal word list.
-The Max quota is checked before gathering only for a fresh Claude
-answering rung; a claimed seat is collected without another admission check. A failed start, including a full
-seat cap, follows the same one-fallback table; there is no separate cap retry loop. A boom seat (launcher `oc_view.answer` or
-`oc_view.research`) is refused any summary build, because a build from inside one would recurse; it looks at a
-program only with `-v --no-summary`.
+One selected freestanding answerer uses launcher `oc_view.answer`, row `MGR_TOOL.boom` and explicit service
+job intent. Its target program is evidence/policy scope, not an invented parent or caller. It writes
+`answer.md` and optional `unchecked.md`; the answer file, not chat, is the deliverable. A usable partial answer
+stays partial, with unchecked text shown verbatim. Missing output remains missing. Actual model, effort,
+session, usage and completion facts come from their existing owners; unavailable usage is not known, not zero.
+
+**A question asked again** observes the exact own-key account. A compatible published hit within its hour
+is returned unchanged. When expired or missing, a due request queues a fresh full build; explicit `--refresh`
+bypasses retained freshness/cooldown. A real matching active run is displayed without another enqueue.
+A matching failed run with completed generation and pending publication can use service-owned publication
+recovery without another native attempt. Existing operation ids retain their own actual run mapping, even
+when that account has published a newer answer. A conflict is not permission to forge an operation binding.
+Any previous saved answer remains available; no unchanged-records certificate is inferred from an hourly hit.
+
+The retained explicit choices are `--answer-agent AGENT` and the separate finder's `--find-agent AGENT`,
+not environment-variable aliases or promises of automatic recovery. Current scope, declared ladders,
+exclusions and the shared seat-choice owner determine selection; actual native admission still decides
+whether that one start succeeds.
 
 Publication is local through `engine.sqlite3` (`prog_boom_*`) and `boom.wake`. **Neither JSON nor text creates a
 Workflowy marker AP:** callers wait with `oc.sh view --wait-on RUN --wait …` (observing `Room.boom_run` and
 `boom.wake`). A caller closing does not cancel work.
 
+**The Manager App is read-only for generation.** `POST /api/boom` retains `list`, `program`, `questions`
+and `answer` at schema version 1. Fetch the latest reads the account and saved selections; it does not build.
+Only `list` starts the existing observation CLI child. Program and answer reads use Room and the one verified
+content owner; a non-standing answer open retains `Boom.touch`. Source/publication ages, last-good data,
+late-response ordering and distinct question content remain. No App producer, operation polling or question
+editor supplies another initiation path. See `transcription-pane/README.md`, *Boom in View*, for the committed
+App projection limits and desktop/phone behavior.
+
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
 structured detail for that program, whatever its age. Several named programs retain input order. `--since`,
-`--all`, `-v`, `--no-summary`, `--summary-model`, `--tools` and its overrides, `--research-agent`,
+`--all`, `-v`, `--no-summary`, `--summary-model`, `--tools`, `--answer-agent`,
 `--programless` and `--exclusions` for explicit programless scope,
 `--hint`, `--hint-file`, `--keep-under`, `--wait` and `--wait-on` retain the NOW meanings above (with `--json`, the `--wait-on` line goes to stderr; `--keep-under`'s rows are `detail.summary.kept`). An answer stays
 in the existing `detail.summary.text` field; the v1 envelope and nine original summary fields keep their types.
-Optional `mode`, `cache`, `coverage`, `live`, common `update`, `notes` and `build` (route, kind, estimates and
-actual tokens of the account shown) describe origin, coverage and pending/terminal replacement. A tool answer has
-`mode` and `build.request` `tools`, `build.route` `direct` or `gathered` (none on a delta, which runs no gatherer), `build.tools` (`size`, `budget`, `selection`,
-`ceiling`, `handoff`, in tokens), the gatherer's `investigator` with `job`, `asks` and `handoffTokens`, an `answerer`
-(`agent`, `model`, `effort`, `sessionId`, `socket`, `toolCalls`, `asks`, `messages`, `completionTurn`, `seconds`,
-`usage`, `noChinese`) and `thread.offered` / `thread.selectedBy`; `update.state` `gathering` covers the gatherer,
-`summarizing` the answering agent. Named JSON requires `-v` (or `--tools`, which implies it); classic/recent
+Retained `mode`, `cache`, `coverage`, `live`, common `update`, `notes` and `build` data describe actual
+origin, source/publication ages and pending/terminal replacement. Answerer provenance reports only recorded
+facts; absent measurements remain unknown. Deleted pipeline fields are omitted, not filled with defaults.
+Named JSON requires `-v` (or `--tools`, which implies it); classic/recent
 selectors and detail/modal flags are
 incompatible and keep argparse's stderr/exit 2 errors (`--running --json` is its own running envelope). Without
 `--json`, existing text commands and defaults remain available.
@@ -1000,8 +896,8 @@ Every wire timestamp is Unix milliseconds, unknown is null. `asOf` dates the cor
 summary or a source event. `summary.status` is `ready`, `disabled`, `skipped` or `unavailable`; ready data retains
 the original generation `at`, `cached`, actual `model`, `effort`, `seconds` and `usage`. Refreshing/recollecting
 known evidence reuses the requested or labelled fallback account rather than forcing a new model call. `summary.at`
-belongs to the account shown, not the pending writer; `cache` separates watermark, last-full-account age and
-full-gathering age, while `update.nextAutomaticAt` belongs to the requested key's failed-attempt eligibility.
+belongs to the account shown, not the pending writer; source times are separate from publication age,
+while `update.nextAutomaticAt` belongs to the requested key's failed-attempt eligibility.
 `live` is response-time data; it is included once in ready `summary.text`, or separately on a cold response.
 A summary failure remains data and does not discard a usable card/core snapshot.
 
@@ -1075,15 +971,16 @@ default: only the Navigator's human accounts, falling back to every human accoun
 chronological created-ascending); `--tab` names the target Workflowy tab (default `BOOM`); `--no-modal` skips the modal
 push; `--show-tools` includes one-line tool-call markers in session tails.
 **All three backends:** Claude Code (`cc-…`), OpenCode (`ses_…`) and Antigravity/Neon (`agy-…`) sessions appear wherever
-`oc.sh view` lists sessions. `Room` supplies title, ownership links (program, socket, parent) and recorded `shows`
-status (`busy`, `waiting`, `starting`, `recovering`, `idle`, `attention`, `gone`, `unknown`, with host/engine reasons);
+`oc.sh view` lists sessions. `Room` supplies title, ownership links (program, socket, parent) and actual
+recorded status phrases, with host/engine reasons and absent facts explicitly not known;
 each session's native transcript decoder (`claude_records`, `opencode_records`, `agy_records`) supplies its messages.
 `oc.sh peek --sid cc-…` and `oc.sh search` read the same copies in the same order: live first, then History's
 reduced copy, with `--original` preferring the verified full original over History; every block and summary names
 the copy read, and `--sid` also takes History's `claude:cc-…` / `opencode:ses_…` keys. An unreachable host is said
 in the header, never read as "no Claude sessions".
-Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
-without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
+Running mode cannot be combined with these selectors or detail/modal options. A private commit is not running
+code: the published-source loader and resident components must take up the actual published pin. The v4
+publication hold and Manager-owned restart window above still apply. Canonical usage: Workflowy [ap:8Z49BK].
 
 ## One program's For-the-human pages
 
@@ -1864,7 +1761,7 @@ otherwise that recorded pointer supplies the parent. Supply an actual permitted 
 cached ladders for the inbox, allocator, watch, memory seats other than the Desk (declaratively admitted via
 `config/allocator-providers.json` `background_work`), automatic Desk report writers, engine daily pass,
 boom finder, sealed writers and background/tool-mode helpers; other model families remain subject only to their existing rules.
-Boom gatherers and boom answerers (`MGR_TOOL.boom`, `oc_view.research`, `oc_view.answer`) and wall-clock optimizers,
+Boom answerers (`MGR_TOOL.boom`, `oc_view.answer`) and wall-clock optimizers,
 Towers, vetoes, and the scheduled once-over (`ANALYST.wallclock`, `ANALYST.tower`, `ANALYST.veto`) are allowed on Neon again (Dan, 2026-12-11;
 both sides of the Tower may run on Neon), counted as host `job` sessions by `oc.sh neon_switch quiet`/`drain` and
 skipped to the next open rung whenever the H2 start gate is closed.

@@ -9,7 +9,7 @@ LOCKED contract: [ap:TYHEJP] rev 5 (§0 AP-Q2, §2.1–§2.3, §4 AP-P2, §5 AT-
   in a temp `agents.toml` propagates with ZERO code edits through `agent_catalog` (AP-P2 core),
   `oc_backend.backend_for`, `oc_seat_posture.model_of_agent`,
   `oc_allocator_compile.SeatCatalog.route` (AP-P3 seams), and
-  `oc_preflight`, `boom_bridge`, and `opencode_server.rendered_agent_bytes()` (AP-P5 seams).
+  `oc_preflight` and `opencode_server.rendered_agent_bytes()` (AP-P5 seams).
 """
 from __future__ import annotations
 
@@ -455,7 +455,7 @@ def test_at_ap04_single_edit_backend_and_allocator_propagation(tmp_path, monkeyp
 
 def test_at_ap04_single_edit_cli_boom_and_staging_propagation(tmp_path, monkeypatch):
     """AT-AP04 (AP-P5 seam): synthetic quick-synth-high propagates through
-    oc_preflight.agent_file_variant, boom_bridge._cast_problem, and opencode_server.rendered_agent_bytes()
+    oc_preflight.agent_file_variant and opencode_server.rendered_agent_bytes()
     with zero code edits."""
     ac = _import_agent_catalog()
     synth_path = _write_temp_catalog_with_synth(tmp_path)
@@ -464,12 +464,9 @@ def test_at_ap04_single_edit_cli_boom_and_staging_propagation(tmp_path, monkeypa
     _ensure_paths(SCRIPTS, PANE)
     import oc_preflight
     import opencode_server
-    import boom_bridge
 
     exists, variant = oc_preflight.agent_file_variant("quick-synth-high")
     assert (exists, variant) == (True, "high")
-
-    assert boom_bridge._cast_problem("quick-synth-high") is None
 
     rendered = opencode_server.rendered_agent_bytes()
     assert "quick-synth-high.md" in rendered

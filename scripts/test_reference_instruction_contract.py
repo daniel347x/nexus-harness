@@ -219,8 +219,8 @@ def test_boom_reference_packet_and_gatherer_frame_do_not_invent_live_brief_readi
     evidence = text.split("**Evidence and storage.**", 1)[1].split(
         "**Destination 2 Boom authority", 1
     )[0]
-    gatherer = text.split("**The standing account's gatherer**", 1)[1].split(
-        "**The question's gatherer**", 1
+    packet = text.split("**The standing account's packet**", 1)[1].split(
+        "**Failure and affordability.**", 1
     )[0]
     assert "historical/current Briefs" not in evidence
     assert "registry's Briefs and reports" not in evidence
@@ -231,8 +231,8 @@ def test_boom_reference_packet_and_gatherer_frame_do_not_invent_live_brief_readi
         "live ConductorState", "stage_config_handle", "cut ledger",
     ):
         assert current in evidence
-    assert "Room-backed invocation Briefs remain not known" in gatherer
-    assert "not a discovered invocation reading set" in gatherer
+    assert "Room-backed invocation Briefs remain not known" in packet
+    assert "not a discovered invocation reading set" in packet
 
 
 def test_boom_emitted_source_order_does_not_promise_current_briefs():
@@ -249,7 +249,7 @@ def test_boom_emitted_source_order_does_not_promise_current_briefs():
 def test_boom_lifecycle_reference_distinguishes_agent_groups_from_explicit_models():
     text = " ".join(REFERENCE.read_text(encoding="utf-8").split())
     lifecycle = text.split("**Every boom seat's lifecycle.**", 1)[1].split(
-        "**The standing account's gatherer**", 1
+        "**Tool mode: every question, answered by one agent with tools**", 1
     )[0]
     for obsolete in (
         "company-facing: Grok", "environment twin", "rung 0",
@@ -270,21 +270,19 @@ def test_boom_lifecycle_reference_distinguishes_agent_groups_from_explicit_model
 def test_boom_lifecycle_reference_uses_room_completion_and_recorded_retry_gates():
     text = " ".join(REFERENCE.read_text(encoding="utf-8").split())
     lifecycle = text.split("**Every boom seat's lifecycle.**", 1)[1].split(
-        "**The standing account's gatherer**", 1
+        "**Tool mode: every question, answered by one agent with tools**", 1
     )[0]
     for obsolete in (
         "one nudge", "UNKNOWN_BOUND_SECONDS", "3 hours", "turn end unknown",
-        "A trim is one further turn",
+        "A trim is one further turn", "at most two", "seat.backend_supports_resume",
+        "does not deliver the trim assignment", "prepares trim instructions",
     ):
         assert obsolete not in lifecycle
     for current in (
         "Room.session", "Room.open_state_watch", "stop_kind", "close_requested_at",
-        "Claude and Neon require", "process == 'gone'", "at most two",
         "attempt-scoped", "no unknown-state deadline", "no same-seat nudge",
-        "launcher_exited_before_writeback", "stage_exhausted",
-        "unexported", "seat.backend_supports_resume", "NO input",
-        "does not deliver the trim assignment", "Mail", "oldest-first",
-        "prepares trim instructions", "before extension-socket creation",
+        "launcher_exited_before_writeback", "one recorded attempt", "no second selection",
+        "prepared launch inputs", "dispatch_two_tx", "pool", "ladder", "rung",
     ):
         assert current in lifecycle
 
@@ -560,8 +558,9 @@ def test_pane_readme_usage_and_boom_have_no_retired_build_flags():
     assert "oc.sh usage --account LABEL --refresh" not in text
     assert "Automatic force reads use `--refresh-only`" not in text
     assert "carry `--no-chinese`" not in text
-    assert "Boom.enqueue_run" in text
-    assert "Program exclusions" in text
+    assert "The App cannot initiate generation" in text
+    assert "Room.boom" in text
+    assert "History reads carry no build flags" in text
 
 
 def test_manager_account_guide_has_current_login_and_usage_owners():
@@ -609,13 +608,14 @@ def test_boom_reference_uses_recorded_exclusions_and_explicit_stage_options():
         "OC_VIEW_FIND_AGENT", "OC_VIEW_ANSWER_AGENT", "OC_VIEW_HELPER_AGENT",
         "OC_VIEW_COMBINER_MODEL", "an unknown agent warns and uses the default",
         "under `--no-chinese`", "`allocator pools` reads",
+        "--research-agent", "--helper-agent", "--combiner-model",
     ):
         assert obsolete not in text
     for current in (
         "Room.program(P).excluded_families", "--programless --exclusions FAMILIES",
         "read_stage_exclusions", "choose_boom_seat", "exclusions_not_recorded",
-        "program-filtered App cast", "finder policy inheritance",
-        "no automatic exclusion-policy inheritance",
+        "read-only App", "finder policy inheritance",
+        "no automatic exclusion-policy inheritance", "one recorded attempt",
     ):
         assert current in text
 
@@ -777,9 +777,10 @@ def test_boom_readme_separates_room_reads_from_the_only_list_child():
                      "kept 10 minutes", "through `--answer RUN --json`",
                      "through `--wait-on`"):
         assert obsolete not in text
-    for current in ("Room.boom", "Room.boom_run", "Room.boom_answer",
-                    "oc_view_cache.Cache.questions", "only CLI child",
-                    "cacheHit: false", "Boom.touch", "no bridge worker thread"):
+    for current in ("Room.boom", "Room.boom_answer",
+                     "oc_view_cache.Cache.questions", "only CLI child",
+                     "cacheHit: false", "Boom.touch", "no bridge worker thread",
+                     "Those three read modes start no CLI child"):
         assert current in text
 
 
@@ -787,30 +788,30 @@ def test_boom_readme_does_not_certify_static_cast_as_program_admission():
     text = _boom_readme()
     for obsolete in ("restricted/company-facing program (rule:no_chinese) is offered no",
                      "defaults and environment overrides decide",
-                     "one program's permitted agents"):
+                     "one program's permitted agents", "companyFacing", "nonChinese"):
         assert obsolete not in text
-    for current in ("companyFacing", "nonChinese", "null",
-                    "not a program-filtered permitted cast", "choose_boom_seat",
-                    "no environment override", "Program exclusions"):
+    for current in ("The App cannot initiate generation, select a cast or compose a question",
+                     "There is no App producer or operation observer"):
         assert current in text
 
 
 def test_boom_readme_preserves_the_actual_enqueue_integration_gap():
     text = _boom_readme()
-    for current in ("account_key", "is_standing", "config_model", "config_effort",
-                    "config_policy", "TypeError", "nested `run`",
-                    "not evidence that a question or rebuild was queued"):
+    for current in ("There is no App producer or operation observer",
+                     "no managed failure is turned into successful empty data",
+                     "without registering Boom state",
+                     "full program projection remains an integration requirement"):
         assert current in text
-    assert "boom_enqueue_unavailable" in text
-    assert "no substitute CLI launch" in text
+    assert "Boom.enqueue_run" not in text
+    assert "boom_enqueue_unavailable" not in text
 
 
 def test_boom_readme_preserves_browser_progress_gap_and_question_answer_shape():
     text = _boom_readme()
-    for current in ("`running` or `done`", "`queued`", "`launching`",
-                    "record.answer", "verified non-standing question read supplies",
-                    "top-level", "integration gaps",
-                    "start.sh restart FIRST", "actual resident ancestry"):
+    for current in ("record.answer", "top-level `text` and `body`",
+                     "A question choice never replaces the standing account",
+                     "actual pending/error run facts", "Each selection names its permanent record",
+                     "start.sh restart FIRST", "actual resident ancestry"):
         assert current in text
 
 

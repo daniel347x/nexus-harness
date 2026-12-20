@@ -26,7 +26,7 @@ flowchart TB
 
     subgraph PROG["Kept prog & operations Archive Modules"]
         T_REC[("prog.records (v3 · floors 3/3 · prog_records)<br/>strictly 7 EXTENDED_KINDS:<br/>archive_cut · dev_artifact · dev_artifact_cleanup ·<br/>curation_checkpoint · tether · carry_container · launch_clearance<br/>(8 cut control-plane kinds & prog_meta dropped)")]
-        T_CRD[("prog.cards (v2): prog_cards · prog_owed · prog_owed_owners<br/>prog.reports (v1): prog_reports · prog_report_{briefs,links}<br/>prog.boom (v3 · O3): 8 prog_boom_* tables<br/>operations (v1 · G1): archive_targets · program_archives")]
+        T_CRD[("prog.cards (v2): prog_cards · prog_owed · prog_owed_owners<br/>prog.reports (v1): prog_reports · prog_report_{briefs,links}<br/>prog.boom (v4 · floors 4/4): 8 prog_boom_* tables<br/>operations (v1 · G1): archive_targets · program_archives")]
     end
 
     subgraph READ["One Read Path & Unmanaged Workflowy Boundary"]

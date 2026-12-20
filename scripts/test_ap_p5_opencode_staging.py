@@ -10,7 +10,7 @@ LOCKED contract: [ap:TYHEJP] rev 5 (§0 Preserved Policy #4 D6, §2.2–§2.3, �
   `install_files()` AND `probe_candidate_config()` witnesses unlink stale D6-excluded `.md`
   unconditionally, unlink removed companion-managed `.md` carrying `MANAGED_AGENT_HEADER`,
   preserve foreign `.md` lacking `MANAGED_AGENT_HEADER` byte-for-byte, and write zero
-  `companion-install.json` sidecar; `boom_bridge._cast_problem` / `_cast` read `agent_catalog`.
+  `companion-install.json` sidecar.
 - AT-AP09: Throwaway OpenCode live proof (`H21` Gate) — once H21 is landed,
   `bash scripts/restart_oc_server.sh --check` exits `0` with zero diagnostics and exact 12
   `COMPANION_EXPECTED_PLUGIN_IDS`.
@@ -191,23 +191,6 @@ def test_at_ap08_install_files_and_probe_cleanup_predicate_preserves_foreign_md(
     assert "removed-companion-agent.md" not in observed["names"]
     assert "my-personal-agent.md" in observed["names"]
     assert observed["foreign_bytes"] == foreign_bytes
-
-
-def test_at_ap08_boom_bridge_uses_agent_catalog_without_agent_md_files():
-    """AT-AP08: boom_bridge._cast_problem and _cast read agent_catalog directly without
-    _description_pointer or agents/agent/*.md globs."""
-    _import_agent_catalog()
-    _ensure_paths(SCRIPTS, PANE)
-    import boom_bridge
-
-    assert not hasattr(boom_bridge, "_description_pointer"), "boom_bridge._description_pointer must be deleted in AP-P5"
-    assert boom_bridge._cast_problem("quick-sol61-high") is None
-    assert boom_bridge._cast_problem("quick-neon-xhigh") is None
-    prob_62 = boom_bridge._cast_problem("quick-sol62-high")
-    assert prob_62 is not None and ("6.2" in prob_62 or "not" in prob_62.lower() or "use" in prob_62.lower())
-    prob_ret = boom_bridge._cast_problem("quick-glm53-flashx")
-    assert prob_ret is not None and ("retired" in prob_ret.lower() or "use" in prob_ret.lower())
-    assert boom_bridge._cast_problem("nonexistent-agent-xyz") is not None
 
 
 # ---------------------------------------------------------------------------
