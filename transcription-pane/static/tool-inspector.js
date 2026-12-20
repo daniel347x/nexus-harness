@@ -246,7 +246,7 @@
   //   id=opc-v2@showV2Tool,
   //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Direct-mount V2 tool inspection entry point on desktop Tool Inspector: on the click, fetches the full input/output on demand via GET /api/v2/sessions/<id>/tools/<call_id>, paints through the existing Pretty/Readable/Wrap/Copy/Clear views, and surfaces a 503 or an unavailable body as its own visible notice. No relay, no poll and no state of its own.,
+  //   comment=Direct-mount V2 tool inspection entry point on desktop Tool Inspector: on the click, fetches the full input/output on demand via GET /api/v2/sessions/<id>/tools/<call_id>, refreshes #inspector-title from server-returned tool.name, paints through the existing Pretty/Readable/Wrap/Copy/Clear views, and surfaces a 503 or an unavailable body as its own visible notice. No relay, no poll and no state of its own.,
   // ]
   function showV2Tool({ sessionId, sessionTitle, runtime, turn, tool, fetchDetail } = {}) {
     if (!panel || !sessionId || !tool?.id || typeof fetchDetail !== 'function') return false;
@@ -270,6 +270,9 @@
         if (!t.available) {
           note(t.reason || 'Native tool body unavailable.', true);
           return;
+        }
+        if (typeof t.name === 'string' && t.name.trim()) {
+          $('inspector-title').textContent = t.name;
         }
         const inText = typeof t.input === 'string' ? t.input : '';
         const outText = typeof t.output === 'string' ? t.output : '';

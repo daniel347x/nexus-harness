@@ -1214,3 +1214,179 @@ def test_manager_v2_live_poll_across_incomplete_and_completed_parallel_batch(tmp
     assert p3["changed"] is True and p3["position"] == 5
     assert [t["subject"] for t in p3["turns"]] == [_subj(5)]
     assert [t["item_key"] for t in p3["turns"]] == [_ikey(5)]
+
+
+def test_neon_turns_lightweight_no_preload_and_incremental_pairing(tmp_path, monkeypatch):
+    """Neon turns_payload calls read_conversation(include_tool_bodies=False, retained=None), never reads retained/, and pairs names incrementally."""
+    _ensure_store()
+    from claude_headless import agy_result_codec
+
+    retained_calls: list[tuple] = []
+    monkeypatch.setattr(
+        agy_result_codec,
+        "retained_body",
+        lambda run_dir, cid: retained_calls.append((run_dir, cid)) or b"never",
+        raising=False,
+    )
+
+    conv_kwargs: list[dict] = []
+    orig_read_conv = reader.agy_records.read_conversation
+
+    def spy_read_conv(*args, **kwargs):
+        conv_kwargs.append(dict(kwargs))
+        return orig_read_conv(*args, **kwargs)
+
+    monkeypatch.setattr(reader.agy_records, "read_conversation", spy_read_conv)
+
+    long_arg = "X" * 300
+    long_out = "Created At: 2026-12-19T18:23:00Z\nCompleted At: 2026-12-19T18:23:01Z\n" + ("Y" * 300)
+    stamp = "2026-12-19T18:23:00Z"
+    tpath = _transcript(
+        tmp_path / "neon_452.jsonl",
+        [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+             "content": "check state", "created_at": stamp},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+             "model": "gemini-4-neon-xhigh", "content": "calling tools", "created_at": stamp,
+             "tool_calls": [
+                 {"name": "mcp_workflowy_node", "args": {"params": {"node_handle": "adee3c89"}, "pad": long_arg}},
+                 {"name": "mcp_context_context_status", "args": {"toolSummary": "Check"}},
+             ]},
+        ],
+    )
+    run_dir = tmp_path / "neon_run_dir"
+    run_dir.mkdir()
+    _write_state(
+        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, transcript_path, "
+        "engine_session_id, run_dir, started_at) VALUES (?, 'antigravity', 'worker', 0, 0, 0, ?, ?, ?, ?)",
+        (NEON_SID, str(tpath), NEON_ENGINE_SID, str(run_dir), 1800000000.0),
+    )
+
+    with _room() as room:
+        p0 = reader.turns_payload(room, NEON_SID)
+    assert p0["position"] == 1
+    assert conv_kwargs[-1]["include_tool_bodies"] is False
+    assert conv_kwargs[-1]["retained"] is None
+    assert retained_calls == []
+
+    # Append Manager-Session-452 shaped GENERIC steps (no id/tool_call_id, Created At/Completed At + JSON).
+    status_out = (
+        "Created At: 2026-12-19T18:23:02.100Z\n"
+        "Completed At: 2026-12-19T18:23:02.450Z\n"
+        '{"context_tokens":42000,"ok":true}'
+    )
+    with tpath.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+            "content": long_out, "created_at": stamp,
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 3, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+            "content": status_out, "created_at": stamp,
+        }) + "\n")
+
+    with _room() as room:
+        p1 = reader.turns_payload(room, NEON_SID, position="1")
+    assert conv_kwargs[-1]["include_tool_bodies"] is False
+    assert conv_kwargs[-1]["retained"] is None
+    assert retained_calls == []
+    assert [t["seq"] for t in p1["turns"]] == [2, 3]
+
+    tool2 = p1["turns"][0]["tools"][0]
+    assert tool2["id"] == "agy-step-2"
+    assert tool2["name"] == "mcp_workflowy_node"
+    assert tool2["has_ref"] is True
+    assert len(tool2["in_preview"]) == 120
+    assert tool2["in_bytes"] > 300
+    assert len(tool2["out_preview"]) == 120
+    assert tool2["out_bytes"] == len(long_out.encode("utf-8"))
+    assert "input" not in tool2 and "output" not in tool2
+
+    tool3 = p1["turns"][1]["tools"][0]
+    assert tool3["id"] == "agy-step-3"
+    assert tool3["name"] == "mcp_context_context_status"
+    assert tool3["in_preview"] == '{"toolSummary":"Check"}'
+    assert tool3["in_bytes"] == len('{"toolSummary":"Check"}'.encode("utf-8"))
+
+
+def test_neon_tool_payload_single_call_truncation_and_404s(tmp_path, monkeypatch):
+    """Neon tool_payload calls read_tool_call directly, returns full name/input/output, caps at 2 MiB, and 404s invalid/archived calls."""
+    _ensure_store()
+    stamp = "2026-12-19T18:23:00Z"
+    huge_out = (
+        "Created At: 2026-12-19T18:23:00Z\n"
+        "Completed At: 2026-12-19T18:23:01Z\n"
+        + ("Q" * (reader.DETAIL_BYTES + 4096))
+    )
+    json_out = (
+        "Created At: 2026-12-19T18:23:02Z\n"
+        "Completed At: 2026-12-19T18:23:03Z\n"
+        '{"ok":true,"nested":{"k":"v"}}'
+    )
+    tpath = _transcript(
+        tmp_path / "neon_tool_click.jsonl",
+        [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+             "content": "go", "created_at": stamp},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+             "model": "gemini-4-neon-xhigh", "content": "parallel", "created_at": stamp,
+             "tool_calls": [
+                 {"name": "mcp_workflowy_anchor", "args": {"verb": "dock.peek", "params": {"dock_handle": "74bd1a7a"}}},
+                 {"name": "huge_dump", "args": {"size": "big"}},
+             ]},
+            # Completion-ordered parallel batch (step 3 written before step 2).
+            {"step_index": 3, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+             "content": huge_out, "created_at": stamp},
+            {"step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+             "content": json_out, "created_at": stamp},
+        ],
+    )
+    _neon_session(tpath)
+
+    # Prove tool_payload uses read_tool_call and NEVER calls read_conversation!
+    monkeypatch.setattr(
+        reader.agy_records,
+        "read_conversation",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("tool_payload must not call read_conversation")),
+    )
+    read_tool_calls: list[str] = []
+    orig_read_tool_call = reader.agy_records.read_tool_call
+
+    def spy_read_tool_call(*args, **kwargs):
+        read_tool_calls.append(kwargs["call_id"])
+        return orig_read_tool_call(*args, **kwargs)
+
+    monkeypatch.setattr(reader.agy_records, "read_tool_call", spy_read_tool_call)
+
+    with _room() as room:
+        detail2 = reader.tool_payload(room, NEON_SID, "agy-step-2")
+    assert read_tool_calls == ["agy-step-2"]
+    assert detail2["ok"] is True
+    assert detail2["tool"]["available"] is True
+    assert detail2["tool"]["name"] == "mcp_workflowy_anchor"
+    assert json.loads(detail2["tool"]["input"]) == {"params": {"dock_handle": "74bd1a7a"}, "verb": "dock.peek"}
+    assert detail2["tool"]["output"] == json_out
+    assert detail2["tool"]["input_truncated"] is False
+    assert detail2["tool"]["output_truncated"] is False
+
+    # Step 3 exceeds DETAIL_BYTES -> truncated at 2 MiB with full byte count preserved.
+    with _room() as room:
+        detail3 = reader.tool_payload(room, NEON_SID, "agy-step-3")
+    assert detail3["tool"]["name"] == "huge_dump"
+    assert detail3["tool"]["output_truncated"] is True
+    assert detail3["tool"]["output_bytes"] == len(huge_out.encode("utf-8"))
+    assert len(detail3["tool"]["output"].encode("utf-8")) <= reader.DETAIL_BYTES
+
+    # Invalid / missing call_id -> 404 tool_call_not_found.
+    for missing in ("bad-id", "agy-step-2-0", "agy-step-01", "agy-step-1", "agy-step-99"):
+        with _room() as room:
+            with pytest.raises(marks_bridge.MarkBridgeError) as exc:
+                reader.tool_payload(room, NEON_SID, missing)
+        assert exc.value.code == 404 and exc.value.status == "tool_call_not_found", missing
+
+    # Archived/purged Neon session -> 404 tool_call_not_found.
+    _write_state("UPDATE sessions SET close_requested_at = 1800000100.0, transcript_path = NULL WHERE id = ?", (NEON_SID,))
+    with _room() as room:
+        with pytest.raises(marks_bridge.MarkBridgeError) as archived_exc:
+            reader.tool_payload(room, NEON_SID, "agy-step-2")
+    assert archived_exc.value.code == 404 and archived_exc.value.status == "tool_call_not_found"

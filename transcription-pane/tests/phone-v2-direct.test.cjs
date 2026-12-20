@@ -654,3 +654,91 @@ test('Track 2 /m bootstrap degrades calmly when Manager App V2 modules are unava
   assert.equal(env.intervals.some(i => i.ms === 3000), false, 'no /api/v2/health bootstrap retry loop armed');
   assert.equal(env.requests.some(r => r.url.includes('/api/v2/health')), false, 'no health poll fetched');
 });
+
+test('phoneV2InspectTool refreshes summary from server tool.name, surfaces available:false, pretty-prints Neon timestamp+JSON, and copies raw text', async () => {
+  const neonOutput = 'Created At: 2026-12-19T18:23:01Z\nCompleted At: 2026-12-19T18:23:02Z\n{"context_tokens":42000,"ok":true}';
+  const neonInput = '{"params":{"node_handle":"adee3c89"},"verb":"read"}';
+  const copied = [];
+  let mode = 'neon';
+
+  const env = createPhoneEnv({
+    withV2Scripts: true,
+    fetchHandler: async (url) => {
+      if (url === '/api/v2/managers') return jsonResp(200, { ok: true, available: true, managers: [] });
+      if (url === '/api/usage') return jsonResp(200, { schemaVersion: 1, backend: 'usage', now: 1790000000 });
+      if (url.includes('/tools/agy-step-13')) {
+        if (mode === 'unavailable') {
+          return jsonResp(200, { ok: true, tool: { id: 'agy-step-13', name: 'mcp_workflowy_node', status: 'ok', available: false, reason: 'Archived copy holds preview only.' } });
+        }
+        return jsonResp(200, {
+          ok: true,
+          tool: {
+            id: 'agy-step-13',
+            name: 'mcp_workflowy_node',
+            status: 'ok',
+            available: true,
+            input: neonInput,
+            output: neonOutput,
+          },
+        });
+      }
+      return jsonResp(404, { ok: false, error: 'unexpected: ' + url });
+    },
+  });
+
+  // Load real tool-record-text.js + tool-reading.js (matching real m.html) and spy clipboard.
+  vm.runInContext(load(STATIC_DIR, 'tool-record-text.js'), env.ctx);
+  vm.runInContext(load(STATIC_DIR, 'tool-reading.js'), env.ctx);
+  env.ctx.navigator.clipboard.writeText = async text => { copied.push(text); };
+
+  await env.api.start();
+
+  // 1. Live Neon tool click: refreshes <summary>, pretty-prints input & timestamp+JSON output, copies exact raw text.
+  const card = makeNode('div');
+  const handled = env.v2Mounts.conv.options.callbacks.onInspectTool({
+    sessionId: AGY_2,
+    tool: { id: 'agy-step-13', name: 'unknown tool', status: 'ok' },
+    card,
+  });
+  assert.equal(handled, true);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const det = card.querySelector('details.v2-phone-tool-details');
+  assert.ok(det && det.open);
+  const sum = det.querySelector('summary');
+  assert.equal(sum.textContent, 'mcp_workflowy_node · details');
+
+  const pres = det.querySelectorAll('pre.v2-phone-tool-io');
+  assert.equal(pres.length, 2);
+  assert.equal(pres[0].textContent, '{\n  "params": {\n    "node_handle": "adee3c89"\n  },\n  "verb": "read"\n}');
+  assert.equal(
+    pres[1].textContent,
+    'Created At: 2026-12-19T18:23:01Z\nCompleted At: 2026-12-19T18:23:02Z\n{\n  "context_tokens": 42000,\n  "ok": true\n}',
+  );
+
+  // Clicking Copy buttons writes the exact unmodified raw strings!
+  const copyBtns = det.querySelectorAll('button.m-copy');
+  assert.equal(copyBtns.length, 2);
+  copyBtns[0].dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
+  copyBtns[1].dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(copied, [neonInput, neonOutput]);
+
+  // 2. available: false renders status bar + reason cleanly instead of empty Input/Output blocks.
+  mode = 'unavailable';
+  const card2 = makeNode('div');
+  env.v2Mounts.conv.options.callbacks.onInspectTool({
+    sessionId: AGY_2,
+    tool: { id: 'agy-step-13', name: 'unknown tool', status: 'ok' },
+    card: card2,
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const det2 = card2.querySelector('details.v2-phone-tool-details');
+  assert.equal(det2.querySelector('summary').textContent, 'mcp_workflowy_node · details');
+  assert.equal(det2.querySelectorAll('pre.v2-phone-tool-io').length, 0, 'no empty Input/Output blocks when unavailable');
+  const errEl = det2.querySelector('.v2-phone-tool-error');
+  assert.ok(errEl && errEl.textContent.includes('Archived copy holds preview only.'));
+});

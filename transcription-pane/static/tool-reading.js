@@ -12,20 +12,26 @@
   const bytes = text => opcToolText.bytes(text);
   const painted = new WeakMap();
 
+  // Exact Antigravity/Neon step-timestamp header at byte 0: Created At + optional Completed At.
+  const STEP_TIMESTAMP_HEADER = /^Created At: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\r?\n(?:Completed At: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\r?\n)?/;
+
   // @beacon[
   //   id=opc-pane@prettyJSON,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Bounded lossless JSON plus opt-in document-value blocks: one-layer string decoding only; preserve keys/numbers/duplicates/order/suffix and immutable raw Copy.,
+  //   comment=Bounded lossless JSON plus opt-in document-value blocks: preserves exact byte-0 ISO-8601 Created At / Completed At step-timestamp headers verbatim above pretty-printed JSON containers while refusing arbitrary prefixes and scalars; one-layer string decoding only; preserve keys/numbers/duplicates/order/suffix and immutable raw Copy.,
   // ]
   function prettyJSON(raw, budget) {
     const unchanged = reason => ({ text: raw, reason });
     if (raw.length > FORMAT_LIMIT) return unchanged('format limit');
+    const headerMatch = STEP_TIMESTAMP_HEADER.exec(raw);
+    const headerEnd = headerMatch ? headerMatch[0].length : 0;
     // One lexical pass finds tokens and the first balanced container boundary.
     // Validate that completed value once, never a series of guessed prefixes.
-    const tokens = []; let i = 0, depth = 0, end = 0, lastEnd = 0;
+    const tokens = []; let i = headerEnd, depth = 0, end = 0, lastEnd = 0;
     while (/[\x20\t\r\n]/.test(raw[i] || '\0')) i++;
     const start = i, container = raw[i] === '{' || raw[i] === '[';
+    if (headerEnd > 0 && !container) return unchanged('non-JSON');
     while (i < raw.length) {
       const c = raw[i];
       if (/[\x20\t\r\n]/.test(c)) { i++; continue; }
