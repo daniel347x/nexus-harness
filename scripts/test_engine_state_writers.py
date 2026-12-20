@@ -2333,6 +2333,127 @@ def test_seat_program_writes_gone_ring_supersedes_prev_and_returns_superseded_on
         store.close()
 
 
+def _seat_notice_lead(store, *, engine="claude", program_kind="full", close_on_done=0):
+    """Use the real seating writer to arm the program-seat gone ring."""
+    with store.write(seat_write_modules()) as tx:
+        _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
+        _seed_session(tx, "ses_inbox", role="standing")
+        inbox = sessions.seat(
+            tx, seat="role:inbox", session="ses_inbox", expect_holder=None, number=1,
+            first_input=_first_input("notice-inbox-input"), caller="ses_mgr", env={}, now=100.0,
+        )
+        _mark_passed(tx, inbox["seat_input"], passed_to="ses_inbox", passed_seq=1)
+        programs.birth(
+            tx, id="[ap:FIN001]", kind=program_kind, started_by="ses_mgr",
+            excluded_families=[], env={}, now=100.0,
+        )
+        _seed_session(
+            tx, "notice_lead", engine=engine, role="conductor", program="[ap:FIN001]",
+            close_on_done=close_on_done, pid=4321, pid_start=1234,
+        )
+        seated = sessions.seat(
+            tx, seat="program:[ap:FIN001]", session="notice_lead", expect_holder=None,
+            first_input=_first_input("notice-lead-input"), caller="ses_mgr",
+            birth_program="[ap:FIN001]", env={}, now=101.0,
+        )
+        _mark_passed(tx, seated["seat_input"], passed_to="notice_lead", passed_seq=1, generation=1)
+    prefix = "CC" if engine == "claude" else "AGY"
+    env = {f"{prefix}_CONTEXT_GENERATION": "1", f"{prefix}_CONTEXT_BINDING": "tok-notice_lead"}
+    return seated, env
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+@pytest.mark.parametrize("close", [True, False], ids=["explicit-close", "close-on-done"])
+def test_done_close_returns_program_gone_ring_and_keeps_paced_notice(engine, close):
+    """One closing done transaction discharges the ring, not its wake predicate."""
+    from engine.msg.worker import check_claim_predicates
+
+    store = _open_store()
+    try:
+        seated, env = _seat_notice_lead(store, engine=engine, close_on_done=int(not close))
+        answer = sessions.stop(
+            store, caller="notice_lead", covers=seated["seat_input"], kind="done",
+            close=close, env=env, now=200.0,
+        )
+        assert answer == {"covered_seq": 1, "changed": True, "closes": [("notice_lead", 1)], "seal": None}
+        with store.write("state") as tx:
+            ring = dict(tx.execute("SELECT * FROM messages WHERE id = ?", (seated["gone_ring_id"],)).fetchone())
+            assert (ring["state"], ring["returned_why"]) == ("returned", "session_closed")
+            assert check_claim_predicates(tx, ring, now=200.0) == (False, "not_waiting", None, None, None)
+            # The raw evaluator is unchanged; only waiting rows may reach it in Mail.
+            assert messages.evaluate_wake(tx, ring, now=200.0) == (True, "closed", None)
+            notices = tx.execute("SELECT * FROM messages WHERE key LIKE 'stop-done:%'").fetchall()
+            assert len(notices) == 1
+            assert notices[0]["kind"] == "notice" and notices[0]["to"] == "role:inbox"
+            assert notices[0]["state"] == "waiting" and notices[0]["wake"].startswith("at:")
+            assert messages.evaluate_wake(tx, notices[0], now=200.0) == (False, None, None)
+            row = tx.execute("SELECT * FROM sessions WHERE id = 'notice_lead'").fetchone()
+            assert (row["stop_kind"], row["parked_reason"], row["close_requested_at"], row["holds_seat"]) == (
+                "done", "everyday", None, 1,
+            )
+            program = tx.execute("SELECT * FROM programs WHERE id = '[ap:FIN001]'").fetchone()
+            assert (program["stance"], program["stance_by"], program["lifecycle"]) == ("done", "notice_lead", "open")
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "action, expected_state, expected_why, expected_rang",
+    [
+        ("done-open", "waiting", None, "gone"),
+        ("quick-seal", "returned", "sealed", "closed"),
+        ("everyday", "waiting", None, "closed"),
+        ("partial", "waiting", None, "closed"),
+        ("failed", "waiting", None, "closed"),
+        ("halted", "waiting", None, "closed"),
+        ("handoff", "waiting", None, "closed"),
+        ("death", "waiting", None, "gone"),
+        ("idle", "waiting", None, None),
+    ],
+)
+def test_program_gone_ring_finish_fences(tmp_path, monkeypatch, action, expected_state, expected_why, expected_rang):
+    """Seal keeps its reason; other close doors and genuine deaths keep their notice."""
+    from engine.mark import schema as mark_schema
+    from engine.msg.worker import check_claim_predicates
+    from engine.state import park_write_modules
+
+    _setup_fake_proc(tmp_path, monkeypatch)
+    store = _open_store()
+    try:
+        if action == "quick-seal":
+            mark_schema.ensure(store)
+        seated, env = _seat_notice_lead(store, program_kind="quick" if action == "quick-seal" else "full")
+        if action in ("done-open", "quick-seal", "partial", "failed", "halted", "handoff"):
+            sessions.stop(
+                store, caller="notice_lead", covers=seated["seat_input"],
+                kind="done" if action in ("done-open", "quick-seal") else action,
+                close=action != "done-open", env=env, now=200.0,
+            )
+        elif action == "everyday":
+            with store.write(park_write_modules()) as tx:
+                sessions.park(tx, session="notice_lead", reason="everyday", by="ses_mgr", env={}, now=200.0)
+        elif action == "idle":
+            # A stored idle park is logically open, even when its process is gone.
+            with store.write("state") as tx:
+                tx.execute(
+                    "UPDATE sessions SET parked_reason = 'idle', parked_generation = 1, parked_at = 200.0 "
+                    "WHERE id = 'notice_lead'"
+                )
+        with store.write("state") as tx:
+            ring = dict(tx.execute("SELECT * FROM messages WHERE id = ?", (seated["gone_ring_id"],)).fetchone())
+            assert (ring["state"], ring["returned_why"]) == (expected_state, expected_why)
+            due, rang_on, _detail = messages.evaluate_wake(tx, ring, now=200.0)
+            assert (due, rang_on) == (expected_rang is not None, expected_rang)
+            admitted, reason, _target, claim_rang, _detail = check_claim_predicates(tx, ring, now=200.0)
+            assert (admitted, reason, claim_rang) == (
+                (False, "not_waiting", None) if expected_state == "returned"
+                else (False, "wake_not_due", None) if action == "idle"
+                else (True, None, expected_rang)
+            )
+    finally:
+        store.close()
+
+
 def test_request_close_admits_attested_starting_job_only_for_own_started_by_job(tmp_path, monkeypatch):
     """T2BC-2: 4th exact close actor (attested listed job matching started_by_job), zero timeout code."""
     cfg = _write_ownership_toml(tmp_path)

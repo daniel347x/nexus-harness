@@ -970,16 +970,25 @@ def _read_claude_turn(row: sqlite3.Row, proc_state: str) -> str:
 #   id=engine.room@_session_shows,
 #   slice_labels=opc-room-api,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=First-match session summary: I-9 process gone returns gone before turn, waiting rings, stop_kind, parked_reason, or the close flag.,
+#   comment=First-match session summary: I-9 process gone returns done only for stored stop_kind=done and Room.session_is_closed (flag set or everyday park), otherwise gone; live processes keep turn and waiting-ring precedence. The independent process payload is unchanged.,
 # ]
 def _session_shows(
     engine: str,
     proc_state: str,
     turn: str | None,
     waiting_rings: list[dict[str, Any]],
+    *,
+    stop_kind: str | None,
+    close_requested_at: float | None,
+    parked_reason: str | None,
 ) -> str | None:
-    """§3.3 first-match shown session state."""
+    """§3.3 summary: a gone process with a recorded done close shows done, not a process rewrite."""
     if proc_state == "gone":
+        if stop_kind == "done" and Room.session_is_closed({
+            "close_requested_at": close_requested_at,
+            "parked_reason": parked_reason,
+        }):
+            return "done"
         return "gone"
     if turn in ("running", "waiting (requires action)", "prompt open"):
         return turn
@@ -1038,7 +1047,7 @@ def _session_overlays(
 #   id=engine.room@_program_shows,
 #   slice_labels=opc-room-api,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=First-match program summary: sealed, paused, then no lead; a lead shows of gone, running, waiting, prompt open, not known, or waiting-on is copied before programs.stance, so a done-close whose process has exited shows gone.,
+#   comment=First-match program summary: sealed, paused, then no lead; alarm-class lead shows (gone, running, waiting, prompt open, not known, or waiting-on) is copied before programs.stance. Lead shows of done is not alarm-class, so the existing matching stance_by rule returns the recorded stance.,
 # ]
 def _program_shows(
     row: sqlite3.Row,
@@ -1531,7 +1540,12 @@ class Room:
                     include_outcome_when_not_alive=include_opencode_messages,
                 )
 
-        shows = _session_shows(engine, proc_state, turn, waiting_rings)
+        shows = _session_shows(
+            engine, proc_state, turn, waiting_rings,
+            stop_kind=row["stop_kind"],
+            close_requested_at=row["close_requested_at"],
+            parked_reason=row["parked_reason"],
+        )
         overlays = _session_overlays(row, passing, oldest_refused)
         data.update({
             "process": proc_state,
@@ -1852,7 +1866,12 @@ class Room:
             else:
                 turn = "idle"
             oc_live = _read_opencode_live_state(sid, exclude_message_id=None, include_idle=True)
-            shows = _session_shows(engine, data["process"], turn, data["waiting_rings"])
+            shows = _session_shows(
+                engine, data["process"], turn, data["waiting_rings"],
+                stop_kind=data["stop_kind"],
+                close_requested_at=data["close_requested_at"],
+                parked_reason=data["parked_reason"],
+            )
             data.update({
                 "turn": turn,
                 "idle_since": oc_live.get("idle_since"),

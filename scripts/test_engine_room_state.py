@@ -169,6 +169,67 @@ def _insert_message(store: Store, **cols: Any) -> int:
 # ------------------------------------------------------------------ 1. Program shows & programs()
 
 
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+@pytest.mark.parametrize("closed_by", ["everyday", "flag"])
+def test_done_closed_gone_lead_shows_done_but_keeps_process_gone(tmp_path, monkeypatch, engine, closed_by):
+    """The stored finish corrects the summary, not the independent I-9 process fact."""
+    proc, _ = _setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-1")
+    _write_proc_stat(proc, 1003, _stat_line(1003, "Z", 33333))
+    store = _make_state_store()
+    try:
+        _insert_program(
+            store, "[ap:FIN001]", kind="full", lifecycle="open", stance="done", stance_by="lead-done",
+        )
+        _insert_session(
+            store, "lead-done", engine=engine, role="conductor", program="[ap:FIN001]",
+            seat="program:[ap:FIN001]", seat_number=1, holds_seat=1,
+            pid=1003, pid_start=33333, boot_id="boot-1", generation=1,
+            stop_kind="done", stopped_at=200.0,
+            parked_reason="everyday" if closed_by == "everyday" else None,
+            parked_generation=1 if closed_by == "everyday" else None,
+            parked_at=200.0 if closed_by == "everyday" else None,
+            close_requested_at=200.0 if closed_by == "flag" else None,
+        )
+        room = Room.over(store)
+        session = room.session("lead-done")["data"]
+        program = room.program("[ap:FIN001]")["data"]
+        assert session["shows"] == "done"
+        assert session["process"] == "gone"
+        assert program["shows"] == "done"
+        assert program["lead_state"]["process"] == "gone"
+        assert "lead-done" not in {row["id"] for row in room.open_sessions()["items"]}
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "stop_kind, parked_reason",
+    [(None, None), ("done", None), ("done", "idle"), ("failed", "everyday"),
+     ("partial", "everyday"), ("halted", "everyday"), ("handoff", "everyday")],
+)
+def test_gone_lead_without_done_close_stays_gone(tmp_path, monkeypatch, stop_kind, parked_reason):
+    proc, _ = _setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-1")
+    _write_proc_stat(proc, 1003, _stat_line(1003, "Z", 33333))
+    store = _make_state_store()
+    try:
+        _insert_program(
+            store, "[ap:FIN002]", kind="full", lifecycle="open",
+            stance=stop_kind if stop_kind in ("done", "halted") else None, stance_by="lead-gone",
+        )
+        _insert_session(
+            store, "lead-gone", engine="claude", role="conductor", program="[ap:FIN002]",
+            seat="program:[ap:FIN002]", seat_number=1, holds_seat=1,
+            pid=1003, pid_start=33333, boot_id="boot-1", generation=1, stop_kind=stop_kind,
+            parked_reason=parked_reason, parked_generation=1 if parked_reason else None,
+            parked_at=200.0 if parked_reason else None,
+        )
+        room = Room.over(store)
+        assert room.session("lead-gone")["data"]["shows"] == "gone"
+        assert room.program("[ap:FIN002]")["data"]["shows"] == "gone"
+    finally:
+        store.close()
+
+
 def test_program_shows_first_match(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     proc, _ = _setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-1")
     claude_dir = tmp_path / "claude_sessions"

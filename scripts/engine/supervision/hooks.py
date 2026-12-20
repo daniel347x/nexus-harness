@@ -474,7 +474,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     #   id=engine.supervision.hooks@x22_everyday_park,
     #   slice_labels=opc-session-lifecycle,opc-mail,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=X22, filled only by F5: the routing-close body X6 already runs (Deadlines.after_recipient_close plus deadline_id/base_gone_id retirement as session_closed), called by sessions.park after an everyday park commits its columns; no History purge-pending, no other side effect, and a repeat finds nothing left to retire. It does not return the program-seat gone:<seat>:<session> ring; that return is only in programs._seal_attested.,
+    #   comment=X22, filled only by F5: the routing-close body X6 already runs (Deadlines.after_recipient_close plus deadline_id/base_gone_id retirement as session_closed), called by sessions.park after an everyday park writes its columns; no History purge-pending, no other side effect, and a repeat finds nothing left to retire. X22 does not return the program-seat gone:<seat>:<session> ring: programs._seal_attested returns it as sealed, and sessions.stop returns a still-waiting one as session_closed after park in the same transaction for a closing done stop that did not seal.,
     # ]
     def x22_everyday_park(
         tx: Any,
