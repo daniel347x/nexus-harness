@@ -57,3 +57,30 @@ def test_card_diagram_html_synopsis_separates_open_and_land_operands():
     assert 'prose_flag(opened, "--name", required=True)' in source
     assert 'opened.add_argument("--trigger", required=True, choices=TRIGGERS)' in source
     assert 'landed.add_argument("report")' in source
+
+
+def test_engagement_diagram_uses_named_readers_not_a_fixed_query_total():
+    diagram = _text("docs/architecture/opc-addressing.md")
+    assert "The number of reads varies with the selected program / lead targets and returned asks." in diagram
+    assert "strictly through `Room` (10 queries)" not in diagram
+    source = _text("scripts/oc_engage.py")
+    assert "for target in targets:" in source
+    assert "raw_ans = room.active_answer_for(mid)" in source
+
+
+def test_engagement_diagram_names_the_delivery_aware_recipient_read():
+    diagram = _text("docs/architecture/opc-addressing.md")
+    assert "Room.recipient_disposition('program:<ap>', delivery='steer', live=True)" in diagram
+    assert "RP --> R_PROG & R_KIND & R_DISP & R_SEAT & R_CRD & R_BOOM" in diagram
+    assert 'room.recipient_disposition(f"program:{ap}", delivery="steer", live=True)' in _text(
+        "scripts/oc_engage.py"
+    )
+
+
+def test_engagement_diagram_distinguishes_refusal_from_advisory_landing():
+    diagram = _text("docs/architecture/opc-addressing.md")
+    assert "only the shared G7 evaluator's `refuse` state closes context-based ask / offer choices" in diagram
+    assert "advisory strong-landing and handoff lines do not" in diagram
+    source = _text("scripts/oc_engage.py")
+    assert 'past = state == "refuse"' in source
+    assert "(advice, not a refusal)" in source
