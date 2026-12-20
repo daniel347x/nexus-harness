@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc_usage.py — stateless direct provider usage meter CLI.
+"""oc_usage.py — provider-owned usage meter CLI.
 
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh usage
     bash …/oc.sh usage --verbose
@@ -10,12 +10,13 @@
     bash …/oc.sh usage --provider chatgpt --list-accounts [--json]
     bash …/oc.sh usage --provider grok --renew [--json]
 
-Every read queries the owning provider or read-only store directly at the act with
-zero local caches, zero flocks, zero backoff state machines, zero detached spawns,
-and zero read-time credential mutations:
+Usage reads follow each owning provider or store path without read-time credential
+renewal or detached renewal processes. Claude's bound network reader shares a locked
+60 s disk memo per exact token, including failures; injected fetches bypass the memo.
+Native authentication checks remain separate from that memo:
   • Claude Max (F1): verifies engine identity via ``claude_headless.accounts.auth_status``
-    and ``validate_engine_auth``, reads ``/api/oauth/profile`` and ``/api/oauth/usage``
-    once with the same stored token bytes via ``read_bound_usage_and_profile``, verifies
+    and ``validate_engine_auth``, calls ``read_bound_usage_and_profile`` for the bound
+    ``/api/oauth/profile`` and ``/api/oauth/usage`` answer on the same stored token, verifies
     enrolled email identity and billing scope, and reads the selected login strictly
     from ``Room(store).login_selection()`` in ``engine.sqlite3``.
   • ChatGPT / Codex: reads the enrolled account's ``<codex_home>/auth.json`` access
@@ -371,7 +372,7 @@ def _extract_claude_windows(data: Mapping[str, Any]) -> tuple[list[dict[str, Any
 #   id=oc-usage@claude_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Direct stateless F1 Claude usage read for one enrolled account entry: verifies engine auth via claude_headless.accounts.auth_status + validate_engine_auth, reads bound /api/oauth/profile + /api/oauth/usage on exact same token bytes through accounts.read_bound_usage_and_profile (its shared 60 s memo per exact token is the only cache: at most one live read per login per minute, whoever asks), verifies email identity and enrolled billing scope, and parses metrics and extra_usage with zero renewals or fallback paths.,
+#   comment=F1 Claude usage reader for one enrolled account: verifies native auth separately, obtains the bound profile and usage answer through accounts.read_bound_usage_and_profile and its shared locked 60 s memo per exact token on the real network path (failures included; injected fetches bypass it), checks enrolled identity and billing scope, and parses metrics and extra_usage without renewal or fallback paths.,
 # ]
 def claude_usage(
     entry: Mapping[str, Any],
@@ -382,7 +383,7 @@ def claude_usage(
     selected: bool | None = None,
     expected_scope: str | None = None,
 ) -> dict[str, Any]:
-    """Stateless F1 bound profile+usage read for one enrolled Claude account entry."""
+    """Read one enrolled Claude account through the bound reader's shared 60 s memo; native auth is checked separately."""
     from allocator_providers import is_opus_scoped_window
     from claude_headless import accounts
 
@@ -529,7 +530,7 @@ def claude_usage(
 #   id=oc-usage@account_usage,
 #   slice_labels=opc-basic,opc-claude-seats,opc-provider-billing,
 #   kind=ast,
-#   comment=Pinned F1 Claude account reader: resolves enrolled accounts strictly via claude_headless.accounts.read_registry/enrolled_entries (failing loudly if missing or malformed) and selected login strictly via Room(store).login_selection(), then runs claude_usage bound profile+usage read; zero caches, host frames, or fallback files.,
+#   comment=Pinned F1 Claude account reader: resolves enrollment through accounts.read_registry/enrolled_entries and selected login through Room.login_selection(), then calls claude_usage with the bound reader's shared 60 s memo; no host-frame or selector-file fallback.,
 # ]
 def account_usage(
     label: str | None = None,
@@ -541,7 +542,7 @@ def account_usage(
     room: Any = None,
     auth_runner: Any = None,
 ) -> dict[str, Any]:
-    """Read one enrolled Claude account (or the Room.login_selection() selected login when label is None)."""
+    """Read one enrolled or Room-selected Claude account via claude_usage and its bound reader's shared 60 s memo."""
     from claude_headless import accounts
 
     current = time.time() if now is None else float(now)
@@ -626,7 +627,7 @@ def account_usage(
 #   id=oc-usage@claude_accounts_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read every enrolled Claude account directly in enrollment order via F1 claude_usage, marking only the Room.login_selection() row as selected; zero detached renewals, caches, or legacy selector files.,
+#   comment=Read enrolled Claude accounts in enrollment order through claude_usage and the bound reader's shared 60 s memo, marking the Room.login_selection() account as selected; no detached renewal or legacy selector file.,
 # ]
 def claude_accounts_usage(
     *,
@@ -637,7 +638,7 @@ def claude_accounts_usage(
     room: Any = None,
     auth_runner: Any = None,
 ) -> list[dict[str, Any]]:
-    """Direct stateless read of every enrolled Claude account in enrollment order."""
+    """Read enrolled Claude accounts in enrollment order via the bound reader's shared 60 s memo."""
     from claude_headless import accounts
 
     current = time.time() if now is None else float(now)
@@ -1580,17 +1581,18 @@ def _list_accounts(json_output: bool) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only usage CLI with --provider, --account, --list-accounts, --json, --verbose, plus R19 --provider grok --renew routed exclusively to oc_usage_grok.refresh (refusing --renew on any other provider with exit 2 naming its owner act): lists every enrolled Claude, ChatGPT, and Neon account beside all active registered providers (preserving top-level chatgpt and providers.neon while adding chatgpt_accounts and neon_accounts), with zero caches, detached spawns, or synthetic main/default labels.,
+#   comment=Usage CLI with --provider, --account, --list-accounts, --json and --verbose: Claude bound answers share a 60 s memo, while account rows and raw provider readings retain their distinct JSON shapes; --provider grok --renew is the separate explicit refresh act, and bare --account LABEL uses an explicit --provider or otherwise Claude.,
 # ]
 def main(argv: list[str] | None = None) -> int:
-    """Direct stateless provider usage CLI plus explicit R19 `--provider grok --renew`."""
+    """Provider usage CLI with Claude's shared 60 s memo and the explicit R19 `--provider grok --renew` act."""
     provider_choices = ("claude", "chatgpt", *oc_usage_api.PROVIDERS)
     ap = argparse.ArgumentParser(
         prog="oc.sh usage",
         description=__doc__.split("\n\n")[0],
         epilog=(
-            "Every read queries its owning provider directly at the act with zero local caches or "
-            "background wakes. Use --account P:LABEL for any provider (a bare label means Claude). "
+            "Reads use each provider's owner path; Claude bound answers share a locked 60 s memo "
+            "per exact token, including failures. Use --account P:LABEL, or --provider P --account LABEL "
+            "(without --provider, a bare label means Claude). "
             "Use --provider grok --renew for R19's explicit Grok token refresh."
         ),
     )
@@ -1603,7 +1605,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--account",
         metavar="P:LABEL",
-        help="read one account explicitly (bare LABEL means Claude; P:LABEL selects any provider)",
+        help="read one account: P:LABEL or --provider P --account LABEL; without --provider, bare LABEL means Claude",
     )
     ap.add_argument(
         "--list-accounts",
@@ -1789,7 +1791,7 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(lines))
         return 0 if any((r.get("reading") or {}).get("ok") for r in rows) else 1
 
-    # Default view: read all providers directly at the act.
+    # Default view: collect account rows and registered provider readings through their owners.
     now = time.time()
     try:
         claude_rows = claude_accounts_usage(now=now)

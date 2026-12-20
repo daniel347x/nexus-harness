@@ -313,14 +313,15 @@ status**, so a later manual default login change is not mistaken for the old lab
 resume (`oc.sh seat resume`) preserves stored choices and sends no original turn.
 
 Check any enrolled account's room without selecting it: `oc.sh usage --account ‹label› --json`
-(for example, `third`). A bare label still means Claude; any provider accepts `--account P:LABEL`, or
-`--provider P --account LABEL`. The focused JSON keeps today's raw reading and adds the normalized
-`subscription`. Plain `oc.sh usage` shows every enabled subscription account in adapter order, and its
-`--json` prints `subscriptions`, the full normalized snapshot (`oc.sh subscriptions snapshot [--provider P] [--all]`
-prints a concise CLI JSON view of enabled accounts).
-One `oc.sh usage --json` call, reading `subscriptions.accounts`, therefore replaces per-account
-`--account` reads; its judgment is unchanged. The raw `claude`, `chatgpt`, `claude_accounts` and provider keys
-remain for existing consumers. Claude's raw, census and normalized readings share one provider read per account.
+(for example, `third`). Without `--provider`, a bare label means Claude; use `--account P:LABEL`, or
+`--provider P --account LABEL`, to name another provider. Focused JSON uses that provider's raw key;
+it does not add a normalized `subscription` envelope. Default `oc.sh usage --json` returns
+`observed_at`, `claude_accounts` rows with `label`, `selected`, `status` and `reading`,
+`chatgpt`, `chatgpt_accounts`, `neon_accounts` and `providers`. Inspect those account rows instead
+of repeating named reads; default JSON has no top-level `claude` or `subscriptions` object.
+The separate `oc.sh subscriptions snapshot [--provider P] [--all]` command prints concise normalized
+account JSON, omitting disabled accounts unless `--all` is supplied. These are different output
+shapes, not interchangeable paths or a guarantee of a new network request for every read.
 
 Claude quota reads are stateless owner reads: `oc_usage.claude_usage` verifies native authentication and
 uses the same token bytes for bound profile and usage, checking the enrolled identity and billing scope.
