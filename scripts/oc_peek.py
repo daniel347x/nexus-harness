@@ -730,9 +730,12 @@ def run(args: argparse.Namespace, *, room: Any = None) -> int:
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="grep → pin → window over a session's conversation strictly via Room")
     ap.add_argument("program", nargs="?", help="program root handle, e.g. [ap:Y3DWY2] — its held lead by default")
-    ap.add_argument("--worker", help="instead of the lead: current | all | N of its open worker sessions")
+    ap.add_argument("--worker", help=(
+        "open program sessions except the lead: all or newest N; current prefers running, "
+        "prompt open or waiting (requires action), otherwise newest"
+    ))
     ap.add_argument("--sid", help="one session: exact id or literal prefix resolved through Room (or History key)")
-    ap.add_argument("--original", action="store_true", help="for historical copies, read verified full original before reduced History")
+    ap.add_argument("--original", action="store_true", help="for recorded historical copies, request verified full original; no reduced-copy fallback")
     ap.add_argument("--index", action="store_true", help=f"one line per message, newest {DEFAULT_INDEX_LIMIT} by default")
     ap.add_argument("--all", action="store_true", help="uncap --index, --grep, and window part guards")
     ap.add_argument("--grep", help=f"search reasoning, text, tool inputs and tool outputs (first {DEFAULT_GREP_LIMIT} hits)")
