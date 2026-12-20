@@ -186,9 +186,11 @@ def capture_turn(root, args, capture):
         "plugins": [],
     }), encoding="utf-8")
 
+    # A standalone `opencode serve` adopts its password from OPENCODE_PASSWORD in its own environment (cli/src/env.ts);
+    # service.json is read only by `opencode service` commands, so without it the throwaway answered every call 401.
     password = secrets.token_urlsafe(24)
-    (cfg / "service.json").write_text(json.dumps({"password": password}), encoding="utf-8")
     env = {
+        "OPENCODE_PASSWORD": password,
         "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(root),
         "XDG_CONFIG_HOME": str(root / "config"),

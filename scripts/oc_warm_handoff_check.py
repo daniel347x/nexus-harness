@@ -240,6 +240,14 @@ def main() -> int:
     server.HOME = root
     server.CONFIG_HOME = cfg
     server.PORT = args.port
+    # The restart sets the service's port, and reads the new server back, at the tracked origin
+    # (transport_routes.opencode_base, read at the act by opencode_server and oc_client): point it at the throwaway
+    # through a copy of the routes file, or the restart would move the throwaway onto the live service's port.
+    import transport_routes
+    routes = json.loads(transport_routes.DATA_PATH.read_text(encoding='utf-8'))
+    routes['opencode_base'] = f'http://127.0.0.1:{args.port}'
+    (root / 'transport_routes.json').write_text(json.dumps(routes), encoding='utf-8')
+    transport_routes.DATA_PATH = root / 'transport_routes.json'
 
     document = tomllib.loads(native_surface.CONFIG_PATH.read_text(encoding='utf-8'))
     identity = {f'{prefix}PROBE': f'fake-{prefix.lower()}probe'
