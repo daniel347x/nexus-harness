@@ -192,13 +192,13 @@ def test_opencode_stop_http_error_surfaces_as_seal_warning(monkeypatch: pytest.M
         calls.append(sid)
         return 409, body
 
-    class StopRoom:
+    class StopRoom(_FinishRoomDouble):
         def session(self, sid: str, *, live: bool) -> dict[str, Any]:
             assert (sid, live) == ("ses_worker", False)
             return {"ok": True, "data": {"engine": "opencode"}}
 
     monkeypatch.setattr(oc_client, "oc_interrupt", interrupt)
-    room = StopRoom()
+    room = StopRoom(program_row={"id": PROG, "title": "Seal Target", "stance": "done"})
     pairs = [("ses_worker", 1)]
     message = f"OpenCode engine stop failed for ses_worker (HTTP 409): {body}"
 
@@ -206,7 +206,9 @@ def test_opencode_stop_http_error_surfaces_as_seal_warning(monkeypatch: pytest.M
         oc_seal.stop_cohort(None, pairs, caller="ses_caller", room=room)
     assert str(cohort_error.value) == message
 
-    wf = _FakeWorkflowy()
+    wf = _FakeWorkflowy({
+        ("anchor", "point.capture"): {"success": True, "detail": {"ap_id": "[ap:SEAL31]"}},
+    })
     warnings = asyncio.run(oc_seal.finish(
         {"closed": pairs, "returned": [], "tenures_ended": []},
         program=PROG, caller="ses_caller", wf=wf, room=room,
