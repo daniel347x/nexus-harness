@@ -95,7 +95,7 @@ flowchart TB
 
 ## 4. Program engagement reader (`oc.sh engage` · `opc-engage`)
 
-`scripts/oc_engage.py` gives a fork or Manager one read-only look at a program strictly through `Room` (10 queries) plus the local Boom question cache (`oc_view_cache.Cache(uuid).questions()`), with zero Workflowy YAML/tag scraping and zero prefix engine inference. Busy workers (`idle`, `background`, `mid-turn`) are askable within their recorded context line via native next-pause delivery (`38d5b2e59`), and `moves_of` emits canonical `OC_SH` commands (`room program-meta set --exclusions`, `room reopen`, `launch --resume --model ... --variant ...`, `quick ... --exclusions`).
+`scripts/oc_engage.py` gives a fork or Manager one read-only look at a program through the named `Room` readers below plus the local Boom question cache (`oc_view_cache.Cache(uuid).questions()`), with zero Workflowy YAML/tag scraping and zero prefix engine inference. The number of reads varies with the selected program / lead targets and returned asks. Idle, background and mid-turn workers can be asked through native next-pause delivery; only the shared G7 evaluator's `refuse` state closes context-based ask / offer choices, while advisory strong-landing and handoff lines do not. `moves_of` emits canonical `OC_SH` commands (`room program-meta set --exclusions`, `room reopen`, `launch --resume --model ... --variant ...`, `quick ... --exclusions`).
 
 ```mermaid
 flowchart LR
@@ -104,6 +104,7 @@ flowchart LR
     subgraph ROOM_E["Room (I-4 · scripts/engine/room.py)"]
         R_PROG["Room.program(ap, live=True)<br/>not_found -> {handle, error}"]
         R_KIND["Room.program_kind(ap)<br/>not_recorded | no_program -> 'not recorded'"]
+        R_DISP["Room.recipient_disposition('program:<ap>', delivery='steer', live=True)<br/>not_found -> {handle, error}"]
         R_SEAT["Room.seat('program:<ap>')<br/>Room.open_sessions(program=ap, live=True)"]
         R_CRD["Room.card(ap) (not_found -> None)<br/>Room.owed(state='open') · Room.reports(include_briefs=True)"]
         R_MSG["Room.messages(to='program:<ap>' | lead, kind='ask', newest=True, limit=5)"]
@@ -111,7 +112,7 @@ flowchart LR
         R_BOOM["Room.resolve_boom_program(ap)<br/>not_found | invalid_argument -> uuid=None"]
     end
 
-    RP --> R_PROG & R_KIND & R_SEAT & R_CRD & R_BOOM
+    RP --> R_PROG & R_KIND & R_DISP & R_SEAT & R_CRD & R_BOOM
     RP --> ASKS["_ask_lines_from_room + _is_not_found<br/>scripts/oc_engage.py"]
     ASKS --> R_MSG
     ASKS --> R_ANS

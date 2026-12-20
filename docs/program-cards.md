@@ -42,7 +42,8 @@ Text and Owed writes still use `oc.sh card "[ap:P]"`:
 ```text
 oc.sh card "[ap:P]" --purpose-file F
 oc.sh card "[ap:P]" --progress-file F
-oc.sh card "[ap:P]" --result-file F
+oc.sh card "[ap:P]" --result-file F --done --report "[ap:ID]"
+oc.sh card "[ap:P]" --result-file F --done --no-report-file WHY
 oc.sh card "[ap:P]" --owed-json-file F
 oc.sh card "[ap:P]" --owed-item-file F --owed-owners OWNERS
 oc.sh card "[ap:P]" --owed-close ID
@@ -52,7 +53,7 @@ oc.sh card "[ap:P]" --show --json
 
 Purpose says why the program exists; Progress is the lead's authored estimate; Result says what came out and what it means. They do not set session liveness. A halt's `--pin` uses the loud pin act for pages that will still be written. A completed authored page is frozen explicitly by its writer; a refused freeze is reported, not hidden.
 
-Owed is typed: stable item id, text, state, owners, action kind, urgency and optional source/version. Omitting it leaves items alone; `--owed-close` completes a named item; `--owed none` withdraws the open set. Supply the actual comma-separated owners as OWNERS, or in each structured JSON item; do not treat the CLI's default `dan` as an ownership decision. Owner strings are fields, never parsed from a prose `Dan:` prefix. The actors vocabulary lives in `engine/msg/vocab.py`.
+Owed is typed: stable item id, text, state, owners, action kind, urgency and optional source/version. Omitting it leaves items alone; `--owed-close` completes a named item; `--owed none` withdraws the open set. Supply the actual comma-separated owners as OWNERS, or in each structured JSON item; do not treat the CLI's default `dan` as an ownership decision. Owner strings are fields, never parsed from a prose `Dan:` prefix. The Owed actors vocabulary is `config/actors.toml`, loaded by `scripts/actors_vocab.py`.
 
 The note shows Purpose, Progress, Result, Seal request, Reports and Owed as applicable. A request to seal is passive card content, not a work queue or Dan's automatic obligation. New script-created card nodes use the AP-id and tag parameters. Card discovery is by the stored handle, not a child-title or tag scan.
 
