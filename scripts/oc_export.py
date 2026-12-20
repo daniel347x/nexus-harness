@@ -21,7 +21,8 @@ Room for program ownership/kind/card/marks, export.json Settings.docks for opted
 records, and the daemon cache (node.export, glimpse.run) for page content: it needs no Workflowy tab and writes nothing
 to Workflowy.
 
-Exit 0 done (nothing to do included) · 1 failed (nothing half-committed) · 2 not set up or busy (said plainly).
+Exit 0 command completed or scheduled admission skipped · 1 failed (earlier commits may remain) ·
+2 not set up or busy (said plainly). Exit 0 alone is not a complete export-coverage receipt.
 
 `now --reason` also takes `--reason-file FILE` ('-' is stdin): use it, or a quoted heredoc, for long prose and for
 anything holding $, a backtick or a quote.
@@ -1180,13 +1181,16 @@ class Exporter:
     #   id=oc-export@export_unit,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=One program or opted-in Dock brought up to date in two phases: prepare_unit (outside writer.lock: Room reads, daemon reads, RootBoundaries/render_chapter staged under .git/nexus-export/render/<unit>/) then apply_unit (under Repo.bulk() writer.lock: reconcile folder from root manifest, re-prepare once if moved, apply fail-closed absence removals on unfrozen unarchived missing records, publish unit and root manifests, commit, drain pending requests). Any prepare failure aborts before apply_unit and writes/removes nothing.,
+    #   comment=One program or opted-in Dock brought up to date in two phases: prepare_unit (outside writer.lock: Room reads, daemon reads, RootBoundaries/render_chapter staged under .git/nexus-export/render/<unit>/) then apply_unit (under Repo.bulk() writer.lock: reconcile folder from root manifest, re-prepare once if moved, apply fail-closed absence removals on unfrozen unarchived missing records, publish unit and root manifests, commit, drain pending requests). A prepare failure does not enter apply_unit; a later failure can retain prior commits.,
     # ]
     async def export_unit(self, unit: Unit, *, reason: str, full: bool = True,
                           extra_written=(), extra_files: dict[str, bytes] | None = None,
                           extra_records: list[dict] | None = None,
                           archived=None, leaving: dict | None = None) -> Outcome:
-        """Bring one program or opted-in Dock up to date via Prepare (no writer) -> Apply (writer.lock)."""
+        """Bring one unit up to date via Prepare (no writer) -> Apply (writer.lock).
+
+        Failure is recorded in the outcome without rolling back preceding commits.
+        """
         started = time.perf_counter()
         out = Outcome(unit=unit.core or unit.root_id[:8])
         staged_dirs: list[Path] = []
@@ -1219,7 +1223,7 @@ class Exporter:
                 if attempt == 1:
                     raise ExportFailed(f"{out.unit}: folder moved at HEAD twice during apply")
             return out
-        except Exception as error:  # noqa: BLE001 — one unit's failure never commits half of it
+        except Exception as error:  # noqa: BLE001 — record failure; prior promotion or content commits remain
             out.error = f"{type(error).__name__}: {str(error)[:300]}"
             out.error_code = tool_error_code(error)
             return out
@@ -1525,9 +1529,10 @@ class Exporter:
     #   id=oc-export@export_earlier,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=The checkpoint for a cut-ledger earlier-record Dock about to be archived: renders every page outside writer.lock, then applies into the program's folder under Repo.bulk() (a page's file is found by the unit manifest, README marks archived, the manifest records archived_to; one commit with an Archive line). When the program is gone (not_found), commits the pages alone under Repo.bulk() and carries them into both manifests.,
+    #   comment=The checkpoint for a cut-ledger earlier-record Dock about to be archived: renders every page outside writer.lock, then applies into the program's folder under Repo.bulk() (a page's file is found by the unit manifest, README marks archived, the manifest records archived_to; one commit with an Archive line). The result.error_code == not_found branch commits pages alone under Repo.bulk() and carries them into both manifests. Failure returns an error outcome without rolling back preceding commits.,
     # ]
     async def export_earlier(self, unit: Unit, *, reason: str) -> Outcome:
+        """Checkpoint earlier-record pages, recording failure without rolling back preceding commits."""
         started = time.perf_counter()
         out = Outcome(unit=f"{unit.core} (earlier record)")
         try:
@@ -1619,7 +1624,7 @@ class Exporter:
             out.commits += result.commits
             out.changed, out.files, out.lines = result.changed, len(extra_files), result.lines
             return out
-        except Exception as error:  # noqa: BLE001 — nothing half-committed; the archive is refused and retries
+        except Exception as error:  # noqa: BLE001 — record failure; prior commits are not rolled back
             out.error = f"{type(error).__name__}: {str(error)[:300]}"
             out.error_code = tool_error_code(error)
             return out

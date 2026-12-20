@@ -57,3 +57,26 @@ def test_export_guide_explains_opt_out_and_unenclosed_checkpoint():
     assert "opted-out innermost program selects nothing" in paragraph
     assert "no enclosing unit" in paragraph
     assert "cut-ledger earlier-record Docks" in paragraph
+
+
+def test_export_exit_teaching_retains_prior_commits_and_skip_distinction():
+    tree = _tree()
+    doc = ast.get_docstring(tree)
+    assert "earlier commits may remain" in doc
+    assert "scheduled admission skipped" in doc
+    assert "nothing half-committed" not in doc
+    for name in ("export_unit", "export_earlier"):
+        assert "without rolling back preceding commits" in ast.get_docstring(_function(tree, name))
+
+
+def test_export_guide_separates_admitted_status_from_busy_skip():
+    guide = (ROOT / "docs" / "nexus-data.md").read_text(encoding="utf-8")
+    paragraph = next(
+        line for line in guide.splitlines()
+        if line.startswith("The exporter commits exact changed paths")
+    )
+    assert "Earlier commits may remain after a later failure" in paragraph
+    assert "An admitted run records" in paragraph
+    assert "busy scheduled admission returns exit 0" in paragraph
+    assert "without writing a new run-status record" in paragraph
+    assert "failure before that path can leave no new run record" in paragraph
