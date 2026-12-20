@@ -62,7 +62,13 @@ def test_cli_help_explains_clean_manager_outcomes_without_changing_other_consume
     assert "--wait SECONDS wait for build completion" in text
     assert "--find QUESTION find programs" in text
     ref = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
-    assert "exits 2 (0 for proven Manager text)" in ref
+    assert (
+        "On the NOW route, a nonnegative `--wait SECONDS` enables Room's event wait; it is not a deadline of that\n"
+        "many seconds, and `--wait 0` also enables it. Selected pending runs are awaited until ready, failed or\n"
+        "cancelled, then the view is read again. There is no automatic 30-second Manager foreground escape." in ref
+        and "Text reports waited failure/cancellation with exit 4. Exit 2 can instead describe a partial observation or\n"
+        "argument error; it is not a universal pending-answer receipt." in ref
+    )
     assert "exit 0 for a proven Manager and 2 for other callers" in ref
 
 
