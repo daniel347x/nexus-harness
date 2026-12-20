@@ -805,8 +805,10 @@ def check_up06(rep: Report, src: SourceTree) -> None:
         "id: forkedID(row.seq)",
         "session_id: event.data.sessionID",
         "type: row.type",
-        # Off by default (experimental.media_blob): inline media becomes blob refs the read path rehydrates.
-        "data: media ? yield* SessionBlob.externalizeRow(db, row.data) : row.data",
+        # Off by default (experimental.media_blob): inline media becomes blob refs the read path rehydrates. 2.6.6 moves
+        # blob storage behind a BlobStore service, so the call no longer takes the database handle.
+        ("data: media ? yield* SessionBlob.externalizeRow(db, row.data) : row.data",
+         "data: media ? yield* SessionBlob.externalizeRow(row.data) : row.data"),
         "time_created: row.time_created",
         "time_updated: row.time_updated",
         "DatabaseBatch.insertBatches(SessionMessageTable, values)",
@@ -913,17 +915,33 @@ def check_up08(rep: Report, src: SourceTree) -> None:
         "Instruction state not found during assembly",
     ))
     request = "core/src/session/model-request.ts"
-    transcript = src.need_block(c, request, "export const baseTranscript = (input: {", (
+    system = (
         "input.agent.system",
         "SessionSystemPrompt.make(input.tools.definitions.map((tool) => tool.name))",
         "Instructions.join(input.initial)",
-    ), body_marker="}) => {")
-    # 2.3 converts each stored message on its own so hooks can read its metadata; the conversion is the same. 2.5.1
-    # renames the native-id key providerMetadataKey → metadataKey.
-    need_match(c, transcript, request + ": baseTranscript messages",
-               r"messages: (?:toLLMMessages\(input\.messages, |input\.messages\.flatMap\(\(message\) =>\s*"
-               r"toLLMMessages\(\[message\], )input\.model\.ref, (?:providerMetadataKey|metadataKey)\)",
-               "the transcript's messages are no longer the stored messages through toLLMMessages")
+    )
+    if "export const replay = (input: History) => {" in (src.read(request) or ""):
+        # 2.6.6 splits the stored-message conversion out of baseTranscript into replay (also used without a system
+        # prompt); baseTranscript spreads it and adds the same system parts. The conversion gains each message's stored
+        # attachment paths and the request's credential: native ids and encrypted reasoning replay only on the
+        # account that produced them (same-account forks unchanged).
+        transcript = src.need_block(c, request, "export const baseTranscript = (", (
+            "...replay(input),", *system,
+        ), body_marker=") => {")
+        history = src.need_block(c, request, "export const replay = (input: History) => {", ())
+        need_match(c, history, request + ": replay messages",
+                   r"messages: input\.messages\.flatMap\(\(message\) =>\s*toLLMMessages\(\[message\], "
+                   r"input\.model\.ref, metadataKey, input\.attachmentPaths, input\.model\.credentialID\)",
+                   "the transcript's messages are no longer the stored messages through toLLMMessages")
+    else:
+        transcript = src.need_block(c, request, "export const baseTranscript = (input: {", system,
+                                    body_marker="}) => {")
+        # 2.3 converts each stored message on its own so hooks can read its metadata; the conversion is the same.
+        # 2.5.1 renames the native-id key providerMetadataKey → metadataKey.
+        need_match(c, transcript, request + ": baseTranscript messages",
+                   r"messages: (?:toLLMMessages\(input\.messages, |input\.messages\.flatMap\(\(message\) =>\s*"
+                   r"toLLMMessages\(\[message\], )input\.model\.ref, (?:providerMetadataKey|metadataKey)\)",
+                   "the transcript's messages are no longer the stored messages through toLLMMessages")
     assembly = src.need_window(c, request, "const affinity = SessionAffinity.get(session)", "const request = {", (
         'hooks.trigger("session", "model.request"',
     ))
@@ -988,7 +1006,7 @@ def check_up09(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-hook-header-consumer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=UP-10 checks mutable metadata-only model.request fields and session.get, and that the hook's headers reach the plain request object, prepareRequest's merge and the HTTP transport through one carrier end to end (request.headers through 2.4.2, request.http.headers from 2.4.5); no usage-tap dependency on replaceable HTTP responses remains.,
+#   comment=UP-10 checks mutable metadata-only model.request fields and session.get, and that the hook's headers reach the plain request object, prepareRequest's merge and the HTTP transport (its JSON preparation in route/send.ts from 2.6.6) through one carrier end to end (request.headers through 2.4.2, request.http.headers from 2.4.5); no usage-tap dependency on replaceable HTTP responses remains.,
 # ]
 def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
     """Check metadata hook fields and hook-result → request.headers → wire, not a retired body-hook contract."""
@@ -1026,13 +1044,17 @@ def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
     # followed end to end (hook copy, outgoing request, prepareRequest's merge, the transport), never a mix.
     http = outgoing is not None and "...base.http," in outgoing
     carried = "http?.headers" if http else "headers"
-    src.need_window(c, "core/src/session/model-request.ts", BASE_URL_READS, "const hasHttpHooks =", (
+    hooked = src.need_window(c, "core/src/session/model-request.ts", BASE_URL_READS, "const hasHttpHooks =", (
         'const modelHook = yield* hooks.trigger("session", "model.request",',
-        f"headers: {{ ...base.{carried} }},",
         "modelHook.baseURL !== undefined",
         "modelHook.headers",
         "const request = {",
     ))
+    # The hook starts from a copy of the request's headers. 2.6.6 moves the provider's identifying headers (user agent,
+    # project, client: set on the request itself through 2.5.1) into that copy, so it is written over several lines.
+    need_match(c, hooked, "core/src/session/model-request.ts: model.request hook headers",
+               rf"headers:\s*\{{\s*\.\.\.base\.{re.escape(carried)}\s*[,}}]",
+               "the model.request hook no longer starts from a copy of the request's headers")
     hook_headers = r"Object\.keys\(modelHook\.headers\)\.length\s*===\s*0\s*\?\s*undefined\s*:\s*modelHook\.headers"
     need_match(c, outgoing, "core/src/session/model-request.ts: SessionModelRequest.prepare outgoing request.headers",
                rf"http:\s*\{{\s*\.\.\.base\.http,\s*headers:\s*{hook_headers}\s*\}}\s*,?\s*\}}\Z" if http
@@ -1042,9 +1064,18 @@ def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
     src.need_block(c, "ai/src/route/client.ts", "const prepareRequest = (", (
         f"headers: {{ ...headers, ...resolved.{carried} }}",
     ))
-    src.need_window(c, "ai/src/route/transport/http.ts", "headers: Headers.fromInput({", "return { url,", (
-        f"...input.request.{carried},",
-    ))
+    # 2.6.6 moves the HTTP transport's JSON request preparation into route/send.ts (jsonParts), which the transport calls.
+    send = "headers: Headers.fromInput({" in (src.read("ai/src/route/send.ts") or "")
+    if send:
+        src.need_in(c, "ai/src/route/transport/http.ts", ("prepare: (prepareInput) =>\n    Send.prepareJson(prepareInput)",))
+        prepared = src.need_window(c, "ai/src/route/send.ts", "export const prepareJson = <Body>(", "jsonParts(input)", ())
+        need_match(c, prepared, "ai/src/route/send.ts: prepareJson",
+                   r"\Aexport const prepareJson = <Body>\(input: TransportPrepareInput<Body>\) =>\s*jsonParts\(input\)\Z",
+                   "the transport's JSON request is no longer prepared by jsonParts")
+    transport = "ai/src/route/send.ts" if send else "ai/src/route/transport/http.ts"
+    wire = src.need_window(c, transport, "headers: Headers.fromInput({", "return { url,", ())
+    need_match(c, wire, transport + ": transport headers", rf"\.\.\.input\.request\.{re.escape(carried)}\s*[,}}]",
+               "the request's own headers are no longer sent on the wire")
     try:
         info = props(spec, spec.response_schema("/api/session/{sessionID}", "get")).get("data", {})
         need_props(c, spec, info, ("model", "metadata", "location"), "Session.Info")
@@ -1073,9 +1104,16 @@ def check_up16(rep: Report, src: SourceTree) -> None:
     )
     request = "core/src/session/model-request.ts"
     predicate = src.need_window(c, request, "const hasHttpHooks =", 'const http: StreamOptions["http"] = hasHttpHooks', ())
+    # 2.6.6 applies the hooks in SessionModelRequest.provider, which reads the provider from the hook scope, whose model
+    # is prepare's model.ref.
+    if predicate is not None and "scope.model.providerID" in predicate:
+        scoped = src.need_window(c, request, "const scope = {", "yield* provider(scope, ", ())
+        need_match(c, scoped, request + ": hook scope",
+                   r"\Aconst scope = \{ sessionID: session\.id, agent: input\.agent, model: model\.ref, kind \}",
+                   "the hook scope's model is no longer the request's model")
     need_match(c, predicate, request + ": hasHttpHooks", r'\Aconst hasHttpHooks\s*=\s*'
-               r'\(yield\* hooks\.has\("session", "http\.request", model\.ref\.providerID\)\)\s*\|\|\s*'
-               r'\(yield\* hooks\.has\("session", "http\.response", model\.ref\.providerID\)\)\s*'
+               r'\(yield\* hooks\.has\("session", "http\.request", (model\.ref|scope\.model)\.providerID\)\)\s*\|\|\s*'
+               r'\(yield\* hooks\.has\("session", "http\.response", \1\.providerID\)\)\s*'
                r'const http: StreamOptions\["http"\] = hasHttpHooks\Z',
                "metadata-only model.request must not enable the HTTP adapter predicate")
 
@@ -1262,7 +1300,7 @@ def check_up11(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-effort-chain,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=UP-12 follows variant effort through filtering (route support, or the API protocol's from 2.4.5) and resolution to the compiled Responses input and the proxy fold; context management is read from the options carrier the session request fills (providerOptions, native from 2.4.5); accepts the direct and prefixed input layouts only when both consume the same resolved message chain.,
+#   comment=UP-12 follows variant effort through filtering (route support, or the API protocol's from 2.4.5) and resolution to the compiled Responses input and the proxy fold (2.6.6's opt-in OpenAI persistent reasoning alone sends no effort); context management is read from the options carrier the session request fills (providerOptions, native from 2.4.5); accepts the direct and prefixed input layouts only when both consume the same resolved message chain.,
 # ]
 def check_up12(rep: Report, src: SourceTree) -> None:
     """Guard the consumed effort chain in both the direct and the prefixed Responses input layouts."""
@@ -1284,11 +1322,14 @@ def check_up12(rep: Report, src: SourceTree) -> None:
         "EFFORT_VARIANTS.has(variant)",
         "{ effort: variant }",
     ))
+    # 2.6.6 passes the provider so OpenAI's opt-in "persistent" variant can lower to effort "disabled"; every effort
+    # variant still lowers to itself.
     src.need_block(c, "core/src/session/runner/to-llm-message.ts", "const modelSwitched = (", (
         "const same = (ref: Model.Ref) => ref.providerID === model.providerID && ref.id === model.id",
         "if (!same(message.model) || !same(previous)) return []",
-        "const to = variantEffort(message.model.variant)",
-        "const from = variantEffort(previous.variant)",
+        ("const to = variantEffort(message.model.variant)",
+         "const to = variantEffort(message.model.variant, model.providerID)"),
+        ("const from = variantEffort(previous.variant)", "const from = variantEffort(previous.variant, model.providerID)"),
         "Message.effort({ effort: to.effort, previous: from.effort })",
     ))
     src.need_in(c, "core/src/session/runner/to-llm-message.ts", (
@@ -1303,13 +1344,19 @@ def check_up12(rep: Report, src: SourceTree) -> None:
         "effortUpdate(message) === undefined",
     ))
     # The model's support decides whether markers survive: its route's through 2.4.2, its API protocol's from 2.4.5
-    # (2.5.1 reaches the API record behind the model's view through `internal`).
+    # (2.5.1 reaches the API record behind the model's view through `internal`; 2.6.6 through `httpApi`, the same record,
+    # undefined for a custom API, which has no protocol to keep markers for).
     src.need_window(c, "ai/src/effort-updates.ts", "export const applyEffortUpdates = (",
                     "export const resolveEffortUpdates", ((
         "request.model.route.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
         "Api.record(request.model.api).protocol.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
         "internal(request.model.api).protocol.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
+        "httpApi(request.model)?.protocol.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
     ),))
+    if "httpApi(request.model)" in (src.read("ai/src/effort-updates.ts") or ""):
+        src.need_block(c, "ai/src/api-internal.ts", "export const httpApi = (", (
+            "const api = internal(model.api)", "return isCustom(api) ? undefined : api",
+        ), body_marker="}) => {")
     src.need_block(c, "ai/src/effort-updates.ts", "export const resolveEffortUpdates = (", (
         "if (updates.at(-1)?.effort !== current) return { request: stripEffortUpdates(request), effort: current }",
         "return { request, effort: updates[0]?.previous }",
@@ -1325,11 +1372,23 @@ def check_up12(rep: Report, src: SourceTree) -> None:
         "const resolved = prepareRequest(request)", "const resolved = prepareRequest(yield* resolveModel(request))",
         "const resolved = prepareRequest(yield* requireBaseURL(request))"),
     ))
+    # 2.6.6 reads the API record before preparing (prepareRequest and requireBaseURL keep the model, so it is the same
+    # record) and merges the request's unknown native keys under the compiled body, the body's own fields winning.
     need_match(c, compiled, "ai/src/route/client.ts: compile body",
                r"(?:route\.body\.from\(resolved\)"
                r"|const api = (?:Api\.record|internal)\(resolved\.model\.api\)\s*"
-               r"const body = yield\* api\.protocol\.body\.from\(resolved\))",
+               r"const body = yield\* api\.protocol\.body\.from\(resolved\)"
+               r"|const api = internal\(request\.model\.api\)\s*"
+               r"if \(isCustom\(api\)\) return \{ request: prepareRequest\(request\), api, body: undefined, "
+               r"prepared: undefined \}\s*"
+               r"const resolved = prepareRequest\(yield\* requireBaseURL\(request\)\)\s*"
+               r"const body = Protocol\.withNative\(api\.protocol, resolved, yield\* api\.protocol\.body\.from\(resolved\)\))",
                "the request body must be compiled from the prepared (effort-filtered) request")
+    if compiled is not None and "Protocol.withNative(" in compiled:
+        src.need_block(c, "ai/src/route/protocol.ts", "export const withNative = <Body>(", (
+            "!protocol.nativeKeys.includes(key)",
+            "if (field === undefined) return mergeJsonRecords(unknown, record) as Body",
+        ), body_marker="): Body => {")
     if compiled is not None and "requireBaseURL(request)" in compiled:
         # The request reaches prepareRequest unchanged: requireBaseURL passes it through or fails, nothing else.
         src.need_window(c, "ai/src/route/client.ts", "const requireBaseURL = (request: LLMRequest)",
@@ -1349,16 +1408,27 @@ def check_up12(rep: Report, src: SourceTree) -> None:
         "Number(match[1]) >= 6",
     ))
     responses = "ai/src/protocols/openai-responses.ts"
+    # 2.6.6 adds OpenAI's opt-in persistent reasoning (native.experimental.persistentReasoning): such a request sends no
+    # effort, and its timing items stay in the input only while it is on. Every other request is unchanged.
     body = src.need_block(c, responses, 'const fromRequest = Effect.fn("OpenAIResponses.fromRequest")', (
         "const updates = resolveEffortUpdates(request, options.reasoningEffort)",
-        "reasoningEffort: updates.effort",
+        ("reasoningEffort: updates.effort", "reasoningEffort: persistent ? undefined : updates.effort"),
     ))
+    if body is not None and "persistent ? undefined : updates.effort" in body:
+        src.need_in(c, responses, (
+            "const persistent = experimental?.persistentReasoning",
+            'const PERSISTENT_ITEMS = new Set(["reasoning_deadline", "current_time_reminder", "clock_call", '
+            '"clock_call_output"])',
+            "ProviderShared.isRecord(item) && typeof item.type === \"string\" && PERSISTENT_ITEMS.has(item.type)",
+        ))
     # The newer layout prefixes tools to the same lowered input; computing that input and then dropping it is not enough.
     need_match(c, body, f"{responses}: fromRequest input consumer",
                r"(?m)^[ \t]*return\s*\{\s*\.\.\.\(yield\* OpenResponses\.lowerConversation\(updates\.request, adapter\)\),"
                r"|^[ \t]*const conversation = yield\* OpenResponses\.lowerConversation\(updates\.request, \{\s*"
                r"\.\.\.adapter,\s*lowerToolChanges: [^\n]+,\s*\}\)\s*"
-               r"return\s*\{\s*model: conversation\.model,\s*input: \[\.\.\.layout\.head, \.\.\.conversation\.input\],",
+               r"return\s*\{\s*model: conversation\.model,\s*(?://[^\n]*\s*)?input: \[(?:\.\.\.layout\.head, "
+               r"\.\.\.conversation\.input\]|\s*\.\.\.layout\.head,\s*\.\.\.\(persistent \? conversation\.input : "
+               r"conversation\.input\.filter\(\(item\) => !isPersistentWireItem\(item\)\)\),\s*\]),",
                "fromRequest must build the returned input from lowerConversation(updates.request, …)")
     src.need_block(c, "ai/src/protocols/openai-responses.ts", "export const protocol = Protocol.make({", (
         "body: {",
@@ -1386,10 +1456,14 @@ def check_up12(rep: Report, src: SourceTree) -> None:
     lowering = src.need_block(c, "ai/src/protocols/open-responses.ts",
                               "export const lowerConversation = Effect.fnUntraced", ())
     lower_messages = r"yield\*\s*lowerMessages\(\s*request\s*,\s*adapter\s*\)"
+    # 2.6.6 binds the lowered messages first (a Meta-served model gets its tool media attached to them).
     need_match(c, lowering, "ai/src/protocols/open-responses.ts: lowerConversation input consumer",
                rf"(?m)^[ \t]*return\s*\{{\s*model: request\.model\.id,\s*input:\s*(?:{lower_messages}|"
                r"\[\s*\.\.\.\(system \? \[\{[^\n]*\}\] : \[\]\),\s*"
-               rf"\.\.\.\({lower_messages}\),\s*\]),",
+               rf"\.\.\.\({lower_messages}\),\s*\]),"
+               rf"|const messages = {lower_messages}\s*return\s*\{{\s*model: request\.model\.id,\s*input:\s*"
+               r"\[\s*\.\.\.\(system \? \[\{[^\n]*\}\] : \[\]\),\s*"
+               r"\.\.\.\(servedByMeta\(request\) \? attachToolMedia\(messages\) : messages\),\s*\],",
                "lowerConversation must pass the request to lowerMessages and return its serialized items in input")
     src.need_block(c, "ai/src/protocols/open-responses.ts", "export const lowerGeneration = (", (
         "reasoning: { effort: options.reasoningEffort, summary: options.reasoningSummary }",
@@ -1629,10 +1703,13 @@ def check_up14(rep: Report, src: SourceTree) -> None:
                r'|^[ \t]*if \(codemode && \(name === "execute" \|\| found\)\) \{[^\n]*\n(?:[ \t]*//[^\n]*\n)*'
                r"(?:[ \t]*if \(mode\.full && handoff\.active\(\)\)\s*return yield\* new Tool\.Error\(\{[^{}]*\}\)\n"
                r"(?:[ \t]*//[^\n]*\n)*)?"
+               # 2.6.6 lets an execute program reach the directly offered tools the model was shown (a lookup only).
+               r"(?:[ \t]*let advertised: Set<string> \| undefined\s*"
+               r"const directOffers =\s*found \|\| !input\.definitions\s*\?\s*undefined\s*:\s*\(id: string\) => \{[^{}]*\}\n)?"
                r"[ \t]*const run = \(ctx: Tool\.Context\) =>\s*\(found\s*"
                r"\? executeTool\(found\.registration, found\.id, event\.input, [^\n]*\n\s*"
                r": executeTool\(codemode\.tool, name, event\.input, ctx, reachable\)\s*"
-               r"\)\.pipe\([^\n]*\n\s*"
+               r"\)\.pipe\((?:[^\n]*\n\s*|\s*(?:Effect\.provideService\([^()]*\),\s*)+\)\s*)"
                r"const background = yield\* CodeModeJob\.Current\s*"
                r"if \(!background\) return yield\* run\(context\)\s*"
                r"if \(found\) return yield\* background\(context, run\)\s*"
@@ -1680,9 +1757,20 @@ def check_up14(rep: Report, src: SourceTree) -> None:
     # Every request `send`s through that fetch with timeout: false: directly (2.3), or through `base` beside
     # 2.2's shared OAuth refresh.
     unbounded = "(url, init) => fetch(url, { ...init, timeout: false } as BunFetchRequestInit)"
-    src.need_either(c, "core/src/mcp/oauth.ts", (
-        (f"const send: FetchLike = {unbounded}",),
-        (f"const base: FetchLike = {unbounded}", "return base(url, init)")))
+    oauth = src.read("core/src/mcp/oauth.ts") or ""
+    if (f"const send: FetchLike = {unbounded}" not in oauth and f"const base: FetchLike = {unbounded}" not in oauth
+            and "const send: FetchLike = (url, init) => {" in oauth):
+        # 2.6.6 adds the server's configured headers to OAuth requests to its own origin; both exits still send with
+        # Bun's timeout: false.
+        send = src.need_block(c, "core/src/mcp/oauth.ts", "const send: FetchLike = (url, init) => {", ())
+        calls = re.findall(r"\bfetch\(url, \{[^{}]*\}", send or "")
+        c.need(calls and len(calls) == len(re.findall(r"\bfetch\(", send or ""))
+               and all("...init," in call and "timeout: false" in call for call in calls),
+               "core/src/mcp/oauth.ts: every fetch `send` makes must carry Bun's timeout: false")
+    else:
+        src.need_either(c, "core/src/mcp/oauth.ts", (
+            (f"const send: FetchLike = {unbounded}",),
+            (f"const base: FetchLike = {unbounded}", "return base(url, init)")))
     src.need_in(c, "core/src/mcp/index.ts", (
         "const fetch = yield* FetchHttpClient.Fetch", "Effect.provideService(FetchHttpClient.Fetch, fetch)"))
     # A session expiry reconnects and re-runs the same call (same input, so the same Workflowy key) once on the new
@@ -2084,9 +2172,12 @@ def check_restart_continuity(rep: Report, src: SourceTree) -> None:
         'SessionEvent.Execution.Failed',
         'text: CONTINUE_AFTER_SERVER_RESTART', 'metadata: { notice: "restart" }',
     ))
-    # The exhausted turn's claim is released atomically with its Failed event (2.4.5 passes the event's seq).
+    # The exhausted turn's claim is released atomically with its Failed event (2.4.5 passes the event's seq; 2.6.6 also
+    # silences the session's durable wake, its new doorbell, in the same commit).
     need_match(c, prepare, 'core/src/session/execution/restart.ts prepareResume',
-               r'\{ commit: \((?:seq)?\) => store\.release\(sessionID(?:, seq)?\) \}',
+               r'\{ commit: \((?:seq)?\) => store\.release\(sessionID(?:, seq)?\) \}'
+               r'|\{\s*commit: \(\) => store\.release\(sessionID\)\.pipe\(Effect\.andThen\('
+               r'SessionDoorbell\.silence\(db, sessionID\)\)\),?\s*\}',
                'an exhausted turn must release its claim in the commit of its Execution.Failed event')
     # The sweep runs to the module's node; 2.3 also clears `suspended` in a finalizer before the resumes.
     resume, locus = src.window('core/src/session/execution/restart.ts',
@@ -2100,7 +2191,7 @@ def check_restart_continuity(rep: Report, src: SourceTree) -> None:
                r'.*?Effect\.forEach\(\s*\1,.*?execution\.resume\(sessionID\)'
                r'|const (\w+) = yield\* Effect\.filter\(\s*\(yield\* store\.listSuspended\(\)\)[^\n]*\n\s*'
                r'Effect\.fnUntraced\(function\* \(sessionID\) \{.*?return yield\* prepareResume\(sessionID\)\s*\}\),?\s*\)'
-               r'.*?Effect\.forEach\(\s*\2,.*?execution\.resume\(sessionID[,)]',
+               r'.*?Effect\.forEach\(\s*\2,.*?execution\s*\.resume\(sessionID[,)]',
                'suspended turns must reach execution.resume through the counted prepareResume consumer')
     predicate = re.search(r'Effect\.filter\(\s*\(yield\* store\.listSuspended\(\)\)[^\n]*\n\s*'
                           r'Effect\.fnUntraced\(function\* \(sessionID\) \{', resume or '')
@@ -2109,11 +2200,18 @@ def check_restart_continuity(rep: Report, src: SourceTree) -> None:
         admitted = {value.strip() for value in re.findall(r'\breturn\b([^\n]*)', body)}
         c.need(admitted <= {'false', 'yield* prepareResume(sessionID)'},
                f"{locus}: the resume filter must admit a session only through prepareResume (returns {sorted(admitted)})")
-    src.need_block(c, 'server/src/process.ts', 'const installRestartContinuity = Effect.fnUntraced(function*', (
-        'Effect.forkScoped(restart.resumeSuspendedSessions)',
-    ))
+    # 2.6.6 hands the boot's whole context to the resume (it provides it, outside the boot's span), still forked in
+    # the application's scope.
+    continuity = src.need_block(c, 'server/src/process.ts',
+                                'const installRestartContinuity = Effect.fnUntraced(function*', ())
+    need_match(c, continuity, 'server/src/process.ts installRestartContinuity',
+               r'Effect\.forkScoped\(restart\.resumeSuspendedSessions\)'
+               r'|Context\.get\(context, SessionRestart\.Service\)\.resumeSuspendedSessions\.pipe\(\s*'
+               r'Effect\.provideContext\(context\),\s*withoutParentSpan,\s*Effect\.forkScoped,?\s*\)',
+               'managed boot must fork the suspended-session resume in its scope')
     src.need_block(c, 'server/src/process.ts', 'const boot = Effect.gen(function*', (
-        'if (lifecycle)', 'installRestartContinuity(Context.get(context, SessionRestart.Service))',
+        'if (lifecycle)', ('installRestartContinuity(Context.get(context, SessionRestart.Service))',
+                           'installRestartContinuity(context)'),
     ))
 
 
@@ -2121,15 +2219,16 @@ def check_restart_continuity(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-strand-sources,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=WR-02 SOURCE guard for the strand sweep: a cancelled job's settle still never persists its row (the live list says cancelled while the row stays running), restart recovery still holds the shell notice with resume false in the inbox (2.5.1 lets only a Code Mode notice pass its own resume; the shell path passes none), and the notice text and inbox table keep the shape oc_strands parses (the 2.3 shell tag or the 2.4 background-result wrapper). OpenCode 2.3 delivers a reload's shell notices itself; a restart without a PTY handoff still holds them.,
+#   comment=WR-02 SOURCE guard for lost background shells: a cancelled job's settle still never persists its row (the live list says cancelled while the row stays running), restart recovery still holds the shell notice with resume false in the inbox (from 2.5.1 only a Code Mode notice passes its own resume; the shell path passes none), and the notice text and inbox table keep the shape our shell-notice readers parse (the 2.3 shell tag or the 2.4 background-result wrapper). OpenCode 2.3 delivers a reload's shell notices itself; a restart without a PTY handoff still holds them.,
 # ]
 def check_strand_sources(rep: Report, src: SourceTree) -> None:
-    """Qualify the two records oc_strands reads and the gap it covers; static evidence, not a binary proof."""
+    """Qualify the lost-shell records (live job list, held inbox notice); static evidence, not a binary proof."""
     c = rep.check('WR-02', 'SOURCE', 'lost background-shell notices stay visible in the live job list and the inbox',
-                  'oc.sh strands wakes the owners of background shells a config reload or a restart ended',
+                  'the held shell notice our readers parse (usage_db_turns, opencode_records, oc_warm_handoff_check); '
+                  'the strand sweep oc_strands that also read the job list was retired on 2026-12-15',
                   'core/src/job.ts; core/src/job/list.ts; core/src/session/execution/restart.ts; '
                   'core/src/shell/result.ts; core/src/session/sql.ts; protocol/src/groups/job.ts',
-                  'the job list, the restart notice or the inbox changed; review scripts/oc_strands.py before upgrading',
+                  'the job list, the restart notice or the inbox changed; review the shell-notice readers before upgrading',
                   'source checks are not execution; reproduce a reload and a restart on an isolated managed server')
     src.need_in(c, 'protocol/src/groups/job.ts', ('HttpApiEndpoint.get("job.list", "/api/experimental/job"',))
     src.need_in(c, 'core/src/job/list.ts', ('const status = sameGeneration ? live.info.status : row.status',
@@ -2141,7 +2240,7 @@ def check_strand_sources(rep: Report, src: SourceTree) -> None:
                r'if \(status !== "cancelled"(?: && [^)\n]*)?\) yield\* persistBackground\(next\)',
                'a cancelled job may now persist its row: `if (status !== "cancelled") yield* persistBackground(next)` '
                'changed')
-    # The held notice's opening line, the shape oc_strands.NOTICE parses; 2.4 wraps it in BackgroundResult.render.
+    # The held notice's opening line, the shape the shell-notice readers parse; 2.4 wraps it in BackgroundResult.render.
     src.need_either(c, 'core/src/shell/result.ts', (
         (r'text: `<shell id="${input.jobID ?? input.shellID}" state="${input.state}" command="${input.command}">\n',),
         ('BackgroundResult.render(',
@@ -2153,15 +2252,16 @@ def check_strand_sources(rep: Report, src: SourceTree) -> None:
     src.need_in(c, 'core/src/session/execution/restart.ts', ('"Command cancelled because the server restarted"',))
     held, locus = src.window('core/src/session/execution/restart.ts', 'const recoverToolJob', 'const recoverSubagent')
     # 2.5.1 lets a Code Mode job's interruption notice pass its own inbox and resume flag; every other tool job's notice
-    # still defaults to held, and the shell recovery passes no override.
+    # still defaults to held, and the shell recovery passes no override. 2.6.6 passes the inbox to every recovery.
     need_match(c, held, locus or 'core/src/session/execution/restart.ts',
-               r'(?:\(notice\?\.notices \?\? sessions\)|sessions)\s*\.synthetic\(\{.*?'
+               r'(?:\(notice\?\.notices \?\? sessions\)|sessions|notices)\s*\.synthetic\(\{.*?'
                r'resume: (?:false|notice\?\.resume \?\? false),.*?jobs\.completeBackground\(background\.notificationID\)',
                'a restart notice for a tool job must still be held (resume: false) and its row consumed')
     if held is not None and 'notice?.resume ?? false' in held:
         src.need_window(c, 'core/src/session/execution/restart.ts', 'const recoverShellJob = Effect.fnUntraced(function* (',
-                        'yield* ShellTool.reattach({', (
-            'return yield* recoverToolJob(background, recovery)\n',))
+                        'yield* ShellTool.reattach({', ((
+            'return yield* recoverToolJob(background, recovery)\n',
+            'return yield* recoverToolJob(background, recovery, notices)\n'),))
     src.need_in(c, 'core/src/session/sql.ts', ('"session_inbox"', 'payload: text({ mode: "json" })'))
 
 
@@ -2247,10 +2347,14 @@ def check_pty_handoff(rep: Report, src: SourceTree) -> None:
                     'return yield* Effect.interrupt', ())
     src.need_window(c, 'core/src/session/execution/restart.ts', 'const recoverShellJob = Effect.fnUntraced(function* (',
                     'const settleBackgroundedCalls', ('yield* shell.get(recovery.shellID)', 'yield* ShellTool.reattach({'))
-    src.need_window(c, 'core/src/session/execution/restart.ts',
-                    'const settleBackgroundedCalls = Effect.fnUntraced(function* (', 'const deliverSubagentSafe', (
-                        'ShellTool.backgroundToolResult(info)',
-                        'yield* ShellTool.reattach({ shell, jobs, sessions: notices, sessionID, info })'))
+    # 2.6.6 words the backgrounded result for a session offered the wait tool (subagent_join, off in releases) and
+    # writes the reattach over several lines.
+    settled = src.need_window(c, 'core/src/session/execution/restart.ts',
+                              'const settleBackgroundedCalls = Effect.fnUntraced(function* (', 'const deliverSubagentSafe', (
+                                  ('ShellTool.backgroundToolResult(info)', 'ShellTool.backgroundToolResult(info, wait)'),))
+    need_match(c, settled, 'core/src/session/execution/restart.ts settleBackgroundedCalls',
+               r'yield\* ShellTool\.reattach\(\{\s*shell,\s*jobs,\s*sessions: notices,\s*sessionID,\s*info,?\s*\}\)',
+               'a backgrounded shell the old server handed over must be reattached and its owner notified')
 
 
 # @beacon[

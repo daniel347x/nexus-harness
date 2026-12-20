@@ -326,7 +326,8 @@ if [ -n "$OLD" ] && [ "$OLD" != "$NEW" ]; then
             core/src/session/runner/publish-stream-event.ts \
             core/src/session/message-updater.ts core/src/session/execution.ts core/src/bus.ts core/src/plugin/host.ts \
             plugin/src/promise/event.ts plugin/src/promise/plugin.ts plugin/src/promise/adapter.ts \
-            ai/src/route/transport/http.ts ai/src/protocols/openai-freeform.ts core/src/mcp/connection.ts \
+            ai/src/route/transport/http.ts ai/src/route/send.ts ai/src/route/protocol.ts ai/src/api-internal.ts \
+            ai/src/protocols/openai-freeform.ts core/src/mcp/connection.ts \
             core/src/job.ts core/src/job/list.ts core/src/shell/result.ts core/src/session/sql.ts \
             protocol/src/groups/job.ts protocol/src/groups/persistent-pty.ts schema/src/persistent-pty.ts \
             client/src/pty-handoff.ts client/src/effect/service.ts cli/src/server-process.ts core/src/shell.ts \
