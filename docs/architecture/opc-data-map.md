@@ -66,7 +66,7 @@ flowchart TB
     PARK["sessions.park (sole park writer)"] -. "everyday, after the park columns change" .-> X22["X22 · everyday park · sole filler F5<br/>_routing_close: deadline_id/base_gone_id + Deadlines.after_recipient_close<br/>F2 declares no X22: no History purge-pending"]
 ```
 
-How schema steps run today, and the foreign keys that point into `messages(id)`. This block describes the unpublished `d2/followup-close-integration` at `01c60d583`: state v12, floors 12. It is the Before for the `messages` kind carrier (state v13).
+How schema steps run today, the foreign keys that point into `messages(id)`, Store's one existing table-rebuild helper, and the maintenance lock and Group N backup that bracket store maintenance. This block describes `d2/followup-close-integration` at `01c60d583`, published on main by `ce56e427d`: state v12, floors 12. It is the Before for the `messages` kind carrier (state v13).
 
 ```mermaid
 flowchart TB
@@ -76,10 +76,13 @@ flowchart TB
     SS["supervision.session_supervision<br/>deadline_id UNIQUE · base_gone_id"] -->|"REFERENCES messages(id)"| MSG
     UN["supervision.unit_notices<br/>message_id NOT NULL"] -->|"REFERENCES messages(id)"| MSG
     BD["operations.backup_deadlines<br/>message_id NOT NULL UNIQUE"] -->|"REFERENCES messages(id)"| MSG
-    ACT["Live application of kept schemas: cutover 7a (KEPT_SCHEMA_ENSURERS)<br/>or a coordinated floor activation (Floor-12: stop residents, run the step once, start new residents)<br/>no resident applies state steps at start"] --> SCH
+    ACT["Live application of kept schemas: cutover 7a (KEPT_SCHEMA_ENSURERS)<br/>or engine.state.schema.ensure run by hand inside a coordinated floor stop (steps 10, 11, 12)<br/>no oc.sh verb applies a kept schema · no resident applies state steps at start"] --> SCH
+    RBF["Store.rebuild_table_drop_fk · outside Store.schema · no caller<br/>closed FK_CLEANUP_TABLES (desk_runs, desk_rulings) · own trusted _own() transaction, foreign_keys stays ON<br/>side table from regex-renamed caller DDL · column-order check · copy · DROP · CREATE from caller DDL · copy back<br/>row count · foreign_key_check on the table · built for child tables only"]
+    LOCK["store.maintenance.lock<br/>Store.open and Store.reader: shared non-blocking flock for the connection life (store_maintenance while held exclusively)<br/>Group N restore_in_place: exclusive non-blocking flock + owner_running, then replace"] --> OPEN
+    BK["oc.sh backup run --tier 15m or daily (Group N: engine.sqlite3)<br/>online SQLite backup through a raw read-only connection, no flock<br/>then due_ring renews backup deadlines through Store.open"] -. "snapshot, then a Store write" .-> MSG
 ```
 
-SQLite cannot change a `CHECK` constraint in place, and `PRAGMA foreign_keys` cannot change inside a transaction. These are the two facts the carrier has to work with.
+SQLite cannot change a `CHECK` constraint in place; `PRAGMA foreign_keys` cannot change inside a transaction; and with foreign keys on, `DROP TABLE` on a parent runs an implicit `DELETE` checked against its children's immediate foreign keys. These are the facts the carrier has to work with.
 
 ## 2. Kept `SCHEMA_CODE_VERSIONS` inventory (`scripts/engine/store.py` at `2a578068a`)
 
