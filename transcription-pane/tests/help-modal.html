@@ -120,7 +120,7 @@
     check('content: the steer entry says delivery confirmation, never receipt',(()=>{const s=JSON.stringify(all.find(e=>e.id==='steer'));return /delivery confirmation/.test(s)&&!/receipt/i.test(s);})());
     const said=id=>JSON.stringify(all.find(e=>e.id===id)||{}),everything=JSON.stringify(content);
     check('content: one answering agent gets the whole packet and TOC; hourly compatible reuse, full builds, actual usage and one attempt',
-      has(said('tool-mode'),/one tool-enabled answering agent/,/whole \[\[packet\]\] as a file/,/exact \[\[table of contents\]\]/,
+      has(said('tool-mode'),/[Oo]ne tool-enabled answering agent/,/whole \[\[packet\]\] as a file/,/exact \[\[table of contents\]\]/,
         /`large` 250K, the default/,/within its hour/,/queues a full build/,/failed-attempt cooldown/,/--refresh/,/LGYXOL/,
         /No earlier-question selection or model call precedes enqueue/,/One attempt per run/,/Missing usage is not zero/));
     check('content: cut research and selector flags are absent',
@@ -167,7 +167,7 @@
           /packet-toc\.md/.test(row('table of contents')[2])&&/A file, whole/.test(row('The packet')[2])&&
           /--asked/.test(row('Saved Q&A')[2])&&/answer\.md/.test(row('What it produces')[2]);})());
     check('content: the packet holds the program\'s own material only (nothing merely referenced is rendered), earlier-record Docks included; what is guaranteed and what is soft; earlier plans labelled not current, one live ConductorState',
-      has(under('The packet'),/own material only/,/earlier-record Dock/,/Nothing merely referenced is ever rendered into it/,/\(not current\)/,/the one live ConductorState/,
+      has(under('The packet'),/own material only/,/earlier-record Dock/,/Nothing merely referenced is rendered into it/,/\(not current\)/,/the one live ConductorState/,
         /Guaranteed, whatever the size/,/\*\*Soft:\*\*/,/soft 300K-token target/,/unknown dates last/,/## Source qualifications/));
     check('content: the frame keeps actual recorded core whole without reconstructing invocation readings',
       has(under('always-read frame'),/each part whole/,/📇 Card/,/\[\[SkyView\]\]/,/recorded \[\[Brief/,/actual quick assignment/,
