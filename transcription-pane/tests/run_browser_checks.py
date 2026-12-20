@@ -70,6 +70,7 @@ SUITES += ('rounds-tags',)
 SUITES += ('view-tags',)
 SUITES += ('v2-tag-close',)
 SUITES += ('desktop-draft-delete',)
+SUITES += ('pill-scroll',)
 SUITES += ('desktop-draft-memory',)
 FIXTURE_ALIASES['desktop-draft-memory'] = 'desktop-draft-delete.html?memory=1'
 FIXTURE_ALIASES['desktop-draft-delete-baseline'] = 'desktop-draft-delete.html?baseline=1'
@@ -197,6 +198,7 @@ CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs', 'view-table-widths': 'run_sidebar_click_browser.cjs', 'assistant-colors': 'run_sidebar_click_browser.cjs'}
 CDP_DRIVERS.update(dict.fromkeys(('neon-header', 'neon-header-measure'), 'run_sidebar_click_browser.cjs'))
 CDP_DRIVERS.update({'desk-conversation': 'run_sidebar_click_browser.cjs'})
+CDP_DRIVERS['pill-scroll'] = 'run_sidebar_click_browser.cjs'
 # U41 observes real click tasks and native same-origin frame messages.
 CDP_DRIVERS.update(dict.fromkeys(('u41-handshake', 'u41-send-binds'), 'run_sidebar_click_browser.cjs'))
 # Match the existing trusted-input driver's observation room, not an application deadline.

@@ -4,6 +4,7 @@
 // this dispatches that real MouseEvent and sets window.mouseApplied=token. Called by run_browser_checks.py; all page
 // IO is the inert fixture server, never the production pane. The empty-Manager offer also asks for native keyboard
 // activation (keyRequest) and named screenshots (shotRequest), so its repaint, focus and appearance are real browser facts.
+// Pill scrolling also asks for native scroll gestures (scrollRequest), including touch panning inside the shared sheets.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
 const [url,receipt,profile,chromePath,suite]=process.argv.slice(2),debug=8400+Math.floor(Math.random()*500);
 if(typeof chromePath==='string'&&/\.exe$/i.test(chromePath))throw Error('refusing Windows browser binary '+chromePath+'; use scripts/headless_chrome.sh');
@@ -36,6 +37,12 @@ async function mouse({action,x,y}){
     while(Date.now()<deadline){
       if(await evaluate('document.body?.dataset.testPassed')==='true')break;
       if(await evaluate('document.body?.dataset.testPassed')==='false'&&await evaluate('(document.getElementById("results")?.textContent||"").length>2'))break;
+      const input=await evaluate('window.inputRequest?JSON.stringify(window.inputRequest):""');
+      if(input){
+        const {touch,token}=JSON.parse(input);
+        await call('Emulation.setTouchEmulationEnabled',{enabled:touch});
+        await evaluate('window.inputRequest=null;window.inputApplied='+JSON.stringify(token));
+      }
       const request=await evaluate('window.mouseRequest?JSON.stringify(window.mouseRequest):""');
       if(request){
         const {action,x,y,token}=JSON.parse(request);
@@ -43,6 +50,21 @@ async function mouse({action,x,y}){
         await evaluate('window.mouseRequest=null;window.mouseApplied='+JSON.stringify(token));
       }
       const key=await evaluate('window.keyRequest?JSON.stringify(window.keyRequest):""');
+      const scroll=await evaluate('window.scrollRequest?JSON.stringify(window.scrollRequest):""');
+      if(scroll){
+        const {token,...gesture}=JSON.parse(scroll);
+        await call('Emulation.setTouchEmulationEnabled',{enabled:gesture.gestureSourceType==='touch'});
+        if(gesture.gestureSourceType==='touch'){
+          const {x,y,xDistance=0,yDistance=0}=gesture;
+          await call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y,id:1}]});
+          for(let i=1;i<=12;i++){
+            await sleep(16);
+            await call('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:x+xDistance*i/12,y:y+yDistance*i/12,id:1}]});
+          }
+          await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        }else await call('Input.synthesizeScrollGesture',gesture);
+        await evaluate('window.scrollRequest=null;window.scrollApplied='+JSON.stringify(token));
+      }
       if(key){
         const {key:word,code,token}=JSON.parse(key),virtual=word==='Tab'?9:word==='Enter'?13:word==='Escape'?27:32;
         await call('Input.dispatchKeyEvent',{type:'keyDown',key:word,code,windowsVirtualKeyCode:virtual,...(['Tab','Escape'].includes(word)?{}:{text:word==='Enter'?'\r':' '})});
