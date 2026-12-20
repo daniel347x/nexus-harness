@@ -26,3 +26,19 @@ def test_backup_guide_separates_tier_lock_and_library_catch_up():
     assert "no internal wait deadline" in guide
     assert "whole service" in guide
     assert "manual CLI" in guide
+
+
+def test_library_unit_comments_describe_the_existing_whole_service_deadline():
+    text = (ROOT / "scripts/systemd/wsl-backup-library.service").read_text(encoding="utf-8")
+    assert "no separate lock-wait deadline" in text
+    assert "library_lock_wait_seconds" not in text
+    assert "whole service" in text
+    assert "TimeoutStartSec=10800" in text
+
+
+def test_verify_unit_comments_describe_the_existing_whole_service_deadline():
+    text = (ROOT / "scripts/systemd/wsl-backup-weekly.service").read_text(encoding="utf-8")
+    assert "no separate lock-wait deadline" in text
+    assert "verify_lock_wait_seconds" not in text
+    assert "whole service" in text
+    assert "TimeoutStartSec=7200" in text
