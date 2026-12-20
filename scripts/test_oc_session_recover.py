@@ -672,7 +672,7 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
             "loginExpiresAt": None,
         }
 
-    def _rec_bound_usage_reader(_config_dir: str | None) -> dict[str, Any]:
+    def _rec_bound_usage_reader(_config_dir: str | None, *, login_expires_at) -> dict[str, Any]:
         return {
             "ok": True,
             "auth_refused": False,

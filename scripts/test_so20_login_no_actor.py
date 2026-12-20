@@ -102,7 +102,7 @@ def _setup_fixture(tmp_path: Path) -> dict[str, Any]:
             "loginExpiresAt": "2027-01-10T00:00:00Z",
         }
 
-    def profile_reader(directory: str | None) -> dict[str, Any]:
+    def profile_reader(directory: str | None, *, login_expires_at) -> dict[str, Any]:
         email, scope = folder_map[directory]
         return {
             "ok": True,
@@ -286,6 +286,7 @@ def test_claude_restart_account_interactive_no_actor_leaves_exact_s38_row(
             "target",
             "expected_version",
             "store",
+            "accept_lapsed",
             "registry_file",
             "auth_reader",
             "profile_reader",

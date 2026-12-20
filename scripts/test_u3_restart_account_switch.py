@@ -126,7 +126,7 @@ def _setup_accounts_fixture(tmp_path: Path) -> dict[str, Any]:
             "email": email,
         }
 
-    def profile_reader(directory: str | None) -> dict[str, Any]:
+    def profile_reader(directory: str | None, *, login_expires_at) -> dict[str, Any]:
         email, scope = folder_map[directory]
         return {
             "ok": True,
@@ -174,6 +174,50 @@ def _load_public_operation_fn():
     import claude_accounts as pane_accounts  # type: ignore[import-not-found]
 
     return pane_accounts._public_operation
+
+
+@pytest.mark.parametrize("access", ["lapsed", "grant_expired"])
+def test_rev4_c30_restart_receipt_carries_access_without_storing_it(tmp_path, monkeypatch, access):
+    for key in ("CC_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_EXECUTION_ID", "OPENCODE_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    fx = _setup_accounts_fixture(tmp_path)
+    eng = fx["engine_store"]
+    root = tmp_path / "host"
+    (fx["work_dir"] / ".credentials.json").write_text(json.dumps({
+        "claudeAiOauth": {"accessToken": "idle-work", "expiresAt": 1},
+    }))
+    stopped, reads = [], []
+    def read_auth(directory):
+        return {**fx["auth_reader"](directory),
+                "loginExpiresAt": "2030-01-01T00:00:00Z" if access == "lapsed" else "2020-01-01T00:00:00Z"}
+    def read_profile(directory, **kwargs):
+        reads.append(directory)
+        return accounts.read_provider_profile(directory, fetch=lambda *a: (401, None), **kwargs)
+    kwargs = dict(
+        account_target="work", expected_active="personal", root=root, socket_path=tmp_path / "host.sock",
+        operation_id="op-idle-work", engine_store=eng, registry_file=fx["registry_file"],
+        auth_reader=read_auth, profile_reader=read_profile,
+        prepare_dir_fn=lambda *a, **kw: {}, target_commit="1" * 40,
+        health_fn=lambda: {"host_pid": 41001, "operation_id": "old-test-start", "process_witness": {"pid": 41001, "pid_start": 4101, "boot_id": "boot-acct"}},
+        open_pidfd_fn=_open_fake_pidfd, signal_pidfd_fn=lambda *a: stopped.append(True),
+        wait_pidfd_fn=lambda *a: None, read_process_fn=lambda *a: "gone",
+        spawn_fn=_fake_spawn_writing_ready(child_pid=41002),
+        capture_witness_fn=lambda pid: {"pid": pid, "pid_start": 4102, "boot_id": "boot-acct"},
+        clock=lambda: 2000.0, notice_fn=lambda msg: None,
+    )
+    try:
+        if access == "lapsed":
+            answer = restart.account_switch_restart(**kwargs)
+            assert answer["access"] == "lapsed" and answer["selection_answer"] == "committed"
+            saved = restart_record.read_operations(root, "op-idle-work")
+            assert saved["selection_answer"] == "committed" and "access" not in saved
+            assert len(reads) == 2 and stopped == [True]
+        else:
+            with pytest.raises(restart.RestartRefused) as exc:
+                restart.account_switch_restart(**kwargs)
+            assert exc.value.code == "login_grant_expired" and stopped == []
+    finally:
+        eng.close()
 
 
 def test_record_selection_answer_and_envelope(tmp_path: Path) -> None:
@@ -568,7 +612,7 @@ def test_pre_stop_unenrolled_and_unverified_account_and_transition_lock_refusals
                 engine_store=eng,
                 registry_file=fx["registry_file"],
                 auth_reader=fx["auth_reader"],
-                profile_reader=lambda directory: {"ok": False, "error": "profile HTTP 500"},
+                profile_reader=lambda directory, *, login_expires_at: {"ok": False, "error": "profile HTTP 500"},
                 target_commit="4" * 40,
                 health_fn=lambda: health_calls.append(1) or {},
             )

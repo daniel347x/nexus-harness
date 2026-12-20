@@ -188,7 +188,7 @@ def test_generation_value_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             "email": "test@example.test",
             "subscriptionType": "max",
         },
-        bound_usage_reader=lambda _d: {
+        bound_usage_reader=lambda _d, *, login_expires_at: {
             "ok": True,
             "auth_refused": False,
             "profile_ok": True,

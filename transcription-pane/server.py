@@ -3787,7 +3787,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._usage_route,
     #   slice_labels=opc-pane,opc-app-surface,opc-host-callers,
     #   kind=ast,
-    #   comment=GET /api/usage: runs one published oc.sh usage --json child per request (adding --account for a named account; a bare label means Claude) and returns its JSON as 200; a failed exit surfaces as the generic 503 request_failed. No server cache, and the browser refresh and renew flags are not forwarded. The desktop quota bar, phone usage reader and account-switch quota all expect a schemaVersion 1 usage envelope that this raw CLI answer does not supply.,
+    #   comment=GET /api/usage: runs one published oc.sh usage --json child per request (adding --account for a named account; a bare label means Claude); exit 0 or 1 with strict JSON returns HTTP 200 with that reading, while other exits or invalid JSON keep the error path. No server cache, and browser refresh/renew flags are not forwarded. The separate existing browser schemaVersion 1 envelope gap is unchanged.,
     # ]
     def _usage_route(self, query):
         if self.command != "GET":
@@ -3801,7 +3801,9 @@ class Handler(BaseHTTPRequestHandler):
             command = ["/bin/bash", str(stable_entry("scripts/oc.sh", origin=__file__)), "usage", "--json"]
             if args.get("account"):
                 command.extend(("--account", args["account"]))
-            result = subprocess.run(command, capture_output=True, text=True, check=True)
+            result = subprocess.run(command, capture_output=True, text=True)
+            if result.returncode not in (0, 1):
+                raise subprocess.CalledProcessError(result.returncode, command, output=result.stdout, stderr=result.stderr)
             answer = strict_json(result.stdout)
         return self._json(200, answer)
 

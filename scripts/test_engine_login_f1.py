@@ -81,6 +81,7 @@ def _ok_profile(email: str, scope: str) -> dict:
         "ok": True,
         "auth_refused": False,
         "status_code": 200,
+        "access": "current",
         "scope": scope,
         "email": email,
         "identity": accounts.email_identity(email),
@@ -121,6 +122,92 @@ def _make_store(tmp_path: Path) -> Store:
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     return store
+
+
+@pytest.mark.parametrize("site", [1, 2])
+@pytest.mark.parametrize("access", ["current", "lapsed", "grant_expired"])
+def test_rev4_c40_c41_c42_enroll_reads_own_grant_and_is_strict(tmp_path, monkeypatch, site, access):
+    from test_f1_login_watch_recovery import NOW, FUTURE, PAST
+
+    home = tmp_path / "home"
+    default = home / ".claude"
+    default.mkdir(parents=True)
+    reg = tmp_path / "registry.json"
+    reg.write_text('{"emails": {}, "scopes": {}, "folders": {}, "directories": []}\n')
+    before = hashlib.sha256(reg.read_bytes()).hexdigest()
+    grant = PAST if access == "grant_expired" else FUTURE
+    seen, requests, logins = [], [], []
+    monkeypatch.setattr(accounts.time, "time", lambda: NOW)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    destination = default if site == 1 else home / ".claude-new"
+
+    def write_record():
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {"accessToken": "enroll-token", "expiresAt": (NOW + (100 if access == "current" else -1)) * 1000},
+        }))
+
+    if site == 1:
+        write_record()
+
+    def read_auth(directory):
+        if directory is None and site == 2:
+            return _ok_auth(EMAIL_B, expires="2031-01-01T00:00:00Z")
+        return _ok_auth(EMAIL_A, expires=grant)
+
+    def fetch(url, headers):
+        requests.append(url)
+        return 200, {"account": {"uuid": "acct-aaaa-1111", "email": EMAIL_A},
+                     "organization": {"uuid": "org-aaaa-9999"}}
+
+    def profile(directory, *, login_expires_at):
+        seen.append((directory, login_expires_at))
+        return accounts.read_provider_profile(directory, login_expires_at=login_expires_at, fetch=fetch)
+
+    def login(argv, *, env):
+        logins.append(argv)
+        assert env["CLAUDE_CONFIG_DIR"] == str(destination)
+        write_record()
+        return 0
+
+    kwargs = dict(registry_file=reg, home=home, auth_reader=read_auth, profile_reader=profile, login_runner=login)
+    if access == "current":
+        result = accounts.enroll("new", EMAIL_A, **kwargs)
+        assert result["scope"] == SCOPE_A
+        recorded = accounts.read_registry(reg)
+        assert recorded["scopes"]["new"] == SCOPE_A
+        assert recorded["folders"]["new"] == ("default" if site == 1 else str(destination))
+        assert len(requests) == 1
+    else:
+        code = "access_lapsed" if access == "lapsed" else "login_grant_expired"
+        with pytest.raises(ValueError, match=code) as exc:
+            accounts.enroll("new", EMAIL_A, **kwargs)
+        if site == 2:
+            assert "registry unchanged" in str(exc.value)
+        assert hashlib.sha256(reg.read_bytes()).hexdigest() == before
+        assert requests == []
+    assert seen == [(None if site == 1 else str(destination), grant)]
+    assert len(logins) == (site == 2)
+
+
+def test_rev4_c44_login_flow_passes_actual_grant_and_refuses_lapsed(tmp_path, monkeypatch):
+    from test_f1_login_watch_recovery import FUTURE
+
+    reg = _write_registry(tmp_path)
+    seen = []
+    with _make_store(tmp_path) as store:
+        def profile(directory, *, login_expires_at):
+            seen.append((directory, login_expires_at))
+            return {"ok": False, "access": "lapsed", "error": "access_lapsed: owner refreshes on next use"}
+        with pytest.raises(ValueError, match="access_lapsed"):
+            login_flow.renew_login(
+                "personal", lambda _: "code#state", store=store, registry_file=reg,
+                flow_runner=lambda argv, env, cb: cb("https://example.invalid/oauth"),
+                auth_reader=lambda d: _ok_auth(EMAIL_A, expires=FUTURE), profile_reader=profile,
+            )
+        assert seen == [(None, FUTURE)]
+        assert Room(store).login_selection()["data"] is None
+        assert Room(store).login_signins()["items"] == []
 
 
 def _base_core_row(sid: str, *, engine: str = "claude", role: str = "worker", parent: str | None = None, seat: str | None = None) -> dict:
@@ -231,9 +318,9 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             "personal",
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
-            profile_reader=lambda d: prof_map[d],
+            profile_reader=lambda d, *, login_expires_at: prof_map[d],
         )
-        assert target_a == {"label": "personal", "config_dir": "default", "identity": ID_A, "scope": SCOPE_A}
+        assert target_a == {"label": "personal", "config_dir": "default", "identity": ID_A, "scope": SCOPE_A, "access": "current"}
 
         # 1. First commit (expected_version=0) -> committed v1.
         r1 = accounts.commit_selection(
@@ -242,7 +329,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             store=store,
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
-            profile_reader=lambda d: prof_map[d],
+            profile_reader=lambda d, *, login_expires_at: prof_map[d],
         )
         assert r1["outcome"] == "committed" and r1["version"] == 1
 
@@ -253,7 +340,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             store=store,
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
-            profile_reader=lambda d: prof_map[d],
+            profile_reader=lambda d, *, login_expires_at: prof_map[d],
         )
         assert r2["outcome"] == "unchanged" and r2["version"] == 1
 
@@ -262,7 +349,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             "work",
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
-            profile_reader=lambda d: prof_map[d],
+            profile_reader=lambda d, *, login_expires_at: prof_map[d],
         )
         r3 = accounts.commit_selection(
             target_b,
@@ -270,7 +357,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             store=store,
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
-            profile_reader=lambda d: prof_map[d],
+            profile_reader=lambda d, *, login_expires_at: prof_map[d],
         )
         assert r3["outcome"] == "committed" and r3["version"] == 2
 
@@ -282,7 +369,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
                 store=store,
                 registry_file=reg,
                 auth_reader=lambda d: auth_map[d],
-                profile_reader=lambda d: prof_map[d],
+                profile_reader=lambda d, *, login_expires_at: prof_map[d],
             )
         assert exc.value.code == "selection_moved"
         assert "the selection moved" in exc.value.message
@@ -296,7 +383,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
                 store=store,
                 registry_file=reg,
                 auth_reader=lambda d: auth_map[d],
-                profile_reader=lambda d: prof_map[d],
+                profile_reader=lambda d, *, login_expires_at: prof_map[d],
             )
         assert exc2.value.code == "folder_target_mismatch"
         assert "the folder no longer holds the target" in exc2.value.message
@@ -319,7 +406,7 @@ def test_bound_usage_and_profile_uses_exact_same_token_bytes(tmp_path: Path) -> 
             return 200, {"account": {"uuid": "acct-1", "email": EMAIL_A}, "organization": {"uuid": "org-1"}}
         return 200, {"seven_day": {"utilization": 40.0}, "extra_usage": {"is_enabled": False}}
 
-    res = accounts.read_bound_usage_and_profile(str(folder), fetch=fake_fetch)
+    res = accounts.read_bound_usage_and_profile(str(folder), login_expires_at=None, fetch=fake_fetch)
     assert res["ok"] is True
     assert res["scope"] == "acct-1/org-1"
     assert len(seen) == 2
@@ -549,7 +636,7 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
             registry_file=reg,
             flow_runner=lambda _argv, _env, cb: cb("https://claude.ai/oauth/authorize?code=true"),
             auth_reader=lambda _d: _ok_auth(EMAIL_A),
-            profile_reader=lambda _d: _ok_profile(EMAIL_A, SCOPE_A),
+            profile_reader=lambda _d, *, login_expires_at: _ok_profile(EMAIL_A, SCOPE_A),
             now=1700000000.0,
         )
         assert res["label"] == "personal" and set(res) == {
@@ -668,7 +755,7 @@ def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeyp
                 env=worker_env,
                 registry_file=reg,
                 auth_reader=lambda _d: _ok_auth(EMAIL_A),
-                profile_reader=lambda _d: _ok_profile(EMAIL_A, SCOPE_A),
+                profile_reader=lambda _d, *, login_expires_at: _ok_profile(EMAIL_A, SCOPE_A),
             )
         assert refused.value.code == "caller_refused"
 
@@ -679,7 +766,7 @@ def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeyp
             env=primary_env,
             registry_file=reg,
             auth_reader=lambda _d: _ok_auth(EMAIL_A),
-            profile_reader=lambda _d: _ok_profile(EMAIL_A, SCOPE_A),
+            profile_reader=lambda _d, *, login_expires_at: _ok_profile(EMAIL_A, SCOPE_A),
         )
         assert res["outcome"] == "committed" and res["version"] == 1
 
@@ -700,7 +787,7 @@ def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeyp
             peer_sock=object(),
             registry_file=reg,
             auth_reader=lambda d: _ok_auth(EMAIL_A if d is None else EMAIL_B),
-            profile_reader=lambda d: _ok_profile(EMAIL_A, SCOPE_A) if d is None else _ok_profile(EMAIL_B, SCOPE_B),
+            profile_reader=lambda d, *, login_expires_at: _ok_profile(EMAIL_A, SCOPE_A) if d is None else _ok_profile(EMAIL_B, SCOPE_B),
         )
         assert res2["outcome"] == "committed" and res2["version"] == 2
         assert set(res2["selection"]) == {

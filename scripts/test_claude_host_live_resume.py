@@ -31,7 +31,7 @@ def _fake_auth_reader(_config_dir: str | None) -> dict:
     }
 
 
-def _fake_bound_usage_reader(_config_dir: str | None) -> dict:
+def _fake_bound_usage_reader(_config_dir: str | None, *, login_expires_at) -> dict:
     return {
         "ok": True,
         "auth_refused": False,

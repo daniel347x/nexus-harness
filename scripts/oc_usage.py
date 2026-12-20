@@ -372,7 +372,7 @@ def _extract_claude_windows(data: Mapping[str, Any]) -> tuple[list[dict[str, Any
 #   id=oc-usage@claude_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=F1 Claude usage reader for one enrolled account: verifies native auth separately, obtains the bound profile and usage answer through accounts.read_bound_usage_and_profile and its shared locked 60 s memo per exact token on the real network path (failures included; injected fetches bypass it), checks enrolled identity and billing scope, and parses metrics and extra_usage without renewal or fallback paths.,
+#   comment=F1 Claude usage reader for one enrolled account: verifies native auth and passes its loginExpiresAt verbatim to the bound reader, carrying typed access on the answer. Lapsed maps to not_known with needs_login False, grant_expired to auth_needed; neither sends an expired token. Current and not_known retain live identity/scope checks, metrics, extra_usage and the shared 60 s memo without renewal or fallback paths.,
 # ]
 def claude_usage(
     entry: Mapping[str, Any],
@@ -383,7 +383,7 @@ def claude_usage(
     selected: bool | None = None,
     expected_scope: str | None = None,
 ) -> dict[str, Any]:
-    """Read one enrolled Claude account through the bound reader's shared 60 s memo; native auth is checked separately."""
+    """Map the bound reader's typed access into usage vocabulary without interpreting lapse from error text."""
     from allocator_providers import is_opus_scoped_window
     from claude_headless import accounts
 
@@ -424,10 +424,31 @@ def claude_usage(
             needs_login=logged_out,
         )
 
-    bound = accounts.read_bound_usage_and_profile(config_dir, fetch=fetch)
+    bound = accounts.read_bound_usage_and_profile(
+        config_dir, login_expires_at=auth.get("loginExpiresAt"), fetch=fetch,
+    )
+    access = bound.get("access")
+
+    def failed(message, **kwargs):
+        answer = {**_claude_failure(message, **kwargs), "access": access}
+        if access == "lapsed":
+            answer["needs_login"] = False
+        return answer
+
+    if access == "lapsed":
+        return failed(
+            f"access token lapsed at {bound.get('access_expires_at')}; quota reads resume after "
+            "Claude Code's next use of this login; no sign-in needed",
+            status="not_known", account=account_meta, observed_at=current, needs_login=False,
+        )
+    if access == "grant_expired":
+        return failed(
+            f"Claude account {label} needs login: login grant expired and the stored access token lapsed",
+            status="auth_needed", account=account_meta, observed_at=current, needs_login=True,
+        )
     if bound.get("auth_refused"):
         detail = bound.get("profile_error") or bound.get("usage_error") or "HTTP 401/403"
-        return _claude_failure(
+        return failed(
             f"Claude account {label} needs login: provider refused stored OAuth ({detail})",
             status="auth_needed",
             account=account_meta,
@@ -437,14 +458,14 @@ def claude_usage(
     if not bound.get("profile_ok"):
         prof_err = str(bound.get("profile_error") or "unknown")
         if prof_err.startswith("credential_unreadable:"):
-            return _claude_failure(
+            return failed(
                 f"Claude account {label} needs login: missing or unreadable stored OAuth credential",
                 status="auth_needed",
                 account=account_meta,
                 observed_at=current,
                 needs_login=True,
             )
-        return _claude_failure(
+        return failed(
             f"Claude account {label}: provider profile read failed ({prof_err})",
             status="not_known",
             account=account_meta,
@@ -452,7 +473,7 @@ def claude_usage(
         )
 
     if bound.get("profile_identity") != expected_identity:
-        return _claude_failure(
+        return failed(
             f"Claude account {label}: provider profile email identity does not match enrolled account",
             status="not_known",
             account=account_meta,
@@ -460,14 +481,14 @@ def claude_usage(
         )
     observed_scope = bound.get("scope")
     if not isinstance(enrolled_scope, str) or not enrolled_scope:
-        return _claude_failure(
+        return failed(
             f"Claude account {label}: no enrolled billing scope recorded",
             status="not_known",
             account=account_meta,
             observed_at=current,
         )
     if observed_scope != enrolled_scope:
-        return _claude_failure(
+        return failed(
             f"Claude account {label}: billing scope mismatch (observed {observed_scope!r} != enrolled {enrolled_scope!r})",
             status="not_known",
             account=account_meta,
@@ -475,7 +496,7 @@ def claude_usage(
         )
 
     if not bound.get("usage_ok"):
-        return _claude_failure(
+        return failed(
             f"Claude account {label}: usage endpoint failed ({bound.get('usage_error')})",
             status="not_known",
             account=account_meta,
@@ -485,7 +506,7 @@ def claude_usage(
     usage_payload = bound.get("usage")
     metrics = accounts.parse_usage_metrics(usage_payload)
     if metrics is None:
-        return _claude_failure(
+        return failed(
             f"Claude account {label}: usage endpoint returned incomplete or invalid quota metrics",
             status="not_known",
             account=account_meta,
@@ -493,7 +514,7 @@ def claude_usage(
         )
     windows, win_err = _extract_claude_windows(usage_payload)
     if win_err or not windows:
-        return _claude_failure(
+        return failed(
             f"Claude account {label}: {win_err or 'no quota windows returned'}",
             status="not_known",
             account=account_meta,
@@ -506,6 +527,7 @@ def claude_usage(
         "ok": True,
         "status": "ok",
         "source": CLAUDE_SOURCE,
+        "access": access,
         "account": {
             "label": label,
             "identity": expected_identity,

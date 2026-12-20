@@ -980,6 +980,7 @@ _WALK_ADMISSION_REFUSAL_CODES: frozenset[str] = frozenset({
     "annual_login_refused",
     "login_not_admitted",
     "provider_auth_refused",
+    "login_grant_expired",
     "neon_gate_closed",
     "no_neon_gate_recorded",
     "neon_gate_invalid",
@@ -4950,7 +4951,7 @@ def _unpark_opencode(
 #   id=oc-seat@resume_session,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=ONE admitted resume act (D-3 & B2; spec [ap:8A9S5O] rev 14): FIRST enforces 3-caller authority (role:primary/program:P session hold, attested app:oc-manager-app act 'resume' via F4 is_dan_door refusing dan_door_required on missing/loopback/legacy doors, or attested job:oc-login-watch act 'login_resume' on Claude non-Manager, refusing session_parked on any parked row); only then OpenCode branches: unparked -> not_offered, parked -> parked stop guard (its interrupt) + Core sessions.unpark in resume_write_modules() (no generation, no birth write). A parked Claude/Neon row passes the parked stop guard (gone passes; alive gets the existing stop retry and proceeds only on its success receipt; not known refuses) before the host resume, whose next_generation unparks in the same tx. Then normalizes model via oc_backend without forcing --variant, runs D-2 requested_model X11 or exact allocator_providers.model_entry catalog check, records post-rollback refusals into refusals_events, and calls host resume (Claude) or antigravity(operation='resume') (Neon) with zero cwd/system_prompt/default effort.,
+#   comment=ONE admitted resume act (D-3 & B2; spec [ap:8A9S5O] rev 14): FIRST enforces 3-caller authority (role:primary/program:P session hold, attested app:oc-manager-app act 'resume' via F4 is_dan_door refusing dan_door_required on missing/loopback/legacy doors, or attested job:oc-login-watch act 'login_resume' on Claude roles outside seat_roles.manager_conversation_roles(), refusing session_parked on any parked row); only then OpenCode branches: unparked -> not_offered, parked -> parked stop guard (its interrupt) + Core sessions.unpark in resume_write_modules() (no generation, no birth write). A parked Claude/Neon row passes the parked stop guard (gone passes; alive gets the existing stop retry and proceeds only on its success receipt; not known refuses) before the host resume, whose next_generation unparks in the same tx. Then normalizes model via oc_backend without forcing --variant, runs D-2 requested_model X11 or exact allocator_providers.model_entry catalog check, records post-rollback refusals into refusals_events, and calls host resume (Claude) or antigravity(operation='resume') (Neon) with zero cwd/system_prompt/default effort.,
 # ]
 def resume_session(
     sid: str,
@@ -4969,7 +4970,7 @@ def resume_session(
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Start next generation for Claude/Neon session `sid` via host `resume` / `antigravity(operation='resume')`."""
+    """Resume through the host; login-watch authority excludes every registered Manager conversation role."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     eff_engine: str | None = None
     eff_program: str | None = None
@@ -5056,7 +5057,7 @@ def resume_session(
                         oc_backend.EXIT_ERROR,
                         code="act_not_listed",
                     )
-                if engine != "claude" or sess.get("role") == "manager":
+                if engine != "claude" or sess.get("role") in seat_roles.manager_conversation_roles():
                     detail = (
                         f"job:oc-login-watch may resume Claude non-Manager sessions only "
                         f"(got {engine}/{sess.get('role')!r})"

@@ -67,6 +67,49 @@ def _open_store(path: Path | None = None) -> Store:
     return store
 
 
+@pytest.mark.parametrize("kind", ["same_file", "different_file", "missing_stored", "missing_reported", "moved", "null"])
+def test_rev4_c45_c46_c47_c48_transcript_file_identity(tmp_path, monkeypatch, kind):
+    import os
+
+    canonical = tmp_path / "C/projects/x"
+    canonical.mkdir(parents=True)
+    (canonical / "s.jsonl").touch()
+    for label in ("A", "B"):
+        folder = tmp_path / label
+        folder.mkdir()
+        (folder / "projects").symlink_to(canonical.parent, target_is_directory=True)
+    a, b = str(tmp_path / "A/projects/x/s.jsonl"), str(tmp_path / "B/projects/x/s.jsonl")
+    if kind == "different_file":
+        (tmp_path / "B/projects").unlink()
+        (tmp_path / "B/projects/x").mkdir(parents=True)
+        (tmp_path / "B/projects/x/s.jsonl").touch()
+    if kind == "missing_stored":
+        (tmp_path / "A/projects").unlink()
+    if kind == "missing_reported":
+        b = str(tmp_path / "B/projects/x/missing.jsonl")
+    stats = []
+    samefile = os.path.samefile
+    def read_identity(left, right):
+        stats.append((left, right))
+        return samefile(left, right)
+    monkeypatch.setattr(os.path, "samefile", read_identity)
+    with _open_store() as store:
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, generation, transcript_path, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('cc-transcript', 'claude', 'worker', ?, ?, 0, 0, 0)",
+                (2 if kind == "moved" else 1, None if kind == "null" else a),
+            )
+        with store.write("state") as tx:
+            result = sessions.record_transcript_path(tx, session="cc-transcript", generation=1, transcript_path=b)
+            changes = tx.execute("SELECT changes()").fetchone()[0]
+            stored = tx.execute("SELECT transcript_path FROM sessions WHERE id = 'cc-transcript'").fetchone()[0]
+        assert result is (kind in ("same_file", "null"))
+        assert stored == (b if kind == "null" else a)
+        assert changes == (1 if kind == "null" else 0)
+        assert stats == ([] if kind in ("moved", "null") else [(a, b)])
+
+
 def _sha256(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 

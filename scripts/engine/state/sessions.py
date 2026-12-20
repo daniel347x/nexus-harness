@@ -3319,7 +3319,7 @@ def clear_model(tx: Any, *, session: str, generation: int) -> bool:
 #   id=engine.state.sessions@record_transcript_path,
 #   slice_labels=opc-data-map,opc-neon-host,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Sole core CAS writer of sessions.transcript_path per generation when NULL or equal (Design §3.1:25); returns True on match/write and False on conflicting path or moved generation.,
+#   comment=Sole writer of sessions.transcript_path, one value per session (Design §3.1:25): records the first reported path while NULL; at the row's current generation accepts a later report that is the same string or, on a mismatch, the same file by os.path.samefile (a login move reports the shared projects store through the new folder's link), never rewriting the stored spelling; returns False for a different or unreadable file or a moved generation.,
 # ]
 def record_transcript_path(
     tx: Any,
@@ -3328,7 +3328,7 @@ def record_transcript_path(
     generation: int,
     transcript_path: str,
 ) -> bool:
-    """Record `sessions.transcript_path` via CAS on generation when NULL or equal; False on mismatch."""
+    """Record the first per-session spelling; accept the same string or file at this generation without rewriting."""
     if not isinstance(transcript_path, str) or not transcript_path.strip():
         raise StateRefused("invalid_argument", "transcript_path must be a non-empty string")
     cur = tx.execute(
@@ -3338,7 +3338,15 @@ def record_transcript_path(
              AND (transcript_path IS NULL OR transcript_path = ?)""",
         (transcript_path, session, generation, transcript_path),
     )
-    return cur.rowcount == 1
+    if cur.rowcount == 1:
+        return True
+    row = tx.execute("SELECT transcript_path, generation FROM sessions WHERE id = ?", (session,)).fetchone()
+    if row is None or row["generation"] != generation:
+        return False
+    try:
+        return os.path.samefile(row["transcript_path"], transcript_path)
+    except OSError:
+        return False
 
 
 def record_drained(

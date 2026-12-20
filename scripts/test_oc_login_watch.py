@@ -30,6 +30,12 @@ SCOPE_B = "acct-b/org-b"
 NOW = datetime(2026, 12, 15, 18, 0, 0, tzinfo=timezone.utc).timestamp()
 
 
+@pytest.fixture(autouse=True)
+def private_process_reading(monkeypatch):
+    from engine import room
+    monkeypatch.setattr(room, "read_process", lambda *args: "alive")
+
+
 def _setup_env(tmp_path: Path, **cfg_overrides) -> tuple[Store, Path, Path, str]:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
@@ -160,6 +166,7 @@ def _seed_session(store: Store, cfg: Path, sid: str, *, role: str, login_id: str
     }
     with store.write(start_write_modules()) as tx:
         state_sessions.start(tx, core_row=row, preflight=pre)
+        tx.execute("UPDATE sessions SET stop_kind = 'waiting' WHERE id = ?", (sid,))
 
 
 def _select(store: Store, *, label: str, config_dir: str, ident: str, scope: str, version: int = 1) -> None:
@@ -192,7 +199,7 @@ def test_expiry_moves_sessions_to_selected_login(tmp_path: Path) -> None:
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
-            bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=20.0),
+            bound_reader=lambda d, *, login_expires_at: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=20.0),
             resume_caller=lambda **kw: resumed.append(kw) or {"generation": 2},
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
@@ -226,7 +233,7 @@ def test_refuses_when_selection_is_failed_login(tmp_path: Path) -> None:
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
-            bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=99.0, extra_enabled=False),
+            bound_reader=lambda d, *, login_expires_at: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=99.0, extra_enabled=False),
             resume_caller=lambda **kw: resumed.append(kw) or {"generation": 2},
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
@@ -251,7 +258,7 @@ def test_notices_go_to_inbox(tmp_path: Path) -> None:
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A, logged_in=False) if d is None else _auth(EMAIL_B, expires="2026-12-16T06:00:00Z"),
-            bound_reader=lambda d: _bound_ok(SCOPE_B, seven_day=10.0),
+            bound_reader=lambda d, *, login_expires_at: _bound_ok(SCOPE_B, seven_day=10.0),
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
         assert len(sent) >= 3
@@ -266,7 +273,7 @@ def test_notices_go_to_inbox(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("weekly, extra", [(98.0, False), (99.0, True)])
 def test_watch_uses_each_sessions_subscription_policy(tmp_path, weekly, extra):
-    """Ordinary exhaustion cannot move an eligible writer; extra usage cannot hide writer exhaustion."""
+    """Soft policy exhaustion never moves a live session, including a writer whose 99% soft line is reached."""
     store, reg, cfg, folder_b = _setup_env(tmp_path)
     try:
         _select(store, label="work", config_dir=folder_b, ident=ID_B, scope=SCOPE_B)
@@ -279,12 +286,12 @@ def test_watch_uses_each_sessions_subscription_policy(tmp_path, weekly, extra):
         result = oc_login_watch.run_once(
             store=store, now=NOW, registry_file=reg, config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
-            bound_reader=lambda d: _bound_ok(SCOPE_A, seven_day=weekly, extra_enabled=extra)
+            bound_reader=lambda d, *, login_expires_at: _bound_ok(SCOPE_A, seven_day=weekly, extra_enabled=extra)
             if d is None else _bound_ok(SCOPE_B, seven_day=20.0),
             resume_caller=lambda **kw: moved.append(kw) or {"generation": 2},
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
-        assert {item["session"] for item in moved} == ({"cc-writer"} if extra else {"cc-ordinary"})
+        assert moved == []
         assert not any(item["session"] == "cc-manager" for item in moved)
         manager_notices = [n for n in sent if "Managers are not moved automatically" in n["body"]]
         # Managers have their own line (no usage percent), so 99% weekly never flags them for a move notice.
@@ -318,7 +325,7 @@ def test_sign_in_age_reminder_never_claims_expiry(tmp_path: Path) -> None:
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B, expires=None),
-            bound_reader=lambda d: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=20.0),
+            bound_reader=lambda d, *, login_expires_at: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=20.0),
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
         age_notices = [m for m in sent if m["key"].startswith("signin-age:personal:")]
@@ -346,7 +353,7 @@ def test_atomic_registry_failure_and_http200_past_expiry_and_selected_switch(tmp
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A, expires="2026-12-15T17:00:00Z") if d is None else _auth(EMAIL_B),
-            bound_reader=lambda d: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=30.0),
+            bound_reader=lambda d, *, login_expires_at: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=30.0),
             resume_caller=lambda **kw: resumed.append(kw) or {"generation": 2},
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
@@ -393,7 +400,7 @@ def test_atomic_registry_failure_and_http200_past_expiry_and_selected_switch(tmp
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
-            bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=15.0),
+            bound_reader=lambda d, *, login_expires_at: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=15.0),
             use_account_caller=commit_switch,
             resume_caller=lambda **kw: moved.append(kw) or {"generation": 2},
             mail_sender=lambda **kw: {"ok": True},
@@ -418,7 +425,7 @@ def test_missing_config_keys_and_systemd_unit_zero_timeouts_and_quota_wake_absen
             registry_file=reg,
             config_path=missing_cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
-            bound_reader=lambda d: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=20.0),
+            bound_reader=lambda d, *, login_expires_at: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=20.0),
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
         keys = {m["key"] for m in sent}
@@ -486,16 +493,12 @@ def test_attested_login_notice_writes_real_memory_mail(tmp_path, monkeypatch):
         assert saved["body"] == "Private login notice."
 
 
-def test_default_login_resume_uses_real_seat_and_enqueues_recovery_text(tmp_path, monkeypatch):
+def test_default_login_resume_uses_real_dispatch_and_only_atomic_continuation(tmp_path, monkeypatch):
     from _test_u3_host_fixture import open_union_engine_store
+    from host_contract import ContractHost
 
     _attest_login_job(tmp_path, monkeypatch)
-    calls = []
-
-    class HostTransport:
-        def call(self, method, **params):
-            calls.append((method, params))
-            return {"generation": 2}
+    transport = ContractHost({"resume": {"generation": 2}})
 
     with open_union_engine_store() as store:
         sid = "cc-offline-login-move"
@@ -507,18 +510,14 @@ def test_default_login_resume_uses_real_seat_and_enqueues_recovery_text(tmp_path
             )
         result = oc_login_watch._default_u2p5_resume(
             session=sid, expect_login=ID_A, expect_generation=1,
-            first_input=oc_login_watch.LOGIN_RECOVERY_TEXT,
-            store=store, room=Room(store), host=HostTransport(), env={},
+            store=store, room=Room(store), host=transport, env={},
         )
         assert result["generation"] == 2
-        assert calls == [("resume", {
+        assert transport.reached == [("resume", {
             "execution_id": sid, "expect_login": ID_A, "expect_generation": 1,
+            "live_replacement": True, "attested_peer": None,
         })]
-        messages = store.read("SELECT * FROM messages")
-        assert len(messages) == 1
-        assert messages[0]["body"] == oc_login_watch.LOGIN_RECOVERY_TEXT
-        assert messages[0]["sender"] == "job:oc-login-watch"
-        assert messages[0]["to"] == sid and messages[0]["delivery"] == "steer"
+        assert store.read("SELECT * FROM messages") == []
 
 
 @pytest.mark.parametrize("reader", ["login_signins", "login_selection", "active_sessions"])
@@ -534,7 +533,7 @@ def test_room_read_failure_is_loud(tmp_path, monkeypatch, reader):
             oc_login_watch.run_once(
                 store=store, now=NOW, registry_file=reg, config_path=cfg,
                 auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
-                bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B),
+                bound_reader=lambda d, *, login_expires_at: _bound_401() if d is None else _bound_ok(SCOPE_B),
                 mail_sender=lambda **kwargs: {"ok": True},
                 resume_caller=lambda **kwargs: {"generation": 2},
             )

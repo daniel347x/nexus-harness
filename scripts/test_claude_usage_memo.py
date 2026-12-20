@@ -40,9 +40,9 @@ def network(tmp_path, monkeypatch):
 def test_second_read_within_60s_reuses_the_bound_answer(tmp_path, network):
     calls, _state, clock = network
     folder = _folder(tmp_path, "work", "tok-A")
-    first = accounts.read_bound_usage_and_profile(folder)
+    first = accounts.read_bound_usage_and_profile(folder, login_expires_at=None)
     clock["now"] += 30
-    second = accounts.read_bound_usage_and_profile(folder)
+    second = accounts.read_bound_usage_and_profile(folder, login_expires_at=None)
     assert len(calls) == 2  # one profile + one usage, for both reads
     assert first["usage_ok"] and second["usage_ok"]
     assert first["memo_age_seconds"] == 0.0 and second["memo_age_seconds"] == 30.0
@@ -52,16 +52,16 @@ def test_second_read_within_60s_reuses_the_bound_answer(tmp_path, network):
 def test_read_after_60s_goes_live_again(tmp_path, network):
     calls, _state, clock = network
     folder = _folder(tmp_path, "work", "tok-A")
-    accounts.read_bound_usage_and_profile(folder)
+    accounts.read_bound_usage_and_profile(folder, login_expires_at=None)
     clock["now"] += 61
-    again = accounts.read_bound_usage_and_profile(folder)
+    again = accounts.read_bound_usage_and_profile(folder, login_expires_at=None)
     assert len(calls) == 4 and again["memo_age_seconds"] == 0.0
 
 
 def test_a_different_token_never_reuses_another_tokens_answer(tmp_path, network):
     calls, _state, _clock = network
-    accounts.read_bound_usage_and_profile(_folder(tmp_path, "work", "tok-A"))
-    accounts.read_bound_usage_and_profile(_folder(tmp_path, "third", "tok-B"))
+    accounts.read_bound_usage_and_profile(_folder(tmp_path, "work", "tok-A"), login_expires_at=None)
+    accounts.read_bound_usage_and_profile(_folder(tmp_path, "third", "tok-B"), login_expires_at=None)
     assert len(calls) == 4
 
 
@@ -69,9 +69,9 @@ def test_a_429_is_remembered_for_its_minute_too(tmp_path, network):
     calls, state, clock = network
     state["usage_status"] = 429
     folder = _folder(tmp_path, "work", "tok-A")
-    first = accounts.read_bound_usage_and_profile(folder)
+    first = accounts.read_bound_usage_and_profile(folder, login_expires_at=None)
     clock["now"] += 10
-    second = accounts.read_bound_usage_and_profile(folder)
+    second = accounts.read_bound_usage_and_profile(folder, login_expires_at=None)
     assert first["usage_error"] == "usage HTTP 429" and second["usage_error"] == "usage HTTP 429"
     assert len(calls) == 2
 
@@ -85,7 +85,7 @@ def test_an_injected_fetch_reads_live_and_writes_no_memo(tmp_path, monkeypatch):
         return 200, ({"account": {"email": "dan@example.com"}} if url == accounts.CLAUDE_PROFILE_URL else {})
 
     folder = _folder(tmp_path, "work", "tok-A")
-    accounts.read_bound_usage_and_profile(folder, fetch=fetch)
-    accounts.read_bound_usage_and_profile(folder, fetch=fetch)
+    accounts.read_bound_usage_and_profile(folder, login_expires_at=None, fetch=fetch)
+    accounts.read_bound_usage_and_profile(folder, login_expires_at=None, fetch=fetch)
     assert len(seen) == 4
     assert not (tmp_path / "home" / ".local/state/opencode-companion/claude-usage-memo").exists()

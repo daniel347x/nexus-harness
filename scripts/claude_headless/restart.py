@@ -444,6 +444,7 @@ def _verify_account_target(
     try:
         target = _accounts.resolve_account(
             account_target,
+            accept_lapsed=True,
             registry_file=registry_file,
             auth_reader=auth_reader,
             profile_reader=profile_reader,
@@ -467,7 +468,7 @@ def _verify_account_target(
 #   id=opc@run_restart,
 #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=Sole Claude host lifecycle driver under restart.lock for start, warm, account and compact: preserves account-transition.lock, Room selection CAS and the selection answer at old_stopped. Install and daemon-reload the template before stopping; old stop stays verified pidfd SIGTERM of the main, kernel exit and I-9 gone. Start sudo -n systemctl start oc-claude-host@<held operation_id>.service (--operation-id %i), no production host Popen, ready pipe, phase lookup or escape. After notify capture MainPID and record_successor_witness before completion. Definitive spawn_failed or ready_pipe_eof uses record_error and main's one existing plain-start recovery; unknown start does not.,
+#   comment=Sole Claude host lifecycle driver under restart.lock for start, warm, account and compact: preserves account-transition.lock, Room selection CAS and the selection answer at old_stopped. Install and daemon-reload the template before stopping; old stop stays verified pidfd SIGTERM of the main, kernel exit and I-9 gone. Start sudo -n systemctl start oc-claude-host@<held operation_id>.service (--operation-id %i), no production host Popen, ready pipe, phase lookup or escape. After notify capture MainPID and record_successor_witness before completion. Definitive spawn_failed or ready_pipe_eof uses record_error and main's one existing plain-start recovery; unknown start does not. Account selection explicitly accepts lapsed access at verification and commit, and carries access only on the returned receipt, not the stored selection outcome.,
 # ]
 def run_restart(
     kind: str,
@@ -497,7 +498,7 @@ def run_restart(
     notice_fn: Callable[[str], None] | None = None,
     phase_hook: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute one ``start``, ``warm``, ``account``, or ``compact`` lifecycle operation under ``restart.lock``."""
+    """Execute one lifecycle act under restart.lock; account acts accept lapse and return access without storing it."""
     if kind not in ("start", "warm", "account", "compact"):
         raise ValueError(f"unsupported lifecycle kind: {kind!r}")
     if warm_after_compact and kind != "compact":
@@ -688,6 +689,7 @@ def run_restart(
                     commit_result = _accounts.commit_selection(
                         resolved_target,
                         expected_version,
+                        accept_lapsed=True,
                         store=eng_store,
                         registry_file=registry_file,
                         auth_reader=auth_reader,
@@ -861,13 +863,16 @@ def run_restart(
             row = restart_record.set_phase(store, op_id, "completed", now=clock())
             if phase_hook is not None:
                 phase_hook("completed")
-            return restart_record.envelope(
+            result = restart_record.envelope(
                 row,
                 drained_streams=restart_record.get_drained_streams(store, op_id),
                 ready_record=ready_payload,
                 compaction=compaction_info,
                 namespace=namespace,
             )
+            if kind == "account":
+                result["access"] = commit_result["access"]
+            return result
     finally:
         try:
             if owns_engine_store and eng_store is not None:

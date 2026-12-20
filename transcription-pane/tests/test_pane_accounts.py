@@ -164,7 +164,7 @@ def test_use_calls_unit_threes_commit_selection_directly_and_lazily(monkeypatch)
     calls = []
     store = FakeStore()
     monkeypatch.setattr(claude_accounts, 'resolve_account',
-                        lambda label: {'label': label, 'config_dir': '/f', 'identity': 'id'})
+                        lambda label, *, accept_lapsed: {'label': label, 'config_dir': '/f', 'identity': 'id'})
     monkeypatch.setattr(claude_accounts, 'selected_account',
                         lambda: {'label': 'other', 'config_dir': '/o', 'identity': 'oid', 'epoch': 1})
     monkeypatch.setattr(claude_accounts.Store, 'open', lambda: store)
@@ -173,15 +173,72 @@ def test_use_calls_unit_threes_commit_selection_directly_and_lazily(monkeypatch)
                         or {**target, 'epoch': 2})
     answer = claude_accounts.AccountSwitch().use('work')
     assert calls == [({'label': 'work', 'config_dir': '/f', 'identity': 'id'}, 1,
-                      {'store': store})]
+                      {'store': store, 'accept_lapsed': True})]
     assert store.closed is True
     assert answer['selected']['epoch'] == 2 and answer['changed'] is True
+
+
+@pytest.mark.parametrize("access", ["lapsed", "grant_expired"])
+def test_rev4_c29_app_default_uses_real_selection_owner(tmp_path, monkeypatch, access):
+    import json
+    from pathlib import Path
+    from claude_headless import accounts as core
+    from engine.login import schema
+    from engine.store import Store as CoreStore
+    from engine.room import Room as CoreRoom
+
+    folder = tmp_path / "login"
+    folder.mkdir()
+    (folder / ".credentials.json").write_text(json.dumps({
+        "claudeAiOauth": {"accessToken": "idle", "expiresAt": 1},
+    }))
+    email = "app@example.invalid"
+    reg = tmp_path / "registry.json"
+    reg.write_text(json.dumps({
+        "emails": {"idle": email}, "scopes": {"idle": "acct/org"},
+        "folders": {"idle": str(folder)}, "directories": [str(folder)],
+    }))
+    db = tmp_path / "engine.sqlite3"
+    with CoreStore.open(db, create=True) as store:
+        schema.ensure(store)
+    original_open = CoreStore.open
+    def open_store():
+        return original_open(db)
+    monkeypatch.setattr(claude_accounts.Store, "open", open_store)
+    original_resolve = core.resolve_account
+    original_commit = core.commit_selection
+    def read_auth(d):
+        return {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                "subscriptionType": "max", "email": email,
+                "loginExpiresAt": "2030-01-01T00:00:00Z" if access == "lapsed" else "2020-01-01T00:00:00Z"}
+    def profile(d, **kwargs):
+        return core.read_provider_profile(d, fetch=lambda *a: pytest.fail("A lapsed token was sent."), **kwargs)
+    def resolve(label, **kwargs):
+        return original_resolve(label, registry_file=reg, auth_reader=read_auth, profile_reader=profile, **kwargs)
+    def commit(target, version, **kwargs):
+        return original_commit(target, version, registry_file=reg, auth_reader=read_auth, profile_reader=profile, **kwargs)
+    def selected():
+        with original_open(db) as store:
+            return CoreRoom.over(store).login_selection()["data"]
+    monkeypatch.setattr(claude_accounts, "resolve_account", resolve)
+    monkeypatch.setattr(claude_accounts, "selected_account", selected)
+    monkeypatch.setattr(core, "commit_selection", commit)
+    if access == "lapsed":
+        answer = claude_accounts._commit_default("idle")
+        assert answer["account"]["access"] == "lapsed"
+        assert answer["account"]["scope"] == "acct/org"
+        assert selected()["label"] == "idle"
+    else:
+        with pytest.raises(claude_accounts.AccountError) as exc:
+            claude_accounts.AccountSwitch().use("idle")
+        assert exc.value.code == 409
+        assert "login_grant_expired" in str(exc.value)
 
 
 def test_selecting_the_already_selected_account_writes_nothing(monkeypatch):
     import claude_headless.accounts as core
     monkeypatch.setattr(claude_accounts, 'resolve_account',
-                        lambda label: {'label': label, 'config_dir': None, 'identity': 'id'})
+                        lambda label, *, accept_lapsed: {'label': label, 'config_dir': None, 'identity': 'id'})
     monkeypatch.setattr(claude_accounts, 'selected_account',
                         lambda: {'label': 'work', 'config_dir': None, 'identity': 'id', 'epoch': 5})
     monkeypatch.setattr(core, 'commit_selection', lambda *a, **k: pytest.fail('the selector is already this account'))

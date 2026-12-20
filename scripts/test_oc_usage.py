@@ -136,7 +136,9 @@ def _store_with_selection(reg_path: Path, label: str, folder: Path, email: str, 
         store=store,
         registry_file=reg_path,
         auth_reader=lambda cfg: claude_accounts.auth_status(cfg, runner=runner),
-        profile_reader=lambda cfg: claude_accounts.read_provider_profile(cfg, fetch=fetch),
+        profile_reader=lambda cfg, *, login_expires_at: claude_accounts.read_provider_profile(
+            cfg, login_expires_at=login_expires_at, fetch=fetch,
+        ),
         now=NOW,
     )
     return store

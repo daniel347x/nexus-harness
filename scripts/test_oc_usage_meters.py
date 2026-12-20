@@ -446,7 +446,9 @@ def test_f1_claude_bound_profile_usage_and_room_login_selection(tmp_path):
         store=store,
         registry_file=reg_path,
         auth_reader=lambda cfg: claude_accounts.auth_status(cfg, runner=runner),
-        profile_reader=lambda cfg: claude_accounts.read_provider_profile(cfg, fetch=fetch_ok),
+        profile_reader=lambda cfg, *, login_expires_at: claude_accounts.read_provider_profile(
+            cfg, login_expires_at=login_expires_at, fetch=fetch_ok,
+        ),
         now=NOW,
     )
     seen.clear()

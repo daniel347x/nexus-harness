@@ -101,7 +101,7 @@ def _h6_auth_reader(_config_dir: str | None) -> dict[str, Any]:
     }
 
 
-def _h6_bound_usage_reader(_config_dir: str | None) -> dict[str, Any]:
+def _h6_bound_usage_reader(_config_dir: str | None, *, login_expires_at) -> dict[str, Any]:
     return {
         "ok": True,
         "auth_refused": False,
@@ -1904,6 +1904,58 @@ class _RecordingProcess:
 
     def terminate(self) -> None:
         self.terminated.append(True)
+
+
+@pytest.mark.parametrize("same_file", [True, False])
+def test_rev4_c49_generation_two_hook_compares_transcript_files(tmp_path, same_file):
+    eng = _open_full_engine(tmp_path, name="engine-file-identity.sqlite3")
+    h, sess, enqueued = _make_session_for_delete_guard(tmp_path, eng=eng)
+    proc = _RecordingProcess()
+    sess.process = proc
+    shared = tmp_path / "C/projects/slug"
+    shared.mkdir(parents=True)
+    (shared / f"{sess.sid}.jsonl").touch()
+    for label in ("A", "B"):
+        folder = tmp_path / label
+        folder.mkdir()
+        if label == "B" and not same_file:
+            (folder / "projects/slug").mkdir(parents=True)
+            (folder / f"projects/slug/{sess.sid}.jsonl").touch()
+        else:
+            (folder / "projects").symlink_to(shared.parent, target_is_directory=True)
+    first = str(tmp_path / f"A/projects/slug/{sess.sid}.jsonl")
+    second = str(tmp_path / f"B/projects/slug/{sess.sid}.jsonl")
+    def event(path, request_id):
+        return {"type": "control_request", "request_id": request_id, "request": {
+            "subtype": "hook_callback", "callback_id": "transcript-path-guard",
+            "input": {"hook_event_name": "UserPromptSubmit", "session_id": sess.sid,
+                      "transcript_path": path, "cwd": str(tmp_path)},
+        }}
+    try:
+        sess._handle_hook_callback(event(first, "first"))
+        with eng.write("state") as tx:
+            tx.execute("UPDATE sessions SET generation = 2 WHERE id = ?", (sess.execution_id,))
+        sess.generation = 2
+        sess._handle_hook_callback(event(second, "second"))
+        result = enqueued[-1]["frame"]["response"]["response"]
+        assert Room.over(eng).session(sess.execution_id)["data"]["transcript_path"] == first
+        if same_file:
+            assert result == {} and proc.terminated == []
+        else:
+            assert result["decision"] == "block" and "conflicting transcript_path" in result["reason"]
+            assert proc.terminated == [True]
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_rev4_c50_neon_hook_keeps_same_string_and_conflict_contract(tmp_path, monkeypatch, caplog):
+    from test_u3_neon_delete_guard_hook import (
+        test_neon_hook_transcript_path_validation_child_subagent_stale_adopted_and_conflict,
+    )
+    test_neon_hook_transcript_path_validation_child_subagent_stale_adopted_and_conflict(
+        tmp_path, monkeypatch, caplog,
+    )
 
 
 def test_claude_hook_response_and_callback_user_prompt_submit_matrix(tmp_path: Path) -> None:

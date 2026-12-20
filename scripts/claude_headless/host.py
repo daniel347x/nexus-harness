@@ -1084,7 +1084,7 @@ class NativeSession:
     #   id=opc-claude-host-sessions@NativeSession._handle_hook_callback,
     #   slice_labels=opc-claude-host-sessions,opc-delete-guard,
     #   kind=ast,
-    #   comment=Handle Claude hook_callback control_requests for registered UserPromptSubmit and PreToolUse hooks: records sessions.transcript_path via record_transcript_path (blocking with event-aware hook_response and terminating on session_id or path conflict) and runs root-search plus delete-guard checks on PreToolUse.,
+    #   comment=Handle Claude hook_callback control_requests for registered UserPromptSubmit and PreToolUse hooks: records sessions.transcript_path via record_transcript_path (blocking with event-aware hook_response and terminating on a session_id mismatch or when the writer refuses a different or unreadable transcript file; a same-file spelling from a cross-login resume is accepted) and runs root-search plus delete-guard checks on PreToolUse.,
     # ]
     def _handle_hook_callback(self, event: Mapping[str, Any]) -> None:
         request = event.get("request") if isinstance(event.get("request"), Mapping) else {}
@@ -3127,7 +3127,7 @@ class Host:
     #   id=claude-headless@Host.use_account,
     #   slice_labels=opc-host-core,opc-claude-seats,
     #   kind=ast,
-    #   comment=Commit Claude login_selection inside account-transition.lock shared side via accounts.commit_selection (Store.write('login')), admitting strictly role:primary, role:allocator, or SO_PEERPIDFD-attested job:oc-login-watch (required_act='use_account').,
+    #   comment=Commit Claude login_selection inside account-transition.lock shared side via accounts.commit_selection (Store.write('login')), explicitly accepting lapsed access with enrolled scope at resolve and commit and returning access; grant_expired stays a coded SendBusy refusal. Admits strictly role:primary, role:allocator, or SO_PEERPIDFD-attested job:oc-login-watch (required_act='use_account').,
     # ]
     def use_account(
         self,
@@ -3142,7 +3142,7 @@ class Host:
         profile_reader: Callable[[str | None], dict[str, Any]] | None = None,
         ownership_config_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
-        """Select an enrolled Claude login for new work under shared account-transition.lock (§3.8)."""
+        """Select an enrolled login under the shared transition lock, opting into lapse and carrying access truthfully."""
         from engine.login import schema as login_schema
         from engine.room import Room
         from . import accounts
@@ -3154,12 +3154,20 @@ class Host:
             ownership_config_path=ownership_config_path,
         )
         with accounts.transition_lock(root=self.root, shared=True):
-            target = accounts.resolve_account(
-                label,
-                registry_file=registry_file,
-                auth_reader=auth_reader,
-                profile_reader=profile_reader,
-            )
+            try:
+                target = accounts.resolve_account(
+                    label,
+                    accept_lapsed=True,
+                    registry_file=registry_file,
+                    auth_reader=auth_reader,
+                    profile_reader=profile_reader,
+                )
+            except ValueError as exc:
+                from .errors import ACCESS_LAPSED, LOGIN_GRANT_EXPIRED, error_code
+                code = error_code(exc)
+                if code in (ACCESS_LAPSED, LOGIN_GRANT_EXPIRED):
+                    raise SendBusy(code, str(exc)) from None
+                raise
             if not accounts.is_default_config_dir(target["config_dir"]):
                 accounts.prepare_shared_directory(target["config_dir"], mirror_preferences=False)
             login_schema.ensure(self.engine_store)
@@ -3175,6 +3183,7 @@ class Host:
                 return accounts.commit_selection(
                     target,
                     eff_expected,
+                    accept_lapsed=True,
                     store=self.engine_store,
                     registry_file=registry_file,
                     auth_reader=auth_reader,

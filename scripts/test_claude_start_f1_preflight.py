@@ -133,6 +133,59 @@ def _open_full_engine(tmp_path: Path, name: str = "engine.sqlite3", *, with_logi
     return store
 
 
+@pytest.mark.parametrize("role, act, held", [
+    ("worker", None, False), ("manager", None, False), ("manager_fork", None, False),
+    ("worker", "note_writer", False), ("manager_sub", None, False), ("worker", None, True),
+])
+def test_rev4_c24_real_filler_admits_lapsed_for_every_policy(tmp_path, monkeypatch, role, act, held):
+    from test_engine_login_f1 import _base_core_row
+    from engine.state import start_write_modules
+
+    cfg = _write_oc_config(tmp_path)
+    folder = tmp_path / "idle"
+    _write_credentials(folder, TOKEN_A)
+    (folder / ".credentials.json").write_text(json.dumps({
+        "claudeAiOauth": {"accessToken": TOKEN_A, "expiresAt": 1},
+    }))
+    grant = {"value": "2030-01-01T00:00:00Z"}
+    def read_auth(d):
+        return {**_auth_ok(EMAIL_A, ACCT_A), "loginExpiresAt": grant["value"]}
+    def fetch(*_):
+        return 401, None
+    def read_bound(d, **kwargs):
+        return accounts.read_bound_usage_and_profile(d, fetch=fetch, **kwargs)
+    with _open_full_engine(tmp_path) as store:
+        pre, _, _, _ = accounts._read_login_preflight_candidate(
+            label="idle", config_dir=str(folder), identity=ID_A, scope=SCOPE_A, role=role,
+            read_auth=read_auth, read_bound=read_bound, config_path=cfg, app_act=act,
+        )
+        pre["access"] = "grant_expired"  # The contradictory top-level field is not authoritative.
+        result = accounts.evaluate_admission_result(
+            pre, seven_day_limit=.97, role=role, app_act=act, held_row=held,
+        )
+        assert result["code"] == "ok_with_warning" and result["admitted"] is True
+        assert result["subscription_room"] is None and result["extra_usage_room"] is None
+        with store.write(start_write_modules()) as tx:
+            if role == "manager_fork":
+                from test_engine_login_f1 import _ok_preflight
+                state_sessions.start(tx, core_row=_base_core_row("cc-parent", role="manager"), preflight=_ok_preflight(cfg))
+                tx.execute("UPDATE sessions SET context_tokens = 100, context_window = 1000 WHERE id = 'cc-parent'")
+            state_sessions.start(
+                tx, core_row=_base_core_row("cc-lapsed", role=role, parent="cc-parent" if role == "manager_fork" else None),
+                start_args={"row": "RESEARCH.explain"} if held else {"app_act": act} if act else {},
+                preflight=pre,
+            )
+        bad = {**pre, "engine_auth": read_auth(None) | {"email": EMAIL_B}}
+        assert accounts.evaluate_admission_result(bad, seven_day_limit=.97)["code"] == "account_unknown_or_mismatch"
+        grant["value"] = "2020-01-01T00:00:00Z"
+        expired, _, _, _ = accounts._read_login_preflight_candidate(
+            label="idle", config_dir=str(folder), identity=ID_A, scope=SCOPE_A, role=role,
+            read_auth=read_auth, read_bound=read_bound, config_path=cfg,
+        )
+        assert accounts.evaluate_admission_result(expired, seven_day_limit=.97)["code"] == "login_grant_expired"
+        assert "login_grant_expired" in oc_seat._WALK_ADMISSION_REFUSAL_CODES
+
+
 def _seed_selection(
     store: EngineStore,
     *,
