@@ -123,6 +123,92 @@ def _make_store(tmp_path: Path) -> Store:
     return store
 
 
+@pytest.mark.parametrize("site", [1, 2])
+@pytest.mark.parametrize("access", ["current", "lapsed", "grant_expired"])
+def test_rev4_c40_c41_c42_enroll_reads_own_grant_and_is_strict(tmp_path, monkeypatch, site, access):
+    from test_f1_login_watch_recovery import NOW, FUTURE, PAST
+
+    home = tmp_path / "home"
+    default = home / ".claude"
+    default.mkdir(parents=True)
+    reg = tmp_path / "registry.json"
+    reg.write_text('{"emails": {}, "scopes": {}, "folders": {}, "directories": []}\n')
+    before = hashlib.sha256(reg.read_bytes()).hexdigest()
+    grant = PAST if access == "grant_expired" else FUTURE
+    seen, requests, logins = [], [], []
+    monkeypatch.setattr(accounts.time, "time", lambda: NOW)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    destination = default if site == 1 else home / ".claude-new"
+
+    def write_record():
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {"accessToken": "enroll-token", "expiresAt": (NOW + (100 if access == "current" else -1)) * 1000},
+        }))
+
+    if site == 1:
+        write_record()
+
+    def read_auth(directory):
+        if directory is None and site == 2:
+            return _ok_auth(EMAIL_B, expires="2031-01-01T00:00:00Z")
+        return _ok_auth(EMAIL_A, expires=grant)
+
+    def fetch(url, headers):
+        requests.append(url)
+        return 200, {"account": {"uuid": "acct-aaaa-1111", "email": EMAIL_A},
+                     "organization": {"uuid": "org-aaaa-9999"}}
+
+    def profile(directory, *, login_expires_at):
+        seen.append((directory, login_expires_at))
+        return accounts.read_provider_profile(directory, login_expires_at=login_expires_at, fetch=fetch)
+
+    def login(argv, *, env):
+        logins.append(argv)
+        assert env["CLAUDE_CONFIG_DIR"] == str(destination)
+        write_record()
+        return 0
+
+    kwargs = dict(registry_file=reg, home=home, auth_reader=read_auth, profile_reader=profile, login_runner=login)
+    if access == "current":
+        result = accounts.enroll("new", EMAIL_A, **kwargs)
+        assert result["scope"] == SCOPE_A
+        recorded = accounts.read_registry(reg)
+        assert recorded["scopes"]["new"] == SCOPE_A
+        assert recorded["folders"]["new"] == ("default" if site == 1 else str(destination))
+        assert len(requests) == 1
+    else:
+        code = "access_lapsed" if access == "lapsed" else "login_grant_expired"
+        with pytest.raises(ValueError, match=code) as exc:
+            accounts.enroll("new", EMAIL_A, **kwargs)
+        if site == 2:
+            assert "registry unchanged" in str(exc.value)
+        assert hashlib.sha256(reg.read_bytes()).hexdigest() == before
+        assert requests == []
+    assert seen == [(None if site == 1 else str(destination), grant)]
+    assert len(logins) == (site == 2)
+
+
+def test_rev4_c44_login_flow_passes_actual_grant_and_refuses_lapsed(tmp_path, monkeypatch):
+    from test_f1_login_watch_recovery import FUTURE
+
+    reg = _write_registry(tmp_path)
+    seen = []
+    with _make_store(tmp_path) as store:
+        def profile(directory, *, login_expires_at):
+            seen.append((directory, login_expires_at))
+            return {"ok": False, "access": "lapsed", "error": "access_lapsed: owner refreshes on next use"}
+        with pytest.raises(ValueError, match="access_lapsed"):
+            login_flow.renew_login(
+                "personal", lambda _: "code#state", store=store, registry_file=reg,
+                flow_runner=lambda argv, env, cb: cb("https://example.invalid/oauth"),
+                auth_reader=lambda d: _ok_auth(EMAIL_A, expires=FUTURE), profile_reader=profile,
+            )
+        assert seen == [(None, FUTURE)]
+        assert Room(store).login_selection()["data"] is None
+        assert Room(store).login_signins()["items"] == []
+
+
 def _base_core_row(sid: str, *, engine: str = "claude", role: str = "worker", parent: str | None = None, seat: str | None = None) -> dict:
     return {
         "id": sid,
