@@ -296,6 +296,12 @@ def validate_engine_auth(status: Mapping[str, Any], *, expected_identity: str | 
     return True, ident, None
 
 
+# @beacon[
+#   id=opc@read_stored_token,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The stored-credential read: loads one login folder's .credentials.json claudeAiOauth.accessToken (default folder ~/.claude) into memory without renewing, copying or logging it, raising when the file or token is missing. read_bound_usage_and_profile calls it for its memo key and again inside the live pair read; read_provider_profile calls it when no token is passed.,
+# ]
 def read_stored_token(config_dir: str | None) -> str:
     """Read a folder's stored OAuth accessToken ONCE into memory without renewing, copying, or logging it."""
     path = credentials_path({"config_dir": config_dir})
@@ -339,6 +345,12 @@ def _oauth_headers(token: str) -> dict[str, str]:
     }
 
 
+# @beacon[
+#   id=opc@read_provider_profile,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=One unmemoized GET /api/oauth/profile with a passed token or the folder's stored token: only HTTP 401/403 is auth_refused (an unreadable credential, fetch error or other status is a plain failure), and success parses the account/organization scope and email identity. resolve_account and commit_selection call it directly; the live bound pair read passes its own token.,
+# ]
 def read_provider_profile(
     config_dir: str | None,
     *,
@@ -426,7 +438,7 @@ def _bound_read_memo_put(path: Path, result: Mapping[str, Any], read_at: float) 
 #   id=opc@read_bound_usage_and_profile,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The one live Claude quota read: a login folder's stored OAuth token read ONCE into memory and the exact same bytes sent to GET /api/oauth/profile and GET /api/oauth/usage (Design §3.7 item 2), no renewal or token retention. Every caller (oc.sh usage and so the App and the sampler, the usage-db build, the login watch, the start/fork preflight) shares one 60 s memo of that bound answer per exact token, stamped memo_age_seconds, held under a lock so concurrent callers wait and reuse it; a 429 or other failure is memoized too, so Anthropic sees at most one read per login per minute (C7 fix-forward: per-caller live reads drew HTTP 429). An injected fetch or swapped network reader (tests) reads live, unmemoized.,
+#   comment=The one shared Claude quota read (Design §3.7 item 2): on the real network path the folder's stored OAuth token, read by read_stored_token, keys one 60 s memo per exact token held under a lock, so concurrent callers wait and reuse the remembered answer stamped memo_age_seconds; a memo miss runs the live pair read, which re-reads the stored token and sends those same bytes to GET /api/oauth/profile and then GET /api/oauth/usage, with no renewal or token retention. Every caller (oc.sh usage and so the App and the sampler, the usage-db build, the login watch, the start/fork preflight) shares the memo; a 429 or other failure is memoized too, so Anthropic sees at most one pair read per login per minute instead of the per-caller reads that drew HTTP 429. An unreadable credential, an injected fetch or a swapped network reader (tests) reads live, unmemoized.,
 # ]
 def read_bound_usage_and_profile(
     config_dir: str | None,

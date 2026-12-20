@@ -3736,6 +3736,12 @@ class Handler(BaseHTTPRequestHandler):
                 id=sid, callRef=args["callRef"], fileEpoch=args["fileEpoch"]))
         raise ReaderError(404, "not_found", "OpenCode route not found")
 
+    # @beacon[
+    #   id=opc-pane@Handler._usage_route,
+    #   slice_labels=opc-pane,opc-app-surface,opc-host-callers,
+    #   kind=ast,
+    #   comment=GET /api/usage: runs one published oc.sh usage --json child per request (adding --account for a named account; a bare label means Claude) and returns its JSON as 200; a failed exit surfaces as the generic 503 request_failed. No server cache, and the browser refresh and renew flags are not forwarded. The desktop quota bar, phone usage reader and account-switch quota all expect a schemaVersion 1 usage envelope that this raw CLI answer does not supply.,
+    # ]
     def _usage_route(self, query):
         if self.command != "GET":
             raise ReaderError(405, "method", "usage is read-only")
