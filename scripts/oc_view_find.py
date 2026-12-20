@@ -877,11 +877,12 @@ def parse_answer(text) -> tuple[list[tuple[str, str]], str | None]:
 #   id=oc-view-find@start_find,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Build the Room/History find index once and execute the finder seat strictly through oc_view_research.run_stage_seat with isolated attempt folders.,
+#   comment=Build the Room/History find index once and execute one finder attempt through the shared selected-stage owner; read actual returned session provenance through the existing Room row reader and keep selected model/effort separately labelled as requested.,
 # ]
 async def start_find(run, *, refresh=False, room: Any = None, state_dir: Path | None = None) -> dict:
     """Build index from Room/History and execute the finder seat via run_stage_seat."""
     from oc_view import Workflowy
+    from oc_view_answer import _read_session_row
     import oc_view_research as research
     from oc_view_run import result_parent
 
@@ -919,6 +920,10 @@ async def start_find(run, *, refresh=False, room: Any = None, state_dir: Path | 
                 rows = (changes.get("seats") or run.get("seats") or {}).get("finder") or []
                 if rows:
                     row = rows[-1]
+                    observed = (
+                        await asyncio.to_thread(_read_session_row, row["session"], room=room)
+                        if row["session"] else None
+                    )
                     changes.update(
                         sessionId=row["session"],
                         socket=row["socket"],
@@ -927,7 +932,7 @@ async def start_find(run, *, refresh=False, room: Any = None, state_dir: Path | 
                             **research.investigator_of({
                                 **row,
                                 "requested": rows[0]["agent"],
-                            }),
+                            }, session=observed),
                             "end": row["end"],
                             "reasons": row["reasons"],
                         },

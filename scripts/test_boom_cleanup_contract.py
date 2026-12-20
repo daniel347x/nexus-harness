@@ -970,6 +970,8 @@ def test_selected_stage_reaches_dispatch_once(tmp_path, monkeypatch):
         assert row["requested_model"] == launch["model"] and row["effort"] == "high"
         assert row["requested_ladder"] == launch["ladder"] and row["requested_rung"] == launch["rung"]
         assert row["excluded_families"] == ["rule:no_chinese"] and row["close_on_done"] is True
+        provenance = research.investigator_of({**launch, "session": sid}, session=row)
+        assert provenance["model"] is None and provenance["requestedModel"] == launch["model"]
         messages = store.read("SELECT id FROM messages WHERE key = ?", ("boom:selected:finder:1",))
         assert len(messages) == 1
         assert room.message(messages[0]["id"])["data"]["body"] == "Quick worker for socket [ap:SOCK81]\n" + attachment
@@ -1313,6 +1315,9 @@ def test_selected_stage_reaches_host_core_once(tmp_path, monkeypatch, engine):
         assert rpc["requested_ladder"] == selected["ladder"] and rpc["requested_rung"] == selected["rung"]
         actual = room.session(sid, live=False)["data"]
         assert actual["engine"] == engine and actual["started_by_job"] == "job:oc-boom"
+        provenance = research.investigator_of({**selected, "session": sid}, session=actual)
+        assert provenance["model"] == actual["model"] and provenance["effort"] == actual["effort"]
+        assert provenance["requestedModel"] == selected["model"]
         assert actual["requested_model"] == prepared["requested_model"] and actual["effort"] == effort
         assert actual["context_target"] == 0.5 and actual["row"] == "MGR_TOOL.boom"
         first = store.read("SELECT body FROM messages WHERE key=?", (f"boom:selected:{engine}:1",))
