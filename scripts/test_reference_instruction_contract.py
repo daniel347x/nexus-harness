@@ -8,6 +8,20 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "docs" / "REFERENCE.md"
 
 
+def test_history_guide_distinguishes_capture_exit_state_from_complete_coverage():
+    text = " ".join((ROOT / "docs" / "session-history.md").read_text(encoding="utf-8").split())
+    capture = text.split("The 15-minute `oc-history-capture.timer`", 1)[1].split(
+        "### Read the recorded capture gaps", 1
+    )[0]
+    assert "not a capture-completion deadline" in capture
+    for required in (
+        "`failed`", "`unresolved`", "`incomplete`", "`deferred`",
+        "`neon_without_transcript_path`", "exit 0", "not complete source coverage",
+        "`history status`", "stored receipts", "fifteen-minute coverage remains required",
+    ):
+        assert required in capture
+
+
 def test_uncaptured_source_describes_recorded_gaps_not_a_native_backup_census():
     import ast
 

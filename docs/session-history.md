@@ -52,6 +52,18 @@ Use the exact key the command prints. A session's engine comes from its recorded
 
 The 15-minute `oc-history-capture.timer` and daily `oc-history-sweep.timer` run independently of the App. Capture keeps changed conversation content; sweep runs the owned capture/export/purge work. Each watched run has its own systemd deadline and stop report. The combined installer (`scripts/history_capture_units.py`) handles capture, sweep, daily archive and census timer pairs, validating their declared managers and paths against `config/field_ownership.toml` via `oc_tripwire.check_timer_registry_for_enable`. Installation and enabling are the authorized operator's act, not a side effect of reading History.
 
+The declared capture schedule is not a capture-completion deadline or evidence
+that a timer is installed, enabled or successful. Complete fifteen-minute
+coverage remains required. Capture takes the shared History lock without
+waiting; an occupied lock can stop that attempt. For a returned capture report,
+state and exit code use `failed` and `unresolved`. Inspect `incomplete`,
+`deferred` and `neon_without_transcript_path` separately: they can be nonempty
+with state `ok` and exit 0, which is not complete source coverage. Source errors
+remain reported failures rather than empty conversations. Complete capture and
+failure diagnosis remain requirements, not guarantees supplied by a schedule.
+`history status` reads stored receipts and capture-timer status, not a new
+native-content scan; its archive-presence label is not a coverage certificate.
+
 ### Read the recorded capture gaps
 
 `oc.sh uncaptured --backend all` compares the usage ledger with reduced History.
