@@ -252,7 +252,7 @@ def _close_if_owned(store: Store, owned: bool) -> None:
 #   id=oc-launch@_close_unseated_session,
 #   slice_labels=opc-seat-lifecycle,opc-claude-seats,
 #   kind=ast,
-#   comment=Close a refused Conductor through the composed X6 transaction when its sessions row committed (row_committed=True), read its generation, wait for passing messages, and delegate engine stop to oc_seat; skips DB close only when an uncommitted OpenCode birth/seeded/resume tx rolled back (row_committed=False) while still stopping the live engine and surfacing any close or stop failure.,
+#   comment=Close a refused Conductor through the composed X6 transaction when its sessions row committed (row_committed=True: always on Claude and Neon, whose host commits the row at the native start), read its generation, wait for passing messages, and delegate engine stop to oc_seat; skips DB close only when an uncommitted OpenCode birth/seeded/resume tx rolled back (row_committed=False) while still stopping the live engine and surfacing any close or stop failure.,
 # ]
 def _close_unseated_session(
     store: Store,
@@ -301,7 +301,7 @@ def _close_unseated_session(
 #   id=oc-launch@_start_conductor_no_input,
 #   slice_labels=opc-seat-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Create the native Conductor without input; fresh OpenCode uses the Conductor-owned CONDUCTOR_CWD also supplied to existing quick-program preflight, with no native parentID. Managed lineage, Model.Ref, birth/seating and native Claude/Neon contracts remain unchanged.,
+#   comment=Create the native Conductor without input and return (session id, host reply or None). OpenCode: oc_create_session in the Conductor-owned CONDUCTOR_CWD (also supplied to quick-program preflight) with no native parentID, writing no managed row; the caller's transaction starts and seats it. Claude and Neon: the host launch or antigravity launch call, whose host commits sessions.start in its own transaction, and that start reads the program row (lifecycle, excluded_families), so the row must already exist.,
 # ]
 def _start_conductor_no_input(
     *,
@@ -552,6 +552,12 @@ def seed_program_birth(
         raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
 
 
+# @beacon[
+#   id=oc-launch@birth_program,
+#   slice_labels=opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Program birth for oc.sh quick and oc.sh launch --birth: X11 pre-admission and a Room duplicate pre-read, then the native Conductor start (_start_conductor_no_input), then one transaction of programs.birth, the OpenCode-only sessions.start and sessions.seat case 3 with M1 birth:P:S, then the M1 delivery watch. Claude and Neon hosts commit sessions.start in their own transaction during the native start and it reads the program row this transaction writes later, so a Claude or Neon Conductor birth refuses no_program before any row is born; OpenCode births complete.,
+# ]
 def birth_program(
     *,
     program: str,
@@ -579,7 +585,12 @@ def birth_program(
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Birth `programs` + seat first Conductor (I-6 case 3, seat_number=1, first_input=M1) in ONE transaction."""
+    """Start the first Conductor natively, then birth `programs` + seat it (I-6 case 3, seat_number=1, first_input=M1) in one transaction.
+
+    The native start comes first: a Claude or Neon host commits `sessions.start` there, which reads the program
+    row this function writes only later, so those engines refuse `no_program`; OpenCode writes no row until the
+    transaction below.
+    """
     prog_id = canonical_program(program)
     if kind not in ("quick", "full"):
         raise oc_backend.SeatError(
@@ -776,6 +787,12 @@ def birth_program(
         _close_if_owned(target_store, owned)
 
 
+# @beacon[
+#   id=oc-launch@launch_seeded,
+#   slice_labels=opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Seat the first Conductor of a program whose row already exists (oc.sh launch --seeded): admits only when Room.program_kind equals the requested kind, the lifecycle is open and exclusions are recorded (X11 checked), then the native Conductor start, then one transaction of the OpenCode-only sessions.start and sessions.seat case 3 with M1 seeded:P:S, then the M1 delivery watch. Writes no programs row; Claude and Neon starts succeed here because the row is present.,
+# ]
 def launch_seeded(
     *,
     program: str,
@@ -1335,7 +1352,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=oc-launch@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 program birth (single-tx programs.birth + sessions.seat case 3), --seeded launch (strict Room.program_kind equality, writes no kind), and --resume (required --model and --variant, I-6 case 2 seating, Desk D-648 point 2 M1 delivery watch); every Conductor birth records row='CONDUCTOR' and OpenCode canonical effort=variant with zero legacy handover or swallowed failures.,
+#   comment=CLI entry point for Destination 2 program birth (birth_program: native Conductor start, then programs.birth + sessions.seat case 3 in one transaction; a Claude or Neon Conductor birth refuses no_program at the host start), --seeded launch (strict Room.program_kind equality, writes no kind), and --resume (required --model and --variant, I-6 case 2 seating, Desk D-648 point 2 M1 delivery watch); every Conductor birth records row='CONDUCTOR' and OpenCode canonical effort=variant with zero legacy handover or swallowed failures.,
 # ]
 def main(
     argv: list[str] | None = None,
