@@ -1233,3 +1233,34 @@ def test_running_verification_and_account_reference_do_not_invent_root_deadlines
     ):
         assert current in text
     assert "count/byte/deadline bounded" not in text
+
+
+def test_recent_reference_names_projected_labels_and_actual_group_boundaries():
+    text = " ".join(_section("The boom").split())
+    assert "label and seat-number fields are not forwarded" in text
+    for current in (
+        "(unlabelled)", "every collected member", "without helper or same-socket merging",
+        "only standalone Manager entries", "no parked-base exclusion",
+        "complete ownership-aware visualization remains required",
+    ):
+        assert current in text
+
+
+def test_full_reference_does_not_promise_a_parked_base_filter():
+    text = " ".join(_section("The boom").split())
+    assert "excluding parked bases" not in text
+    for current in (
+        "collected entry member not already emitted", "without parked-base filtering",
+        "intended parked-base treatment remains required", "not successful runtime proof",
+    ):
+        assert current in text
+
+
+def test_sid_reference_preserves_exact_then_unique_room_resolution():
+    text = " ".join(_section("The boom").split())
+    assert "`--sid` accepts an exact ID or a unique recorded prefix" in text
+    for current in (
+        "Room.session", "Room.session_by_prefix", "selector mismatch",
+        "not an engine inferred from SID spelling",
+    ):
+        assert current in text

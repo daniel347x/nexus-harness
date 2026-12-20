@@ -1071,8 +1071,17 @@ field. Reaching that access raises AttributeError before session rendering. An e
 request can precede the failure; complete named/recent visualization remains required.
 
 The declared lean projection uses an entry header and one line per selected session. A recent entry passes
-its collected members to `render_lean_entry`, not an active-or-two-newest-worker filter. The lean renderer
-does not fetch histories; proxy markers are separate observations. The exact proxy inventory is at
+every collected member to `render_lean_entry`, not an active-or-two-newest-worker filter.
+Its label and seat-number fields are not forwarded by the current session projection, so lean recent rows
+show `(unlabelled)` even when their separate session titles are known. Programless entries remain separate,
+without helper or same-socket merging; only standalone Manager entries are excluded before the count cap.
+There is no parked-base exclusion in this grouping. The complete ownership-aware visualization remains required,
+including intended helper/continuation grouping, parked-base treatment and visible active or unresolved work.
+Running headers use a recorded program handle, with a name when requested Room verification supplies it,
+or a short standalone session ID. Recent headers use their recorded program or session/title grouping;
+these renderers do not supply a universal registry/metadata/title-derived evidence suffix.
+Complete truthful ownership and conflict presentation remain required.
+The lean renderer does not fetch histories; proxy markers are separate observations. The exact proxy inventory is at
 `/_proxy/status?session=SID` on the configured proxy. These downstream projection rules are not successful
 runtime proof past the selector seam above.
 
@@ -1095,9 +1104,12 @@ timeout; budget, Workflowy and framing errors propagate rather than guaranteeing
 Accounts served from export archives remain readable and are labelled `(archived)`; the modal shows the live part only.
 `--workers current|all|N` changes the recent worker selection (live workers remain included).
 `--detail` restores compact conductor blocks, linked rosters and message summaries for recent/named views.
-`--full` requests `--bytes` tails for every owned session, excluding parked bases.
-`--sid` still selects exactly the requested session, children included;
-`--title` uses the same grouping, including Manager-direct native jobs. No program identities are created by viewing.
+`--full` requests a `--bytes` tail for each collected entry member not already emitted, without parked-base filtering.
+The intended parked-base treatment remains required; this downstream capability does not repair the selector mismatch.
+`--sid` accepts an exact ID or a unique recorded prefix: `Room.session` is checked first, then
+`Room.session_by_prefix` only after not found. This is recorded identity resolution, not an engine inferred from SID spelling.
+`--title` matches collected session titles and uses the same grouping, with explicit Manager rows eligible.
+These selectors also share the current mismatch above. No program identities are created by viewing.
 Named-program modal and tail flags: `--modal {navigator,human,all,tags}` chooses what the modal renders (`navigator`
 default: only the Navigator's human accounts, falling back to every human account with a notice when none exists yet;
 `human`: every `🗣️ For the human` node `#prog-human`; `all`: raw GLIMPSE of the program root with Docks descended;
