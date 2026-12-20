@@ -2197,6 +2197,12 @@ async def execute_claimed_run(
         return _read_run_view(cache, run_id, room=room, boom=boom) or {**run, "state": "failed", "error": str(error), "errorCode": code}
 
 
+# @beacon[
+#   id=oc-view-run@claim_and_run,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Claim one recorded run with this process's own witness, then carry retained inputs to the full-build executor or publication-only recovery; preserve claim refusals, owner-loss outcomes and honest exit status without restoring cut hooks.,
+# ]
 def claim_and_run(
     run_id: str,
     *,
@@ -2206,9 +2212,6 @@ def claim_and_run(
     publish_only: bool = False,
     wf=None,
     gather=None,
-    researcher=None,
-    writer=None,
-    quota=None,
     answerer=None,
     sources=None,
     current_reader=None,
@@ -2269,9 +2272,6 @@ def claim_and_run(
                     scratch=scratch,
                     wf=wf,
                     gather=gather,
-                    researcher=researcher,
-                    writer=writer,
-                    quota=quota,
                     clock=clock,
                     answerer=answerer,
                     sources=sources,
