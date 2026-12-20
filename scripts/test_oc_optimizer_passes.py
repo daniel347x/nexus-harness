@@ -509,7 +509,7 @@ def test_once_over_refused_close_exits_nonzero_without_notice(
     store: Store, tmp_path: Path, monkeypatch, capsys
 ):
     """A refused listed-job close prints its refusal code, exits non-zero, and sends no notice."""
-    _attest_unit(tmp_path, monkeypatch, unit="oc-boom.service")  # listed actor lacking 'close' act
+    _attest_unit(tmp_path, monkeypatch, unit="oc-engine-alert.service")  # listed oc-engine-alert job without the 'close' act
     with store.write("state") as tx:
         _seed_session(
             tx,
