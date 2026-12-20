@@ -37,3 +37,18 @@ def test_tripwire_diagram_records_incident_before_halt_lock():
     first_phase = diagram.split('H1["', 1)[1].split('"]', 1)[0]
     assert "incidents/<iid>.json WAL first" in first_phase
     assert "then /var/lib/oc-tripwire/halt.lock" in first_phase
+
+
+def test_trip_popup_points_to_recorded_notice_outcome_without_claiming_receipt():
+    tree = ast.parse((ROOT / "scripts/oc_tripwire.py").read_text(encoding="utf-8"))
+    function = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "compose_messages"
+    )
+    strings = {
+        node.value for node in ast.walk(function)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert "Manager notice: check the incident record for its outcome." in strings
+    assert "The Manager on duty has been told." not in strings
+    assert "recorded Manager notice outcome" in ast.get_docstring(function)

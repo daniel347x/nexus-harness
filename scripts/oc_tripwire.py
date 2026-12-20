@@ -1731,10 +1731,10 @@ def interrupted_sessions_from_incident(incident: dict[str, Any]) -> dict[str, li
 #   id=oc-tripwire@compose_messages,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Formats popup and Manager trip notice from the durable incident WAL: quotes DAN_WORDS verbatim, names Route (a) halted CLI commands (--halt-recovery fork, backup status/list/restore, seat close, resume --kill-pid/--force, mode off), states per-scope freeze and X-13 mail gating, and includes plain (b)-skipped text when host SO_PEERCRED or spared-process exclusions (OpenCode PID / unit cgroups) could not be read.,
+#   comment=Formats popup and Manager trip notice from the durable incident WAL: the popup points to the recorded Manager notice outcome instead of assuming receipt; quotes DAN_WORDS verbatim, names Route (a) halted CLI commands (--halt-recovery fork, backup status/list/restore, seat close, resume --kill-pid/--force, mode off), states per-scope freeze and X-13 mail gating, and includes plain (b)-skipped text when host SO_PEERCRED or spared-process exclusions (OpenCode PID / unit cgroups) could not be read.,
 # ]
 def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, str]:
-    """→ (popup title, popup text, Manager trip notice Markdown)."""
+    """Format popup title/text and Manager notice; the popup points to the recorded Manager notice outcome."""
     iid, mode, drill = incident['id'], incident['mode'], cfg.drill
     phases = incident.get('phases') or {}
     scopes = _all_frozen_scopes(incident)
@@ -1770,7 +1770,7 @@ def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, s
     else:
         lines.append('OBSERVE mode: nothing was frozen or interrupted.')
     lines.append(f'Record: {record}')
-    lines.append('The Manager on duty has been told.' if not drill else 'Drill: no Manager message was sent.')
+    lines.append('Manager notice: check the incident record for its outcome.' if not drill else 'Drill: no Manager message was sent.')
     lines.append('Resume: oc.sh tripwire resume [--kill-pid P ...] [--force] · Off: oc.sh tripwire mode off')
     popup_text = crop('\n'.join(lines), 1400)
 
