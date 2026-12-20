@@ -1,149 +1,47 @@
-"""Source-data checks for usage teaching; no live meter or native client calls."""
-
-import ast
+"""Source-data checks for current quota sampling, posture and pace teaching."""
 from pathlib import Path
 
 
-SCRIPTS = Path(__file__).resolve().parent
-ROOT = SCRIPTS.parent
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_usage_documentation_names_the_shared_claude_memo():
-    source = (SCRIPTS / "oc_usage.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    module_doc = ast.get_docstring(tree)
-    assert "60 s disk memo per exact token" in module_doc
-    assert "including failures" in module_doc
-    assert "injected fetches bypass" in module_doc
-    assert "zero local caches" not in module_doc
-    assert "zero flocks" not in module_doc
-    for name in ("claude_usage", "account_usage", "claude_accounts_usage"):
-        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
-        assert "60 s memo" in ast.get_docstring(function)
-        prefix = "\n".join(source.splitlines()[function.lineno - 8:function.lineno - 1])
-        assert "60 s memo" in prefix
-        assert "zero caches" not in prefix
-        assert "zero detached renewals, caches" not in prefix
+def test_reference_sampling_names_the_normalized_snapshot_and_import_choice():
+    text = (ROOT / "docs/REFERENCE.md").read_text()
+    section = text.split("## Usage database:", 1)[1].split("## Telemetry:", 1)[0]
+    sample = section.split("`usage_db sample`", 1)[1].split("`oc.sh posture`", 1)[0]
+    assert "`oc.sh subscriptions snapshot`" in sample
+    assert "`--import-file PATH`" in sample
+    assert "ledger account" not in sample
 
 
-def test_usage_help_names_the_shared_claude_read_boundary():
-    source = (SCRIPTS / "oc_usage.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
-    epilog = next(
-        keyword.value.value
-        for node in ast.walk(main) if isinstance(node, ast.Call)
-        for keyword in node.keywords
-        if keyword.arg == "epilog" and isinstance(keyword.value, ast.Constant)
-    )
-    assert "60 s memo" in epilog
-    assert "zero local caches" not in epilog
-    assert "--provider grok --renew" in epilog
-    assert "60 s memo" in ast.get_docstring(main)
-    prefix = "\n".join(source.splitlines()[main.lineno - 8:main.lineno - 1])
-    assert "60 s memo" in prefix
-    assert "zero caches" not in prefix
+def test_reference_posture_distinguishes_live_readings_from_derived_bands():
+    text = (ROOT / "docs/REFERENCE.md").read_text()
+    section = text.split("## Usage database:", 1)[1].split("## Telemetry:", 1)[0]
+    posture = section.split("`oc.sh posture`", 1)[1].split("`usage_db query", 1)[0]
+    assert "direct provider meter readings" in posture
+    assert "Room" in posture
+    assert "six-hour" in posture
+    assert "does not compute family bands" in posture
+    assert "older than 15 minutes" not in posture
+    assert "helper starts rank unknown" not in posture
 
 
-def test_usage_account_help_names_the_explicit_provider_override():
-    tree = ast.parse((SCRIPTS / "oc_usage.py").read_text(encoding="utf-8"))
-    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
-    help_text = next(
-        keyword.value.value
-        for node in ast.walk(main)
-        if isinstance(node, ast.Call)
-        and any(isinstance(arg, ast.Constant) and arg.value == "--account" for arg in node.args)
-        for keyword in node.keywords if keyword.arg == "help"
-    )
-    assert "without --provider" in help_text
-    assert "P:LABEL" in help_text
-    assert "--provider P --account LABEL" in help_text
+def test_reference_pace_names_latest_stored_readings_and_optional_target():
+    text = (ROOT / "docs/REFERENCE.md").read_text()
+    section = text.split("## Usage database:", 1)[1].split("## Telemetry:", 1)[0]
+    pace = section.split("`usage_db pace", 1)[1].split("`usage_db timers", 1)[0]
+    assert "latest stored reading" in pace
+    assert "`used_percent`" in pace
+    assert "`resets_at`" in pace
+    assert "100 percent" in pace
+    assert "not known" in pace
+    assert "own-calls estimate" not in pace
+    assert "burn (1/6/24 h" not in pace
 
 
-def test_manager_guide_names_raw_usage_rows_not_a_subscription_envelope():
-    guide = (ROOT / "docs/claude-headless-manager.md").read_text(encoding="utf-8")
-    section = guide.split("Check any enrolled account's room", 1)[1].split(
-        "Claude quota reads", 1
-    )[0]
-    assert "`claude_accounts` rows" in section
-    for field in ("observed_at", "chatgpt", "chatgpt_accounts", "neon_accounts", "providers"):
-        assert f"`{field}`" in section
-    assert "`label`, `selected`, `status` and `reading`" in section
-    assert "`subscriptions.accounts`" not in section
-    assert "adds the normalized" not in section
-    assert "subscriptions snapshot [--provider P] [--all]" in section
-
-
-def test_compact_usage_heading_describes_reported_not_guaranteed_live_values():
-    source = (SCRIPTS / "oc_usage.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    function = next(
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_render_compact_table"
-    )
-    constants = [node.value for node in ast.walk(function) if isinstance(node, ast.Constant) and isinstance(node.value, str)]
-    assert any("reported used" in text for text in constants)
-    assert "supplied readings" in ast.get_docstring(function)
-    assert "60 s memo" in ast.get_docstring(function)
-    prefix = "\n".join(source.splitlines()[function.lineno - 8:function.lineno - 1])
-    assert "60 s memo" in prefix
-    for name in ("render", "render_claude_accounts"):
-        owner = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
-        assert "supplied" in ast.get_docstring(owner)
-
-
-def test_manager_guide_distinguishes_read_time_stamps_from_bound_memo_age():
-    guide = (ROOT / "docs/claude-headless-manager.md").read_text(encoding="utf-8")
-    section = guide.split("Claude quota reads", 1)[1].split(
-        "The current restart command", 1
-    )[0]
-    assert "`observed_at` is this call's chosen read time" in section
-    assert "`age_seconds` is 0" in section
-    assert "`stale` is false" in section
-    assert "`memo_age_seconds` is not forwarded" in section
-    assert "not a new provider request" in section
-
-
-def test_reference_usage_summary_names_actual_default_and_focused_shapes():
-    guide = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
-    assert "`observed_at`, `claude_accounts`" in guide
-    section = guide.split("- **Usage account readings:**", 1)[1].split(
-        "- **Grok subscription quota:**", 1
-    )[0]
-    for field in ("chatgpt", "chatgpt_accounts", "neon_accounts", "providers"):
-        assert f"`{field}`" in section
-    assert "subscriptions snapshot [--provider P] [--all]" in section
-    assert "no top-level `claude` or `subscriptions`" in section
-    assert "does not add `subscription`" in section
-    assert "60 s memo" in section
-    assert "`providers.kimi`" in section and "`providers.zai`" in section
-
-
-def test_reference_chatgpt_switch_uses_current_operands_and_observation_limits():
-    guide = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
-    section = guide.split("- **ChatGPT accounts:**", 1)[1].split(
-        "- **", 1
-    )[0]
-    assert "--expected-active ID" in section
-    assert "--model" in section and "--json" in section
-    assert "no verification turn" in section
-    assert "no automatic retry or rollback" in section
-    assert "`GET /api/integration`" in section
-    assert "recorded Room proxy exchanges" in section
-    assert "--probe-timeout" not in section and "--timeout" not in section
-
-
-def test_unknown_chatgpt_primary_does_not_deny_the_supplied_account_reads():
-    tree = ast.parse((SCRIPTS / "oc_usage.py").read_text(encoding="utf-8"))
-    function = next(
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_primary_chatgpt_reading"
-    )
-    text = "\n".join(
-        node.value for node in ast.walk(function)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    )
-    assert "no enrolled account reading is identified as active" in text
-    assert "not reading any configured account" not in text
-    assert "supplied" in ast.get_docstring(function)
-    assert "oc.sh usage --provider chatgpt --list-accounts" in text
+def test_pool_diagram_filter_names_actual_closures_not_a_cash_route_rule():
+    text = (ROOT / "docs/architecture/opc-pool-choice.md").read_text()
+    candidate_filter = text.split('FILT["', 1)[1].split('"]', 1)[0]
+    assert "Room.allocator(program).closed_families" in candidate_filter
+    assert "OpenRouter retains its declared pool identity" in candidate_filter
+    assert "cash_route_closed at C7" not in candidate_filter

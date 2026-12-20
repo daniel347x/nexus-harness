@@ -1734,23 +1734,25 @@ quartiles per seat-hour and busy hour in each pool's own unit, with token/call
 rates, relative speed and a separate post-2026-11-10 Conductor cut. `--json` is
 the pool-unit `rates` list (`--json --detail`: the whole report with seat hours); rows without a meter fit remain
 API-dollar-only in Markdown rather than mixing units.
-`usage_db sample` records one snapshot, including explicitly estimated ledger windows for
-any pool still on a ledger account (Open Design's month today; Go and Command Code read real meters). `oc.sh posture` bands those separate pools by the same
-worst-window rule as provider meters; their source data age and estimate labels stay visible.
-Posture treats a meter older than 15 minutes, or one reporting a failed or stale status, as unknown:
-it contributes no usage, room or burn. A family's bands use only its fresh logins, and read unknown when
-none is fresh. Stale login rows remain visible with their age; helper starts rank unknown after measured room,
-not as an invented cold pool. Annual Claude observations retain their shorter freshness limit.
+`usage_db sample` reads `oc.sh subscriptions snapshot` and persists its normalized account/window
+observations, preserving their source clocks and statuses. `--import-file PATH` instead persists a supplied
+normalized receipt; it does not read providers.
+`oc.sh posture` displays direct provider meter readings, selected Claude/ChatGPT logins, Room program and
+allocator records, and recorded six-hour spend by family and Room session role. It does not compute family bands,
+pace ratios, login proposals or hold releases. Its display is not a seat-selection cache or a freshness-based
+ranking rule. At a start, `choose_seat` separately evaluates declared ladder candidates and reads live meters
+for eligible pooled DeepSeek groups; failed or partial pool readings remain `not known`.
 `usage_db query --file PATH` runs
 SQL against the independent ledger. It makes no model calls or runtime changes.
 `usage_db speed` reports effective tokens a second (output plus reasoning over
 stream time after first output) by provider, model, thinking level and context
 band, with waits to first output, `--by-hour` Eastern-time blocks and `--running`
 last-hour seats flagged against their model's own window median.
-`usage_db pace [--aim 85]` prints each window's line, burn (1/6/24 h, reset-aware),
-projection at the reset, state (cold/on_line/hot/dry) and peak clock — the same
-pace every window of `oc.sh usage` carries, with an own-calls estimate for a
-stale meter and OpenRouter's dollars a day.
+`usage_db pace [--aim PERCENT]` reads the latest stored reading per provider/account/window.
+Its display-only line uses that reading's `used_percent` and `resets_at`; the optional target is in
+(0, 100], with arithmetic targeting 100 percent when omitted. A missing percentage or reset makes pace
+`not known`. Balances and available peak-clock metadata are displayed separately. This is not reset-segmented
+burn, a stale-meter estimate, a posture band or quota-admission policy.
 `usage_db timers --install` (once per machine) keeps it filled and backed up: a
 meter reading every 5 minutes, a call load every 15, and `usage_db backup` daily
 into the Manager Library's `usage-db/` folder (14 days plus one per month).
