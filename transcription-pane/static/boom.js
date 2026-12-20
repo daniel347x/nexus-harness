@@ -64,17 +64,17 @@ const opcBoom = (() => {
   //   id=opc-pane@boomModel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Boom's DOM-free model keeps independent list, standing-account, question-list, exact-answer and cast slots with last-good data and request ordering. Program snapshots never move backwards. Fetch latest re-reads the standing account; rebuild and ask are separate asynchronous bridge operations with stable request ids, observed without resending, and their operation receipts live in SQLite so a restarted pane can resume the poll; an ask carries its answer/research agent choices only when chosen, and the same words with a different cast are a new operation. Question answers never replace the standing account and late work never changes another program or a newer question choice.,
+  //   comment=Boom's read-only DOM-free model keeps separate list, standing-account, question-list and exact-answer slots with last-good data and request ordering. Fetch latest only reads saved output; late replies never move a program snapshot backwards or change another program's question choice. No generation commands, cast or operation polling.,
   // ]
   function createModel({transport, clock = () => Date.now(), onChange = () => {}} = {}) {
-    const slots = new Map(), state = {all: false, selected: null, offset: 0, slots, choices: new Map(), operations: new Map(), choiceVersion: 0};
+    const slots = new Map(), state = {all: false, selected: null, offset: 0, slots, choices: new Map()};
     let seq = 0;
     function slot(key) {
       if (!slots.has(key)) slots.set(key, {key, payload: null, receivedAt: null, error: null, pending: 0, refreshing: 0, latest: 0, applied: 0});
       return slots.get(key);
     }
     const listKey = () => 'list:' + (state.all ? 'all' : WINDOW);
-    async function ask(key, body, accepts = usable) {
+    async function read(key, body, accepts = usable) {
       const s = slot(key), mine = ++seq;
       s.latest = mine; s.pending++; if (body.refresh) s.refreshing++;
       onChange(key);
@@ -96,76 +96,26 @@ const opcBoom = (() => {
       return good;
     }
     const questionsKey = handle => 'questions:' + handle, answerKey = (handle, run) => 'answer:' + handle + ':' + run;
-    const castKey = handle => 'cast:' + handle;
     const questionData = data => data?.schemaVersion === SCHEMA && data.status === 'ok' && Array.isArray(data.questions);
     const answerData = data => data?.schemaVersion === SCHEMA && data.status === 'ok' && typeof data.record?.answer === 'string';
-    const castData = data => !!data && data.schemaVersion === SCHEMA && data.status === 'ok' && !!data.handle
-      && Array.isArray(data.entries) && !!data.defaults;
     const api = {
       state, slot, listKey,
       list: () => slot(listKey()),
       program: handle => slot(handle),
       questions: handle => slot(questionsKey(handle)),
       answer: (handle, run) => slot(answerKey(handle, run)),
-      cast: handle => slot(castKey(handle)),
-      loadCast: handle => ask(castKey(handle), {schemaVersion: SCHEMA, mode: 'cast', handle}, castData),
       choice: handle => state.choices.get(handle) || '',
-      loadQuestions: handle => ask(questionsKey(handle), {schemaVersion: SCHEMA, mode: 'questions', handle}, questionData),
+      loadQuestions: handle => read(questionsKey(handle), {schemaVersion: SCHEMA, mode: 'questions', handle}, questionData),
       chooseAnswer(handle, run) {
-        state.choices.set(handle, run || ''); state.choiceVersion++; onChange('choice');
-        return run ? ask(answerKey(handle, run), {schemaVersion: SCHEMA, mode: 'answer', handle, run}, answerData) : Promise.resolve(true);
+        state.choices.set(handle, run || ''); onChange('choice');
+        return run ? read(answerKey(handle, run), {schemaVersion: SCHEMA, mode: 'answer', handle, run}, answerData) : Promise.resolve(true);
       },
       now: () => clock() + state.offset,
-      loadList: ({refresh = false} = {}) => ask(listKey(), {schemaVersion: SCHEMA, mode: 'list', since: WINDOW, all: state.all, refresh}),
+      loadList: ({refresh = false} = {}) => read(listKey(), {schemaVersion: SCHEMA, mode: 'list', since: WINDOW, all: state.all, refresh}),
       setAll(on) { state.all = !!on; onChange('all'); return this.loadList(); },
       select(handle, {refresh = false} = {}) {
         state.selected = handle; onChange('select');
-        return ask(handle, {schemaVersion: SCHEMA, mode: 'program', handle, refresh});
-      },
-      async command(handle, mode, {question, operationId, answerAgent = '', researchAgent = ''} = {}) {
-        const id = operationId || globalThis.crypto.randomUUID();
-        let op = state.operations.get(id);
-        if (!op) {
-          op = {id, handle, mode, question, answerAgent: String(answerAgent || ''), researchAgent: String(researchAgent || ''),
-            state: 'sending', error: null, version: state.choiceVersion, polling: false};
-          state.operations.set(id, op); onChange('operation');
-        }
-        let reply;
-        try {
-          // The cast is part of the request's identity: the same words with a different cast ride a new operation id,
-          // and the bridge answers a reused id with changed fields a plain 400. Omitted roles send no flag at all.
-          reply = await transport({schemaVersion: SCHEMA, mode, handle, operationId: id,
-            ...(question !== undefined ? {question} : {}),
-            ...(op.answerAgent ? {answerAgent: op.answerAgent} : {}),
-            ...(op.researchAgent ? {researchAgent: op.researchAgent} : {})});
-        } catch (error) { reply = {error: error?.message}; }
-        if (![200, 202].includes(reply?.status) || reply.data?.operationId !== id) {
-          op.state = 'unconfirmed'; op.error = errorText(reply); onChange('operation'); throw new Error(op.error);
-        }
-        op.state = 'running'; op.error = null; onChange('operation');
-        return op;
-      },
-      async pollOperation(op) {
-        if (op.polling || !['running', 'sending'].includes(op.state)) return;
-        const before = JSON.stringify([op.state, op.error]);
-        op.polling = true;
-        try {
-          const reply = await transport({schemaVersion: SCHEMA, mode: 'operation', handle: op.handle, operationId: op.id});
-          if (reply?.status !== 200) { op.error = errorText(reply); if (reply?.status === 404) op.state = 'lost'; return; }
-          if (!['running', 'done'].includes(reply.data?.state)) throw new Error('The pane server returned no operation state.');
-          op.state = reply.data.state; op.error = null;
-          if (op.state === 'done') {
-            const result = reply.data.result;
-            if (result?.code !== 200) { op.state = 'failed'; op.error = result?.data?.error || 'The boom request failed.'; return; }
-            if (op.mode === 'rebuild') await ask(op.handle, {schemaVersion: SCHEMA, mode: 'program', handle: op.handle, refresh: true});
-            if (await api.loadQuestions(op.handle) && op.mode === 'ask' && state.selected === op.handle && op.version === state.choiceVersion) {
-              const normalized = words => String(words || '').replace(/\r/g, '').replace(/\n+$/, '');
-              const match = api.questions(op.handle).payload.questions.find(row => normalized(row.question) === normalized(op.question));
-              if (match) await api.chooseAnswer(op.handle, match.runId);
-            }
-          }
-        } catch (error) { op.error = error?.message || String(error); }
-        finally { op.polling = false; if (JSON.stringify([op.state, op.error]) !== before) onChange('operation'); }
+        return read(handle, {schemaVersion: SCHEMA, mode: 'program', handle, refresh});
       },
     };
     return api;
@@ -188,7 +138,7 @@ const opcBoom = (() => {
   //   id=opc-pane@boomMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mount Boom in a host element with independent list and program panes. Partial warnings use the shared message/code reader without changing their payload. A program has a two-choice Refresh menu, live standing-account age, every stored question newest first and an exact-answer view. A failed account build names the stage and typed error code from the payload, and the standing account spells out the failed-build cooldown: automatic Fetch the latest waits until its retry time while Run a new standing account is available immediately, also in the menu tooltips. Ask opens the shared program-only question composer in the outer editor when available, with this program's fresh cast list for its model and thinking-level pickers; bridge operations are observed asynchronously while shown. Existing list, host opener, View history and Manager targeting remain separate; narrow and wide hosts use the same controls.,
+  //   comment=Mount read-only Boom with list and program panes, one snapshot refresh control, saved-question selection and exact-answer display on desktop and phone. Keep last-good data, source/publication ages, actual build failures and host handle links; automatic-build cooldown never blocks a read. No composer, generation action, cast menu or operation observer.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -196,7 +146,7 @@ const opcBoom = (() => {
     const opener = typeof options.open === 'function' ? options.open : null;
     const closer = typeof options.close === 'function' ? options.close : null;
     const markdown = typeof options.markdown === 'function' ? options.markdown : defaultMarkdown;
-    const ui = {shown: false, view: 'list', open: new Map(), expanded: new Set(), timer: 0, painted: null, menu: null, questionsSignature: null};
+    const ui = {shown: false, view: 'list', open: new Map(), expanded: new Set(), timer: 0, painted: null, questionsSignature: null};
     const model = createModel({transport: options.transport || fetchTransport(win), clock, onChange: () => paint()});
     const el = (tag, cls, text) => { const n = doc.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = String(text); return n; };
     const button = (cls, text, act, label) => {
@@ -218,12 +168,7 @@ const opcBoom = (() => {
     const questionRail = el('div', 'boom-questions'), questionLabel = el('label', 'boom-question-label', 'Questions');
     const questionSelect = el('select', 'boom-question-select'); questionSelect.setAttribute('aria-label', 'Standing account or a question boom');
     questionLabel.append(questionSelect);
-    const questionMore = button('boom-btn', '⋯', 'question-menu', 'Question booms: more');
-    questionMore.setAttribute('aria-haspopup', 'menu');
-    const questionMenu = el('div', 'boom-menu'); questionMenu.setAttribute('role', 'menu');
-    questionMenu.append(button('boom-menu-item', 'Ask a new question', 'ask-question'));
-    questionMenu.firstElementChild.setAttribute('role', 'menuitem');
-    questionRail.append(questionLabel, questionMore, questionMenu);
+    questionRail.append(questionLabel);
     detailPane.insertBefore(questionRail, detailScroll);
     questionSelect.addEventListener('change', () => void model.chooseAnswer(model.state.selected, questionSelect.value));
 
@@ -381,11 +326,9 @@ const opcBoom = (() => {
       return box;
     }
     const text = (cls, value) => { const n = el('div', 'boom-md ' + (cls || '')); markdown(n, String(value ?? '')); return n; };
-    // A failed build names the stage that failed, the typed code and the words the CLI recorded; the retry line
-    // keeps the two actions apart: Fetch the latest is the automatic path and honours the failed-build cooldown,
-    // while Run a new standing account is explicit and available immediately.
-    const FAILED_STAGE = {gatherer: 'Gatherer failed', writer: 'Writer failed', publication: 'Publication failed',
-      owner: 'Background owner stopped', launch: 'Launch failed', probe: 'Probe failed', render: 'Render failed'};
+    // A failed build and its cooldown are recorded facts. Fetching saved output never requests another build.
+    const FAILED_STAGE = {writer: 'Writer failed', publication: 'Publication failed',
+      owner: 'Background owner stopped', launch: 'Launch failed', render: 'Render failed'};
     function buildFailure(update) {
       const stage = FAILED_STAGE[update?.failedStage] || 'Account build failed';
       const code = update?.errorCode ? ' (' + update.errorCode + ')' : '';
@@ -394,8 +337,7 @@ const opcBoom = (() => {
     function cooldownLine(eligibility) {
       if (!eligibility || !(eligibility.failedCooldownActive || eligibility.automaticEligible === false)) return '';
       const until = known(eligibility.retryEligibleAt) ? ' until ' + clockText(eligibility.retryEligibleAt, model.now()) : '';
-      return 'Automatic Fetch the latest waits for its failed-build cooldown' + until +
-        '; Run a new standing account is available immediately.';
+      return 'Automatic builds wait for the failed-build cooldown' + until + '. Fetch the latest only reads saved output.';
     }
     function summaryBlock(summary, asOf) {
       if (!summary) return block('summary', 'Standing account', null, [el('div', 'boom-dim', 'No standing account in this snapshot.')]);
@@ -409,6 +351,7 @@ const opcBoom = (() => {
         body.push(text('boom-summary', summary.text || ''), el('div', 'boom-prov', how));
         if (update) body.push(el('div', update.state === 'failed' ? 'boom-error' : 'boom-note',
           update.state === 'failed' ? 'The latest account build failed: ' + buildFailure(update) + ' This is the earlier account.'
+            : update.state === 'cancelled' ? 'The latest account build was cancelled. This is the earlier account.'
             : update.state === 'ready' ? 'The account build is ready.' : 'A newer account is being built · ' + update.state + '.'));
         const cooldown = cooldownLine(summary.retryEligibility);
         if (cooldown) body.push(el('div', 'boom-note', cooldown));
@@ -418,7 +361,8 @@ const opcBoom = (() => {
         unavailable: 'Summary unavailable' + (summary.error ? ': ' + summary.error : '.')}[summary.status] || 'Summary: ' + summary.status;
       body.push(el('div', summary.status === 'unavailable' ? 'boom-warn' : 'boom-dim', said));
       if (update) body.push(el('div', update.state === 'failed' ? 'boom-error' : 'boom-note',
-        update.state === 'failed' ? buildFailure(update) : 'A newer account is being built · ' + update.state + '.'));
+        update.state === 'failed' ? buildFailure(update) : update.state === 'cancelled' ? 'The latest account build was cancelled.'
+          : update.state === 'ready' ? 'The account build is ready.' : 'A newer account is being built · ' + update.state + '.'));
       const cooldown = cooldownLine(summary.retryEligibility);
       if (cooldown) body.push(el('div', 'boom-note', cooldown));
       return block('summary', 'Standing account', summary.status, body);
@@ -477,31 +421,15 @@ const opcBoom = (() => {
       title.append(el('span', 'boom-glyph', GLYPH[entry?.group] || '·'), el('span', 'boom-dname', entry?.title || handle || 'Choose a program'));
       const parts = [button('boom-btn boom-back', '‹', 'back', 'Back to the list'), title];
       if (handle) {
-        const wrap = el('span', 'boom-menu-slot'), r = button('boom-btn boom-refresh', '↻', 'refresh-program', 'Refresh: fetch the latest or run a new standing account');
-        r.setAttribute('aria-haspopup', 'menu'); r.setAttribute('aria-expanded', String(ui.menu === 'refresh'));
+        const r = button('boom-btn boom-refresh', '↻', 'refresh-program', 'Fetch the latest account and saved question list; no build');
         if (s?.pending) r.dataset.busy = 'true';
-        const menu = el('div', 'boom-menu'); menu.setAttribute('role', 'menu'); menu.hidden = ui.menu !== 'refresh';
-        // The two actions mean different things under an active failed-build cooldown: Fetch the latest is the
-        // automatic path that must wait it out, while Run a new standing account is explicit and starts now.
-        const eligibility = entry?.detail?.summary?.retryEligibility, cooldown = !!(eligibility?.failedCooldownActive);
-        const until = known(eligibility?.retryEligibleAt) ? ' until ' + clockText(eligibility.retryEligibleAt, model.now()) : '';
-        menu.append(
-          button('boom-menu-item', 'Fetch the latest', 'fetch-program',
-            cooldown ? 'Fetch the latest: the automatic build waits out the failed-build cooldown' + until + '.'
-              : 'Fetch the latest account and question list.'),
-          button('boom-menu-item', 'Run a new standing account', 'rebuild-program',
-            cooldown ? 'Run a new standing account now: available immediately, and it bypasses the automatic cooldown.'
-              : 'Run a new standing account now.'));
-        for (const item of menu.children) item.setAttribute('role', 'menuitem');
-        wrap.append(r, menu); parts.push(wrap);
+        parts.push(r);
       }
       if (closer) parts.push(button('boom-btn boom-close', 'Close', 'close', 'Close Boom'));
       detailHead.replaceChildren(...parts);
     }
     function paintQuestions(handle) {
       questionRail.hidden = !handle;
-      questionMenu.hidden = ui.menu !== 'questions';
-      questionMore.setAttribute('aria-expanded', String(ui.menu === 'questions'));
       if (!handle) return;
       const s = model.questions(handle), rows = s.payload?.questions || [], choice = model.choice(handle);
       const signature = JSON.stringify([handle, choice, rows.map(row => [row.runId, row.question, row.answeredAt])]);
@@ -534,12 +462,6 @@ const opcBoom = (() => {
       parts.push(id);
       const questions = model.questions(handle);
       if (questions.error) parts.push(el('div', 'boom-error', 'Question list could not be updated: ' + questions.error));
-      for (const op of model.state.operations.values()) if (op.handle === handle) {
-        const running = ['sending', 'running'].includes(op.state), action = op.mode === 'ask' ? 'Question boom' : 'New standing account';
-        parts.push(el('div', op.error ? 'boom-error' : 'boom-note', op.error ? action + ': ' + op.error
-          : running ? action + ' is running. You can keep browsing; fetch the latest later if you leave this page.'
-          : action + ' request finished. Fetch the latest to pick up any later account or answer.'));
-      }
       const chosen = model.choice(handle);
       if (chosen) {
         const answer = model.answer(handle, chosen), record = answer.payload?.record;
@@ -586,13 +508,11 @@ const opcBoom = (() => {
     function tick() {
       const now = model.now();
       for (const n of root.querySelectorAll('.boom-age[data-at]')) n.textContent = ago(Number(n.dataset.at), now);
-      for (const op of model.state.operations.values()) void model.pollOperation(op);
     }
 
     function select(handle, opts = {}) {
       if (typeof handle !== 'string' || !handle) return Promise.resolve(false);
       ui.view = 'program';
-      ui.menu = null;
       return Promise.all([model.select(handle, opts), model.loadQuestions(handle)]);
     }
     function back() { ui.view = 'list'; paint(); }
@@ -603,40 +523,10 @@ const opcBoom = (() => {
       if (kind === 'all') return void model.setAll(!model.state.all);
       if (kind === 'close') return void closer?.();
       if (kind === 'back') return back();
-      if (kind === 'refresh-program' || kind === 'question-menu') {
-        const menu = kind === 'refresh-program' ? 'refresh' : 'questions'; ui.menu = ui.menu === menu ? null : menu; paint(); return;
-      }
-      if (kind === 'fetch-program') {
-        ui.menu = null;
+      if (kind === 'refresh-program') {
         const handle = model.state.selected, chosen = model.choice(handle);
         void model.select(handle, {refresh: true}); void model.loadQuestions(handle);
         if (chosen) void model.chooseAnswer(handle, chosen);
-        return;
-      }
-      if (kind === 'rebuild-program') {
-        ui.menu = null; const handle = model.state.selected;
-        void model.command(handle, 'rebuild').then(op => void model.pollOperation(op)).catch(() => {});
-        paint(); return;
-      }
-      if (kind === 'ask-question') {
-        ui.menu = null; paint();
-        const handle = model.state.selected, entry = entryOf(model.program(handle).payload, handle) || entryOf(model.list().payload, handle);
-        let hostWindow = win;
-        try { while (hostWindow.parent !== hostWindow) { if (hostWindow.parent.opcBoomQuestion) hostWindow = hostWindow.parent; else if (hostWindow.parent.parent !== hostWindow.parent && hostWindow.parent.parent.opcBoomQuestion) hostWindow = hostWindow.parent.parent; else break; } } catch (_) { /* standalone or another origin */ }
-        if (!hostWindow.opcBoomQuestion) { model.program(handle).error = 'The question editor did not load; reload the App.'; paint(); return; }
-        // The window's model pickers read the server's fresh cast list for this program; a failed read opens the
-        // window anyway and says the boom's defaults will answer.
-        void model.loadCast(handle).then(() => {
-          const s = model.cast(handle);
-          hostWindow.opcBoomQuestion.open({handle, title: entry?.title || handle,
-            sheet: doc.documentElement.dataset.viewEmbed === 'phone',
-            cast: s.payload || {error: s.error || 'the pane server did not answer'},
-            submit: async (question, operationId, choices = {}) => {
-              const op = await model.command(handle, 'ask', {question, operationId,
-                answerAgent: choices.answerAgent || '', researchAgent: choices.researchAgent || ''});
-              void model.pollOperation(op); return op;
-            }});
-        });
         return;
       }
       if (kind === 'select') return void select(target.dataset.handle);
@@ -648,18 +538,13 @@ const opcBoom = (() => {
       if (target && root.contains(target)) act(target);
     });
     root.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && ui.menu) { event.preventDefault(); event.stopPropagation(); ui.menu = null; paint(); return; }
       if (event.key !== 'Enter' && event.key !== ' ') return;
       const target = event.target;
       if (target?.classList?.contains('boom-row')) { event.preventDefault(); act(target); }
     });
-    doc.addEventListener('pointerdown', event => {
-      if (ui.menu && !event.target.closest?.('.boom-menu-slot, .boom-questions')) { ui.menu = null; paint(); }
-    }, true);
     function show() {
       ui.shown = true; paint();
       if (!ui.timer) ui.timer = win.setInterval(tick, TICK_MS);
-      for (const op of model.state.operations.values()) void model.pollOperation(op);
       if (model.state.selected) void model.loadQuestions(model.state.selected);
       return model.loadList();
     }

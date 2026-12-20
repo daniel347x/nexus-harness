@@ -166,7 +166,7 @@ def _seat_error_to_writer(error) -> WriterError:
 #   id=opc-pane@note_writer.admitted_start,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=The writer's one Claude seam: supplies row='MGR_TOOL.note_writer' and the explicit note_writer act on the existing Dan-door App start through dispatch_two_tx and peer-verified Host.launch; doorless callers retain ordinary admission. Preserves sealed one-shot output, cancellation, named errors and row-backed account/model replies with no second client or API fallback.,
+#   comment=The writer's one Claude seam forwards optional default-false job intent through dispatch_two_tx and peer-verified Host.launch. Dan-door App callers keep the explicit note_writer act; ordinary callers keep I-3 admission. Sealed output, cancellation, named errors and row-backed model/account replies stay on the same owner.,
 # ]
 def admitted_start(
     *,
@@ -178,6 +178,7 @@ def admitted_start(
     gone=None,
     operation_id=None,
     door=None,
+    attested_job_start: bool = False,
     store=None,
     room=None,
     host=None,
@@ -186,7 +187,7 @@ def admitted_start(
     preflight=None,
     catalog=None,
 ):
-    """Start one sealed Claude writer, explicitly naming note_writer for attested App callers only."""
+    """Start one sealed Claude writer through the existing App, I-3 or explicitly requested listed-job owner."""
     if gone is not None and gone():
         raise WriterError(499, 'gone', 'the page went away; no call started', detail_code='writer_cancelled_gone')
     if operation_id is None:
@@ -233,6 +234,7 @@ def admitted_start(
             no_auto_resume=True,
             m1_key=f'app:note-writer:{op_id}',
             attested_app_start=(door is not None),
+            attested_job_start=attested_job_start,
             app_act='note_writer',
             door=door,
             sealed_writer=True,
@@ -327,7 +329,7 @@ def _usage(value):
 #   id=opc-pane@note_writer.write,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Validates efforts, the optional positive-int output_tokens (a signed 64-bit integer) and the Claude reply model ids through the shared models catalog, then dispatches through the ONE admitted Claude start (forwarding operation_id and door) or the OpenCode stateless text route. Preserves exact system/user strings, confirmed-or-None model truth, gone cancellation and plain WriterError failures; never substitutes a tool-enabled turn, child process or second transport.,
+#   comment=Validate the shared model/effort/output grammar and use the one admitted Claude start, forwarding operation_id, door and explicitly requested job intent; the default keeps the old optional start callback shape. The explicit OpenCode stateless route, exact prompts, confirmed-or-None model truth, cancellation and WriterError meanings are unchanged.,
 # ]
 def write(
     system,
@@ -339,6 +341,7 @@ def write(
     output_tokens=None,
     operation_id=None,
     door=None,
+    attested_job_start: bool = False,
     start=None,
     clock=time.monotonic,
 ):
@@ -374,6 +377,7 @@ def write(
         gone=gone,
         operation_id=operation_id,
         door=door,
+        **({'attested_job_start': True} if attested_job_start else {}),
     )
     if not isinstance(answer, AdmittedReply):
         raise WriterError(502, 'cli', 'the admitted Claude start answered no writer reply',

@@ -1129,5 +1129,120 @@ def test_admitted_start_e2e_gone_cancellation_before_and_after_call(
         eng.close()
 
 
+def test_job_intent_reaches_existing_native_owners(tmp_path, monkeypatch):
+    """T15: real writer, dispatcher, peer-attested Host and Core; only the kernel peer and native CLI are fixtures."""
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
+    # G3 proves the forwarding seam with a private listed-job declaration. G4 must join G2's actual declaration.
+    source = identity.DEFAULT_OWNERSHIP_CONFIG.read_text(encoding='utf-8')
+    head, unit, tail = source.partition('unit = "oc-boom.service"\n')
+    assert unit
+    acts, newline, rest = tail.partition('\n')
+    assert acts.startswith('acts = ') and newline
+    ownership = tmp_path / 'job_ownership.toml'
+    ownership.write_text(head + unit + 'acts = ["own_failure", "notice", "scheduled_start", "close"]\n' + rest,
+                         encoding='utf-8')
+    monkeypatch.setattr(identity, 'DEFAULT_OWNERSHIP_CONFIG', ownership)
+    monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('job', 'oc-boom'))
+    peers = []
+
+    def peer(_peer, *, required_act=None, **kwargs):
+        peers.append(required_act)
+        assert required_act is None
+        return 'job', 'oc-boom'
+
+    monkeypatch.setattr(identity, 'attested_peer_unit', peer)
+    eng = _open_full_engine(tmp_path)
+    room = Room.over(eng)
+    record = tmp_path / 'job_child.json'
+    script = _write_fake_writer_cli(tmp_path, applied_model=CLAUDE_46, record_file=record)
+    calls = []
+    h = host_mod.Host(root=tmp_path / 'job-host', socket_path=tmp_path / 'job.sock', engine_store=eng,
+                      auth_reader=_writer_auth_reader, bound_usage_reader=_writer_bound_usage_reader,
+                      f1_config_path=cfg, launch_builder=_real_build_with_fake_cli(script, seen_builder_kwargs=calls))
+    conn = _SocketpairHostConnection(h)
+    system, user = 'Standing rules\r\n  exact  ', 'Whole packet\n😀\n'
+    try:
+        result = note_writer.write(
+            system, user, CLAUDE_46, 'high', attested_job_start=True, operation_id='boom-job-proof',
+            output_tokens=4096, clock=Clock(),
+            start=lambda **kw: note_writer.admitted_start(
+                **kw, store=eng, room=room, host=conn, env={}, cwd=str(tmp_path),
+                catalog=oc_seat.load_provider_catalog()),
+        )
+        assert peers == [None]
+        assert len(conn.calls) == len(calls) == 1
+        verb, rpc = conn.calls[0]
+        assert verb == 'launch' and rpc['attested_job_start'] is True
+        assert 'caller_check' not in rpc and rpc.get('app_act') is None
+        assert rpc['parent'] is None and rpc['program'] is None
+        assert rpc['start_key'] == 'app:note-writer:boom-job-proof', 'The existing key is not an authority discriminator.'
+        assert rpc['system_prompt'] == system and rpc['one_shot_user'] == user
+        assert calls[0]['system_prompt'] == system and calls[0]['output_tokens'] == 4096
+        row = eng.read('SELECT * FROM sessions WHERE id = ?', (result['route']['session'],))[0]
+        assert row['started_by_job'] == 'job:oc-boom' and row['app_act'] is None
+        assert row['row'] == 'MGR_TOOL.note_writer' and row['drained_generation'] == 1
+        assert row['close_requested_at'] is not None and row['close_requested_by'] == 'job:oc-boom'
+        assert result['text'] == 'Refined note text.' and result['model'] == CLAUDE_46
+        assert result['effort'] == 'high' and result['account'] == row['login'] == WRITER_LOGIN
+        assert result['durationMs'] == 321 and result['usage']['output_tokens'] == 45
+        child = json.loads(record.read_text(encoding='utf-8'))
+        assert [m['message']['content'] for m in child['received'] if m.get('type') == 'user'] == [user]
+        assert child['max_output_tokens_env'] == '4096'
+        assert eng.read("SELECT id FROM messages WHERE key NOT LIKE 'deadline:%'") == []
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_default_false_preserves_ordinary_writer_routes(tmp_path, monkeypatch):
+    """T16: old-shaped callbacks, explicit OpenCode and a real ordinary I-3 writer retain their operands."""
+    ordinary = Start()
+    assert write(ordinary, attested_job_start=False)['text'] == 'written'
+    assert ordinary.calls[0]['system'] == 'SYSTEM\r\n  exact  '
+    assert 'attested_job_start' not in ordinary.calls[0]
+    import oc_client
+    generated = []
+
+    def generate(method, path, payload):
+        generated.append((method, path, payload))
+        return 200, {'text': 'Explicit OpenCode answer.'}
+
+    monkeypatch.setattr(oc_client, 'oc_request', generate)
+    result = note_writer.write('OpenCode system', 'OpenCode body', 'openai/gpt-6.1-sol', 'high',
+                               attested_job_start=True, start=lambda **kw: pytest.fail('No Claude start.'))
+    assert result['text'] == 'Explicit OpenCode answer.' and result['route']['backend'] == 'opencode'
+    assert len(generated) == 1 and generated[0][1] == '/api/experimental/generate/text'
+    assert generated[0][2]['model'] == {'providerID': 'openai', 'id': 'gpt-6.1-sol', 'variant': 'high'}
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
+    eng = _open_full_engine(tmp_path)
+    caller = 'ses_ordinary_writer'
+    with eng.write('state') as tx:
+        tx.execute("INSERT INTO sessions (id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at) "
+                   "VALUES (?, 'opencode', 'conductor', 'freestanding', 0, 0, 0, 100)", (caller,))
+    h = host_mod.Host(root=tmp_path / 'ordinary-host', socket_path=tmp_path / 'ordinary.sock', engine_store=eng,
+                      auth_reader=_writer_auth_reader, bound_usage_reader=_writer_bound_usage_reader,
+                      f1_config_path=cfg, launch_builder=_real_build_with_fake_cli(_write_fake_writer_cli(tmp_path)))
+    conn = _SocketpairHostConnection(h)
+    try:
+        result = note_writer.write(
+            'Ordinary rules', 'Ordinary body', CLAUDE_46, 'high', operation_id='ordinary-proof',
+            start=lambda **kw: note_writer.admitted_start(
+                **kw, store=eng, room=Room.over(eng), host=conn, env={'OPENCODE_SESSION_ID': caller},
+                cwd=str(tmp_path), catalog=oc_seat.load_provider_catalog()),
+        )
+        rpc = conn.calls[0][1]
+        assert len(conn.calls) == 1 and not rpc.get('attested_job_start', False)
+        assert rpc['caller_check'] == {'caller': caller, 'env': {'OPENCODE_SESSION_ID': caller}}
+        assert rpc.get('app_act') is None
+        row = eng.read('SELECT * FROM sessions WHERE id = ?', (result['route']['session'],))[0]
+        assert row['started_by_job'] is None and row['app_act'] is None
+        assert row['drained_generation'] == 1 and row['close_requested_by'] == caller
+    finally:
+        h.close_stores()
+        eng.close()
+
+
 if __name__ == '__main__':
     unittest.main()

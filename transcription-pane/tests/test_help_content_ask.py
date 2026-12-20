@@ -267,7 +267,7 @@ def test_clock_glossary_keeps_old_display_names_without_the_cheap_sidecar_policy
 
 def test_tool_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
     strings = _load_help_strings(entry_id="tool-mode")
-    value = next(text for text in strings if text.startswith("- **Then the [[answering agent]]**"))
+    value = next(text for text in strings if text.startswith("- **The [[answering agent]]**"))
     assert "Claude Opus 5.5 at xhigh by default" not in value
     for current in ("choose_boom_seat", "current `boom_answerers` role", "--answer-agent", "request"):
         assert current in value
@@ -275,15 +275,7 @@ def test_tool_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
 
 def test_boom_stage_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
     strings = _load_help_strings(entry_id="boom-stages")
-    value = next(text for text in strings if text.startswith("Two readers, always both"))
-    assert "Claude Opus 5.5 at xhigh by default" not in value
-    for current in ("choose_boom_seat", "current `boom_answerers` role", "--answer-agent", "request"):
-        assert current in value
-
-
-def test_delta_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
-    strings = _load_help_strings(entry_id="boom-stages")
-    value = next(text for text in strings if text.startswith("- **The question's delta.**"))
+    value = next(text for text in strings if text.startswith("One [[answering agent]]"))
     assert "Claude Opus 5.5 at xhigh by default" not in value
     for current in ("choose_boom_seat", "current `boom_answerers` role", "--answer-agent", "request"):
         assert current in value
@@ -302,46 +294,26 @@ def test_tool_stage_lifecycle_help_does_not_promise_frozen_choices_or_same_seat_
     value = next(text for text in strings if text.startswith("- Seat lifecycle"))
     for retired in ("seats are chosen once up front", "clean missing deliverable nudges the same seat", "97%"):
         assert retired not in value
-    for current in ("prepare_seats", "initial plan", "run_stage_seat", "each new attempt",
-                    "attempt's deliverable", "at most two attempts", "same-seat completion nudge",
-                    "not implemented", "login health", "_check_answerer_quota", "non-Claude"):
+    for current in ("run_stage_seat", "one selected choice", "existing dispatcher", "Room",
+                    "attempt's deliverable", "One attempt per run", "no second seat",
+                    "same-seat completion nudge", "model replay"):
         assert current in value
 
 
-def test_gatherer_glossary_describes_an_agent_request_not_a_fixed_override():
+def test_boom_glossary_removes_cut_pipeline_terms():
     strings = _load_help_strings()
-    value = strings[strings.index("Gatherer") + 1]
-    assert "overridable with" not in value
-    assert "`--research-agent` requests an agent" in value
-    assert "current stage choice" in value
+    for term in ("Gatherer", "Thread", "Delta", "Manifest", "Dossier", "Ceiling", "Inline packet"):
+        assert term not in strings
 
 
-def test_app_boom_picker_help_distinguishes_displayed_defaults_from_agent_requests():
+def test_app_boom_help_describes_only_saved_reads():
     strings = _load_help_strings(entry_id="boom-pane")
-    value = next(text for text in strings if text.startswith("The question window offers"))
-    for retired in ("permitted cast", "one already building, returns its original agents"):
-        assert retired not in value
-    for current in ("static", "Default sends no explicit agent choice", "agent name", "live stage choice"):
+    value = "\n".join(strings)
+    for current in ("read-only", "Fetch the latest", "cannot initiate generation", "record.answer",
+                    "Boom.touch", "Source and publication ages"):
         assert current in value
-
-
-def test_app_boom_cast_help_does_not_claim_program_policy_filtering():
-    strings = _load_help_strings(entry_id="boom-pane")
-    value = strings[strings.index("The cast list") + 1]
-    for retired in ("resolved defaults", "never offered", "offered no Chinese-provider model"):
+    for retired in ("The cast list", "Ask a new question", "Run a new standing account", "boom-question.js"):
         assert retired not in value
-    for current in ("STAGE_LADDERS", "runnable", "reason", "renders every returned entry",
-                    "companyFacing", "nonChinese", "null", "not a program-filtered permitted cast",
-                    "remains required"):
-        assert current in value
-
-
-def test_app_boom_picker_messages_do_not_promise_cached_agents_or_a_successful_default():
-    source = (PANE_DIR / "static" / "boom-question.js").read_text(encoding="utf-8")
-    assert "one already building, returns its original agents" not in source
-    assert "the boom’s defaults will answer" not in source
-    for current in ("Choices are agent requests", "live stage choice", "the chooser supplies no new agent choice"):
-        assert current in source
 
 
 def test_app_boom_read_help_names_direct_room_program_reads():
@@ -364,7 +336,7 @@ def test_app_boom_open_help_distinguishes_reads_from_deliberate_enqueue():
     strings = _load_help_strings(entry_id="boom-pane")
     value = next(text for text in strings if text.startswith("- Opening a program"))
     assert "can start a background build" not in value
-    for current in ("stored standing account", "does not enqueue", "deliberate", "remains required"):
+    for current in ("stored standing account", "does not enqueue", "Boom.touch", "reported"):
         assert current in value
 
 
@@ -418,8 +390,7 @@ def test_tool_mode_storage_help_separates_permanent_answers_from_retention_layer
     assert "lists every question asked" not in field
     assert "What it was built from ages out after seven idle days" not in field
     for current in ("stored answered questions", "permanent question record",
-                    "seven-day idle", "30-day terminal-run", "configured detail",
-                    "not one expiry"):
+                    "Seven-day idle", "30-day terminal-run", "configured detail", "not one expiry"):
         assert current in field
 
 
@@ -427,7 +398,7 @@ def test_asked_storage_help_does_not_turn_source_material_into_one_idle_clock():
     strings = _load_help_strings(entry_id="asked")
     field = next(text for text in strings if text.startswith("- The records live under"))
     assert "What an answer was built from still ages out after seven idle days" not in field
-    for current in ("permanent history", "account bodies", "gathering and thread",
+    for current in ("permanent history", "account bodies",
                     "run rows", "detail", "different retention selections"):
         assert current in field
 
@@ -1270,8 +1241,8 @@ def test_boom_packet_labels_and_soft_brief_help_do_not_certify_invocation_readin
     text = "\n".join(_load_help_strings(entry_id="boom-stages"))
     assert "section labels do not certify an invocation reading set" in text
     assert "Room-backed registry spine prints Briefs as not known" in text
-    assert "unlinked Brief documents are ordinary history" in text
-    assert "not evidence of a current or historical invocation assignment" in text
+    assert "recorded Brief pointer is labelled as that recorded pointer" in text
+    assert "neither root-note YAML nor message prose reconstructs it" in text
 
 
 def test_packet_and_registry_glossary_distinguish_authored_notes_from_room_sources() -> None:
@@ -1284,9 +1255,9 @@ def test_packet_and_registry_glossary_distinguish_authored_notes_from_room_sourc
 
 def test_boom_frame_help_keeps_missing_live_briefs_distinct_from_fixture_selection() -> None:
     text = "\n".join(_load_help_strings(entry_id="boom-stages"))
-    assert "`Current Briefs: not known`" in text
-    assert "non-Room fixture inputs" in text
-    assert "per-invocation Brief projection remains unresolved" in text
+    assert "An unrecorded complete invocation reading set remains `not known`" in text
+    assert "recorded [[Brief|Briefs]]" in text
+    assert "actual quick assignment" in text
     assert "all the Briefs on the newest Conductor" not in text
 
 
@@ -1294,7 +1265,7 @@ def test_brief_glossary_does_not_promote_authored_registry_rows_to_current_readi
     text = "\n".join(_load_help_strings(entry_id="glossary"))
     assert "repeatable `--brief`" in text
     assert "authored registry row is not a managed invocation assignment" in text
-    assert "live invocation Brief projection is not known" in text
+    assert "absent readings remain not known" in text
     assert "the current Briefs are the current Conductor's" not in text
 
 
@@ -1307,12 +1278,11 @@ def test_boom_help_uses_explicit_options_without_environment_or_removed_scope_fl
     ):
         assert retired not in text
     tool = "\n".join(_load_help_strings(entry_id="tool-mode"))
-    for option in ("--answer-agent", "--research-agent", "--helper-agent", "--combiner-model"):
-        assert option in tool
-    assert "no environment twins" in tool
-    assert "requested agent can be passed over" in tool
-    assert "`passed_over` records why" in tool
-    assert "explicit model is a separate path" in tool
+    assert "--answer-agent" in tool
+    for retired in ("--research-agent", "--helper-agent", "--combiner-model"):
+        assert retired not in tool
+    assert "no environment override" in tool
+    assert "Recorded program exclusions and native admission" in tool
     assert "not a successful substituted start" not in tool
 
 
@@ -1328,9 +1298,9 @@ def test_finder_help_describes_fresh_programless_search_without_company_inherita
 def test_boom_tool_help_preserves_declared_exclusions_and_actual_web_guidance() -> None:
     text = "\n".join(_load_help_strings(entry_id="tool-mode"))
     assert "Room.program(P).excluded_families" in text
-    assert "read_stage_exclusions" in text
-    assert "no web lookups when those exclusions are nonempty" in text
-    assert "no fixed Haiku-only helper rule" in text
+    assert "before choice and start" in text
+    assert "actual provider catalog" in text
+    assert "evidence and policy, not an invented session parent" in text
 
 
 def test_conductor_fork_help_separates_explicit_child_from_automatic_return_owner() -> None:

@@ -121,13 +121,12 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     check('A then B, A answering late: B stays on screen; A\'s newer answer waits in A\'s own place',P('.boom-dname').textContent.startsWith('Mutation Coherence')&&
       /Dispatching unit 7\./.test(P('.boom-detail').textContent)&&!/Waiting for/.test(P('.boom-detail').textContent)&&plain.model.program('[ap:ABC123]').payload.asOf===1800000050000);
     P('.boom-detail .boom-refresh').click();
-    P('[data-boom-act="fetch-program"]').click();
     check('↻ on a program: refresh true',same(pend[4].body,{schemaVersion:1,mode:'program',handle:'[ap:RUN001]',refresh:true})&&P('.boom-detail .boom-refresh').dataset.busy==='true');
     await answer(4,502,{schemaVersion:1,mode:'program',status:'error',error:'oc.sh view --json gave no output (exit 2): boom',servedAt:NOW,cacheHit:false});
     check('a failed refresh keeps the last good snapshot and its clocks, and says so',/^⚠ No new snapshot: oc\.sh view --json gave no output \(exit 2\): boom\. Still showing the one from .+ \(1 min ago\)\.$/.test(P('.boom-detail .boom-error')?.textContent||'')&&
       /Dispatching unit 7\./.test(P('.boom-detail').textContent)&&/Summary skipped\./.test(P('.boom-detail').textContent));
-    P('.boom-detail .boom-refresh').click();P('[data-boom-act="fetch-program"]').click();
-    P('.boom-detail .boom-refresh').click();P('[data-boom-act="fetch-program"]').click();
+    P('.boom-detail .boom-refresh').click();
+    P('.boom-detail .boom-refresh').click();
     await answer(6,200,env('programOther',{asOf:1800000040000}));await answer(5,200,env('programOther',{asOf:1800000020000}));
     check('two refreshes answered out of order: the newer snapshot stays (20 s old: just now), the error cleared',plain.model.program('[ap:RUN001]').payload.asOf===1800000040000&&
       /^Snapshot .+ · just now$/.test(P('.boom-detail .boom-snap').textContent)&&!P('.boom-detail .boom-error'));
@@ -181,8 +180,10 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         const u=new URL(String(url),parent.location.href);
         if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
         if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[],groups:[],errors:[],readAt:'2026-11-06T07:00:00Z'});
-        if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const markdown='# Node '+JSON.stringify(body.value)+'\\n\\nA document.';
-          return json(200,{schemaVersion:1,markdown,bytes:markdown.length,renderedAt:'2026-11-06T07:00:00Z',request:body});}
+        if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const request=body.render_request;
+          if(request?.kind!=='node'||typeof request.ref!=='string')throw new Error('The Boom link did not request a typed node.');
+          const markdown='# Node '+request.ref+'\\n\\nA document.';
+          return json(200,{schemaVersion:1,markdown,bytes:markdown.length,renderedAt:'2026-11-06T07:00:00Z',render_request:request});}
         if(u.pathname==='/api/view/roots')return json(404,{error:'not found'});
         if(u.pathname==='/api/boom'){const r=await fx.reply(JSON.parse(options.body));return json(r.status,r.data);}
         throw new Error('No real transport permitted: '+url);
@@ -221,12 +222,15 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     VBA('.boom-row').find(r=>r.dataset.handle==='[ap:ABC123]').click();await sleep(10);
     check('a program row: one program body through View\'s own fetch',same(fx.asked[2],{schemaVersion:1,mode:'program',handle:'[ap:ABC123]',refresh:false}));
     await answerView(200,env('programReady'));
+    check('phone: Boom has saved-question browsing and one read refresh, with no generation or editor controls',
+      !!VB('.boom-question-select')&&VBA('[data-boom-act="refresh-program"]').length===1&&
+      !VB('[data-boom-act="ask-question"], [data-boom-act="rebuild-program"], .boom-menu')&&!vw.opcBoomQuestion);
     check('the program in View\'s sheet: the same blocks, dense off on a phone',VBA('.boom-block').length===6&&VB('.boom').dataset.dense===undefined&&
       JSON.stringify(api.history().state.entries)===before);
     VB('.boom-open').click();await until(()=>fx.renders.length===2&&!api.state.busy,'the program rendered in View');
     const root=api.history().root();
     check('📄 closes the sheet and roots View at the program as a fresh root, "tapped in Boom" (one entry); the conversation and its pages are never asked',
-      g('boom').hidden&&same(fx.renders.at(-1).value,{node:'[ap:ABC123]'})&&root.handle==='[ap:ABC123]'&&root.from==='outside'&&root.where==='Boom'&&
+      g('boom').hidden&&fx.renders.at(-1).render_request.kind==='node'&&fx.renders.at(-1).render_request.ref==='[ap:ABC123]'&&root.handle==='[ap:ABC123]'&&root.from==='outside'&&root.where==='Boom'&&
       api.history().state.entries.length===1&&fx.showTurn.length===0&&fx.reveal.length===0);
     g('menu-open').click();g('menu-boom').click();await sleep(10);
     check('Boom again: its program still selected and shown, the list asked again',!g('boom').hidden&&VB('.boom').dataset.boomView==='program'&&VB('.boom-dname').textContent==='Example'&&fx.asked.at(-1).mode==='list');
@@ -241,7 +245,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       vd.elementFromPoint(at.x,at.y).dispatchEvent(type==='click'?new vw.MouseEvent(type,init):new vw.PointerEvent(type,init));}
     await until(()=>fx.renders.length===3&&!api.state.busy,'the tapped handle rendered');
     check('a handle tapped in a program\'s text: the sheet closes and View roots there, "tapped in Boom"; still no conversation call',g('boom').hidden&&
-      same(fx.renders.at(-1).value,{node:'[ap:DEC001]'})&&api.history().root().handle==='[ap:DEC001]'&&api.history().root().where==='Boom'&&fx.showTurn.length===0);
+      fx.renders.at(-1).render_request.kind==='node'&&fx.renders.at(-1).render_request.ref==='[ap:DEC001]'&&api.history().root().handle==='[ap:DEC001]'&&api.history().root().where==='Boom'&&fx.showTurn.length===0);
     // Maximized: Boom over it, and closing Boom leaves View maximized as it was.
     api.toggleMaximized(true);await sleep(10);const maxCalls=fx.max.length;
     g('menu-open').click();g('menu-boom').click();await sleep(10);await answerView(200,env('list'));
@@ -297,6 +301,9 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     check('desktop: dense, the list and the program side by side, no ‹, mouse-sized buttons (min '+dw.getComputedStyle(D('.boom-refresh')).minHeight+')',dd.documentElement.dataset.viewEmbed==='desktop'&&
       D('.boom').dataset.dense==='true'&&dshown(D('.boom-list'))&&dshown(D('.boom-detail'))&&rect(D('.boom-list')).right<=rect(D('.boom-detail')).left+1&&!dshown(D('.boom-back'))&&
       dw.getComputedStyle(D('.boom-refresh')).minHeight==='32px'&&DA('.boom-block').length===6);
+    check('desktop: Boom has saved-question browsing and one read refresh, with no generation or editor controls',
+      !!D('.boom-question-select')&&DA('[data-boom-act="refresh-program"]').length===1&&
+      !D('[data-boom-act="ask-question"], [data-boom-act="rebuild-program"], .boom-menu')&&!dw.opcBoomQuestion);
     dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
     check('desktop Escape closes Boom; the document under it is the same root',dg('boom').hidden&&dapi.history().root().handle==='[ap:ROOT02]');
   });

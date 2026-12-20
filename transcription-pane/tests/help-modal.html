@@ -76,7 +76,7 @@
       has(content.glance.rows[1].cells.join(' '),/Nothing to choose/,/\*\*Answers it itself\*\*/,/\*\*starts quick programs\*\* \(a full one only on your words\)/,/A program you named takes it as a follow-up; one it chose is \*\*offered\*\* it, and may decline/)&&
       has(content.glance.rows[2].cells.join(' '),/\*\*A short report\*\* and a For the human page/,/in its list for you/,/`Programs:` lines\*\* name each program it engaged, resumed, created or was declined by, or say `none`/)&&
       has(content.glance.rows[3].cells.join(' '),/the fork that handled something similar/,/`oc\.sh view --find` finds a fork's work as well as programs/)&&
-      has(content.glance.rows[4].cells.join(' '),/\*\*Every answer is kept for good\*\*, with a `🧾 Answer` node/,/\*\*brought up to date\*\* in minutes, or "nothing has changed"/,/reads free/)&&
+      has(content.glance.rows[4].cells.join(' '),/\*\*Every answer is kept for good\*\*, with a `🧾 Answer` node/,/compatible answer within its hour/,/full answer/,/reads free/)&&
       has(content.glance.rows[5].cells.join(' '),/\[\[steer\]\]/,/\[\[delivery confirmation\]\]/)&&
       content.glance.whyTitle==='What to hold on to'&&content.glance.why.length===4&&/^\*\*You never pick a tool\.\*\*/.test(content.glance.why[0])&&
       /final message only; a question, the whole answer/.test(content.glance.why[1])&&/With a question \(tool mode\)/.test(content.glance.why[2])&&/\*inside\* the question/.test(content.glance.why[2])&&
@@ -119,26 +119,27 @@
     check('content: no bare internal name in a closed row',!/registry|ConductorState|quick_state|policy|StageConfiguration|\breceipt\b/i.test(closed));
     check('content: the steer entry says delivery confirmation, never receipt',(()=>{const s=JSON.stringify(all.find(e=>e.id==='steer'));return /delivery confirmation/.test(s)&&!/receipt/i.test(s);})());
     const said=id=>JSON.stringify(all.find(e=>e.id===id)||{}),everything=JSON.stringify(content);
-    check('content: tool mode as specified: the gatherer always first, with its two jobs; large the default size; about 15 minutes; a stored answer asked again is brought up to date (or says nothing changed), --refresh builds it afresh; its specification',
-      /gatherer\]\]\*\* \(Grok 4\.7 at xhigh\), always/.test(said('tool-mode'))&&/`outside`/.test(said('tool-mode'))&&/`select`/.test(said('tool-mode'))&&
-      /`large` 250K, the default/.test(said('tool-mode'))&&/About 15 minutes a question/.test(said('tool-mode'))&&/brings it up to date from the changes/.test(said('tool-mode'))&&/Nothing in the program's records has changed since this answer/.test(said('tool-mode'))&&!/never rebuilt on its own/.test(everything)&&
-      /--refresh/.test(said('tool-mode'))&&/GMOCN3/.test(said('tool-mode')));
-    check('content: --research is gone: no entry, no flag (the gatherer\'s --research-agent stays)',!ids.includes('research-boom')&&!/--research(?!-agent)/.test(everything));
+    check('content: one answering agent gets the whole packet and TOC; hourly compatible reuse, full builds, actual usage and one attempt',
+      has(said('tool-mode'),/one tool-enabled answering agent/,/whole \[\[packet\]\] as a file/,/exact \[\[table of contents\]\]/,
+        /`large` 250K, the default/,/within its hour/,/queues a full build/,/failed-attempt cooldown/,/--refresh/,/LGYXOL/,
+        /No earlier-question selection or model call precedes enqueue/,/One attempt per run/,/Missing usage is not zero/));
+    check('content: cut research and selector flags are absent',
+      !ids.includes('research-boom')&&!/--research|--helper-agent|--combiner-model/.test(everything));
     check('content: ask queues through Mail (never into a turn in progress), --wait --max 540, every message labelled; no "first reply" or retired --when-idle anywhere',
       /delivery='queue'/.test(said('ask'))&&/--wait --max 540/.test(said('ask'))&&/assistant message final/.test(said('ask'))&&
       !/first reply|Written along the way|when-idle/i.test(everything));
     check('content: one boom, look or ask: no question shows the standing account, every question goes to tool mode; the stand-in is never another question\'s answer; the cost is measured; nothing left of a sealed answer to a question',
       /standing account/.test(said('verbose-boom'))&&/goes to tool mode/.test(said('verbose-boom'))&&!/gets an account of its own/.test(everything)&&
-      /Every question to the boom is answered this way/.test(said('tool-mode'))&&/Never an unrelated question's answer/.test(said('tool-mode'))&&/nearly repeats an earlier one, that earlier answer, labelled/.test(said('tool-mode'))&&
-      /Measured on real questions/.test(said('tool-mode'))&&!/15 to 35|You ask for it with `--tools`|Estimates, until/.test(everything));
+      /Every question to the boom is answered this way/.test(said('tool-mode'))&&/Never an unrelated question's answer/.test(said('tool-mode'))&&/explicitly labelled standing account/.test(said('tool-mode'))&&
+      /Actual native usage/.test(said('tool-mode'))&&!/15 to 35|You ask for it with `--tools`|Estimates, until/.test(everything));
     const boomItems=ksec('questions').items,boomTable=(boomItems.find(i=>i.table)||{}).table;
     check('content: the boom\'s two modes side by side under its heading: look (no question, the sealed writer, kept current by itself, at once) and ask (one program, tool mode, brought up to date when asked again, about 15 minutes), then why there are two',
       !!boomTable&&boomItems.indexOf(boomItems.find(i=>i.table))===boomItems.findIndex(i=>i.group==='The boom')+1&&
       /^Look: no question$/.test(boomTable.columns[1])&&/^Ask: a question$/.test(boomTable.columns[2])&&boomTable.rows.every(r=>r.length===3&&r.every(Boolean))&&
-      /sealed writer/.test(JSON.stringify(boomTable))&&/By itself/.test(JSON.stringify(boomTable))&&/Asked again: within the hour, the stored answer; later, brought up to date/.test(JSON.stringify(boomTable))&&
-      /About 15 minutes/.test(JSON.stringify(boomTable))&&/--no-summary/.test(JSON.stringify(boomTable))&&
+      /sealed writer/.test(JSON.stringify(boomTable))&&/next due verbose request queues a full build/.test(JSON.stringify(boomTable))&&/Asked again: within the hour, the compatible stored answer; later, a full build/.test(JSON.stringify(boomTable))&&
+      /Actual duration and usage/.test(JSON.stringify(boomTable))&&/--no-summary/.test(JSON.stringify(boomTable))&&
       boomTable.rows.some(r=>r[0]==='Kept'&&/for good, with a `🧾 Answer` node/.test(r[2]))&&
-      has((boomItems[boomItems.indexOf(boomItems.find(i=>i.table))+1]||{}).note||'',/Why two modes/,/Its answer is kept for good/,/brought up to date from what changed/,/`--refresh`/)&&!/kept until you ask again/.test(everything)&&
+      has((boomItems[boomItems.indexOf(boomItems.find(i=>i.table))+1]||{}).note||'',/Why two modes/,/Its answer is kept for good/,/a full build when requested and due/,/`--refresh`/)&&!/kept until you ask again/.test(everything)&&
       /With a question \(tool mode\)/.test(content.glance.why[2])&&!/In tool mode \(`--tools`\)/.test(everything));
     check('content: -v --no-summary has its own entry: no model and no agent, the check-in recipe, what it shows and from where, --no-summary winning over a question',
       /No model is called, no agent is started or asked/.test(said('no-summary-boom'))&&/-v --since 1h --no-summary/.test(said('no-summary-boom'))&&
@@ -148,58 +149,47 @@
       /the card/.test(all.find(e=>e.id==='no-summary-boom').brief[0].title)&&/not the program's root note, which can run to hundreds of KB/.test(said('no-summary-boom'))&&
       /`oc\.sh card`/.test(said('no-summary-boom'))&&/refused past 1,400/.test(said('no-summary-boom'))&&/Three ways to boom one program/.test(said('no-summary-boom'))&&
       /a short message prints whole/.test(said('no-summary-boom'))&&/would recurse/.test(said('no-summary-boom')));
-    // ---- The boom, stage by stage: what each of its readers receives (the code at companion main 75603a9)
+    // ---- The simplified Boom contract: one writer or one tool-enabled answerer.
     const stages=kinds.sections.find(s=>s.id==='boom-stages')||{items:[],lead:[]},stageTables=stages.items.filter(i=>i.table).map(i=>i.table);
     const under=name=>{const at=stages.items.findIndex(i=>i.group&&i.group.includes(name));let out='';
       for(let i=at+1;at>=0&&i<stages.items.length&&!stages.items[i].group;i++)out+=JSON.stringify(stages.items[i]);return out;};
-    check('content: The boom, stage by stage is a section of its own, with no entries: two modes, one material; the two modes on one table (under, over, the threshold: 300K, and 250K by default); then its two footnotes, the delta (*) and the thread (†)',
+    check('content: Boom has two modes, one writer or answerer, a soft standing target and no cut pipeline notes',
       kinds.sections.indexOf(stages)===7&&stages.title==='The boom, stage by stage'&&!entriesOf(stages).length&&(stages.cards||[]).length===2&&
-      /Two modes, one material/.test(stages.lead[0])&&has(stages.lead.join(' '),/Both are fed the same material/,/only two boom modes that call a frontier model/)&&
-      stages.items.findIndex(i=>i.table)===1&&stageTables[0].columns.join('|')==='|Under the threshold|Over the threshold|The threshold'&&stageTables[0].rows.length===2&&
+      /Two modes, one material/.test(stages.lead[0])&&has(stages.lead.join(' '),/Both are fed the same material/,/one tool-enabled answering agent/)&&
+      stages.items.findIndex(i=>i.table)===1&&stageTables[0].columns.join('|')==='|Reader|Material|Size policy'&&stageTables[0].rows.length===2&&
       stageTables.every(t=>t.rows.every(r=>r.length===t.columns.length&&r.every(Boolean)))&&
-      has(stageTables[0].rows[0].join('\n'),/^\*\*Standing account\*\*/,/No gatherer: the writer reads the whole packet/,/about 450K tokens/,/a delta\*\./,/\*\*300K tokens\*\*/)&&
-      has(stageTables[0].rows[1].join('\n'),/^\*\*Tool mode\*\*/,/The gatherer still runs/,/about 200K tokens/,/\*\*250K tokens by default\*\*/,/`medium` 150K/)&&
-      (()=>{const notes=stages.items.filter(i=>i.note).map(i=>i.note);return notes.length===3&&has(notes[0],/No threshold decides what a gatherer may read/,/handed the whole packet as a file/,/Both thresholds act on the last reader/,/700K tokens/,/375K by default/)&&
-        has(notes[1],/^\* \*\*The standing account's \[\[delta\]\]\*\*/,/three deltas/,/a day old/)&&has(notes[2],/^† \*\*Tool mode's \[\[thread\]\]:\*\*/,/last ten/,/80K tokens/,/--standalone/);})());
-    check('content: who is handed what, the four readers side by side: the frame to all four, inline and whole; the references block never to the writer; the sessions index to tool mode only; the table of contents to gatherers only; the packet a file for a gatherer',
-      stageTables[1].columns.length===5&&(()=>{const row=name=>stageTables[1].rows.find(r=>r[0].includes(name))||[];
-        return row('The frame').slice(1).every(c=>c==='Inline, whole.')&&/^Never/.test(row('references block')[1])&&row('references block').slice(2).every(c=>c==='Inline.')&&
-          /^Never/.test(row('sessions index')[1])&&/^Never/.test(row('sessions index')[2])&&row('sessions index').slice(3).every(c=>c==='Inline.')&&
-          /^Never/.test(row('table of contents')[1])&&/132,000/.test(row('table of contents')[2])&&/^Never/.test(row('table of contents')[4])&&
-          /A file, whole/.test(row('The packet')[2])&&has(row('The packet')[3],/A file, whole/,/264,000/)&&/Only over 300K tokens/.test(row('Runs')[2]);})());
+      has(stageTables[0].rows[0].join('\n'),/^\*\*Standing account\*\*/,/One sealed shared writer call/,/protected core whole/,/Soft 300K-token target/)&&
+      has(stageTables[0].rows[1].join('\n'),/^\*\*Tool mode\*\*/,/One tool-enabled answering agent/,/Whole packet and exact TOC/,/not packet truncation/)&&
+      (()=>{const notes=stages.items.filter(i=>i.note).map(i=>i.note);return notes.length===1&&has(notes[0],/Reuse, then a full build when due/,/failed-attempt cooldown/,/Ordinary reads never make a build/);})());
+    check('content: the two readers share the whole frame; only the answering agent has a file map and saved Q&A locators',
+      stageTables[1].columns.length===3&&(()=>{const row=name=>stageTables[1].rows.find(r=>r[0].includes(name))||[];
+        return row('The frame').slice(1).every(c=>c==='Inline, whole.')&&/^Never/.test(row('references block')[1])&&/Inline reference lines/.test(row('references block')[2])&&
+          /packet-toc\.md/.test(row('table of contents')[2])&&/A file, whole/.test(row('The packet')[2])&&
+          /--asked/.test(row('Saved Q&A')[2])&&/answer\.md/.test(row('What it produces')[2]);})());
     check('content: the packet holds the program\'s own material only (nothing merely referenced is rendered), earlier-record Docks included; what is guaranteed and what is soft; earlier plans labelled not current, one live ConductorState',
       has(under('The packet'),/own material only/,/earlier-record Dock/,/Nothing merely referenced is ever rendered into it/,/\(not current\)/,/the one live ConductorState/,
-        /Guaranteed, whatever the size/,/\*\*Soft:\*\*/,/400,000 characters/,/100,000 characters/,/## Source qualifications/));
-    check('content: the always-read frame: the Card whole, the SkyView, every current Brief, a quick program\'s assignment; always inline, never only in a file; every reader, the same text; the fallback only past half the ceiling (770,000 · 412,500)',
-      has(under('always-read frame'),/each part whole/,/📇 Card/,/\[\[SkyView\]\]/,/every current \[\[Brief\]\]/,/original assignment/,/Always inline in the prompt, never only in a file/,
-        /every reader, the same text/,/never depends on a gatherer/,/770,000 characters/,/412,500/,/never cropped/));
-    check('content: the references block: Part A parsed never pasted, the curated DECISION list (only what the packet neither carries nor names); every gatherer and the answering agent, never the standing account\'s writer, and why',
+        /Guaranteed, whatever the size/,/\*\*Soft:\*\*/,/soft 300K-token target/,/unknown dates last/,/## Source qualifications/));
+    check('content: the frame keeps actual recorded core whole without reconstructing invocation readings',
+      has(under('always-read frame'),/each part whole/,/📇 Card/,/\[\[SkyView\]\]/,/recorded \[\[Brief/,/actual quick assignment/,
+        /Always inline in the prompt, never only in a file/,/unrecorded complete invocation reading set/,/not known/));
+    check('content: the references block is parsed, never pasted, for the answering agent and not the tool-free writer',
       has(under('references block'),/outside it/,/Part A: what the StageConfiguration names/,/`policy:` block/,/Parsed, never pasted/,/curated DECISION list/,/neither carries nor names/,
-        /Never the DECISION's body/,/every gatherer, in both modes/,/tool mode's answering agent/,/Who does not:\*\* the standing account's writer/,/no tools to open them/,/never capped, never cropped/));
-    check('content: what tool mode adds (an index of the program\'s sessions only, the thread, the question last) and the delta\'s two files; the thresholds with their numbers, and none on what a gatherer may read',
-      has(under('What tool mode adds'),/one part, the program's sessions/,/The standing account gets no index/,/`earlier N`/,/`C0001`/)&&
-      has(under('Routing by size'),/characters ÷ 2\.2/,/300K tokens/,/250K by default/,/About 450K tokens/,/0\.8 × D/,/700K tokens/,/1\.5 × D/,/No limit: the whole packet file/,/132,000 characters inline/,/264,000 characters/));
-    check('content: the table of contents: gatherers only, block ids (B0001, in each block\'s own heading), a line\'s grammar, its groups, the 132,000 budget and the walk-back (DECISION and FINAL lines last, the oldest first; the current records never), packet-toc.md',
-      has(under('The table of contents'),/For gatherers only/,/never the writer, never the answering agent/,/`B0001`/,/`### B0001 · …`/,/‹id› L‹first›-‹last› ‹size› ‹kind› ‹handle› ‹title›/,/`DECISION\+`/,
-        /`packet-toc\.md`/,/132,000 characters/,/keeps its DECISION and FINAL\/PREFIX lines/,/the oldest first/,/Never folded or collapsed, at any size/,/by reference/));
-    check('content: a small program\'s packet inline (the outside job only, at most 264,000 characters, byte for byte the file); the gatherer hands over a list, not a write-up, and Python renders every item',
-      has(under('inline packet'),/`outside` job only/,/264,000 characters/,/byte for byte the file/,/\*\*Never\*\* on the `select` job/)&&
-      /a list, not a write-up/.test(JSON.stringify(stages))&&has(under('What the gatherer hands over'),/`ap HANDLE`/,/`symbol NAME`/,/beacon\.snippet/,/`earlier N` \(tool mode\)/,/three places only/)&&
-      has(under('How Python renders the list'),/Python fetches every item/,/already in the packet/,/SECTION 3\/12/,/Research source gap/,/## Gathered for this question/,/view_run --measure/));
-    check('content: each reader\'s prompt in order (inline or a file), the ceiling\'s steps and what is never dropped, and the headings above every block',
-      (()=>{const order=stageTables.find(t=>t.columns[0]==='Reader')||{rows:[]},heads=stageTables.find(t=>t.columns[0]==='Where')||{rows:[]};
-        return order.rows.length===7&&has(order.rows[2].join('\n'),/over 300K only/,/`# The frame` → `# The references` → the table of contents/)&&
-          has(order.rows[6].join('\n'),/Tool mode's delta/,/no gatherer/,/merge, never append/,/## The earlier answer, verbatim/,/at most 50K tokens/,/the question, last/,/`changes\.md`/,/`deterministic-packet\.txt`/)&&
-          /asked by ‹agent›/.test(order.rows[3][1])&&
-          has(order.rows[3].join('\n'),/job `outside`/,/`# The packet`/)&&has(order.rows[5].join('\n'),/answering agent/,/`## Gathered for this question`/,/your question, last/)&&
-          heads.rows.length===7&&has(JSON.stringify(heads),/### B0412 · decision/,/### C0001/,/SECTION 3\/12/,/\[snippet:/,/Research source gap/);})()&&
-      has(under('The ceiling'),/One trim turn/,/the oldest evidence is dropped/,/Never dropped:\*\* the frame/,/every DECISION/,/no model is called/));
-    check('content: the boom\'s other entries agree: tool mode\'s under-threshold case is never called the direct route; both modes read the earlier-record Docks; the look-or-ask table says what each is handed; the Glossary has the new words',
-      !/direct route/i.test(everything)&&!/which the standing account does not read/.test(everything)&&/as for the standing account/.test(said('tool-mode'))&&
+        /Never the DECISION's body/,/the one answering agent/,/Who does not:\*\* the standing account's writer/,/no tools to open them/,/never capped, never cropped/));
+    check('content: the question gets exact file ranges and older-answer routes, never a pre-queue selection',
+      has(under('files and history'),/deterministic-packet\.txt/,/packet-toc\.md/,/exact LF file line ranges/,/--asked/,/--answer RUN/,
+        /no earlier answer is selected before enqueue/,/actual waiting requester/,/answer\.md/,/unchecked\.md/));
+    check('content: size is a soft standing target or answerer preference, not a refusal or a replay',
+      has(under('Size and one attempt'),/soft target/,/same one writer call/,/protected record is cropped/,/complete packet remains on disk/,
+        /One attempt/,/No automatic second seat or model replay/,/partial answer is kept/));
+    check('content: publication preserves exact answers and the App is read-only with its retained use touch',
+      has(under('Publication and read-only browsing'),/claim fence/,/never overwrites an earlier permanent answer/,
+        /separate standing and question lanes/,/awaits every child/,/without another model call/,/list, program, questions and answer only/,/Boom.touch/));
+    check('content: the Boom entries agree with the two-reader contract and the glossary removes cut machinery',
       has(said('tool-mode'),/whole \[\[packet\]\] as a file/,/\[\[references block\]\]/,/\[\[table of contents\]\]/)&&has(said('verbose-boom'),/\[\[packet\]\]/,/always-read \[\[frame\]\]/,/The boom, stage by stage/)&&
       boomTable.rows.some(r=>r[0]==='What it is handed'&&/\[\[packet\]\]/.test(r[1])&&/\[\[references block\]\]/.test(r[2]))&&
-      ['packet','frame','references block','curated decision list','table of contents','block id','inline packet','earlier-record dock','manifest','dossier','delta','ceiling','decision','final']
-        .every(t=>terms.has(t))&&/sessions/.test(terms.get('other-sources index').text)&&!/outside references its decisions name/.test(everything));
+      ['packet','frame','references block','curated decision list','table of contents','block id','earlier-record dock','decision','final']
+        .every(t=>terms.has(t))&&['gatherer','thread','delta','manifest','dossier','ceiling','inline packet'].every(t=>!terms.has(t))&&
+        /sessions/.test(terms.get('other-sources index').text));
     // ---- The kinds tab's new truths: the one fork call, what comes back, again or later, the boom's history (main 9dcbab2b)
     const kcode=id=>ksec(id).items.filter(i=>i.code).map(i=>i.code.join('\n')).join('\n'),ktables=id=>ksec(id).items.filter(i=>i.table).map(i=>i.table);
     check('content: How it works says it in plain words first (your names, one call, the fork deciding as it goes, a report whose Programs lines the Manager keeps), then a flow sketch with the real commands and a who-does-what table',
@@ -231,7 +221,7 @@
       has(said('fork-page'),/oc\.sh view \\"\[ap:RESULT\]\\"/,/oc\.sh human \\"\[ap:RESULT\]\\"/,/no model, nothing built, nothing written/,/run_result_pages/));
     check('content: a question from outside a program is filed in that program, with a pointer line in the asker\'s own record; the offer travels as an ask; the boom\'s own asks fall under the same rule; no line says they are recorded outside the program',
       has(said('ask'),/filed \*\*in that program\*\*/,/💬 Q&A \[ap:…\] · asked \[ap:PROG\] · \\"‹first words›\\"/,/The offer travels as an ask/,/A fork can be asked again/,/asked_from_outside/)&&
-      has(said('tool-mode'),/the question selector/,/\(`base`\)/,/\(`related`\)/,/a mere mention never counts/,/Up to 40 older questions are offered to the gatherer/,/`--standalone` is accepted and ignored/,
+      has(said('tool-mode'),/answering agent/,/permanent Q&A locators/,/`--standalone` remains accepted and ignored/,
         /each of their asks is filed in the program asked/,/the answer's `🧾 Answer` node is written beneath `🧰 Boom answer`/)&&
       !/recorded outside the program|the follow-up matcher|follow-up combiner|No Anchor Point|keeps the question out of your thread/.test(everything));
     check('content: the boom\'s history, free: --asked with who asked, --answer RUN exactly as stored, the 🧾 Answer node and --keep-under; a program\'s own agents encouraged, never required, sharing one history; oc.sh engage and its moves',
@@ -240,18 +230,18 @@
       has(said('boom-inside'),/strongly encouraged to ask the boom, and never required/,/From the boom: \[ap:‹answer›\]/,/NPXTVF/)&&
       has(said('engage'),/`read`, `ask`, `boom`, `tell`, `follow-up`, `offer`, `resume`, `reopen`, `new`/,/`--force-context`/,/‹handle› · unresolved · ‹why›/,/FWSV8B\] §2/)&&
       entriesOf(ksec('questions')).map(e=>e.id).join(' ')==='ask compact-boom verbose-boom no-summary-boom tool-mode named-boom asked answer boom-inside engage boom-pane'&&
-      has(ksec('questions').lead.join(' '),/\*\*Every boom answer is kept for good,\*\*/,/brought up to date/,/strongly encouraged to ask it too, never required/,/everyone shares one history/));
+      has(ksec('questions').lead.join(' '),/\*\*Every boom answer is kept for good,\*\*/,/compatible exact-question answer within its hour/,/queues a full build/,/strongly encouraged to ask it too, never required/,/everyone shares one history/));
     check('content: doorbells: one row for every fork call; edge cases name a fork still at work, a declined offer, a fork that stopped before reporting, the rare unchanged answer on a running quick program, and the fork\'s own room choice; a worked example and a pages aside, each rule with its owner; zero dead forklift flags anywhere',
       (()=>{const d=kinds.sections.find(s=>s.id==='doorbells'),rows=(d.items.find(i=>i.table)||{table:{rows:[]}}).table.rows;
         return rows.filter(r=>/fork/i.test(r[0])).length===1&&/any fork or fork boom/.test(rows.find(r=>/fork/i.test(r[0]))[0])&&!rows.some(r=>/^A forklift call/.test(r[0]));})()&&
       (()=>{const cases=(ksec('edges').items.find(i=>i.list)||{list:[]}).list,names=cases.map(c=>c[0]).join('|');
-        return /^Asking an agent that is in the middle of its work/.test(names)&&has(names,/A fork still at work/,/A program the fork chose said no/,/A fork that stopped before reporting/,/"Nothing has changed", on a running quick program/)&&
+        return /^Asking an agent that is in the middle of its work/.test(names)&&has(names,/A fork still at work/,/A program the fork chose said no/,/A fork that stopped before reporting/)&&
           /only when it is approaching 70%/.test((cases.find(c=>/nearly full/.test(c[0]))||['',''])[1])&&!/forklift window|A forklift that stopped/.test(names)&&!/--allow-high-context|--doorbell|oc\.sh doorbells|seat wait --fork/.test(JSON.stringify(ksec('edges')));})()&&
       has(kcode('example'),/Offer from fork cc-…/,/DECLINE: /,/- engaged \[ap:PAGING\]/,/- declined \[ap:ARCHIVE\]/,/- created \[ap:TIMER\]/,/Worker: cc-… · fork of Manager-Session-NNN/,/oc\.sh view --find/,/oc\.sh human/)&&!entriesOf(ksec('example')).length&&
       !entriesOf(ksec('pages')).length&&ksec('pages').items.filter(i=>i.list).length===2&&ktables('pages').length===1&&
       ksec('pages').items.filter(i=>i.list)[0].list.every(x=>/\[ap:[A-Z0-9]{6}\]/.test(x[0]))&&
       /the Jobs · Questions · Messages tab rewritten in the Conductors tab's shape/.test(content.checked)&&/9dcbab2b/.test(content.checked)&&
-      ['offer','programs block','oc.sh engage','fork','thread','delta'].every(t=>terms.has(t))&&
+      ['offer','programs block','oc.sh engage','fork'].every(t=>terms.has(t))&&!terms.has('thread')&&!terms.has('delta')&&
       !/--forklift|--allow-high-context|--doorbell|oc\.sh seat wait --fork|oc\.sh doorbells|forklift_wait/.test(everything));
     // ---- The allocator tab: the allocator as it runs from 18 November 2026 (Allocator-NNN, one Opus agent), checked against the
     // code on main at 995bc532 (oc_posture.py, usage_db_quota.py, oc_allocator_agent.py, oc_seat_posture.py, oc_kimi_seats.py) and its own pages,
@@ -973,14 +963,14 @@
       !qa('details.opc-help-entry',pageOf('example')).length&&!qa('tbody tr',table()).some(r=>r.classList.contains('opc-help-here')));
     secs()[7].click();await sleep(10);
     const sp=()=>pageOf('boom-stages'),spTables=()=>qa('.opc-help-table',sp());
-    check('desktop: The boom, stage by stage, a section of its own above the rule: the two modes on one table, its three notes, who is handed what, then every stage under its own heading; no entry rows, no row of the organizing table marked, the page never wider',
+    check('desktop: Boom stages show the two-reader tables, one reuse note and six stages within the page',
       current()==='boom-stages'&&shown(sp())&&!secs()[7].classList.contains('opc-help-aside')&&secs()[8].classList.contains('opc-help-aside')&&
       !qa('tbody tr',table()).some(r=>r.classList.contains('opc-help-here'))&&!q('.opc-help-cols',sp())&&!qa('details.opc-help-entry',sp()).length&&
       qa('.opc-help-card',sp()).length===2&&spTables().length===stageTables.length&&
-      qa('thead th',spTables()[0]).map(t=>t.textContent).join('|')==='|Under the threshold|Over the threshold|The threshold'&&qa('tbody tr',spTables()[0]).length===2&&
-      qa('thead th',spTables()[1]).length===5&&qa('.opc-help-note',sp()).length===3&&/^\* The standing account/.test(qa('.opc-help-note',sp())[1].textContent)&&/^† Tool mode/.test(qa('.opc-help-note',sp())[2].textContent)&&
+      qa('thead th',spTables()[0]).map(t=>t.textContent).join('|')==='|Reader|Material|Size policy'&&qa('tbody tr',spTables()[0]).length===2&&
+      qa('thead th',spTables()[1]).length===3&&qa('.opc-help-note',sp()).length===1&&/^Reuse, then a full build/.test(qa('.opc-help-note',sp())[0].textContent)&&
       qa('.opc-help-group',sp()).length===stages.items.filter(i=>i.group).length&&/Stage 1 · The packet/.test(qa('.opc-help-group',sp())[2].textContent)&&
-      /Stage 11 · The ceiling/.test(sp().textContent)&&main().scrollTop===0&&main().scrollHeight>main().clientHeight&&main().scrollWidth<=main().clientWidth+1);
+      /Stage 6 · Publication and read-only browsing/.test(sp().textContent)&&main().scrollTop===0&&main().scrollHeight>main().clientHeight&&main().scrollWidth<=main().clientWidth+1);
     secs()[8].click();await sleep(10);
     check('desktop: Doorbells, out of the way at the end of the contents: a table of the wait, when it rings and what it carries',current()==='doorbells'&&
       qa('.opc-help-table thead th',pageOf('doorbells')).map(t=>t.textContent).join('|')==='The wait|Rings when|Carries'&&qa('.opc-help-table tbody tr',pageOf('doorbells')).length>=5&&
@@ -1278,8 +1268,8 @@
     pov.querySelector('.opc-help-toc-sec[data-section="boom-stages"]').click();await sleep(10);
     const pst=pq('.opc-help-page[data-section="boom-stages"]'),pmodes=pst.querySelector('.opc-help-table tbody tr');
     check('phone: The boom, stage by stage: each row of its tables is a card, a cell under its column\'s name, and nothing is wider than the screen',shown(pst)&&!shown(pask)&&
-      pw.getComputedStyle(pmodes).display==='block'&&pw.getComputedStyle(pmodes.cells[1],'::before').content==='"Under the threshold"'&&
-      pw.getComputedStyle(pmodes.cells[3],'::before').content==='"The threshold"'&&rect(pmodes.cells[2]).top>=rect(pmodes.cells[1]).bottom-1&&
+      pw.getComputedStyle(pmodes).display==='block'&&pw.getComputedStyle(pmodes.cells[1],'::before').content==='"Reader"'&&
+      pw.getComputedStyle(pmodes.cells[3],'::before').content==='"Size policy"'&&rect(pmodes.cells[2]).top>=rect(pmodes.cells[1]).bottom-1&&
       [...pst.querySelectorAll('.opc-help-table td, .opc-help-text, .opc-help-note, .opc-help-card')].every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
     pqa('[role="tab"]')[1].click();await sleep(10);
     const pal=pq('.opc-help-kinds-pane[data-tab="allocator"]'),pag=pq('.opc-help-glance[data-tab="allocator"]'),parow=pag.querySelector('tbody tr'),phow=pal.querySelector('.opc-help-page[data-section="al-how"]');

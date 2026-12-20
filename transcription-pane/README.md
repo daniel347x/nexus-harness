@@ -2396,8 +2396,8 @@ and size checks run as for typing. Ctrl+V still pastes plain text. A copy that p
 ### Several drafts, each refining in the background (desktop and phone)
 
 One page owns every unsent word. On `/m` the main composer (with the ↳ reason and ＋ New Manager
-paragraphs), ↩ Reply's instruction, blocks and meanwhile words, and every shared note window and Boom
-question are views of one composer: `static/composer-core.js` (the pure state and its effects),
+paragraphs), ↩ Reply's instruction, blocks and meanwhile words, and every shared note window
+are views of one composer: `static/composer-core.js` (the pure state and its effects),
 `static/composer.js` (the page shell), `static/composer-view.js` (one box: its textarea, strip, recorder
 controls and status) and `static/composer-delivery.js` (the Send adapters the phone boxes and the desktop
 Reply call). Its one snapshot is `pane_composer_v1`. A box never holds words of its own; it shows the pill
@@ -2466,14 +2466,14 @@ owns the page's Send slot. While a dictated chunk is still on its way the RA&B a
 (only a manual Refine shows Cancel). There is no whole-reply Delete; pills are deleted one at a time and
 the bin holds the last one.
 
-**📝 Note windows, 💥 Boom, ↳ and ＋** use the same pills. A note's **Save** is its Send: it closes at once
+**📝 Note windows, ↳ and ＋** use the same pills. A note's **Save** is its Send: it closes at once
 and queues behind the pill's work, and only the note saver's acknowledgement removes it, runs `afterSave`
 and lets the next note open. A pill keeps its own `afterSave` and its done status across a reopen. **Delete
 note** is an empty Save (it asks once); **Cancel** closes and puts changed words in the bin (an unchanged
 Cancel discards nothing); **✕ Close** and Escape keep the words. RA&S and ✍️ Short / Full, then Save queue
 on the same list; a failed writer, a stopped Refine & Save and a reply that did not arrive each say so in
-plain words, and a lost reply is named as not having arrived rather than as a refusal. A Boom answer and a
-↳ or ＋ launch use their existing bridges as adapters, and a launch is acknowledged only once it holds its
+plain words, and a lost reply is named as not having arrived rather than as a refusal. A
+↳ or ＋ launch uses its existing bridge as an adapter, and a launch is acknowledged only once it holds its
 captured opening. The phone's launch box closes synchronously.
 
 **The desktop main box is deferred.** `drafts.js` and its versioned store (`pane_drafts_v1:<id>~<owner>~<rev>`)
@@ -3073,8 +3073,8 @@ models/targets in another client during Send. Nothing edits CodeNomad's installe
 
 **🎙 in every Refine box, desktop and phone.** The main draft, Reply's instruction and topic pills, the Edit Note
 window (messages, calls, Programs session notes, saved views and Recent roots), New Manager and sub-session extra
-words, and Boom's question box use the shared microphone engine. The phone main and session-start
-boxes, shared note windows and Boom now use the composer directly; the deferred desktop main/start
+words use the shared microphone engine. The phone main and session-start
+boxes and shared note windows now use the composer directly; the deferred desktop main/start
 paths retain `static/dictation-flow.js` over `opcDictation.create`.
 The shared control says **🎙 Record** while idle (the phone main box keeps its large 🎙). In Reply it is the leftmost
 button under the edit box; its **?** help identifies ElevenLabs, separate from Wispr's keyboard. Tap **🎙 Record** to
@@ -3093,7 +3093,6 @@ The phone core structures at Finish, at an explicit Structure action and, in the
 | Reply instruction or topic pill | The replied-to turn and its own conversation; a pill also has its summary | **📤 Continue Reply**: Short blocks from an instruction, the existing Reply Send from a topic pill; hold for Finish only |
 | Edit Note | Its item or session; a View note's Refine reads no context | **📤 Save note** finishes and saves; hold for Finish only |
 | New Manager or sub-session extra words | The existing selected conversation; the opening template is not refined | **■ Finish**, then the existing Start or Send |
-| Boom question | The program's standing account or card, never Manager history | **📤 Finish and send** to that program's Boom |
 
 **Reply follows its own stages.** The recorder uses the main composer's **PAUSED** face and **hold: finish** hint.
 After dictating an instruction, pause and tap **📤** for Short blocks; **✍️ Full** chooses Full blocks. The last chunk
@@ -3367,7 +3366,7 @@ transactional multi-tab archive or synchronized unsent edits. Copy/export import
 brain dumps to a file. Unsaved dictation before any Refine/Send still depends on the ordinary debounced draft save.
 No earlier lost originals can be reconstructed by this update.
 
-Shared **Edit Note** windows and **Boom questions** use the composer's one snapshot, current words, one Undo and one
+Shared **Edit Note** windows use the composer's one snapshot, current words, one Undo and one
 Restore slot, not these main-box originals or an owned recovery store. They import no old drafts. Storage failure
 keeps typing and Save or Send usable in memory; independent browser origins keep independent unsent words.
 
@@ -4606,37 +4605,15 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   and Records projection. The browser has renderers for those richer blocks; their presence in the interface does
   not establish that this route supplies them. That full program projection remains an integration requirement.
   The snapshot's age and the account's publication age are separate.
-- **Refresh:** **↻ → Fetch the latest** reads the account and question list without requesting a build.
-  **Run a new standing account** sends a `rebuild` request with its operation id; it does not launch the CLI's
-  `-v --refresh`. Build admission and browser observation have the integration gaps below, so a press is not evidence
-  that a new account was queued or published. A readable older account keeps its own publication time.
+- **Refresh:** **↻ Fetch the latest** reads the account, saved question list and selected answer without requesting
+  a build. It is available during an automatic-build cooldown. A readable older account keeps its publication time.
 - **Question booms:** the dropdown below the program's header offers **Standing account**, then every stored question
   about this program, newest answered first, whoever asked it, with its date and first words. A choice sends the
   `answer` mode with the stored run id; the bridge reads `Room.boom_answer`, not a new summary or CLI child.
   A non-standing question returns `record.answer`; a standing answer instead has top-level `text` and `body`.
-  The question browser accepts the former, not the latter. **⋯ → Ask a new question** opens a separate instance of
-  the App's shared composer: Wispr Flow remains available, and **🎙**, pause and chunk/finish
-  controls use the one page recorder on both devices, with an explicit final structure pass and no idle pass. Refine reads this program's standing account or card
-  through the context service, best effort, never the selected Manager's history. Selection, After --- and Undo work
-  as in the other boxes. Close keeps unsent words on this device. **Send question** (also Ctrl/⌘+Enter, F4 or Shift+F11)
-  closes the window and submits the intended tool question through the same page Send slot, bypassing the Manager;
-  the Manager's draft and target stay untouched. Its program and cast are captured at the tap. Failed or uncertain
-  answers retain words and id for explicit retry; a changed cast starts a new operation. Reopened later words are not
-  cleared by an earlier acknowledgement, and retained operations remain selectable when more than one exists. No old
-  Boom buffer is imported or written: all current words use the one composer snapshot. The
-  answer joins the dropdown when it lands. Leave or reload the page and **Fetch the latest** picks it up later.
-  The window also offers, before Send, a **model and thinking level** for the boom's **answering agent** and its
-   **question gatherer**: one select per role, options grouped by model with the agent name as each value. A new question
-   preselects **Default**, labelled from the bridge's declared stage default; reopening or reloading a retained
-   operation restores its captured agents without a picker gesture. The read-only `cast` response lists the static
-  quick-agent catalog and declared defaults, with catalog/model-ruling diagnostics. Its `companyFacing` and
-  `nonChinese` fields are `null`: this is not a program-filtered permitted cast, and the displayed Default is not a
-  certificate of the seat that would start. Program exclusions are the recorded
-  `Room.program(P).excluded_families`; `read_stage_exclusions` re-reads them before a stage and `choose_boom_seat`
-  delegates actual selection to the seat chooser. There is no environment override. Omitting a choice leaves that
-  role to the owner; it does not revive an environment default or infer company policy. Program-filtered picker
-  admission remains unresolved. A changed cast uses a new operation id; the current bridge passes explicit names
-  to the producer unchanged, rather than validating them as a second admission path.
+  The question browser accepts the former, not the latter. Each selection names its permanent record; a newer answer
+  to the same words does not replace the older record. The App cannot initiate generation, select a cast or compose
+  a question. Fetch the latest picks up answers published by other callers.
 - **Back and forth:** the browser keeps last-good slots for each program, so switching back can paint the previous
   result while it requests another read. Every selection sends a request. The bridge has no ten-minute payload
   cache or shared in-flight child and always adds `cacheHit: false`. A failed read keeps the last good snapshot
@@ -4655,33 +4632,22 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   empty successful list. There is no bridge worker thread, detached owner, request cache, shared-child coalescer or
   child deadline. The request does not register a restart hold for that child.
   `program` reads `Room.boom`; `questions` reads its permanent history through `oc_view_cache.Cache.questions`;
-  `answer` reads `Room.boom_answer` and records a non-standing answer open through `Boom.touch`;
-  `operation` reads `Room.boom_run` by the supplied operation id. These modes and `cast` start no CLI child.
+  `answer` reads `Room.boom_answer` and records a non-standing answer open through `Boom.touch`.
+  Those three read modes start no CLI child.
   Room and blob errors retain their typed failures.
 
-  **Build and browser integration gaps:** `ask` and `rebuild` call `Boom.enqueue_run` in the request. An absent
-  producer returns `boom_enqueue_unavailable`, with no substitute CLI launch. The current producer exists, but
-  requires `account_key`, `is_standing`, `kind`, `config_model`, `config_effort` and `config_policy` in addition to
-  the bridge's arguments. The bridge omits them, so this call raises `TypeError` before enqueueing; its typed-error
-  handler does not cover that exception. The producer also returns an action plus a nested `run`, whereas the bridge
-  expects a top-level run id. Its current call is not evidence that a question or rebuild was queued. Building
-  requests and their configuration/receipt projection remain unresolved; no fields are guessed here.
-
-  The browser's operation observer accepts only `running` or `done`. The bridge returns the actual nonterminal
-  state, including `queued` or `launching`, and maps terminal `ready`, `failed` and `cancelled` to `done`.
-  Those nonterminal states therefore do not establish working browser progress. The answer browser requires
-  `record.answer`, which the verified non-standing question read supplies. A standing answer's top-level `text` and
-  `body` are a different shape, not a question record. Full program blocks, operation progress and the intended
-  cache/admission behavior remain integration gaps, not features repaired by this wording.
+  There is no App producer or operation observer. Missing accounts, actual pending/error run facts, permanent
+  answer corruption and failed use stamps remain visible; no managed failure is turned into successful empty data.
+  A recorded core-only program can show its title and empty standing state without registering Boom state.
+  Full Card, Conductor and Busy blocks remain optional richer payloads, not invented by the selected-program bridge.
   History reads carry no build flags.
-  Shared editor host: `static/boom-question.js`; additive program context: `context-service.js`.
 - **Activation:** any App implementation change requires `start.sh restart FIRST`, then desktop and `/m` reloads
   and actual resident ancestry verification. Publishing this guide performs none of those acts and repairs none
-  of the integration gaps. Offline browser fixtures and tests on fake envelopes do not prove real-owner
+  of the runtime paths. Offline browser fixtures and tests on fake envelopes do not prove real-owner
   interoperability or physical iPhone acceptance.
-  Targeted checks: `node --test transcription-pane/tests/boom.test.cjs transcription-pane/tests/context-service.test.cjs`,
-  the isolated Python runner on `tests/test_boom_bridge.py`, and browser suites `boom-view` / `boom-questions`.
-  The latter uses actual View and shared editor/recorder components in desktop and phone-sized hosts with inert IO;
+  Targeted checks: `node --test transcription-pane/tests/boom-read-only.test.cjs transcription-pane/tests/boom.test.cjs`,
+  the isolated Python runner on `tests/test_boom_bridge.py`, and browser suites `boom-view` / `help-modal`.
+  The latter uses actual View and Help markup in desktop and phone-sized hosts with inert IO;
   it does not claim physical iPhone, Wispr Flow, live model or live CLI acceptance.
 
 ### ⚖️ Desk decisions in View: every ruling the Desk made, and what each rests on
@@ -6152,7 +6118,7 @@ normal Refine's system prompt (a saved override too), the conversation, then the
 the main box gets the same pass about 9 s after a region Refine (a selection or After ---) that applied, never after a
 whole-box Refine; Send, its keys and RA&S's Send wait for a running pass in the bar under the box (Send now, ✕ Cancel
 send), which then shows what changed with ↶ (`app.js` `desktopStructure`, `tests/desktop-structure.test.cjs`; a desktop
-reload). Core-backed Reply, shared note and Boom boxes instead run structure at explicit Finish on that pill's work
+reload). Core-backed Reply and shared note boxes instead run structure at explicit Finish on that pill's work
 list, with no idle pass. **The background pass on the phone core** (2026-12-13, Dan's ruling): the `/m` main box, whose
 adapter registers `backgroundStructure: true` (`m.js` `registerPhoneComposers`), queues one structure pass on its
 pill's own work list the moment every chunk that landed since the last pass has drained (no chunk cut, transcribing or
@@ -6540,8 +6506,8 @@ optional prepared-argument default/null proof and dirty-prefix, later-edit, stal
 This is Chrome integration coverage, not physical iPhone/WebKit acceptance.
 The browser runner's `--suite elevenlabs-refine-scopes` exercises real note and Reply modules at desktop and phone
 widths with inert audio/provider replies: all note contexts, Close/reopen during delayed transcription, chunk Refine,
-final structure, writable boxes and contained controls. Existing `phone-long-dictated-flow` and `boom-questions`
-retain their own routing and Send coverage. These are offline fixtures, not live ElevenLabs or native iPhone evidence.
+final structure, writable boxes and contained controls. Existing `phone-long-dictated-flow`
+retains its own routing and Send coverage. These are offline fixtures, not live ElevenLabs or native iPhone evidence.
 
 Phone draft pressure checks: `draft-storage-pressure.test.cjs` covers bounded current/alternate retention,
 legacy original hand-off, index failure, Undo and exact journal snapshots. Browser suites
@@ -6784,10 +6750,10 @@ editor page or around the Programs frame over the whole visible screen, redraws 
 read started before the save unable to bring the old note back, nor one sent while a save is on its way, an empty note
 clearing it) and RA&S's outline on the session row (a dim line for a first note, through a redraw, the done cue, a failure). `note-editor` checks the window
   alone. Its older browser Recovery, versions and take-over assertions still require owner-governed reconciliation;
-  their historical passes are not current composer acceptance. Current targeted Node suites `composer-notes` and
-  `composer-boom` exercise the actual core, shared views, recorder and adapters with inert IO: all five note descriptors,
+   their historical passes are not current composer acceptance. Current targeted Node suite `composer-notes`
+   exercises the actual core, shared views, recorder and adapters with inert IO: all five note descriptors,
   captured base, immediate Save close, acknowledgement isolation, retained-id reload retry, one-tab take-back, writer
-  picker and through-Save, Undo, confirmed Delete, Cancel/Restore, program-only context and changed Boom cast.
+   picker and through-Save, Undo, confirmed Delete, Cancel/Restore.
   `note-client-lifecycle` retains the seven deferred inline/transport cases byte-for-byte; its retired shared-owner
   cases have named replacements under [ap:OKO11S]. `refine-dictation-scopes` retains exact chunk/doubt and explicit
   Finish proof, observing closed note words in the core rather than detached DOM. No browser or physical-device
@@ -7484,9 +7450,9 @@ Close; 📄 and a tapped handle rooting View (*tapped in Boom*) with the page ar
 Maximized kept; a 300 px frame; and ⋯ at 390×700, 390×480, 375×480 and 375×360 (every item's lines inside its box, none
 overlapping or clipped, the menu scrolling to its last item). Each part runs on its own, so a page without Boom still
 gets ⋯ measured. `boom.test.cjs` drives the component's model in a VM (bodies, late and out-of-order answers,
-failures, ages on the server's clock); `test_boom_bridge.py` the bridge and its route (fixed argv and cwd, refused
-bodies, 600 s reuse and refresh, coalescing without gating, exit-2 partial data, unusable children as 502, a page gone
-while waiting, quiet-restart accounting, process-group cleanup, loopback and Serve origins).
+failures, ages on the server's clock); `boom-read-only.test.cjs` the four read modes and removed action state.
+`test_boom_bridge.py` uses private real Room, Boom and content owners for standing reads, saved answers, corruption
+and use stamps; only its list child is inert. Its v4 same-words and pruned-record cases require the joined core.
 
 Standing agents: the browser suite `standing-agents` runs the actual `standing-agents.js` and `.css` in a desktop Programs
 page and a phone Programs frame over one inert transport (both statuses folded and open, Eastern times, ▤ through

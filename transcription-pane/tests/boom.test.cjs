@@ -123,7 +123,6 @@ test('structured HTTP failures show the message in every read slot and the mount
     assert.equal(await m.select('[ap:ABC123]'),false);assert.equal(m.program('[ap:ABC123]').error,message);
     assert.equal(await m.loadQuestions('[ap:ABC123]'),false);assert.equal(m.questions('[ap:ABC123]').error,message);
     assert.equal(await m.chooseAnswer('[ap:ABC123]','run-1'),false);assert.equal(m.answer('[ap:ABC123]','run-1').error,message);
-    assert.equal(await m.loadCast('[ap:ABC123]'),false);assert.equal(m.cast('[ap:ABC123]').error,message);
     assert.equal(JSON.stringify(data),before,'presentation leaves the message, code and details untouched');
   }
 });
@@ -140,19 +139,6 @@ test('structured HTTP error text uses a nonblank message before its code and nev
     const m=load().createModel({transport:async()=>({status:503,data:{ok:false,error}})});
     await m.loadList();assert.equal(m.list().error,expected);
   }
-});
-
-test('structured HTTP failures retain their message when a command is unconfirmed or an operation poll fails',async()=>{
-  const message='The cutover stamp is gone.',data={schemaVersion:1,status:'error',ok:false,message,
-    error:{code:'boom_not_migrated',severity:'error',message,details:{}}};
-  const m=load().createModel({transport:async()=>({status:503,data})});
-  await assert.rejects(m.command('[ap:ABC123]','ask',{question:'Why?',operationId:'op-refused'}),{message});
-  assert.equal(m.state.operations.get('op-refused').state,'unconfirmed');
-  assert.equal(m.state.operations.get('op-refused').error,message);
-  const polling=load().createModel({transport:async body=>body.mode==='ask'
-    ? {status:202,data:{operationId:body.operationId,state:'running'}} : {status:503,data}});
-  const op=await polling.command('[ap:ABC123]','ask',{question:'Why?',operationId:'op-poll'});
-  await polling.pollOperation(op);assert.equal(op.state,'running');assert.equal(op.error,message);
 });
 
 test('unusable 200s are failures: a status error, a wrong schema, a missing entries list',async()=>{
@@ -257,52 +243,6 @@ test('question history and exact answers have their own slots, and never replace
     {schemaVersion:1,mode:'answer',handle:'[ap:ABC123]',run:'run-1'}]);
 });
 
-test('asynchronous ask observes one operation id, updates the list and respects a later question choice',async()=>{
-  const calls=[],row={runId:'new-answer',question:'My question',answeredAt:1800000000};
-  const m=load().createModel({transport:async body=>{
-    calls.push(JSON.parse(JSON.stringify(body)));
-    if(body.mode==='ask')return {status:202,data:{operationId:body.operationId,state:'running'}};
-    if(body.mode==='operation')return {status:200,data:{state:'done',result:{code:200,data:env('programReady')}}};
-    if(body.mode==='questions')return {status:200,data:{schemaVersion:1,status:'ok',questions:[row]}};
-    if(body.mode==='answer')return {status:200,data:{schemaVersion:1,status:'ok',record:{answer:'Stored answer'}}};
-    return {status:200,data:env('programReady')};
-  }});
-  await m.select('[ap:ABC123]');
-  const op=await m.command('[ap:ABC123]','ask',{question:'My question',operationId:'operation-1'});
-  await m.chooseAnswer('[ap:ABC123]','old-answer');
-  await m.pollOperation(op);
-  assert.equal(m.choice('[ap:ABC123]'),'old-answer');
-  assert.equal(m.questions('[ap:ABC123]').payload.questions[0].runId,'new-answer');
-  assert.equal(calls.filter(body=>body.mode==='ask').length,1);
-  assert.deepEqual(calls.find(body=>body.mode==='operation'),{schemaVersion:1,mode:'operation',handle:'[ap:ABC123]',operationId:'operation-1'});
-  assert.equal(op.state,'done');
-});
-
-test('a failed operation is not reported as a completed answer even when the child returned a stand-in',async()=>{
-  const m=load().createModel({transport:async body=>body.mode==='ask'
-    ? {status:202,data:{operationId:'op-fail',state:'running'}}
-    : {status:200,data:{state:'done',result:{code:502,data:{error:'Gatherer failed'}}}}});
-  const op=await m.command('[ap:ABC123]','ask',{question:'Why?',operationId:'op-fail'});
-  await m.pollOperation(op);
-  assert.equal(op.state,'failed');assert.equal(op.error,'Gatherer failed');
-});
-
-test('a cast question carries its agents only when chosen, and the cast list has its own slot',async()=>{
-  const bodies=[];
-  const m=load().createModel({transport:async body=>{bodies.push(JSON.parse(JSON.stringify(body)));
-    if(body.mode==='cast')return {status:200,data:{schemaVersion:1,status:'ok',handle:body.handle,companyFacing:false,
-      entries:[{agent:'quick-alpha-xhigh',model:'anthropic/claude-opus-5-5',level:'high',nonChinese:true}],defaults:{}}};
-    return {status:202,data:{operationId:body.operationId,state:'running'}};}});
-  await m.loadCast('[ap:ABC123]');
-  assert.ok(m.cast('[ap:ABC123]').payload?.entries?.length===1,'cast payload');
-  await m.command('[ap:ABC123]','ask',{question:'Same words',operationId:'op-a'});
-  await m.command('[ap:ABC123]','ask',{question:'Same words',operationId:'op-b',
-    answerAgent:'quick-alpha-xhigh',researchAgent:'quick-grok-xhigh'});
-  assert.deepEqual(bodies[1],{schemaVersion:1,mode:'ask',handle:'[ap:ABC123]',operationId:'op-a',question:'Same words'});
-  assert.deepEqual(bodies[2],{schemaVersion:1,mode:'ask',handle:'[ap:ABC123]',operationId:'op-b',question:'Same words',
-    answerAgent:'quick-alpha-xhigh',researchAgent:'quick-grok-xhigh'});
-});
-
 // A mounted detail pane whose program payload carries one summary: enough for the standing-account block.
 async function summaryHost(summary) {
   const boom = load(), {host} = domHost(), transport = async body => {
@@ -318,7 +258,7 @@ async function summaryHost(summary) {
 }
 
 test('a failed build names its stage and typed error code; an unknown stage falls back to the generic line', async () => {
-  const cases = [['gatherer', 'Gatherer failed'], ['writer', 'Writer failed'], ['publication', 'Publication failed'],
+  const cases = [['launch', 'Launch failed'], ['writer', 'Writer failed'], ['publication', 'Publication failed'],
     ['owner', 'Background owner stopped'], ['render', 'Render failed'], ['mystery', 'Account build failed']];
   for (const [failedStage, label] of cases) {
     const ui = await summaryHost({status: 'ready', text: 'The earlier account.', at: 1799999700000, cached: true,
@@ -334,19 +274,28 @@ test('a failed build names its stage and typed error code; an unknown stage fall
   }
 });
 
-test('the cooldown copy separates automatic Fetch the latest from immediately eligible Run a new standing account', async () => {
+test('the build cooldown remains visible but never blocks fetching saved output', async () => {
   const ui = await summaryHost({status: 'ready', text: 'The earlier account.', at: 1799999700000, cached: true,
     update: {runId: 'run-1', state: 'failed', failedStage: 'writer', errorCode: 'opencode_http_502'},
     retryEligibility: {automaticEligible: false, retryEligibleAt: 1800003600000, failedCooldownActive: true,
       explicitRefreshAllowed: true}});
   const notes = ui.element.querySelectorAll('.boom-note').map(n => n.textContent).join('\n');
-  assert.match(notes, /Fetch the latest waits for its failed-build cooldown until/);
-  assert.match(notes, /Run a new standing account is available immediately/);
-  const items = ui.element.querySelectorAll('.boom-menu-item');
-  const fetch = items.find(n => n.dataset.boomAct === 'fetch-program');
-  const rebuild = items.find(n => n.dataset.boomAct === 'rebuild-program');
-  assert.match(fetch.title, /cooldown/, 'Fetch the latest honours the cooldown');
-  assert.match(rebuild.title, /immediately/, 'Run a new standing account bypasses it');
+  assert.match(notes, /Automatic builds wait for the failed-build cooldown until/);
+  assert.match(notes, /Fetch the latest only reads saved output/);
+  const fetch = ui.element.querySelectorAll('.boom-refresh').find(n => n.dataset.boomAct === 'refresh-program');
+  assert.match(fetch.title, /no build/);
+  assert.notEqual(fetch.disabled, true);
+  assert.equal(ui.element.querySelectorAll('.boom-menu-item').length, 0);
+});
+
+test('a cancelled run is never described as an account still being built', async () => {
+  for (const status of ['ready', 'unavailable']) {
+    const ui = await summaryHost({status, text: 'The saved account.', at: 1799999700000, cached: true,
+      update: {runId: 'cancelled-one', state: 'cancelled'}});
+    const said = ui.element.querySelectorAll('.boom-detail')[0].textContent;
+    assert.match(said, /The latest account build was cancelled/);
+    assert.doesNotMatch(said, /being built/);
+  }
 });
 
 test('structured owed.items filter strictly to state === open of any owner and format labels via opcAppMetadata', async () => {
