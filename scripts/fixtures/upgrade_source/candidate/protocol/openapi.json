@@ -5,6 +5,97 @@
   "version": "0.0.1"
  },
  "paths": {
+  "/api/experimental/session/{sessionID}/instructions/entries/{key}": {
+   "put": {
+    "tags": [
+     "session"
+    ],
+    "operationId": "experimental.session.instructions.entry.put",
+    "parameters": [
+     {
+      "name": "sessionID",
+      "in": "path",
+      "schema": {
+       "$ref": "#/components/schemas/Session.ID"
+      },
+      "required": true
+     },
+     {
+      "name": "key",
+      "in": "path",
+      "schema": {
+       "$ref": "#/components/schemas/InstructionEntry.Key"
+      },
+      "required": true
+     }
+    ],
+    "security": [],
+    "responses": {
+     "204": {
+      "description": "<No Content>"
+     },
+     "400": {
+      "description": "InvalidRequestError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "UnauthorizedError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "SessionNotFoundError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+        }
+       }
+      }
+     },
+     "413": {
+      "description": "InstructionEntryValueTooLargeError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/InstructionEntryValueTooLargeErrorEncoded"
+        }
+       }
+      }
+     }
+    },
+    "description": "Attach or replace one durable instruction entry. Changes announce as updates at the next step boundary.",
+    "summary": "Put instruction entry",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "value": {}
+        },
+        "required": [
+         "value"
+        ],
+        "additionalProperties": false
+       }
+      }
+     },
+     "required": true
+    }
+   }
+  },
   "/api/session": {
    "post": {
     "requestBody": {
@@ -581,6 +672,127 @@
  },
  "components": {
   "schemas": {
+   "InstructionEntry.Key": {
+    "type": "string",
+    "pattern": "^[a-z0-9][a-z0-9._-]*$",
+    "description": "Instruction entry key (lowercase alphanumerics plus . _ -)"
+   },
+   "InstructionEntryValueTooLargeErrorEncoded": {
+    "type": "object",
+    "properties": {
+     "_tag": {
+      "type": "string",
+      "enum": [
+       "InstructionEntryValueTooLargeError"
+      ]
+     },
+     "actualBytes": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+     },
+     "maxBytes": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+     },
+     "message": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "_tag",
+     "actualBytes",
+     "maxBytes",
+     "message"
+    ],
+    "additionalProperties": false
+   },
+   "InvalidRequestErrorEncoded": {
+    "type": "object",
+    "properties": {
+     "_tag": {
+      "type": "string",
+      "enum": [
+       "InvalidRequestError"
+      ]
+     },
+     "message": {
+      "type": "string"
+     },
+     "kind": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "field": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "required": [
+     "_tag",
+     "message"
+    ],
+    "additionalProperties": false
+   },
+   "Session.ID": {
+    "type": "string",
+    "pattern": "^ses"
+   },
+   "SessionNotFoundErrorEncoded": {
+    "type": "object",
+    "properties": {
+     "_tag": {
+      "type": "string",
+      "enum": [
+       "SessionNotFoundError"
+      ]
+     },
+     "sessionID": {
+      "type": "string"
+     },
+     "message": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "_tag",
+     "sessionID",
+     "message"
+    ],
+    "additionalProperties": false
+   },
+   "UnauthorizedErrorEncoded": {
+    "type": "object",
+    "properties": {
+     "_tag": {
+      "type": "string",
+      "enum": [
+       "UnauthorizedError"
+      ]
+     },
+     "message": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "_tag",
+     "message"
+    ],
+    "additionalProperties": false
+   },
    "Session.Info": {
     "type": "object",
     "properties": {

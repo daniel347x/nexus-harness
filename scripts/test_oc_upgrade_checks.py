@@ -24,6 +24,11 @@ Evidence classes:
     state at its copied history, the model's API is a view (`api.baseURL`, `internal(...)`), provider events carry
     `native`, the before hook's fields come from one hookEvent, Code Mode refuses a call during a planned handoff, a
     shared sign-in's credentials join the catalog, and a Code Mode notice may pass its own resume.
+  · scripts/fixtures/upgrade_source/overlay-v2.6.6/ is the same for v2.6.6: replay converts the stored messages for
+    baseTranscript, blobs leave the database handle, the hooks run in SessionModelRequest.provider, the HTTP transport
+    prepares through route/send.ts, OpenAI gains an opt-in persistent reasoning, Code Mode passes its direct offers,
+    OAuth's send adds same-origin headers, and the restart sweep silences a doorbell, passes the inbox to every recovery
+    and writes resume and reattach over several lines.
   · No test fetches, installs, upgrades, restarts or launches anything. The bash tests use a throwaway HOME with a
     fake candidate clone and a git stub that logs and FAILS if it is called at all: a complete clone must need no
     acquisition, and a clone missing packages/ai/src must fail honestly instead of being checked partially.
@@ -52,11 +57,12 @@ FIXTURE = REPO / "scripts" / "fixtures" / "upgrade_source" / "candidate"
 OVERLAY_2_3 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.3.0"
 OVERLAY_2_4_5 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.4.5"
 OVERLAY_2_5_1 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.5.1"
+OVERLAY_2_6_6 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.6.6"
 CHECKER = REPO / "scripts" / "oc_upgrade_checks.py"
 UPGRADE = REPO / "scripts" / "oc_upgrade.sh"
 SHELL_FILES = ("core/src/shell.ts", "core/src/pty.ts", "core/src/tool/plugin/shell.ts")
 REAL_UPSTREAMS = [Path(f"/home/daniel347x/diagnostics/opencode-src/opencode-v{v}/packages")
-                  for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2", "2.4.2", "2.4.5", "2.4.6", "2.5.1")]
+                  for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2", "2.4.2", "2.4.5", "2.4.6", "2.5.1", "2.6.6")]
 LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json", "plugins/mcp-fetch-timeout.ts",
                "config/transport_routes.json")
 
@@ -70,7 +76,7 @@ def _isolated_state(tmp_path, monkeypatch):
 
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
-              "UP-13", "UP-14", "UP-16", "UP-17", "UP-18", "WR-01", "WR-02", "WR-03")
+              "UP-13", "UP-14", "UP-16", "UP-17", "UP-18", "UP-20", "WR-01", "WR-02", "WR-03")
 ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/src/session.ts",
               "core/src/session/projector.ts", "core/src/session/instruction-state.ts",
               "core/src/session/model-request.ts", "core/src/session/runner/to-llm-message.ts",
@@ -1549,6 +1555,100 @@ def test_overlay_v2_5_1_contract_is_green(tmp_path):
 ])
 def test_overlay_v2_5_1_shape_change_fails_its_group(tmp_path, rel, old, new, uid):
     packages = overlaid_v2_5_1(tmp_path / "candidate")
+    path = packages / rel
+    text = path.read_text()
+    assert text.count(old) == 1, f"overlay drift: `{old}` in {rel}"
+    path.write_text(text.replace(old, new, 1))
+    output = run_checker(packages).stdout
+    assert row_marks(output)[uid] == "❌", output
+    assert rel in output
+
+
+# ───────────────────────────── the v2.6.6 shapes (overlay): replay, provider hooks, send.ts, the doorbell sweep ─────────────────────────────
+
+def overlaid_v2_6_6(dest: Path) -> Path:
+    """The candidate fixture with the v2.6.6 overlay laid over it; returns its packages/ directory."""
+    packages = copy_fixture(dest)
+    shutil.copytree(OVERLAY_2_6_6, packages, dirs_exist_ok=True)
+    return packages
+
+
+def test_overlay_v2_6_6_contract_is_green(tmp_path):
+    """2.6.6 moved the loci of nine groups with the guarded behaviour unchanged: its shapes pass."""
+    packages = overlaid_v2_6_6(tmp_path / "candidate")
+    result = run_checker(packages)
+    assert result.returncode == 0, result.stderr
+    assert failure_count(result.stdout) == 0, result.stdout
+    assert set(row_marks(result.stdout)) == set(ALL_GROUPS)
+
+
+@pytest.mark.parametrize(("rel", "old", "new", "uid"), [
+    # UP-06: a fork copies each settled row's data (externalized only when media blobs are on).
+    ("core/src/session/projector.ts", "data: media ? yield* SessionBlob.externalizeRow(row.data) : row.data",
+     "data: media ? yield* SessionBlob.externalizeRow(row.data) : {}", "UP-06"),
+    # UP-08: replay is still the stored messages through toLLMMessages, and baseTranscript still spreads it.
+    ("core/src/session/model-request.ts",
+     "toLLMMessages([message], input.model.ref, metadataKey, input.attachmentPaths, input.model.credentialID)",
+     "toLLMMessages([], input.model.ref, metadataKey, input.attachmentPaths, input.model.credentialID)", "UP-08"),
+    ("core/src/session/model-request.ts", "...replay(input),", "...replay({ ...input, messages: [] }),", "UP-08"),
+    # UP-10: the hook starts from the request's headers; the transport prepares through jsonParts and sends them.
+    ("core/src/session/model-request.ts", "          ...base.http?.headers,\n", "          ...{},\n", "UP-10"),
+    ("ai/src/route/send.ts", ", ...input.request.http?.headers })", " })", "UP-10"),
+    ("ai/src/route/transport/http.ts", "Send.prepareJson(prepareInput)", "Send.prepareRaw(prepareInput)", "UP-10"),
+    # UP-12: variant lowering, protocol support, the compiled body, the effort, the input and its filter.
+    ("core/src/session/runner/to-llm-message.ts", "const to = variantEffort(message.model.variant, model.providerID)",
+     "const to = variantEffort(undefined, model.providerID)", "UP-12"),
+    ("ai/src/effort-updates.ts",
+     "httpApi(request.model)?.protocol.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
+     "stripEffortUpdates(request)", "UP-12"),
+    ("ai/src/api-internal.ts", "return isCustom(api) ? undefined : api", "return undefined", "UP-12"),
+    ("ai/src/route/client.ts", "yield* api.protocol.body.from(resolved))", "yield* api.protocol.body.from(request))",
+     "UP-12"),
+    ("ai/src/protocols/openai-responses.ts", "reasoningEffort: persistent ? undefined : updates.effort,",
+     "reasoningEffort: undefined,", "UP-12"),
+    ("ai/src/protocols/openai-responses.ts", "conversation.input.filter((item) => !isPersistentWireItem(item))", "[]",
+     "UP-12"),
+    ("ai/src/protocols/openai-responses.ts", '"clock_call_output"])', '"clock_call_output", "configuration_update"])',
+     "UP-12"),
+    ("ai/src/protocols/open-responses.ts", "...(servedByMeta(request) ? attachToolMedia(messages) : messages),",
+     "...[],", "UP-12"),
+    # UP-14: Code Mode runs the hook's input, nothing runs before `run`, and every OAuth fetch is unbounded.
+    ("core/src/tool.ts", ": executeTool(codemode.tool, name, event.input, ctx, reachable)",
+     ": executeTool(codemode.tool, name, input.call.input, ctx, reachable)", "UP-14"),
+    ("core/src/tool.ts", "let advertised: Set<string> | undefined\n",
+     "if (found) return yield* executeTool(found.registration, found.id, input.call.input, context, reachable)\n"
+     "                let advertised: Set<string> | undefined\n", "UP-14"),
+    ("core/src/mcp/oauth.ts", "return fetch(url, { ...init, headers, timeout: false } as BunFetchRequestInit)",
+     "return fetch(url, { ...init, headers } as BunFetchRequestInit)", "UP-14"),
+    # UP-16: only HTTP hooks enable the adapter, read through the scope whose model is the request's.
+    ("core/src/session/model-request.ts", '(yield* hooks.has("session", "http.request", scope.model.providerID))',
+     '(yield* hooks.has("session", "model.request", scope.model.providerID))', "UP-16"),
+    ("core/src/session/model-request.ts",
+     "const scope = { sessionID: session.id, agent: input.agent, model: model.ref, kind }",
+     "const scope = { sessionID: session.id, agent: input.agent, model: input.agent.model, kind }", "UP-16"),
+    # WR-01: release with the Failed event, admission only through prepareResume, the boot's scoped fork.
+    ("core/src/session/execution/restart.ts",
+     "commit: () => store.release(sessionID).pipe(Effect.andThen(SessionDoorbell.silence(db, sessionID))),",
+     "commit: () => SessionDoorbell.silence(db, sessionID),", "WR-01"),
+    ("core/src/session/execution/restart.ts", "return yield* prepareResume(sessionID)", "return true", "WR-01"),
+    ("server/src/process.ts", "    withoutParentSpan,\n    Effect.forkScoped,\n", "    withoutParentSpan,\n", "WR-01"),
+    ("server/src/process.ts", "yield* installRestartContinuity(context)", "yield* Effect.void", "WR-01"),
+    # WR-02: a tool job's restart notice is still held by default, and the shell recovery passes no override.
+    ("core/src/session/execution/restart.ts",
+     "if (!shell || Option.isNone(info)) return yield* recoverToolJob(background, recovery, notices)\n",
+     "if (!shell || Option.isNone(info)) return yield* recoverToolJob(background, recovery, notices, { resume: true })\n",
+     "WR-02"),
+    ("core/src/session/execution/restart.ts", "resume: notice?.resume ?? false,", "resume: notice?.resume ?? true,",
+     "WR-02"),
+    # WR-03: a handed-over backgrounded shell gets its result and is reattached with its owner's inbox.
+    ("core/src/session/execution/restart.ts", "const result = ShellTool.backgroundToolResult(info, wait)",
+     "const result = ShellTool.backgroundToolResult(undefined, wait)", "WR-03"),
+    ("core/src/session/execution/restart.ts",
+     "              sessions: notices,\n              sessionID,\n              info,\n",
+     "              sessions: undefined,\n              sessionID,\n              info,\n", "WR-03"),
+])
+def test_overlay_v2_6_6_shape_change_fails_its_group(tmp_path, rel, old, new, uid):
+    packages = overlaid_v2_6_6(tmp_path / "candidate")
     path = packages / rel
     text = path.read_text()
     assert text.count(old) == 1, f"overlay drift: `{old}` in {rel}"
