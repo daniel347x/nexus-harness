@@ -25,6 +25,7 @@ from engine.store import (
     ALLOWED_MODULE_PAIRS,
     ENGINE_SCHEMA,
     MODULES,
+    RebuildTable,
     SCHEMA_CODE_VERSIONS,
     StaleBuildError,
     StateWakeSignalError,
@@ -484,7 +485,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         }
         assert set(rows) == set(expected_kept)
         assert rows["engine"] == (11, 11, 10)
-        assert rows["state"] == (9, 9, 9)
+        assert rows["state"] == (13, 13, 13)
         assert rows["desk"] == (4, 4, 4)
         assert rows["prog.boom"] == (4, 4, 4)
         assert rows["relay"] == (2, 2, 2)
@@ -547,7 +548,9 @@ def test_kept_schema_steps_name_no_baton_table():
         assert status == "kept"
         assert len(steps) == expected_ver, f"{name}: len({attr})={len(steps)} != literal {expected_ver}"
         for step in steps:
-            stmts = [step] if isinstance(step, str) else list(step)
+            stmts = [step.create_sql, *step.index_sql] if isinstance(step, RebuildTable) else (
+                [step] if isinstance(step, str) else list(step)
+            )
             for stmt in stmts:
                 lower = stmt.lower()
                 for baton in baton_tables:
@@ -624,7 +627,7 @@ def test_open_refuses_mnt_path():
 def test_two_static_pairs_admitted_any_other_set_refused():
     store = Store.memory()
     try:
-        assert ensure_state(store) == 9
+        assert ensure_state(store) == 13
         assert store.schema("desk", DESK_SCHEMA) == 4
         assert store.schema("alloc", ALLOC_SCHEMA) == 4
         assert store.schema("mark", MARK_SCHEMA) == 2

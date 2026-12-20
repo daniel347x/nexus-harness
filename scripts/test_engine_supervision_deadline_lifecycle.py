@@ -651,7 +651,7 @@ def build_pinned_old_cohort_db(tmp_path: Path, scenario: str) -> tuple[Path, dic
     meta = json.loads(proc.stdout.strip().splitlines()[-1])
     meta["old_source_pin"] = OLD_SOURCE_PIN
     meta["fixture_sha256"] = _sha256_file(db_path)
-    # [ap:8A9S5O] rev 14, "State v12": migration precedes starting current residents.
+    # The current schema migration precedes starting residents (carrier [ap:AZQ9CC], floors 13).
     # Keep the pinned old-owner database intact; migrate a copy through the real schema owner.
     migrated_path = tmp_path / f"migrated_{scenario}.sqlite3"
     shutil.copy2(db_path, migrated_path)
@@ -661,7 +661,7 @@ def build_pinned_old_cohort_db(tmp_path: Path, scenario: str) -> tuple[Path, dic
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'engine_schema'"
             )
         ]
-        assert state_schema.ensure(current) == 12
+        assert state_schema.ensure(current) == 13
         for table in tables:
             columns = [row[1] for row in original.execute(f'PRAGMA table_info("{table}")')]
             selected = ", ".join(f'"{column}"' for column in columns)
@@ -672,7 +672,7 @@ def build_pinned_old_cohort_db(tmp_path: Path, scenario: str) -> tuple[Path, dic
         new_schemas = current.read("SELECT * FROM engine_schema WHERE name != 'state'")
         assert sorted(old_schemas, key=repr) == sorted((tuple(row) for row in new_schemas), key=repr)
         version = current.read("SELECT version, min_reader_version, min_writer_version FROM engine_schema WHERE name = 'state'")[0]
-        assert tuple(version) == (12, 12, 12)
+        assert tuple(version) == (13, 13, 13)
         assert all(
             all(row[column] is None for column in ("parked_reason", "parked_generation", "parked_at", "idle_at"))
             for row in current.read("SELECT * FROM sessions")

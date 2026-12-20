@@ -1346,7 +1346,7 @@ plane = "managed"
 table = "messages"
 column = "kind"
 owner_script = "Mail.send (sending script; seating script; pass/settler)"
-moment = "at message insert"
+moment = "at message insert; away is internal, minted only by ManagerAway through engine.state.messages.insert_message, never Mail.send"
 
 [[fields]]
 block = "engine.state.messages"

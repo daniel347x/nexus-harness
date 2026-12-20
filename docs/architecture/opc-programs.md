@@ -4,7 +4,7 @@
 **Related diagrams:** [program core](opc-program-core.md) (`opc-program-core`), [data map](opc-data-map.md) (`opc-data-map`), [cards and reports](opc-cards-reports.md) (`opc-cards-reports`), [archive](opc-archive.md) (`opc-archive`), [App surface](opc-app-surface.md) (`opc-app-surface`), [Manager](opc-manager.md) (`opc-manager`).
 **Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/state/{schema,programs}.py` v6, `scripts/engine/prog/{schema,store,cards,reports,boom}.py`, `scripts/engine/operations/{schema,store}.py`, `scripts/oc_{launch,quick,card,pause,seal,promote,archive,archive_daily,archive_sealed,room,managers,standing}.py`, and stateless App `opc-programs` adapters `transcription-pane/{app_room_hub,opencode_programs,pane_program_cards,pane_room,universe}.py`). Seam `pending final changed-dependency check`: `App consumer [ap:SSQI4H]` (`transcription-pane/app_metadata.py` and browser callers).
 
-Managed program state has **one** database ground truth (`engine.sqlite3`: core `state` v12 `programs`, `prog` schemas, and `operations` v1) and **one** read path (`Room`). Every CLI lifecycle act writes its owned table inside a single attested `Store.write(...)` transaction; on the Manager App side (`transcription-pane/`), all former followers, RAM snapshots, `SnapshotBuilder`, and `SealQueue` are deleted — every request opens one short serialized read-only `Room` via `app_room_hub.open_room()`.
+Managed program state has **one** database ground truth (`engine.sqlite3`: core `state` v13 `programs`, `prog` schemas, and `operations` v1) and **one** read path (`Room`). Every CLI lifecycle act writes its owned table inside a single attested `Store.write(...)` transaction; on the Manager App side (`transcription-pane/`), all former followers, RAM snapshots, `SnapshotBuilder`, and `SealQueue` are deleted — every request opens one short serialized read-only `Room` via `app_room_hub.open_room()`.
 
 ## 1. Program lifecycle writers, core/feature tables, and `Room`
 
@@ -19,7 +19,7 @@ flowchart LR
     end
 
     subgraph STORE["engine.sqlite3 Single Store (current state declaration)"]
-        ST[("state (v12 · 22 programs cols)<br/>programs · sessions · messages · cutover<br/>(+ export_opt_out; parked_reason / parked_generation / parked_at / idle_at;<br/>logical-open indexes; daily-counted open arm active; floors 12/12)")]
+        ST[("state (v13 · 22 programs cols)<br/>programs · sessions · messages · cutover<br/>(+ export_opt_out; parked_reason / parked_generation / parked_at / idle_at;<br/>logical-open indexes; daily-counted open arm active; messages.kind also admits away; floors 13/13)")]
         PRG[("prog (4 schemas)<br/>prog_records (v3, 7 EXTENDED_KINDS)<br/>prog_cards · prog_owed · prog_owed_owners (v2)<br/>prog_reports · prog_report_{briefs,links} (v1)<br/>prog_boom_* (v3, breaking floors 3/3)")]
         OPS[("operations (v1 · 9 tables)<br/>program_waits (Dan waits on) · standing_stand_downs<br/>archive_targets · program_archives · backup_deadlines<br/>delete_guard_mode · halt_recovery_sessions<br/>opencode_restart_{runs,requests}")]
     end

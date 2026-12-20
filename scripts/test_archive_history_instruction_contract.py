@@ -122,7 +122,7 @@ def test_programs_current_opening_uses_the_declared_state_schema():
 def test_programs_store_label_keeps_park_columns_separate_from_history():
     diagram = _text("docs/architecture/opc-programs.md")
     label = next(line for line in diagram.splitlines() if 'ST[("state' in line)
-    assert "state (v12" in label
+    assert "state (v13" in label
     assert "parked_reason / parked_generation / parked_at / idle_at" in label
     assert "logical-open indexes" in label
     assert "**Status:** Replaced whole against merged `2a578068a` source" in diagram

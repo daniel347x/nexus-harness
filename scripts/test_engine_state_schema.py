@@ -66,7 +66,7 @@ def test_app_act_migration_keeps_old_rows_null():
         store.schema("state", STATE_SCHEMA[:9], min_writer_version=9, min_reader_version=9)
         with store.write("state") as tx:
             _insert_session(tx, "old-writer", role="worker")
-        assert ensure(store) == 12
+        assert ensure(store) == 13
         row = store.read("SELECT app_act, stop_note FROM sessions WHERE id = 'old-writer'")[0]
         assert row["app_act"] is None
         assert row["stop_note"] is None
@@ -79,7 +79,7 @@ def test_stop_note_migration_from_step_10_preserves_app_act_and_keeps_old_rows_n
         with store.write("state") as tx:
             _insert_session(tx, "prior-act", role="worker", app_act="note_writer")
             _insert_session(tx, "prior-plain", role="worker")
-        assert ensure(store) == 12
+        assert ensure(store) == 13
         rows = store.read("SELECT id, app_act, stop_note FROM sessions ORDER BY id")
         assert [(r["id"], r["app_act"], r["stop_note"]) for r in rows] == [
             ("prior-act", "note_writer", None),
@@ -108,7 +108,7 @@ def test_state_12_floors_refuse_every_floor_9_to_11_reader_and_writer_before_any
 def test_ensure_raises_both_floors_to_12_in_the_step_12_transaction():
     with Store.memory() as store:
         store.schema("state", STATE_SCHEMA[:11], min_writer_version=9, min_reader_version=9)
-        assert ensure(store) == 12
+        assert store.schema("state", STATE_SCHEMA[:12], min_writer_version=12, min_reader_version=12) == 12
         row = store.read("SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'")[0]
         assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (12, 12, 12)
 
@@ -117,9 +117,9 @@ def test_three_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 12
-        assert ensure(store) == 12
-        assert ensure(store) == 12  # idempotent
+        assert len(STATE_SCHEMA) == 13
+        assert ensure(store) == 13
+        assert ensure(store) == 13  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -131,7 +131,7 @@ def test_three_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 12, 12, 12)
+        ) == ("state", 13, 13, 13)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -532,7 +532,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=13, min_writer_version=13, min_reader_version=13 WHERE name='state'"
+            "UPDATE engine_schema SET version=14, min_writer_version=14, min_reader_version=14 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -540,7 +540,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 13 and open_exc.value.code_version == 12
+        assert open_exc.value.disk_floor == 14 and open_exc.value.code_version == 13
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)

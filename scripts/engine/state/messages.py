@@ -28,6 +28,7 @@ VALID_MESSAGE_KINDS: frozenset[str] = frozenset({
     "ring",
     "notice",
     "carry",
+    "away",
 })
 VALID_DELIVERIES: frozenset[str] = frozenset({"steer", "queue"})
 _VALID_STOP_KINDS: frozenset[str] = frozenset({"done", "partial", "failed", "halted", "waiting", "handoff"})
