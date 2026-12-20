@@ -1874,7 +1874,7 @@ def _run_service_operation(
     on_restart_start: Callable[[], None] | None = None,
     on_outcome: Callable[[str], None] | None = None,
 ) -> int:
-    """Execute the existing --check, --activate, --warm, or default OpenCode restart path unchanged."""
+    """Execute the existing service path and report installation separately from native instruction loading."""
     check_only, activate, warm = args.check, args.activate, args.warm
     want_json, receipt_file = args.json, args.receipt_file
     lock = open(f'/tmp/opencode-restart-{os.getuid()}.lock', 'a')
@@ -1931,8 +1931,8 @@ def _run_service_operation(
             f"plugins={len(rpc_status.get('plugins') or [])} dir={rpc_status.get('plugin_dir')}.",
             flush=True,
         )
-        print('Plugins and agent files hot-load automatically; agent updates reach running sessions at their next turn. '
-              '~/AGENTS.md reaches new sessions; existing sessions keep instructions they already read.', flush=True)
+        print('Installation does not attest effective native instruction loading. '
+              'Read actual Location, loaded agent and admitted instruction state separately.', flush=True)
         print('No OpenCode restart; proxy untouched. Still requires a real OpenCode restart: binary upgrades and service '
               'environment changes. Proxy code needs only a '
               'proxy reload.', flush=True)
