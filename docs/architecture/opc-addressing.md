@@ -57,7 +57,7 @@ flowchart TB
     end
 
     subgraph NON_AGENT["Non-Session Callers · kernel & cgroup attestation (I-3 / I-13 / H4 C2b / H6)"]
-        CGRP["attested_unit('/proc/self/cgroup')<br/>reads own process 0::/system.slice/<unit>.service<br/>requires initial ns /proc/self/ns/cgroup == cgroup:[4026531835]<br/>rejects session env beside listed unit -> not_attested"]
+        CGRP["attested_unit('/proc/self/cgroup')<br/>reads own process 0::/system.slice/<unit>.service<br/>requires PID 1's cgroup namespace at /proc/self/ns/cgroup:<br/>the kernel's initial one, or the root boot pin /run/oc-cgroup-ns-pin/init-cgroup-ns<br/>rejects session env beside listed unit -> not_attested"]
         PEER["attested_peer_unit(sock, required_act)<br/>Unix socket kernel SO_PEERPIDFD ALONE: getsockopt(SOL_SOCKET, 77)<br/>(zero SO_PEERCRED + pidfd_open fallback)<br/>checks /proc/self/fdinfo/<fd> Pid: while holding pidfd<br/>P1 [ap:NT5SPK]: I-13 NEVER lists a unit whose children run agent shells"]
         TOML[("config/field_ownership.toml<br/>41 [[non_session_actors]] (app:oc-manager-app + 40 job:*)<br/>unlisted act -> act_not_listed")]
         PEERS_USE["Host peer callers (Claude host.py + Neon antigravity.py · H4 C2b / H6):<br/>attested_job_start=True launches · job:oc-tripwire (interrupt_all)<br/>job:oc-login-watch (use_account) · job:oc-session-recover (session_recover)<br/>app:oc-manager-app (App door acts)"]

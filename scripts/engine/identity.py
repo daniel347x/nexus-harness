@@ -164,6 +164,12 @@ def pinned_init_cgroup_ns(pin_path: str | os.PathLike[str] | None = None, *, own
     return value
 
 
+# @beacon[
+#   id=engine.identity@require_system_cgroup_ns,
+#   slice_labels=opc-data-map,opc-program-core,
+#   kind=ast,
+#   comment=Accepts the kernel's initial cgroup namespace or exactly PID 1's root boot pin; refuses a missing, unsafe or malformed pin.,
+# ]
 def require_system_cgroup_ns(
     ns_target: str,
     where: str,
@@ -187,7 +193,7 @@ def require_system_cgroup_ns(
 #   id=engine.identity@attested_unit,
 #   slice_labels=opc-data-map,opc-program-core,
 #   kind=ast,
-#   comment=Linux cgroup-v2 system-unit attestation in the caller's own process: requires initial cgroup namespace cgroup:[4026531835], single line 0::/system.slice/<unit>.service, no session identity env var, and a listed non_session_actors row (job:* and app:* units) in config/field_ownership.toml; returns (kind, bare_unit) or raises IdentityRefused(not_attested).,
+#   comment=Linux cgroup-v2 system-unit attestation in the caller's own process: requires PID 1's cgroup namespace (the kernel's initial one, or the root boot pin /run/oc-cgroup-ns-pin/init-cgroup-ns), single line 0::/system.slice/<unit>.service, no session identity env var, and a listed non_session_actors row (job:* and app:* units) in config/field_ownership.toml; returns (kind, bare_unit) or raises IdentityRefused(not_attested).,
 # ]
 def attested_unit(
     cgroup_file: str | os.PathLike[str] | None = None,
@@ -196,7 +202,8 @@ def attested_unit(
     environ: Mapping[str, Any] | None = None,
     config_path: str | os.PathLike[str] | None = None,
 ) -> tuple[str, str]:
-    """Attest the calling process's systemd system unit in the initial cgroup namespace."""
+    """Attest the calling process's systemd system unit in PID 1's cgroup namespace: the kernel's initial one,
+    or the root boot pin `/run/oc-cgroup-ns-pin/init-cgroup-ns`."""
     ns_path = os.fspath(DEFAULT_NS_LINK if ns_link is None else ns_link)
     try:
         ns_target = os.readlink(ns_path)
@@ -273,7 +280,7 @@ def _parse_proc_environ(raw: bytes) -> dict[str, str]:
 #   id=engine.identity@attested_peer_unit,
 #   slice_labels=opc-data-map,opc-program-core,
 #   kind=ast,
-#   comment=Unix-socket peer attestation exclusively via kernel SO_PEERPIDFD literal option 77 (zero fallback): pins peer pid via /proc/self/fdinfo/<pidfd>, verifies INIT_CGROUP_NS, single-line system unit _SYSTEM_UNIT_RE, zero non-empty session env vars (P1 invariant), re-verifies pidfd Pid: before close, and checks listed non_session_actors and optional required_act (not_attested | act_not_listed).,
+#   comment=Unix-socket peer attestation exclusively via kernel SO_PEERPIDFD literal option 77 (zero fallback): pins peer pid via /proc/self/fdinfo/<pidfd>, requires PID 1's cgroup namespace (the kernel's initial one, or the root boot pin /run/oc-cgroup-ns-pin/init-cgroup-ns), single-line system unit _SYSTEM_UNIT_RE, zero non-empty session env vars (P1 invariant), re-verifies pidfd Pid: before close, and checks listed non_session_actors and optional required_act (not_attested | act_not_listed).,
 # ]
 def attested_peer_unit(
     sock: Any,

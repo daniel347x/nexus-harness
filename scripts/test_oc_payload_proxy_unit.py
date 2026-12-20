@@ -31,6 +31,65 @@ def _get_status(port: int) -> dict:
         return json.load(resp)
 
 
+def _sudo_env(tmp_path: Path) -> tuple[dict[str, str], Path]:
+    """PATH with a recording `sudo` stub first: it logs its argv, drops `-n` and execs the rest (never real root)."""
+    bin_dir = tmp_path / "sudo-bin"
+    bin_dir.mkdir(exist_ok=True)
+    log = tmp_path / "sudo.log"
+    stub = bin_dir / "sudo"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"$*\" >> {str(log)!r}\n"
+        "[ \"$1\" = -n ] || exit 64\n"
+        "shift\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}, log
+
+
+def _sudo_calls(log: Path) -> list[str]:
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def test_systemctl_acts_run_through_sudo_n_reads_stay_unprivileged(tmp_path):
+    """reload, start, stop and restart reach systemctl through `sudo -n` ([ap:KHJSJP]); show and status do not."""
+    env, log = _sudo_env(tmp_path)
+    ctl_log = tmp_path / "ctl.log"
+    fake_ctl = tmp_path / "systemctl"
+    fake_ctl.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"$*\" >> {str(ctl_log)!r}\n"
+        "case \"$1\" in show) printf 'fixture-invocation\\n' ;; esac\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_ctl.chmod(0o755)
+    for verb in ("start", "stop", "restart"):
+        done = subprocess.run(
+            ["bash", str(PROXY_SH), verb, "--systemctl", str(fake_ctl)],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+    subprocess.run(
+        ["bash", str(PROXY_SH), "reload", "--state-dir", str(tmp_path / "state"), "--systemctl", str(fake_ctl)],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    subprocess.run(
+        ["bash", str(PROXY_SH), "status", "--state-dir", str(tmp_path / "state"), "--systemctl", str(fake_ctl)],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert _sudo_calls(log) == [
+        f"-n {fake_ctl} {verb} oc-payload-proxy.service" for verb in ("start", "stop", "restart", "reload")
+    ]
+    ctl_calls = ctl_log.read_text(encoding="utf-8").splitlines()
+    assert [c for c in ctl_calls if c.split()[0] in ("start", "stop", "restart", "reload")] == [
+        f"{verb} oc-payload-proxy.service" for verb in ("start", "stop", "restart", "reload")
+    ]
+    assert any(c.startswith("show ") for c in ctl_calls) and any(c.startswith("status ") for c in ctl_calls)
+
+
 def test_systemd_unit_no_pid_files_ss_or_env_overrides(tmp_path):
     """Installer writes a clean Type=notify-reload system unit with User=/Environment= and zero legacy shell plumbing."""
     unit_dir = tmp_path / "systemd-system"
@@ -235,14 +294,17 @@ def test_reload_failure_keeps_old_acceptor_exits_nonzero(tmp_path):
             encoding="utf-8",
         )
         fake_ctl.chmod(0o755)
+        env, sudo_log = _sudo_env(tmp_path)
         done = subprocess.run(
             ["bash", str(PROXY_SH), "reload", "--state-dir", str(state_dir), "--systemctl", str(fake_ctl)],
             capture_output=True,
             text=True,
             check=False,
+            env=env,
         )
         assert done.returncode != 0
         assert "not_handed_over" in done.stdout
+        assert _sudo_calls(sudo_log) == [f"-n {fake_ctl} reload oc-payload-proxy.service"]
     finally:
         if control.active is not None:
             control.active.proc.terminate()
@@ -273,10 +335,11 @@ def test_shell_reload_preserves_systemctl_exit_seven(tmp_path):
         encoding="utf-8",
     )
     fake_ctl.chmod(0o755)
+    env, _sudo_log = _sudo_env(tmp_path)
     done = subprocess.run(
         ["bash", str(PROXY_SH), "reload", "--state-dir", str(tmp_path / "state"),
          "--systemctl", str(fake_ctl)],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, env=env,
     )
     assert done.returncode == 7, done.stdout + done.stderr
     assert "systemctl reload failed (exit 7)" in done.stdout

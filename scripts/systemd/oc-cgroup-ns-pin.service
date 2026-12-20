@@ -1,5 +1,5 @@
 [Unit]
-Description=Pin PID 1's cgroup namespace for engine identity attestation (opencode-companion oc.sh engine install-ns-pin)
+Description=Pin PID 1's cgroup namespace for engine identity attestation (opencode-companion oc.sh engine install)
 Documentation=file:@REPO@/docs/REFERENCE.md
 # WSL 3.x runs the distro (systemd included) in a non-initial cgroup namespace whose inode changes per boot,
 # and service users cannot read /proc/1/ns/cgroup. Root writes PID 1's namespace once per boot, before

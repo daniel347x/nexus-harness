@@ -1430,6 +1430,27 @@ def test_x20_and_x1_automatic_recovery_gate_one_crash_bound_and_manual_resume(tm
 # ---------------------------------------------------------------------------------------------- 6. phone-links scope
 
 
+def test_cgroup_ns_pin_registry_row_is_a_judged_continuous_service() -> None:
+    """The root boot pin is one unit4 continuous_service row (no timer, no halt_class); infra-watch judges its oneshot."""
+    rows = [r for r in oc_engine._load_unit_registry_rows() if r["unit"] == "oc-cgroup-ns-pin.service"]
+    assert rows == [{
+        "unit": "oc-cgroup-ns-pin.service",
+        "owner_unit": "unit4",
+        "manager": "system",
+        "class": "continuous_service",
+    }]
+    wunit = oc_engine.WatchedUnit("oc-cgroup-ns-pin.service", "system", "continuous_service")
+    assert [u for u in oc_engine.WATCHED_UNITS if u.name == wunit.name] == [wunit]
+
+    def judge(active: str, sub: str) -> str:
+        obs = {"ok": True, "load_state": "loaded", "active_state": active, "sub_state": sub, "result": "success"}
+        return oc_engine._classify_watched_unit(wunit, obs, now=1.0)[0]
+
+    assert judge("active", "exited") == "all_clear"  # Type=oneshot + RemainAfterExit=yes after the boot write
+    assert judge("inactive", "dead") == "fault"  # stopped by hand
+    assert judge("failed", "failed") == "fault"  # the boot write failed
+
+
 def test_phone_links_system_scope_and_own_failure_attestation(tmp_path: Path) -> None:
     pl_units = [u for u in oc_engine.WATCHED_UNITS if u.name == "oc-phone-links.service"]
     assert pl_units == [oc_engine.WatchedUnit("oc-phone-links.service", "system", "continuous_service")]

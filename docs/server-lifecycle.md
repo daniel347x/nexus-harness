@@ -137,8 +137,10 @@ kernel `boot_id` and `systemctl show` before marking an ended `started` run `'no
 `--check` verifies the candidate source contracts and OpenAPI shapes without upgrading or restarting.
 
 **The proxy is left running by OpenCode `--warm`.** Binary changes do not need a proxy change. To activate
-**proxy code alone** with OpenCode sessions running (warm FD handoff via `systemctl reload oc-payload-proxy.service`;
-`restart` delegates to a cold `systemctl restart oc-payload-proxy.service`):
+**proxy code alone** with OpenCode sessions running (warm FD handoff via `sudo -n systemctl reload oc-payload-proxy.service`;
+`restart` delegates to a cold `sudo -n systemctl restart oc-payload-proxy.service`; `start` and `stop` also run `sudo -n`,
+since polkit refuses a bare `systemctl` from the service user, while `status` stays an unprivileged read). A reload
+replaces the worker generation only: the resident supervisor keeps the code it started with until a cold restart.
 
 ```bash
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/proxy/oc_payload_proxy.sh reload
