@@ -4,13 +4,14 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import re
 import sqlite3
 
 import pytest
 
-from engine.prog.boom import BOOM_SCHEMA, Boom, FAILED_STAGES
+from engine.prog.boom import BOOM_SCHEMA, Boom, FAILED_STAGES, read_question_record
 from engine.room import Room
-from engine.store import SCHEMA_CODE_VERSIONS, StaleBuildError, Store
+from engine.store import SCHEMA_CODE_VERSIONS, StaleBuildError, Store, WriteRefused
 
 
 CUT = {
@@ -37,6 +38,27 @@ def _snapshot(store):
             (tuple(row[c] for c in columns) for row in store.read(f"SELECT * FROM prog_boom_{name}")),
             key=repr,
         )
+    return result
+
+
+def _retained_definitions(store, *, before=False):
+    result = {}
+    for name in TABLES:
+        sql = store.read("SELECT sql FROM sqlite_master WHERE name=?", (f"prog_boom_{name}",))[0][0]
+        if before:
+            for column in CUT.get(name, ()):
+                sql = re.sub(rf"(?m)^\s*{column}\s[^\n]*\n", "", sql)
+            if name == "runs":
+                sql = sql.replace("kind TEXT NOT NULL CHECK(kind IN ('probe', 'focus', 'delta', 'full'))", "kind TEXT NOT NULL")
+                sql = sql.replace("route TEXT NULL CHECK(route IS NULL OR route IN ('direct', 'gathered'))", "route TEXT NULL")
+                sql = sql.replace("'probing', ", "").replace("'gathered', ", "")
+            for column in ("failed_stage", "last_attempt_failed_stage"):
+                sql = sql.replace(
+                    f"{column} TEXT NULL CHECK({column} IS NULL OR {column} IN "
+                    "('launch', 'probe', 'gatherer', 'render', 'writer', 'publication', 'owner'))",
+                    f"{column} TEXT NULL",
+                )
+        result[name] = re.sub(r"\s+", "", sql).replace("IFNOTEXISTS", "")
     return result
 
 
@@ -99,7 +121,7 @@ def _assert_v4(store):
     assert tuple(store.read(
         "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name='prog.boom'",
     )[0]) == (4, 4, 4)
-    assert store.read("PRAGMA foreign_key_check") == []
+    assert store._run("PRAGMA foreign_key_check").fetchall() == []
     assert store.read("PRAGMA foreign_keys")[0][0] == 1
     assert not store.read("SELECT name FROM sqlite_master WHERE name LIKE 'prog_boom_%v4%'")
     for name, removed in CUT.items():
@@ -133,9 +155,11 @@ def test_fresh_store_and_historical_failure_labels():
     try:
         _v3(store)
         before = _snapshot(store)
+        definitions = _retained_definitions(store, before=True)
         assert Boom.ensure(store) == 4
         _assert_v4(store)
         assert _snapshot(store) == before
+        assert _retained_definitions(store) == definitions
         assert [r[0] for r in store.read(
             "SELECT last_attempt_failed_stage FROM prog_boom_accounts ORDER BY account_key",
         )] == ["probe", "gatherer"]
@@ -178,7 +202,7 @@ def test_v4_dependency_order_and_rollback():
 
 def test_reader_floor_and_read_only(tmp_path, monkeypatch):
     path = tmp_path / "private-engine.sqlite3"
-    store = Store.open(path)
+    store = Store.open(path, create=True)
     assert Boom.ensure(store) == 4
     store.close()
     before = path.read_bytes()
@@ -186,7 +210,7 @@ def test_reader_floor_and_read_only(tmp_path, monkeypatch):
     try:
         room = Room(reader)
         assert room.resolve_boom_program("[ap:ABSENT]")["error"]["code"] == "not_found"
-        with pytest.raises(Exception):
+        with pytest.raises(WriteRefused):
             with reader.write("prog"):
                 pass
     finally:
@@ -194,7 +218,15 @@ def test_reader_floor_and_read_only(tmp_path, monkeypatch):
     assert path.read_bytes() == before
     monkeypatch.setitem(SCHEMA_CODE_VERSIONS, "prog.boom", (3, "kept"))
     with pytest.raises(StaleBuildError):
-        Store.reader(path)
+        Store.reader(path, raise_on_stale=True)
+    reader = Store.reader(path)
+    try:
+        assert reader.reader_stale_error is not None
+        reply = Room(reader).resolve_boom_program("[ap:ABSENT]")
+        assert reply["error"]["code"] == "unknown_coverage"
+        assert "reader" in reply["error"]["message"]
+    finally:
+        reader.close()
     with pytest.raises(StaleBuildError):
         Store.open(path)
 
@@ -211,6 +243,7 @@ def test_existing_store_cleanup_preserves_retained_records():
     try:
         assert reader.read("SELECT version FROM engine_schema WHERE name='prog.boom'")[0][0] == 3
         before = _snapshot(reader)
+        definitions = _retained_definitions(reader, before=True)
         dependent_sql = [tuple(r) for r in reader.read(
             "SELECT name, sql FROM sqlite_master WHERE name IN "
             "('prog_boom_aliases','prog_boom_operations','prog_boom_waiters') ORDER BY name",
@@ -226,11 +259,13 @@ def test_existing_store_cleanup_preserves_retained_records():
     assert contents, "Real-copy proof must include retained answer content"
     assert all(p.resolve().is_relative_to(evidence_root.resolve()) for p in contents)
     bytes_before = {p: p.read_bytes() for p in contents}
+    records_before = {p: read_question_record(p) for p in contents if p.parent.name == "questions"}
     store = Store.open(path)
     try:
         assert Boom.ensure(store) == 4
         _assert_v4(store)
         assert _snapshot(store) == before
+        assert _retained_definitions(store) == definitions
         assert [tuple(r) for r in store.read(
             "SELECT name, sql FROM sqlite_master WHERE name IN "
             "('prog_boom_aliases','prog_boom_operations','prog_boom_waiters') ORDER BY name",
@@ -238,5 +273,6 @@ def test_existing_store_cleanup_preserves_retained_records():
     finally:
         store.close()
     assert {p: p.read_bytes() for p in contents} == bytes_before
+    assert {p: read_question_record(p) for p in records_before} == records_before
     for p, data in bytes_before.items():
         assert hashlib.sha256(p.read_bytes()).digest() == hashlib.sha256(data).digest()

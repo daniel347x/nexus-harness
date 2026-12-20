@@ -604,11 +604,11 @@ def _draft(run: Mapping[str, Any]) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def _write_draft(scratch: str | Path, account: dict, bundle: dict, packet: dict, base: Any) -> tuple[str, str]:
-    """Atomically write and fsync the scratch generation draft; SQLite stores its path and SHA-256."""
+def _write_draft(scratch: str | Path, account: dict, bundle: dict) -> tuple[str, str]:
+    """Fsync only the actual account and coverage needed for publication-only recovery."""
     path = Path(scratch) / "draft.json"
     data = (
-        json.dumps({"account": account, "bundle": bundle, "packet": packet, "base": base}, ensure_ascii=False, indent=1)
+        json.dumps({"account": account, "bundle": {"coverage": bundle.get("coverage")}}, ensure_ascii=False, indent=1)
         + "\n"
     ).encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2056,79 +2056,32 @@ def _actual_tokens(account: Mapping[str, Any] | None) -> int | None:
     return sum(v for v in values if isinstance(v, int)) if any(isinstance(v, int) for v in values) else None
 
 
-def _entry_after(run: Mapping[str, Any], previous, account: dict, bundle: dict, base=None) -> dict[str, Any]:
-    previous, base = previous or {}, base or {}
-    delta = run["kind"] == "delta"
-    plan = run.get("plan") or {}
-    numbers = run.get("tools") if isinstance(run.get("tools"), dict) else None
-    attached = {row.get("key") for row in (run.get("threadRecord") or {}).get("attached") or [] if isinstance(row, dict)}
-    related = (
-        run.get("base")
-        if isinstance(run.get("base"), dict)
-        and run["base"].get("sameWords")
-        and not delta
-        and numbers
-        and run["base"].get("key") in attached
-        else None
-    )
+def _entry_after(run: Mapping[str, Any], account: dict, bundle: dict) -> dict[str, Any]:
+    """Publication metadata from this generation, never a previous answer or packet lineage."""
     build = {
         "route": run.get("route"),
         "kind": run["kind"],
         "request": run.get("mode"),
         "reason": run.get("reason"),
-        "estimatedTokens": plan.get("estimatedTokens"),
-        "changesEstimatedTokens": plan.get("changesEstimatedTokens"),
         "promptEstimatedTokens": run.get("estimatedTokens"),
         "actualTokens": _actual_tokens(account),
-        "base": (
-            {
-                "key": run.get("baseKey"),
-                "at": (base.get("account") or {}).get("at"),
-                **({"record": run["delta"].get("baseRun")} if isinstance(run.get("delta"), dict) else {}),
-            }
-            if delta
-            else {
-                "key": related.get("key"),
-                "at": related.get("at"),
-                "record": related.get("recordId"),
-                "attached": "related",
-            }
-            if related
-            else None
-        ),
-        "ceiling": run.get("ceiling"),
         "runId": run["runId"],
-        **({"investigator": run["investigator"]} if isinstance(run.get("investigator"), dict) else {}),
-        **({"delta": run["delta"]} if delta and isinstance(run.get("delta"), dict) else {}),
     }
-    if numbers:
-        build["tools"] = {
-            **{name: numbers.get(name) for name in ("size", "budget", "selection", "ceiling")},
-            "handoff": run.get("handoffTokens"),
-        }
-        if isinstance(account.get("answerer"), dict):
-            build["answerer"] = account["answerer"]
-    entry = {
-        **previous,
+    if isinstance(run.get("tools"), dict):
+        build["tools"] = dict(run["tools"])
+    if isinstance(account.get("answerer"), dict):
+        build["answerer"] = account["answerer"]
+    return {
         "program": run["program"],
         "hint": run.get("hint"),
         "mode": run["mode"],
         "account": account,
         "configuration": run["configuration"],
-        "cut": bundle.get("cut"),
-        "purposeFingerprint": bundle.get("purposeFingerprint"),
-        "watermark": bundle.get("watermark"),
-        "purposeSources": bundle.get("purposeSources") or previous.get("purposeSources"),
-        "reportVersions": bundle.get("reportVersions"),
         "coverage": bundle.get("coverage"),
-        "manifest": [{k: v for k, v in x.items() if k != "text"} for x in bundle.get("items") or []],
-        "dependencies": bundle.get("dependencies") or [],
-        "estimatedTokens": plan.get("estimatedTokens"),
-        "lastFullAt": (base or previous).get("lastFullAt") if delta else account.get("at"),
-        "deltaCount": int((base or previous).get("deltaCount") or 0) + 1 if delta else 0,
         "build": build,
-        "cardPurpose": _purpose((run.get("row") or {}).get("card")),
-        **({"investigator": run["investigator"]} if isinstance(run.get("investigator"), dict) else {}),
+        "record": run["runId"] if run.get("hint") else None,
+        "asker": run.get("asker"),
+        "promptAuthor": bool(run.get("promptAuthor")),
         "attempt": {
             "state": "ready",
             "at": account.get("at"),
@@ -2136,34 +2089,7 @@ def _entry_after(run: Mapping[str, Any], previous, account: dict, bundle: dict, 
             "nextAutomaticAt": None,
             "error": None,
         },
-        "lastUse": time.time(),
-        **({"compactText": previous.get("compactText")} if run.get("hint") is None else {}),
     }
-    if not isinstance(run.get("investigator"), dict) or (run.get("route") == "direct" and not numbers):
-        entry.pop("investigator", None)
-    entry.pop("builtOnStanding", None)
-    entry.pop("checked", None)
-    if run.get("threadRecord"):
-        entry["thread"] = run["threadRecord"]
-    else:
-        entry.pop("thread", None)
-    if run.get("hint") is not None and str(run["hint"]).strip():
-        entry["record"] = _record_id(run)
-        if isinstance(run.get("asker"), dict):
-            entry["asker"] = run["asker"]
-    else:
-        entry.pop("record", None)
-    if run.get("standalone") and (previous.get("standalone") or not isinstance(previous.get("account"), dict)):
-        entry["standalone"] = True
-    else:
-        entry.pop("standalone", None)
-    if run.get("promptAuthor") and not run.get("humanJoined") and (
-        previous.get("promptAuthor") or not isinstance(previous.get("account"), dict)
-    ):
-        entry["promptAuthor"] = True
-    else:
-        entry.pop("promptAuthor", None)
-    return entry
 
 
 def _entry_detail(entry: Mapping[str, Any]) -> dict[str, Any]:
@@ -2172,30 +2098,13 @@ def _entry_detail(entry: Mapping[str, Any]) -> dict[str, Any]:
     patch: dict[str, Any] = {"account_meta": account}
     for name in (
         "build",
-        "thread",
         "asker",
-        "standalone",
         "promptAuthor",
-        "cardPurpose",
-        "investigator",
-        "compactText",
-        "purposeSources",
-        "reportVersions",
-        "watermark",
-        "manifest",
-        "dependencies",
-        "estimatedTokens",
-        "delta",
-        "previousAt",
         "mode",
         "hint",
     ):
         if name in entry:
             patch[name] = entry[name]
-    checked = entry.get("checked")
-    if isinstance(checked, dict):
-        patch["checked_at"] = checked.get("at")
-        patch["checked_run_id"] = checked.get("runId")
     return patch
 
 
@@ -3417,7 +3326,6 @@ async def publish_claimed_run(
     boom: Any = None,
     room: Any = None,
     run: dict[str, Any] | None = None,
-    previous: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Publish one claimed run's committed generation draft strictly under the caller's PID witness."""
     from oc_view_cache import Cache, ROOT, SCRATCH, effective_hint, is_partial, question_record
@@ -3457,14 +3365,12 @@ async def publish_claimed_run(
         _stage(cache, loaded, witness=checked_witness, clock=clock, boom=boom, state="publishing")
 
     bundle = draft.get("bundle") if isinstance(draft.get("bundle"), dict) else {}
-    packet = draft.get("packet") if isinstance(draft.get("packet"), dict) else None
-    prev_entry = previous if previous is not None else (_entry(cache, loaded["key"]) or {} if boom is None else {})
-    entry = _entry_after(loaded, prev_entry, account, bundle, base=draft.get("base") or loaded.get("base"))
+    entry = _entry_after(loaded, account, bundle)
     question = effective_hint(loaded.get("hint")) is not None and not loaded.get("is_standing")
     record_id: str | None = None
     if question:
         record = question_record(
-            record=entry.get("record") or loaded["runId"],
+            record=loaded["runId"],
             program=loaded["program"],
             key=loaded["key"],
             question=effective_hint(loaded.get("hint")),
@@ -3481,24 +3387,6 @@ async def publish_claimed_run(
         record_id = record["runId"]
 
     body_path, body_sha256 = cache.write_body_blob(run_id, account["text"])
-    cut = entry.get("cut")
-    cut_path = cut_sha256 = None
-    if isinstance(cut, dict):
-        cut_path, cut_sha256 = cache.write_cut_blob(run_id, cut)
-    if packet is not None:
-        stored = {k: v for k, v in packet.items() if k not in ("changes", "sections")}
-        policy = (loaded.get("configuration") or {}).get("policy")
-        cache.store_gathering(
-            {
-                **stored,
-                "text": stored.get("text") or "",
-                "gatheredAt": clock(),
-                "hint": None,
-                "mode": "deterministic",
-                "policy": stored.get("policy") or policy,
-                "accountPolicy": policy,
-            }
-        )
     coverage = bundle.get("coverage") if isinstance(bundle.get("coverage"), dict) else {}
     with _boom(clock=clock, existing=boom) as authority:
         published = _call_fenced(
@@ -3508,15 +3396,10 @@ async def publish_claimed_run(
             witness=checked_witness,
             body_path=body_path,
             body_sha256=body_sha256,
-            cut_path=cut_path,
-            cut_sha256=cut_sha256,
-            last_full_at=entry.get("lastFullAt"),
-            delta_count=int(entry.get("deltaCount") or 0),
             published_model=account.get("model"),
             published_effort=account.get("effort"),
             published_policy=(loaded.get("configuration") or {}).get("policy"),
             published_seconds=account.get("seconds"),
-            purpose_fingerprint=entry.get("purposeFingerprint"),
             coverage_status=(coverage.get("status") if coverage.get("status") in ("complete", "partial") else "unknown"),
             is_partial=is_partial(account),
             coverage_detail=coverage or None,
@@ -4028,8 +3911,6 @@ async def execute_claimed_run(
             run_scratch,
             account,
             bundle,
-            packet,
-            base if (tool or run["kind"] == "delta") else None,
         )
         _stage(
             cache,
@@ -4068,7 +3949,6 @@ async def execute_claimed_run(
             boom=boom,
             room=room,
             run=run,
-            previous=previous,
         )
 
     try:

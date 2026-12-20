@@ -2,8 +2,18 @@
 from __future__ import annotations
 
 import hashlib
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import inspect
 import json
+import os
+import select
 import sqlite3
+import subprocess
+import sys
+import textwrap
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +33,273 @@ PROGRAM = "[ap:CORE01]"
 MIGRATED = "11111111-2222-4333-8444-555555555555"
 CONFIG = {"model": "test/model", "effort": "high", "policy": cache_mod.POLICY}
 NOW = 100_000.0
+
+
+_SERVICE_CHILD = """
+import asyncio, os, sys
+from pathlib import Path
+from engine.prog.boom import Boom
+from engine.room import Room
+from engine.state.process import capture_witness
+from engine.store import Store
+from oc_view_cache import Cache
+from oc_view_run import _write_draft, publish_claimed_run
+path, root, scratch, rid, action, event, release = sys.argv[1:]
+event, release = int(event), int(release)
+def signal(text):
+    os.write(event, (text + "\\n").encode())
+if action == "early":
+    signal("early exit")
+    sys.exit(17)
+with Store.open(path) as store:
+    boom, room = Boom(store), Room(store)
+    witness = capture_witness(os.getpid())
+    claim = boom.claim_run(rid, witness)
+    assert claim["status"] == "claimed", claim
+    cache = Cache(claim["run"]["program_uuid"], root=Path(root), scratch=Path(scratch))
+    if action == "question":
+        signal("question held")
+        assert os.read(release, 1)
+        assert boom.finish_no_generation(rid, owner_witness=witness)["applied"]
+    elif action == "crash":
+        with (Path(root) / "native-generation-count.txt").open("a") as count:
+            count.write("One controlled native generation\\n")
+            count.flush()
+            os.fsync(count.fileno())
+        draft, sha = _write_draft(Path(scratch) / rid, {
+            "status": "ready", "text": "Retained standing generation",
+            "model": None, "effort": None, "at": 100_001.0,
+        }, {"coverage": {"status": "complete"}})
+        assert boom.record_stage(rid, owner_witness=witness, state="generated",
+            writer_state="completed", generation_path=draft, generation_sha256=sha)["applied"]
+        signal("generation retained")
+        sys.exit(19)
+    elif action == "recover":
+        assert claim["form"] == "recover_publish"
+        result = asyncio.run(publish_claimed_run(
+            rid, witness, cache=cache, boom=boom, room=room))
+        assert result["state"] == "ready", result
+        signal("publication recovered")
+    else:
+        body, sha = cache.write_body_blob(rid, "Standing completed while the question is held")
+        assert boom.publish_account(rid, owner_witness=witness,
+            body_path=body, body_sha256=sha)["published"]
+        signal("standing published")
+"""
+
+
+class _ServiceCase:
+    """Real children and real Store owners; pipes control only external work and observations."""
+    def __init__(self, tmp_path, monkeypatch):
+        import engine.prog.boom as owner
+
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        self.path, self.root, self.scratch = tmp_path / "engine.sqlite3", tmp_path / "content", tmp_path / "scratch"
+        self.root.mkdir()
+        self.store = Store.open(self.path, create=True)
+        Boom.ensure(self.store)
+        self.boom = Boom(self.store)
+        self.boom.register_program(MIGRATED, PROGRAM)
+        self.room = Room(self.store)
+        self.event_r, self.event_w = os.pipe()
+        self.release_r, self.release_w = os.pipe()
+        self.released = False
+        self.actions, self.counts, self.children = {}, {}, []
+        self.messages = []
+        self.pool, self.future = ThreadPoolExecutor(max_workers=1), None
+        self.maintenance = threading.Event()
+        self.question_held = threading.Event()
+        self.config = tmp_path / "boom.json"
+        self.config.write_text('{"boom_detail_retention_s":86400}')
+        original = self.boom.drop_expired_details
+
+        def maintain(**kwargs):
+            result = original(**kwargs)
+            if self.question_held.is_set():
+                self.maintenance.set()
+            return result
+
+        monkeypatch.setattr(self.boom, "drop_expired_details", maintain)
+        monkeypatch.setattr(owner, "MAINTENANCE_SECONDS", 0.05, raising=False)
+
+    def enqueue(self, rid, *, standing, at, identity=(MIGRATED, PROGRAM)):
+        return self.boom.enqueue_run(
+            program_uuid=identity[0], program=identity[1], account_key=rid, is_standing=standing,
+            mode="summary" if standing else "tools", kind="full", config_model="test/model",
+            config_effort="high", config_policy="test policy", run_id=rid, now=at,
+        )
+
+    def spawn(self, cmd):
+        rid = cmd[-1]
+        self.counts[rid] = self.counts.get(rid, 0) + 1
+        action = self.actions[rid]
+        row = Boom.read_run(self.store, rid)
+        if action == "crash" and row["state"] == "failed":
+            action = "recover"
+        if action == "early":
+            assert self.counts[rid] == 1, "The same unadvanced run/form was spawned again"
+        child = subprocess.Popen(
+            [sys.executable, "-c", _SERVICE_CHILD, str(self.path), str(self.root), str(self.scratch),
+             rid, action, str(self.event_w), str(self.release_r)],
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
+            stdin=subprocess.DEVNULL, pass_fds=(self.event_w, self.release_r),
+        )
+        self.children.append(child)
+        return child
+
+    def start(self):
+        self.future = self.pool.submit(
+            self.boom.drive_step, config_path=self.config, worker_runner=self.spawn,
+            root=self.root, scratch=self.scratch,
+        )
+
+    def observe(self, message, timeout=5):
+        deadline = time.monotonic() + timeout
+        while message not in self.messages:
+            ready, _, _ = select.select([self.event_r], [], [], max(0, deadline - time.monotonic()))
+            assert ready, f"Did not observe {message}"
+            self.messages.extend(os.read(self.event_r, 4096).decode().splitlines())
+
+    def release(self):
+        if not self.released:
+            os.write(self.release_w, b"x")
+            self.released = True
+
+    def close(self):
+        self.release()
+        try:
+            if self.future is not None:
+                try:
+                    self.future.result(timeout=10)
+                except TimeoutError:
+                    for child in self.children:
+                        if child.poll() is None:
+                            child.terminate()
+                    self.future.result(timeout=10)
+                except AssertionError:
+                    pass  # A deliberately mutated control may fail its repeated-spawn assertion.
+        finally:
+            self.pool.shutdown()
+            for child in self.children:
+                assert child.returncode is not None, "An actual child was not awaited"
+            for fd in (self.event_r, self.event_w, self.release_r, self.release_w):
+                os.close(fd)
+            self.store.close()
+
+
+def _mutate_drive(monkeypatch, old, new):
+    """A labelled failing control, not an alternate production implementation."""
+    import engine.prog.boom as owner
+
+    source = textwrap.dedent(inspect.getsource(Boom.drive_step))
+    assert old in source
+    namespace = dict(owner.__dict__)
+    exec(compile(source.replace(old, new, 1), "<controlled service mutation>", "exec"), namespace)
+    monkeypatch.setattr(Boom, "drive_step", namespace["drive_step"])
+
+
+def test_stalled_question_does_not_block_new_standing_or_cleanup(tmp_path, monkeypatch):
+    case = _ServiceCase(tmp_path / "overlap", monkeypatch)
+    try:
+        case.actions = {"question": "question", "standing": "standing"}
+        case.enqueue("question", standing=False, at=NOW)
+        case.start()
+        case.observe("question held")
+        case.question_held.set()
+        # This enqueue occurs after the question child is actually holding its pipe.
+        case.enqueue("standing", standing=True, at=NOW + 1)
+        case.observe("standing published")
+        assert not case.released and not case.future.done()
+        assert case.maintenance.wait(5)
+        assert case.room.boom_run("standing")["data"]["publication_state"] == "published"
+        case.release()
+        result = case.future.result(timeout=10)
+        assert result["ok"] and len(result["workers"]) == 2
+        assert all(row["returncode"] == 0 for row in result["workers"])
+    finally:
+        case.close()
+    _early_exit_progress(tmp_path / "early", monkeypatch)
+    with monkeypatch.context() as control:
+        _mutate_drive(control, "attempted.add((rid, form))", "pass")
+        with pytest.raises(AssertionError, match="same unadvanced run/form"):
+            _early_exit_progress(tmp_path / "guard control", control)
+
+
+def _early_exit_progress(path, monkeypatch, *, recovery=False):
+    case = _ServiceCase(path, monkeypatch)
+    try:
+        case.actions = {"early": "early", "next": "standing"}
+        case.enqueue("early", standing=True, at=NOW)
+        other = ("22222222-2222-4333-8444-555555555555", "[ap:NEXT01]")
+        case.boom.register_program(*other)
+        case.enqueue("next", standing=True, at=NOW + 1, identity=other)
+        if recovery:
+            witness = capture_witness(os.getpid())
+            assert case.boom.claim_run("early", witness)["status"] == "claimed"
+            assert case.boom.record_stage(
+                "early", owner_witness=witness, state="generated", writer_state="completed",
+                generation_path=str(path / "retained draft"), generation_sha256="a" * 64,
+            )["applied"]
+            assert case.boom.fail_run(
+                "early", owner_witness=witness, failed_stage="owner",
+                error_code="owner_died", error_detail="Controlled retained generation",
+            )["applied"]
+        case.start()
+        result = case.future.result(timeout=10)
+        assert not result["ok"] and "exited 17" in result["errors"][0]
+        assert case.counts == {"early": 1, "next": 1}
+        unchanged = case.room.boom_run("early")["data"]
+        assert unchanged["state"] == ("failed" if recovery else "queued")
+        if not recovery:
+            assert unchanged["owner_pid"] is None
+        assert result["workers"][0]["form"] == ("recover_publish" if recovery else "execute")
+        assert case.room.boom_run("next")["data"]["publication_state"] == "published"
+        assert result["detail_retention"] is not None
+    finally:
+        case.close()
+
+
+def test_owner_and_publication_recovery_keep_existing_fences(tmp_path, monkeypatch):
+    def scenario(path, patcher):
+        case = _ServiceCase(path, patcher)
+        try:
+            case.actions = {"question": "question", "standing": "crash"}
+            case.enqueue("question", standing=False, at=NOW)
+            case.start()
+            case.observe("question held")
+            case.enqueue("standing", standing=True, at=NOW + 1)
+            case.observe("generation retained")
+            case.observe("publication recovered", timeout=2)
+            assert not case.released and not case.future.done()
+            run = case.room.boom_run("standing")["data"]
+            assert run["publication_state"] == "published" and run["writer_state"] == "completed"
+            assert case.counts["standing"] == 2
+            assert (case.root / "native-generation-count.txt").read_text().splitlines() == [
+                "One controlled native generation",
+            ]
+            case.release()
+            result = case.future.result(timeout=10)
+            assert result["failed_dead_owners"] == ["standing"]
+            assert [w["form"] for w in result["workers"] if w["run_id"] == "standing"] == [
+                "execute", "recover_publish",
+            ]
+            assert any("exited 19" in error for error in result["errors"])
+        finally:
+            case.close()
+
+    scenario(tmp_path / "recovery", monkeypatch)
+    _early_exit_progress(tmp_path / "unadvanced recovery", monkeypatch, recovery=True)
+    with monkeypatch.context() as control:
+        # Reconcile only at initial entry and final drain, not while another lane is live.
+        import engine.prog.boom as owner
+        source = textwrap.dedent(inspect.getsource(Boom.drive_step))
+        source = source.replace("                while True:\n", "                reconcile()\n                while True:\n", 1)
+        source = source.replace("                    reconcile()\n", "                    pass\n", 1)
+        namespace = dict(owner.__dict__)
+        exec(compile(source, "<controlled reconciliation mutation>", "exec"), namespace)
+        control.setattr(Boom, "drive_step", namespace["drive_step"])
+        with pytest.raises(AssertionError, match="Did not observe publication recovered"):
+            scenario(tmp_path / "reconciliation control", control)
 
 
 @pytest.fixture
@@ -85,6 +362,91 @@ def publish(world, run, text, *, at=NOW, record=None):
         published_effort=CONFIG["effort"] if run["mode"] == "summary" else "tools",
         published_policy=cache_mod.POLICY, now=at,
     )["published"]
+
+
+def test_saved_answers_survive_cache_and_pipeline_cleanup(world, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_boom_caller")
+    standing = request(world)
+    publish(world, standing, "Standing account stays separate")
+
+    def publish_draft(run, text, at):
+        witness = capture_witness(os.getpid())
+        assert world.boom.claim_run(run["runId"], witness)["status"] == "claimed"
+        draft, sha = view_run._write_draft(
+            world.cache.scratch / run["runId"],
+            {"status": "ready", "text": text, "at": at, "model": None, "effort": None},
+            {"coverage": {"status": "complete"}},
+        )
+        assert world.boom.record_stage(
+            run["runId"], owner_witness=witness, state="generated", writer_state="completed",
+            generation_path=draft, generation_sha256=sha,
+        )["applied"]
+        result = asyncio.run(view_run.publish_claimed_run(
+            run["runId"], witness, cache=world.cache, boom=world.boom,
+            room=world.room, clock=lambda: at,
+        ))
+        assert result["state"] == "ready"
+
+    first = request(world, hint="Same words")
+    publish_draft(first, "First exact answer", NOW)
+    second = request(world, hint="Same words", refresh=True, now=NOW + 2)
+    publish_draft(second, "Second exact answer", NOW + 3)
+    assert first["key"] == second["key"] and first["runId"] != second["runId"]
+    for run, text in ((first, "First exact answer"), (second, "Second exact answer")):
+        reply = world.room.boom_answer(PROGRAM, run["runId"], root=world.cache.root)
+        assert reply["ok"] and reply["data"]["record"]["answer"] == text
+        assert reply["data"]["effective_record_id"] == run["runId"]
+
+    class FilingTransport:
+        def __init__(self):
+            self.notes = {}
+            self.captures = []
+
+        async def call(self, family, verb, params):
+            if (family, verb) == ("anchor", "point.capture"):
+                assert params["ap_id"] == "auto"
+                self.captures.append(dict(params))
+                self.notes["[ap:FILED1]"] = params["content"]
+                return {"ap_id": "[ap:FILED1]"}
+            assert (family, verb) == ("node", "read")
+            Path(params["output_file"]).write_text(self.notes[params["node_handle"]], encoding="utf-8")
+            return {"success": True}
+
+    transport = FilingTransport()
+    for _ in range(2):
+        filed = asyncio.run(view_run.keep_answer(
+            world.cache, first["runId"], ["[ap:DEST01]"], wf=transport, room=world.room,
+        ))
+        assert filed[0]["ok"]
+    assert len(transport.captures) == 1
+    assert "First exact answer" in transport.captures[0]["content"]
+    nodes = world.cache.load_question(first["runId"])["nodes"]
+    assert nodes == [{"parent": "[ap:DEST01]", "ap": "[ap:FILED1]"}]
+
+    world.boom._root, world.boom._scratch = world.cache.root, world.cache.scratch
+    world.boom.sweep_idle_blobs(now=NOW + 8 * 86400)
+    reclaimed = world.boom.reclaim_step(root=world.cache.root, scratch=world.cache.scratch, now=NOW + 8 * 86400)
+    assert reclaimed["ok"] and reclaimed["reclaimed"] >= 1
+    world.boom.prune_runs_step(now=NOW + 31 * 86400)
+    assert world.room.boom_run(first["runId"])["error"]["code"] == "not_found"
+    for program in (PROGRAM, None):
+        reply = world.room.boom_answer(program, first["runId"], root=world.cache.root)
+        assert reply["ok"] and reply["data"]["record"]["answer"] == "First exact answer"
+        assert reply["data"]["record"]["nodes"] == nodes
+        assert reply["data"]["run_row"] is None and reply["data"]["account_row"] is None
+    assert world.room.boom(PROGRAM, body=True)["data"]["body"] == "Standing account stays separate"
+    assert {r["answer"] for r in world.cache.questions()} == {"First exact answer", "Second exact answer"}
+    old = world.cache.question_path(first["runId"])
+    raw = json.loads(old.read_text())
+    raw["answer"] = "Corrupted answer"
+    old.write_text(json.dumps(raw))
+    assert world.room.boom_answer(PROGRAM, first["runId"], root=world.cache.root)["error"]["code"] == "question_sha_mismatch"
+    old.write_text("{")
+    assert world.room.boom_answer(PROGRAM, first["runId"], root=world.cache.root)["error"]["code"] == "blob_corrupt"
+    old.unlink()
+    assert world.room.boom_answer(PROGRAM, first["runId"], root=world.cache.root)["error"]["code"] == "boom_answer_not_found"
 
 
 def test_core_only_and_migrated_identity(world):

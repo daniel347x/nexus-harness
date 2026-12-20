@@ -296,13 +296,14 @@ def is_partial(account) -> bool:
 
 def question_record(*, record, program, key, question, answer, asked_at, answered_at, asker, partial=False):
     """One slim record ([ap:NO3P6I] §1.4): {v, runId, program, key, question, answer, askedAt, answeredAt, asker,
-    nodes, size, partial}; `asker` is {kind, session, runtime, program, own} (§1.5); nodes start empty."""
+    nodes, size, partial, answerSha256}; `asker` retains its recorded provenance; nodes start empty."""
     asker = asker or {}
     return {"v": QUESTION_VERSION, "runId": record, "program": program, "key": key, "question": question,
             "answer": answer, "askedAt": _number(asked_at), "answeredAt": _number(answered_at),
             "asker": {"kind": asker.get("kind") or "unknown", "session": asker.get("session"),
                       "runtime": asker.get("runtime"), "program": asker.get("program"), "own": bool(asker.get("own"))},
-            "nodes": [], "size": len(answer or ""), "partial": bool(partial)}
+            "nodes": [], "size": len(answer or ""), "partial": bool(partial),
+            "answerSha256": hashlib.sha256(answer.encode("utf-8")).hexdigest()}
 
 
 def legacy_record(program, key, entry, receipt=None):

@@ -417,7 +417,7 @@ def test_retired_names_admitted_until_cutover(tmp_path):
     assert SCHEMA_CODE_VERSIONS["operations"] == (1, "kept")
     assert SCHEMA_CODE_VERSIONS["neon_gate"] == (1, "kept")
     assert SCHEMA_CODE_VERSIONS["proxy"] == (1, "kept")
-    assert SCHEMA_CODE_VERSIONS["prog.boom"] == (3, "kept")
+    assert SCHEMA_CODE_VERSIONS["prog.boom"] == (4, "kept")
 
     path = tmp_path / "retired.sqlite3"
     with Store.open(path, create=True) as store:
@@ -486,7 +486,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         assert rows["engine"] == (11, 11, 10)
         assert rows["state"] == (9, 9, 9)
         assert rows["desk"] == (4, 4, 4)
-        assert rows["prog.boom"] == (3, 3, 3)
+        assert rows["prog.boom"] == (4, 4, 4)
         assert rows["relay"] == (2, 2, 2)
         assert rows["warm"][0] == 2
         assert rows["supervision"] == (1, 1, 1)
