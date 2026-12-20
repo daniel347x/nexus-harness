@@ -63,6 +63,31 @@ def test_relay_guide_keeps_artifact_cleanup_separate_from_seal():
         assert required in lifetime
 
 
+def test_daily_archive_reference_distinguishes_cleanup_labels_from_root_removal():
+    text = " ".join(_section("Archive daily").split())
+    assert "nested `removed` and `held`" in text
+    for required in (
+        "outcomes `archived` and `would_archive`",
+        "`already_archived` does not enter this cleanup branch",
+        "`cleaned` and `would_clean` are wrapper labels",
+        "not proof that every root was removed",
+        "complete cleanup accounting remains required",
+    ):
+        assert required in text
+
+
+def test_daily_archive_reference_distinguishes_notice_identity_from_an_answer():
+    text = " ".join(_section("Archive daily").split())
+    assert "kind `notice`" in text
+    for required in (
+        "archive-daily:<started ISO>:<body SHA-256>",
+        "`reply_to` is not supplied",
+        "not an answer to an ask",
+        "stored message id", "Room", "passing is not handling",
+    ):
+        assert required in text
+
+
 def test_server_lifecycle_distinguishes_instruction_updates_from_installed_files():
     text = (ROOT / "docs" / "server-lifecycle.md").read_text(encoding="utf-8")
     activation = " ".join(text.split("## Activate changes without a restart", 1)[1]

@@ -1523,10 +1523,13 @@ The current `run_daily` order is:
    `archive_sealed_after_days[kind]` from `config/archive.toml`. Missing or malformed kind/retention
    is explicit. `export_sealed_root` owns the open-session and verified-export checks and publishes
    the archive fact only after confirmed deletion. The daily does not seal open quick programs.
-4. Call governed development-root cleanup for each archived or would-archive sealed program,
-   with the same apply mode. On apply, send one Mail notice to `role:inbox` containing the actual
-   cut, sealed-archive and cleanup facts. Write the daily report and enforce filename-order
-   count retention. The default report folder is
+4. For sealed-export outcomes `archived` and `would_archive`, call governed development-root
+   cleanup with the same apply mode. `already_archived` does not enter this cleanup branch.
+   Inspect the nested `removed` and `held` root results: `cleaned` and `would_clean` are wrapper
+   labels, not proof that every root was removed. Preserve held roots and their actual release
+   conditions; complete cleanup accounting remains required. On apply, send
+   one Mail notice to `role:inbox` containing the actual cut, sealed-archive and cleanup facts. Write the daily report
+   and enforce filename-order count retention. The default report folder is
    `~/.local/state/opencode-companion/archive/daily/`.
 
 Current selection does not establish work-day and release-grace eligibility, work-based release
@@ -1552,7 +1555,12 @@ line the same round must fix. A missing `program_interface` says **missing**, no
 Exit 0 parses with an identity block, 1 missing or invalid records, 2 unreadable. This is an
 authored-record check, not the daily selector's managed lifecycle authority.
 
-Notices route directly through `engine.sqlite3` `Mail.send` (`job:oc-archive-daily`), so Room holds delivery truth with no `daily/schedule/notices/` side queue or `--ack` command. Do not reintroduce a check-in run.
+The source sends kind `notice` directly through `engine.sqlite3` `Mail.send` as the attested
+`job:oc-archive-daily`, using key `archive-daily:<started ISO>:<body SHA-256>`. `reply_to` is not
+supplied: this factual receipt is not an answer to an ask. The report records the stored message
+id, key and creation result; Room supplies delivery state, and passing is not handling or a
+complete diagnosis. There is no `daily/schedule/notices/` side queue or `--ack` command.
+Do not reintroduce a check-in run.
 
 **Workflowy text size.** Dedicated system timer `oc-wfsize.timer` (`19:15 UTC`, `oc-wfsize.service`, `pause`-class, literal `TimeoutStartSec=3600` / `TimeoutStopSec=3600`, `ExecStopPost= oc.sh engine stopped`, attested actor `job:oc-wfsize`) runs `oc.sh wfsize --scheduled` independently of `oc-archive-daily`. It imports `oc_archive.measure_cache`, resolves the daemon runtime via `nexus_adapter.runtime_path()` (`config/workflowy_pointers.toml` `[nexus] state_dir`), follows the coherence manifest's named base snapshot and records its timestamp and epoch; this text measurement never calls the daemon, refreshes the cache or replays the journal. Size is UTF-8 name plus note bytes, completed nodes included, not JSON record bytes. Each node belongs to its nearest program root strictly from `Room.programs(include_sealed=True, live=False)` matched by `anchor_ids.leading_ap` (zero `#prog-root` scraping), so nested programs are not counted twice. The first scheduled run silently establishes a baseline.
 `oc.sh wfsize [--all] [--json] [--output PATH] [--runtime PATH]` is a read-only dry measurement printing a concise text summary (budget line, node counts, top 15 programs, top 10 nodes, top 5 Manager Session blocks; `--all` expands, `--json` emits the full JSON schema, `--output PATH` writes that JSON file); it never changes the live baseline, queries `dev_roots`, or sends a notice.
