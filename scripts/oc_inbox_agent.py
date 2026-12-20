@@ -11,8 +11,8 @@ producers with zero module-level live filesystem paths and zero compatibility sh
 - ``show <M-n|n>``: ``Room.message(n)``.
 - ``queue``: bounded keyset ``Room.messages(to='role:inbox', state=..., after_id=..., limit=50)``
   loop over ``('waiting', 'passed', 'not known')`` in one read snapshot.
-- ``log``: bounded newest-first ``Room.messages(to='role:inbox', ...)`` across all 5
-  closed states (or indexed ``Room.messages(to='role:inbox', wake=...)`` when ``--window T``
+- ``log``: bounded newest-first ``Room.messages(to='role:inbox', ...)`` across all
+  five recorded message states (or indexed ``Room.messages(to='role:inbox', wake=...)`` when ``--window T``
   is given) in one read snapshot; ``--publish --parent AP`` captures the exact Room answer
   via ``oc_view.WorkflowyHTTP``.
 - ``relay``: delegates strictly to F6 ``Desk.record_inbox_relay`` in one ``('desk', 'state')``
@@ -286,7 +286,7 @@ def queue(store: Store, *, page_size: int = DEFAULT_QUEUE_PAGE_SIZE) -> list[dic
 #   id=oc-inbox-agent@log_messages,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Bounded newest-first Room.messages log across all 5 closed states (or indexed Room.messages(to='role:inbox', wake='at:<spec>') for --window T) in one read snapshot.,
+#   comment=Bounded newest-first Room.messages log across all five recorded message states, or one exact recorded at:T wake for --window T, in one read snapshot; --since filters creation time and --limit caps returned rows.,
 # ]
 def log_messages(
     store: Store,
@@ -296,7 +296,7 @@ def log_messages(
     window: str | None = None,
     now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Read newest ``role:inbox`` messages across all 5 states (or one exact ``at:`` wake window) in one snapshot."""
+    """Read newest inbox messages across five recorded states, or one exact recorded ``at:`` wake, in one snapshot."""
     wake_val: str | None = None
     if window is not None:
         if not isinstance(window, str) or not window.strip():
@@ -544,7 +544,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_log = sub.add_parser("log", help="List newest role:inbox messages across all 5 states, or publish to Workflowy.")
     p_log.add_argument("--since", metavar="SPEC", default=None, help="Lower bound (<N><s|m|h|d>, ISO-8601, or epoch).")
     p_log.add_argument("--limit", type=int, default=DEFAULT_LOG_LIMIT, help=f"Max rows (1..{MAX_LOG_LIMIT}).")
-    p_log.add_argument("--window", metavar="T", default=None, help="Schedule window timestamp (PENDING D4-12).")
+    p_log.add_argument("--window", metavar="T", default=None, help="Filter by exact recorded at:T wake (epoch seconds or ISO-8601; optional at: prefix).")
     p_log.add_argument("--publish", action="store_true", help="Capture rendered Room answer under --parent [ap:CORE].")
     p_log.add_argument("--parent", metavar="[ap:CORE]", default=None, help="Explicit Workflowy parent for --publish.")
     p_log.add_argument("-v", "--verbose", action="store_true", help="Include full message bodies and metadata.")
