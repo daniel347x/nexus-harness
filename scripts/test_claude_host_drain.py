@@ -42,7 +42,7 @@ def _auth_reader(_config_dir):
 def _bound_usage_reader(_config_dir):
     return {"ok": True, "auth_refused": False, "profile_ok": True, "usage_ok": True,
             "scope": _LOGIN_SCOPE, "profile_email": _LOGIN_EMAIL, "profile_identity": _LOGIN_ID,
-            "usage": {"seven_day": {"utilization": 0.12}, "five_hour": {"utilization": 0.05}},
+            "usage": {"seven_day": {"utilization": 12.0}, "five_hour": {"utilization": 5.0}},
             "profile_error": None, "usage_error": None}
 
 

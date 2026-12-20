@@ -56,8 +56,8 @@ REAL_PREFLIGHT: dict[str, Any] = {
     "observed_scope": "acct-uuid-h6/org-uuid-h6",
     "profile_ok": True,
     "usage": {
-        "seven_day": {"utilization": 0.12},
-        "five_hour": {"utilization": 0.08},
+        "seven_day": {"utilization": 12.0},
+        "five_hour": {"utilization": 8.0},
     },
 }
 

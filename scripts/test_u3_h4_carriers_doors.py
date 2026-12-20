@@ -247,7 +247,7 @@ def _stage_f1_login_and_config(
             "scope": primary_scope,
             "profile_email": primary_email,
             "profile_identity": primary_id,
-            "usage": {"seven_day": {"utilization": 0.10}, "five_hour": {"utilization": 0.05}},
+            "usage": {"seven_day": {"utilization": 10.0}, "five_hour": {"utilization": 5.0}},
             "profile_error": None,
             "usage_error": None,
         }

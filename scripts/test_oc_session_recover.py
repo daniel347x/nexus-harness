@@ -681,7 +681,7 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
             "scope": rec_scope,
             "profile_email": rec_email,
             "profile_identity": rec_id,
-            "usage": {"seven_day": {"utilization": 0.12}, "five_hour": {"utilization": 0.05}},
+            "usage": {"seven_day": {"utilization": 12.0}, "five_hour": {"utilization": 5.0}},
             "profile_error": None,
             "usage_error": None,
         }

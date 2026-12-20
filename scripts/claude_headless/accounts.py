@@ -512,24 +512,30 @@ def _read_bound_usage_and_profile_live(
 
 
 def _extract_utilization(value: Any) -> float | None:
-    """Normalize a provider utilization field (either 0..100 percent or 0..1 fraction) into [0.0, 1.0+]."""
+    """Convert provider percentage points to a fraction once, without clamping."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     fval = float(value)
     if not math.isfinite(fval) or fval < 0.0:
         return None
-    return fval / 100.0 if fval > 1.0 else fval
+    return fval / 100.0
 
 
+# @beacon[
+#   id=opc@parse_claude_usage_metrics,
+#   slice_labels=opc-claude-seats,opc-provider-billing,
+#   kind=ast,
+#   comment=Parse both provider shapes as percentage points divided once at this boundary; weekly and maximum window metrics are fractions, preserving all genuine other-window contributions and existing invalid-input handling.,
+# ]
 def parse_usage_metrics(usage: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Parse `/api/oauth/usage` into normalized seven-day utilization, max window utilization, and extra_usage."""
+    """Normalize percentage points from both shapes before weekly assignment and window maximum."""
     if not isinstance(usage, Mapping):
         return None
 
     seven_day_util: float | None = None
     window_utils: list[float] = []
 
-    # Shape A: {"seven_day": {"utilization": ...}, "five_hour": {"utilization": ...}, ...}
+    # Shape A: every utilization field is in provider percentage points.
     sd = usage.get("seven_day")
     if isinstance(sd, Mapping) and "utilization" in sd:
         u = _extract_utilization(sd.get("utilization"))
@@ -546,7 +552,7 @@ def parse_usage_metrics(usage: Mapping[str, Any] | None) -> dict[str, Any] | Non
                 return None
             window_utils.append(u)
 
-    # Shape B: {"limits": [{"kind": "weekly_all"|"five_hour"|..., "percent": ...}]}
+    # Shape B: percent is also percentage points; every window_utils entry is a fraction.
     limits = usage.get("limits")
     if isinstance(limits, list):
         for lim in limits:
@@ -645,7 +651,7 @@ def subscription_eligibility(
 #   id=opc@evaluate_claude_admission,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Pure D5 admission over bound preflight facts: preserves annual and account/scope refusal, consumes subscription_eligibility for the explicit role/act, applies subscription-only precedence to authorized work and held rows, and preserves ordinary follow-up warning and extra-usage behavior.,
+#   comment=Pure D5 admission over bound preflight facts: preserves annual and account/scope refusal, consumes subscription_eligibility for the explicit role/act, applies subscription-only precedence to authorized work and held rows, preserves ordinary follow-up warning and extra-usage behavior, and exposes normalized maximum window utilization in new-seat refusals.,
 # ]
 def evaluate_admission_result(
     preflight: Mapping[str, Any],
@@ -656,7 +662,7 @@ def evaluate_admission_result(
     role: str | None = None,
     app_act: str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate bound admission using the one role/act subscription policy and ordinary D5 follow-up rules."""
+    """Apply the one role/act policy and D5 rules, reporting maximum window usage on new-seat refusal."""
     if not isinstance(preflight, Mapping):
         return {
             "admitted": False,
@@ -851,7 +857,7 @@ def evaluate_admission_result(
         "admitted": False,
         "code": "quota_exhausted",
         "reason": (
-            f"login {label}: no subscription room (seven_day={sd_util:.1%}, limit={seven_day_limit:.0%}) "
+            f"login {label}: no subscription room (seven_day={sd_util:.1%}, limit={seven_day_limit:.0%}, max_window={max_util:.1%}) "
             "and extra usage unavailable"
         ),
         "warning": None,

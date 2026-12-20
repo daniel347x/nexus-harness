@@ -57,7 +57,7 @@ def _c2b_bound_usage_reader(_config_dir: str | None) -> dict[str, Any]:
         "scope": _C2B_SCOPE,
         "profile_email": _C2B_EMAIL,
         "profile_identity": _C2B_ID,
-        "usage": {"seven_day": {"utilization": 0.12}, "five_hour": {"utilization": 0.05}},
+        "usage": {"seven_day": {"utilization": 12.0}, "five_hour": {"utilization": 5.0}},
         "profile_error": None,
         "usage_error": None,
     }

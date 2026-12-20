@@ -144,8 +144,8 @@ def _writer_bound_usage_reader(_config_dir: str | None) -> dict[str, Any]:
         'profile_email': WRITER_EMAIL,
         'profile_identity': WRITER_LOGIN,
         'usage': {
-            'seven_day': {'utilization': 0.12},
-            'five_hour': {'utilization': 0.08},
+            'seven_day': {'utilization': 12.0},
+            'five_hour': {'utilization': 8.0},
         },
         'profile_error': None,
         'usage_error': None,
