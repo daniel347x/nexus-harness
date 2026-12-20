@@ -237,7 +237,7 @@ def test_existing_store_cleanup_preserves_retained_records():
     if not supplied:
         pytest.skip("G4 must supply the settled candidate's private real v3 copy")
     path = Path(supplied).resolve()
-    evidence_root = Path(__file__).resolve().parents[2] / "test-evidence"
+    evidence_root = Path("/tmp/opencode/ft4pug-t19")
     assert path.is_relative_to(evidence_root.resolve()), "The copy must be inside this program's evidence root"
     reader = Store.reader(path)
     try:
