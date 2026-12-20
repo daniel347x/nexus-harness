@@ -520,7 +520,7 @@ def cmd_search(
 #   role=main,
 #   slice_labels=opc-basic,opc-room-api,
 #   kind=ast,
-#   comment=Display-only search across live Room sessions (OpenCode via oc_client.oc_messages, Claude via claude_records, Neon via agy_records) and labelled History with visible errors.,
+#   comment=Display-only search over unclosed Room sessions by default or explicit identity/overlap selections plus labelled History metadata; --since uses Room overlap and History last activity; --all removes total/default per-session caps but preserves explicit --per-session; recorded readers expose errors.,
 # ]
 def main(argv: list[str] | None = None, *, room: Any = None, include_history: bool = True) -> int:
     ap = argparse.ArgumentParser(
@@ -535,14 +535,14 @@ def main(argv: list[str] | None = None, *, room: Any = None, include_history: bo
     ap.add_argument("--program", help='the program handle, e.g. "[ap:9ONSIN]"')
     ap.add_argument("--title", help="sessions whose recorded label/title contains this text")
     ap.add_argument("--agent", help="sessions whose Room role matches this value")
-    ap.add_argument("--since", help="sessions overlapping the last 30m / 6h / 7d")
+    ap.add_argument("--since", help="Room overlap window; History last-activity cutoff (e.g. 30m / 6h / 7d)")
     ap.add_argument("--sid", help="session id or literal prefix resolved through Room, or History key")
     ap.add_argument("--original", action="store_true", help="for historical sessions, read verified full original")
     only = ap.add_mutually_exclusive_group()
     only.add_argument("--claude-only", action="store_true", help="search only Claude sessions")
     only.add_argument("--opencode-only", action="store_true", help="search only OpenCode sessions")
     only.add_argument("--neon-only", action="store_true", help="search only Antigravity/Neon sessions")
-    ap.add_argument("--all", action="store_true", help="show every matching hit")
+    ap.add_argument("--all", action="store_true", help="remove total hit cap and default per-session cap; explicit --per-session still applies")
     ap.add_argument("--max-hits", type=int, default=DEFAULT_MAX_HITS, help=f"max hits shown (default {DEFAULT_MAX_HITS})")
     ap.add_argument("--per-session", type=int, default=None, help=f"max hits per session (default {DEFAULT_PER_SESSION})")
     ap.add_argument("--crop", type=int, default=DEFAULT_CROP, help=f"snippet width in chars (default {DEFAULT_CROP})")

@@ -1133,10 +1133,15 @@ then `waiting on WAKE` for a recorded ring. Otherwise a known turn projects `idl
 on Neon; the result is null when no turn or ring supplies a shown state.
 `passing_since`, `refused`, `last_stop` and `close_requested` are separate overlays, not aliases for `shows`;
 each session's native transcript decoder (`claude_records`, `opencode_records`, `agy_records`) supplies its messages.
-`oc.sh peek --sid cc-…` and `oc.sh search` read the same copies in the same order: live first, then History's
-reduced copy, with `--original` preferring the verified full original over History; every block and summary names
-the copy read, and `--sid` also takes History's `claude:cc-…` / `opencode:ses_…` keys. An unreachable host is said
-in the header, never read as "no Claude sessions".
+`oc.sh peek --sid cc-…` selects a live or historical branch from recorded Room facts;
+it does not fall back to History after a live read error. `--original` requests the verified full
+original on the historical branch; a missing or unsupported original is an explicit failure,
+not a reduced-copy fallback. `--sid` also accepts History's `claude:cc-…` / `opencode:ses_…` keys.
+`oc.sh search` selects unclosed Room sessions by default, a paged overlap window with `--since`,
+or exact/prefix Room identities with `--sid`, then adds matching labelled History metadata rows not
+already selected from Room. Its History time filter uses last activity, not the Room overlap predicate.
+The recorded engine and copy branch select the reader; unreadable copies and History errors are named.
+`--all` lifts the total hit cap and default per-session cap; an explicit `--per-session N` still applies.
 Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
 
