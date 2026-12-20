@@ -58,7 +58,7 @@ W2 = {"pid": 2002, "pid_start": 60002, "boot_id": "boot-alpha"}
 
 def _make_v3_store(path: Path | None = None) -> tuple[Store, Boom]:
     store = Store.memory() if path is None else Store.open(path, create=True)
-    assert Boom.ensure(store) == 3
+    assert Boom.ensure(store) == 4
     boom = Boom(store, clock=lambda: 10_000.0)
     boom.register_program(PROG_UUID, PROG_HANDLE, now=10_000.0)
     return store, boom
@@ -314,6 +314,7 @@ def test_effects_refuse_owner_lost(tmp_path: Path):
     store, boom = _make_v3_store(db_path)
     try:
         _enqueue_basic(boom, run_id="r-fence", now=10_000.0)
+        enqueue_wake = wake_path.stat().st_mtime_ns
         assert boom.claim_run("r-fence", W1, now=10_001.0)["status"] == "claimed"
         before = Boom.read_run(store, "r-fence")
 
@@ -332,7 +333,7 @@ def test_effects_refuse_owner_lost(tmp_path: Path):
 
         after = Boom.read_run(store, "r-fence")
         assert after == before
-        assert not wake_path.exists()
+        assert wake_path.stat().st_mtime_ns == enqueue_wake
 
         # Unfenced cancel_run succeeds without a worker witness and rings boom.wake
         cancelled = boom.cancel_run("r-fence", reason="operator_cancel", now=10_005.0)
@@ -433,10 +434,9 @@ def test_sweep_idle_blobs_own_stamps_only(tmp_path: Path):
             owner_witness=W1,
             body_path=str(tmp_path / "root" / PROG_UUID / "accounts" / "q-idle.md"),
             body_sha256="22" * 32,
-            gathering_sha256="gg" * 32,
-            gathering_at=old_t,
             now=old_t,
         )["status"] == "ok"
+        Boom(store, clock=lambda: old_t).touch(PROG_UUID, "q-idle")
 
         # Non-standing fresh account -> KEPT
         _enqueue_basic(boom, run_id="r-fresh", account_key="q-fresh", is_standing=False, now=fresh_t)
@@ -460,6 +460,7 @@ def test_sweep_idle_blobs_own_stamps_only(tmp_path: Path):
             "gathering.md",
             "threads.json",
         ]
+        assert [Path(r["path"]).name for r in queued if r["kind"] == "scratch"] == ["cuts"]
     finally:
         store.close()
 
@@ -620,15 +621,15 @@ def test_cutover_fails_nonterminal_null_owner_rows(capsys: pytest.CaptureFixture
 
         report = Boom.ensure_with_report(store)
         captured = capsys.readouterr()
-        assert report == {"version": 3, "cutover_failed_null_owner_runs": 2}
+        assert report == {"version": 4, "cutover_failed_null_owner_runs": 2}
         assert "failed 2 pre-C7 non-terminal null-owner run(s)" in captured.err
 
         schema_row = store.read(
             "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = ?",
             (SCHEMA_NAME,),
         )[0]
-        assert (schema_row["version"], schema_row["min_writer_version"], schema_row["min_reader_version"]) == (3, 3, 3)
-        assert SCHEMA_CODE_VERSIONS["prog.boom"] == (3, "kept")
+        assert (schema_row["version"], schema_row["min_writer_version"], schema_row["min_reader_version"]) == (4, 4, 4)
+        assert SCHEMA_CODE_VERSIONS["prog.boom"] == (4, "kept")
 
         r_pub = Boom.read_run(store, "r-cut-pub")
         assert r_pub["state"] == "failed"
@@ -686,7 +687,7 @@ def test_working_states_only_check_preserves_terminal_null_owner_cohorts():
                 )
 
         report = Boom.ensure_with_report(store)
-        assert report == {"version": 3, "cutover_failed_null_owner_runs": 0}
+        assert report == {"version": 4, "cutover_failed_null_owner_runs": 0}
         for rid, state in [("r-hist-ready", "ready"), ("r-hist-failed", "failed"), ("r-hist-cancelled", "cancelled")]:
             row = Boom.read_run(store, rid)
             assert row["state"] == state
@@ -754,7 +755,8 @@ def test_publication_recorded_after_external_write_repeat_converges(tmp_path: Pa
         assert final_run["publication_state"] == "published"
         assert final_run["error_code"] is None
         assert final_run["owner_pid"] == W2["pid"]
-        assert Boom.account_published_run(store, PROG_UUID, "standing") == "r-conv"
+        from engine.room import Room
+        assert Room(store).boom(PROG_UUID, account_key="standing")["data"]["account"]["published_run_id"] == "r-conv"
 
         # Late Worker 1 attempt is refused already_terminal
         late = boom.publish_account(
@@ -772,7 +774,7 @@ def test_terminal_transitions_touch_boom_wake_after_commit(tmp_path: Path):
     cfg = _write_boom_config(tmp_path, 86400)
     store = Store.open(db_path, create=True)
     try:
-        assert Boom.ensure(store) == 3
+        assert Boom.ensure(store) == 4
         observed_states_at_wake: list[tuple[str, str]] = []
         expected_run_id = [""]
 
@@ -782,7 +784,7 @@ def test_terminal_transitions_touch_boom_wake_after_commit(tmp_path: Path):
             with Store.reader(db_path) as reader:
                 row = Boom.read_run(reader, expected_run_id[0])
                 assert row is not None
-                assert row["state"] in boom_mod.TERMINAL_STATES
+                assert row["state"] in boom_mod.TERMINAL_STATES | {"queued"}
                 observed_states_at_wake.append((expected_run_id[0], row["state"]))
             # Perform the real 0-byte touch too
             fd = os.open(wake_path, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o644)
@@ -794,11 +796,14 @@ def test_terminal_transitions_touch_boom_wake_after_commit(tmp_path: Path):
         boom = Boom(store, clock=lambda: 10_000.0, wake_hook=_verify_post_commit_wake)
         boom.register_program(PROG_UUID, PROG_HANDLE)
 
-        # Non-terminal transitions must NOT touch boom.wake
+        # Enqueue rings after COMMIT; claim and ordinary progress do not ring.
+        expected_run_id[0] = "r-pub"
         _enqueue_basic(boom, run_id="r-pub", account_key="a1", is_standing=False)
+        enqueue_wake = wake_path.stat().st_mtime_ns
         assert boom.claim_run("r-pub", W1)["status"] == "claimed"
         assert boom.record_stage("r-pub", owner_witness=W1, state="publishing")["status"] == "ok"
-        assert observed_states_at_wake == [] and not wake_path.exists()
+        assert observed_states_at_wake == [("r-pub", "queued")]
+        assert wake_path.stat().st_mtime_ns == enqueue_wake
 
         # 1. publish_account -> ready
         expected_run_id[0] = "r-pub"
@@ -807,12 +812,14 @@ def test_terminal_transitions_touch_boom_wake_after_commit(tmp_path: Path):
         )["status"] == "ok"
 
         # 2. finish_no_generation -> ready
+        expected_run_id[0] = "r-nogen"
         _enqueue_basic(boom, run_id="r-nogen", account_key="a2", is_standing=False)
         assert boom.claim_run("r-nogen", W1)["status"] == "claimed"
         expected_run_id[0] = "r-nogen"
         assert boom.finish_no_generation("r-nogen", owner_witness=W1, reason="unchanged")["status"] == "ok"
 
         # 3. fail_run -> failed
+        expected_run_id[0] = "r-fail"
         _enqueue_basic(boom, run_id="r-fail", account_key="a3", is_standing=False)
         assert boom.claim_run("r-fail", W1)["status"] == "claimed"
         expected_run_id[0] = "r-fail"
@@ -821,11 +828,13 @@ def test_terminal_transitions_touch_boom_wake_after_commit(tmp_path: Path):
         )["status"] == "ok"
 
         # 4. cancel_run -> cancelled
+        expected_run_id[0] = "r-cancel"
         _enqueue_basic(boom, run_id="r-cancel", account_key="a4", is_standing=False)
         expected_run_id[0] = "r-cancel"
         assert boom.cancel_run("r-cancel", reason="stop")["status"] == "ok"
 
         # 5. drive_step dead owner -> failed
+        expected_run_id[0] = "r-dead"
         _enqueue_basic(boom, run_id="r-dead", account_key="a5", is_standing=False)
         assert boom.claim_run("r-dead", W1)["status"] == "claimed"
         expected_run_id[0] = "r-dead"
@@ -839,10 +848,15 @@ def test_terminal_transitions_touch_boom_wake_after_commit(tmp_path: Path):
         )
 
         assert observed_states_at_wake == [
+            ("r-pub", "queued"),
             ("r-pub", "ready"),
+            ("r-nogen", "queued"),
             ("r-nogen", "ready"),
+            ("r-fail", "queued"),
             ("r-fail", "failed"),
+            ("r-cancel", "queued"),
             ("r-cancel", "cancelled"),
+            ("r-dead", "queued"),
             ("r-dead", "failed"),
         ]
         assert wake_path.exists() and wake_path.stat().st_size == 0
@@ -851,18 +865,19 @@ def test_terminal_transitions_touch_boom_wake_after_commit(tmp_path: Path):
 
 
 def test_boom_wake_touch_oserror_keeps_commit_raises_wake_signal_error_exits_nonzero(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ):
     """When touching boom.wake fails with OSError, SQLite keeps the committed terminal row, Boom raises BoomWakeSignalError, and oc_boom exits non-zero."""
     db_path = tmp_path / "engine.sqlite3"
-    # Make boom.wake a directory so real os.open(..., O_WRONLY) fails with EISDIR (real OSError!)
-    (tmp_path / "boom.wake").mkdir()
     cfg = _write_boom_config(tmp_path, 86400)
     store, boom = _make_v3_store(db_path)
     try:
         # Part A: direct fail_run raises BoomWakeSignalError while keeping SQLite commit durable
         _enqueue_basic(boom, run_id="r-wake-err-1", account_key="a1", is_standing=False, now=10_000.0)
         assert boom.claim_run("r-wake-err-1", W1, now=10_001.0)["status"] == "claimed"
+        # Break the real doorbell only after enqueue has committed and rung.
+        (tmp_path / "boom.wake").unlink()
+        (tmp_path / "boom.wake").mkdir()
         with pytest.raises(BoomWakeSignalError) as exc_info:
             boom.fail_run(
                 "r-wake-err-1",
@@ -880,11 +895,21 @@ def test_boom_wake_touch_oserror_keeps_commit_raises_wake_signal_error_exits_non
             assert committed is not None and committed["state"] == "failed" and committed["error_code"] == "writer_err"
 
         # Part B: oc_boom step hits BoomWakeSignalError on dead owner -> keeps commit, prints visibly, exits 1
+        (tmp_path / "boom.wake").rmdir()
         _enqueue_basic(boom, run_id="r-wake-err-2", account_key="a2", is_standing=False, now=10_003.0)
         assert boom.claim_run("r-wake-err-2", W1, now=10_004.0)["status"] == "claimed"
     finally:
         store.close()
 
+    original_touch = Boom._touch_boom_wake
+
+    def break_after_commit(authority):
+        # The actual watch has armed before this post-COMMIT effect.
+        (tmp_path / "boom.wake").unlink()
+        (tmp_path / "boom.wake").mkdir()
+        original_touch(authority)
+
+    monkeypatch.setattr(Boom, "_touch_boom_wake", break_after_commit)
     rc = oc_boom.main(
         ["step", "--config", str(cfg), "--root", str(tmp_path / "root"), "--scratch", str(tmp_path / "scratch")],
         store_factory=lambda: Store.open(db_path),
@@ -1188,12 +1213,14 @@ def test_real_store_oc_view_run_integration(tmp_path: Path):
         my_witness = capture_witness(os.getpid())
         assert my_witness is not None
 
+        from engine.room import Room
         outcome = view_run.claim_and_run(
             run_id,
             cache=cache,
             root=root,
             scratch=scratch,
             boom=boom,
+            room=Room(store),
             witness=my_witness,
             clock=lambda: 10_010.0,
         )
@@ -1207,7 +1234,8 @@ def test_real_store_oc_view_run_integration(tmp_path: Path):
         assert final_row["owner_pid"] == my_witness["pid"]
         assert final_row["attempt_key"] == f"boom:{run_id}:write:1"
         assert (tmp_path / "boom.wake").exists()
-        assert Boom.account_published_run(store, PROG_UUID, "standing") == run_id
+        from engine.room import Room
+        assert Room(store).boom(PROG_UUID, account_key="standing")["data"]["account"]["published_run_id"] == run_id
     finally:
         store.close()
 

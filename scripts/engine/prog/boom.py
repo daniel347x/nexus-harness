@@ -1,7 +1,7 @@
-"""Boom's Destination 2 SQLite authority: ``prog_boom_*`` tables (v3), queued/owner-fenced CAS run API,
+"""Boom's Destination 2 SQLite authority: ``prog_boom_*`` tables (v4), queued/owner-fenced CAS run API,
 post-COMMIT ``boom.wake`` doorbell, detail retention, I-9 process liveness, and synchronous ``drive_step``.
 
-``Boom`` is the sole writer of the ``prog.boom`` schema (v3, floors 3/3).  Every state transition is one
+``Boom`` is the sole writer of the ``prog.boom`` schema (v4, floors 4/4).  Every state transition is one
 ``Store.write("prog")`` transaction (``BEGIN IMMEDIATE``) enforcing single-owner execution under I-9
 process witnesses, working-states-only owner CHECKs, ``(started_at, run_id)`` publication/failure fencing,
 and post-COMMIT 0-byte ``boom.wake`` signalling on every transition into ``TERMINAL_STATES``.  Heavy
@@ -11,6 +11,8 @@ child it starts (nothing detached) and runs detail/waiter/blob/reclaim retention
 from __future__ import annotations
 
 from contextlib import contextmanager
+import asyncio
+import ctypes
 import hashlib
 import inspect
 import json
@@ -19,6 +21,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import struct
 import sys
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -34,12 +37,13 @@ RUN_RETENTION_SECONDS = 30 * 86400
 IDLE_SWEEP_SECONDS = 7 * 86400
 TOUCH_DEBOUNCE_SECONDS = 3600.0
 FAILED_COOLDOWN_SECONDS = 3600.0
+MAINTENANCE_SECONDS = 60.0
 TERMINAL_STATES = frozenset({"ready", "failed", "cancelled"})
 WORKING_STATES = frozenset({
-    "launching", "probing", "gathering", "gathered", "rendering",
+    "launching", "gathering", "rendering",
     "summarizing", "generated", "publishing",
 })
-FAILED_STAGES = frozenset({"launch", "probe", "gatherer", "render", "writer", "publication", "owner"})
+FAILED_STAGES = frozenset({"launch", "render", "writer", "publication", "owner"})
 REPO_ROOT = Path(__file__).resolve().parents[3]
 OC_SH = Path(__file__).resolve().parents[2] / "oc.sh"
 DEFAULT_BOOM_CONFIG = REPO_ROOT / "config" / "boom.json"
@@ -417,7 +421,171 @@ FROM prog_boom_runs""",
     "DROP TABLE prog_boom_operations_v3_bak",
 )
 
-BOOM_SCHEMA: list = [BOOM_DDL, BOOM_INDEX_DDL, BOOM_V3_DDL]
+# Step 4: six explicit, edge-free copies precede any destructive DDL. Only the
+# three cut-state owners are rebuilt; dependent definitions and their indexes stay.
+_BOOM_V4_COLUMNS = {
+    "programs": "program_uuid, program, last_used_at, updated_at",
+    "aliases": "alias_norm, program_uuid, alias_raw, registered_at",
+    "runs": (
+        "run_id, program_uuid, program, account_key, is_standing, record_id, "
+        "request_sha256, mode, kind, route, state, no_generation, publish_retries, "
+        "config_model, config_effort, config_policy, refresh, "
+        "owner_pid, owner_start, owner_boot_id, attempt_key, "
+        "writer_kind, writer_model, writer_effort, writer_seconds, actual_tokens, "
+        "writer_state, writer_completed_at, generation_path, generation_sha256, "
+        "publication_state, published_at, failed_stage, error_code, error_detail, "
+        "coverage_status, is_partial, coverage_detail_json, detail_json, detail_dropped_at, "
+        "quota_refused, retry_eligible_at, caller_session, caller_runtime, "
+        "started_at, updated_at, finished_at, version"
+    ),
+    "accounts": (
+        "program_uuid, program, account_key, is_standing, hint, record_id, "
+        "published_run_id, published_started_at, published_at, "
+        "published_model, published_effort, published_policy, published_seconds, "
+        "coverage_status, is_partial, coverage_detail_json, body_path, body_sha256, "
+        "last_attempt_run_id, last_attempt_started_at, last_attempt_state, last_attempt_at, "
+        "last_attempt_failed_stage, last_attempt_error_code, last_attempt_error, "
+        "retry_eligible_at, last_used_at, detail_json, version"
+    ),
+    "operations": "operation_id, run_id, program, request_sha256, created_at",
+    "waiters": "run_id, pid, start_token, boot_id, registered_at",
+}
+
+BOOM_V4_DDL: tuple[str, ...] = (
+    *(f"CREATE TABLE prog_boom_{name}_v4_bak AS SELECT {columns} FROM prog_boom_{name}"
+      for name, columns in _BOOM_V4_COLUMNS.items()),
+    "DELETE FROM prog_boom_operations",
+    "DELETE FROM prog_boom_waiters",
+    "DELETE FROM prog_boom_aliases",
+    "DELETE FROM prog_boom_accounts",
+    "DELETE FROM prog_boom_runs",
+    "DROP TABLE prog_boom_accounts",
+    "DROP TABLE prog_boom_runs",
+    "DROP TABLE prog_boom_programs",
+    """CREATE TABLE prog_boom_programs (
+    program_uuid TEXT PRIMARY KEY CHECK(length(trim(program_uuid)) > 0 AND program_uuid = lower(program_uuid)),
+    program TEXT NOT NULL UNIQUE CHECK(length(trim(program)) > 0),
+    last_used_at REAL NULL,
+    updated_at REAL NOT NULL
+)""",
+    """CREATE TABLE prog_boom_runs (
+    run_id TEXT PRIMARY KEY CHECK(length(trim(run_id)) > 0),
+    program_uuid TEXT NOT NULL REFERENCES prog_boom_programs(program_uuid),
+    program TEXT NOT NULL CHECK(length(trim(program)) > 0),
+    account_key TEXT NOT NULL CHECK(length(trim(account_key)) > 0),
+    is_standing INTEGER NOT NULL CHECK(is_standing IN (0, 1)),
+    record_id TEXT NULL,
+    request_sha256 TEXT NOT NULL CHECK(length(trim(request_sha256)) > 0),
+    mode TEXT NOT NULL CHECK(mode IN ('summary', 'tools')),
+    kind TEXT NOT NULL,
+    route TEXT NULL,
+    state TEXT NOT NULL CHECK(state IN (
+        'queued', 'launching', 'gathering', 'rendering', 'summarizing',
+        'generated', 'publishing', 'ready', 'failed', 'cancelled'
+    )),
+    no_generation INTEGER NOT NULL DEFAULT 0 CHECK(no_generation IN (0, 1)),
+    publish_retries INTEGER NOT NULL DEFAULT 0 CHECK(publish_retries >= 0),
+    config_model TEXT NOT NULL,
+    config_effort TEXT NOT NULL,
+    config_policy TEXT NOT NULL,
+    refresh INTEGER NOT NULL DEFAULT 0 CHECK(refresh IN (0, 1)),
+    owner_pid INTEGER NULL,
+    owner_start TEXT NULL,
+    owner_boot_id TEXT NULL,
+    attempt_key TEXT NULL,
+    writer_kind TEXT NOT NULL DEFAULT 'none' CHECK(writer_kind IN ('none', 'sealed_opencode', 'sealed_claude', 'tool_answerer')),
+    writer_model TEXT NULL,
+    writer_effort TEXT NULL,
+    writer_seconds REAL NULL,
+    actual_tokens INTEGER NULL,
+    writer_state TEXT NOT NULL DEFAULT 'none' CHECK(writer_state IN ('none', 'running', 'completed', 'failed', 'skipped')),
+    writer_completed_at REAL NULL,
+    generation_path TEXT NULL,
+    generation_sha256 TEXT NULL,
+    publication_state TEXT NOT NULL DEFAULT 'pending' CHECK(publication_state IN ('pending', 'published', 'not_needed', 'failed', 'superseded')),
+    published_at REAL NULL,
+    failed_stage TEXT NULL,
+    error_code TEXT NULL,
+    error_detail TEXT NULL,
+    coverage_status TEXT NOT NULL DEFAULT 'unknown' CHECK(coverage_status IN ('complete', 'partial', 'unknown')),
+    is_partial INTEGER NOT NULL DEFAULT 0 CHECK(is_partial IN (0, 1)),
+    coverage_detail_json TEXT NULL CHECK(coverage_detail_json IS NULL OR json_valid(coverage_detail_json)),
+    detail_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail_json)),
+    detail_dropped_at REAL NULL,
+    quota_refused INTEGER NOT NULL DEFAULT 0 CHECK(quota_refused IN (0, 1)),
+    retry_eligible_at REAL NULL,
+    caller_session TEXT NULL,
+    caller_runtime TEXT NULL,
+    started_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    finished_at REAL NULL,
+    version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1),
+    CHECK(
+        (state IN ('queued', 'ready', 'failed', 'cancelled')
+         OR (owner_pid IS NOT NULL AND owner_start IS NOT NULL AND owner_boot_id IS NOT NULL))
+        AND (state != 'queued'
+             OR (owner_pid IS NULL AND owner_start IS NULL AND owner_boot_id IS NULL))
+    )
+)""",
+    """CREATE TABLE prog_boom_accounts (
+    program_uuid TEXT NOT NULL REFERENCES prog_boom_programs(program_uuid),
+    program TEXT NOT NULL CHECK(length(trim(program)) > 0),
+    account_key TEXT NOT NULL CHECK(length(trim(account_key)) > 0),
+    is_standing INTEGER NOT NULL CHECK(is_standing IN (0, 1)),
+    hint TEXT NULL,
+    record_id TEXT NULL,
+    published_run_id TEXT NULL REFERENCES prog_boom_runs(run_id),
+    published_started_at REAL NULL,
+    published_at REAL NULL,
+    published_model TEXT NULL,
+    published_effort TEXT NULL,
+    published_policy TEXT NULL,
+    published_seconds REAL NULL,
+    coverage_status TEXT NOT NULL DEFAULT 'unknown' CHECK(coverage_status IN ('complete', 'partial', 'unknown')),
+    is_partial INTEGER NOT NULL DEFAULT 0 CHECK(is_partial IN (0, 1)),
+    coverage_detail_json TEXT NULL CHECK(coverage_detail_json IS NULL OR json_valid(coverage_detail_json)),
+    body_path TEXT NULL,
+    body_sha256 TEXT NULL,
+    last_attempt_run_id TEXT NULL REFERENCES prog_boom_runs(run_id),
+    last_attempt_started_at REAL NULL,
+    last_attempt_state TEXT NULL CHECK(last_attempt_state IS NULL OR last_attempt_state IN ('running', 'ready', 'failed', 'quota_refused', 'cancelled')),
+    last_attempt_at REAL NULL,
+    last_attempt_failed_stage TEXT NULL,
+    last_attempt_error_code TEXT NULL,
+    last_attempt_error TEXT NULL,
+    retry_eligible_at REAL NULL,
+    last_used_at REAL NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail_json)),
+    version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1),
+    PRIMARY KEY (program_uuid, account_key)
+)""",
+    *(f"INSERT INTO prog_boom_{name} ({columns}) SELECT {columns} FROM prog_boom_{name}_v4_bak"
+      for name, columns in _BOOM_V4_COLUMNS.items()),
+    """CREATE UNIQUE INDEX prog_boom_accounts_standing
+    ON prog_boom_accounts(program_uuid) WHERE is_standing = 1""",
+    """CREATE INDEX prog_boom_accounts_program_standing
+    ON prog_boom_accounts(program, is_standing)""",
+    *BOOM_INDEX_DDL,
+    """CREATE INDEX prog_boom_runs_program_started
+    ON prog_boom_runs(program_uuid, started_at DESC)""",
+    """CREATE INDEX prog_boom_runs_account_state
+    ON prog_boom_runs(program_uuid, account_key, state)""",
+    """CREATE UNIQUE INDEX prog_boom_runs_one_active
+    ON prog_boom_runs(program_uuid, account_key, config_model, config_effort, config_policy)
+    WHERE state NOT IN ('ready', 'failed', 'cancelled')""",
+    """CREATE INDEX prog_boom_runs_account_started
+    ON prog_boom_runs(program_uuid, account_key, started_at DESC, run_id DESC)""",
+    """CREATE INDEX prog_boom_runs_account_published
+    ON prog_boom_runs(program_uuid, account_key, published_at DESC, run_id DESC)
+    WHERE publication_state = 'published'""",
+    """CREATE INDEX prog_boom_runs_detail_retention
+    ON prog_boom_runs(finished_at, run_id)
+    WHERE state IN ('ready', 'failed', 'cancelled')
+      AND detail_dropped_at IS NULL AND finished_at IS NOT NULL""",
+    *(f"DROP TABLE prog_boom_{name}_v4_bak" for name in _BOOM_V4_COLUMNS),
+)
+
+BOOM_SCHEMA: list = [BOOM_DDL, BOOM_INDEX_DDL, BOOM_V3_DDL, BOOM_V4_DDL]
 
 __all__ = [
     "AliasConflictError",
@@ -718,10 +886,58 @@ def _resolve_room_exclusions(
 
 
 # @beacon[
+#   id=prog-boom@_watch_boom_wake,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Arm and drain the existing Linux boom.wake notification before queue reads; events are reread hints only, overflow rereads and invalidated watches fail visibly without holding Store locks.,
+# ]
+@contextmanager
+def _watch_boom_wake(store: Store):
+    """Yield a nonblocking inotify descriptor and drain function, without a SQLite transaction."""
+    if store.path is None:
+        yield None, lambda: None
+        return
+    path = Path(store.path).parent / "boom.wake"
+    with path.open("ab"):
+        pass
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.inotify_init1.argtypes = [ctypes.c_int]
+    libc.inotify_init1.restype = ctypes.c_int
+    libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    libc.inotify_add_watch.restype = ctypes.c_int
+    fd = int(libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK))
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "Boom inotify initialization failed")
+    try:
+        if libc.inotify_add_watch(fd, os.fsencode(path), 0x0004 | 0x0008 | 0x0400 | 0x0800) < 0:
+            raise OSError(ctypes.get_errno(), f"Cannot watch {path}")
+
+        def drain():
+            while True:
+                try:
+                    data = os.read(fd, 65536)
+                except BlockingIOError:
+                    return
+                if not data:
+                    raise BoomError(f"Boom wake watch returned EOF: {path}")
+                offset = 0
+                while offset < len(data):
+                    _, mask, _, length = struct.unpack_from("iIII", data, offset)
+                    offset += 16 + length
+                    if mask & (0x0400 | 0x0800 | 0x8000):
+                        raise BoomError(f"Boom wake watch was invalidated: {path}")
+                    # IN_Q_OVERFLOW is also only a hint to reread authoritative work.
+
+        yield fd, drain
+    finally:
+        os.close(fd)
+
+
+# @beacon[
 #   id=prog-boom@Boom,
 #   slice_labels=opc-boom,opc-engine,
 #   kind=ast,
-#   comment=Boom's Destination 2 SQLite authority (v3, floors 3/3): working-states-only owner CHECK, enqueue_run, 2-form CAS claim_run under caller's own I-9 witness, owner-fenced effects with typed attempt_key, post-COMMIT 0-byte boom.wake raising BoomWakeSignalError on OSError, synchronous non-detached drive_step, detail retention (detail_dropped_at, zero code default), and I-9 waiter/blob retention.,
+#   comment=Boom's SQLite authority at v4 with floors 4/4: dependency-safe cut-state cleanup, queued own-witness claims, fenced publication, exact permanent answers, post-COMMIT wake, owned worker lanes and confined I-9 retention.,
 # ]
 class Boom:
     """One store's Destination 2 Boom authority, with SQLite-only metadata and off-lock content verification."""
@@ -749,7 +965,7 @@ class Boom:
 
     @classmethod
     def ensure_with_report(cls, store: Store) -> dict[str, int]:
-        """Apply ``prog.boom`` through breaking step 3 (floors 3/3) and report any C7 cutover cohort count."""
+        """Apply the ordinary v4 cleanup with floors 4/4; retain the historical C7 report."""
         cutover_failed = 0
         info = store.read("PRAGMA table_info(prog_boom_runs)")
         cols = {str(row["name"]) for row in info}
@@ -763,8 +979,8 @@ class Boom:
         version = store.schema(
             SCHEMA_NAME,
             BOOM_SCHEMA,
-            min_writer_version=3,
-            min_reader_version=3,
+            min_writer_version=4,
+            min_reader_version=4,
         )
         if cutover_failed > 0:
             print(
@@ -776,7 +992,7 @@ class Boom:
 
     @classmethod
     def ensure(cls, store: Store) -> int:
-        """Apply ``prog.boom`` through breaking step 3 (floors 3/3); return version ``3``."""
+        """Apply ``prog.boom`` through the ordinary v4 step with floors 4/4."""
         return cls.ensure_with_report(store)["version"]
 
     # ------------------------------------------------------------------ answer reads (metadata first, disk afterwards)
@@ -807,22 +1023,21 @@ class Boom:
     @staticmethod
     def _answer_meta(account: dict | None, run: dict | None, key: str) -> dict:
         """Detach plain answer metadata from SQLite rows; no content read occurs."""
-        source = account or run
+        source = run or account
         assert source is not None
+        record_id = run.get("record_id") if run is not None else (account or {}).get("record_id")
         return {
             "program_uuid": source["program_uuid"],
             "program": source["program"],
             "account_key": source["account_key"],
             "is_standing": int(source["is_standing"]),
             "key": key,
-            "record_id": account.get("record_id") if account is not None else (run or {}).get("record_id"),
+            "record_id": record_id,
             "run_id": (run or {}).get("run_id"),
             "published_run_id": (account or {}).get("published_run_id"),
-            "effective_record_id": (account or {}).get("record_id") or (run or {}).get("record_id") or key,
+            "effective_record_id": record_id or key,
             "body_path": (account or {}).get("body_path"),
             "body_sha256": (account or {}).get("body_sha256"),
-            "cut_path": (account or {}).get("cut_path"),
-            "cut_sha256": (account or {}).get("cut_sha256"),
             "last_used_at": (account or {}).get("last_used_at"),
             "account_row": account,
             "run_row": run,
@@ -832,7 +1047,7 @@ class Boom:
     #   id=prog-boom@Boom.read_account_meta,
     #   slice_labels=opc-boom,opc-room-api,
     #   kind=ast,
-    #   comment=SQLite-only answer resolution: indexed record_id or published_run_id, then run_id and its account or retained permanent record identity. Detects cross-account ambiguity, supports registered aliases, dashed or compact UUID prefixes and global CLI lookups, and returns detached metadata with zero blob I/O.,
+    #   comment=Detach exact indexed answer identity without redirecting an older run to its latest account; pruned records retain the actual registered program inventory for off-snapshot lookup.,
     # ]
     @staticmethod
     def read_account_meta(store: Any, program: str | None, key: str) -> dict:
@@ -867,76 +1082,62 @@ class Boom:
                 (run["program_uuid"], run["account_key"]),
             )
             return Boom._answer_meta(dict(rows[0]) if rows else None, run, key)
-        raise BoomAnswerError("boom_answer_not_found", f"No stored Boom answer matches {key!r}.")
+        return {
+            "key": key, "effective_record_id": key,
+            "candidates": [
+                dict(row) for puuid in programs for row in store.read(
+                    "SELECT program_uuid, program FROM prog_boom_programs WHERE program_uuid = ?", (puuid,),
+                )
+            ],
+        }
 
     # @beacon[
     #   id=prog-boom@Boom.verify_and_load_answer,
     #   slice_labels=opc-boom,opc-room-api,
     #   kind=ast,
-    #   comment=Off-lock content seam with zero SQLite calls: verifies standing body and optional cut against stored SHA-256, or loads questions/effective_record_id.json through the shared pure shape and answer checksum verifier; absence, corruption and question checksum mismatch retain their distinct typed errors.,
+    #   comment=One off-snapshot verifier for standing body SHA-256 and exact permanent questions, including pruned records in the registered inventory; preserve missing, corrupt and checksum errors.,
     # ]
     @staticmethod
     def verify_and_load_answer(meta: dict, *, root: Path | None = None) -> dict:
         """Load only verified content, strictly after the caller has released its snapshot and Hub I/O lock."""
-        if meta["is_standing"]:
+        if meta.get("is_standing"):
             raw = _answer_bytes(meta.get("body_path"), meta.get("body_sha256") or "")
             try:
                 text = raw.decode("utf-8")
-                payload = {**meta, "text": text, "body": text}
-                if meta.get("cut_path") or meta.get("cut_sha256"):
-                    cut = json.loads(
-                        _answer_bytes(meta.get("cut_path"), meta.get("cut_sha256") or "").decode("utf-8")
-                    )
-                    if not isinstance(cut, dict):
-                        raise ValueError("The stored cut is not an object.")
-                    payload["cut"] = cut
-                return payload
+                return {**meta, "text": text, "body": text}
             except (UnicodeError, ValueError) as error:
-                raise BoomAnswerError("blob_corrupt", "The stored answer body or cut is malformed.") from error
+                raise BoomAnswerError("blob_corrupt", "The stored answer body is malformed.") from error
         import oc_view_cache
 
         record_id = meta["effective_record_id"]
+        candidates = meta.get("candidates")
+        if candidates is not None:
+            if not oc_view_cache.RECORD_ID.fullmatch(str(record_id or "")):
+                raise BoomAnswerError("boom_answer_not_found", f"No stored Boom answer matches {record_id!r}.")
+            found = []
+            for candidate in candidates:
+                path = Path(oc_view_cache.ROOT if root is None else root) / candidate["program_uuid"] / "questions" / f"{record_id}.json"
+                try:
+                    record = read_question_record(path)
+                except BoomAnswerError as error:
+                    if error.code == "blob_missing":
+                        continue
+                    raise
+                found.append({
+                    **candidate, "key": record_id, "account_key": record.get("key"),
+                    "is_standing": 0, "record_id": record_id, "effective_record_id": record_id,
+                    "run_id": None, "published_run_id": None, "account_row": None, "run_row": None,
+                    "last_used_at": None, "body_path": None, "body_sha256": None, "record": record,
+                })
+            if len(found) > 1:
+                raise BoomAnswerError("ambiguous_boom_answer_key", f"More than one stored Boom answer matches {record_id!r}.")
+            if not found:
+                raise BoomAnswerError("boom_answer_not_found", f"No stored Boom answer matches {record_id!r}.")
+            return found[0]
         if not oc_view_cache.RECORD_ID.fullmatch(str(record_id or "")):
             raise BoomAnswerError("blob_corrupt", "The stored question record id is malformed.")
         path = Path(oc_view_cache.ROOT if root is None else root) / meta["program_uuid"] / "questions" / f"{record_id}.json"
         return {**meta, "record": read_question_record(path)}
-
-    @staticmethod
-    def read_account_entry(
-        store: Any,
-        program_uuid: str,
-        account_key: str,
-        *,
-        verify_blobs: bool = True,
-        root: Path | None = None,
-    ) -> dict | None:
-        """Read an account row, release SQLite, then verify its published body/cut; never fabricate ready text."""
-        rows = store.read(
-            "SELECT * FROM prog_boom_accounts WHERE program_uuid = ? AND account_key = ?",
-            (program_uuid, account_key),
-        )
-        if not rows:
-            return None
-        row = dict(rows[0])
-        if verify_blobs and any(
-            row.get(field) for field in ("body_path", "body_sha256", "cut_path", "cut_sha256", "published_run_id")
-        ):
-            verified = Boom.verify_and_load_answer(
-                {**Boom._answer_meta(row, None, account_key), "is_standing": 1},
-                root=root,
-            )
-            row["text"] = verified["text"]
-            if "cut" in verified:
-                row["cut"] = verified["cut"]
-        return row
-
-    @staticmethod
-    def read_program_accounts(store: Any, program_uuid: str) -> list[dict]:
-        """SQLite-only account rows for one program."""
-        return [
-            dict(row)
-            for row in store.read("SELECT * FROM prog_boom_accounts WHERE program_uuid = ?", (program_uuid,))
-        ]
 
     @staticmethod
     def read_run(store: Any, run_id: str) -> dict | None:
@@ -970,46 +1171,13 @@ class Boom:
             )
         ]
 
-    @staticmethod
-    def account_published_run(store: Any, program_uuid: str, account_key: str) -> str | None:
-        """SQLite-only published run identity for the cached-operation binding path."""
-        rows = store.read(
-            "SELECT published_run_id FROM prog_boom_accounts WHERE program_uuid = ? AND account_key = ?",
-            (program_uuid, account_key),
-        )
-        return rows[0]["published_run_id"] if rows else None
-
-    @staticmethod
-    def has_recoverable_publish(
-        store: Any,
-        program_uuid: str,
-        account_key: str,
-        *,
-        config_model: str,
-        config_effort: str,
-        config_policy: str,
-        refresh: bool = False,
-    ) -> str | None:
-        """SQLite-only kind of the newest unpublished completed generation compatible with this request."""
-        sql = (
-            "SELECT kind FROM prog_boom_runs WHERE program_uuid = ? AND account_key = ? "
-            "AND writer_state = 'completed' AND publication_state = 'pending' "
-            "AND generation_sha256 IS NOT NULL AND state IN ('failed', 'generated', 'publishing') "
-        )
-        args: list[Any] = [program_uuid, account_key]
-        if not refresh:
-            sql += "AND config_model = ? AND config_effort = ? AND config_policy = ? "
-            args.extend([config_model, config_effort, config_policy])
-        rows = store.read(sql + "ORDER BY started_at DESC, run_id DESC LIMIT 1", tuple(args))
-        return rows[0]["kind"] if rows else None
-
     # ------------------------------------------------------------------ identity
 
     # @beacon[
     #   id=prog-boom@Boom.register_program,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=Register one canonical program (lowercase UUID) and its aliases in ONE BEGIN IMMEDIATE transaction, raising AliasConflictError before any write when an alias belongs to another UUID, auto-claiming the unique 8-hex prefix, and cascading program-string renames atomically.,
+    #   comment=Register one canonical lowercase Boom key and its aliases atomically, preserving visible alias conflicts and cascading renames; add a short alias only for an actual UUID key.,
     # ]
     def register_program(
         self,
@@ -1017,8 +1185,6 @@ class Boom:
         program: str,
         *,
         aliases: Sequence[str] = (),
-        gathering_sha256: str | None = None,
-        gathering_at: float | None = None,
         now: float | None = None,
         tx: Tx | None = None,
     ) -> dict:
@@ -1048,19 +1214,20 @@ class Boom:
                     raise AliasConflictError(
                         f"alias {text!r} is already registered to program {row['program_uuid']}"
                     )
-            short = puuid[:8] if len(puuid) >= 8 else ""
+            try:
+                short = uuid.UUID(puuid).hex[:8]
+            except ValueError:
+                short = ""
             if short:
                 row = self._fetch(cur, "SELECT program_uuid FROM prog_boom_aliases WHERE alias_norm = ?", (short,))
                 if row is None or row["program_uuid"] == puuid:
                     add(short)
             existing = self._fetch(cur, "SELECT * FROM prog_boom_programs WHERE program_uuid = ?", (puuid,))
             cur.execute(
-                "INSERT INTO prog_boom_programs(program_uuid, program, gathering_sha256, gathering_at, "
-                "last_used_at, updated_at) VALUES (?, ?, ?, ?, NULL, ?) "
-                "ON CONFLICT(program_uuid) DO UPDATE SET program=excluded.program, "
-                "gathering_sha256=COALESCE(excluded.gathering_sha256, gathering_sha256), "
-                "gathering_at=COALESCE(excluded.gathering_at, gathering_at), updated_at=excluded.updated_at",
-                (puuid, prog, gathering_sha256, gathering_at, ts),
+                "INSERT INTO prog_boom_programs(program_uuid, program, last_used_at, updated_at) "
+                "VALUES (?, ?, NULL, ?) ON CONFLICT(program_uuid) DO UPDATE SET "
+                "program=excluded.program, updated_at=excluded.updated_at",
+                (puuid, prog, ts),
             )
             if existing is not None and existing["program"] != prog:
                 cur.execute("UPDATE prog_boom_accounts SET program=? WHERE program_uuid=?", (prog, puuid))
@@ -1094,7 +1261,7 @@ class Boom:
     #   id=prog-boom@Boom.enqueue_run,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=Enqueue one state='queued' Boom run (null owner, fenced by prog_boom_runs_one_active, never joining an active run) in ONE BEGIN IMMEDIATE transaction: durable operation_id dedup/conflict by request_sha256, cooldown check (bypassed only by refresh), and Room-backed model-family exclusions with zero stored legacy exclusion column.,
+    #   comment=Register a resolved identity and enqueue null-owner work in one existing transaction after Room scope reads; preserve operation deduplication, active-run conflicts and cooldown, then ring boom.wake only after commit.,
     # ]
     def enqueue_run(
         self,
@@ -1189,7 +1356,7 @@ class Boom:
                     code="active_run_exists",
                 )
             if self._fetch(tx, "SELECT program_uuid FROM prog_boom_programs WHERE program_uuid = ?", (puuid,)) is None:
-                raise BoomError(f"unknown program {puuid!r}: register_program first")
+                self.register_program(puuid, prog, now=ts, tx=tx)
             rid = run_id or uuid.uuid4().hex
             tx.execute(
                 "INSERT INTO prog_boom_runs("
@@ -1263,7 +1430,8 @@ class Boom:
             result: dict[str, Any] = {"action": "queued", "run": self._run_dict(row)}
             if resolved_exclusions is not None:
                 result["exclusions"] = list(resolved_exclusions)
-            return result
+        self._touch_boom_wake()
+        return result
 
     # @beacon[
     #   id=prog-boom@Boom.claim_run,
@@ -1445,8 +1613,6 @@ class Boom:
             }
             if failed_stage == "writer":
                 updates["writer_state"] = "failed"
-            elif failed_stage == "gatherer" and run["gatherer_state"] in ("none", "running"):
-                updates["gatherer_state"] = "failed"
             elif failed_stage == "publication":
                 permanent_pub_failure = (
                     error_code in ("generation_blob_missing", "publish_recovery_failed")
@@ -1530,13 +1696,6 @@ class Boom:
         route: str | None = None,
         kind: str | None = None,
         attempt_key: str | None = None,
-        gatherer_state: str | None = None,
-        gatherer_session: str | None = None,
-        gatherer_socket: str | None = None,
-        gatherer_completed_at: float | None = None,
-        manifest_path: str | None = None,
-        manifest_sha256: str | None = None,
-        manifest_bytes: int | None = None,
         writer_kind: str | None = None,
         writer_model: str | None = None,
         writer_effort: str | None = None,
@@ -1564,13 +1723,6 @@ class Boom:
             "route": route,
             "kind": kind,
             "attempt_key": attempt_key,
-            "gatherer_state": gatherer_state,
-            "gatherer_session": gatherer_session,
-            "gatherer_socket": gatherer_socket,
-            "gatherer_completed_at": gatherer_completed_at,
-            "manifest_path": manifest_path,
-            "manifest_sha256": manifest_sha256,
-            "manifest_bytes": manifest_bytes,
             "writer_kind": writer_kind,
             "writer_model": writer_model,
             "writer_effort": writer_effort,
@@ -1629,7 +1781,7 @@ class Boom:
     #   id=prog-boom@Boom.finish_no_generation,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=Owner-fenced terminal commit for a clean no-generation probe or unchanged-delta outcome (state='ready', publication_state='not_needed'), fencing account metadata and ringing 0-byte boom.wake strictly post-COMMIT.,
+    #   comment=Preserve fenced no-generation completion and historical provenance with strictly post-COMMIT wake; this owner performs no cut-stage planning.,
     # ]
     def finish_no_generation(
         self,
@@ -1663,7 +1815,6 @@ class Boom:
             updates = {
                 "state": "ready",
                 "no_generation": 1,
-                "gatherer_state": "skipped" if run["gatherer_state"] == "none" else run["gatherer_state"],
                 "writer_state": "skipped",
                 "publication_state": "not_needed",
                 "finished_at": ts,
@@ -1734,21 +1885,14 @@ class Boom:
         owner_witness: Mapping[str, Any],
         body_path: str,
         body_sha256: str,
-        cut_path: str | None = None,
-        cut_sha256: str | None = None,
-        last_full_at: float | None = None,
-        delta_count: int = 0,
         published_model: str | None = None,
         published_effort: str | None = None,
         published_policy: str | None = None,
         published_seconds: float | None = None,
-        purpose_fingerprint: str | None = None,
         coverage_status: str = "unknown",
         is_partial: bool = False,
         coverage_detail: Mapping[str, Any] | None = None,
         record_id: str | None = None,
-        gathering_sha256: str | None = None,
-        gathering_at: float | None = None,
         account_detail_patch: Mapping[str, Any] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
@@ -1822,18 +1966,13 @@ class Boom:
                     "published_run_id": run_id,
                     "published_started_at": run["started_at"],
                     "published_at": ts,
-                    "last_full_at": last_full_at,
-                    "delta_count": int(delta_count),
                     "published_model": published_model,
                     "published_effort": published_effort,
                     "published_policy": published_policy,
                     "published_seconds": published_seconds,
-                    "purpose_fingerprint": purpose_fingerprint,
                     "coverage_status": coverage_status,
                     "is_partial": 1 if is_partial else 0,
                     "coverage_detail_json": _dump(dict(coverage_detail)) if coverage_detail is not None else None,
-                    "cut_path": cut_path,
-                    "cut_sha256": cut_sha256,
                     "body_path": body_path,
                     "body_sha256": body_sha256,
                     "last_attempt_run_id": run_id,
@@ -1856,12 +1995,6 @@ class Boom:
                     (run["program_uuid"], run["account_key"]),
                     account_updates,
                 )
-                if gathering_sha256 is not None or gathering_at is not None:
-                    tx.execute(
-                        "UPDATE prog_boom_programs SET gathering_sha256=COALESCE(?, gathering_sha256), "
-                        "gathering_at=COALESCE(?, gathering_at), updated_at=? WHERE program_uuid=?",
-                        (gathering_sha256, gathering_at, ts, run["program_uuid"]),
-                    )
                 updated_run = self._fetch(tx, "SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
                 updated_account = self._fetch(
                     tx,
@@ -2102,7 +2235,7 @@ class Boom:
     #   id=prog-boom@Boom.drive_step,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=Single oc-boom.service step: marks working runs failed (owner_died, preserving publication_state='pending' and ringing boom.wake post-COMMIT) strictly on I-9 read_process=='gone' (holding alive and not known), starts and synchronously awaits one non-detached oc.sh view_run --run child per claimable queued or recover_publish run, and runs detail/run/blob/reclaim retention inline.,
+    #   comment=Own one standing and one question child lane with actual waits, one spawn per run/form, repeated I-9 reconciliation, publication-only recovery, bounded minute maintenance and a finite drained exit; no process fact is inferred from map removal.,
     # ]
     def drive_step(
         self,
@@ -2115,8 +2248,7 @@ class Boom:
         root: Path | None = None,
         scratch: Path | None = None,
     ) -> dict[str, Any]:
-        """Run one synchronous ``oc-boom.service`` pass: dead-owner reconciliation, awaited workers, inline retention."""
-        ts = float(self.clock() if now is None else now)
+        """Run the existing oneshot with two owned lanes and no lock across a child or event wait."""
         reader = process_reader or self._process_reader or read_process
         runner = worker_runner or self._worker_runner
         did: list[str] = []
@@ -2124,107 +2256,52 @@ class Boom:
         failed_dead_owners: list[str] = []
         held_owners: list[dict[str, str]] = []
         workers: list[dict[str, Any]] = []
-
-        # Phase 1: Reconcile working runs strictly via I-9 read_process (fail ONLY on 'gone', hold alive/not known).
-        working_rows = [
-            dict(row)
-            for row in self.store.read(
-                "SELECT * FROM prog_boom_runs "
-                "WHERE state NOT IN ('queued', 'ready', 'failed', 'cancelled') "
-                "ORDER BY updated_at ASC, started_at ASC"
-            )
-        ]
-        for run in working_rows:
-            status = reader(run["owner_pid"], run["owner_start"], run["owner_boot_id"])
-            if status != "gone":
-                held_owners.append({"run_id": run["run_id"], "process": str(status)})
-                continue
-            transitioned = False
-            with self.store.write("prog") as tx:
-                cursor = tx.execute(
-                    "UPDATE prog_boom_runs "
-                    "SET state = 'failed', failed_stage = 'owner', error_code = 'owner_died', "
-                    "    error_detail = 'Boom owner process exited before completion.', "
-                    "    finished_at = ?, updated_at = ?, version = version + 1 "
-                    "WHERE run_id = ? AND state = ? AND version = ?",
-                    (ts, ts, run["run_id"], run["state"], run["version"]),
-                )
-                if cursor.rowcount == 1:
-                    self._fence_account_failure(
-                        tx,
-                        run,
-                        failed_stage="owner",
-                        error_code="owner_died",
-                        error_detail="Boom owner process exited before completion.",
-                        retry_at=None,
-                        ts=ts,
-                        last_state="failed",
-                    )
-                    transitioned = True
-            if transitioned:
-                failed_dead_owners.append(run["run_id"])
-                did.append(f"{run['run_id']}: owner_died")
-                self._touch_boom_wake()
-
-        # Phase 2: Start and synchronously await one non-detached worker child per queued / recover_publish run.
-        queued_rows = [
-            dict(row)
-            for row in self.store.read(
-                "SELECT run_id FROM prog_boom_runs "
-                "WHERE state = 'queued' AND owner_pid IS NULL AND owner_start IS NULL AND owner_boot_id IS NULL "
-                "ORDER BY started_at ASC, run_id ASC"
-            )
-        ]
-        recover_rows = [
-            dict(row)
-            for row in self.store.read(
-                "SELECT r.run_id FROM prog_boom_runs r "
-                "WHERE r.state = 'failed' AND r.writer_state = 'completed' "
-                "  AND r.publication_state = 'pending' AND r.generation_sha256 IS NOT NULL "
-                "  AND NOT EXISTS ("
-                "      SELECT 1 FROM prog_boom_runs a "
-                "      WHERE a.program_uuid = r.program_uuid "
-                "        AND a.account_key = r.account_key "
-                "        AND a.config_model = r.config_model "
-                "        AND a.config_effort = r.config_effort "
-                "        AND a.config_policy = r.config_policy "
-                "        AND a.state NOT IN ('ready', 'failed', 'cancelled')"
-                "  ) "
-                "ORDER BY r.started_at ASC, r.run_id ASC"
-            )
-        ]
-        work_items: list[tuple[str, str]] = [
-            *((str(r["run_id"]), "execute") for r in queued_rows),
-            *((str(r["run_id"]), "recover_publish") for r in recover_rows),
-        ]
-        for rid, form in work_items:
-            cmd = ["bash", str(OC_SH), "view_run", "--run", rid]
-            if runner is not None:
-                res = runner(cmd)
-                wait_fn = getattr(res, "wait", None)
-                if callable(wait_fn):
-                    rc = int(wait_fn())
-                elif getattr(res, "returncode", None) is not None:
-                    rc = int(res.returncode)
-                elif isinstance(res, int):
-                    rc = res
-                else:
-                    rc = 0
-            else:
-                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
-                rc = int(proc.wait())
-            workers.append({"run_id": rid, "form": form, "cmd": cmd, "returncode": rc})
-            if rc != 0:
-                errors.append(f"{rid}: worker ({form}) exited {rc}")
-            else:
-                did.append(f"{rid}: worker ({form}) exit 0")
-
-        # Phase 3: Inline detail retention, waiter/run pruning, idle blob sweep, and disk reclaim.
         detail_res: dict[str, Any] | None = None
         prune_summary: dict[str, Any] | None = None
         sweep_res: dict[str, Any] | None = None
         reclaim_res: dict[str, Any] | None = None
-        if run_retention:
+
+        def timestamp():
+            return float(self.clock() if now is None else now)
+
+        def reconcile():
+            nonlocal held_owners
+            held_owners = []
+            for row in self.store.read(
+                "SELECT * FROM prog_boom_runs WHERE state NOT IN ('queued', 'ready', 'failed', 'cancelled') "
+                "ORDER BY updated_at ASC, started_at ASC",
+            ):
+                run = dict(row)
+                status = reader(run["owner_pid"], run["owner_start"], run["owner_boot_id"])
+                if status != "gone":
+                    held_owners.append({"run_id": run["run_id"], "process": str(status)})
+                    continue
+                ts = timestamp()
+                transitioned = False
+                with self.store.write("prog") as tx:
+                    cursor = tx.execute(
+                        "UPDATE prog_boom_runs SET state='failed', failed_stage='owner', error_code='owner_died', "
+                        "error_detail='Boom owner process exited before completion.', "
+                        "finished_at=?, updated_at=?, version=version+1 WHERE run_id=? AND state=? AND version=?",
+                        (ts, ts, run["run_id"], run["state"], run["version"]),
+                    )
+                    if cursor.rowcount == 1:
+                        self._fence_account_failure(
+                            tx, run, failed_stage="owner", error_code="owner_died",
+                            error_detail="Boom owner process exited before completion.",
+                            retry_at=None, ts=ts, last_state="failed",
+                        )
+                        transitioned = True
+                if transitioned:
+                    failed_dead_owners.append(run["run_id"])
+                    did.append(f"{run['run_id']}: owner_died")
+                    self._touch_boom_wake()
+
+        def maintenance():
+            nonlocal detail_res, prune_summary, sweep_res, reclaim_res
+            if not run_retention:
+                return
+            ts = timestamp()
             detail_res = self.drop_expired_details(now=ts, config_path=config_path)
             if detail_res["dropped"]:
                 did.append(f"detail_retention: dropped {detail_res['dropped']}")
@@ -2245,6 +2322,114 @@ class Boom:
             if reclaim_res.get("errors"):
                 errors.extend(reclaim_res["errors"])
 
+        attempted: set[tuple[str, str]] = set()
+
+        def eligible():
+            return [
+                dict(row) for row in self.store.read(
+                    "SELECT r.run_id, r.is_standing, r.started_at, "
+                    "CASE WHEN r.state='queued' THEN 'execute' ELSE 'recover_publish' END AS form "
+                    "FROM prog_boom_runs r WHERE "
+                    "(r.state='queued' AND r.owner_pid IS NULL AND r.owner_start IS NULL AND r.owner_boot_id IS NULL) "
+                    "OR (r.state='failed' AND r.writer_state='completed' AND r.publication_state='pending' "
+                    "AND r.generation_sha256 IS NOT NULL AND NOT EXISTS ("
+                    "SELECT 1 FROM prog_boom_runs a WHERE a.program_uuid=r.program_uuid AND a.account_key=r.account_key "
+                    "AND a.config_model=r.config_model AND a.config_effort=r.config_effort "
+                    "AND a.config_policy=r.config_policy AND a.state NOT IN ('ready','failed','cancelled'))) "
+                    "ORDER BY r.started_at ASC, r.run_id ASC",
+                )
+                if (str(row["run_id"]), str(row["form"])) not in attempted
+            ]
+
+        def wait_child(child):
+            wait = getattr(child, "wait", None)
+            if callable(wait):
+                return int(wait())
+            if isinstance(child, int):
+                return child
+            if getattr(child, "returncode", None) is not None:
+                return int(child.returncode)
+            raise BoomError("The Boom worker starter returned no process or completed return code")
+
+        async def drive():
+            loop = asyncio.get_running_loop()
+            wake = asyncio.Event()
+            children: dict[bool, dict[str, Any]] = {}
+            next_maintenance = loop.time()
+            with _watch_boom_wake(self.store) as (fd, drain):
+                if fd is not None:
+                    loop.add_reader(fd, wake.set)
+                try:
+                    while True:
+                        drain()
+                        wake.clear()
+                        # A wait result is consumed before releasing its actual owned lane.
+                        for lane, owned in list(children.items()):
+                            if not owned["wait"].done():
+                                continue
+                            row = owned["row"]
+                            try:
+                                row["returncode"] = await owned["wait"]
+                            except Exception as error:
+                                row["error"] = f"{type(error).__name__}: {error}"
+                                errors.append(f"{row['run_id']}: worker wait failed: {row['error']}")
+                            else:
+                                rc = row["returncode"]
+                                if rc:
+                                    errors.append(f"{row['run_id']}: worker ({row['form']}) exited {rc}")
+                                else:
+                                    did.append(f"{row['run_id']}: worker ({row['form']}) exit 0")
+                            del children[lane]
+                        reconcile()
+                        if loop.time() >= next_maintenance:
+                            maintenance()
+                            next_maintenance = loop.time() + MAINTENANCE_SECONDS
+                        for work in eligible():
+                            lane = bool(work["is_standing"])
+                            rid, form = str(work["run_id"]), str(work["form"])
+                            if lane in children or any(o["row"]["run_id"] == rid for o in children.values()):
+                                continue
+                            cmd = ["bash", str(OC_SH), "view_run", "--run", rid]
+                            row = {"run_id": rid, "form": form, "cmd": cmd, "returncode": None}
+                            attempted.add((rid, form))
+                            workers.append(row)
+                            try:
+                                child = runner(cmd) if runner is not None else subprocess.Popen(
+                                    cmd, stdin=subprocess.DEVNULL,
+                                )
+                            except OSError as error:
+                                row["error"] = f"{type(error).__name__}: {error}"
+                                errors.append(f"{rid}: worker spawn failed: {row['error']}")
+                                continue
+                            children[lane] = {
+                                "process": child, "row": row,
+                                "wait": asyncio.create_task(asyncio.to_thread(wait_child, child)),
+                            }
+                        if not children:
+                            # The doorbell stays armed through final reconciliation, maintenance and read.
+                            reconcile()
+                            maintenance()
+                            if eligible():
+                                continue
+                            break
+                        wake_wait = asyncio.create_task(wake.wait())
+                        try:
+                            await asyncio.wait(
+                                [wake_wait, *(o["wait"] for o in children.values())],
+                                timeout=max(0.0, next_maintenance - loop.time()),
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                        finally:
+                            wake_wait.cancel()
+                            await asyncio.gather(wake_wait, return_exceptions=True)
+                finally:
+                    if fd is not None:
+                        loop.remove_reader(fd)
+                    # An observation or maintenance error never abandons an actual owned child.
+                    if children:
+                        await asyncio.gather(*(o["wait"] for o in children.values()), return_exceptions=True)
+
+        asyncio.run(drive())
         return {
             "ok": not errors,
             "did": did,
@@ -2337,7 +2522,7 @@ class Boom:
     #   id=prog-boom@Boom.sweep_idle_blobs,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=Boom's local cache-file idle sweep over Boom's own stamps only (prog_boom_accounts.{last_used_at,published_at,last_attempt_at} and prog_boom_programs.{gathering_at,last_used_at}, 7 days): checks waiters via I-9 read_process (deleting only on gone, holding alive and not known), queues non-standing idle accounts and idle gathering blobs into prog_boom_reclaim with zero detached spawn.,
+    #   comment=Confined idle cleanup from actual use, publication and attempt stamps; I-9 waiters hold on alive or not known, permanent questions are excluded and retired artifacts use the existing reclaim queue.,
     # ]
     def sweep_idle_blobs(
         self,
@@ -2345,7 +2530,7 @@ class Boom:
         *,
         process_reader: Callable[..., str] | None = None,
     ) -> dict[str, Any]:
-        """Enqueue idle, non-standing account bodies and idle program gathering blobs using Boom's own stamps only."""
+        """Enqueue idle account bodies and retired disposable artifacts from Boom's own stamps."""
         ts = float(self.clock() if now is None else now)
         cutoff = ts - IDLE_SWEEP_SECONDS
         root = self._resolved_root()
@@ -2406,19 +2591,25 @@ class Boom:
                 dict(row)
                 for row in tx.execute(
                     "SELECT * FROM prog_boom_programs p "
-                    "WHERE ((p.gathering_at IS NOT NULL AND p.gathering_at <= ?) "
-                    "OR (p.last_used_at IS NOT NULL AND p.last_used_at <= ?)) "
+                    "WHERE p.last_used_at IS NOT NULL AND p.last_used_at <= ? "
                     "AND NOT EXISTS (SELECT 1 FROM prog_boom_runs r WHERE r.program_uuid = p.program_uuid "
                     "AND r.state NOT IN ('ready','failed','cancelled')) LIMIT ?",
-                    (cutoff, cutoff, PRUNE_BATCH_LIMIT),
+                    (cutoff, PRUNE_BATCH_LIMIT),
                 ).fetchall()
             ]
             for program in programs:
-                for name in ("gathering.md", "gathering.json", "threads.json"):
+                waiters = tx.execute(
+                    "SELECT w.* FROM prog_boom_waiters w JOIN prog_boom_runs r ON r.run_id=w.run_id "
+                    "WHERE r.program_uuid=?", (program["program_uuid"],),
+                ).fetchall()
+                if any(reader(w["pid"], w["start_token"], w["boot_id"]) != "gone" for w in waiters):
+                    continue
+                for name in ("gathering.md", "gathering.json", "threads.json", "cuts"):
                     tx.execute(
                         "INSERT OR IGNORE INTO prog_boom_reclaim(path, kind, program, account_key, record_id, "
-                        "queued_at) VALUES (?, 'gathering', ?, NULL, NULL, ?)",
-                        (str(root / program["program_uuid"] / name), program["program_uuid"], ts),
+                        "queued_at) VALUES (?, ?, ?, NULL, NULL, ?)",
+                        (str(root / program["program_uuid"] / name), "scratch" if name == "cuts" else "gathering",
+                         program["program_uuid"], ts),
                     )
                 did.append(f"idle gathering {program['program_uuid']}")
         return {"done": True, "did": did, "errors": []}
@@ -2510,7 +2701,7 @@ class Boom:
                     self._drop_reclaim(item["path"])
                     continue
                 blocked = False
-                for column in ("body_path", "cut_path"):
+                for column in ("body_path",):
                     value = account[column]
                     if not value:
                         continue
@@ -2842,8 +3033,8 @@ class Boom:
 
     def _account_path_referenced(self, path: str, program_uuid: str, account_key: str) -> bool:
         rows = self.store.read(
-            "SELECT program_uuid, account_key FROM prog_boom_accounts WHERE body_path=? OR cut_path=?",
-            (path, path),
+            "SELECT program_uuid, account_key FROM prog_boom_accounts WHERE body_path=?",
+            (path,),
         )
         return any(
             not (row["program_uuid"] == program_uuid and row["account_key"] == account_key) for row in rows

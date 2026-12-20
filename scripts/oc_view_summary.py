@@ -1,33 +1,16 @@
-"""The boom's account writer and immediate display, shared by text and Boom v1.
+"""Standing-account prompts, one shared writer call and immediate Boom display.
 
-The foreground reads small local accounts and native recent messages, never a
-full program body; its only model call is a question's follow-up selector
-(combine_questions, through oc_view_run.follow_up). ``oc_view_run`` owns detached preparation,
-research, the shared six-call writer stage and publication. ``oc_view_story``
-owns deterministic chronological evidence; ``oc_view_cache`` owns account and
-gathering identities and the hourly policy. The sealed pane writer is imported
-read-only; it writes the standing account only, since every question is answered
-in tool mode (oc_view_answer). Its subscription admission runs only when a generation is needed.
-
-Stored accounts contain model prose only. The last-hour message appendix is
-composed for each response, not stored or fed back as a model conclusion.
+The foreground reads Room and verified saved content. Service-owned execution
+collects fresh deterministic evidence and uses the unchanged native admission
+owners. The live message appendix is never stored as a model conclusion.
 """
 from __future__ import annotations
 
-import json
-import math
-import os
-import re
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
-
-from oc_running import brief
 
 DEFAULT_MODEL = "claude-opus-5-5:high"
-PARALLEL = 6
 PANE = Path(__file__).resolve().parents[1] / "transcription-pane"
 
 SYSTEM = """You write one account of an AI-agent program for Dan, who follows dozens of programs over hours or days.
@@ -86,12 +69,6 @@ only the past day retains a very brief earlier trajectory and what led up to tha
 whole program packet or a selection made for this question. Do not erase the overall journey.
 """
 
-DELTA = """Here is a prior model-written base account and the evidence selected since it: records new or revised
-after the base was written. Merge them into a brand new account. You may rewrite purpose, trajectory, ordering and conclusions where evidence requires it;
-do not merely append an update. Preserve still-relevant facts and correct obsolete statements. The prior account
-contains no deterministic live-message appendix. Size and format the replacement to the developments and focus."""
-
-
 def model_choice(value=None) -> tuple[str, str]:
     """Explicit value or DEFAULT_MODEL parsed through the shared writer grammar (no env override)."""
     text = (value or DEFAULT_MODEL).strip()
@@ -118,93 +95,41 @@ def _writer():
 #   id=oc-view-summary@quota_check,
 #   slice_labels=opc-boom,opc-claude-seats,
 #   kind=ast,
-#   comment=Admit a writer route using Room.login_watch_health (F1) without _annual_guard_snapshot or silent error swallows; OpenCode stateless calls skip Claude quota.,
+#   comment=Display selected Claude login health from real Room selection and nested account rows as advisory information only; explicit OpenCode skips this read and native admission remains decisive.,
 # ]
-def quota_check(*, route=None, room=None) -> tuple[str | None, str]:
-    """Check Claude writer quota strictly via Room.login_watch_health (no _annual_guard_snapshot, no silent swallows)."""
-    if getattr(route, "backend", None) == "opencode":
-        return None, "OpenCode stateless writer; Claude quota is not used"
+def quota_check(*, backend=None, room=None) -> tuple[str | None, str]:
+    """Display advisory login health without adding another admission decision."""
+    if backend == "opencode":
+        return None, "OpenCode stateless writer; Claude login health is not used"
     owned = False
     if room is None:
         from engine.room import Room
-        if not hasattr(Room, "login_watch_health"):
-            return None, "Claude quota check: Room.login_watch_health pending Unit 2 F1"
         room = Room.open()
         owned = True
     try:
-        if not hasattr(room, "login_watch_health"):
-            return None, "Claude quota check: Room.login_watch_health pending Unit 2 F1"
-        ans = room.login_watch_health()
-        if not isinstance(ans, dict) or ans.get("ok") is False or ans.get("error"):
-            err = ans.get("error") if isinstance(ans, dict) else ans
-            raise RuntimeError(f"Room.login_watch_health unreadable: {err}")
-        data = ans.get("data") if isinstance(ans.get("data"), dict) else {}
-        status = str(data.get("status") or "unknown").strip().lower()
-        detail = str(data.get("detail") or "").strip()
-        line = f"🔋 Claude login health: {status}" + (f" ({detail})" if detail else "")
-        if status == "exhausted":
-            return "the Claude login quota is exhausted; no summary sent", line
+        selected = room.login_selection()
+        health = room.login_watch_health()
+        for verb, answer in (("login_selection", selected), ("login_watch_health", health)):
+            if answer.get("ok") is False or answer.get("error"):
+                raise RuntimeError(f"Room.{verb} unreadable: {answer.get('error')}")
+        label = (selected.get("data") or {}).get("label")
+        data = health["data"]
+        account = next((row for row in data["accounts"] if row["label"] == label), None)
+        status = account["status"] if account else "not known"
+        detail = account.get("detail") if account else data.get("detail")
+        line = f"🔋 Claude login health ({label or 'not known'}): {status}"
+        if detail:
+            line += f" ({detail})"
         return None, line
     finally:
         if owned:
             room.store.close()
 
 
-# The follow-up combiner reads whole answers on its own model and level (--combiner-model MODEL[:EFFORT]).
-TOOL_COMBINER_MODEL = "claude-opus-5-5:xhigh"
-EASTERN = ZoneInfo("America/New_York")
-
-# Asker-neutral, and no looser than the bar: B2's sealed re-check measured "… whose answers it needs" (E3's untested
-# note 3) attaching a mention-only case in 4 of 9 calls, where this line attached it in 0 of 6 and E3's own in 0 of 6.
-COMBINER_SYSTEM = ("You link a new question about one AI-agent program to the earlier questions it repeats or whose "
-                   "answers looked into what it asks.\nYou select; you never answer, rewrite or summarize anything.")
-
-# The bar (contract [ap:NO3P6I] §1.7: round 2's Part C [ap:ED8NGJ] with E3's Fix B [ap:KLWN5E]): an earlier answer
-# counts when the new question repeats its question or when it looked into what the new question asks; a mere mention
-# never counts. The mention sentence matters because the combiner sees only the earlier answers: a fact the new question
-# names looks borrowed from the one answer that mentions it ([ap:5AUN6B]: 9 of 10 calls attached one before its
-# shared-fact sentence). Part C's own last sentence ("only shares a name, a record or a number") attached on a restated
-# finding in 3 of 6 such cases, every call; Fix B got all 18 cases right (36 calls), with no time cost. The selector
-# makes two choices (COMBINER_RULES, the text E3 tested); the gatherer choosing with `earlier N` lines makes one
-# (COMBINER_BAR). Both are built from the same fragments, so they cannot drift.
-_REPEATS = ("the new question repeats or nearly repeats: the same thing asked again, perhaps in other words, at a later "
-            "time or with a narrower aim")
-_LOOKED_INTO = ("whose answer looked into what the new question asks, or part of it, and so holds something the new "
-                "question needs: a finding, a reading of the code or of a session's history, an agent's own answer, a "
-                "public reference, a conclusion on the same matter")
-_REFERENCES = ('An explicit reference always counts ("that", "it", "the previous question", "following up", "as above", '
-               '"the second one"); a bare reference usually means the most recent question it fits.')
-_MENTIONS = ("An earlier answer that looked into something else is not related, even when it mentions a name, a record, "
-             "a file, a number or a fact that the new question also names or quotes, and even when the new question "
-             "seems to have learned that from it: the answering agent can find such a thing again on its own.")
-
-COMBINER_BAR = (f"Attach every earlier question that {_REPEATS}; and every earlier question {_LOOKED_INTO}. "
-                f"{_REFERENCES} {_MENTIONS}")
-
-COMBINER_RULES = (
-    "Choose two things among the earlier questions.\n\n"
-    f"`base`: at most one earlier question that {_REPEATS}, so that its answer brought up to date would answer the new "
-    "question. Choose none when the new question asks for something that answer does not set out to cover.\n\n"
-    f"`related`: every other earlier question {_LOOKED_INTO}. {_REFERENCES} {_MENTIONS}\n\n"
-    'Reply with one JSON object and nothing else: {"base": N or null, "related": [the numbers, oldest first]}, for '
-    'example {"base": null, "related": [7]}, {"base": 3, "related": []} or {"base": null, "related": []}.')
-
-# Who asked ([ap:NO3P6I] §1.5; oc_view_cache.agent_asker): shown to the combiner, and to the gatherer choosing with
-# `earlier N`, only when an agent's question is among the candidates or is the new one, so a history of Dan's alone
-# reads as before. Dan is his Manager, its forks and a caller with no session; every other asker is an agent, named by
-# its kind and, where its program is known, as this program's own or from outside.
+# Asker labels come from recorded provenance, never from an absent session.
 AUTHOR_ASKER = "the program's prompt author"
 AGENT_ASKERS = {"prompt_author": AUTHOR_ASKER, "conductor": "a Conductor", "worker": "a worker",
                 "lead_seat": "a lead seat", "helper": "a helper", "inbox": "the inbox agent", "session": "an agent"}
-COMBINER_ASKERS = """Each question says who asked it: Dan, or an agent (the program's prompt author, which writes the
-complete prompt for the program's next worker and asks to learn what that worker needs; a Conductor, a worker or a
-helper; this program's own or from outside it). All are questions about the same program. Who asked decides only a
-bare reference: when Dan's own new question refers back without naming what it refers to, it means Dan's most recent
-question it fits, not an agent's question asked in between; choose an agent's question only when the new question
-plainly refers to it (its words, or what it was about). A question that clearly builds on an agent's question chooses
-it, whoever asks; an agent's new question follows the bar as it is."""
-
-
 def asker_label(asker) -> str:
     """Who asked: 'Dan' only when recorded as Dan/manager/fork; 'not recorded' when absent or unknown."""
     if not asker or not isinstance(asker, dict):
@@ -221,259 +146,13 @@ def asker_label(asker) -> str:
     return name + ("" if own is None else " of this program" if own else " from outside this program")
 
 
-def _row_asker(row) -> dict | None:
-    """A row's asker: its "asker" (oc_view_cache.earlier_questions, an offered row, a thread row), else a prompt
-    author when it carries only the older "promptAuthor" mark (a decision or receipt from before B2), else None (Dan)."""
-    asker = row.get("asker")
-    if isinstance(asker, dict) and asker.get("kind"):
-        return asker
-    return {"kind": "prompt_author"} if row.get("promptAuthor") else None
-
-# The answering agent's heading over the attached answers ([ap:ED8NGJ] Part C §2). oc_view_answer.prepare_answer finds
-# the thread by its first line and oc_view_research strips it from the gatherer's copy, both through this constant.
-THREAD_HEAD = """## Earlier questions about this program
-These earlier questions were asked about this program, by Dan or by its own agents, oldest first. Each is attached
-with its stored answer verbatim because that answer holds something the new question needs. An earlier answer is a
-record of what its agent found at the time it was written: carry forward what still holds, and where the source
-evidence above differs, the evidence wins. Answer the new question; do not repeat the earlier answers."""
-
-# What tool mode's gatherer is shown of the earlier questions: all of them on the bypass (elided_block), or the
-# ones the combiner did not attach (safety_net_lines). It attaches one with a manifest line `earlier N`, by the
-# gatherer's one-choice form of the bar (COMBINER_BAR). No head here may contain THREAD_HEAD's first line.
-OFFER_HEAD = """## Earlier questions: yours to choose
-The program's most recent earlier questions follow, oldest first and numbered, each with the time it was answered and
-its stored answer. Together they are too long for the question selector, so you choose: attach each one the new
-question needs, by the bar below, with one manifest line `earlier N` (N its number here), and the answering agent gets
-its whole answer; attach none when none fits. An answer over {chars:,} characters shows its first {head:,} and last
-{tail:,} characters around the path of its whole text: read that file when your choice turns on the middle. The
-answers are earlier model-written accounts, not evidence."""
-
-SAFETY_NET_HEAD = """## Earlier questions the selector did not attach
-The question selector chose which of this program's earlier questions the new question needs; the ones it chose reach
-the answering agent whole. These are the others, one line each: its number, when it was answered, the question's first
-200 characters, the answer's size and the path of its whole text. If what you read shows that the new question needs
-one of them after all, by the bar below, attach it with one manifest line `earlier N`, and the answering agent gets its
-whole answer."""
-
-
-def _asked(at) -> str:
-    try:
-        return datetime.fromtimestamp(at, EASTERN).strftime("%Y-%m-%d %H:%M %Z")
-    except (TypeError, ValueError, OverflowError, OSError):
-        return "at an unknown time"
-
-
-def combiner_choice(value=None) -> tuple[str, str]:
-    """The selector's model choice parsed through the shared writer grammar."""
-    try:
-        return sealed_choice(value or TOOL_COMBINER_MODEL, "xhigh")
-    except ValueError as error:
-        raise ValueError(f"invalid combiner model: {error}") from None
-
-
-# @beacon[
-#   id=oc-view-summary@combine_questions,
-#   slice_labels=opc-boom,
-#   kind=ast,
-#   comment=Select a base and related earlier questions by number through the shared one-shot writer on the chosen model and effort with zero wall-clock deadline; preserve whole-answer reading, asker labels, COMBINER_RULES, and visible failure propagation.,
-# ]
-def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None, author=False,
-                      asker=None) -> dict:
-    """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question needs, as
-    {"base": key or None, "related": [keys, oldest first]} (contract [ap:NO3P6I] §1.7). Zero wall-clock deadline."""
-    numbers = {row["key"]: number for number, row in enumerate(candidates, 1)}
-    new = asker if isinstance(asker, dict) and asker.get("kind") else {"kind": "prompt_author"} if author else None
-    askers = bool(new) or any(_row_asker(row) for row in candidates)
-    program = f"one program{f' ({title})' if title else ''}"
-    if askers:
-        parts = [f"These are questions about {program}, asked by Dan or by agents. Below are the {len(candidates)} most "
-                 "recent earlier questions about it, oldest first, each marked with who asked it, the time it was "
-                 "answered and its stored answer, whole; then the new question.", COMBINER_RULES, COMBINER_ASKERS]
-    else:
-        parts = [f"These are questions about {program}. Below are the {len(candidates)} most recent earlier questions "
-                 "about it, oldest first, each with the time it was answered and its stored answer, whole; then the "
-                 "new question.", COMBINER_RULES]
-    for number, row in enumerate(candidates, 1):
-        followed = [str(numbers[key]) for key in ((row["entry"].get("thread") or {}).get("related") or []) if key in numbers]
-        answer = str(row["entry"]["account"].get("text") or "")
-        row_who = _row_asker(row)
-        parts.append(f"### Earlier question {number} · answered {_asked(row['at'])}"
-                     + (f" · asked by {asker_label(row_who or ({'kind': 'dan'} if row.get('asker') is None else None))}" if askers else "")
-                     + (f" · it was answered with {', '.join(followed)} attached" if followed else "")
-                     + "\nQuestion: " + json.dumps(row["hint"], ensure_ascii=False) + "\nAnswer:\n" + answer)
-    parts.append("### New question" + (f" · asked by {asker_label(new)}" if askers else "")
-                 + "\n" + json.dumps(hint, ensure_ascii=False))
-    prompt = "\n\n".join(parts)
-    args = (COMBINER_SYSTEM, prompt, model, effort)
-    if write is not None:
-        reply = write(*args)
-    else:
-        native = _writer()
-        reply = native.write(*args)
-    chosen = _decode_combiner_reply(reply)
-    keys = {number: row["key"] for number, row in enumerate(candidates, 1)}
-    usable = lambda n: isinstance(n, int) and not isinstance(n, bool) and n in keys  # noqa: E731
-    base, related = chosen.get("base"), chosen.get("related")
-    base = base if usable(base) else None
-    if base is None and not isinstance(related, list):
-        raise ValueError("the selector's reply named neither a base nor a related list")
-    picked = {n for n in related if usable(n)} - {base} if isinstance(related, list) else set()
-    return {"base": keys[base] if base is not None else None, "related": [keys[n] for n in sorted(picked)]}
-
-
-def _decode_combiner_reply(reply) -> dict:
-    """Typed-first JSON object reader for the question combiner reply (replaces greedy ``\\{.*\\}`` regex).
-
-    Reads ``reply['structured_output']`` directly when present; otherwise parses the JSON reply string strictly with
-    ``json.loads`` / ``JSONDecoder.raw_decode`` (flagged fallback until the sealed writer exposes structured output).
-    """
-    if isinstance(reply, dict) and isinstance(reply.get("structured_output"), dict):
-        return reply["structured_output"]
-    text = str((reply or {}).get("text") or "").strip() if isinstance(reply, dict) else str(reply or "").strip()
-    if not text:
-        return {}
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        parsed = None
-    if isinstance(parsed, dict):
-        return parsed
-    decoder = json.JSONDecoder()
-    found: dict | None = None
-    pos = 0
-    while True:
-        start = text.find("{", pos)
-        if start < 0:
-            break
-        try:
-            obj, end = decoder.raw_decode(text, start)
-        except ValueError:
-            pos = start + 1
-            continue
-        if isinstance(obj, dict) and ("base" in obj or "related" in obj):
-            found = obj
-        pos = end
-    return found or {}
-
-
-def _earlier_section(number, question, at, text, *, label="verbatim", asker=None) -> str:
-    """One earlier question with its answer; `asker` (an agent asked it: {"kind", "own"?}) marks who asked."""
-    return (f"### Earlier question {number} · answered {_asked(at)}" + (f" · asked by {asker_label(asker)}" if asker else "")
-            + "\nQuestion (JSON string): " + json.dumps(question, ensure_ascii=True) + f"\n\nAnswer ({label}):\n" + text)
-
-
-# Beside THREAD_HEAD when an attached question is not Dan's (marked with who asked it).
-THREAD_ASKERS = "Each was asked by Dan unless it is marked with who asked it."
-
-
-# @beacon[
-#   id=oc-view-summary@thread_block,
-#   slice_labels=opc-boom,
-#   kind=ast,
-#   comment=The earlier questions a follow-up attaches to its tool-mode build, each with its stored answer verbatim, oldest first, under THREAD_HEAD, never capped (the route budget counts them; past the ceiling C the owner's last step drops the oldest); an agent's question is marked with who asked it (its entry's asker and promptAuthor marker, or its slim record's asker) and THREAD_ASKERS joins the head; an older question whose cache entry was swept is read from its slim record; one in neither is recorded as missing.,
-# ]
-def thread_block(entries, related, records=None) -> dict:
-    """The earlier questions a follow-up was matched to, with their stored answers verbatim, oldest first.
-
-    Nothing is dropped here: the route budget counts them, and the owner's ceiling (_tool_ceiling) drops the oldest
-    only as its last step. A key with no stored entry is read from `records` ({key: slim record}: an older question
-    the gatherer attached, whose cache entry was swept); one in neither is recorded as missing. `text` is "" when
-    nothing is attached; `dropped` is always empty here (the ceiling fills it)."""
-    from oc_view_cache import _usable, agent_asker, effective_hint, opus_tokens
-    rows, missing = [], []
-    for key in related:
-        entry, record = entries.get(key), (records or {}).get(key)
-        if _usable(entry) and effective_hint(entry.get("hint")) is not None:
-            rows.append({"key": key, "hint": effective_hint(entry["hint"]), "at": entry["account"].get("at"),
-                         "text": entry["account"]["text"],
-                         "asker": agent_asker(entry.get("asker"), prompt_author=bool(entry.get("promptAuthor")))})
-        elif isinstance(record, dict) and record.get("answer") and effective_hint(record.get("question")) is not None:
-            rows.append({"key": key, "hint": effective_hint(record["question"]), "at": record.get("answeredAt"),
-                         "text": record["answer"], "asker": agent_asker(record.get("asker"))})
-        else:
-            missing.append(key)
-    head = [THREAD_HEAD, THREAD_ASKERS] if any(row["asker"] for row in rows) else [THREAD_HEAD]
-    text = "\n\n".join([*head, *(_earlier_section(n, row["hint"], row["at"], row["text"], asker=row["asker"])
-                                 for n, row in enumerate(rows, 1))]) if rows else ""
-    return {"text": text, "related": list(related), "tokens": opus_tokens(text), "missing": missing, "dropped": [],
-            "attached": [{"key": row["key"], "hint": row["hint"], "at": row["at"]} for row in rows]}
-
-
-def elided_block(rows) -> str:
-    """The bypass's block for tool mode's gatherer: every offered earlier question (rows {"n", "question", "at",
-    "text", "path"}, oldest first, as oc_view_run.offer_thread writes them) with its answer, an answer over
-    ELIDE_CHARS shown as its first ELIDE_HEAD and last ELIDE_TAIL characters around one line naming the path of its
-    whole text; "" when there are none."""
-    from oc_view_cache import ELIDE_CHARS, ELIDE_HEAD, ELIDE_TAIL
-    sections = []
-    for row in rows:
-        text, label = row["text"], "verbatim"
-        if len(text) > ELIDE_CHARS:
-            text = (text[:ELIDE_HEAD] + f"\n… [{len(text) - ELIDE_HEAD - ELIDE_TAIL:,} characters elided: the whole "
-                    f"answer is at {row['path']}] …\n" + text[-ELIDE_TAIL:])
-            label = "verbatim, its middle elided"
-        sections.append(_earlier_section(row["n"], row["question"], row["at"], text, label=label,
-                                         asker=_row_asker(row)))
-    if not sections:
-        return ""
-    askers = [COMBINER_ASKERS] if any(_row_asker(row) for row in rows) else []
-    return "\n\n".join([OFFER_HEAD.format(chars=ELIDE_CHARS, head=ELIDE_HEAD, tail=ELIDE_TAIL), COMBINER_BAR, *askers,
-                        *sections])
-
-
-def _net_line(row) -> str:
-    """One safety-net line: `earlier N` · when it was answered · the question's first 200 characters · the answer's
-    size · the path of its whole text."""
-    return (f"- `earlier {row['n']}` · answered {_asked(row['at'])} · "
-            + (f"asked by {asker_label(_row_asker(row))} · " if _row_asker(row) else "")
-            + json.dumps(row["question"][:200] + ("…" if len(row["question"]) > 200 else ""), ensure_ascii=False)
-            + f" · {row['characters'] if isinstance(row.get('characters'), int) else len(row['text']):,} characters"
-            + f" · {row['path']}")
-
-
-def safety_net_lines(rows) -> str:
-    """The safety net tool mode's gatherer is shown beside the combiner's choice: SAFETY_NET_HEAD, the bar, then one
-    line per earlier question the combiner did not attach (rows as elided_block's): `earlier N` · when it was answered
-    · the question's first 200 characters · the answer's size · the path of its whole text; "" when there are none."""
-    lines = [_net_line(row) for row in rows]
-    askers = [COMBINER_ASKERS] if any(_row_asker(row) for row in rows) else []
-    return "\n\n".join([SAFETY_NET_HEAD, COMBINER_BAR, *askers, "\n".join(lines)]) if lines else ""
-
-
-# The older questions (contract [ap:NO3P6I] §1.6): beyond the newest ten the combiner reads, up to OLDER_QUESTIONS of the
-# program's slim records, one line each, for the gatherer alone.
-OLDER_HEAD = """## Older questions about this program
-The program's older questions, beyond the newest ones the question selector reads, oldest first, one line each: its
-number, when it was answered, the question's first 200 characters, the answer's size, the path of its whole text and
-its permanent record. Open one when what you read shows the new question may need it; attach it when it meets the bar,
-with one manifest line `earlier N`, and the answering agent gets its whole answer."""
-
-
-def older_lines(rows, *, bar=True) -> str:
-    """OLDER_HEAD, the bar unless a block above already carries it (`bar`), then one safety-net line per older slim
-    record (rows as safety_net_lines', with "record", its path) ending ` · record ‹path›`; "" when there are none."""
-    lines = [_net_line(row) + f" · record {row['record']}" for row in rows]
-    askers = [COMBINER_ASKERS] if any(_row_asker(row) for row in rows) else []
-    return "\n\n".join([OLDER_HEAD, *([COMBINER_BAR] if bar else []), *askers, "\n".join(lines)]) if lines else ""
-
-
 COVERAGE_EXAMPLES = 5
-# Tool mode: where the gatherer's outside hand-off lands in the answering agent's material (contract [ap:547BDB] §2).
-GATHERED_HEAD = "## Gathered for this question"
-GATHERED_FIRST_LINE = ("What the gatherer brought from outside the packet for this question: records whole or windowed, "
-                       "its own labelled summaries, and the answers it got from the program's agents (each that agent's "
-                       "word).")
-
-
 def coverage_text(coverage) -> str:
     """Counts and the first few omissions; the complete list stays in the run receipt and the account entry."""
     coverage = coverage if isinstance(coverage, dict) else {}
     lines = [f"Status: {coverage.get('status') or 'unknown'}"
              + (" · some sources were trimmed or windowed" if coverage.get("trimmed") else "")]
-    if coverage.get("selectedItems") is not None:
-        lines.append(f"Selected sources: {coverage.get('selectedItems')} of {coverage.get('candidateItems')} the gatherer listed.")
-    for key, label in (("missing", "Unread or missing"), ("omissions", "Deliberately omitted"), ("gaps", "Gaps"),
-                       ("ceiling", "Dropped to fit the writer's ceiling")):
+    for key, label in (("missing", "Unread or missing"), ("omissions", "Deliberately omitted"), ("gaps", "Gaps")):
         values = [value for value in coverage.get(key) or [] if value]
         if not values:
             continue
@@ -493,18 +172,10 @@ def coverage_text(coverage) -> str:
 #   id=oc-view-summary@build_prompt,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Composes measured chronological sources or the standing account's prior-base delta without head-cropping; the frame first (the packet's orientation, oc_view_story.frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView and current Briefs; a card part the bundle carries nowhere is rendered there by the same card renderer, card_frame), then history, overlays and the newest material with a compact coverage section, Now, a follow-up's earlier questions and answers (thread_block) and the exact JSON hint last, headed as Dan's summary focus or, for an agent asker (asker=), as the question that agent asked; in tool mode the gatherer's outside hand-off (gathered=, render_manifest's outsideText) goes after the packet or selection, before the current execution and the newest Conductor messages, under exactly ## Gathered for this question with its fixed first line.,
+#   comment=Compose one fresh deterministic standing packet with whole orientation, chronological history, current overlays and whole-round current material, followed by honest coverage and time; no prior-base, selected-thread or gathered-material inputs.,
 # ]
-def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None, now=None, state=None,
-                 thread=None, gathered=None, asker=None) -> str:
-    """One long source-labelled user message; selection belongs to the collector, not a final string crop.
-    The frame comes first: the bundle's orientation, whose head is the whole card (select_sources' frame_text); a card
-    part the bundle carries nowhere (its orientation, overlays or selected text) is rendered there by card_frame.
-    `thread` is a follow-up's earlier-questions block, placed just before the question; absent, nothing changes.
-    `gathered` (tool mode: the gatherer's outside material, render_manifest's outsideText) goes after the packet or
-    selection, under GATHERED_HEAD and its first line; None or blank changes nothing. `asker` (an agent's
-    {"kind", "own"?}, oc_view_cache.agent_asker) heads the question as that agent's (question_head); absent, it is
-    Dan's summary focus, as always."""
+def build_prompt(bundle: dict, *, card=None, current=None, now=None, state=None) -> str:
+    """One source-labelled standing message; soft selection belongs to the collector."""
     from oc_view_story import CARD_PURPOSE_HEAD, CARD_SNAPSHOT_HEAD, card_frame
     carried = "\n".join(str(bundle.get(key) or "") for key in ("orientation", "overlays", "text"))
     missing = (("purpose",) if CARD_PURPOSE_HEAD not in carried else ()) + (
@@ -514,14 +185,10 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
              card_frame(card, missing)]
     if bundle.get("orientation"):
         parts.append(bundle["orientation"])
-    if prior:
-        parts.extend([DELTA, "## Prior model-written base account\n" + str(prior.get("text") or "")])
     if bundle.get("history") or bundle.get("overlays"):
         parts.extend([bundle.get("history") or "", bundle.get("overlays") or ""])
     else:
         parts.append(bundle.get("text") or "(No source body was available; see the coverage notices.)")
-    if gathered and str(gathered).strip():
-        parts.append(GATHERED_HEAD + "\n" + GATHERED_FIRST_LINE + "\n\n" + str(gathered))
     if state:
         parts.append("## Current observed execution (not acceptance)\n" + state)
     material = current if current is not None else bundle.get("current") or bundle.get("currentText")
@@ -531,66 +198,7 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
         parts.append("## Newest current Conductor / primary-worker material\n" + material)
     parts.append("## Source coverage\n" + coverage_text(bundle.get("coverage")))
     parts.append(f"Now: {now if now is not None else time.time()}")
-    from oc_view_cache import effective_hint
-    focus = effective_hint(hint)
-    if thread and focus is not None:
-        parts.append(thread)
-    if focus is not None:
-        # Escaping keeps Unicode separators and embedded Now lines inside the value, intact.
-        parts.append(question_head("##", asker, dans="Dan's summary focus") + "\n" + json.dumps(focus, ensure_ascii=True))
     return "\n\n".join(str(p) for p in parts if p != "")
-
-
-# A question's delta ([ap:NO3P6I] §1.8): the head over the earlier answer in the answering seat's material, [ap:ED8NGJ]
-# Part C's second heading adapted to one earlier answer and the changes as a file. How to merge is the brief's (E2's
-# tested paragraph, oc_view_answer.prepare_answer), so it is not said twice here; the standing account's DELTA is the
-# model.
-DELTA_HEAD = ("{intro} Below it are the records new or revised since it was written: {changes}. Bring it up to date, "
-              "as your brief says: merge, never append. Where the question asks for something that answer does not "
-              "cover, look it up; the whole packet is at {packet}.")
-
-
-# @beacon[
-#   id=oc-view-summary@delta_prompt,
-#   slice_labels=opc-boom,
-#   kind=ast,
-#   comment=Compose a question's delta material: the earlier answer verbatim under DELTA_HEAD, the changes table of contents (packet_toc of changes.md), small changes inline, other related answers (thread_block), and the question last headed as Dan's or the asking agent's; omits the frame because changes.md opens with it.,
-# ]
-def delta_prompt(*, handle, title, answer, delta, toc, changes=None, thread="", hint=None, asker=None) -> str:
-    """The answering seat's material for a question's delta, in this order: the earlier answer (under DELTA_HEAD), the
-    changes' table of contents, the changes whole when `changes` is given (small), the other earlier answers the
-    selector attached (`thread`, under THREAD_HEAD), the question last. `delta` is the run's delta record
-    (oc_view_run._delta_generation: baseRun, baseAt, sameWords, baseQuestion, changesPath, changesCharacters,
-    changesTokens, changesBlocks, changed, packetPath)."""
-    from oc_view_cache import effective_hint
-    when = _asked(delta.get("baseAt"))
-    if delta.get("sameWords"):
-        intro = "This is the answer these same words were last given."
-    else:
-        words = " ".join(str(delta.get("baseQuestion") or "").split())
-        intro = ("This is the answer last given to an earlier question this one nearly repeats, asked in these words: "
-                 + json.dumps(words[:400] + ("…" if len(words) > 400 else ""), ensure_ascii=False) + ".")
-    if not delta.get("changesBlocks") and delta.get("changed") is False:
-        listed = "none: nothing in the program's records changed since it, so answer the new question from it"
-    else:
-        listed = (f"{delta.get('changesBlocks')} block(s), about {delta.get('changesTokens', 0):,} tokens, whole in "
-                  f"`{delta.get('changesPath')}`; their table of contents follows it"
-                  + (", then the changes themselves, whole" if changes else ""))
-    parts = [f"# Program {handle} · {title}",
-             f"## The earlier answer, verbatim (run {delta.get('baseRun')}, written {when})\n"
-             + DELTA_HEAD.format(intro=intro, changes=listed, packet=f"`{delta.get('packetPath')}`"),
-             str(answer or ""),
-             f"## What changed since the earlier answer: the table of contents of `{delta.get('changesPath')}`\n"
-             + str(toc or "").rstrip("\n")]
-    if changes:
-        parts.append(f"## What changed since the earlier answer, whole (`{delta.get('changesPath')}`, inline because "
-                     "it is small)\n" + changes.rstrip("\n"))
-    if thread:
-        parts.append(thread)
-    focus = effective_hint(hint)
-    if focus is not None:
-        parts.append(question_head("##", asker) + "\n" + json.dumps(focus, ensure_ascii=True))
-    return "\n\n".join(part for part in parts if part != "")
 
 
 def question_head(level, asker, *, dans="Dan's question") -> str:
@@ -605,15 +213,15 @@ def question_head(level, asker, *, dans="Dan's question") -> str:
 #   id=oc-view-summary@summarize_one,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=One sealed generation of the standing account on the owner-admitted writer route with zero wall-clock deadline; typed WriterError maps to summary_result while unexpected failures propagate visibly.,
+#   comment=One unchanged shared-writer call with explicit default-false job intent, exact prompts and truthful returned backend/model evidence; typed WriterError remains visible and requested models never become observed models.,
 # ]
-def summarize_one(prompt: str, model: str, effort: str, *, route=None) -> dict:
+def summarize_one(prompt: str, model: str, effort: str, *, attested_job_start=False) -> dict:
     """The standing account's one sealed call on the owner-admitted route, with zero wall-clock deadline."""
     native = _writer()
     writer_err = getattr(native, "WriterError", None)
     try:
         answer = native.write(SYSTEM, prompt, model, effort,
-                              **({"route": route} if route is not None else {}))
+                              **({"attested_job_start": True} if attested_job_start else {}))
     except Exception as error:
         if writer_err is not None and isinstance(error, writer_err):
             code = getattr(error, "detail_code", None) or f"writer_{getattr(error, 'status', 'failed')}"
@@ -623,10 +231,15 @@ def summarize_one(prompt: str, model: str, effort: str, *, route=None) -> dict:
     if not text:
         return summary_result("unavailable", model=model, effort=effort,
                               error="The summary writer returned no text", error_code="writer_empty_text")
+    route = answer.get("route") if isinstance(answer.get("route"), dict) else {}
+    backend = route.get("backend")
     return {"status": "ready", "error": None, "text": text, "seconds": answer.get("seconds"),
-            "usage": answer.get("usage") or {}, "model": answer.get("model") or model,
-            "effort": answer.get("effort") or effort, "account": answer.get("account"),
-            "route": answer.get("route"), "cached": False, "at": time.time()}
+            "usage": answer.get("usage"),
+            "model": None if route.get("modelEvidence") == "requested" else answer.get("model"),
+            "effort": answer.get("effort"), "account": answer.get("account"),
+            "requestedModel": model, "requestedEffort": effort,
+            "writer_kind": {"claude": "sealed_claude", "opencode": "sealed_opencode"}.get(backend, "none"),
+            "route": route or None, "cached": False, "at": time.time()}
 
 
 def summary_result(status, *, model=None, effort=None, error=None, error_code=None) -> dict:
@@ -653,13 +266,7 @@ def summary_wire(result: dict | None) -> dict:
         if key in result:
             out[key] = result[key]
     if "cache" in result:
-        cache = dict(result["cache"])
-        for key in ("lastFullAt", "gatheringAt"):
-            cache[key] = wire_time(cache.get(key), seconds=True)
-        if cache.get("watermark"):
-            cache["watermark"] = {**cache["watermark"],
-                                  "modifiedAt": wire_time(cache["watermark"].get("modifiedAt"), seconds=True)}
-        out["cache"] = cache
+        out["cache"] = dict(result["cache"])
     if "live" in result:
         live = dict(result["live"] or {})
         for key in ("asOf", "since"):
@@ -673,7 +280,6 @@ def summary_wire(result: dict | None) -> dict:
             for wire_key, names in (
                     ("failedStage", ("failedStage", "failed_stage")),
                     ("errorCode", ("errorCode", "error_code")),
-                    ("gathererState", ("gathererState", "gatherer_state")),
                     ("writerState", ("writerState", "writer_state")),
                     ("publicationState", ("publicationState", "publication_state"))):
                 for name in names:
@@ -687,21 +293,8 @@ def summary_wire(result: dict | None) -> dict:
     error_code = result.get("error_code") or result.get("errorCode")
     if error_code is not None:
         out["errorCode"] = error_code
-    if isinstance(result.get("investigator"), dict):
-        out["investigator"] = result["investigator"]
     if isinstance(result.get("answerer"), dict):
-        out["answerer"] = result["answerer"]  # a tool answer's answering agent, beside its gatherer ([ap:GMOCN3] §2.4)
-    if isinstance(result.get("thread"), dict):
-        # A follow-up's account: the earlier questions attached (and any dropped for the cap), oldest first.
-        thread = result["thread"]
-        out["thread"] = {name: [{"key": row.get("key"), "question": row.get("hint"),
-                                 "answeredAt": wire_time(row.get("at"), seconds=True)} for row in thread.get(name) or []]
-                         for name in ("attached", "dropped")}
-        if isinstance(thread.get("offered"), list):  # tool mode: the candidates shown, and who selected
-            out["thread"]["offered"] = [{"n": row.get("n"), "key": row.get("key"), "question": row.get("question"),
-                                         "answeredAt": wire_time(row.get("at"), seconds=True),
-                                         "characters": row.get("characters")} for row in thread["offered"]]
-            out["thread"]["selectedBy"] = thread.get("selectedBy")
+        out["answerer"] = result["answerer"]
     return out
 
 
@@ -719,35 +312,15 @@ def _ago(seconds) -> str:
 
 
 def _tool_header(result: dict) -> list[str]:
-    """A tool answer's provenance ([ap:GMOCN3] §7.7): the 🧰 answerer line, labelled if partial and dated if cached,
-    the gatherer's Investigated by line with its job and asks (a delta has no gatherer: its line names the answer it
-    brought up to date and how many records changed since), and once the shown answer is more than an hour old its
-    age ([ap:NO3P6I] §1.8: asked again past its hour, it is checked and brought up to date)."""
+    """The actual answerer, partial qualification and saved answer's age."""
     from oc_view_answer import answerer_line
     from oc_view_now import clock
-    from oc_view_research import investigator_line
     header = answerer_line(result["answerer"])
     if result["answerer"].get("partialReason"):
         header = "🧰 Partial answer" + header.removeprefix("🧰 Answer")
     if result.get("cached") and result.get("at"):
         header += f" · cached from {clock(result['at'] * 1000)}"
     lines = [header]
-    info = result.get("investigator") if isinstance(result.get("investigator"), dict) else {}
-    investigated = investigator_line(info)
-    if investigated:
-        job = {"outside": "gathered outside the packet",
-               "select": "selected from the packet and gathered outside it"}.get(info.get("job"))
-        asks = info.get("asks")
-        lines.append("   " + investigated + (f" · {job}" if job else "")
-                     + (f" · {asks} ask{'' if asks == 1 else 's'}" if isinstance(asks, int) else ""))
-    build = result.get("build") if isinstance(result.get("build"), dict) else {}
-    if build.get("kind") == "delta":
-        base, delta = build.get("base") or {}, build.get("delta") or {}
-        count = delta.get("changesBlocks")
-        lines.append(f"   ↻ A delta: the answer of {_asked(base.get('at'))}"
-                     + (f" (run {base['record']})" if base.get("record") else "") + " brought up to date"
-                     + (f" from {count} record{'' if count == 1 else 's'} new or revised since it" if isinstance(count, int)
-                        else "") + "; no gatherer")
     cache = result.get("cache") or {}
     age = cache.get("ageSeconds")
     if cache.get("focusMatched") and isinstance(age, (int, float)) and age > 3600:
@@ -803,16 +376,6 @@ def summary_lines(result: dict) -> list[str]:
         else:
             how = f"cached from {clock(result['at'] * 1000)}" if result.get("cached") and result.get("at") else f"{result.get('seconds')} s"
             lines.append(f"🧭 Summary · {result.get('model')}:{result.get('effort')} on Max · {how} · {_tokens(result.get('usage') or {})}")
-            from oc_view_research import investigator_line
-            investigated = investigator_line(result.get("investigator"))
-            if investigated:
-                lines.append("   " + investigated)
-        attached = (result.get("thread") or {}).get("attached") or []
-        if attached:
-            dropped = len((result.get("thread") or {}).get("dropped") or [])
-            lines.append(f"   ↳ A follow-up, built with {len(attached)} earlier question(s) and their answers: "
-                         + "; ".join(json.dumps(brief(row.get("hint") or "", 100), ensure_ascii=False) for row in attached)
-                         + (f" ({dropped} older dropped for size)" if dropped else ""))
         lines.extend("   " + line for line in (result.get("text") or "").split("\n"))
     for row in result.get("kept") or []:  # --keep-under: `🧾 Answer [ap:…] under [ap:S]`, or one ⚠️ line each
         lines.append("   " + row["line"])
@@ -855,36 +418,25 @@ def state_text(row, window) -> str:
 #   comment=Return requested or labelled accounts via oc_view_run.observe with visible error propagation.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, refresh=False,
-                   json_mode=False, research_agent=None, wait=False, standalone=False, tools=None,
-                   answer_agent=None, helper_agent=None, combiner_model=None, collected=None,
+                   json_mode=False, wait=False, standalone=False, tools=None,
+                   answer_agent=None, collected=None,
                    prompt_author=False, keep_under=None, operation_id=None, programless=False,
                    exclusions=None) -> dict:
     """Delegate per-program Boom account observation to oc_view_run.observe without swallowing failures."""
     from oc_view_cache import effective_hint
     from oc_view_run import observe
-    from oc_view_research import helper_agent_choice
-    import inspect
-    obs_params = inspect.signature(observe).parameters
-    operation = {}
-    if operation_id is not None and "operation_id" in obs_params:
-        operation["operation_id"] = operation_id
-    if programless and "programless" in obs_params:
-        operation["programless"] = True
-    if exclusions is not None and "exclusions" in obs_params:
-        operation["exclusions"] = exclusions
+    operation = {"operation_id": operation_id, "programless": programless, "exclusions": exclusions}
     model, effort = model_choice(model)
     extra = {}
     if tools or effective_hint(hint) is not None:
         from oc_view_cache import tool_numbers
         extra = {"tools": tools if isinstance(tools, dict) else tool_numbers(tools if tools and tools is not True else None),
-                 "answer_agent": answer_agent,
-                 "helper_agent": helper_agent_choice(helper_agent),
-                 "combiner_model": combiner_model}
+                  "answer_agent": answer_agent}
     out = {}
     for row in rows:
         out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
                                   mode="tools" if extra else "summary", refresh=refresh,
-                                  json_mode=json_mode or wait, research_agent=research_agent, standalone=standalone,
+                                  json_mode=json_mode or wait, standalone=standalone,
                                   **extra,
                                   **({"collected": collected} if collected else {}),
                                   **({"prompt_author": True} if prompt_author and extra else {}),

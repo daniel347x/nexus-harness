@@ -136,7 +136,7 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     "alloc": (4, "kept"),
     "mark": (2, "kept"),
     "prog.records": (3, "kept"),
-    "prog.boom": (3, "kept"),
+    "prog.boom": (4, "kept"),
     "prog.cards": (2, "kept"),
     "prog.reports": (1, "kept"),
     "relay": (2, "kept"),

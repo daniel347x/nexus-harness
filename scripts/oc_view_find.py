@@ -518,7 +518,7 @@ def _where(history, live, prog_row) -> str:
 #   id=oc-view-find@program_index,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Build the find index strictly from Room.programs, ProgramCards.load cards (open Owed only), Room.marks, live Room classifications, and History (labelled historical), with zero title/tag heuristics.,
+#   comment=Build the finder index from Room programs and the shared NOW phase classification, preserving ProgramCards, open Owed, marks and labelled History without private pause parsing.,
 # ]
 def program_index(
     history,
@@ -530,7 +530,7 @@ def program_index(
     since_ms=None,
 ) -> list[dict]:
     """Merge Room programs, ProgramCards.load cards (open Owed only), live Room classifications, and History (historical)."""
-    from oc_view_now import open_owed
+    from oc_view_now import _classify_program, open_owed
 
     room_progs = room_progs or {}
     starred = starred or set()
@@ -552,23 +552,11 @@ def program_index(
             continue
         lifecycle = str(p.get("lifecycle") or "").strip().lower()
         sealed = lifecycle == "sealed"
-        paused_until = p.get("paused_until")
-        is_paused = isinstance(paused_until, (int, float)) and paused_until > now_s
         if l:
             display = l["group"]
             reason = l.get("reason") or ""
-        elif is_paused:
-            display = "paused"
-            reason = str(p.get("pause_why") or "paused")
-        elif sealed:
-            display = "finished"
-            reason = ""
-        elif core in starred and p.get("shows") in ("waiting (requires action)", "prompt open"):
-            display = "needs_you"
-            reason = str(p.get("shows") or "")
         else:
-            display = "finished"
-            reason = ""
+            display, reason = _classify_program(p or None, c, busy=[], now_s=now_s)
         owed = open_owed(c)
         kind = p.get("kind") or (l or {}).get("kind") or "not recorded"
         entries.append({
@@ -712,23 +700,26 @@ def find_prompt(question, *, index_path, answer_path, programs, recent, results=
     ]) + "\n"
 
 
-def launch_finder(agent, *, socket, title, log_path, allocated=None, producer_key=None, exclusions=()):
-    """Start one finder seat through oc_view_research._start_one."""
+# @beacon[
+#   id=oc-view-find@launch_finder,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Forward the actual selected finder row unchanged through the shared one-attempt selected-stage dispatcher, preserving actual caller authority and explicit exclusions without another choice.,
+# ]
+def launch_finder(launch, *, socket, title, log_path, producer_key, exclusions=(), catalog=None):
+    """Start the carried finder choice through the shared selected-stage owner."""
     import oc_view_research as research
 
-    launch = research.research_launch(agent)
     sid = research._start_one(
         launch,
         socket=socket,
         title=title,
         log_path=log_path,
-        allocated=allocated,
         launcher="oc_view.find",
         default_row="MGR_TOOL.finder",
-        kind="finder",
-        program=None,
         exclusions=exclusions,
         producer_key=producer_key,
+        catalog=catalog,
     )
     return sid, launch
 
@@ -886,11 +877,12 @@ def parse_answer(text) -> tuple[list[tuple[str, str]], str | None]:
 #   id=oc-view-find@start_find,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Build the Room/History find index once and execute the finder seat strictly through oc_view_research.run_stage_seat with isolated attempt folders.,
+#   comment=Build the Room/History find index once and execute one finder attempt through the shared selected-stage owner; read actual returned session provenance through the existing Room row reader and keep selected model/effort separately labelled as requested.,
 # ]
 async def start_find(run, *, refresh=False, room: Any = None, state_dir: Path | None = None) -> dict:
     """Build index from Room/History and execute the finder seat via run_stage_seat."""
     from oc_view import Workflowy
+    from oc_view_answer import _read_session_row
     import oc_view_research as research
     from oc_view_run import result_parent
 
@@ -928,6 +920,10 @@ async def start_find(run, *, refresh=False, room: Any = None, state_dir: Path | 
                 rows = (changes.get("seats") or run.get("seats") or {}).get("finder") or []
                 if rows:
                     row = rows[-1]
+                    observed = (
+                        await asyncio.to_thread(_read_session_row, row["session"], room=room)
+                        if row["session"] else None
+                    )
                     changes.update(
                         sessionId=row["session"],
                         socket=row["socket"],
@@ -936,8 +932,7 @@ async def start_find(run, *, refresh=False, room: Any = None, state_dir: Path | 
                             **research.investigator_of({
                                 **row,
                                 "requested": rows[0]["agent"],
-                                "fallback": row["rung"] > 0,
-                            }),
+                            }, session=observed),
                             "end": row["end"],
                             "reasons": row["reasons"],
                         },
@@ -962,13 +957,12 @@ async def start_find(run, *, refresh=False, room: Any = None, state_dir: Path | 
                     prompt,
                 )
 
-            def start(row, allocated):
+            def start(row):
                 return launch_finder(
-                    row["agent"],
+                    row,
                     socket=row["socket"],
                     title="Boom find · " + crop(run["question"], 60),
                     log_path=run["logPath"],
-                    allocated=allocated,
                     producer_key=row["attemptKey"],
                     exclusions=run.get("exclusions") or (),
                 )[0]

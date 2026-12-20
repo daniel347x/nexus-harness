@@ -1,8 +1,8 @@
 """``oc.sh boom`` — Boom's Destination 2 service step and confined disk reclaim CLI.
 
 ``scripts/oc.sh`` auto-dispatches ``oc.sh boom …`` to this file by name, so no ``oc.sh`` edit is needed.
-``step`` drives one synchronous ``oc-boom.service`` pass (``Boom.drive_step``: I-9 dead-owner
-reconciliation, non-detached awaited ``oc.sh view_run --run`` worker children, detail retention from
+``step`` drives one synchronous ``oc-boom.service`` pass (``Boom.drive_step``: repeated I-9 reconciliation,
+one standing and one question lane of owned, awaited ``oc.sh view_run --run`` children, detail retention from
 ``config/boom.json``, I-9 waiter/blob retention, and inline reclaim); ``reclaim`` runs
 ``Boom.reclaim_step`` directly.  Exit codes: ``0`` success, ``1`` error (including post-COMMIT
 ``BoomWakeSignalError``), ``75`` stale build (``StaleBuildError``).
@@ -34,7 +34,7 @@ def _parser() -> argparse.ArgumentParser:
 
     step = commands.add_parser(
         "step",
-        help="reconcile dead owners via I-9, run awaited workers, and run detail/blob/reclaim retention",
+        help="drive owned standing/question lanes, reconcile I-9 owners, and run bounded retention",
     )
     step.add_argument(
         "--config",
@@ -76,7 +76,7 @@ def _fail(args: argparse.Namespace, error: BaseException, code: str, *, exit_cod
 #   id=oc-boom@cmd_step,
 #   slice_labels=opc-boom,opc-basic,
 #   kind=ast,
-#   comment=Run one synchronous oc-boom.service step via Boom.drive_step (config/boom.json retention horizon with zero code default, I-9 dead-owner reconciliation, awaited non-detached view_run workers, inline reclaim); logs BoomWakeSignalError visibly to stderr and exits 1 (75 on StaleBuildError).,
+#   comment=Run the existing service's owned standing/question lanes and minute maintenance through Boom.drive_step; report real child errors and held I-9 owners, exit 1 on failure and 75 on stale code.,
 # ]
 def cmd_step(
     args: argparse.Namespace,

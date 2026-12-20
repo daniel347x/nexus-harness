@@ -168,8 +168,8 @@ def test_complete_numeric_registry_does_not_depend_on_native_survival_and_report
     for number in range(1, 13):
         assert result["text"].count(f"REPORT BODY {number}\n") == 1
         assert result["text"].count(f"CONTINUATION BODY {number}\n") == 1
-    assert result["watermark"] == {"conductor": 12, "report": "[ap:RP0012]", "modifiedAt": NOW - 88}
-    assert len(result["reportVersions"]) == 12
+    assert reports[-1]["modifiedAt"] == NOW - 88
+    assert len(reports) == 12
     assert len([item for item in result["items"] if item["id"] == uid(3)]) == 1
     assert result["text"].index("SkyView") < result["text"].index("REPORT BODY 1\n")
     assert "Now:" not in result["text"]
@@ -185,7 +185,7 @@ def test_shared_parser_normalizes_scalar_list_briefs_both_bindings_and_reservati
     assert result["registry"][1]["backend"] == "claude"
     assert result["registry"][1]["sessionId"] == cc
     assert result["registry"][2]["reservation"]
-    assert result["watermark"]["conductor"] is None
+    assert not any(entry.get("report") for entry in result["registry"])
     assert len([item for item in result["items"] if item["id"] == uid(3)]) == 1
 
 
@@ -257,7 +257,8 @@ def test_long_master_spec_selects_actual_plan_windows_and_preserves_scope_chain_
     assert "depends on Unit 1" in selected["text"]
     assert "Outcome: certified." in result["text"]
     assert result["coverage"]["trimmed"]
-    assert result["cut"]["nodes"][uid(40)]["omissions"]
+    selected = next(item for item in result["items"] if item["id"] == uid(40))
+    assert S._missing_ranges(selected["ranges"], selected["lineCount"])
     assert "Selected windows:" in result["text"]
 
 
@@ -273,7 +274,7 @@ def test_quick_assignment_and_actual_result_order_keep_partial_as_one_piece():
     assert result["text"].count("First piece landed.") == 1
     assert len([item for item in result["items"] if item["id"] == uid(3)]) == 1
     assert result["quick"] == {}
-    assert result["watermark"]["conductor"] is None
+    assert not result["registry"]
     assert not any(item["class"] in {"report", "ledger", "scope"} for item in result["items"])
     ranges = [window for item in result["items"] if item["id"] == uid(2) for window in item["ranges"]]
     assert ranges[0][1] < ranges[1][0]
@@ -281,7 +282,7 @@ def test_quick_assignment_and_actual_result_order_keep_partial_as_one_piece():
 
 def test_full_program_worker_results_are_guaranteed_leg_results_not_invented_quick_legs_or_ledgers():
     rows, interface = program(2)
-    note = "A large unreferenced worker prompt. " * 15000 + "\n\n## Result\nTHE LEG'S OWN RESULT.\n\n## Proposals: none\n"
+    note = "A large unreferenced worker prompt. " * 25000 + "\n\n## Result\nTHE LEG'S OWN RESULT.\n\n## Proposals: none\n"
     rows += [node(20, "WORK01", "IMPLEMENTER · Ledger repair worker", note, tags=["prog-result"]),
              node(21, "WORK02", "Audit of MasterSpec", "This is an audit socket, not the current plan."),
              node(22, "WORK03", "IMPLEMENTER · still running", "Only the prompt so far.", tags=["prog-result"])]
@@ -302,16 +303,18 @@ def test_full_program_leg_results_past_the_old_soft_target_are_all_whole_in_hist
     for number in range(9):
         conductor = number // 3 + 1
         rows.append(node(300 + number, f"LEG{number:03d}", f"RESULT · U{number:02d} · Leg {number % 3 + 1} · done · conductor -{conductor:03d}",
-                         f"WORKER PROMPT {number}\n" + "p" * 5000 + f"\n\n## Result\nLEG RESULT {number} " + "r" * 60_000 + f" END {number}\n",
+                         f"WORKER PROMPT {number}\n" + "p" * 5000 + f"\n\n## Result\nLEG RESULT {number} " + "r" * 80_000 + f" END {number}\n",
                          parent=40 + conductor, tags=["prog-result"], created=NOW - 4000 + number))
     rows += [node(40 + conductor, f"UNIT{conductor:02d}", f"📁 Unit U{conductor} · the unit's work", parent=1) for conductor in (1, 2, 3)]
     rows.append(node(50, "SCRTCH", "Unreferenced scratch", "Scratch prose " * 10_000))
     result = S.select_sources(rows, interface)
-    # 540K characters of leg Results: the old soft target dropped legs past about 400K (priority 2/3 working notes).
-    assert result["selectionTargetTokens"] * 4 < sum(len(row["note"]) for row in rows if "#prog-result" in row["name"])
+    # Protected leg Results alone exceed the soft target and must still remain whole.
+    from oc_view_cache import CHARS_PER_TOKEN
+    assert result["selectionTargetTokens"] * CHARS_PER_TOKEN < sum(
+        len(row["note"]) for row in rows if "#prog-result" in row["name"])
     text = result["text"]
     for number in range(9):
-        assert text.count(f"LEG RESULT {number} " + "r" * 60_000 + f" END {number}\n") == 1
+        assert text.count(f"LEG RESULT {number} " + "r" * 80_000 + f" END {number}\n") == 1
         assert f"WORKER PROMPT {number}" not in text  # the prompt above stays a soft working note
     positions = [text.index(marker) for marker in ("REPORT BODY 1", "LEG RESULT 0", "LEG RESULT 2", "REPORT BODY 2",
                                                     "LEG RESULT 3", "LEG RESULT 5", "REPORT BODY 3", "LEG RESULT 6", "LEG RESULT 8")]
@@ -362,7 +365,7 @@ def test_every_final_is_whole_and_guaranteed_in_history_order_and_an_open_scope_
         node(90, "SCRTCH", "Unreferenced scratch", "Scratch prose " * 30_000)]
     result = S.select_sources(rows, interface)
     # 500K characters of FINALs: the old soft target kept the first and dropped the second (priority 2 working notes).
-    assert result["selectionTargetTokens"] * 4 < 500_000
+    assert result["selectionTargetTokens"] == 300_000
     text = result["text"]
     for body in ("FINAL ONE " + "f" * 250_000 + " END ONE\n", "FINAL TWO " + "g" * 250_000 + " END TWO\n",
                  "CHAIN FINAL BODY\n", "CURRENT UNIT THREE PREFIX"):
@@ -438,7 +441,7 @@ def test_exact_unicode_rendered_measurements_and_identities_only_inventory():
 
 def test_soft_selection_drops_working_fallback_before_any_original_report_or_current_overlay():
     rows, interface = program(2)
-    rows[4]["note"] = "Original trajectory.\n" + "primary evidence " * 30000
+    rows[4]["note"] = "Original trajectory.\n" + "primary evidence " * 100000
     rows += [node(40, "WORK01", "Unreferenced scratch", "Repeated prompt " * 30000),
              node(41, "STATE1", "ConductorState", "Current tip is intact.")]
     result = S.select_sources(rows, interface)
@@ -450,70 +453,17 @@ def test_soft_selection_drops_working_fallback_before_any_original_report_or_cur
     assert any(item["id"] == uid(40) and "soft input target" in item["reason"] for item in result["coverage"]["omissions"])
 
 
-def test_delta_sees_an_old_continuation_even_at_a_coarse_clock_tie_and_leaves_unchanged_overlays_to_the_base():
-    rows, interface = program(3)
-    rows += [node(30, "LEDGER", "Ledger", "Old cell.\n\n## Curation\nThe later fate settles it.\n")]
-    before = S.select_sources(rows, interface)
-    changed = deepcopy(rows)
-    changed[4]["note"] += "\nA newly appended continuation of old Conductor -001.\n"
-    delta = S.select_sources(changed, interface, previous_cut=before["cut"], delta=True)
-    assert delta["changed"] is True
-    assert [item["conductor"] for item in delta["items"] if item["class"] == "report"] == [1]
-    assert "CONTINUATION BODY 1" in delta["text"]
-    assert "A newly appended continuation" in delta["text"]
-    # Overlays (plans, scopes, the Ledger, state, the root) travel only when they changed.
-    assert "The later fate settles it." not in delta["text"]
-    assert not [item for item in delta["items"] if item["section"] in ("overlays", "orientation")]
-    assert any(item["id"] == uid(30) and "Unchanged since the base" in item["reason"] for item in delta["coverage"]["omissions"])
-    assert delta["purposeFingerprint"] == before["purposeFingerprint"]
-    assert delta["cut"]["nodes"][uid(30)]["incorporated"]  # the base still holds the Ledger
-    ledger = deepcopy(changed)
-    ledger[-1]["note"] += "Curation: a newer disposition.\n"
-    revised = S.select_sources(ledger, interface, previous_cut=before["cut"], delta=True)
-    assert "Curation: a newer disposition." in revised["text"] and "The later fate settles it." in revised["text"]
-    assert delta["cut"]["nodes"][uid(102)]["incorporated"]
-    assert before["cut"]["nodes"][uid(101)]["modifiedAt"] == delta["cut"]["nodes"][uid(101)]["modifiedAt"]
-    assert before["cut"]["nodes"][uid(101)]["fingerprint"] != delta["cut"]["nodes"][uid(101)]["fingerprint"]
-
-
-def test_cut_ignores_movement_only_and_tracks_completion_without_invented_clocks():
-    rows, interface = program(1)
-    before = S.select_sources(rows, interface)
-    moved = deepcopy(rows)
-    moved[-1].update(parent_id=uid(999), modified_at=NOW)
-    result = S.select_sources(moved, interface, previous_cut=before["cut"])
-    assert result["changed"] is False
-    moved[-1]["completed"] = True
-    assert S.select_sources(moved, interface, previous_cut=before["cut"])["changed"] is True
-    moved[-1].update(created_at=None, modified_at=None)
-    version = S.select_sources(moved, interface)["cut"]["nodes"][uid(101)]
-    assert version["createdAt"] is None and version["modifiedAt"] is None
-    assert version["fingerprint"]
-
-
 def test_unread_pending_is_distinct_from_deliberately_omitted_sources():
     rows, interface = program(1)
     rows += [node(40, "UNREAD", "Working note not read", None),
              node(41, "HUMAN1", "Unreferenced worker account", "This was deliberately not selected.", tags=["prog-human"])]
     result = S.select_sources(rows, interface)
     assert result["coverage"]["status"] == "partial"
-    assert result["cut"]["nodes"][uid(40)]["pending"] is True
-    assert result["cut"]["nodes"][uid(40)]["incorporated"] is False
-    assert result["cut"]["nodes"][uid(41)]["pending"] is False
-    assert result["cut"]["nodes"][uid(41)]["deliberatelyOmitted"]
+    inventory = {item["id"]: item for item in result["inventory"]}
+    assert inventory[uid(40)]["pending"] is True and not inventory[uid(40)]["selected"]
+    assert inventory[uid(41)]["pending"] is False and not inventory[uid(41)]["selected"]
     assert any(item["id"] == uid(40) for item in result["coverage"]["missing"])
     assert any(item["id"] == uid(41) for item in result["coverage"]["omissions"])
-
-
-def test_purpose_fingerprint_ignores_card_stamps_and_appended_quick_result_not_assignment_edits():
-    rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"}),
-            node(2, "JOB001", "Job", "Assignment contract.\n\n## Result\nFirst result.\n", tags=["prog-result"])]
-    first = S.select_sources(rows, {}, card={"purpose": {"text": "Perspective.", "at": NOW - 1000}})
-    rows[1]["note"] += "\n## PARTIAL\nLater work on the same piece.\n"
-    second = S.select_sources(rows, {}, card={"purpose": {"text": "Perspective.", "at": NOW}})
-    assert first["purposeFingerprint"] == second["purposeFingerprint"]
-    rows[1]["note"] = rows[1]["note"].replace("Assignment contract.", "Changed assignment contract.")
-    assert first["purposeFingerprint"] != S.select_sources(rows, {}, card={"purpose": {"text": "Perspective."}})["purposeFingerprint"]
 
 
 CARD = {"purpose": {"text": "Keep the proxy's handoff gapless.", "at": NOW - 9000, "by": "Manager-Session-290", "rev": 1},
@@ -530,7 +480,7 @@ CARD_PARTS = ("Keep the proxy's handoff gapless.", "Unit 2 landed; the soak is s
 
 # Room's policy envelope for a full program whose live StageConfiguration is [ap:STAGE1] (P6: Room's
 # stage_config_handle is the one live authority; the root's program_interface seed is history, never re-promoted).
-STAGE_POLICY = {"kind": "full", "stage_config_handle": {"handle": "[ap:STAGE1]"}}
+STAGE_POLICY = {"kind": "full"}
 
 
 def test_the_whole_card_heads_the_frame_in_the_packet_and_on_the_direct_prompt():
@@ -580,49 +530,14 @@ def test_build_prompt_renders_a_card_part_the_bundle_lacks_with_the_same_rendere
     assert W.build_prompt(gathered, card=CARD, now=NOW).count("Keep the proxy's handoff gapless.") == 1
 
 
-def test_an_extraordinarily_long_frame_sends_older_briefs_by_reference_then_crops_the_newest_brief_then_the_skyview():
-    """Specification [ap:GMOCN3] §4 (fit_frame): within its limit the frame is untouched; over it, every current Brief
-    but the newest becomes one reference line (handle, for -NNN, rev, size), then the newest Brief and then the
-    SkyView are cropped head and tail around one line naming the whole text; the card stays whole, and the packet's
-    items (its file) keep every text whole."""
-    rows, interface = program(3)
-    rows[1]["note"] = "S" * 30_000
-    rows[2].update(name="[ap:BRIEF1] First Brief · rev 2", note="A" * 40_000, created_at=NOW - 6000)
-    rows[3].update(note="B" * 20_000 + "MIDDLE" + "C" * 30_000, created_at=NOW - 3000)
-    packet = S.select_sources(rows, interface, card=CARD)
-    whole = packet["orientation"]
-    assert S.fit_frame(packet, CARD, len(whole)) == (whole, None)
-    # 1 · the older current Brief by reference is enough.
-    text, record = S.fit_frame(packet, CARD, 90_000)
-    assert record["byReference"] == ["[ap:BRIEF1]"] and record["cropped"] == [] and len(text) <= 90_000
-    assert ("### B0002 · brief · [ap:BRIEF1] · First Brief · rev 2 · by reference here\n- [ap:BRIEF1] · for -003 · rev 2 · "
-            "40,000 characters: a current Brief, not inline because the frame was over its limit; read it with "
-            "node.read offset/limit.") in text
-    assert "A" * 100 not in text and "S" * 30_000 in text and "MIDDLE" in text
-    # 2 · then the newest Brief, head and tail around the handle line; the SkyView stays whole.
-    text, record = S.fit_frame(packet, CARD, 60_000)
-    assert [row["handle"] for row in record["cropped"]] == ["[ap:BRIEF2]"] and len(text) <= 60_000
-    assert "characters elided: the whole text is [ap:BRIEF2]; read it with node.read offset/limit] …" in text
-    assert "MIDDLE" not in text and "B" * 1000 in text and "C" * 1000 in text and "S" * 30_000 in text
-    assert "its head and tail here, the middle elided" in text
-    # 3 · then the SkyView too; the card stays whole and first.
-    text, record = S.fit_frame(packet, CARD, 20_000)
-    assert [row["handle"] for row in record["cropped"]] == ["[ap:BRIEF2]", "[ap:SKY001]"] and len(text) <= 20_000
-    assert text.startswith(S.card_frame(CARD)) and all(text.count(part) == 1 for part in CARD_PARTS)
-    assert "the whole text is [ap:SKY001]" in text and record["beforeCharacters"] == len(whole) > record["afterCharacters"]
-    assert packet["orientation"] == whole
-    assert [len(item["text"]) for item in packet["items"] if item["section"] == "orientation"] == [30_000, 40_000, 50_006]
-
-
 def test_background_gather_is_one_complete_cached_program_read_with_no_unchanged_report_gets():
     rows, interface = program(12)
     result, wf = gather(rows)
     assert result["program"] == uid(1)
-    assert result["gatheringAction"] == "regather"
     assert wf.calls == [("node", "scry", {"root_handle": "[ap:PROG01]", **LIVE_SCRY}),
                         ("anchor", "dock.peek", {"dock_handle": "[ap:PROG01]", **ARCHIVE_PEEK})]
     assert len([item for item in result["items"] if item["class"] == "report"]) == 12
-    assert result["watermark"]["modifiedAt"] is not None
+    assert all(item["modifiedAt"] is not None for item in result["items"] if item["class"] == "report")
 
 
 def test_outside_context_a_record_names_is_never_read_into_the_packet():
@@ -633,7 +548,7 @@ def test_outside_context_a_record_names_is_never_read_into_the_packet():
     other_human = node(81, "OTHER2", "Other human", "Not this program's explanatory chain.", tags=["prog-human"])
     result, wf = gather(rows, wf=FakeWF(rows, external=[outside, other_human]))
     assert "Context that remains available." not in result["text"]
-    assert uid(80) not in result["cut"]["nodes"]
+    assert uid(80) not in {item["id"] for item in result["inventory"]}
     assert not any(params.get("node_handle") in ("[ap:OTHER1]", "[ap:OTHER2]")
                    or params.get("root_handle") in ("[ap:OTHER1]", "[ap:OTHER2]") for _, _, params in wf.calls)
     assert result["coverage"]["status"] == "complete"
@@ -672,35 +587,6 @@ def test_direct_guard_stub_is_pending_but_normal_output_file_prose_is_not_a_guar
     assert not S._guarded("Use [output_file] for a saved artifact, not an evidence body.")
     with pytest.raises(RuntimeError, match="Artifact acknowledgement"):
         S._json_reply_if_object('{"mode":"file","output_file":"fixture.txt"}')
-
-
-def test_packet_reuse_and_mechanical_supplement_require_exact_identity_version_and_windows():
-    rows, interface = program(2)
-    first, _ = gather(rows)
-    reused, _ = gather(rows, packet=first)
-    assert reused["gatheringAction"] == "reuse"
-    partial = deepcopy(first)
-    partial["items"] = [item for item in partial["items"] if item["id"] != uid(101)]
-    supplemented, _ = gather(rows, packet=partial)
-    assert supplemented["gatheringAction"] == "supplement"
-    assert any(item["id"] == uid(101) and item["full"] for item in supplemented["items"])
-    changed = deepcopy(rows)
-    changed[4]["note"] += "New continuation.\n"
-    updated, _ = gather(changed, packet=first)
-    assert updated["gatheringAction"] == "supplement"
-    assert "New continuation." in updated["text"]
-    regathered, _ = gather(rows, packet=first, regather=True)
-    assert regathered["gatheringAction"] == "regather"
-
-
-def test_delta_gather_reuses_complete_cached_inventory_not_live_gets_for_old_reports():
-    rows, interface = program(4)
-    first, _ = gather(rows)
-    rows[4]["note"] += "New old-report continuation.\n"
-    delta, wf = gather(rows, previous_cut=first["cut"], delta=True)
-    assert [item["conductor"] for item in delta["items"] if item["class"] == "report"] == [1]
-    assert wf.calls == [("node", "scry", {"root_handle": "[ap:PROG01]", **LIVE_SCRY}),
-                        ("anchor", "dock.peek", {"dock_handle": "[ap:PROG01]", **ARCHIVE_PEEK})]
 
 
 def archived_unit(number=900, *, parent=1, descendants=155, size=22_826_942):
@@ -751,181 +637,14 @@ def test_a_program_with_nothing_archived_under_it_keeps_its_packet_and_an_unread
     assert unread["items"] == plain["items"]
 
 
-def test_full_estimate_remains_large_when_a_due_delta_is_small():
-    rows, interface = program(4)
-    rows[4]["note"] += "Whole historical report " * 10000
-    first = S.select_sources(rows, interface)
-    rows[7]["note"] += "A small new continuation.\n"
-    result = S.select_sources(rows, interface, previous_cut=first["cut"], delta=True)
-    assert result["estimatedTokens"] < S.SMALL_TOKENS
-    assert result["fullEstimatedTokens"] > S.SMALL_TOKENS
-    assert result["fullEstimatedTokens"] == S.select_sources(rows, interface)["estimatedTokens"]
-    assert result["fullSelection"]["characters"] > result["coverage"]["characters"]
-
-
-class MetadataWF:
-    def __init__(self, rows, *, incomplete=False):
-        self.rows, self.calls, self.incomplete = rows, [], incomplete
-
-    async def call(self, family, verb, params):
-        self.calls.append((family, verb, params))
-        if (family, verb) == ("anchor", "dock.peek"):
-            metadata = []
-            for source in self.rows[1:]:
-                normalized = S.inventory_row(source)
-                metadata.append({key: value for key, value in normalized.items() if key != "note"})
-            first = S.inventory_row(self.rows[0])
-            return json.dumps({"success": True, "rows": metadata, "count": len(metadata), "recursive": True,
-                               "descend_policy": "all", "selection": {"completed_excluded": int(self.incomplete)},
-                               "description": "INCIDENTAL ROOT DESCRIPTION MUST NOT BE RETURNED",
-                               "root_metrics": {"self_bytes": first["self_bytes"]}})
-        if (family, verb) == ("node", "ancestors"):
-            first = self.rows[0]
-            return json.dumps({"rows": [{key: value for key, value in first.items() if key != "note"}]})
-        raise AssertionError("The metadata probe must not collect an AP body")
-
-
-def test_metadata_probe_returns_fresh_identities_including_completed_archive_docks_without_bodies():
-    rows, interface = program(2)
-    rows += [node(20, "SCOPE1", "Unit 2, a named scope", "SECRET SCOPE BODY", tags=["prog-unit", "wfy-ns--local"], completed=True),
-             node(21, "DEC001", "Archived ruling", "SECRET ARCHIVED BODY", parent=20, tags=["prog-decision"], archived=True)]
-    first = S.select_sources(rows, interface)
-    wf = MetadataWF(rows)
-    result = asyncio.run(S.probe_program("[ap:PROG01]", wf=wf, previous_cut=first["cut"], purpose_sources=first["purposeSources"]))
-    assert result["program"] == uid(1)
-    assert result["changed"] is False and result["purposeChanged"] is False
-    assert {item["id"] for item in result["inventory"]} == {row["id"] for row in rows}
-    assert any(item["id"] == uid(20) and item["completed"] for item in result["inventory"])
-    assert any(item["id"] == uid(21) and item["provenance"]["kind"] == "archive" for item in result["inventory"])
-    serialized = json.dumps(result)
-    assert "SECRET" not in serialized and "INCIDENTAL ROOT DESCRIPTION" not in serialized
-    assert all("text" not in item and "note" not in item for item in result["inventory"])
-    assert wf.calls[0] == ("anchor", "dock.peek", {"dock_handle": "[ap:PROG01]", "recursive": True,
-                                                   "descend_policy": "all", "include_completed": True,
-                                                   "include_archives": True, "detail": "full"})
-    assert not any(verb in {"read", "scry", "cache.refresh", "map.refresh"} for _, verb, _ in wf.calls)
-
-
-def test_metadata_probe_flags_brief_content_candidates_but_quick_assignment_changes_are_uncertain():
-    rows, interface = program(1)
-    first = S.select_sources(rows, interface)
-    rows[3]["note"] += "Changed Brief contract."
-    result = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows), previous_cut=first["cut"], purpose_sources=first))
-    assert result["changed"] is True and result["purposeChanged"] is True
-    assert uid(4) in result["purposeChangedSources"]
-    quick_rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"}),
-                  node(2, "JOB001", "Job", "Original assignment.\n\n## Result\nOne result.\n", tags=["prog-result"])]
-    before = S.select_sources(quick_rows, {})
-    quick_rows[1]["note"] += "Appended Result is not a new assignment.\n"
-    probe = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(quick_rows), previous_cut=before["cut"], purpose_sources=before))
-    assert probe["changed"] is True
-    assert probe["purposeChanged"] is None
-    assert probe["purposeUncertainSources"] == [uid(2)]
-
-
-def test_metadata_probe_clock_only_move_is_unknown_not_certified_progress_and_gaps_stay_visible():
-    rows, interface = program(2)
-    first = S.select_sources(rows, interface)
-    rows[-1].update(modified_at=NOW, parent_id=uid(999))
-    result = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows), previous_cut=first["cut"], purpose_sources=first))
-    assert result["changed"] is None
-    assert uid(102) in result["uncertainSources"]
-    rows.pop()
-    gap = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows), previous_cut=first["cut"], purpose_sources=first))
-    absent = next(item for item in gap["inventory"] if item["id"] == uid(102))
-    assert not absent["observed"] and absent["pending"]
-    assert absent["handle"] == "[ap:RP0002]"
-    assert gap["coverage"]["status"] == "partial"
-    assert gap["changed"] is None
-
-
-def test_metadata_probe_incomplete_traversal_is_qualified_not_a_fresh_complete_inventory():
-    rows, interface = program(1)
-    result = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows, incomplete=True)))
-    assert result["changed"] is None and result["purposeChanged"] is None
-    assert result["coverage"]["status"] == "partial"
-    assert result["errors"]
-
-
-def test_outside_source_changes_remain_delta_context_not_program_triggers():
-    rows, interface = program(1)
-    rows[-1]["note"] += "\nNavigator account: [ap:EXTERN]\n"
-    outside = node(90, "EXTERN", "Shared explanation", "Earlier outside context.",
-                   parent=999, tags=["prog-human"], in_program=False)
-    before = S.select_sources([*rows, outside], interface)
-    outside.update(note="Revised outside context, not program progress.", modified_at=NOW)
-    after = S.select_sources([*rows, outside], interface, previous_cut=before["cut"], delta=True)
-    assert after["changed"] is False
-    assert after["purposeFingerprint"] == before["purposeFingerprint"]
-    version = after["cut"]["nodes"][uid(90)]
-    assert not version["inProgram"] and version["incorporated"]
-    assert version["fingerprint"] != before["cut"]["nodes"][uid(90)]["fingerprint"]
-    assert outside["note"] in after["text"]
-    rows[-1]["note"] += "\nA genuine program report continuation.\n"
-    due = S.select_sources([*rows, outside], interface, previous_cut=before["cut"], delta=True)
-    assert due["changed"] is True and outside["note"] in due["text"]
-    assert "A genuine program report continuation." in due["text"]
-
-
-def test_metadata_keeps_outside_domain_without_claiming_its_body_was_incorporated():
-    rows, interface = program(1)
-    rows[-1]["note"] += "\nNavigator account: [ap:EXTERN]\n"
-    outside = node(90, "EXTERN", "Shared explanation", "Earlier outside context.",
-                   parent=999, tags=["prog-human"], in_program=False)
-    before = S.select_sources([*rows, outside], interface)
-    outside.update(note="Revised outside context, not program progress.", modified_at=NOW)
-    observed = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF([*rows, outside]),
-                                          previous_cut=before["cut"], purpose_sources=before))
-    assert observed["changed"] is False and not observed["changedSources"]
-    version = observed["cut"]["nodes"][uid(90)]
-    assert version["inProgram"] is False and version["pending"] and not version["incorporated"]
-    item = next(item for item in observed["inventory"] if item["id"] == uid(90))
-    assert item["inProgram"] is False and item["change"] is True
-    missing = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows),
-                                         previous_cut=before["cut"], purpose_sources=before))
-    locator = next(item for item in missing["inventory"] if item["id"] == uid(90))
-    assert locator["inProgram"] is False and not locator["observed"] and locator["pending"]
-    assert uid(90) not in missing["cut"]["nodes"]
-    assert uid(90) in missing["uncertainSources"] and missing["changed"] is None
-
-
-@pytest.mark.parametrize("kind", ["registry-report", "actual-job"])
-def test_primary_record_ownership_is_distinct_from_discovery_and_metadata_incorporation(kind):
-    if kind == "registry-report":
-        rows, interface = program(1)
-        record = rows.pop()
-    else:
-        rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"})]
-        interface = {}
-        record = node(90, "JOB001", "Actual external job", "Assignment.\n\n## Result\nWork.\n", parent=999)
-    record.update(parent_id=uid(999), in_program=False)
-    before = S.select_sources([*rows, record], interface)
-    assert before["cut"]["nodes"][record["id"]]["inProgram"] is False
-    assert before["cut"]["nodes"][record["id"]]["programRecord"] is True
-    record["note"] += "A program continuation, not a new assignment.\n"
-    record["modified_at"] = NOW
-    observed = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF([*rows, record]),
-                                          previous_cut=before["cut"], purpose_sources=before))
-    assert observed["changed"] is True and record["id"] in observed["changedSources"]
-    version = observed["cut"]["nodes"][record["id"]]
-    assert version["programRecord"] is True and version["inProgram"] is False
-    assert version["pending"] and not version["incorporated"] and version["fingerprint"] is None
-    missing = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows),
-                                         previous_cut=before["cut"], purpose_sources=before))
-    locator = next(item for item in missing["inventory"] if item["id"] == record["id"])
-    assert locator["programRecord"] is True and locator["inProgram"] is False
-    assert locator["pending"] and not locator["observed"] and record["id"] not in missing["cut"]["nodes"]
-
-
-def test_gather_injects_current_unreported_material_and_cut_message_ids():
+def test_gather_injects_current_unreported_material_whole():
     rows, interface = program(1)
     wf = FakeWF(rows)
     current = {"text": "The current Conductor is working beyond the last report.",
                "messages": [{"id": "msg_current", "sessionId": "ses_2", "at": NOW, "text": "Unreported work."}], "errors": []}
     result, _ = gather(rows, wf=wf, current=current)
     assert result["text"].endswith(current["text"])
-    assert result["cut"]["messages"]["msg_current"]["at"] == NOW
-    assert result["cut"]["messages"]["msg_current"]["incorporated"]
+    assert result["current"] == current["text"] and "cut" not in result
 
 
 def test_recent_reads_the_whole_hour_not_newest_five_or_400_and_converts_native_clocks():
@@ -1149,42 +868,6 @@ def test_successful_collection_prints_nothing(capsys):
     assert capsys.readouterr().out == ""
 
 
-def test_a_change_a_delta_skipped_is_offered_again_until_incorporated():
-    rows, interface = program(2)
-    before = S.select_sources(rows, interface)
-    changed = deepcopy(rows)
-    changed[-1]["note"] += "\nA continuation the gatherer skipped.\n"
-    first = S.select_sources(changed, interface, previous_cut=before["cut"], delta=True)
-    assert "A continuation the gatherer skipped." in first["text"]
-    # The gathered delta did not render it: its cut marks the change pending.
-    cut = deepcopy(first["cut"])
-    cut["nodes"][changed[-1]["id"]].update(incorporated=False, pendingChange=True)
-    again = S.select_sources(changed, interface, previous_cut=cut, delta=True)
-    assert again["changed"] is False  # a pending change alone never makes an update due
-    assert "A continuation the gatherer skipped." in again["text"]
-    assert again["cut"]["nodes"][changed[-1]["id"]]["incorporated"]
-    assert "pendingChange" not in again["cut"]["nodes"][changed[-1]["id"]]
-    cut["nodes"][changed[-1]["id"]].update(incorporated=True, pendingChange=False)
-    quiet = S.select_sources(changed, interface, previous_cut=cut, delta=True)
-    assert "A continuation the gatherer skipped." not in quiet["text"]
-
-
-def test_a_quick_socket_s_first_result_is_not_a_changed_assignment():
-    contract = "Build the thing.\n\n## Bring back\n`## Result` in this note."
-    rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"}),
-            node(90, "JOB001", "Actual quick job", contract, parent=1, tags=["prog-result"])]
-    before = S.select_sources(rows, {})
-    rows[1]["note"] = contract + "\n\n## Result\n\nThe first leg landed.\n"
-    after = S.select_sources(rows, {})
-    assert after["purposeFingerprint"] == before["purposeFingerprint"]
-    source = next(item for item in before["purposeSources"] if item["class"] == "assignment")
-    note = rows[1]["note"]
-    prefix = note[:S.RESULT.search(note).start()].rstrip()  # what the owner's purpose probe hashes
-    assert S._hash(prefix) == source["contractFingerprint"]
-    rows[1]["note"] = "Build a different thing.\n\n## Result\n\nThe first leg landed.\n"
-    assert S.select_sources(rows, {})["purposeFingerprint"] != before["purposeFingerprint"]
-
-
 # ---------------------------------------------------------------------------------------------- earlier records
 
 
@@ -1248,7 +931,7 @@ def test_earlier_records_false_keeps_the_packet_byte_for_byte_and_reads_nothing_
     plain, plain_wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old], old[:1]))
     explicit, explicit_wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old], old[:1]), earlier_records=False)
     assert explicit["text"] == plain["text"] and explicit["items"] == plain["items"]
-    assert explicit["cut"] == plain["cut"] and "earlierRecords" not in explicit and "earlierRecords" not in plain
+    assert explicit["inventory"] == plain["inventory"] and "earlierRecords" not in explicit and "earlierRecords" not in plain
     assert explicit_wf.calls == plain_wf.calls == [("node", "scry", explicit_wf.calls[0][2]),
                                                    ("anchor", "dock.peek", explicit_wf.calls[1][2])]
     assert explicit_wf.calls[0][2]["include_archives"] is False and explicit_wf.calls[1][2]["include_archives"]
@@ -1268,7 +951,7 @@ def test_earlier_records_by_the_cut_ledger_join_the_packet_as_the_program_s_own_
     decision = next(item for item in result["items"] if item["id"] == uid(901))
     assert decision["class"] == "decision" and decision["section"] == "history"
     assert decision["provenance"]["kind"] == "archive" and decision["programRecord"]
-    assert result["cut"]["nodes"][uid(902)]["inProgram"]  # the note-less folder is read, as an empty note
+    assert next(item for item in result["inventory"] if item["id"] == uid(902))["inProgram"]
     assert "We chose the old route; evidence [ap:OUTSDE]." in result["text"]
     assert ("Earlier records read into this packet as the program's own history (its earlier-record Docks, "
             "archive-inclusive): [ap:DOCK01] cut at -003 (3 nodes, archived, from the cut ledger).") in result["text"]
@@ -1285,7 +968,7 @@ def test_earlier_records_by_the_sibling_rule_need_the_title_and_a_note_that_name
     result, wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old, decoy], [old[0], decoy[0], other]),
                         earlier_records=True)
     assert result["earlierRecords"] == []
-    assert uid(901) not in result["cut"]["nodes"] and uid(911) not in result["cut"]["nodes"]
+    assert {uid(901), uid(911)}.isdisjoint(item["id"] for item in result["inventory"])
     assert [params["root_handle"] for family, verb, params in wf.calls if verb == "scry"] == ["[ap:PROG01]"]
 
 
@@ -1308,23 +991,19 @@ def test_earlier_records_named_by_the_root_note_s_own_line_are_read_when_their_t
     stray = [{**node(940, "NOTDCK", "📦 A plain node", "Not an earlier record.", parent=500), "_nexus_archive": True}]
     result, wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old, stray]), earlier_records=True)
     assert result["earlierRecords"] == []
-    assert uid(931) not in result["cut"]["nodes"] and uid(940) not in result["cut"]["nodes"]
+    assert {uid(931), uid(940)}.isdisjoint(item["id"] for item in result["inventory"])
 
 
 # ------------------------------------------------- the boom input changes: three packet fixes, block ids, the table
 
 
-def test_block_ids_head_every_block_in_packet_order_and_the_changes_file_has_its_own_prefix():
+def test_block_ids_head_every_block_in_packet_order():
     rows, interface = program(3)
     packet = S.select_sources(rows, interface, card=CARD)
     assert [item["block"] for item in packet["items"]] == [f"B{n:04d}" for n in range(1, len(packet["items"]) + 1)]
     assert all(S._render(item).startswith(f"### {item['block']} · {item['class']} · ") for item in packet["items"])
     headings = [line for line in packet["text"].splitlines() if S.BLOCK_HEADING.match(line + "\n")]
     assert [line.split(" · ")[0][4:] for line in headings] == [item["block"] for item in packet["items"]]
-    changed = deepcopy(rows)
-    changed[-1]["note"] += "A new line.\n"
-    delta = S.select_sources(changed, interface, card=CARD, previous_cut=packet["cut"], delta=True, block_prefix="C")
-    assert delta["items"] and all(item["block"].startswith("C") for item in delta["items"])
 
 
 def test_earlier_archived_outside_and_completed_plans_and_scopes_are_history_labelled_not_current():
@@ -1362,8 +1041,9 @@ def test_the_room_stage_configuration_is_a_guaranteed_overlay_and_dans_authoriza
     rows, interface = program(2)
     interface["seed"]["stage_configuration"] = {"handle": "[ap:STAGE1]"}
     rows[0] = root(interface)
-    filler = [node(200 + n, f"WK{n:04d}", f"Working note {n}", "w" * 30_000) for n in range(20)]
-    rows += [node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
+    filler = [node(200 + n, f"WK{n:04d}", f"Working note {n}", "w" * 40_000) for n in range(20)]
+    rows += [node(49, "STATE1", "⚙️ ConductorState", "```yaml\nconductor_state:\n  stage_configuration: '[ap:STAGE1]'\n```\n"),
+             node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
              node(51, "AUTH01", "✅ Authorization · Dan approves the program", "Go."),
              node(52, "AUTH02", "🔏 AUTHORIZATION — the second wave", "Go again."), *filler]
     packet = S.select_sources(rows, interface, card=CARD, policy_data=STAGE_POLICY)
@@ -1379,7 +1059,8 @@ def toc_program():
     rows, interface = program(3)
     interface["seed"]["stage_configuration"] = {"handle": "[ap:STAGE1]"}
     rows[0] = root(interface)
-    rows += [node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
+    rows += [node(49, "STATE1", "⚙️ ConductorState", "```yaml\nconductor_state:\n  stage_configuration: '[ap:STAGE1]'\n```\n"),
+             node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
              node(60, "DEC001", "⚖️ DECISION · " + "a long reason " * 20, "We chose [ap:OUT002].",
                   tags=["prog-decision"], created=NOW - 9500),
              *(node(300 + n, f"HU{n:04d}", f"🗣️ For the human · {n}", "h" * 200, parent=101, tags=["prog-human"])
@@ -1484,6 +1165,7 @@ def test_packet_toc_walk_back_never_folds_or_collapses_the_current_overlays_even
     interface["seed"]["stage_configuration"] = {"handle": "[ap:STAGE1]"}
     rows[0] = root(interface)
     rows += [node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
+             node(51, "STATE1", "⚙️ ConductorState · test", "```yaml\nconductor_state:\n  stage_configuration: '[ap:STAGE1]'\n```\n"),
              node(30, "WAVE01", "Wave 1 · the live scope", "The scope now.", tags=["prog-scope"]),
              node(31, "LEDG01", "📒 Ledger · what is owed", "Owed: the soak.", tags=["prog-ledger"])]
     packet = S.select_sources(rows, interface, card=CARD, policy_data=STAGE_POLICY)
@@ -1581,7 +1263,7 @@ def test_earlier_records_accepts_typed_program_interface_list_without_title_word
            {**node(961, "OLD009", "⚖️ DECISION · typed earlier", "Kept.", parent=960, tags=["prog-decision"]), "_nexus_archive": True}]
     result, _ = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old]), earlier_records=True)
     assert result["earlierRecords"] == []
-    assert uid(961) not in result["cut"]["nodes"]
+    assert uid(961) not in {item["id"] for item in result["inventory"]}
 
 
 def test_u06_l5_story_native_messages_and_recent_messages_for_agy(monkeypatch):
@@ -1684,9 +1366,7 @@ def _seed_conductor(store, sid, *, prog_id="[ap:PROG01]", seat_number=1, holds_s
 
 
 def test_room_briefs_never_promote_steer_prose_ignition_or_ref_mentions_and_never_sweep_messages():
-    """WO-R1 + WO-R2 (D-902 rev 1 Option A): steer bodies mentioning #prog-brief handles ('superseding [ap:OLD]' /
-    'compare [ap:OLD]'), ignition Brief: clauses, --about refs, and stale programs.brief are NEVER promoted into
-    current_briefs or orientation; Room.messages is never swept; Room-backed tenures report Briefs: not known."""
+    """Message mentions never become invocation Briefs; the actual program Brief is labelled separately."""
     import oc_launch
 
     store, real_room = _memory_room()
@@ -1735,8 +1415,10 @@ def test_room_briefs_never_promote_steer_prose_ignition_or_ref_mentions_and_neve
         assert result["registry"][-1]["briefs_source"] == "room"
         assert result["registry"][-1]["briefs"] == []
         assert result["registry"][-1]["briefs_known"] is False
-        assert not [item for item in result["items"] if item["section"] == "orientation" and item["class"] == "brief"]
-        for forbidden in ("Old superseded brief body.", "Primary brief body.", "Stale program brief body.",
+        briefs = [item for item in result["items"] if item["section"] == "orientation" and item["class"] == "brief"]
+        assert len(briefs) == 1 and briefs[0]["text"] == "Stale program brief body."
+        assert "recorded program Brief" in result["orientation"]
+        for forbidden in ("Old superseded brief body.", "Primary brief body.",
                           "External ignition body.", "External ref body."):
             assert forbidden not in result["orientation"]
         assert "Conductor -322 · cc-322 · report: none · Briefs: not known" in result["text"]
@@ -1784,7 +1466,8 @@ def test_room_briefs_multi_tenure_handoff_reports_not_known_honestly_without_pro
         assert [entry["number"] for entry in result["registry"]] == [1, 2]
         assert result["registry"][0]["briefs"] == [] and result["registry"][0]["briefs_known"] is False
         assert result["registry"][1]["briefs"] == [] and result["registry"][1]["briefs_known"] is False
-        assert "Superseded wave 1 brief." not in result["orientation"]
+        assert "Superseded wave 1 brief." in result["orientation"]
+        assert "recorded program Brief" in result["orientation"]
         assert "Active wave 2 brief." not in result["orientation"]
         assert "Conductor -001 · cc-001 · report: none · Briefs: not known" in result["text"]
         assert "Conductor -002 · cc-002 · report: none · Briefs: not known" in result["text"]
@@ -1828,8 +1511,8 @@ def test_room_backfilled_state_preserves_separate_session_facts(tmp_path, stoppe
         assert answer["data"]["stopped_at"] == stopped_at
         assert answer["data"]["stop_kind"] == stop_kind
         assert answer["data"]["close_requested_at"] == close_requested_at
-        # No current holder or report supplies this row: exercise the historical backfill.
-        assert S._all_room_tenures("[ap:PROG01]", room=room) == []
+        # The single shared tenure owner supplies historical holders without an HTML report.
+        assert len(S._all_room_tenures("[ap:PROG01]", room=room)) == 1
         result = asyncio.run(S.gather_program(
             "[ap:PROG01]", wf=FakeWF([root({"sessions": []})]), room=room,
             current={"text": "", "messages": [], "errors": []},
@@ -1870,7 +1553,7 @@ def test_room_briefs_honest_not_known_on_full_program_and_quiet_on_quick_program
         assert "Current Briefs: not known" in result["orientation"]
         assert any("Current Briefs: not known" in q for q in result["qualifications"])
         assert "Never sent to holder." not in result["orientation"]
-        assert "STALE9" not in result["text"]
+        assert any(item["handle"] == "[ap:STALE9]" for item in result["coverage"]["missing"])
     finally:
         store.close()
 

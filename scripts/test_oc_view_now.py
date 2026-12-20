@@ -78,7 +78,7 @@ def test_stage_option_help_describes_agent_requests_not_fixed_overrides():
 
     source = inspect.getsource(oc_view.main)
     assert 'help="request answering agent (live stage choice)"' in source
-    assert 'help="request gatherer agent (live stage choice)"' in source
+    assert "--research-agent" not in source
 
 
 def test_verbose_card_progress_is_printed_after_purpose():

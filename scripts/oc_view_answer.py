@@ -26,8 +26,6 @@ LAUNCHER, DEFAULT_ROW = "oc_view.answer", "MGR_TOOL.boom"
 CLAUSES = ("[ap:SIICV9]", "[ap:70F9IK]", "[ap:FUQ5BQ]")
 CLAUSES_LINE = "You only read: their rules about changing code, beacons and dispatch fields do not apply to you."
 NO_NEW_ANSWER = "No new answer: "
-GATHERED_HEAD = "## Gathered for this question"
-CURRENT_HEAD = "## Newest current Conductor / primary-worker material"
 DAN_ON_ASKING = (
     '"whatever the worker is in the program that actually has in its context the actual using of the '
     'tools, the actual reading of the material ... they have developed a *semantic universe* that is '
@@ -69,19 +67,6 @@ def answer_agent_choice(requested=None, *, program: str | None = None, room: Any
     """Resolve the answering agent through oc_seat_posture.choose_seat(..., program=P)."""
     pick = research.choose_boom_seat("answerer", program=program, agent=requested, room=room)
     return pick.agent or DEFAULT_ANSWER_AGENT
-
-
-def answer_launch(agent: str) -> dict:
-    """{agent, model, effort, backend} from agent metadata."""
-    pins = research.research_launch(agent)
-    model, effort = pins["model"].partition("#")[0], pins["variant"]
-    backend = seat.seat_backend(agent, None)
-    return {
-        "agent": agent,
-        "model": model.split("/", 1)[1] if backend == "claude" and "/" in model else model,
-        "effort": effort,
-        "backend": backend,
-    }
 
 
 # @beacon[
@@ -182,7 +167,7 @@ def run_asker(run: dict) -> dict | None:
 
 
 def waiting_paragraph(run: dict) -> str:
-    """K2's paragraph for the gatherer's and the answering agent's briefs: who asked and is waiting within reach
+    """The answering brief's recorded asker and waiting requester, never asked or paused:
     (waiting_seats), never to be asked or paused, and asking every other agent still open. A question the program's
     prompt author asked (and Dan did not join) adds what that author is and does with the answer; a question any
     other agent asked (run["asker"], oc_view_cache.agent_asker: not Dan's Manager, a fork or a terminal) says which
@@ -217,7 +202,7 @@ def waiting_paragraph(run: dict) -> str:
 
 def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) -> str:
     """Appendix C.2 of the specification: a boom agent's request that the Conductor pause a running agent, ask it and
-    resume it, in its own foreground; `role` is "gatherer" or "answering agent". ‹id›, its row and title, why it is
+    resume it, in its own foreground. ‹id›, its row and title, why it is
     best placed and the question are the asking agent's to fill in. `waiting` (the session ids waiting_seats names)
     adds one line telling the Conductor to decline a pause of any of them, a second guard beside the brief's own."""
     program = _quoted(target)
@@ -245,83 +230,16 @@ def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) ->
         "> The question: ‹…›"])
 
 
-def _delta_parts(run: dict, title: str, target: str, prompt: str) -> dict:
-    """A delta's four paragraphs of the answering brief (E2's tested brief [ap:10RGBW], [ap:NO3P6I] §1.8): the opening
-    "as an update", the material and its two files, the Work lead (with E2's added line: run again what a change
-    touches) and the merge paragraph, plus its line on the Q&As already asked. `run["delta"]` is
-    oc_view_run._delta_generation's record."""
-    from oc_view_cache import utc_minute
-    from oc_view_summary import THREAD_HEAD, _asked
-    delta = run["delta"]
-    same, changed = bool(delta.get("sameWords")), delta.get("changed") is not False
-    what = ("the boom answered these same words before" if same else
-            "the boom answered a question this one nearly repeats before, and that answer is your starting point")
-    what += (", and the program's records have changed since" if changed else
-             "; nothing in the program's records has changed since")
-    opening = (f"You are a QUICK WORKER answering one question about one program for the boom, with tools, **as an "
-               f"update**: {what}. Program: {title} ({target}). Run {run.get('runId')}; the earlier answer: run "
-               f"{delta.get('baseRun')}. This is a question, not a task: research, then write the answer file.")
-    held = ["the earlier answer whole and verbatim", "the table of contents of what changed since it"]
-    if delta.get("inline"):
-        held.append("the changes themselves, whole (they are small)")
-    if THREAD_HEAD.splitlines()[0] in prompt:
-        held.append("the earlier questions whose answers this one needs, whole")
-    gathered, at = delta.get("gatheredAt"), delta.get("baseAt")
-    since = (time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(float(gathered))) if isinstance(gathered, (int, float))
-             else "the earlier answer's time")
-    material = (
-        "**Your material is already in this message**, below `# The material`: " + ", ".join(held) + "; and Dan's "
-        "question, last. Two files hold the rest" + ("; the first is also inline" if delta.get("inline") else
-                                                     "; they are not in this message") + ":\n"
-        f"- **What changed since the earlier answer:** `{delta.get('changesPath')}` ({delta.get('changesCharacters', 0):,} "
-        f"characters, about {delta.get('changesTokens', 0):,} tokens by the boom's estimate): every program record new "
-        "or revised since the earlier answer's cut, whole, in history order, each under its `### C‹nnnn› · class · "
-        "handle · title` heading; the table of contents lists them with their lines and sizes. The boom's own change "
-        "finder compares each record's name and text with the cut, so a record only moved is not in it. The file opens "
-        "with the orientation (the card, and the SkyView, the current Briefs or a quick assignment where they changed).\n"
-        f"- **The whole program as it stands now:** `{delta.get('packetPath')}` ({delta.get('packetCharacters', 0):,} "
-        "characters), the packet a full build would read, for anything the earlier answer did not cover.\n"
-        "Search either file with `rg -n` before reaching for Workflowy, and read a block whole once it bears on the "
-        "question.\n"
-        f"- **When:** the earlier answer's records were gathered at about {utc_minute(gathered)} ({_asked(gathered)}) "
-        f"and the answer was written at {utc_minute(at)} ({_asked(at)}). **Code is not in the records:** what the "
-        "earlier answer says about code it read then; in the repository it names, `git log --since=" + since
-        + " -- ‹paths›` and `git diff ‹commit› main -- ‹path›` show what changed since.")
-    work = ("**Work.** Start from the earlier answer and the table of contents. Read whole the changed records that bear "
-            "on the question (`rg -n` the changes file for its terms, then open each block that hits at its heading); a "
-            "change that does not bear on the question needs no reading. For each thing the earlier answer says, ask "
-            "whether a change touches it: the code it quoted, the state it reported (running, uncommitted, not on "
-            "`main`), the decisions it left to Dan. Where the earlier answer ran or tested something and a change "
-            "touches it, run it again on today's code. Look something up only when the answer turns on it: a record the "
-            "material cites, a term it does not define, what the code does now, what a session said. Stop when the next "
-            "lookup would not change the answer.")
-    asked = ("The Q&As in the changes file and those the earlier answer cites were already asked: never re-ask those.")
-    merge = ("**Bring the answer up to date: merge, never append.** Write one answer to the question as things stand "
-             "now: the earlier answer brought up to date" + ("" if same else " and turned to this question's aim")
-             + ", not the earlier answer followed by an update. Keep what still holds, where it is; correct what "
-             "changed, where it is said; remove what is no longer true; add what is new where it belongs; and when the "
-             "change is large enough that the old shape no longer fits, reshape it. Where a change contradicts the "
-             "earlier answer, the change wins: the earlier answer is a model-written account, not evidence. Label any "
-             "claim of the earlier answer you carry over without re-checking when its source may have changed. Keep "
-             "the update about the earlier answer's size; the history goes in a sentence where the current state is "
-             f"what the question needs. End with `## What changed since the earlier answer ({_asked(at)})`: one line "
-             "for each thing this update changed, with the record or commit that changed it.")
-    return {"opening": opening, "material": material, "work": work, "asked": asked, "merge": merge}
-
-
 # @beacon[
 #   id=oc-view-answer@prepare_answer,
 #   slice_labels=opc-boom,opc-addressing,
 #   kind=ast,
-#   comment=Prepare the answering brief clauses and material with the question last, resolving scripts/oc.sh canonically via published_source.stable_entry. Dan receives answer.md, not chat; unchecked.md marks important unchecked work and is shown verbatim. Preserve the writer's rules asking and read-only scope, and the delta's merge-never-append brief. Each fallback has its own output directory.,
+#   comment=Prepare one read-only answering brief with the whole packet and exact TOC paths, source gaps and saved-history locators, the original question last and canonical launcher commands; answer.md is the deliverable and optional unchecked.md is shown verbatim.,
 # ]
 def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
-    """→ {"brief", "attachment", "paths"}. `prompt` is build_prompt's output for this build (the question last), or
-    a delta's material (oc_view_summary.delta_prompt) when `run["delta"]` names one; `clauses` the [(handle, text)]
-    read_clauses returns. The brief is the socket's note and the head of the first message; the attachment adds the
-    clauses and the material. Both are written to the run's scratch."""
+    """Prepare one read-only investigation brief, whole-packet locators and its exact attachment."""
     from oc_view_cache import opus_tokens
-    from oc_view_summary import FOCUS_SYSTEM, SYSTEM, THREAD_HEAD
+    from oc_view_summary import FOCUS_SYSTEM, SYSTEM
     from published_source import stable_entry
     scratch = Path(str(run.get("answerScratch") or run["scratch"]))
     if not scratch.is_absolute():
@@ -331,42 +249,26 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     target = str(run.get("target") or run.get("program"))
     title = str(run.get("title") or target)
     launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
-    gathered = run.get("route") == "gathered"
     exclusions = tuple(run.get("exclusions") or ())
     ask_flags = "--wait --max 540"
 
-    held = [("a selection the gatherer made for this question" if gathered else
-             "the program's whole deterministic packet") + f" (about {opus_tokens(prompt):,} tokens)",
-            "the orientation frame (the card whole, its Result and Owed a dated snapshot; the SkyView and the current "
-            "Briefs; then the references block: every Anchor Point, Dock, slice group, parcel and file path the "
-            "program's StageConfiguration or `policy:` block names, and each DECISION that brings in a reference the "
-            "packet neither carries nor names; then the other-sources index: the program's sessions)"]
-    if GATHERED_HEAD in prompt:
-        held.append(f"what the gatherer brought from outside the packet, under `{GATHERED_HEAD}` (its excerpts, its "
-                    "labelled summaries, and the answers it got from the program's agents)")
-    if CURRENT_HEAD in prompt:
-        held.append("the newest Conductor messages in whole rounds")
-    if THREAD_HEAD.splitlines()[0] in prompt:
-        held.append("the earlier questions whose answers this one needs, whole")
-    material = ("**Your material is already in this message**, below `# The material`: " + "; ".join(held)
-                + "; and Dan's question, last. You hold it: do not re-read it, and you need not read your socket, "
-                "which holds this brief.")
-    if gathered and run.get("packetPath"):
-        material += (f" The whole packet is at {run['packetPath']}; search it with `rg -n` before reaching for "
-                     "Workflowy.")
+    material = (
+        "**Your starting material is in this message**, below `# The material`: the complete orientation frame, "
+        "references and sessions index, source qualifications, packet table of contents, saved Q&A locators and "
+        f"the original question last (about {opus_tokens(prompt):,} tokens). The whole deterministic packet is at "
+        f"{run.get('packetPath')}; its exact full table of contents is at {run.get('packetTocPath')}. "
+        "Use the TOC and search the packet with your tools; the size preference does not truncate that file. "
+        "Read relevant saved answers yourself with the supplied --asked and --answer routes. No earlier answer "
+        "has been selected or attached for you. You need not reread your socket, which holds this brief."
+    )
     waiting = waiting_paragraph(run)
     opening = (f"You are a QUICK WORKER answering one question about one program for the boom, with tools. Program: "
                f"{title} ({target}). Run {run.get('runId')}. This is a question, not a task: research, then write the "
                "answer file.")
-    work = ("**Work.** Start from what you hold and what the gatherer found. Look something up only when the answer "
+    work = ("**Work.** Start from the frame and packet TOC. Choose the records and earlier answers that bear on "
+            "the question yourself. Look something up only when the answer "
             "turns on it: a record the material cites, a term it does not define, what the code does now, what a "
             "session said. Stop when the next lookup would not change the answer.")
-    asked, merge = "The gatherer's Q&As are in your material: never re-ask those.", None
-    if isinstance(run.get("delta"), dict):
-        # A question's delta: E2's four tested paragraphs ([ap:10RGBW]); everything else in the brief is the same.
-        parts = _delta_parts(run, title, target, prompt)
-        opening, material, work, asked, merge = (parts[name] for name in ("opening", "material", "work", "asked",
-                                                                           "merge"))
     brief = "\n\n".join([
         opening,
         material,
@@ -378,7 +280,7 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         f"did; `bash {launcher} view {_quoted(target)} -v --no-summary`.\n"
         f"- **Ask.** Dan, on asking the program's agents: {DAN_ON_ASKING} Ask the Conductor first, or the agent the "
         "sessions index shows did the work when it clearly knows better, and ask again when that helps: one specific "
-        f"question per ask, with handles. {asked} An idle agent: "
+        "question per ask, with handles. An idle agent: "
         "the command below, in the foreground; on exit 2 run its `--wait-on` line again, never resending. A running "
         "agent: ask the Conductor to relay, with the request at the end of this brief. A trimmed agent: read its "
         "history. Label every answer as that agent's word, and check what can be checked.\n"
@@ -388,7 +290,6 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         "have. Save a usable answer early and update it as you go.\n\n"
         f"How to ask, the question in a quoted heredoc:\n```\nbash {launcher} ask ‹id or {_quoted(target)}› "
         f"{ask_flags} <<'EOF'\n‹the question›\nEOF\n```",
-        *([merge] if merge else []),
         "**Never** write in Workflowy (no `## Result`: the boom records your answer, and `ask` writes its own Q&A); "
         "change code, records or the program; steer or rule; start helpers; run `oc.sh view` with a summary (`-v` "
         "without `--no-summary`, `--hint`, `--tools`, `--refresh`); refresh a map or cache; restart anything; open a "
@@ -418,7 +319,7 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     paths = {"brief": research._write(scratch / "answer-brief.md", brief),
               "attachment": research._write(scratch / "answer-first-message.md", attachment),
               "log": str(scratch / "answerer.log"), "answer": str(answer_path), "unchecked": str(unchecked_path)}
-    if gathered and run.get("packetPath"):
+    if run.get("packetPath"):
         paths["packet"] = str(run["packetPath"])
     return {"brief": brief, "attachment": attachment, "paths": paths}
 
@@ -823,25 +724,39 @@ def seat_provenance(sid: str, model: str | None = None, *, room: Any = None) -> 
 
 def _minutes(seconds) -> str:
     if not isinstance(seconds, (int, float)):
-        return "? min"
+        return "not known"
     return f"{round(seconds)} s" if seconds < 60 else f"{round(seconds / 60)} min"
 
 
 def _count(value: int) -> str:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return "not known"
     return f"{value / 1e6:.1f}M" if value >= 1_000_000 else f"{round(value / 1000)}K" if value >= 1000 else str(value)
 
 
+# @beacon[
+#   id=oc-view-answer@answerer_line,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Display actual answerer backend/model/effort and usage without requested-as-actual substitution; an agent-only backend lookup is explicitly declared, unknown values stay not known and no nudge/retry story remains.,
+# ]
 def answerer_line(answerer) -> str:
     """The tool answer's provenance header: `🧰 Answer · … · context in use: 155K input tokens (largest single call;
     15.5% of a 1.0M window) · total input: 1.3M tokens summed over all 9 model calls · 17K out`."""
     info = answerer if isinstance(answerer, dict) else {}
     model, effort, agent = info.get("model"), info.get("effort"), info.get("agent")
-    pinned = f"{model}:{effort}" if model and effort else str(model or agent or "?")
-    backend = info.get("backend") or (seat.seat_backend(agent, None) if agent else None)
-    where = {"claude": "on Max", "antigravity": "on Antigravity"}.get(backend, "on OpenCode")
+    pinned = f"{model}:{effort}" if model and effort else str(model or "model not known")
+    backend = info.get("backend")
+    where = {"claude": "on Max", "antigravity": "on Antigravity", "opencode": "on OpenCode"}.get(
+        backend, "backend not known",
+    )
+    if backend is None and agent:
+        from oc_backend import backend_for
+        where += f" (declared backend: {backend_for(agent)})"
     usage = info.get("usage") or {}
-    read = sum(usage.get(key) or 0 for key in ("input", "cacheRead", "cacheWrite"))
-    calls, asks = info.get("toolCalls") or 0, info.get("asks") or 0
+    inputs = [usage.get(key) for key in ("input", "cacheRead", "cacheWrite")]
+    read = sum(inputs) if all(isinstance(value, (int, float)) for value in inputs) else None
+    calls, asks = info.get("toolCalls"), info.get("asks")
     model_calls = info.get("modelCalls")
     span = ("1 model call" if model_calls == 1 else
             f"all {model_calls} model calls" if model_calls is not None else "all model calls")
@@ -851,9 +766,9 @@ def answerer_line(answerer) -> str:
         share = f"; {peak / window:.1%} of a {_count(window)} window" if window else ""
         context = f"{_count(peak)} input tokens (largest single call{share})"
     line = (f"🧰 Answer · {pinned}{f' ({agent})' if agent and agent != pinned else ''} {where} · "
-            f"{calls} tool call{'' if calls == 1 else 's'} · {asks} ask{'' if asks == 1 else 's'} · "
+             f"{_count(calls)} tool call{'' if calls == 1 else 's'} · {_count(asks)} ask{'' if asks == 1 else 's'} · "
             f"{_minutes(info.get('seconds'))} · context in use: {context} · "
-             f"total input: {_count(read)} tokens summed over {span} · {_count(usage.get('output') or 0)} out")
+              f"total input: {_count(read)} tokens summed over {span} · {_count(usage.get('output'))} out")
     if info.get("usageUnavailable"):
         reason = info["usageUnavailable"]
         detail = "native usage unavailable" if reason == "unavailable" else f"native usage unavailable: {reason}"
@@ -863,16 +778,6 @@ def answerer_line(answerer) -> str:
             f"🧰 Answer · {pinned}{f' ({agent})' if agent and agent != pinned else ''} {where} · "
             f"{when} · {detail}"
         )
-    if info.get("completionTurn"):
-        line += " · written after one nudge for a missing or unusable answer file"
-    if info.get("fallback"):
-        previous = info["seats"][0]
-        end = previous.get("end") or {}
-        line += f" · after {previous['agent']} ended {end.get('phase') or 'unknown'}"
-        if end.get("category"):
-            line += f" ({end['category']})"
-        if previous.get("reasons"):
-            line += ": " + "; ".join(previous["reasons"])
     if (info.get("end") or {}).get("phase") in ("attention", "gone"):
         line += f" · incomplete ({info['end'].get('category') or info['end']['phase']})"
         if info.get("reasons"):
@@ -906,13 +811,11 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
                 answerSocket=row["socket"],
                 answerPath=row["deliverable"],
                 uncheckedPath=row.get("unchecked"),
-                answerCompletionSocket=row.get("nudgeSocket"),
             )
             facts.update(
                 agent=row["agent"],
                 sessionId=row["session"],
                 socket=row["socket"],
-                completionTurn=row["nudged"],
                 end=row["end"],
                 reasons=row["reasons"],
                 seats=rows,
@@ -939,13 +842,13 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
             row["inputs"] = prepared["paths"]
             row["socket"] = await research._capture_socket(
                 wf,
-                parent or run.get("gathererParent") or run.get("result"),
+                parent or run.get("answerParent") or run.get("result"),
                 "🧰 Boom answer · " + title,
                 prepared["brief"],
             )
 
-        def start(row, allocated):
-            model_id = str(row["model"]).partition("#")[0]
+        def start(row):
+            model_id = row["model"]
             window = model_window(model_id, catalog_path=catalog_path)
             ceiling = (run.get("tools") or {}).get("ceiling") or tool_numbers(None)["ceiling"]
             target = seat_target(window, ceiling)
@@ -954,15 +857,12 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
                 socket=row["socket"],
                 title="Boom answer · " + title,
                 log_path=log,
-                allocated=allocated,
                 launcher=LAUNCHER,
                 default_row=DEFAULT_ROW,
                 target=target,
-                socket_result=False,
-                kind="boom",
-                program=(None if run.get("programless") else run.get("program")),
                 exclusions=run.get("exclusions") or (),
                 producer_key=row["attemptKey"],
+                attested_job_start=True,
                 attachment=Path(row["inputs"]["attachment"]).read_text(encoding="utf-8"),
             )
 
@@ -988,16 +888,16 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
         sid, socket = row["session"], row["socket"]
         session_row = await asyncio.to_thread(_read_session_row, sid, room=room)
         engine = str(session_row.get("engine") or "not recorded").strip().lower()
-        model_raw = str(session_row.get("model") or row["model"]).partition("#")[0]
+        model_raw = session_row.get("model")
         launch = {
             "agent": row["agent"],
-            "model": model_raw.split("/", 1)[-1] if engine == "claude" and "/" in model_raw else model_raw,
-            "effort": session_row.get("variant") or row["variant"],
+            "model": model_raw.split("/", 1)[-1] if model_raw and engine == "claude" and "/" in model_raw else model_raw,
+            "effort": session_row.get("effort"),
             "backend": engine,
         }
         account = session_row.get("login")
         native_window = session_row.get("context_window")
-        declared_window = model_window(model_raw, catalog_path=catalog_path)
+        declared_window = model_window(model_raw, catalog_path=catalog_path) if model_raw else None
 
         try:
             messages = await asyncio.to_thread(read_conversation, sid, room=room, session=session_row)
@@ -1034,8 +934,9 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
             messages=message_count,
             seconds=seconds_val,
             seats=run["seats"]["answerer"],
-            fallback=row["rung"] > 0,
             requested=run["seats"]["answerer"][0]["agent"],
+            requestedModel=row["model"],
+            requestedEffort=row["variant"],
         )
         partial = (
             "unchecked"

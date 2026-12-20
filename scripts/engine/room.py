@@ -1079,66 +1079,9 @@ def _resolve_boom_program_inner(reader: Any, handle: str) -> tuple[dict[str, Any
     return None, ("not_found", f"no boom program matches {handle!r}")
 
 
-def _boom_answer_program(reader: Any, program: str) -> str:
-    norm = str(program).strip().lower()
-    rows = reader.read("SELECT program_uuid FROM prog_boom_aliases WHERE alias_norm = ?", (norm,))
-    if not rows:
-        rows = reader.read(
-            "SELECT program_uuid FROM prog_boom_programs WHERE program_uuid = ? OR lower(program) = ?",
-            (norm, norm),
-        )
-    compact = norm.replace("-", "")
-    if not rows and 8 <= len(compact) <= 32 and all(ch in "0123456789abcdef" for ch in compact):
-        rows = reader.read(
-            "SELECT program_uuid FROM prog_boom_programs WHERE replace(program_uuid, '-', '') LIKE ?",
-            (compact + "%",),
-        )
-    ids = {row["program_uuid"] for row in rows}
-    if len(ids) > 1:
-        raise BoomAnswerError("ambiguous_boom_answer_key", f"More than one Boom program matches {program!r}.")
-    if not ids:
-        raise BoomAnswerError("boom_answer_not_found", f"No registered Boom program matches {program!r}.")
-    return ids.pop()
-
-
-def _boom_read_run(reader: Any, run_id: str) -> dict[str, Any] | None:
-    rows = reader.read("SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
-    return dict(rows[0]) if rows else None
-
-
 def _boom_read_account_meta(reader: Any, program: str | None, key: str) -> dict[str, Any]:
-    """Inlined indexed Boom answer-metadata lookup with zero migration/table_exists probes."""
-    programs = (
-        [_boom_answer_program(reader, program)]
-        if program is not None
-        else [row["program_uuid"] for row in reader.read("SELECT program_uuid FROM prog_boom_programs")]
-    )
-    matches: dict[tuple[str, str], dict[str, Any]] = {}
-    for puuid in programs:
-        rows = reader.read(
-            "SELECT * FROM prog_boom_accounts INDEXED BY prog_boom_accounts_record_id "
-            "WHERE program_uuid = ? AND record_id = ? UNION "
-            "SELECT * FROM prog_boom_accounts INDEXED BY prog_boom_accounts_published_run "
-            "WHERE program_uuid = ? AND published_run_id = ?",
-            (puuid, key, puuid, key),
-        )
-        for row in rows:
-            account = dict(row)
-            matches[(puuid, account["account_key"])] = account
-    if len(matches) > 1:
-        raise BoomAnswerError("ambiguous_boom_answer_key", f"More than one Boom account matches {key!r}.")
-    if matches:
-        account = next(iter(matches.values()))
-        run = _boom_read_run(reader, account["published_run_id"]) if account["published_run_id"] else None
-        return Boom._answer_meta(account, run, key)
-    run = _boom_read_run(reader, key)
-    if run is not None and run["program_uuid"] in programs:
-        rows = reader.read(
-            "SELECT * FROM prog_boom_accounts WHERE program_uuid = ? AND account_key = ?",
-            (run["program_uuid"], run["account_key"]),
-        )
-        return Boom._answer_meta(dict(rows[0]) if rows else None, run, key)
-    raise BoomAnswerError("boom_answer_not_found", f"No stored Boom answer matches {key!r}.")
+    """Use the exact metadata owner in this Room snapshot, before content verification."""
+    return Boom.read_account_meta(reader, program, key)
 
 
 def _project_boom_run(
@@ -1183,19 +1126,11 @@ def _project_boom_run(
         "config_effort": row["config_effort"],
         "config_policy": row["config_policy"],
         "refresh": bool(row["refresh"]),
-        "full_owed": bool(row["full_owed"]),
         "owner_pid": row["owner_pid"],
         "owner_start": row["owner_start"],
         "owner_boot_id": row["owner_boot_id"],
         "owner_process": owner_process,
         "waiter_process_counts": waiter_process_counts,
-        "gatherer_session": row["gatherer_session"],
-        "gatherer_socket": row["gatherer_socket"],
-        "gatherer_state": row["gatherer_state"],
-        "gatherer_completed_at": row["gatherer_completed_at"],
-        "manifest_path": row["manifest_path"],
-        "manifest_sha256": row["manifest_sha256"],
-        "manifest_bytes": row["manifest_bytes"],
         "writer_kind": row["writer_kind"],
         "writer_model": row["writer_model"],
         "writer_effort": row["writer_effort"],
@@ -5281,11 +5216,16 @@ class Room:
     #   id=engine-room@Room.boom,
     #   slice_labels=opc-room-api,opc-boom,
     #   kind=ast,
-    #   comment=Read one program's Boom standing metadata, latest run (three-value owner_process and waiter_process_counts, no no_chinese), retry eligibility, and optional recent runs or off-snapshot verified standing body directly from prog_boom_* tables without migration probes or permanent question filesystem reads.,
+    #   comment=Read unchanged standing defaults or one exact keyed Boom account and its own retry/publication facts; project real run/process facts and verify requested content off-snapshot through the single Boom verifier.,
     # ]
     @_query
-    def boom(self, handle: str, *, include_runs: bool = False, body: bool = False) -> dict[str, Any]:
-        """One program's Boom standing state; optional standing body verification runs off-snapshot."""
+    def boom(
+        self, handle: str, *, include_runs: bool = False, body: bool = False,
+        account_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Standing defaults or one actual account; optional content verification runs off-snapshot."""
+        if account_key is not None:
+            account_key = _non_empty_str(account_key, "account_key")
         now = float(self.clock())
         with self.store.read_snapshot() as snapshot:
             resolved, error = _resolve_boom_program_inner(snapshot, handle)
@@ -5293,14 +5233,16 @@ class Room:
                 return self._answer(error=error)
             program_uuid = resolved["program_uuid"]
             programs = snapshot.read("SELECT * FROM prog_boom_programs WHERE program_uuid = ?", (program_uuid,))
-            standing_rows = snapshot.read(
-                "SELECT * FROM prog_boom_accounts WHERE program_uuid = ? AND is_standing = 1",
-                (program_uuid,),
+            account_where = "is_standing = 1" if account_key is None else "account_key = ?"
+            account_args = (program_uuid,) if account_key is None else (program_uuid, account_key)
+            account_rows = snapshot.read(
+                "SELECT * FROM prog_boom_accounts WHERE program_uuid = ? AND " + account_where,
+                account_args,
             )
             latest_rows = snapshot.read(
-                "SELECT * FROM prog_boom_runs WHERE program_uuid = ? AND is_standing = 1 "
-                "ORDER BY started_at DESC, run_id DESC LIMIT 1",
-                (program_uuid,),
+                "SELECT * FROM prog_boom_runs WHERE program_uuid = ? AND " + account_where
+                + " ORDER BY started_at DESC, run_id DESC LIMIT 1",
+                account_args,
             )
             latest = latest_rows[0] if latest_rows else None
             latest_waiters = (
@@ -5311,8 +5253,9 @@ class Room:
             recent = (
                 snapshot.read(
                     "SELECT * FROM prog_boom_runs WHERE program_uuid = ? "
-                    "ORDER BY started_at DESC, run_id DESC LIMIT 20",
-                    (program_uuid,),
+                    + ("AND account_key = ? " if account_key is not None else "")
+                    + "ORDER BY started_at DESC, run_id DESC LIMIT 20",
+                    account_args,
                 )
                 if include_runs
                 else []
@@ -5326,19 +5269,22 @@ class Room:
                 ):
                     waiters_by_run.setdefault(waiter["run_id"], []).append(waiter)
             answer_meta = None
-            if body and standing_rows and standing_rows[0]["published_run_id"]:
-                answer_meta = _boom_read_account_meta(snapshot, program_uuid, standing_rows[0]["published_run_id"])
-        standing = standing_rows[0] if standing_rows else None
+            if body and account_rows and account_rows[0]["published_run_id"]:
+                answer_meta = _boom_read_account_meta(snapshot, program_uuid, account_rows[0]["published_run_id"])
+        account = account_rows[0] if account_rows else None
         body_text = None
+        answer = None
         if answer_meta is not None:
-            body_text = Boom.verify_and_load_answer(answer_meta)["body"]
+            answer = Boom.verify_and_load_answer(answer_meta)
+            if answer_meta["is_standing"]:
+                body_text = answer["body"]
         data: dict[str, Any] = {
             "program_uuid": program_uuid,
             "program": resolved["program"],
             "aliases": resolved["aliases"],
             "source": resolved["source"],
             "program_record": dict(programs[0]) if programs else None,
-            "account": dict(standing) if standing is not None else None,
+            "account": dict(account) if account is not None else None,
             "latest_run": (
                 _project_boom_run(
                     latest,
@@ -5349,10 +5295,12 @@ class Room:
                 else None
             ),
             "retry_eligibility": _boom_retry_eligibility(
-                standing["retry_eligible_at"] if standing is not None else None,
+                account["retry_eligible_at"] if account is not None else None,
                 now,
-            ),
+            ) if account is not None or account_key is None else None,
         }
+        if account_key is not None and answer is not None:
+            data["answer"] = answer
         if body_text is not None:
             data["body"] = body_text
         if include_runs:
@@ -5572,11 +5520,11 @@ class Room:
     #   id=engine-room@Room.boom_answer,
     #   slice_labels=opc-room-api,opc-boom,
     #   kind=ast,
-    #   comment=Resolve one Boom answer by record_id, published_run_id, or run_id via inlined indexed SQL over prog_boom_* inside one snapshot (zero migration probes), then verify SHA-256 blobs off-snapshot through Boom.verify_and_load_answer; store/table errors map to unknown_coverage.,
+    #   comment=Resolve exact run or record identity in one snapshot, then verify permanent content off-snapshot, including pruned records in the registered inventory; preserve actual errors and unknown managed metadata.,
     # ]
     @_query
     def boom_answer(self, program: str | None, key: str, *, root: Path | None = None) -> dict[str, Any]:
-        """Resolve one Boom answer via inlined indexed SQL, verifying blobs off-snapshot."""
+        """Detach exact answer identity and verify content after releasing the snapshot."""
         with self.store.read_snapshot() as snapshot:
             meta = _boom_read_account_meta(snapshot, program, key)
         verified = Boom.verify_and_load_answer(meta, root=root)

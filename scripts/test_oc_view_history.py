@@ -23,7 +23,7 @@ import oc_view_cache as C
 import oc_view_run as R
 import oc_view_story as T
 import oc_view_summary as S
-from test_oc_view_story import MetadataWF, node, program as story_program, uid
+from test_oc_view_story import node, program as story_program, uid
 
 PROGRAM = "12345678-1234-1234-1234-123456789abc"
 HANDLE = "[ap:PROGRM]"
@@ -77,7 +77,7 @@ def register_program(handle=HANDLE, program_uuid=PROGRAM, *, aliases=None):
 
 
 def slim(cache, run_id, question, answer=ANSWER, *, at=9000, key=None, kind="manager", **extra):
-    record = C.question_record(record=run_id, program=PROGRAM, key=key or C.account_key(PROGRAM, question, tools=True),
+    record = C.question_record(record=run_id, program=PROGRAM, key=key or C.account_key(PROGRAM, question),
                                question=question, answer=answer, asked_at=at - 600, answered_at=at,
                                asker={"kind": kind, "session": "cc-ffcb1f15-c03c-4377", "runtime": "claude"})
     cache.save_question({**record, **extra})
@@ -269,7 +269,7 @@ def test_asked_and_answer_route_without_any_build_and_standalone_is_never_refuse
 
 # ----------------------------------------------------------------------------- 1.3 · kept out of the packet
 
-def test_the_packet_and_the_metadata_probe_leave_answer_nodes_out():
+def test_the_packet_leaves_answer_nodes_out():
     rows, interface = story_program(2)
     before = T.select_sources(rows, interface)
     answer = node(60, "ANS001", "🧾 Answer · 0123abcd · Why did unit 3 change?",
@@ -279,82 +279,3 @@ def test_the_packet_and_the_metadata_probe_leave_answer_nodes_out():
     assert "ANSWER BODY" not in selected["text"] and "UNDER THE ANSWER" not in selected["text"]
     assert {uid(60), uid(61)}.isdisjoint(item["id"] for item in selected["inventory"])
     assert selected["text"] == before["text"]
-    probe = asyncio.run(T.probe_program("[ap:PROG01]", wf=MetadataWF([*rows, answer, under]),
-                                        previous_cut=before["cut"], purpose_sources=before["purposeSources"]))
-    assert probe["changed"] is False and {uid(60), uid(61)}.isdisjoint(item["id"] for item in probe["inventory"])
-
-
-# ----------------------------------------------------------------------------- 1.6 · the older questions
-
-def _claim_active_run(run_id: str, question: str, *, at: float = 10_000.0):
-    witness = R.owner_witness()
-    with Store.open() as store:
-        boom = Boom(store)
-        boom.register_program(PROGRAM, HANDLE, aliases=[HANDLE])
-        boom.enqueue_run(program_uuid=PROGRAM, program=HANDLE, account_key=C.account_key(PROGRAM, question, tools=True),
-                         is_standing=False, run_id=run_id, record_id=run_id, mode="tools", kind="full",
-                         hint=question, config_model="tools", config_effort="tools", config_policy=C.POLICY,
-                         now=at)
-        boom.claim_run(run_id, witness, now=at)
-    return witness
-
-
-def _publish_recent(cache, run_id: str, question: str, *, at: float = 9500.0) -> str:
-    key = C.account_key(PROGRAM, question, tools=True)
-    record = C.question_record(record=run_id, program=PROGRAM, key=key, question=question,
-                               answer=f"ANSWER TO {question}", asked_at=at - 600, answered_at=at,
-                               asker={"kind": "manager", "session": "cc-ffcb1f15-c03c-4377", "runtime": "claude"})
-    cache.save_question(record)
-    body_path, body_sha = cache.write_body_blob(run_id, f"ANSWER TO {question}")
-    witness = R.owner_witness()
-    with Store.open() as store:
-        boom = Boom(store)
-        boom.register_program(PROGRAM, HANDLE, aliases=[HANDLE])
-        boom.enqueue_run(program_uuid=PROGRAM, program=HANDLE, account_key=key, is_standing=False,
-                         run_id=run_id, record_id=run_id, mode="tools", kind="full", hint=question,
-                         config_model="tools", config_effort="tools", config_policy=C.POLICY, now=at - 1)
-        boom.claim_run(run_id, witness, now=at - 1)
-        boom.publish_account(run_id, owner_witness=witness, body_path=str(body_path), body_sha256=body_sha,
-                             published_model="tools", published_effort="tools", published_policy=C.POLICY,
-                             record_id=run_id, now=at)
-    return key
-
-
-def test_older_questions_are_offered_one_line_each_and_one_attached_reaches_the_answering_agent(cache, tmp_path):
-    candidate = _publish_recent(cache, "recent01", "A recent question", at=9500)
-    for n in range(45):  # beyond the cap; their cache entries are long gone
-        slim(cache, f"old{n:05d}", f"Old question {n}?", answer=f"OLD ANSWER {n}", at=1000 + n)
-    slim(cache, "oldagain", "Old question 44?", answer="AN OLDER COPY", at=900)  # one per distinct words
-    slim(cache, "mywords1", QUESTION, at=950)  # never this question's own words
-    run_id = "r" * 32
-    witness = _claim_active_run(run_id, QUESTION)
-    run = {"runId": run_id, "hint": QUESTION, "scratch": str(tmp_path / "scratch"),
-           "thread": {"candidates": [candidate], "related": [], "questions": [], "tools": True, "selected": [],
-                      "selectedBy": "combiner", "bypass": False, "block": None,
-                      "offered": [{"n": 1, "key": candidate, "question": "A recent question", "at": 9500,
-                                   "characters": 10, "path": None}]}}
-    thread = R.offer_thread(cache, run, witness=witness)
-    older = [row for row in thread["offered"] if row.get("older")]
-    assert len(older) == C.OLDER_QUESTIONS == 40
-    assert [row["question"] for row in older] == [f"Old question {n}?" for n in range(5, 45)]  # newest 40, oldest first
-    assert [row["n"] for row in older] == list(range(2, 42)) and older[-1]["recordId"] == "old00044"
-    block = thread["block"]
-    assert block.startswith(S.SAFETY_NET_HEAD) and S.OLDER_HEAD in block and block.count(S.COMBINER_BAR) == 1
-    assert "- `earlier 41` · answered " in block
-    assert f" · record {cache.question_path('old00044')}" in block and "AN OLDER COPY" not in block
-    assert Path(older[-1]["path"]).read_text(encoding="utf-8").rstrip().endswith("OLD ANSWER 44")
-    material = R.tool_material(cache, run | {"thread": thread}, {"orientation": "", "text": ""}, {"earlier": [41]})
-    assert "OLD ANSWER 44" in material["thread"] and material["chosen"] == [older[-1]["key"]]
-    assert material["threadRecord"]["missing"] == []
-
-
-def test_older_questions_reach_the_gatherer_even_when_nothing_newer_is_stored(cache, tmp_path):
-    slim(cache, "old00001", "An old question?", answer="OLD ANSWER", at=1000, kind="prompt_author")
-    w1 = _claim_active_run("s" * 32, "A new question?")
-    run = {"runId": "s" * 32, "hint": "A new question?", "scratch": str(tmp_path / "scratch")}
-    thread = R.offer_thread(cache, run, witness=w1)
-    assert [row["n"] for row in thread["offered"]] == [1] and thread["offered"][0]["promptAuthor"] is True
-    assert thread["block"].startswith(S.OLDER_HEAD + "\n\n" + S.COMBINER_BAR)
-    w2 = _claim_active_run("t" * 32, "An old question?")
-    assert R.offer_thread(cache, {"runId": "t" * 32, "hint": "An old question?", "scratch": str(tmp_path / "s2")},
-                          witness=w2) is None

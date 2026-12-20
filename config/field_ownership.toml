@@ -63,7 +63,7 @@ prefixes = ["login-expiring:", "signin-age:", "login-config-missing:", "login-re
 id = "job:oc-boom"
 kind = "job"
 unit = "oc-boom.service"
-acts = ["own_failure", "notice"]
+acts = ["own_failure", "notice", "scheduled_start", "close"]
 
 [[non_session_actors]]
 id = "job:oc-allocator-loop"

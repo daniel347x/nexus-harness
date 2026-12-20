@@ -307,7 +307,7 @@ def test_wo2_await_boom_runs_real_store_terminal_wake_no_lock_held_and_overflow(
                 res_f = boom.fail_run(
                     r_fail,
                     owner_witness=witness,
-                    failed_stage="gatherer",
+                    failed_stage="writer",
                     error_code="simulated",
                     error_detail="failed cleanly",
                 )

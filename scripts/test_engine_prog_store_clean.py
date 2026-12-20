@@ -536,7 +536,7 @@ def test_no_mail_or_has_table_in_prog_store(tmp_path):
         versions = prog_pkg.ensure(fresh)
         assert versions == {
             "prog.records": 3,
-            "prog.boom": 3,
+            "prog.boom": 4,
             "prog.cards": 2,
             "prog.reports": 1,
         }
