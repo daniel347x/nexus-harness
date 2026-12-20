@@ -22,3 +22,12 @@ def test_memory_guide_separates_claim_renders_from_current_desk_authority():
     assert "Claims topic files and `horizon.md` are one-way renders of `claims.sqlite3`" in text
     assert "Existing Git ruling and `desk-modes.yaml` files remain historical records" in text
     assert "one-way ruling exports" not in guide
+
+
+def test_nexus_data_guide_names_claim_authority_and_retained_git_history():
+    guide = (ROOT / "docs/nexus-data.md").read_text(encoding="utf-8")
+    text = " ".join(guide.split())
+    assert "`MemoryWriter` does not export current Desk rulings or modes" in text
+    assert "`claims.sqlite3` is authoritative" in text
+    assert "`memory/rulings/` and `desk-modes.yaml` remain historical records" in text
+    assert "exported Desk rulings are one-way copies" not in guide

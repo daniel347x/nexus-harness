@@ -87,7 +87,7 @@ A complete, error-free subtree read is required before removing a manifested, un
 
 `phone_links_server.address` composes `/r/‹AP›/` links from the configured HTTPS origin; the report server resolves the artifact folder at the request. `oc-phone-links.service` uses the published source through the canonical launcher. Read `oc.sh source status --json` for publication; a pushed branch alone does not activate a resident service.
 
-`memory.gitwriter.MemoryWriter` stages only memory's exact paths and durable requests under the shared writer lock. Claims and `horizon.md` are authored memory; exported Desk rulings are one-way copies of Room's facts. See [memory](memory.md).
+`MemoryWriter` does not export current Desk rulings or modes; those facts live in Core `engine.sqlite3` and are read through Room. It submits retained claim, horizon, seed and artifact requests under the shared writer lock. `claims.sqlite3` is authoritative; claim topic files and `horizon.md` are one-way renders of its rows. Existing `memory/rulings/` and `desk-modes.yaml` remain historical records, not a second current writer. See [memory](memory.md).
 
 ## Read and recover
 
