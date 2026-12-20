@@ -969,7 +969,7 @@ def chatgpt_accounts_usage(
 
 
 def _primary_chatgpt_reading(rows: list[dict[str, Any]], *, now: float) -> dict[str, Any]:
-    """Select the live active ChatGPT reading from enrolled rows, or report active selection not_known."""
+    """Select the active-binding reading from supplied account rows, or report that selection as not_known."""
     active_row = next((r["reading"] for r in rows if r.get("selected") is True and isinstance(r.get("reading"), dict)), None)
     if active_row is not None:
         return active_row
@@ -984,7 +984,8 @@ def _primary_chatgpt_reading(rows: list[dict[str, Any]], *, now: float) -> dict[
         reason = str(stamp.get("detail") or "OpenCode's active OpenAI account is unknown")
     error = (
         f"cannot tell which configured ChatGPT account OpenCode is using: {reason}; "
-        "not reading any configured account (run `oc.sh usage --provider chatgpt --list-accounts`)"
+        "no enrolled account reading is identified as active "
+        "(run `oc.sh usage --provider chatgpt --list-accounts`)"
     )
     return _chatgpt_failure(
         error,
