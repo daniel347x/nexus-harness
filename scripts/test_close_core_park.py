@@ -252,6 +252,54 @@ def test_park_transitions_everyday_idempotence_upgrade_and_refusals(tmp_path, mo
         store.close()
 
 
+def test_park_everyday_admits_attested_job_only_for_own_started_by_job(tmp_path, monkeypatch):
+    calls: list = []
+    _x22_cfg(tmp_path, monkeypatch, calls)
+    _setup_cgroup(tmp_path, monkeypatch, "oc-engine-daily")
+    store = _open_store()
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "agy-daily", engine="antigravity", generation=3, started_by_job="job:oc-engine-daily")
+            _seed_session(tx, "agy-claims", engine="antigravity", generation=3, started_by_job="job:oc-mem-claims")
+            _seed_session(tx, "agy-human", engine="antigravity", generation=3)
+        for sid in ("agy-claims", "agy-human"):
+            before = tuple(store.read("SELECT * FROM sessions WHERE id = ?", (sid,))[0])
+            with pytest.raises(StateRefused) as exc:
+                with store.write(engine_state.park_write_modules()) as tx:
+                    sessions.park(tx, session=sid, reason="everyday", attested_actor=True, env={}, now=10.0)
+            assert exc.value.code == "no_authority"
+            assert tuple(store.read("SELECT * FROM sessions WHERE id = ?", (sid,))[0]) == before
+            assert calls == []
+        with store.write(engine_state.park_write_modules()) as tx:
+            res = sessions.park(tx, session="agy-daily", reason="everyday", attested_actor=True, env={}, now=20.0)
+        assert res["changed"] is True
+        assert tuple(store.read(
+            "SELECT parked_reason, parked_generation, parked_at, close_requested_at FROM sessions WHERE id = 'agy-daily'"
+        )[0]) == ("everyday", 3, 20.0, None)
+        assert calls == [{"session": "agy-daily", "parker": "job:oc-engine-daily", "now": 20.0}]
+    finally:
+        store.close()
+
+
+def test_park_everyday_refuses_other_attested_actor_kinds(tmp_path, monkeypatch):
+    calls: list = []
+    _x22_cfg(tmp_path, monkeypatch, calls)
+    monkeypatch.setattr(identity, "attested_unit", lambda **kw: ("other", "oc-engine-daily"))
+    store = _open_store()
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "ses-target")
+        before = tuple(store.read("SELECT * FROM sessions WHERE id = 'ses-target'")[0])
+        with pytest.raises(StateRefused) as exc:
+            with store.write(engine_state.park_write_modules()) as tx:
+                sessions.park(tx, session="ses-target", reason="everyday", attested_actor=True, env={})
+        assert exc.value.code == "no_authority"
+        assert tuple(store.read("SELECT * FROM sessions WHERE id = 'ses-target'")[0]) == before
+        assert calls == []
+    finally:
+        store.close()
+
+
 def test_park_idle_refuses_every_non_exact_proof_and_each_in_tx_recheck(tmp_path, monkeypatch):
     calls: list = []
     _x22_cfg(tmp_path, monkeypatch, calls)

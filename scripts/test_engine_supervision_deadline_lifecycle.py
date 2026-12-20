@@ -632,13 +632,14 @@ print(json.dumps(meta))
 
 
 def build_pinned_old_cohort_db(tmp_path: Path, scenario: str) -> tuple[Path, dict[str, Any]]:
-    """Produce a private persisted SQLite DB using actual pinned OLD_SOURCE_PIN owners."""
+    """Produce a private persisted DB with pinned owners first on sys.path, independent of pytest's directory."""
     old_root = _ensure_old_pin_extracted(tmp_path.parent)
     db_path = tmp_path / f"old_{scenario}.sqlite3"
     env = dict(os.environ)
     env["PYTHONPATH"] = str(old_root / "scripts")
     proc = subprocess.run(
         [sys.executable, "-c", _OLD_COHORT_BUILDER_SCRIPT, str(db_path), scenario],
+        cwd=old_root / "scripts",
         env=env,
         capture_output=True,
         text=True,

@@ -1408,7 +1408,7 @@ def _default_start_daily_seat(
 #   id=oc-engine@daily,
 #   slice_labels=opc-engine,opc-addressing,opc-engine-check,
 #   kind=ast,
-#   comment=oc.sh engine daily (U4-P10 duty 4, Design §5.1 act 5): without --direct delegates to systemctl start oc-engine-daily.service so the unit attests job:oc-engine-daily; --direct reads open daily sessions solely via Room.open_sessions(live=False) for Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW]) via sessions.request_close (reading generation in-tx via Room.session, guarding changed, delegating engine stop outside SQLite tx to shared oc_seat._stop_session_engine, and sending committed-fact primary notice), delegates daily concurrency admission strictly to core I-16 sessions.start (zero private sessions SQL scan), and starts one session with parent=NULL and brief ending in stop --close.,
+#   comment=oc.sh engine daily (U4-P10 duty 4, Design §5.1 act 5): without --direct delegates to systemctl start oc-engine-daily.service so the unit attests job:oc-engine-daily; --direct reads active daily sessions solely via Room.active_sessions(live=False) for Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW]) via sessions.request_close (reading generation in-tx via Room.session, guarding changed, delegating engine stop outside SQLite tx to shared oc_seat._stop_session_engine, and sending committed-fact primary notice), delegates daily concurrency admission strictly to core I-16 sessions.start (zero private sessions SQL scan), and starts one session with parent=NULL and brief ending in stop --close.,
 # ]
 def daily(
     now: float | None = None,
@@ -1423,7 +1423,7 @@ def daily(
     catalog: Mapping[str, Any] | None = None,
     run_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Run the act-5 daily pass via `oc-engine-daily.service` (or directly under `--direct` / tests)."""
+    """Run the act-5 daily pass via its service (or directly in tests), using Room.active_sessions for cutoffs."""
     ts = float(time.time()) if now is None else float(now)
     root = daily_dir() if run_root is None else Path(run_root)
 

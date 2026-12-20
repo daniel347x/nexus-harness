@@ -72,7 +72,7 @@ def _room_items(answer: Mapping[str, Any], what: str) -> list[dict[str, Any]]:
 #   id=oc-park@run_pass,
 #   slice_labels=opc-session-lifecycle,opc-optimizer-clock,opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=One hourly idle-park pass (job:oc-park, act idle_park; spec [ap:8A9S5O] rev 14): fail-closed [park].idle_s >= 3600 and attestation before any read; phase 1 reads Room.active_sessions for Claude/Neon, skips warm bases retained now (Room.warm_bases(active_after=now)), null or recent idle_at, then calls Core sessions.park(reason='idle') with Room.idle_park_reader() in park_write_modules() (every in-tx refusal is a skip) and the existing stop when stop_owed; phase 2 reads Room.parked_sessions(reason='idle') and retries the existing stop actuator for undrained parked generations (process not known reported, not retried) with no park rewrite and no flag clear.,
+#   comment=One hourly idle-park pass (job:oc-park, act idle_park; spec [ap:8A9S5O] rev 14): fail-closed [park].idle_s >= 3600 and attestation before any read; phase 1 reads Room.active_sessions for Claude/Neon, skips warm bases retained now (Room.warm_bases(active_after=now)), null or recent idle_at, then calls Core sessions.park(reason='idle') with Room.idle_park_reader() in park_write_modules() (every in-tx refusal is a skip) and the existing stop when stop_owed; phase 2 drains Room.parked_sessions(reason='idle') via has_more/next_cursor, refusing a non-advancing cursor, and retries the existing stop actuator for undrained parked generations (process not known reported, not retried) with no park rewrite and no flag clear.,
 # ]
 def run_pass(
     store: Store,
@@ -83,7 +83,7 @@ def run_pass(
     now: float | None = None,
     idle_s: int | None = None,
 ) -> dict[str, Any]:
-    """Run one idle-park pass and return its ledger: parked, skipped, retried, stop_failed, not_known."""
+    """Run one idle-park pass, paging every stop retry with an advancing cursor, and return its ledger."""
     import time
 
     import oc_seat
@@ -161,9 +161,12 @@ def run_pass(
                 ledger["retried"].append({"session": sid, "ok": failure is None})
                 if failure is not None:
                     ledger["stop_failed"].append({"session": sid, "detail": failure})
-            cursor = page.get("cursor") if page.get("more") else None
-            if cursor is None:
+            if not page["has_more"]:
                 break
+            next_cursor = page["next_cursor"]
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+                raise RuntimeError("Room.parked_sessions returned has_more without an advancing next_cursor")
+            cursor = next_cursor
     return ledger
 
 

@@ -7,7 +7,7 @@
 
 Runs strictly in order:
   1. Open/halted programs' registered frozen roots not overlapping any Room.open_sessions(program=P)
-     socket (every close_requested_at IS NULL session holds, including OpenCode process='not known').
+     socket (every logical-open session holds, including idle parks and OpenCode process='not known'; everyday parks do not).
   2. Due sealed programs (Room lifecycle=='sealed', no active Room.marks(kind='keep'), past sealed_at retention).
   3. oc_dev_artifacts.clean for each archived sealed program (first-class dev_roots cleanup under Design F2 §3.9.10).
   4. One Mail.send receipt to role:inbox reporting exact facts and judging nothing.
@@ -491,7 +491,7 @@ async def _plan_and_cut_open_program(
         "export": None,
     }
 
-    # Read open sessions fail-closed; EVERY close_requested_at IS NULL session holds (including OpenCode not known).
+    # Read logical-open sessions fail-closed: active and idle parks hold, everyday parks do not (OpenCode not known holds).
     try:
         open_sessions = _room_open_sessions(room, prog_handle)
     except DailyArchiveRefused as error:

@@ -356,7 +356,7 @@ def _pick_recovery_peer(
 #   id=opc@run_once,
 #   slice_labels=opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=One login-watch pass for job:oc-login-watch (timer every 15 min): reads enrollment, evaluates each login with _evaluate_entry, writes login_watch_registry and login_watch_health in one Store.write('login'), and sends keyed role:inbox notices (configuration missing, signed out, expiring, sign-in age from Room.login_signins). Act-9 recovery then reads Room.login_selection and Room.open_sessions per failed login: Managers are only named in a notice; a failed selected login switches to the _pick_recovery_peer choice through Host.use_account and is read back through Room; every other affected session resumes through oc_seat.resume_session with expect_login and expect_generation, then receives a recovery notice through Mail.,
+#   comment=One login-watch pass for job:oc-login-watch (timer every 15 min): reads enrollment, evaluates each login with _evaluate_entry, writes login_watch_registry and login_watch_health in one Store.write('login'), and sends keyed role:inbox notices (configuration missing, signed out, expiring, sign-in age from Room.login_signins). Act-9 recovery then reads Room.login_selection and Room.active_sessions per failed login: Managers are only named in a notice; a failed selected login switches to the _pick_recovery_peer choice through Host.use_account and is read back through Room; every other affected active session resumes through oc_seat.resume_session with expect_login and expect_generation, then receives a recovery notice through Mail.,
 # ]
 def run_once(
     *,
@@ -371,7 +371,7 @@ def run_once(
     mail_sender: Callable[..., Any] | None = None,
     actor: str = SENDER,
 ) -> dict[str, Any]:
-    """Write sign-in health and recover each session using the sole policy, preserving ordinary selection and Manager notices."""
+    """Write sign-in health and recover Room.active_sessions using the sole policy, preserving selection and Manager notices."""
     ts = time.time() if now is None else float(now)
     now_iso = _now_iso(ts)
     login_schema.ensure(store)

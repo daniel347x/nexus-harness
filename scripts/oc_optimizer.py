@@ -2238,7 +2238,7 @@ def _default_send_notice(
 #   id=oc-optimizer@cmd_once_over,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.open_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if open < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) inside active_store.write(close_write_modules()), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, chooses seat through oc_seat_posture.choose_seat(..., prefer_quick=True), and launches in-process via attested oc_seat.cmd_quick with agent=None and ladder=seat.get('ladder') or LADDER (exact resolved qualified SeatChoice.ladder).,
+#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.active_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if active < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) inside active_store.write(close_write_modules()), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, chooses seat through oc_seat_posture.choose_seat(..., prefer_quick=True), and launches in-process via attested oc_seat.cmd_quick with agent=None and ladder=seat.get('ladder') or LADDER (exact resolved qualified SeatChoice.ladder).,
 # ]
 def cmd_once_over(
     *,
@@ -2254,6 +2254,7 @@ def cmd_once_over(
     host: Any = None,
     catalog: Mapping[str, Any] | None = None,
 ) -> int:
+    """Run the once-over pass, using Room.active_sessions for the existing job and its one-hour cutoff."""
     from engine.msg.vocab import MailError
     from engine.state import StateRefused, close_write_modules, sessions as state_sessions
 

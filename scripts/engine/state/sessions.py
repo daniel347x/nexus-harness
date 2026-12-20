@@ -2467,7 +2467,7 @@ def _park_attested(
 #   id=engine.state.sessions@park,
 #   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Sole park writer (spec [ap:8A9S5O] rev 14), committed at the act before any wait or engine stop. Admits a session caller (I-3) or an attested unit listing 'close' (everyday) / 'idle_park' (idle); refuses a set close flag and never clears it. Same reason is idempotent with no rewrite; idle -> everyday overwrites reason and parked_at; everyday -> idle is refused. Idle re-checks owed work, waiting rings to the session or held seat, warm retention, stand-down, in-flight messages and the exact bound idle-turn proof (Claude 'idle', Neon 'no prompt open'). Everyday then calls the F5-only X22 routing-close hook. Returns stop_owed from park_stop_owed so the door retries the existing stop.,
+#   comment=Sole park writer (spec [ap:8A9S5O] rev 14), committed at the act before any wait or engine stop. Everyday admits a session caller (I-3) or an attested unit listing 'close': app units through their existing Dan door, job units only for matching started_by_job, other kinds refused, as in request_close. Idle admits an attested unit listing 'idle_park'; refuses a set close flag and never clears it. Same reason is idempotent with no rewrite; idle -> everyday overwrites reason and parked_at; everyday -> idle is refused. Idle re-checks owed work, waiting rings to the session or held seat, warm retention, stand-down, in-flight messages and the exact bound idle-turn proof (Claude 'idle', Neon 'no prompt open'). Everyday then calls the F5-only X22 routing-close hook. Returns stop_owed from park_stop_owed so the door retries the existing stop.,
 # ]
 def park(
     tx: Any,
@@ -2480,7 +2480,10 @@ def park(
     idle_reader: Any = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Park `session` idle (hour job only) or everyday (explicit close doors) after admitting the actor."""
+    """Park idle under idle_park, or everyday under request_close's actor kinds and job ownership.
+
+    The everyday App caller keeps its existing Dan-door admission in oc_seat.park_session, as in close_session.
+    """
     if reason not in _PARK_REASONS:
         raise StateRefused("invalid_argument", f"park reason must be 'idle' or 'everyday', got {reason!r}")
     if attested_actor:
@@ -2497,6 +2500,20 @@ def park(
                 f"{unit_kind}:{bare_unit} does not list act {act!r} in config/field_ownership.toml",
             )
         actor = f"{unit_kind}:{bare_unit}"
+        if reason == "everyday":
+            if unit_kind == "app":
+                pass  # The existing App close door admits Dan door 1 or 2 before calling Core.
+            elif unit_kind == "job":
+                target_row = tx.execute("SELECT started_by_job FROM sessions WHERE id = ?", (session,)).fetchone()
+                if target_row is None:
+                    raise StateRefused("no_session_row", f"session {session!r} has no row")
+                if target_row["started_by_job"] != actor:
+                    raise StateRefused(
+                        "no_authority",
+                        f"{actor} may close only sessions with started_by_job={actor!r}, got {target_row['started_by_job']!r}",
+                    )
+            else:
+                raise StateRefused("no_authority", f"unsupported attested actor kind {unit_kind!r}")
     else:
         if reason == "idle":
             raise StateRefused("no_authority", "an idle park is admitted only for an attested unit listing 'idle_park'")

@@ -226,6 +226,61 @@ def test_oc_park_phase_two_retries_the_stop_of_undrained_idle_parks_without_a_pa
         store.close()
 
 
+@pytest.mark.parametrize("engine, prefix, method", [
+    ("claude", "cc", "close_session"),
+    ("antigravity", "agy", "antigravity"),
+])
+def test_oc_park_phase_two_retries_all_501_rows_across_pages(tmp_path, monkeypatch, engine, prefix, method):
+    """Use Room's real keyset pages; every undrained idle park gets its stop without rewriting stored state."""
+    import oc_park
+
+    _cfg(tmp_path, monkeypatch)
+    _setup_fake_proc(tmp_path, monkeypatch, live_pids={5151: 88})
+    store = _store()
+    try:
+        ids = [f"{prefix}-p{i:03d}" for i in range(501)]
+        with store.write("state") as tx:
+            for sid in ids:
+                _seed_session(tx, sid, engine=engine, generation=3, pid=5151, pid_start=88, boot_id="boot-1")
+                _park(tx, sid, "idle", 3)
+        before = [tuple(row) for row in store.read("SELECT * FROM sessions ORDER BY id")]
+        host = _Host()
+        ledger = oc_park.run_pass(store, env={}, host=host, now=10000.0, idle_s=3600)
+        assert ledger["retried"] == [{"session": sid, "ok": True} for sid in ids]
+        assert ledger["parked"] == ledger["skipped"] == ledger["stop_failed"] == ledger["not_known"] == []
+        assert host.calls == [
+            (method, {
+                **({"operation": "close"} if engine == "antigravity" else {}),
+                "session_id": sid, "generation": 3,
+            })
+            for sid in ids
+        ]
+        assert [tuple(row) for row in store.read("SELECT * FROM sessions ORDER BY id")] == before
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("next_cursor", [None, "", 17, "stalled"])
+def test_oc_park_phase_two_refuses_a_non_advancing_cursor(tmp_path, monkeypatch, next_cursor):
+    import oc_park
+
+    _cfg(tmp_path, monkeypatch)
+    cursors: list = []
+
+    def page(self, **kw):
+        cursors.append(kw["cursor"])
+        return {"ok": True, "items": [], "has_more": True, "next_cursor": next_cursor}
+
+    monkeypatch.setattr(Room, "parked_sessions", page)
+    store = _store()
+    try:
+        with pytest.raises(RuntimeError, match="has_more without an advancing next_cursor"):
+            oc_park.run_pass(store, env={}, host=_Host(), now=10000.0, idle_s=3600)
+        assert cursors == ([None, "stalled"] if next_cursor == "stalled" else [None])
+    finally:
+        store.close()
+
+
 def test_oc_park_refuses_without_its_config_floor_or_its_attested_actor(tmp_path, monkeypatch):
     import oc_park
     import seat_roles
@@ -265,6 +320,33 @@ def test_park_session_parks_everyday_first_then_stops_and_upgrades_an_idle_park(
         up = oc_seat.park_session("cc-i", store=store, host=host, by="ses_mgr", env={})
         assert (up["previous_reason"], up["parked_reason"]) == ("idle", "everyday")
         assert _row(store, "cc-i", "parked_reason, close_requested_at") == ("everyday", None)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("door", ["cloudflare_access:test", "paired:test"])
+def test_park_session_app_keeps_its_existing_dan_door_admission(tmp_path, monkeypatch, door):
+    import oc_backend
+    import oc_seat
+
+    _cfg(tmp_path, monkeypatch, unit="oc-manager-app")
+    store = _store()
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "agy-target", engine="antigravity", generation=3, drained_generation=3)
+        host = _Host()
+        for refused_door in (None, "loopback"):
+            with pytest.raises(oc_backend.SeatError) as exc:
+                oc_seat.park_session(
+                    "agy-target", store=store, host=host, attested_actor=True, door=refused_door, env={},
+                )
+            assert exc.value.code == "dan_door_required"
+            assert _row(store, "agy-target", "parked_reason, close_requested_at") == (None, None)
+            assert host.calls == []
+        res = oc_seat.park_session("agy-target", store=store, host=host, attested_actor=True, door=door, env={})
+        assert res["route"] == "park" and res["changed"] is True
+        assert _row(store, "agy-target", "parked_reason, close_requested_at") == ("everyday", None)
+        assert host.calls == []  # The parked generation is already drained.
     finally:
         store.close()
 
