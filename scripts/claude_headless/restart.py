@@ -401,6 +401,7 @@ def _verify_account_target(
     try:
         target = _accounts.resolve_account(
             account_target,
+            accept_lapsed=True,
             registry_file=registry_file,
             auth_reader=auth_reader,
             profile_reader=profile_reader,
@@ -424,7 +425,7 @@ def _verify_account_target(
 #   id=opc@run_restart,
 #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=Sole start/warm/account/compact driver under restart.lock: record the health witness, SIGTERM only the verified host main, await pidfd exit and I-9 gone, then Popen via tools-slice-only host_argv escape with operation id and ready pipe. Commit the whole successor witness before the unbounded ready read. Account selection uses the exclusive transition lock and CAS at old_stopped, starting a replacement even on selection refusal; compaction holds host.lock offline. Only spawn_failed or ready_pipe_eof after old-host stop admits main's one plain-start recovery.,
+#   comment=Sole start/warm/account/compact driver under restart.lock: record the health witness, SIGTERM only the verified host main, await pidfd exit and I-9 gone, then Popen via tools-slice-only host_argv escape with operation id and ready pipe. Commit the whole successor witness before the unbounded ready read. Account selection explicitly accepts lapsed access at verification and commit under the exclusive transition lock, carries access only on the returned receipt (not the stored selection outcome), and starts a replacement even on selection refusal; compaction holds host.lock offline. Only spawn_failed or ready_pipe_eof after old-host stop admits main's one plain-start recovery.,
 # ]
 def run_restart(
     kind: str,
@@ -454,7 +455,7 @@ def run_restart(
     notice_fn: Callable[[str], None] | None = None,
     phase_hook: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute one ``start``, ``warm``, ``account``, or ``compact`` lifecycle operation under ``restart.lock``."""
+    """Execute one lifecycle act under restart.lock; account acts accept lapse and return access without storing it."""
     if kind not in ("start", "warm", "account", "compact"):
         raise ValueError(f"unsupported lifecycle kind: {kind!r}")
     if warm_after_compact and kind != "compact":
@@ -633,6 +634,7 @@ def run_restart(
                     commit_result = _accounts.commit_selection(
                         resolved_target,
                         expected_version,
+                        accept_lapsed=True,
                         store=eng_store,
                         registry_file=registry_file,
                         auth_reader=auth_reader,
@@ -791,13 +793,16 @@ def run_restart(
             row = restart_record.set_phase(store, op_id, "completed", now=clock())
             if phase_hook is not None:
                 phase_hook("completed")
-            return restart_record.envelope(
+            result = restart_record.envelope(
                 row,
                 drained_streams=restart_record.get_drained_streams(store, op_id),
                 ready_record=ready_payload,
                 compaction=compaction_info,
                 namespace=namespace,
             )
+            if kind == "account":
+                result["access"] = commit_result["access"]
+            return result
     finally:
         try:
             if owns_engine_store and eng_store is not None:

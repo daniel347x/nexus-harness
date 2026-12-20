@@ -169,6 +169,7 @@ def test_rev4_c24_real_filler_admits_lapsed_for_every_policy(tmp_path, monkeypat
             if role == "manager_fork":
                 from test_engine_login_f1 import _ok_preflight
                 state_sessions.start(tx, core_row=_base_core_row("cc-parent", role="manager"), preflight=_ok_preflight(cfg))
+                tx.execute("UPDATE sessions SET context_tokens = 100, context_window = 1000 WHERE id = 'cc-parent'")
             state_sessions.start(
                 tx, core_row=_base_core_row("cc-lapsed", role=role, parent="cc-parent" if role == "manager_fork" else None),
                 start_args={"row": "RESEARCH.explain"} if held else {"app_act": act} if act else {},

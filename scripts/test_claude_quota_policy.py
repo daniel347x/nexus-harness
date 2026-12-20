@@ -43,7 +43,7 @@ def running(tmp_path, monkeypatch):
     monkeypatch.setattr(launch_mod, "CLI", str(fake))
     facts = {"weekly": 98.0, "hourly": 10.0, "extra": True, "peer_weekly": 20.0}
 
-    def bound(_folder):
+    def bound(_folder, *, login_expires_at):
         peer = _folder == str(peer_login)
         return {
             "ok": True, "profile_ok": True, "usage_ok": True, "auth_refused": False,
@@ -91,7 +91,7 @@ def test_live_one_percent_replay_through_host_launch(tmp_path, monkeypatch):
             ],
             "extra_usage": {"is_enabled": False},
         }
-        host.host.bound_usage_reader = lambda _folder: {
+        host.host.bound_usage_reader = lambda _folder, *, login_expires_at: {
             "ok": True, "profile_ok": True, "usage_ok": True, "auth_refused": False,
             "scope": f1.SCOPE_A, "usage": usage,
         }
@@ -250,7 +250,9 @@ def test_recorded_act_survives_resume_and_start_args_cannot_forge_it(tmp_path, m
 
 
 def test_login_watch_recovery_reaches_real_resume_with_recorded_act(tmp_path, monkeypatch):
-    """The real watcher recovery adapter resumes the same session on a peer at 98%, not on extra usage."""
+    """The real watcher replaces blocked live note-writer work at 100% onto known subscription room at 98%."""
+    monkeypatch.setattr(f1.host_mod.close_task.census, "by_binding",
+                        lambda *args, **kwargs: {"processes": [], "unknown_proc_entries": []})
     monkeypatch.setattr(identity, "attested_peer_unit", lambda *a, **kw: ("app", "oc-manager-app"))
     with running(tmp_path, monkeypatch) as (store, host, facts, cfg, cwd):
         sid = host.client().call(
@@ -258,8 +260,9 @@ def test_login_watch_recovery_reaches_real_resume_with_recorded_act(tmp_path, mo
             system_prompt="Watch recovery fixture.", role="worker",
             app_act="note_writer", await_confirmation=True,
         )["execution_id"]
-        host.stop_and_drain(sid, 1)
-        facts.update(weekly=99.0, peer_weekly=98.0, extra=True)
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind = 'waiting' WHERE id = ?", (sid,))
+        facts.update(weekly=100.0, peer_weekly=98.0, extra=True)
         peer_dir = str(tmp_path / "claude-beta")
         f1._seed_selection(store, label="beta", config_dir=peer_dir,
                            identity=f1.ID_B, scope=f1.SCOPE_B, version=2)

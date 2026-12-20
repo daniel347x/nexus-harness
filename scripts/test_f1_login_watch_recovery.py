@@ -107,8 +107,7 @@ def lab(tmp_path, monkeypatch):
 
 def read(lab, kind="bound", *, grant=FUTURE, memo=False):
     reader = accounts.read_bound_usage_and_profile if kind == "bound" else accounts.read_provider_profile
-    # The red run uses the base reader's signature. The build adds the required grant keyword here.
-    return reader(lab.folder, **({} if memo else {"fetch": lab.fetch}))
+    return reader(lab.folder, login_expires_at=grant, **({} if memo else {"fetch": lab.fetch}))
 
 
 @pytest.mark.parametrize("grant", [FUTURE, PAST, None])

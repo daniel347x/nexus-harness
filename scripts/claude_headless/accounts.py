@@ -297,20 +297,66 @@ def validate_engine_auth(status: Mapping[str, Any], *, expected_identity: str | 
 
 
 # @beacon[
-#   id=opc@read_stored_token,
-#   slice_labels=opc-claude-seats,
+#   id=opc@read_stored_access,
+#   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The stored-credential read: loads one login folder's .credentials.json claudeAiOauth.accessToken (default folder ~/.claude) into memory without renewing, copying or logging it, raising when the file or token is missing. read_bound_usage_and_profile calls it for its memo key and again inside the live pair read; read_provider_profile calls it when no token is passed.,
+#   comment=Sole reader and classifier of Claude Code's stored OAuth record; one read; access current/lapsed/grant_expired/not_known from expiresAt and the passed-in loginExpiresAt; never renews, copies or logs.,
 # ]
-def read_stored_token(config_dir: str | None) -> str:
-    """Read a folder's stored OAuth accessToken ONCE into memory without renewing, copying, or logging it."""
+def read_stored_access(config_dir: str | None, *, login_expires_at: str | None) -> dict[str, Any]:
+    """Read and classify one owner record at this act; never send a token the owner recorded as expired."""
     path = credentials_path({"config_dir": config_dir})
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    oauth = raw.get("claudeAiOauth") if isinstance(raw, dict) else None
-    token = oauth.get("accessToken") if isinstance(oauth, dict) else None
-    if not isinstance(token, str) or not token.strip():
-        raise ValueError(f"{path}: missing claudeAiOauth.accessToken")
-    return token
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        oauth = raw.get("claudeAiOauth") if isinstance(raw, dict) else None
+        token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise ValueError(f"{path}: missing claudeAiOauth.accessToken")
+    except (OSError, ValueError) as exc:
+        return {"token": None, "expires_at": None, "access": "not_known", "error": f"credential_unreadable: {exc}"}
+
+    now = time.time()
+    expiry = oauth.get("expiresAt")
+    expires_at = None
+    access = "not_known"
+    if isinstance(expiry, (int, float)) and not isinstance(expiry, bool):
+        try:
+            expiry_seconds = expiry / 1000
+            expires_at = _format_iso_utc(datetime.fromtimestamp(expiry_seconds, timezone.utc))
+        except (OSError, OverflowError, ValueError):
+            pass
+        else:
+            grant = parse_iso_utc(login_expires_at)
+            access = "current" if expiry_seconds > now else (
+                "grant_expired" if grant is not None and grant.timestamp() <= now else "lapsed"
+            )
+    error = None
+    if access == "lapsed":
+        error = f"access_lapsed: stored access token expired at {expires_at}; Claude Code refreshes it on its next use"
+    elif access == "grant_expired":
+        error = f"login_grant_expired: loginExpiresAt {login_expires_at} passed and the stored access token lapsed at {expires_at}"
+    return {"token": token, "expires_at": expires_at, "access": access, "error": error}
+
+
+def _read_with_owner_reread(config_dir, *, login_expires_at, attempt, unsent):
+    """Own R1: classify before sending, re-read once on refusal outside the attempt's lock, never loop."""
+    def sendable(reading):
+        return reading["token"] is not None and reading["access"] in ("current", "not_known")
+
+    def stamp(answer, reading):
+        return {**answer, "access": reading["access"], "access_expires_at": reading["expires_at"]}
+
+    first = read_stored_access(config_dir, login_expires_at=login_expires_at)
+    if not sendable(first):
+        return stamp(unsent(first), first)
+    answer = attempt(first["token"])
+    if not answer.get("auth_refused"):
+        return stamp(answer, first)
+    second = read_stored_access(config_dir, login_expires_at=login_expires_at)
+    if not sendable(second):
+        return stamp(unsent(second), second)
+    if second["token"] == first["token"]:
+        return stamp(answer, first)
+    return stamp(attempt(second["token"]), second)
 
 
 def _http_get_json(url: str, headers: Mapping[str, str]) -> tuple[int, Any]:
@@ -349,22 +395,29 @@ def _oauth_headers(token: str) -> dict[str, str]:
 #   id=opc@read_provider_profile,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One unmemoized GET /api/oauth/profile with a passed token or the folder's stored token: only HTTP 401/403 is auth_refused (an unreadable credential, fetch error or other status is a plain failure), and success parses the account/organization scope and email identity. resolve_account and commit_selection call it directly; the live bound pair read passes its own token.,
+#   comment=Unmemoized profile reader for selection, login_flow and strict enroll: the sole _read_with_owner_reread owner classifies before sending, re-reads once on 401/403 and retries only rotated sendable bytes; at most 2 requests, no memo or lock. _profile_request is the token-only request and parser shared with the bound pair.,
 # ]
 def read_provider_profile(
     config_dir: str | None,
     *,
-    token: str | None = None,
+    login_expires_at: str | None,
     fetch: Callable[[str, Mapping[str, str]], tuple[int, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Read `GET /api/oauth/profile` once with the folder's stored token bytes (never storing or returning token)."""
+    """Read the live profile through R1-R2, with no memo or lock and at most two requests."""
     getter = _http_get_json if fetch is None else fetch
+    return _read_with_owner_reread(
+        config_dir, login_expires_at=login_expires_at,
+        attempt=lambda token: _profile_request(token, getter),
+        unsent=lambda reading: {
+            "ok": False, "auth_refused": False, "status_code": None, "error": reading["error"],
+        },
+    )
+
+
+def _profile_request(token: str, getter: Callable[..., Any]) -> dict[str, Any]:
+    """Request and parse one profile with exactly the supplied token, without opening the record."""
     try:
-        tok = read_stored_token(config_dir) if token is None else token
-    except (OSError, ValueError) as exc:
-        return {"ok": False, "auth_refused": False, "status_code": None, "error": f"credential_unreadable: {exc}"}
-    try:
-        status_code, payload = getter(CLAUDE_PROFILE_URL, _oauth_headers(tok))
+        status_code, payload = getter(CLAUDE_PROFILE_URL, _oauth_headers(token))
     except Exception as exc:
         return {"ok": False, "auth_refused": False, "status_code": None, "error": f"profile_fetch_error: {type(exc).__name__}"}
     if status_code in (401, 403):
@@ -438,42 +491,31 @@ def _bound_read_memo_put(path: Path, result: Mapping[str, Any], read_at: float) 
 #   id=opc@read_bound_usage_and_profile,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The one shared Claude quota read (Design §3.7 item 2): on the real network path the folder's stored OAuth token, read by read_stored_token, keys one 60 s memo per exact token held under a lock, so concurrent callers wait and reuse the remembered answer stamped memo_age_seconds; a memo miss runs the live pair read, which re-reads the stored token and sends those same bytes to GET /api/oauth/profile and then GET /api/oauth/usage, with no renewal or token retention. Every caller (oc.sh usage and so the App and the sampler, the usage-db build, the login watch, the start/fork preflight) shares the memo; a 429 or other failure is memoized too, so Anthropic sees at most one pair read per login per minute instead of the per-caller reads that drew HTTP 429. An unreadable credential, an injected fetch or a swapped network reader (tests) reads live, unmemoized.,
+#   comment=The one shared Claude quota reader (R4): _read_with_owner_reread classifies before the 60 s memo and owns the single refusal re-read outside locks; each attempt holds only its exact token's memo lock and _bound_pair sends that token to both endpoints. At most 2 pairs = 4 requests, one lock at a time; old memo hits are stamped with this read's access on return. Lapsed, grant-expired or unreadable records send nothing and never touch the memo; injected fetches and swapped network readers remain unmemoized.,
 # ]
 def read_bound_usage_and_profile(
     config_dir: str | None,
     *,
+    login_expires_at: str | None,
     fetch: Callable[[str, Mapping[str, str]], tuple[int, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Read stored token once into memory and fetch BOTH `/api/oauth/profile` and `/api/oauth/usage` with it,
-    shared through a 60 s memo per exact token on the real network path."""
-    if fetch is None and _http_get_json is _REAL_HTTP_GET_JSON:
-        try:
-            tok = read_stored_token(config_dir)
-        except (OSError, ValueError):
-            return _read_bound_usage_and_profile_live(config_dir, fetch=None)
-        memo = _bound_read_memo_path(tok)
+    """Read one coherent pair per token through R1-R4; never classify or re-read while holding a memo lock."""
+    getter = _http_get_json if fetch is None else fetch
+
+    def attempt(token):
+        if fetch is not None or _http_get_json is not _REAL_HTTP_GET_JSON:
+            return _bound_pair(token, getter)
+        memo = _bound_read_memo_path(token)
         with _bound_read_memo_lock(memo):
             now = time.time()
             remembered = _bound_read_memo_get(memo, now)
             if remembered is not None:
                 return remembered
-            result = _read_bound_usage_and_profile_live(config_dir, fetch=None)
+            result = _bound_pair(token, getter)
             _bound_read_memo_put(memo, result, now)
             return {**result, "memo_age_seconds": 0.0}
-    return _read_bound_usage_and_profile_live(config_dir, fetch=fetch)
 
-
-def _read_bound_usage_and_profile_live(
-    config_dir: str | None,
-    *,
-    fetch: Callable[[str, Mapping[str, str]], tuple[int, Any]] | None = None,
-) -> dict[str, Any]:
-    """One live bound read: stored token once into memory, BOTH `/api/oauth/profile` and `/api/oauth/usage`."""
-    getter = _http_get_json if fetch is None else fetch
-    try:
-        tok = read_stored_token(config_dir)
-    except (OSError, ValueError) as exc:
+    def unsent(reading):
         return {
             "ok": False,
             "auth_refused": False,
@@ -483,13 +525,20 @@ def _read_bound_usage_and_profile_live(
             "profile_email": None,
             "profile_identity": None,
             "usage": None,
-            "profile_error": f"credential_unreadable: {exc}",
-            "usage_error": f"credential_unreadable: {exc}",
+            "profile_error": reading["error"],
+            "usage_error": reading["error"],
         }
 
-    headers = _oauth_headers(tok)
+    return _read_with_owner_reread(
+        config_dir, login_expires_at=login_expires_at, attempt=attempt, unsent=unsent,
+    )
+
+
+def _bound_pair(token: str, getter: Callable[..., Any]) -> dict[str, Any]:
+    """One profile then usage pair on the supplied bytes; no record read and no cross-token answer."""
+    headers = _oauth_headers(token)
     # 1. Profile read on exact same token bytes
-    prof = read_provider_profile(config_dir, token=tok, fetch=getter)
+    prof = _profile_request(token, getter)
     # 2. Usage read on exact same token bytes
     usage_status: int | None = None
     usage_payload: Any = None
@@ -663,7 +712,7 @@ def subscription_eligibility(
 #   id=opc@evaluate_claude_admission,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Pure D5 admission over bound preflight facts: preserves annual and account/scope refusal, consumes subscription_eligibility for the explicit role/act, applies subscription-only precedence to authorized work and held rows, preserves ordinary follow-up warning and extra-usage behavior, and exposes normalized maximum window utilization in new-seat refusals.,
+#   comment=Pure D5 admission over bound preflight facts: after identity and observed scope checks, bound.access lapsed admits every role, act and held row with ok_with_warning for Claude Code's next-use refresh; grant_expired refuses login_grant_expired. Otherwise preserves annual, account/scope, subscription-only, follow-up and extra-usage rules via subscription_eligibility, with normalized maximum window usage on refusal.,
 # ]
 def evaluate_admission_result(
     preflight: Mapping[str, Any],
@@ -674,7 +723,7 @@ def evaluate_admission_result(
     role: str | None = None,
     app_act: str | None = None,
 ) -> dict[str, Any]:
-    """Apply the one role/act policy and D5 rules, reporting maximum window usage on new-seat refusal."""
+    """Apply D5 from bound facts only, admitting lapsed access for the owned next-use refresh without a clock."""
     if not isinstance(preflight, Mapping):
         return {
             "admitted": False,
@@ -750,8 +799,29 @@ def evaluate_admission_result(
             "details": {"observed_scope": observed_scope, "admitted_scope": admitted_scope},
         }
 
-    # Failure Kind 2: quota not known (profile failed/missing scope OR usage failed/incomplete).
     bound = preflight.get("bound") if isinstance(preflight.get("bound"), Mapping) else None
+    if bound is not None and bound.get("access") == "lapsed":
+        return {
+            "admitted": True,
+            "code": "ok_with_warning",
+            "reason": "lapsed access admitted for Claude Code's next-use refresh",
+            "warning": (
+                f"login {label}: stored access token lapsed at {bound.get('access_expires_at')}; "
+                "quota not known until Claude Code refreshes it on this start"
+            ),
+            "subscription_room": None,
+            "extra_usage_room": None,
+        }
+    if bound is not None and bound.get("access") == "grant_expired":
+        return {
+            "admitted": False,
+            "code": "login_grant_expired",
+            "reason": f"login {label}: login grant expired and the stored access token lapsed",
+            "warning": None,
+            "subscription_room": False,
+            "extra_usage_room": False,
+        }
+    # Failure Kind 2: quota not known (profile failed/missing scope OR usage failed/incomplete).
     profile_ok = bool(preflight.get("profile_ok", bound.get("profile_ok") if bound else observed_scope == admitted_scope))
     usage_payload = preflight.get("usage") if "usage" in preflight else (bound.get("usage") if bound else None)
     auth_refused = bool(preflight.get("auth_refused", bound.get("auth_refused") if bound else False))
@@ -914,7 +984,7 @@ def _read_login_preflight_candidate(
     bound: dict[str, Any] | None = None
     if auth_ok:
         try:
-            raw_bound = read_bound(dir_arg)
+            raw_bound = read_bound(dir_arg, login_expires_at=engine_auth.get("loginExpiresAt"))
             bound = dict(raw_bound) if isinstance(raw_bound, Mapping) else None
         except (OSError, ValueError) as exc:
             err_msg = str(exc) or type(exc).__name__
@@ -975,7 +1045,7 @@ def _read_login_preflight_candidate(
 #   id=opc@prepare_claude_preflight,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Host-side bound-login preflight outside SQLite: reads Room selection once and same-token profile/usage per candidate, uses subscription_eligibility for fork affinity with explicit role and birth-recorded app_act on resume, preserves selected-login fallback and same-parent reuse, and returns the admitted account with a named parent-login refusal.,
+#   comment=Host-side bound-login preflight outside SQLite: passes each candidate's just-read loginExpiresAt into the coherent bound reader and carries bound.access verbatim. Fork affinity requires known subscription room, naming parent login access lapsed or parent login access grant_expired before the existing profile/quota reasons; preserves selected-login fallback and same-parent reuse with the recorded role and app_act.,
 # ]
 def prepare_claude_preflight(
     engine_store: Any,
@@ -991,7 +1061,7 @@ def prepare_claude_preflight(
     config_path: str | os.PathLike[str] | None = None,
     app_act: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
-    """Build bound preflight outside SQLite, retaining recorded act on resume and sharing the affinity policy."""
+    """Carry bound access facts outside SQLite and retain the explicit lapse or grant-expiry affinity reason."""
     if mode not in ("launch", "fork", "resume"):
         raise ValueError(f"unsupported Claude preflight mode: {mode!r}")
 
@@ -1101,6 +1171,8 @@ def prepare_claude_preflight(
         if parent_pre.get("engine_auth_error") is not None or not p_auth_ok:
             fail_detail = parent_pre.get("engine_auth_error") or p_auth_fail or "unknown"
             not_kept_why = f"parent login folder auth failed ({fail_detail})"
+        elif (parent_pre.get("bound") or {}).get("access") in ("lapsed", "grant_expired"):
+            not_kept_why = f"parent login access {parent_pre['bound']['access']}"
         elif (
             parent_pre.get("auth_refused")
             or not parent_pre.get("profile_ok")
@@ -1167,20 +1239,37 @@ def prepare_claude_preflight(
     return sel_pre, sel_account, parent_login_not_kept
 
 
+def _selection_access(prof, *, accept_lapsed, enrolled_scope):
+    """Own selection's reading of access, strict unless the act opts into an enrollment-verified scope."""
+    from .errors import ACCESS_LAPSED, LOGIN_GRANT_EXPIRED, coded
+
+    access = prof.get("access", "not_known")
+    if access == "lapsed":
+        if accept_lapsed and enrolled_scope:
+            return enrolled_scope, access
+        raise coded(ValueError("access_lapsed: selection requires an explicit opt-in and enrolled scope"), ACCESS_LAPSED)
+    if access == "grant_expired":
+        raise coded(ValueError("login_grant_expired: login grant expired and the stored access token lapsed"), LOGIN_GRANT_EXPIRED)
+    if not prof.get("ok"):
+        raise ValueError(f"provider profile read failed ({prof.get('error')})")
+    return prof["scope"], access
+
+
 # @beacon[
 #   id=opc@resolve_claude_account,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Resolve one enrolled Claude login label strictly from the enrollment registry, fresh claude auth status --json (verifying loggedIn/claude.ai/firstParty/Max/email), and bound GET /api/oauth/profile verifying account.email and enrolled scope (zero for_launch or reconstruction branches).,
+#   comment=Resolve one enrolled Claude login from fresh engine auth and the unmemoized profile reader with that folder's loginExpiresAt. Shared _selection_access is strict by default; accept_lapsed explicitly permits only the enrolled scope, never a guessed live profile; grant_expired always refuses by code. Current reads retain profile identity/scope verification; success carries access.,
 # ]
 def resolve_account(
     label: str,
     *,
+    accept_lapsed: bool = False,
     registry_file: str | Path | None = None,
     auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
     profile_reader: Callable[[str | None], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Verify an enrolled label's folder via fresh engine auth + bound provider profile (Design §3.8)."""
+    """Resolve a verified login; only a selection act may opt into lapsed access using the enrolled scope."""
     if not valid_label(label):
         raise ValueError("account label must contain only lowercase letters, digits or hyphens")
     registry = read_registry(registry_file)
@@ -1211,14 +1300,18 @@ def resolve_account(
         ok, ident, _ = validate_engine_auth(st, expected_identity=expected_identity)
         if not ok or ident is None:
             continue
-        prof = read_profile(directory)
-        if not prof.get("ok"):
-            raise ValueError(f"Claude account {label}: provider profile read failed ({prof.get('error')})")
-        if prof.get("identity") != ident:
+        prof = read_profile(directory, login_expires_at=st.get("loginExpiresAt"))
+        try:
+            scope, access = _selection_access(prof, accept_lapsed=accept_lapsed, enrolled_scope=enrolled_scope)
+        except ValueError as exc:
+            from .errors import coded, error_code
+            error = ValueError(f"Claude account {label}: {exc}")
+            code = error_code(exc)
+            raise (coded(error, code) if code else error) from None
+        if access != "lapsed" and prof.get("identity") != ident:
             raise ValueError(
                 f"Claude account {label}: provider profile email does not match engine report"
             )
-        scope = prof["scope"]
         if enrolled_scope is not None and scope != enrolled_scope:
             raise ValueError(
                 f"Claude account {label}: folder scope {scope!r} does not match enrolled scope {enrolled_scope!r}"
@@ -1228,6 +1321,7 @@ def resolve_account(
             "config_dir": DEFAULT_CONFIG_DIR_TOKEN if directory is None else str(directory),
             "identity": ident,
             "scope": scope,
+            "access": access,
         }
 
     if unreadable:
@@ -1244,19 +1338,20 @@ def resolve_account(
 #   id=opc@commit_claude_selection,
 #   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
 #   kind=ast,
-#   comment=Sole F1 login_selection writer inside Store.write('login'): re-verifies fixed target against registry, engine auth status, and provider profile (refusing by name if the folder no longer holds the exact target), then runs one CAS returning unchanged, committed, or raising selection_moved (the selection moved).,
+#   comment=Sole F1 login_selection writer inside Store.write('login'): re-verifies fixed registry target and engine identity, passes that folder's loginExpiresAt to the unmemoized profile reader, then shares _selection_access with resolve_account. Strict by default; accept_lapsed uses only the enrolled scope and grant_expired always refuses. The existing CAS returns unchanged/committed with access on the receipt, never stored, or raises selection_moved.,
 # ]
 def commit_selection(
     target: Mapping[str, Any],
     expected_version: int,
     *,
     store: Any,
+    accept_lapsed: bool = False,
     registry_file: str | Path | None = None,
     auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
     profile_reader: Callable[[str | None], dict[str, Any]] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Commit `target = {label, config_dir, identity, scope}` into `login_selection` via `Store.write('login')`."""
+    """Re-verify and CAS the fixed target, returning access without storing it; lapse needs the act's opt-in."""
     if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0:
         raise ValueError(f"expected_version must be a non-negative integer, got {expected_version!r}")
     for field in ("label", "config_dir", "identity", "scope"):
@@ -1293,21 +1388,24 @@ def commit_selection(
             "folder_target_mismatch",
             f"the folder no longer holds the target: field 'identity' differs ({observed_ident} != {identity_val})",
         )
-    prof = read_profile(folder_arg)
-    if not prof.get("ok"):
+    prof = read_profile(folder_arg, login_expires_at=st.get("loginExpiresAt"))
+    try:
+        observed_scope, access = _selection_access(prof, accept_lapsed=accept_lapsed, enrolled_scope=enrolled_scope)
+    except ValueError as exc:
+        from .errors import error_code
         raise StateRefused(
-            "profile_unreadable",
-            f"cannot verify target folder profile ({prof.get('error')})",
-        )
-    if prof.get("identity") != observed_ident:
+            error_code(exc) or "profile_unreadable",
+            str(exc) if error_code(exc) else f"cannot verify target folder profile ({prof.get('error')})",
+        ) from None
+    if access != "lapsed" and prof.get("identity") != observed_ident:
         raise StateRefused(
             "folder_target_mismatch",
             "the folder no longer holds the target: profile account.email differs from engine report",
         )
-    if prof.get("scope") != scope_val:
+    if observed_scope != scope_val:
         raise StateRefused(
             "folder_target_mismatch",
-            f"the folder no longer holds the target: field 'scope' differs ({prof.get('scope')!r} != {scope_val!r})",
+            f"the folder no longer holds the target: field 'scope' differs ({observed_scope!r} != {scope_val!r})",
         )
 
     login_schema.ensure(store)
@@ -1329,6 +1427,7 @@ def commit_selection(
                 "changed": False,
                 "version": int(row["version"]),
                 "selection": dict(row),
+                "access": access,
             }
         current_version = 0 if row is None else int(row["version"])
         if current_version != expected_version:
@@ -1363,6 +1462,7 @@ def commit_selection(
         "changed": True,
         "version": new_version,
         "selection": saved,
+        "access": access,
     }
 
 
@@ -1526,7 +1626,7 @@ async def launch_gate(root: str | Path):
 #   id=opc@claude_account_enroll,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Enroll a Claude Max account label into the enrollment registry, verifying engine auth status and bound provider profile (account.email match) and recording its admitted account.uuid/organization.uuid scope and folder.,
+#   comment=Enroll a Claude Max account label into the enrollment registry, verifying engine auth status and a live provider profile (account.email match) read with that same folder's just-read loginExpiresAt (default_auth at the default-folder site, the new folder's own auth answer after sign-in), recording its admitted account.uuid/organization.uuid scope and folder; strict: a lapsed or grant-expired stored access sends nothing and refuses with the registry unchanged.,
 # ]
 def enroll(
     label: str,
@@ -1538,7 +1638,7 @@ def enroll(
     login_runner: Callable[..., int] | None = None,
     home: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Enroll a Claude Max label and record its admitted billing scope from `GET /api/oauth/profile` (§3.8)."""
+    """Strictly verify and record a live scope using each folder's own grant answer; lapse leaves the registry unchanged."""
     if not valid_label(label):
         raise ValueError("account label must contain only lowercase letters, digits or hyphens")
     email_norm = email.casefold()
@@ -1555,7 +1655,7 @@ def enroll(
         raise ValueError("identify/sign into the existing default Max account first")
 
     if default_ident == expected_identity:
-        prof = read_profile(None)
+        prof = read_profile(None, login_expires_at=default_auth.get("loginExpiresAt"))
         if not prof.get("ok"):
             raise ValueError(f"cannot enroll {label}: provider profile read failed ({prof.get('error')})")
         if prof.get("identity") != expected_identity:
@@ -1586,7 +1686,7 @@ def enroll(
     ok, actual_ident, fail_reason = validate_engine_auth(actual, expected_identity=expected_identity)
     if not ok or actual_ident is None:
         raise ValueError(f"the approved login is not the requested Max email ({fail_reason}); registry unchanged")
-    prof = read_profile(str(directory))
+    prof = read_profile(str(directory), login_expires_at=actual.get("loginExpiresAt"))
     if not prof.get("ok"):
         raise ValueError(f"cannot enroll {label}: provider profile read failed ({prof.get('error')}); registry unchanged")
     if prof.get("identity") != expected_identity:

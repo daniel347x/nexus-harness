@@ -238,7 +238,7 @@ def _stage_f1_login_and_config(
             "loginExpiresAt": None,
         }
 
-    def _bound_usage_reader(_config_dir: str | None) -> dict[str, Any]:
+    def _bound_usage_reader(_config_dir: str | None, *, login_expires_at) -> dict[str, Any]:
         return {
             "ok": True,
             "auth_refused": False,

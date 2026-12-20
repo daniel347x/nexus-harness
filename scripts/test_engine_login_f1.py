@@ -81,6 +81,7 @@ def _ok_profile(email: str, scope: str) -> dict:
         "ok": True,
         "auth_refused": False,
         "status_code": 200,
+        "access": "current",
         "scope": scope,
         "email": email,
         "identity": accounts.email_identity(email),
@@ -317,9 +318,9 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             "personal",
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
-            profile_reader=lambda d: prof_map[d],
+            profile_reader=lambda d, *, login_expires_at: prof_map[d],
         )
-        assert target_a == {"label": "personal", "config_dir": "default", "identity": ID_A, "scope": SCOPE_A}
+        assert target_a == {"label": "personal", "config_dir": "default", "identity": ID_A, "scope": SCOPE_A, "access": "current"}
 
         # 1. First commit (expected_version=0) -> committed v1.
         r1 = accounts.commit_selection(
@@ -328,7 +329,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             store=store,
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
-            profile_reader=lambda d: prof_map[d],
+            profile_reader=lambda d, *, login_expires_at: prof_map[d],
         )
         assert r1["outcome"] == "committed" and r1["version"] == 1
 
@@ -339,7 +340,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             store=store,
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
-            profile_reader=lambda d: prof_map[d],
+            profile_reader=lambda d, *, login_expires_at: prof_map[d],
         )
         assert r2["outcome"] == "unchanged" and r2["version"] == 1
 
@@ -348,7 +349,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             "work",
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
-            profile_reader=lambda d: prof_map[d],
+            profile_reader=lambda d, *, login_expires_at: prof_map[d],
         )
         r3 = accounts.commit_selection(
             target_b,
@@ -356,7 +357,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             store=store,
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
-            profile_reader=lambda d: prof_map[d],
+            profile_reader=lambda d, *, login_expires_at: prof_map[d],
         )
         assert r3["outcome"] == "committed" and r3["version"] == 2
 
@@ -368,7 +369,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
                 store=store,
                 registry_file=reg,
                 auth_reader=lambda d: auth_map[d],
-                profile_reader=lambda d: prof_map[d],
+                profile_reader=lambda d, *, login_expires_at: prof_map[d],
             )
         assert exc.value.code == "selection_moved"
         assert "the selection moved" in exc.value.message
@@ -382,7 +383,7 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
                 store=store,
                 registry_file=reg,
                 auth_reader=lambda d: auth_map[d],
-                profile_reader=lambda d: prof_map[d],
+                profile_reader=lambda d, *, login_expires_at: prof_map[d],
             )
         assert exc2.value.code == "folder_target_mismatch"
         assert "the folder no longer holds the target" in exc2.value.message
@@ -405,7 +406,7 @@ def test_bound_usage_and_profile_uses_exact_same_token_bytes(tmp_path: Path) -> 
             return 200, {"account": {"uuid": "acct-1", "email": EMAIL_A}, "organization": {"uuid": "org-1"}}
         return 200, {"seven_day": {"utilization": 40.0}, "extra_usage": {"is_enabled": False}}
 
-    res = accounts.read_bound_usage_and_profile(str(folder), fetch=fake_fetch)
+    res = accounts.read_bound_usage_and_profile(str(folder), login_expires_at=None, fetch=fake_fetch)
     assert res["ok"] is True
     assert res["scope"] == "acct-1/org-1"
     assert len(seen) == 2
@@ -635,7 +636,7 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
             registry_file=reg,
             flow_runner=lambda _argv, _env, cb: cb("https://claude.ai/oauth/authorize?code=true"),
             auth_reader=lambda _d: _ok_auth(EMAIL_A),
-            profile_reader=lambda _d: _ok_profile(EMAIL_A, SCOPE_A),
+            profile_reader=lambda _d, *, login_expires_at: _ok_profile(EMAIL_A, SCOPE_A),
             now=1700000000.0,
         )
         assert res["label"] == "personal" and set(res) == {
@@ -754,7 +755,7 @@ def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeyp
                 env=worker_env,
                 registry_file=reg,
                 auth_reader=lambda _d: _ok_auth(EMAIL_A),
-                profile_reader=lambda _d: _ok_profile(EMAIL_A, SCOPE_A),
+                profile_reader=lambda _d, *, login_expires_at: _ok_profile(EMAIL_A, SCOPE_A),
             )
         assert refused.value.code == "caller_refused"
 
@@ -765,7 +766,7 @@ def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeyp
             env=primary_env,
             registry_file=reg,
             auth_reader=lambda _d: _ok_auth(EMAIL_A),
-            profile_reader=lambda _d: _ok_profile(EMAIL_A, SCOPE_A),
+            profile_reader=lambda _d, *, login_expires_at: _ok_profile(EMAIL_A, SCOPE_A),
         )
         assert res["outcome"] == "committed" and res["version"] == 1
 
@@ -786,7 +787,7 @@ def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeyp
             peer_sock=object(),
             registry_file=reg,
             auth_reader=lambda d: _ok_auth(EMAIL_A if d is None else EMAIL_B),
-            profile_reader=lambda d: _ok_profile(EMAIL_A, SCOPE_A) if d is None else _ok_profile(EMAIL_B, SCOPE_B),
+            profile_reader=lambda d, *, login_expires_at: _ok_profile(EMAIL_A, SCOPE_A) if d is None else _ok_profile(EMAIL_B, SCOPE_B),
         )
         assert res2["outcome"] == "committed" and res2["version"] == 2
         assert set(res2["selection"]) == {

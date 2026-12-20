@@ -128,7 +128,7 @@ def run_login_flow(argv: list[str], env: dict[str, str], request_code: Callable[
 #   id=opc@renew_claude_login,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Renew an enrolled monthly Claude login folder through the native browser flow, verify engine auth status and bound provider profile scope against enrollment, and record login_signins(label, signed_in_at) inside Store.write('login').,
+#   comment=Renew an enrolled monthly Claude login folder through the native browser flow, verify engine auth status and a strict live provider profile using that same folder's actual loginExpiresAt, check scope against enrollment, and record login_signins(label, signed_in_at) inside Store.write('login'); lapse or grant-expiry refuses without selecting anything.,
 # ]
 def renew_login(
     label: str,
@@ -138,10 +138,10 @@ def renew_login(
     registry_file: str | Path | None = None,
     flow_runner: Callable[[list[str], dict[str, str], Callable[[str], str]], None] | None = None,
     auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
-    profile_reader: Callable[[str | None], dict[str, Any]] | None = None,
+    profile_reader: Callable[..., dict[str, Any]] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Renew an enrolled monthly login in place and record `login_signins` in `engine.sqlite3`."""
+    """Renew in place, strictly verify the profile using actual loginExpiresAt, then record login_signins."""
     from .launch import CLI, sanitize_environment
 
     if not accounts.valid_label(label):
@@ -176,7 +176,7 @@ def renew_login(
             f"The stored login is not the expected Max account for {label} ({fail_reason}); "
             "sign in again in the intended browser account."
         )
-    prof = read_profile(folder_arg)
+    prof = read_profile(folder_arg, login_expires_at=actual.get("loginExpiresAt"))
     if not prof.get("ok"):
         raise ValueError(f"Claude login finished but profile verification failed for {label}: {prof.get('error')}")
     if prof.get("identity") != expected_identity:

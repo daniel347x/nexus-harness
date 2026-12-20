@@ -25,7 +25,8 @@ def seed_active(store, cfg, sid, *, role="worker", stop="waiting", process="aliv
                   login_id=ID_A, login_dir="default", login_scope=SCOPE_A)
     if role == "manager_fork":
         fields["role"] = role
-    fields = {"pid": 99001 if process == "gone" else 1001, "pid_start": 1, "stop_kind": stop, **fields}
+    fields = {"pid": 99001 if process == "gone" else 1001, "pid_start": 1, "stop_kind": stop,
+              "model": "anthropic/claude-opus-5-5", **fields}
     with store.write("state") as tx:
         tx.execute("UPDATE sessions SET " + ", ".join(f"{k} = ?" for k in fields) + " WHERE id = ?",
                    (*fields.values(), sid))
@@ -104,15 +105,16 @@ def test_rev4_c34_resume_contract_uses_real_dispatch_and_no_extra_input(tmp_path
     with store:
         seed_active(store, cfg, "cc-contract")
         transport = ContractHost({"resume": {"generation": 2}})
+        before = [dict(row) for row in store.read("SELECT * FROM messages")]
         watch._default_u2p5_resume(
             session="cc-contract", expect_login=ID_A, expect_generation=1,
             store=store, room=Room(store), host=transport, env={},
         )
         assert transport.reached == [("resume", {
             "execution_id": "cc-contract", "expect_login": ID_A, "expect_generation": 1,
-            "live_replacement": True,
+            "live_replacement": True, "attested_peer": None,
         })]
-        assert store.read("SELECT id FROM messages") == []
+        assert [dict(row) for row in store.read("SELECT * FROM messages")] == before
 
 
 def test_rev4_c36_manager_sub_is_not_a_login_resume_target(tmp_path, monkeypatch):
@@ -227,6 +229,9 @@ def test_rev4_c33_real_watch_live_replacement_carries_and_same_file_hook(tmp_pat
     )
     _attest_login_job(tmp_path, monkeypatch)
     _stage_workflowy_config(tmp_path, monkeypatch)
+    # Only this test's real frontend is in the private population. Its pidfd stop and drain remain real.
+    monkeypatch.setattr(host_mod.close_task.census, "by_binding",
+                        lambda *args, **kwargs: {"processes": [], "unknown_proc_entries": []})
     cfg = _write_oc_config(tmp_path)
     raw_cfg = json.loads(cfg.read_text())
     raw_cfg.update(claude_login_warn_lead_s=86400, claude_signin_reminder_days=7)
@@ -293,6 +298,7 @@ def test_rev4_c33_real_watch_live_replacement_carries_and_same_file_hook(tmp_pat
                 ),
                 mail_sender=lambda **kw: {},
             )
+            assert not result["recoveries"][0]["errors"], json.dumps(result["recoveries"][0]["errors"])
             assert result["recoveries"][0]["moved"], result["recoveries"]
             assert result["recoveries"][0]["moved"][0]["session"] == sid
             second = rh.await_initialized(sid)

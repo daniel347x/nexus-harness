@@ -126,7 +126,7 @@ def _setup_accounts_fixture(tmp_path: Path) -> dict[str, Any]:
             "email": email,
         }
 
-    def profile_reader(directory: str | None) -> dict[str, Any]:
+    def profile_reader(directory: str | None, *, login_expires_at) -> dict[str, Any]:
         email, scope = folder_map[directory]
         return {
             "ok": True,
@@ -612,7 +612,7 @@ def test_pre_stop_unenrolled_and_unverified_account_and_transition_lock_refusals
                 engine_store=eng,
                 registry_file=fx["registry_file"],
                 auth_reader=fx["auth_reader"],
-                profile_reader=lambda directory: {"ok": False, "error": "profile HTTP 500"},
+                profile_reader=lambda directory, *, login_expires_at: {"ok": False, "error": "profile HTTP 500"},
                 target_commit="4" * 40,
                 health_fn=lambda: health_calls.append(1) or {},
             )

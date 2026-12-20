@@ -281,6 +281,7 @@ def _commit_default(label):
 
     Reads the current `login_selection` row once to obtain `expected_version` and report `changed`
     truthfully, then invokes `claude_headless.accounts.commit_selection` inside `Store.write('login')`.
+    Both selection checks explicitly accept lapse with enrolled scope; the returned account carries access.
     """
     from claude_headless import accounts as core
     commit = getattr(core, 'commit_selection', None)
@@ -288,25 +289,25 @@ def _commit_default(label):
         raise AccountError(503, 'unavailable',
                            'claude_headless.accounts.commit_selection is not available in this checkout '
                            '(Unit 3 expected); the new-work default was not changed')
-    account = resolve_account(label)
+    account = resolve_account(label, accept_lapsed=True)
     current = selected_account()
     compare_keys = tuple(k for k in ('label', 'config_dir', 'identity', 'scope') if k in account)
     if current and all(current.get(key) == account.get(key) for key in compare_keys):
-        return {'changed': False, 'account': current}
+        return {'changed': False, 'account': {**current, 'access': account.get('access')}}
     raw_version = current.get('version') if isinstance(current, dict) else None
     if raw_version is None and isinstance(current, dict):
         raw_version = current.get('epoch')
     expected_version = int(raw_version) if type(raw_version) is int and raw_version >= 0 else 0
     store = Store.open()
     try:
-        committed = commit(account, expected_version, store=store)
+        committed = commit(account, expected_version, store=store, accept_lapsed=True)
     except StateRefused as error:
         raise AccountError(409, error.code, str(error)) from None
     finally:
         store.close()
     saved = committed.get('selection') if isinstance(committed, dict) and isinstance(committed.get('selection'), dict) else committed
     changed = bool(committed.get('changed', True)) if isinstance(committed, dict) else True
-    return {'changed': changed, 'account': saved}
+    return {'changed': changed, 'account': {**saved, 'access': committed.get('access')}}
 
 
 class AccountSwitch:
