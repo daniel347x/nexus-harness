@@ -26,6 +26,8 @@ oc.sh view --usage --since 6h
 
 Reports retain program, role, provider, account, model and thinking-level selection, structured JSON and file output. A report's `--provider` is a stored provider id, not necessarily the meter's short name. `--db PATH` explicitly selects a test or analysis database; there is no ambient store-path override.
 
+The declared ledger schema is `user_version` 8. At coordinated activation, `oc.sh usage_db migrate [--db PATH]` runs the explicit one-shot `usage_db_store.migrate_v8`; `--db PATH` is optional and selects that ledger instead of the default. Normal opens check the declared version and do not silently migrate an existing mismatched ledger.
+
 `--since` accepts a duration or a zoned timestamp, with exclusive `--until`. A narrow build does not delete older records. Counts and coverage remain visible when a price, account or clock is unknown; unknown is SQL NULL, not zero.
 
 ## What a build reads

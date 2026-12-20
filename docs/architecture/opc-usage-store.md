@@ -24,10 +24,10 @@ flowchart TB
         CAT["Direct load_catalog exact-id pricing<br/>(zero snapshot TTL · zero memo · zero -fast strip)"]
     end
 
-    subgraph LEDGER["usage.sqlite · v7 Ingest, meter_builds (O4 N-5), Order-Closed Fold & Readers"]
+    subgraph LEDGER["usage.sqlite · v8 Ingest, meter_builds (O4 N-5), Order-Closed Fold & Readers"]
         ING_T["usage_db_turns.py · usage_db_claude.py · usage_db_neon.py<br/>usage_db_login.py (chatgpt_login_observations from R11 proxy_exchanges + OpenCode API)<br/>usage_db_refusals.py (local Room.refusals cursor refusals:last_id +<br/>upstream Room.proxy_exchanges statuses 401/402/403/429/502/503/529)<br/>usage_db_store.record_meter_build / meter_builds_after (O4 N-5)"]
         FOLD["usage_db_horizon.py (build_lock · fold · prune_meter_builds · run_daily)<br/>order-closed fold with O(1) per-session fold_anchor_id +<br/>fail-closed config/usage.json meter_build_retention_days=30 (UsageConfigError)<br/>+ daily incremental vacuum (zero folded_rows table · zero time-ordered fold mark)"]
-        DB[("usage.sqlite (v7)<br/>calls · refusals · chatgpt_login_observations ·<br/>samples · meter_builds · folded summaries")]
+        DB[("usage.sqlite (v8)<br/>calls · refusals · chatgpt_login_observations ·<br/>samples · meter_builds · folded summaries")]
         READ["Read-only consumers:<br/>oc.sh usage_db report | pace (display-only) | speed | rates | query<br/>oc.sh usage · oc_usage_ledger.py · allocator_telemetry.py (A2) ·<br/>oc_posture.py · Manager App analytics (9h) · oc_meter_check"]
     end
 

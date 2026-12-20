@@ -240,3 +240,47 @@ def test_allocator_diagram_provider_edge_preserves_declared_cash_pool_identity()
     assert "declared OpenRouter pool identity" in edge
     assert "R5 pooled groups" in edge
     assert "cash closed at C7" not in edge
+
+
+def test_usage_cli_teaches_declared_schema_and_explicit_migration():
+    store = ast.parse((SCRIPTS / "usage_db_store.py").read_text())
+    version = next(
+        node.value.value for node in store.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "SCHEMA_VERSION" for target in node.targets)
+    )
+    source = (SCRIPTS / "oc_usage_db.py").read_text()
+    tree = ast.parse(source)
+    assert f"schema v{version}" in ast.get_docstring(tree)
+    build = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "build")
+    assert f"schema v{version}" in ast.get_docstring(build)
+    prefix = "\n".join(source.splitlines()[build.lineno - 8:build.lineno - 1])
+    assert f"PRAGMA user_version == {version}" in prefix
+    assert "oc.sh usage_db migrate [--db PATH]" in ast.get_docstring(tree)
+    assert "once at coordinated activation" in ast.get_docstring(tree)
+    assert any(isinstance(node, ast.FunctionDef) and node.name == f"migrate_v{version}" for node in store.body)
+
+
+def test_usage_diagram_current_ledger_labels_match_declared_schema():
+    store = ast.parse((SCRIPTS / "usage_db_store.py").read_text())
+    version = next(
+        node.value.value for node in store.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "SCHEMA_VERSION" for target in node.targets)
+    )
+    diagram = (ROOT / "docs/architecture/opc-usage-store.md").read_text()
+    ledger = diagram.split('subgraph LEDGER["', 1)[1].split('"]', 1)[0]
+    assert f"usage.sqlite · v{version} Ingest" in ledger
+    database = diagram.split('DB[("', 1)[1].split('")]', 1)[0]
+    assert f"usage.sqlite (v{version})" in database
+
+
+def test_usage_guide_names_migration_as_an_explicit_activation_step():
+    guide = (ROOT / "docs/usage-db.md").read_text()
+    assert "oc.sh usage_db migrate [--db PATH]" in guide
+    paragraph = guide.split("The declared ledger schema", 1)[1].split("\n\n", 1)[0]
+    assert "`user_version` 8" in paragraph
+    assert "`usage_db_store.migrate_v8`" in paragraph
+    assert "coordinated activation" in paragraph
+    assert "do not silently migrate" in paragraph
+    assert "`--db PATH`" in paragraph and "optional" in paragraph
