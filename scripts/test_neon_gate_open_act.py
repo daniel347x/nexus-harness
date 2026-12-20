@@ -90,9 +90,9 @@ def test_app_requires_real_dan_door(store, facts, door):
 
 def test_act_must_be_listed(store, facts, monkeypatch):
     actors = identity.load_non_session_actors()
-    actors["oc-manager-app.service"]["acts"].remove("open_neon_gate") if (
-        "open_neon_gate" in actors["oc-manager-app.service"]["acts"]
-    ) else None
+    acts = actors["oc-manager-app.service"]["acts"]
+    if "open_neon_gate" in acts:
+        acts.remove("open_neon_gate")
     monkeypatch.setattr(identity, "load_non_session_actors", lambda: actors)
     refuses(store, "act_not_listed")
     assert facts.contexts == []
@@ -157,9 +157,9 @@ def seed_neon(store, *, parked_reason=None, close_requested_at=None):
     with store.write("state") as tx:
         tx.execute(
             "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, "
-            "generation, parked_reason, close_requested_at) VALUES "
-            "('agy-fixture', 'antigravity', 'manager', 0, 0, 0, 1, ?, ?)",
-            (parked_reason, close_requested_at),
+            "generation, parked_reason, parked_generation, close_requested_at) VALUES "
+            "('agy-fixture', 'antigravity', 'manager', 0, 0, 0, 1, ?, ?, ?)",
+            (parked_reason, 1 if parked_reason is not None else None, close_requested_at),
         )
 
 
