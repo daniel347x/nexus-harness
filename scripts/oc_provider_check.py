@@ -110,7 +110,7 @@ def _usage_rows(provider: str, db: Path) -> tuple[str, Any]:
 #   id=oc-provider-check@check_provider,
 #   slice_labels=opc-basic,opc-agents-prompts,opc-provider-billing,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Local configuration check for one OpenCode provider: one direct catalog fetch via usage_db_prices._fetch_catalog + normalize_catalog (or --catalog FILE), exact-id _list_cost with zero suffix strip or dated-family split, agent_catalog only, built-in adapter readers only, and read-only usage.sqlite reporting explicit not_known on sqlite3.Error.,
+#   comment=Declared provider wiring check: direct catalog fetch or --catalog FILE, exact model prices, agent_catalog registration and config/context_profiles.json matching through oc_common, built-in adapter declarations and read-only usage counts; a profile finding names that JSON table as its remedy, without changing admission or reading live OpenCode/proxy endpoints.,
 # ]
 def check_provider(
     provider: str,
@@ -126,7 +126,7 @@ def check_provider(
     readers: list | None = None,
     db: Path | None = None,
 ) -> list[dict]:
-    """Check local provider wiring and exact catalog list prices without calling live OpenCode/proxy endpoints."""
+    """Check declared wiring, config/context_profiles.json and exact catalog prices without live OpenCode/proxy reads."""
     rows: list[dict] = []
 
     def add(level: str, piece: str, message: str) -> None:
@@ -250,7 +250,7 @@ def check_provider(
             )
         hit = match_context_profile(profiles, model, provider=provider)
         if profiles and (hit is None or hit.get("fallback") or hit is profiles[-1]):
-            add("fail", "profile", f"{who}: falls to the fallback context profile; add a CONTEXT_PROFILES row")
+            add("fail", "profile", f"{who}: falls to the fallback context profile; add a matching entry in config/context_profiles.json")
         elif hit:
             conductor = profile_target(hit, int(hit.get("window") or 1_000_000), role="conductor")
             add(
