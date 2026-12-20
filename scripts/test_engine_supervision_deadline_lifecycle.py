@@ -650,8 +650,36 @@ def build_pinned_old_cohort_db(tmp_path: Path, scenario: str) -> tuple[Path, dic
     meta = json.loads(proc.stdout.strip().splitlines()[-1])
     meta["old_source_pin"] = OLD_SOURCE_PIN
     meta["fixture_sha256"] = _sha256_file(db_path)
-    meta["db_path"] = str(db_path)
-    return db_path, meta
+    # [ap:8A9S5O] rev 14, "State v12": migration precedes starting current residents.
+    # Keep the pinned old-owner database intact; migrate a copy through the real schema owner.
+    migrated_path = tmp_path / f"migrated_{scenario}.sqlite3"
+    shutil.copy2(db_path, migrated_path)
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as original, Store.open(migrated_path, create=False) as current:
+        tables = [
+            row[0] for row in original.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'engine_schema'"
+            )
+        ]
+        assert state_schema.ensure(current) == 12
+        for table in tables:
+            columns = [row[1] for row in original.execute(f'PRAGMA table_info("{table}")')]
+            selected = ", ".join(f'"{column}"' for column in columns)
+            before = original.execute(f'SELECT {selected} FROM "{table}"').fetchall()
+            after = current.read(f'SELECT {selected} FROM "{table}"')
+            assert sorted(before, key=repr) == sorted((tuple(row) for row in after), key=repr), table
+        old_schemas = original.execute("SELECT * FROM engine_schema WHERE name != 'state'").fetchall()
+        new_schemas = current.read("SELECT * FROM engine_schema WHERE name != 'state'")
+        assert sorted(old_schemas, key=repr) == sorted((tuple(row) for row in new_schemas), key=repr)
+        version = current.read("SELECT version, min_reader_version, min_writer_version FROM engine_schema WHERE name = 'state'")[0]
+        assert tuple(version) == (12, 12, 12)
+        assert all(
+            all(row[column] is None for column in ("parked_reason", "parked_generation", "parked_at", "idle_at"))
+            for row in current.read("SELECT * FROM sessions")
+        )
+    assert _sha256_file(db_path) == meta["fixture_sha256"]
+    meta["migrated_fixture_sha256"] = _sha256_file(migrated_path)
+    meta["db_path"] = str(migrated_path)
+    return migrated_path, meta
 
 
 # ==============================================================================

@@ -3042,7 +3042,8 @@ def test_record_output_closed_passed_error_suppressed_while_progress_advances(tm
                 (m_other["id"],),
             )
 
-        # Clean self-close via real sessions.stop(..., close=True) sets covered_seq=2 and commits close_requested_at.
+        # [ap:8A9S5O] rev 14, "Park and unpark" and "Idle, everyday, crashes":
+        # real sessions.stop(..., close=True) commits an everyday park, and record_output fences any park.
         stop_res = sessions.stop(
             store,
             caller="agy_cp",
@@ -3075,7 +3076,8 @@ def test_record_output_closed_passed_error_suppressed_while_progress_advances(tm
             assert ro == {"updated": True, "neon_replies_updated": 0, "owes_work": False}
 
             srow = dict(tx.execute("SELECT * FROM sessions WHERE id = 'agy_cp'").fetchone())
-            assert srow["close_requested_at"] == 290.0
+            assert srow["close_requested_at"] is None
+            assert (srow["parked_reason"], srow["parked_generation"], srow["parked_at"]) == ("everyday", 1, 290.0)
             assert srow["read_offset"] == 256
             assert srow["context_tokens"] == 4200
             assert srow["context_window"] == 200000

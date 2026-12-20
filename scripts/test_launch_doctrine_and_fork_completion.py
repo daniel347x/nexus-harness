@@ -386,7 +386,12 @@ class TestPhaseB:
             def terminate(sid, generation):
                 data = Room.over(store).session(sid, live=False)["data"]
                 assert data["stop_note"] == note
-                assert data["covered_seq"] == 1 and data["close_requested_at"] is not None
+                # [ap:8A9S5O] rev 14, "Park and unpark": an unsealed closing stop parks before its actuator.
+                assert data["covered_seq"] == 1 and data["close_requested_at"] is None
+                assert data["parked_reason"] == "everyday"
+                assert data["engine"] == "opencode" and data["parked_generation"] is None
+                assert data["generation"] == generation
+                assert data["parked_at"] is not None
                 seen.append(sid)
                 raise RuntimeError("Simulated immediate self termination after commit")
 
@@ -783,6 +788,8 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
                 reader.check_reader_floors()
 
     # 4. Monotonic floor preservation: ensure() never lowers recorded floors.
+    # [ap:8A9S5O] rev 14, "State v12": only the current writer performs the supported migration.
+    monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (12, "kept"))
     with Store.memory() as mem:
         mem.schema("state", state_schema.STATE_SCHEMA[:11], min_writer_version=11, min_reader_version=11)
         assert state_schema.ensure(mem) == 12
