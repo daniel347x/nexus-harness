@@ -473,7 +473,7 @@ operand. A body label is not delivery, handling or proof of ruling authority.
   before capture; required filing is not supplied by an admission check or a `Dan rules:` label.
   The CLI has no current worker-reminder injection: `--no-reminder` is parsed, but `_compose_body` supplies no
   reminder to `compose`. The direct-steer reminder remains required. Direct-session context handling uses
-  `--force-context`, not an idle-worker override; it sends on unknown context and can refuse at a known land-by line.
+  `--force-context`, not an idle-worker override; it sends on unknown context and can refuse at a known refusal line.
   A pre-commit refusal commits no new message; read the actual reason and any supplied remedy. A complete
   replacement command is not guaranteed.
 - **Delivery, queueing, disposition & dry run:** asks and steers default to the next supported native pause between tool calls.
@@ -1383,8 +1383,8 @@ the declared `Room.session` fields by default, including live context and last-t
 `--tail N` optionally reads the latest assistant reply from the engine conversation as display-only text; it is
 not a committed turn-reply or raw-host diagnostic route and is not native delivery proof. A retained pointer is
 not delivery. Its bound `context_status` tool
-reports a measured planning reference of 498,303 tokens, advisory preparation at 90% (448,472) and strong landing
-concern at 95% (about 473,388), separately from the reported 1,048,576 native window (advice, not refusals). Native
+reports the profile supported window of 500,000 tokens, preparation at 90% (450,000) and strong landing
+at 95% (475,000), separately from the recorded engine size. Those lines are advice, not refusals, for every role. Native
 `H4` host carrier details and `M2` Manager-outcome exit conventions reconcile in `10d`
 ([`docs/claude-headless-host.md`](claude-headless-host.md)).
 

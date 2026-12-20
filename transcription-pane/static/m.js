@@ -659,7 +659,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRenderTarget,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The target chip at the right end of the draft chips: displays the selected Manager (state.target: gauge, Manager-Session index, elided name via markManager) outside Chat and in Chat while viewing another session; its tooltip reports the exact active Send target (sendTargetLabel()) beside the selected Refine context Manager. Tap goes to Chat or leaves read-only viewer; display only.,
+  //   comment=The target chip at the right end of the draft chips: displays the selected Manager (state.target: gauge, Manager-Session index, elided name via markManager) outside Chat and in Chat while viewing another session; its tooltip reports the exact active Send target (sendTargetLabel()) beside the selected Refine context Manager and any distinct recorded engine size. Tap goes to Chat or leaves read-only viewer; display only.,
   // ]
   function renderTarget() {
     renderOlder();
@@ -672,8 +672,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       chip.append(element('span',undefined,'m-dot'),index,element('span',undefined,'m-halt-flag'),element('span',undefined,'m-name'));
     }
     markManager(chip,row);
-    const name=row.title || mid(row), back=state.view === 'chat';
-    chip.title='Send → '+sendTargetLabel()+' · Refine context: '+name+' · tap: '+(back ? 'show its conversation' : 'Chat');
+    const name=row.title || mid(row), back=state.view === 'chat', recorded=chipContext(row)?.recorded;
+    chip.title='Send → '+sendTargetLabel()+' · Refine context: '+name+
+      (recorded ? ' · recorded engine size '+recorded.toLocaleString('en-US') : '')+
+      ' · tap: '+(back ? 'show its conversation' : 'Chat');
     chip.setAttribute('aria-label',chip.title);
   }
   // Can the composer's Send reach this Manager: any listed Room session (open, or a recorded older/closed session id).
@@ -721,12 +723,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     } catch (e) { notice('Not moved to '+verdict.current+': '+e.message+' · your words are kept',true); }
     finally { state.managerMove=null; renderOlder(); }
   }
-  // A chip's context share from the live Room row's own recorded context figure: {tokens,percent} or null. Never a fetch.
+  // A chip's context share from the live Room row's own formatter-projected context figure: {tokens,percent,recorded} or null. Never a fetch.
   function chipContext(row) {
     const c=row?.context;
     if (!c || c.state !== 'measured' || !Number.isSafeInteger(c.occupancy_tokens) || c.occupancy_tokens < 0) return null;
     const window=Number.isSafeInteger(c.window_tokens) && c.window_tokens > 0 ? c.window_tokens : null;
-    return {tokens:c.occupancy_tokens,percent:window ? Math.min(100,100*c.occupancy_tokens/window) : null};
+    const recorded=Number.isSafeInteger(c.recorded_window_tokens) && c.recorded_window_tokens > 0 ? c.recorded_window_tokens : null;
+    return {tokens:c.occupancy_tokens,percent:window ? Math.min(100,100*c.occupancy_tokens/window) : null,recorded:recorded !== null && recorded !== window ? recorded : null};
   }
   // Claude chips use their actual generation's login, never the new-work default's quota. GPT retains its plan reading.
   // The weekly window is 0 below QUOTA_SHADE_FROM % used, rising smoothly to 1 at QUOTA_SHADE_FULL %.
@@ -764,7 +767,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneMarkManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Manager chip context gauge index weekly quota shading name and halt with its actual generation login on hover; never infer login from the new-work default. Existing open/closed context and quota shading remain display only.,
+  //   comment=Manager chip context gauge index weekly quota shading name and halt with its actual generation login on hover; never infer login from the new-work default. A distinct recorded_window_tokens is labelled recorded engine size in the chip title against the window_tokens denominator; existing open/closed context and quota shading remain display only.,
   // ]
   function markManager(button,row) {
     const engine=engineOf(row), opencode=engine === 'opencode';
@@ -789,7 +792,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (index) button.dataset.index=index; else delete button.dataset.index;
     button.querySelector('.m-index').dataset.index=index || '';
     text(button.lastChild,name); text(flag,halt ? '⛔' : ''); flag.hidden=!halt; button.dataset.halted=String(!!halt);
-    button.title=(halt ? halt+'\n' : '')+name+' · '+words+' · '+engineLabel(engine)+' · press and hold: model and thinking';
+    button.title=(halt ? halt+'\n' : '')+name+' · '+words+' · '+engineLabel(engine)+
+      (context?.recorded ? ' · recorded engine size '+context.recorded.toLocaleString('en-US') : '')+
+      ' · press and hold: model and thinking';
     if(row.account?.label)button.title+=' · actual login '+row.account.label+(row.account.identity?.email?' ('+row.account.identity.email+')':'');
     void opencode;
   }
@@ -859,6 +864,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       state:c.state || 'unknown',
       occupancy_tokens:measured ? c.occupancy_tokens : null,
       window_tokens:measured && Number.isSafeInteger(c.window_tokens) && c.window_tokens > 0 ? c.window_tokens : null,
+      recorded_window_tokens:measured && Number.isSafeInteger(c.recorded_window_tokens) && c.recorded_window_tokens > 0 ? c.recorded_window_tokens : null,
       measured_at:c.measured_at ?? null,
       model:c.model || null,
       reason:c.reason ?? null,
@@ -890,6 +896,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       state:c.state || 'unknown',
       occupancy_tokens:measured ? c.occupancy_tokens : null,
       window_tokens:measured && Number.isSafeInteger(c.window_tokens) && c.window_tokens > 0 ? c.window_tokens : null,
+      recorded_window_tokens:measured && Number.isSafeInteger(c.recorded_window_tokens) && c.recorded_window_tokens > 0 ? c.recorded_window_tokens : null,
       measured_at:c.measured_at ?? null,
       model:c.model || null,
       reason:c.reason ?? null,

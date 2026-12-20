@@ -86,7 +86,7 @@ flowchart TB
     subgraph CALLERS_A["Converged Split A Consumers"]
         CS["plugins/context-status.ts<br/>1 door: oc.sh room session --json -> data.live_context<br/>aligned seat_roles.toml roles · standing handover wording · failed last_turn_outcome"]
         FORK["scripts/oc_seat.py<br/>_read_opencode_self_fork_fill_detail -> Room.opencode_live_context (incl. cache.write)<br/>cmd_info projects live_context & last_turn_outcome"]
-        G7["scripts/oc_claude.py · oc_ask.py · oc_steer.py (G7)<br/>OpenCode: fraction = tokens / live_context.window (NO profile.window cap)<br/>all 6 direct routes upgrade missing live_context via Room.session(to, live=True)<br/>Claude/Neon stored-column min(window, prof_win) & overrides preserved"]
+        G7["scripts/oc_claude.py · oc_ask.py · oc_steer.py (G7)<br/>OpenCode: fraction = tokens / live_context.window (NO profile.window cap)<br/>all 6 direct routes upgrade missing live_context via Room.session(to, live=True)<br/>Claude/Neon window and role composition: opc-context-module.md"]
         STAND["config/standing_roles.toml & scripts/oc_standing.py<br/>validated context_target (Inbox 0.30; Desk/Allocator unset) -> CH-F1-1 at birth<br/>oc.sh inbox_agent wording · holder() displays live_context & last_turn_outcome"]
         DISP["Display pass-throughs<br/>oc_room.py session text · transcription-pane/{standing_agents,claude_live}.py"]
     end

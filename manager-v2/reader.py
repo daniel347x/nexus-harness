@@ -35,6 +35,7 @@ for _path in (str(_SCRIPTS), str(_PANE)):
 import agy_records  # noqa: E402
 import claude_records  # noqa: E402
 from . import marks_bridge  # noqa: E402
+import oc_claude  # noqa: E402
 import opencode_records  # noqa: E402
 from engine.room import Room  # noqa: E402
 import seat_roles  # noqa: E402
@@ -189,16 +190,19 @@ def _public_tool(tool_id: Any, name: Any, status: Any, input_value: Any, input_b
 #   id=opc-v2@session_context,
 #   slice_labels=opc-v2-reader,
 #   kind=ast,
-#   comment=Project the recorded session context for App readers: absent context_at means not recorded; otherwise window_tokens is raw sessions.context_window, with no G7 cap or planning_reference field. Desktop and phone therefore receive recorded size, not the guard's effective denominator.,
+#   comment=Project session context through one oc_claude.format_context_status call: absent context_at means not recorded; otherwise window_tokens is the guard's effective_window, recorded_window_tokens is the recorded engine size, supported_window_source is the formatter's source, and planning_reference is not emitted.,
 # ]
 def session_context(row: dict[str, Any]) -> dict[str, Any]:
-    """Project raw recorded context, without a G7 denominator or planning_reference."""
+    """Project context through the one formatter, with effective window_tokens and no planning_reference."""
     if row.get("context_at") is None:
         return {"state": "not recorded"}
+    formatting = oc_claude.format_context_status(row)
     return {
         "state": "measured",
         "occupancy_tokens": row.get("context_tokens"),
-        "window_tokens": row.get("context_window"),
+        "window_tokens": formatting["effective_window"],
+        "recorded_window_tokens": formatting["recorded_window"],
+        "supported_window_source": formatting["source"],
         "measured_at": row.get("context_at"),
         "model": row.get("model") or row.get("requested_model"),
     }
@@ -228,10 +232,10 @@ def _pick_recorded(candidates: list[tuple[str, Any]], *, pick: str = "max") -> t
 #   id=opc-v2@session_meta,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,
 #   kind=ast,
-#   comment=Project one Room session dict for /api/v2 endpoints: carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), state (closed under Room.session_is_closed: the flag or an everyday park), stored parked_reason and parked_at, process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, close_requested_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name; context comes from session_context with recorded window_tokens and no planning_reference, never G7's effective cap.,
+#   comment=Project one Room session dict for /api/v2 endpoints: carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), state (closed under Room.session_is_closed: the flag or an everyday park), stored parked_reason and parked_at, process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, close_requested_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name; context comes from session_context through format_context_status with window_tokens as effective_window, recorded_window_tokens as the recorded size, supported_window_source, and no planning_reference.,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Project recorded Room facts for the App, including raw context size rather than G7's cap."""
+    """Project recorded Room facts for the App, with context projected through the one formatter."""
     sid = str(row.get("id") or "")
     entry = marks if isinstance(marks, dict) else {}
     name = entry.get("name") if isinstance(entry.get("name"), str) and entry["name"].strip() else None

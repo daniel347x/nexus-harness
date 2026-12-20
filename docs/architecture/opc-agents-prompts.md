@@ -11,7 +11,7 @@ One owner exists for each catalog and prompt authority: `config/models.json` (re
 ```mermaid
 flowchart LR
     subgraph CFG["Single-Source Model & Capability Catalog"]
-        MOD["config/models.json (models-catalog/1)<br/>efforts · claude_max · antigravity (+ context_reference)<br/>chatgpt_login · gpt_readable_prose · refine · read_aloud"]
+        MOD["config/models.json (models-catalog/1)<br/>efforts · claude_max · antigravity<br/>chatgpt_login · gpt_readable_prose · refine · read_aloud"]
         ML["scripts/model_catalog.py<br/>stat-cached stdlib json · fail-closed<br/>app_metadata_projection() · launch and capability readers"]
         TS["plugins/companion-schema.ts<br/>loadModelsCatalog() (Bun + Node)"]
         PR["config/prompt_rules.json<br/>rule & reminder only"]
@@ -40,12 +40,10 @@ flowchart LR
     PANE_PY --> PANE_JS
 ```
 
-The catalog still validates and carries Antigravity `context_reference`, including
-its copy in `agent_catalog.native_quick_workers_projection`. It is not a live
-context denominator: `neon_context_reference` has no production caller and
-`agy_context.py` is absent. The [context module](opc-context-module.md) draws
-these unused data paths alongside the actual bound Room tool, profile mirror,
-G7 decisions and display readers; this catalog view does not define context policy.
+Antigravity model rows carry no context reference in the catalog. Context policy
+belongs to the [context module](opc-context-module.md), which draws the actual
+bound Room tool, profile mirror, G7 decisions and display readers; this catalog
+view does not define context policy.
 
 ## 2. Declarative agent catalog (`config/agents.toml`) and 16-profile prompt assembly (`config/prompt_slots.toml`)
 

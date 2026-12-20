@@ -18,6 +18,7 @@
       "conductor": 0.7,
       "handoff": 0.65,
       "land_by": 0.7,
+      "refuse": 0.7,
       "note": "The harness retains its 872K operating cap; upstream API limits and subscription defaults are separate, not a measured ceiling proof."
     },
     {
@@ -39,7 +40,8 @@
       "match": "gpt-(6|5\\.6)",
       "conductor": 0.7,
       "handoff": 0.65,
-      "land_by": 0.7
+      "land_by": 0.7,
+      "refuse": 0.7
     },
     {
       "name": "grok-4.x (window already cut at the reliable point)",
@@ -57,7 +59,8 @@
       "window": 500000,
       "conductor": 0.9,
       "handoff": 0.9,
-      "land_by": 0.9
+      "land_by": 0.9,
+      "refuse": 0.9
     },
     {
       "name": "Claude Opus 5.5",
@@ -71,7 +74,8 @@
       "match": "claude-opus-5[-.]5",
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "Claude Opus 5",
@@ -83,7 +87,8 @@
       "match": "claude-opus-5(?![-.]5)",
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "Claude Fable 5.1",
@@ -97,7 +102,8 @@
       "match": "claude-fable-5[-.]1",
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "Claude Fable 5.2",
@@ -111,7 +117,8 @@
       "window": 1000000,
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "Claude Sonnet 5.5",
@@ -124,7 +131,8 @@
       "match": "claude-sonnet-5[-.]5",
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "Claude Haiku 5.5",
@@ -137,7 +145,8 @@
       "match": "claude-haiku-5[-.]5",
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "DeepSeek V4.1",
@@ -158,7 +167,8 @@
       "match": "deepseek-v4\\.1",
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "Gemini 4 Neon",
@@ -167,11 +177,12 @@
         "antigravity/gemini-4-neon"
       ],
       "match": "gemini-4-neon",
-      "window": 498303,
+      "window": 500000,
       "conductor": 0.9,
       "handoff": 0.9,
       "land_by": 0.95,
-      "note": "Measured planning reference ([ap:DDJT7J] section 4), not the reported 1,048,576 native window."
+      "refuse": null,
+      "note": "Supported window declared by Dan (M-22249): 500,000 tokens. 498,303 and 544,628 are cited observations from [ap:DDJT7J] section 4, not the window."
     },
     {
       "name": "Gemini 3.8",
@@ -184,7 +195,8 @@
       "match": "gemini-3\\.8",
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "GLM-5.4",
@@ -196,7 +208,8 @@
       "window": 1000000,
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "GLM-5.3",
@@ -215,7 +228,8 @@
       "match": "glm-5\\.3",
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "Kimi K3",
@@ -227,7 +241,8 @@
       "match": "kimi-k3",
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "Kimi K3.1 Pro (Kimi Code plan)",
@@ -238,7 +253,8 @@
       "match": "k3\\.1-pro",
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "Qwen 3.8 Max",
@@ -251,7 +267,8 @@
       "match": "qwen3\\.8",
       "conductor": 0.7,
       "handoff": 0.6,
-      "land_by": 0.65
+      "land_by": 0.65,
+      "refuse": 0.65
     },
     {
       "name": "fallback (a model with no row of its own)",
@@ -259,6 +276,7 @@
       "conductor": 0.7,
       "handoff": 0.6,
       "land_by": 0.65,
+      "refuse": 0.65,
       "fallback": true
     }
   ]

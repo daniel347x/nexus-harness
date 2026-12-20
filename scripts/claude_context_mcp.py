@@ -19,6 +19,7 @@ from engine import identity  # noqa: E402
 from engine.room import Room, _SnapshotTx  # noqa: E402
 from engine.state import StateRefused, sessions  # noqa: E402
 from engine.store import StoreError  # noqa: E402
+from oc_claude import format_context_status  # noqa: E402
 
 MAX_LINE_BYTES = 64 * 1024 * 1024          # stdin framing bound per message
 _PROTOCOL_FALLBACK = '2025-06-18'
@@ -74,10 +75,10 @@ def context_binding_from_env(environ=None, *, engine='claude'):
 #   id=opc@bound_context_call,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Verify startup identity and read Room.session(live=False) in one read-only snapshot; return recorded engine size, tokens, time, model and role with availability state, not a G7 verdict or profile target. Close owned Room handles; no host connection, retry or context cache.,
+#   comment=Verify startup identity and read Room.session(live=False) in one read-only snapshot; return recorded engine size, tokens, time, model, role and context_target with measurement availability state, never a G7 evaluation. Close owned Room handles; no host connection, retry or context cache.,
 # ]
 def bound_call(bound_env, *, room=None):
-    """Read attested recorded context in one snapshot; state describes availability, not G7."""
+    """Read attested recorded context and the stored target; state is measurement availability."""
     session_id = identity.session_identity(bound_env)
     owned = room is None
     active = Room.open() if owned else room
@@ -89,7 +90,8 @@ def bound_call(bound_env, *, room=None):
         if not answer['ok']:
             return answer
         row = answer['data']
-        fields = ('id', 'engine', 'generation', 'model', 'role', 'context_tokens', 'context_window', 'context_at')
+        fields = ('id', 'engine', 'generation', 'model', 'role', 'context_tokens', 'context_window',
+                  'context_at', 'context_target')
         report = {key: row[key] for key in fields}
         known = all(row[key] is not None for key in ('context_tokens', 'context_window', 'context_at'))
         return {'ok': True, 'state': 'ok' if known else 'not_known', **report}
@@ -182,7 +184,7 @@ def tool_definitions():
 #   id=opc@tool_result,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Serialize bound_call's recorded-only payload into matching JSON text and structuredContent for the no-argument native tool; add no profile denominator or advisory lines. Preserve Room failures and I-3 refusals as MCP errors without exposing the private binding.,
+#   comment=Build model-visible JSON through one format_context_status call after bound_call: add supported window, guard_state, handoff, land_by, crossed_line and text without overwriting recorded context_window or measurement state. Crossed warnings are advice; refusals name the refusal line. Preserve Room and I-3 errors.,
 # ]
 def tool_result(params, bound_env, *, room=None):
     """Return matching recorded-only JSON or an MCP error; add no context policy evaluation."""
@@ -212,6 +214,20 @@ def tool_result(params, bound_env, *, room=None):
         result = {'ok': False, 'code': type(exc).__name__, 'message': _clean(exc, bound_env)}
     if not isinstance(result, dict):
         return None, (-32001, 'Room reply is not a JSON object')
+    if result.get('ok') is True:
+        context = format_context_status(result)
+        result.update(
+            supported_window=context['supported_window'],
+            supported_window_source=context['source'],
+            recorded_engine_size=context['recorded_window'],
+            refuse=context['refuse'],
+            refusal_line=context['refusal_line'],
+            handoff=context['handoff'],
+            land_by=context['land_by'],
+            guard_state=context['guard_state'],
+            crossed_line=context['crossed_line'],
+            text=context['text'],
+        )
     try:
         text = json.dumps(result, ensure_ascii=False, separators=(',', ':'), sort_keys=True)
         structured = json.loads(text)

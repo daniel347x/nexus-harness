@@ -2613,6 +2613,30 @@ def test_steer_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff
             pid=7731,
             pid_start=8831,
         )
+        _seed_session(
+            store,
+            "agy-steer-g7-neon-worker",
+            engine="antigravity",
+            role="worker",
+            model="antigravity/gemini-4-neon",
+            context_tokens=480_000,
+            context_window=1_048_576,
+            context_at=1797354000.0,
+            pid=7731,
+            pid_start=8831,
+        )
+        _seed_session(
+            store,
+            "agy-steer-g7-neon-conductor",
+            engine="antigravity",
+            role="conductor",
+            model="antigravity/gemini-4-neon",
+            context_tokens=475_000,
+            context_window=1_048_576,
+            context_at=1797354000.0,
+            pid=7731,
+            pid_start=8831,
+        )
         f = _write_text(tmp_path, "sg7.md", "Steer G7 test.")
         captures: list[str] = []
 
@@ -2620,7 +2644,7 @@ def test_steer_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff
             captures.append(parent)
             raise AssertionError("must not capture when G7 refuses")
 
-        # 1. Past land-by refuses exit 4 naming fill, context_at, line, and --force-context
+        # 1. Past its refusal line refuses exit 4 naming fill, context_at, refusal line, and --force-context
         capsys.readouterr()
         rc_ref = oc_steer.run(
             oc_steer.build_parser().parse_args(
@@ -2636,12 +2660,13 @@ def test_steer_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff
         assert "66%" in err_ref
         assert "660,000 / 1,000,000" in err_ref
         assert "2026-12-15T17:00:00Z" in err_ref
-        assert "65%" in err_ref
+        assert "past its refusal line (65%)" in err_ref
+        assert "land-by" not in err_ref
         assert "--force-context" in err_ref
         assert captures == []
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
 
-        # 2. --force-context overrides refusal, warns once, and commits Mail.send
+        # 2. --force-context overrides refusal, warns once citing the refusal line, and commits Mail.send
         capsys.readouterr()
         rc_force = oc_steer.run(
             oc_steer.build_parser().parse_args(
@@ -2654,9 +2679,10 @@ def test_steer_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff
         assert rc_force == 0
         assert out_force.count("⚠️") == 1
         assert "66%" in out_force and "2026-12-15T17:00:00Z" in out_force and "--force-context" in out_force
+        assert "65%" in out_force and "refusal line" in out_force and "land-by" not in out_force
         assert Room.over(store).message_by_key("steer:ses_g7_steer_caller:sg7-force")["ok"] is True
 
-        # 3. At/past handoff warns once and commits
+        # 3. At/past handoff warns once naming the handoff line and commits
         capsys.readouterr()
         rc_warn = oc_steer.run(
             oc_steer.build_parser().parse_args(
@@ -2669,7 +2695,31 @@ def test_steer_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff
         assert rc_warn == 0
         assert out_warn.count("⚠️") == 1
         assert "62%" in out_warn and "2026-12-15T17:00:00Z" in out_warn and "60%" in out_warn
+        assert "handoff line" in out_warn
         assert Room.over(store).message_by_key("steer:ses_g7_steer_caller:sg7-warn")["ok"] is True
+
+        # 4. Neon past its strong-landing line: null refuse warns only and the steer commits.
+        for target_sid, tokens_text, key, pct in (
+            ("agy-steer-g7-neon-worker", "480,000 / 500,000", "sg7-neon-w", "96%"),
+            ("agy-steer-g7-neon-conductor", "475,000 / 500,000", "sg7-neon-c", "95%"),
+        ):
+            capsys.readouterr()
+            rc_neon = oc_steer.run(
+                oc_steer.build_parser().parse_args(
+                    ["--sid", target_sid, "--writes", "--key", key, "--file", str(f)]
+                ),
+                store=store,
+                env=caller_env,
+            )
+            captured_neon = capsys.readouterr()
+            assert rc_neon == 0
+            assert captured_neon.err == ""
+            assert captured_neon.out.count("⚠️") == 1
+            assert pct in captured_neon.out and tokens_text in captured_neon.out
+            assert "95%" in captured_neon.out and "strong-landing line" in captured_neon.out
+            assert "land-by" not in captured_neon.out
+            assert "context_past_land_by" not in captured_neon.out and "context_past_land_by" not in captured_neon.err
+            assert Room.over(store).message_by_key(f"steer:ses_g7_steer_caller:{key}")["ok"] is True
     finally:
         store.close()
 
@@ -2779,6 +2829,10 @@ def test_steer_g7_calls_the_one_guard_body_in_oc_ask(
         assert len(guard_calls) == 1
         assert guard_calls[0][0] == "cc-steer-g7-spy"
         assert guard_calls[0][1] is not None and guard_calls[0][1]["state"] == "ok"
+        assert guard_calls[0][1]["refuse"] == 0.65
+        assert guard_calls[0][1]["refusal_line"] == 0.65
+        assert guard_calls[0][1]["profile_window"] is None
+        assert guard_calls[0][1]["profile_name"] == "Claude Opus 5.5"
     finally:
         store.close()
 

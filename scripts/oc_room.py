@@ -2626,15 +2626,10 @@ def present(answer: dict, verb: str) -> str:
         )
         if shown:
             lines.append(shown)
-        # This line shows recorded engine size, not G7's cap; live_context is printed separately.
-        used, window = data.get("context_tokens"), data.get("context_window")
-        if (
-            isinstance(used, int)
-            and not isinstance(used, bool)
-            and isinstance(window, int)
-            and not isinstance(window, bool)
-        ):
-            lines.append(f"context {used}/{window}")
+        # The stored-column context line uses the one format_context_status sentence for a non-OpenCode row; live_context is printed separately.
+        if str(data.get("engine") or "").strip().lower() != "opencode":
+            import oc_claude
+            lines.append(oc_claude.format_context_status(data)["text"])
         lc = data.get("live_context")
         if isinstance(lc, dict):
             if (

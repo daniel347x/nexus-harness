@@ -867,7 +867,7 @@ window.opcHelpContent = {
             fine: [
               '- Every `oc.sh ask` uses `Mail.send` with the same steering default as `oc.sh steer`. Explicit `--queue` remains available; no ask-specific full-turn wait or idle-polling loop is involved. An unrecorded session, ambiguous or empty socket, malformed handle or target past its context line can still be refused.',
               '- With `--wait`, `oc.sh ask` observes Room read-only for up to `--max` seconds (default `540`) until an answer row lands (`exit 0`), returns `exit 2` with a ready-to-run `oc.sh ask --wait-on M-‹n›` line if still waiting, or `exit 4` if the ask was returned.',
-              '- An agent near the end of its context: at its handoff line (60% of its window for Claude and most models) one ⚠️ line, then it sends; at its land-by line (65%; 70% for GPT-6, 90% for Grok) it refuses (exit 4), because an answer cut off mid-turn is what this guards against. `--force-context` sends anyway.',
+              '- An agent near the end of its context: at its handoff line (60% of its window for Claude and most models) one ⚠️ line, then it sends; at its refusal line (65%; 70% for GPT-6, 90% for Grok) it refuses (exit 4), because an answer cut off mid-turn is what this guards against. `--force-context` sends anyway.',
               '- Mail retains the question for its recorded recipient under the existing lifecycle rules. A send receipt does not certify that the recipient is able to answer.',
               '- An answer over 40,000 bytes prints its first 4,000 characters and the path of a file holding all of it. The 💬 Q&A still holds the whole answer.',
               '- **Where the Q&A goes.** Use `--socket "[ap:X]"` for an explicit parent; otherwise the asker\'s recorded socket is required. A caller without one must pass an explicit parent or `--no-record`. There is no fallback filing location.',
@@ -1194,7 +1194,7 @@ window.opcHelpContent = {
               ['The prompt goes in', 'One or more program handles. `--json` gives one object per program.'],
               ['The long answer lives', 'Only in the output.'],
               ['What comes back', 'For each program: its line (`quick` or `full`); `state:` running, waiting on you (with the question), done, sealed or archived; `conductor:` its id, number, whether mid-turn, background, idle or gone, and its room, or `none` and why; `workers:` the newest eight, each askable now or not; `card:`; `asked:` the newest five questions; `company-facing:`; then `You can, now:`, one line for each open move with its command, and `closed · ‹move› · ‹what would open it›` for the rest.'],
-              ['The moves', '`read`, `ask`, `boom`, `tell`, `follow-up`, `offer`, `resume`, `reopen`, `new`. A Conductor past its land-by line shows ask and offer closed, naming the boom, or `--force-context` to ask it anyway.'],
+              ['The moves', '`read`, `ask`, `boom`, `tell`, `follow-up`, `offer`, `resume`, `reopen`, `new`. A Conductor past its refusal line shows ask and offer closed, naming the boom, or `--force-context` to ask it anyway.'],
               ['Where it is written', 'PROGRAM ENGAGEMENT [ap:FWSV8B] §2. Code: `scripts/oc_engage.py` (`main`, `build_card`); `oc.sh engage --help`.'],
             ],
             fine: [

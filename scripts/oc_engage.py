@@ -75,31 +75,43 @@ def _check_room(answer: Any, verb: str) -> dict[str, Any]:
     return answer
 
 
+# @beacon[
+#   id=oc-engage@_guard_context_view,
+#   slice_labels=opc-engage,opc-basic,
+#   kind=ast,
+#   comment=Project one G7 verdict without threshold math: past means state refuse, and refusal text cites the returned refusal_line. A crossed strong-landing or handoff line is explicitly advice and never closes engagement.,
+# ]
 def _guard_context_view(session: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Project G7's effective fill; past means evaluator state refuse, with no local threshold math."""
+    """Project the sole verdict and its refusal or advisory line without recomposition."""
     if not isinstance(session, Mapping):
-        return {"used": None, "land_by": None, "past": False, "state": "not_known", "text": "room not known"}
+        return {"used": None, "land_by": None, "refusal_line": None, "past": False, "state": "not_known", "text": "room not known"}
     ev = oc_claude.evaluate_context_guard(session)
     state = ev.get("state")
     fraction = ev.get("fraction")
     land_by = ev.get("land_by")
+    refusal_line = ev.get("refusal_line")
     if state == "not_known" or not isinstance(fraction, (int, float)):
         return {
             "used": round(float(fraction), 3) if isinstance(fraction, (int, float)) else None,
             "land_by": land_by,
+            "refusal_line": refusal_line,
             "past": False,
             "state": "not_known",
             "reason": ev.get("reason"),
             "text": "room not known",
         }
     past = state == "refuse"
-    if land_by is not None:
-        text = f"{fraction:.0%} of its window, " + ("past its " if past else "") + f"land-by {land_by:.0%}"
+    if past:
+        text = f"{fraction:.0%} of its window, past its refusal line {refusal_line:.0%}"
+    elif state == "warn":
+        line_name = "strong-landing" if ev.get("reason") == "land_by_crossed" else "handoff"
+        text = f"{fraction:.0%} of its window, at its {line_name} line {ev['crossed_line']:.0%} (advice, not a refusal)"
     else:
-        text = f"{fraction:.0%} of its window (land-by not recorded)"
+        text = f"{fraction:.0%} of its window"
     return {
         "used": round(float(fraction), 3),
         "land_by": land_by,
+        "refusal_line": refusal_line,
         "handoff": ev.get("handoff"),
         "past": past,
         "state": state,
@@ -351,7 +363,7 @@ def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
 #   id=oc-engage@workers_of,
 #   slice_labels=opc-engage,opc-addressing,
 #   kind=ast,
-#   comment=Project non-lead open sessions newest-first from Room; idle, background and mid-turn recipients lose askable only when the shared G7 view is past, meaning evaluator state refuse. Use its effective window and composed lines, not recorded-size display math; delivery remains at the next native pause.,
+#   comment=Project non-lead open sessions newest-first from Room; idle, background and mid-turn recipients lose askable only on the shared G7 refuse verdict. Cite its refusal_line, not advisory land_by; delivery remains at the next native pause.,
 # ]
 def workers_of(look: Mapping[str, Any], *, limit: int | None = WORKERS_SHOWN) -> tuple[list[dict[str, Any]], int]:
     prog = look.get("program") or {}
@@ -366,7 +378,7 @@ def workers_of(look: Mapping[str, Any], *, limit: int | None = WORKERS_SHOWN) ->
         room = _guard_context_view(session) if is_live else None
         if status in ("idle", "background", "mid-turn") and room and room["past"]:
             askable: bool | None = False
-            why = f"past its land-by line ({room['land_by']:.0%}): --force-context asks it anyway"
+            why = f"past its refusal line ({room['refusal_line']:.0%}): --force-context asks it anyway"
         elif status in ("idle", "background", "mid-turn"):
             askable = True
             if status == "mid-turn":
@@ -449,7 +461,7 @@ def state_of(look: Mapping[str, Any], conductor: Mapping[str, Any]) -> dict[str,
 #   id=oc-engage@moves_of,
 #   slice_labels=opc-engage,
 #   kind=ast,
-#   comment=Evaluate engagement moves from Room lifecycle, Conductor disposition/liveness (closing tell/offer and opening resume on closed Conductors), G7 context and worker askability; busy asks use native next-pause steering. Emit canonical OC_SH paths with current launch model/variant, program-meta exclusions, Room reopen and quick exclusions templates; optional row stays optional.,
+#   comment=Evaluate engagement moves from Room lifecycle, Conductor disposition/liveness, the one G7 verdict and worker askability; closed context asks cite refusal_line without an invented zero. Busy asks use next-pause steering; preserve canonical launch, exclusions, reopen and quick templates.,
 # ]
 def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     P = f'"{card["handle"]}"'
@@ -468,7 +480,10 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
         "none": f"no Conductor ({c.get('why')})",
         "not known": f"not known whether {who} is live ({c.get('why')})",
     }.get(status, "")
-    full_room = f"{who} is past its land-by line ({room.get('land_by') or 0:.0%}): the boom, or `--force-context` asks it anyway"
+    full_room = (
+        f"{who} is past its refusal line ({room['refusal_line']:.0%}): the boom, or `--force-context` asks it anyway"
+        if room.get("past") else ""
+    )
     askable = [w for w in card["workers"] if w["askable"]]
     seal_closed = (
         "sealed: Dan's words reopen it first (reopen)"
