@@ -964,15 +964,14 @@ not creation. Sessions with one recorded program group together; programless ses
 Only standalone entries whose recorded role is Manager are excluded before selecting N; a Manager row inside
 a recorded program is not separately filtered. Explicit title/SID selectors are separate
 inputs. Grouping uses Room links, not the authored root-note registry, title-derived program ownership or an
-automatic small-root Workflowy verification pass. The current named/recent selector has an unresolved source
-seam: `run_selected` reads `window.failed`, while the returned `Window` supplies `status_ok` and no `failed`
-field. Reaching that access raises AttributeError before session rendering. An earlier named-program modal
-request can precede the failure; complete named/recent visualization remains required.
+automatic small-root Workflowy verification pass. The named/recent selector reads the actual `window.status_ok` fact
+from the returned `Window` before session rendering. An earlier named-program modal
+request can precede this status read; complete named/recent visualization remains required.
 
 The declared lean projection uses an entry header and one line per selected session. A recent entry passes
 every collected member to `render_lean_entry`, not an active-or-two-newest-worker filter.
-Its label and seat-number fields are not forwarded by the current session projection, so lean recent rows
-show `(unlabelled)` even when their separate session titles are known. Programless entries remain separate,
+Its label field is not forwarded by the current session projection (while `seat_number` is), so lean recent rows
+without a seat number show `(unlabelled)` even when their separate session titles are known. Programless entries remain separate,
 without helper or same-socket merging; only standalone Manager entries are excluded before the count cap.
 There is no parked-base exclusion in this grouping. The complete ownership-aware visualization remains required,
 including intended helper/continuation grouping, parked-base treatment and visible active or unresolved work.
@@ -982,13 +981,13 @@ these renderers do not supply a universal registry/metadata/title-derived eviden
 Complete truthful ownership and conflict presentation remain required.
 The lean renderer does not fetch histories; proxy markers are separate observations. The exact proxy inventory is at
 `/_proxy/status?session=SID` on the configured proxy. These downstream projection rules are not successful
-runtime proof past the selector seam above.
+runtime proof of complete named/recent visualization.
 
 The non-verbose `oc.sh view "[ap:PROG]"` loader reads Room program, kind, seat, report and collected tenure
 facts, not authored ConductorState fields. A declared Ledger handle can select a separate Workflowy Ledger
 read. Its report renderer declares the latest three collected tenure rows (`--conductors N`), without an
-always-shown -001 or ignition. The following describes that projection, not a working invocation past the
-current selector mismatch.
+always-shown -001 or ignition. The following describes that projection. The named/recent selector uses the
+actual `window.status_ok` fact; this is not complete visualization proof.
 An older conductor's final is the last assistant text of the turn spanning successor creation:
 the last assistant text before the first later incoming non-assistant message (a return or steer).
 If the conductor was already idle when the successor was created, it falls back to the last
@@ -1002,21 +1001,21 @@ note read using max_lines 24. It retains both excerpt ends, but has no 4.5-secon
 timeout; budget, Workflowy and framing errors propagate rather than guaranteeing a fallback or elapsed bound.
 Accounts served from export archives remain readable and are labelled `(archived)`; the modal shows the live part only.
 `--workers current|all|N` has branch-specific projection rules. The non-verbose named report renderer retains
-all rows classified non-idle, then selects at most one newest remaining worker for `current`, every remaining
-worker for `all`, or N remaining workers. Its printed LIVE label is not a liveness certificate:
-the predicate is status not equal to idle. This compact report renderer reads selected worker histories
+rows matching `phase_live` (Room `shows` is `running`, `prompt open`, `waiting (requires action)`, or `waiting on ...`),
+then selects at most one newest remaining worker for `current`, every remaining worker for `all`, or N remaining
+workers. Its printed LIVE label is not a liveness certificate: it reflects that recorded `phase_live` predicate. This compact report renderer reads selected worker histories
 for message excerpts, with a socket human account when available.
 The detail roster selects one row for `current`, from its narrower live set when present, otherwise the newest worker;
 `all` or `--full` selects its whole worker list, and N selects its newest N rows.
 Lean recent rows do not consult `--workers`; they pass all collected entry members.
-These are downstream source rules, not successful invocation proof past the selector mismatch.
+These are downstream source rules, not a complete named/recent visualization certificate.
 `--detail` restores compact conductor blocks, linked rosters and message summaries for recent/named views.
 `--full` requests a `--bytes` tail for each collected entry member not already emitted, without parked-base filtering.
-The intended parked-base treatment remains required; this downstream capability does not repair the selector mismatch.
+The intended parked-base treatment remains required; this downstream capability is not complete visualization proof.
 `--sid` accepts an exact ID or a unique recorded prefix: `Room.session` is checked first, then
 `Room.session_by_prefix` only after not found. This is recorded identity resolution, not an engine inferred from SID spelling.
 `--title` matches collected session titles and uses the same grouping, with explicit Manager rows eligible.
-These selectors also share the current mismatch above. No program identities are created by viewing.
+These selectors read the actual `window.status_ok` fact. No program identities are created by viewing.
 Named-program modal and tail flags: `--modal {navigator,human,all,tags}` chooses what the modal renders (`navigator`
 default: only the Navigator's human accounts, falling back to every human account with a notice when none exists yet;
 `human`: every `🗣️ For the human` node `#prog-human`; `all`: raw GLIMPSE of the program root with Docks descended;

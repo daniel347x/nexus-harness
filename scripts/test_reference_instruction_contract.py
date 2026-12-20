@@ -1213,7 +1213,8 @@ def test_fork_result_view_hints_do_not_certify_a_recorded_session_as_live():
 
 def test_named_recent_reference_preserves_the_unrepaired_window_contract():
     text = " ".join(_section("The boom").split())
-    assert "window.failed" in text
+    assert "window.failed" not in text
+    assert "window.status_ok" in text
     for current in (
         "status_ok", "before session rendering", "modal request can precede",
         "complete named/recent visualization remains required",
@@ -1238,7 +1239,8 @@ def test_running_verification_and_account_reference_do_not_invent_root_deadlines
 
 def test_recent_reference_names_projected_labels_and_actual_group_boundaries():
     text = " ".join(_section("The boom").split())
-    assert "label and seat-number fields are not forwarded" in text
+    assert "label field is not forwarded" in text
+    assert "label and seat-number fields are not forwarded" not in text
     for current in (
         "(unlabelled)", "every collected member", "without helper or same-socket merging",
         "only standalone Manager entries", "no parked-base exclusion",
@@ -1262,7 +1264,7 @@ def test_sid_reference_preserves_exact_then_unique_room_resolution():
     text = " ".join(_section("The boom").split())
     assert "`--sid` accepts an exact ID or a unique recorded prefix" in text
     for current in (
-        "Room.session", "Room.session_by_prefix", "selector mismatch",
+        "Room.session", "Room.session_by_prefix", "actual `window.status_ok` fact",
         "not an engine inferred from SID spelling",
     ):
         assert current in text
@@ -1284,8 +1286,8 @@ def test_worker_reference_distinguishes_named_detail_and_lean_projection():
     text = " ".join(_section("The boom").split())
     assert "Lean recent rows do not consult `--workers`" in text
     for current in (
-        "all rows classified non-idle", "at most one newest remaining worker",
+        "rows matching `phase_live`", "at most one newest remaining worker",
         "not a liveness certificate", "reads selected worker histories",
-        "detail roster selects one row", "selector mismatch",
+        "detail roster selects one row", "not a complete named/recent visualization certificate",
     ):
         assert current in text
