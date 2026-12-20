@@ -287,7 +287,8 @@ def test_watch_uses_each_sessions_subscription_policy(tmp_path, weekly, extra):
         assert {item["session"] for item in moved} == ({"cc-writer"} if extra else {"cc-ordinary"})
         assert not any(item["session"] == "cc-manager" for item in moved)
         manager_notices = [n for n in sent if "Managers are not moved automatically" in n["body"]]
-        assert bool(manager_notices) is extra
+        # Managers have their own line (no usage percent), so 99% weekly never flags them for a move notice.
+        assert not manager_notices
         assert result["accounts"][0]["exhausted"] is (not extra)
     finally:
         store.close()

@@ -88,20 +88,11 @@ def test_manager_admission_and_resume_are_subscription_only(tmp_path, monkeypatc
         assert resumed["generation"] == 2
         host.await_initialized(sid)
         host.stop_and_drain(sid, 2)
-        for weekly, hourly in [(0.99, 0.1), (0.989999, 1.0), (1.0, 0.1)]:
-            facts.update(weekly=weekly, hourly=hourly, extra=True)
-            with pytest.raises(HostError) as exc:
-                launch(host, cwd, role)
-            assert exc.value.code == "quota_exhausted"
-            with pytest.raises(HostError) as exc:
-                oc_seat.resume_session(
-                    sid, follow_up=True, store=store, room=Room(store),
-                    host=host.client(), env=caller_env,
-                )
-            assert exc.value.code == "quota_exhausted"
-        facts.update(weekly=0.989999, hourly=0.99999)
-        sid2 = launch(host, cwd, role)
-        host.stop_and_drain(sid2, 1)
+        # Manager conversations have their own line (MANAGER_SEVEN_DAY_LIMIT = None): no usage percent refuses them.
+        for weekly, hourly in [(0.99, 0.1), (0.989999, 1.0), (1.0, 1.0)]:
+            facts.update(weekly=weekly, hourly=hourly, extra=False)
+            sid2 = launch(host, cwd, role)
+            host.stop_and_drain(sid2, 1)
 
 
 def test_manager_fork_keeps_parent_at_98_and_refuses_extra_at_99(tmp_path, monkeypatch):
@@ -286,7 +277,6 @@ def test_ordinary_admission_keeps_current_line_and_extra_usage(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("role, app_act, limit", [
-    ("manager", None, 0.99), ("manager_sub", None, 0.99),
     ("manager_fork", None, 0.99), ("worker", "note_writer", 0.99),
     ("worker", None, 0.97), ("conductor_fork", None, 0.97),
 ])
@@ -298,3 +288,19 @@ def test_single_policy_exact_boundary_and_no_inferred_identity(role, app_act, li
     metrics["seven_day_utilization"] = limit - 0.000001
     result = accounts.subscription_eligibility(metrics, seven_day_limit=0.97, role=role, app_act=app_act)
     assert result["subscription_room"] is True
+
+
+@pytest.mark.parametrize("role", ["manager", "manager_sub"])
+def test_manager_conversations_have_no_usage_percent_line(role):
+    assert accounts.MANAGER_SEVEN_DAY_LIMIT is None
+    for weekly, window in [(0.99, 0.5), (1.0, 1.0)]:
+        metrics = {"seven_day_utilization": weekly, "max_window_utilization": window, "extra_usage_room": True}
+        result = accounts.subscription_eligibility(metrics, seven_day_limit=0.97, role=role)
+        assert result["subscription_room"] is True and result["extra_usage_room"] is False
+        assert result["weekly_limit"] is None
+    # The general Claude limit is unchanged for other seats.
+    worker = accounts.subscription_eligibility(
+        {"seven_day_utilization": 0.99, "max_window_utilization": 0.5, "extra_usage_room": False},
+        seven_day_limit=0.97, role="worker",
+    )
+    assert worker["subscription_room"] is False

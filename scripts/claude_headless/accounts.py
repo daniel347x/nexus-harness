@@ -601,11 +601,17 @@ def parse_usage_metrics(usage: Mapping[str, Any] | None) -> dict[str, Any] | Non
     }
 
 
+# Manager conversations' own weekly line, apart from the general Claude limit: None means no usage
+# percent ever refuses a Manager start or resume (Dan: "there's never a gate that prevents me from
+# running a manager that is Claude, not even 99%"). Manager forks and note_writer keep the 99% line.
+MANAGER_SEVEN_DAY_LIMIT: float | None = None
+
+
 # @beacon[
 #   id=opc@subscription_eligibility,
 #   slice_labels=opc-claude-seats,opc-provider-billing,
 #   kind=ast,
-#   comment=One pure Claude subscription policy for admission, fork affinity and login watch: explicit Manager roles and the attested note_writer act use the strict 99% weekly line without extra usage; ordinary work retains its supplied line and extra-usage allowance; unknown metrics remain unknown.,
+#   comment=One pure Claude subscription policy for admission, fork affinity and login watch: Manager conversations use their own MANAGER_SEVEN_DAY_LIMIT (None = no usage-percent refusal); Manager forks and the attested note_writer act use the strict 99% weekly line; none of these use extra usage; ordinary work retains its supplied line and extra-usage allowance; unknown metrics remain unknown.,
 # ]
 def subscription_eligibility(
     metrics: Mapping[str, Any] | None,
@@ -615,14 +621,18 @@ def subscription_eligibility(
     app_act: str | None = None,
 ) -> dict[str, Any]:
     """Decide room from normalized provider facts and explicit role/act, never from a caller's prompt or mode."""
-    subscription_only = role in (*seat_roles.manager_conversation_roles(), "manager_fork") or app_act == "note_writer"
-    limit = 0.99 if subscription_only else seven_day_limit
+    manager = role in seat_roles.manager_conversation_roles()
+    subscription_only = manager or role == "manager_fork" or app_act == "note_writer"
+    limit = MANAGER_SEVEN_DAY_LIMIT if manager else 0.99 if subscription_only else seven_day_limit
     if metrics is None:
         return {
             "weekly_limit": limit, "subscription_only": subscription_only,
             "subscription_room": None, "extra_usage_room": None, "exhausted": None,
         }
-    sub_room = metrics["seven_day_utilization"] < limit and metrics["max_window_utilization"] < 1.0
+    if limit is None:
+        sub_room = True
+    else:
+        sub_room = metrics["seven_day_utilization"] < limit and metrics["max_window_utilization"] < 1.0
     extra_room = bool(metrics["extra_usage_room"]) and not subscription_only
     return {
         "weekly_limit": limit, "subscription_only": subscription_only,
