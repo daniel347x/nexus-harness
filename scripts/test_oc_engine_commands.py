@@ -182,6 +182,7 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
         "oc-workflowy-tab.timer",
         "oc-windows-watch.service",
         "oc-windows-watch.timer",
+        "oc-claude-host@.service",
     )
     cmds = oc_engine.install_commands(unit_dir=tmp_path)
     joined = [" ".join(c) for c in cmds]
@@ -194,6 +195,7 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
     assert written_targets == list(oc_engine.UNITS)
     assert ["sudo", "-n", "systemctl", "daemon-reload"] in cmds
     assert ["sudo", "-n", "systemctl", "enable", "oc-engine.service"] in cmds
+    assert not any("enable" in command and "oc-claude-host@.service" in command for command in cmds)
     for timer_name in (
         "oc-infra-watch.timer",
         "oc-engine-daily.timer",

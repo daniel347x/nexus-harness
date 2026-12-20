@@ -435,32 +435,18 @@ def test_serve_reexecutes_once_into_the_built_environment(monkeypatch):
         shutil.rmtree(root, ignore_errors=True)
 
 
-def test_start_passes_the_built_environment_and_writes_the_names_only_summary(monkeypatch):
-    root = _scratch('start')
-    socket = root / 'host.sock'
-    starter_env = _stage_private_host_manager(root)
-    monkeypatch.setenv('PATH', starter_env['PATH'])
-    launched = subprocess.run([sys.executable, str(HERE / 'claude_host.py'), '--socket-path', str(socket),
-                               '--state-root', str(root / 'state'), 'start'],
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180,
-                              env=starter_env)
-    assert launched.returncode == 0, launched.stderr
-    report = json.loads(launched.stdout.strip().splitlines()[-1])
-    assert report['phase'] == 'completed', report
-    pid = report['new_host']['pid']
-    try:
-        assert _host_health(socket)['host_pid'] == pid
-        _assert_served_clean(pid, Path(shutil.which('python3', path=build('claude-host').env['PATH'])), root,
-                             log=root / 'state' / 'service.log')
-    finally:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        deadline = time.monotonic() + 60
-        while Path(f'/proc/{pid}').exists() and time.monotonic() < deadline:
-            time.sleep(0.1)
-        shutil.rmtree(root, ignore_errors=True)
+def test_start_delegates_to_systemd_and_serve_owns_the_environment_exec(tmp_path, monkeypatch):
+    # KCOMXG removed the caller-owned host spawn. Keep this test at the real
+    # production command seam; the serve exec proof lives in test_claude_host_systemd.
+    from test_claude_host_systemd import Systemd, start
+
+    manager = Systemd(monkeypatch)
+    report = start(tmp_path)
+    assert report['phase'] == 'completed'
+    assert manager.starts == manager.reads == 1
+    assert not any('env' in kwargs for command, kwargs in manager.calls)
+    assert '--operation-id %i serve' in manager.text
+    assert '--env-built' not in manager.text and '--_ready-fd' not in manager.text
 
 
 # ----------------------------------------------------------------------------------------------- NP3 and NP8
@@ -469,7 +455,7 @@ SPAWNS = {'Popen', 'run', 'call', 'check_call', 'check_output', 'create_subproce
           'create_subprocess_shell', 'spawn', 'popen', 'execve', 'execvpe'}
 DYNAMIC_SPAWN_TARGETS = (ast.BoolOp, ast.IfExp, ast.Call)  # the `(spawn or oc_usage_wake._SPAWN)(...)` form
 V1A_FILES = ('scripts/claude_host.py', 'scripts/claude_headless/restart.py', 'scripts/opencode_server.py')
-V1A_SPAWN_SITES = {'claude_host.py': 1, 'claude_headless/restart.py': 1, 'opencode_server.py': 4}
+V1A_SPAWN_SITES = {'claude_host.py': 1, 'claude_headless/restart.py': 0, 'opencode_server.py': 4}
 HOST_LANE_APPROVED_PASSTHROUGHS = {
     ('accounts.py', 'auth_status'),
     ('antigravity.py', 'spawn_in_transient_scope'), ('antigravity.py', 'launch'), ('antigravity.py', '_attach'),
@@ -480,7 +466,7 @@ HOST_LANE_APPROVED_PASSTHROUGHS = {
 V1B_PENDING_HOST_LANE_SITES = set()
 """Sites V1b has not converted yet: empty since the child rule reached every hand-built host environment."""
 V1B_CONVERTED_HOST_LANE_SITES = {
-    ('antigravity.py', 'quota_read'), ('restart.py', '_default_spawn_host'),
+    ('antigravity.py', 'quota_read'),
 }
 """The four host-lane sites V1b converted from a hand-built environment to ``service_env.child_environment``.
 
@@ -652,8 +638,7 @@ def test_np3_every_spawn_environment_in_the_v1a_files_is_built_and_traced():
         counts[str(path.relative_to(HERE))] = checked
         failures += [f'{relpath}: {problem}' for problem in _unapproved_extras(tree)]
     assert failures == []
-    # Every surviving V1a spawn file has at least one built-environment site.
-    assert all(count >= 1 for count in counts.values()), counts
+    # KCOMXG moves the host spawn into systemd; serve remains the environment exec owner.
     assert sum(counts.values()) == sum(V1A_SPAWN_SITES.values())
     assert counts == V1A_SPAWN_SITES
 

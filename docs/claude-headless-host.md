@@ -58,15 +58,17 @@ printf '{}' | bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 
 - **`start`**: runs a plain synchronous `kind='start'` operation through
   `claude_headless.restart.start_host` under `<state_root>/restart.lock`, records the operation
-  in `host.sqlite3` (`planned` → `starting_new` → `completed` | `failed_uncertain`), spawns
-  `serve` with a ready pipe (`--_ready-fd`), and exits `0` only once `phase == "completed"`.
+  in `host.sqlite3` (`planned` → `starting_new` → `completed` | `failed_uncertain`), starts
+  `oc-claude-host@<operation_id>.service` through synchronous `sudo -n systemctl start`, and
+  exits `0` only once `phase == "completed"`. The template passes `--operation-id %i serve`,
+  without a ready pipe or `--env-built`; readiness is the instance's READY=1 notification.
 - **`serve`**: foreground service entry. Re-execs once through
   `service_env.service_environment("claude-host")`, ignores `SIGPIPE`, acquires exclusive
   non-blocking `flock` on `<state_root>/host.lock` (`owner_lock`), opens inline `host.sqlite3`
   and `engine.sqlite3`, runs one-time `transfer_at_c7` if legacy tables remain, attaches the
   Antigravity `Runtime` and `metrics`, runs `adoption.adopt_all`, starts adopted session I/O,
-  binds `/tmp/opencode/cc-<uid>/host.sock` (`0600` in a `0700` parent), writes one JSON readiness
-  line (`host_pid`, `process_witness`, `operation_id`) to `--_ready-fd`, and runs
+  binds `/tmp/opencode/cc-<uid>/host.sock` (`0600` in a `0700` parent), sends READY=1 through
+  `NOTIFY_SOCKET` retained by the environment exec (the optional ready pipe is test-only), and runs
   `channels.tail_tick` until SIGTERM drain completes.
 - **`call METHOD [--file PATH]`**: forwards one JSON object (from `--file` or stdin) strictly
   for methods in `claude_host.py`'s `ALLOWED_CALL_METHODS` allowlist (`health`, `interrupt`,
@@ -283,7 +285,7 @@ the restart owner fires one non-blocking topmost Windows pop-up (`powershell.exe
 `WScript.Shell.Popup`, skipped automatically under `OC_TEST_ISOLATION=1` / pytest):
 
 ```sh
-# Synchronous warm host restart (adopts live channel generations; answers from ready pipe):
+# Synchronous warm host restart (adopts live channel generations; waits for instance notify):
 bash scripts/oc.sh claude_restart
 
 # Close open Claude/Antigravity sessions whose core sessions.owes_work is false (Unit 2 I-8):
@@ -299,8 +301,9 @@ bash scripts/oc.sh claude_restart --operations [--all] [--json]
 
 - **Warm restart:** reads the live host's `health` witness once, commits `planned` →
   `stopping_old`, sends verified pidfd SIGTERM to the old host, waits on the kernel exit event
-  and I-9 `gone`, advances to `old_stopped` → `starting_new`, spawns `serve` with `--_ready-fd`,
-  records the successor witness, blocks on the ready line with no deadline, and finishes
+  and I-9 `gone`, advances to `old_stopped` → `starting_new`, starts the held operation's
+  systemd instance with `--operation-id %i`, waits for notify with no deadline, then records
+  the instance MainPID's successor witness before finishing
   `completed` (or `failed_uncertain`).
 - **Compaction (`--compact-store`):** stops the old host (or accepts `--host-already-stopped` on
   `ENOENT`/`ECONNREFUSED`), acquires non-blocking `host.lock`, runs `wal_checkpoint(TRUNCATE)`,

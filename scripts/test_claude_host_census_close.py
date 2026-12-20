@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import errno
 import os
 from pathlib import Path
 import select
 import signal
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -26,12 +28,19 @@ def _spawn_sleeper(
     ignore_sigterm: bool = False,
 ) -> subprocess.Popen:
     code = (
-        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
         if ignore_sigterm
-        else "import time; time.sleep(60)"
+        else "import time; print('ready', flush=True); time.sleep(60)"
     )
     full_env = {**os.environ, **(env or {})}
-    return subprocess.Popen([sys.executable, "-c", code], env=full_env)
+    child = subprocess.Popen([sys.executable, "-c", code], env=full_env, stdout=subprocess.PIPE)
+    # Mirror /proc only after the fixture has executed and installed its signal policy.
+    assert child.stdout is not None
+    try:
+        assert child.stdout.readline() == b"ready\n"
+    finally:
+        child.stdout.close()
+    return child
 
 
 def _mirror_live_child_proc(proc_root: Path, pid: int, *, environ_bytes: bytes | None = None) -> dict:
@@ -70,6 +79,37 @@ def _make_stat_text(pid: int, state: str, ppid: int, start_ticks: int) -> str:
     # cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime
     rest = [state, str(ppid)] + ["0"] * 17 + [str(start_ticks)]
     return f"{pid} (proc) {' '.join(rest)}\n"
+
+
+def _busctl_result(returncode: int = 0):
+    """Fake CompletedProcess rejecting any stdout/stderr text access (KillUnit outcome never reads it)."""
+
+    class _Result:
+        def __init__(self) -> None:
+            self.returncode = returncode
+
+        @property
+        def stdout(self):
+            raise AssertionError("KillUnit stdout text must not be read")
+
+        @property
+        def stderr(self):
+            raise AssertionError("KillUnit stderr text must not be read")
+
+    return _Result()
+
+
+def _cgroup_world(tmp_path: Path, scope_unit: str = "oc-neon-teardown-g1.scope"):
+    """Private boot id, cgroup root with one engine-room.slice scope and populated cgroup.events."""
+    boot_file = tmp_path / "boot_id"
+    boot_file.write_text("boot-A\n", encoding="utf-8")
+    cg_root = tmp_path / "cgroup"
+    scope_dir = cg_root / "engine-room.slice" / scope_unit
+    scope_dir.mkdir(parents=True)
+    events = scope_dir / "cgroup.events"
+    events.write_text("populated 1\n", encoding="utf-8")
+    run_scope = f"/engine-room.slice/{scope_unit}"
+    return boot_file, cg_root, scope_dir, events, run_scope
 
 
 def test_stop_uses_pidfd_verified_against_start_ticks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -665,7 +705,7 @@ def test_stop_generation_replace_unreadable_witness_refuses_frontend_not_known(
 
 
 def test_scope_emptied_one_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """ONE scope-emptied rule (Design §3.1:27) + cgroup.kill + off-loop epoll wait without cgroup.procs."""
+    """ONE scope-emptied rule (Design §3.1:27) + KillUnit + off-loop epoll wait without cgroup.procs."""
     boot_file = tmp_path / "boot_id"
     boot_file.write_text("boot-A\n", encoding="utf-8")
     cg_root = tmp_path / "cgroup"
@@ -725,12 +765,12 @@ def test_scope_emptied_one_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     )
     assert res_reg == "not_known"
 
-    # 8. Off-loop _await_scope_emptied + stop_generation with cgroup.kill + real pipe-backed epoll waking loop.add_reader!
-    kill_file = scope_dir / "cgroup.kill"
-    kill_file.write_text("", encoding="utf-8")
+    # 8. Off-loop _await_scope_emptied + stop_generation with KillUnit + real pipe-backed epoll waking loop.add_reader!
     events.write_text("populated 1\n", encoding="utf-8")
 
     r_fd, w_fd = os.pipe()
+    real_epoll = select.epoll
+    kill_calls: list[list[str]] = []
 
     class _PipeEpoll:
         def register(self, _fd: int, _mask: int) -> None:
@@ -749,7 +789,12 @@ def test_scope_emptied_one_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         def close(self) -> None:
             pass
 
+    def _fake_busctl_run(argv, **kwargs):
+        kill_calls.append(list(argv))
+        return _busctl_result(0)
+
     monkeypatch.setattr(select, "epoll", _PipeEpoll)
+    monkeypatch.setattr(subprocess, "run", _fake_busctl_run)
     try:
         async def _run_scoped() -> dict:
             loop = asyncio.get_running_loop()
@@ -778,29 +823,509 @@ def test_scope_emptied_one_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         assert res_scoped["code"] is None
         assert res_scoped["scope"] == "/engine-room.slice/agy-gen-1.scope"
         assert res_scoped["detail"] == "orphans_ended (scope emptied)"
-        assert kill_file.read_text(encoding="ascii") == "1"
+        assert kill_calls == [[
+            "sudo", "-n", "/usr/bin/busctl", "--system", "call",
+            "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager", "KillUnit", "ssi",
+            "agy-gen-1.scope", "all", "9",
+        ]]
+        assert not (scope_dir / "cgroup.kill").exists()
     finally:
         os.close(r_fd)
         os.close(w_fd)
+        monkeypatch.setattr(select, "epoll", real_epoll)
 
-    # 9. cgroup.kill EACCES maps to not_known.
+    # 9. KillUnit refusal is decided by census.scope_emptied -> known refusal, never not_known/process_not_known.
     events.write_text("populated 1\n", encoding="utf-8")
-    kill_file.chmod(0o444)
-    try:
-        res_kill_err = asyncio.run(
-            close_task.stop_generation(
-                None,
-                "agy-scoped-2",
-                1,
-                witness=None,
-                run_scope="/engine-room.slice/agy-gen-1.scope",
-                recorded_boot_id="boot-A",
-                reason="close",
-                boot_id_path=boot_file,
-                cgroup_root=cg_root,
-            )
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs: _busctl_result(1))
+    res_kill_err = asyncio.run(
+        close_task.stop_generation(
+            None,
+            "agy-scoped-2",
+            1,
+            witness=None,
+            run_scope="/engine-room.slice/agy-gen-1.scope",
+            recorded_boot_id="boot-A",
+            reason="close",
+            stop_grace_s=0.1,
+            kill_grace_s=0.05,
+            boot_id_path=boot_file,
+            cgroup_root=cg_root,
         )
-        assert res_kill_err["status"] == "not_known"
-        assert res_kill_err["code"] == "process_not_known"
+    )
+    assert res_kill_err["status"] == "scope_stop_failed"
+    assert res_kill_err["code"] == "scope_kill_refused"
+    assert not (scope_dir / "cgroup.kill").exists()
+
+
+def _expected_killunit_argv(unit: str) -> list[str]:
+    return [
+        "sudo", "-n", "/usr/bin/busctl", "--system", "call",
+        "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager", "KillUnit", "ssi",
+        unit, "all", "9",
+    ]
+
+
+def _install_fake_busctl(monkeypatch: pytest.MonkeyPatch, *, returncode: int = 0, failure: str | None = None, on_call=None):
+    """Install a fake subprocess.run for the KillUnit door and return the recorded argv calls."""
+    calls: list[list[str]] = []
+
+    def _fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        if on_call is not None:
+            on_call()
+        if failure == "oserror":
+            raise OSError(errno.EACCES, "busctl launch refused")
+        return _busctl_result(returncode)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    return calls
+
+
+def test_scope_emptied_errno_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """§2.2: ENODEV/ENOENT with present parent -> emptied; parent missing or is_dir OSError -> not_known; other errno -> not_known."""
+    boot_file, cg_root, scope_dir, events, run_scope = _cgroup_world(tmp_path)
+    original_read_text = Path.read_text
+    original_is_dir = Path.is_dir
+    parent = scope_dir.parent
+    missing_root = tmp_path / "missing-cgroup"
+
+    def _events_raiser(err: OSError):
+        def _raise(self: Path, *args, **kwargs):
+            if self.name == "cgroup.events":
+                raise err
+            return original_read_text(self, *args, **kwargs)
+        return _raise
+
+    def _parent_check_error():
+        def _raise(self: Path, *args, **kwargs):
+            if self == parent:
+                raise OSError(errno.EIO, "I/O error")
+            return original_is_dir(self)
+        return _raise
+
+    for err_no in (errno.ENODEV, errno.ENOENT):
+        exc = OSError(err_no, os.strerror(err_no))
+        monkeypatch.setattr(Path, "read_text", _events_raiser(exc))
+        assert census.scope_emptied(run_scope, recorded_boot_id="boot-A", boot_id_path=boot_file, cgroup_root=cg_root) == "emptied"
+        assert census.scope_emptied(run_scope, recorded_boot_id="boot-A", boot_id_path=boot_file, cgroup_root=missing_root) == "not_known"
+        monkeypatch.setattr(Path, "is_dir", _parent_check_error())
+        try:
+            assert census.scope_emptied(run_scope, recorded_boot_id="boot-A", boot_id_path=boot_file, cgroup_root=cg_root) == "not_known"
+        finally:
+            monkeypatch.setattr(Path, "is_dir", original_is_dir)
+
+    # Real filesystem ENOENT keeps the same parent rule: present parent -> emptied; absent parent -> not_known.
+    monkeypatch.setattr(Path, "read_text", original_read_text)
+    events.unlink()
+    scope_dir.rmdir()
+    assert census.scope_emptied(run_scope, recorded_boot_id="boot-A", boot_id_path=boot_file, cgroup_root=cg_root) == "emptied"
+    parent.rmdir()
+    assert census.scope_emptied(run_scope, recorded_boot_id="boot-A", boot_id_path=boot_file, cgroup_root=cg_root) == "not_known"
+
+    # Any other errno (EACCES, EPERM, EIO, EAGAIN, EBUSY) stays not_known even with the parent present.
+    scope_dir.mkdir(parents=True)
+    events.write_text("populated 1\n", encoding="utf-8")
+    for err_no in (errno.EACCES, errno.EPERM, errno.EIO, errno.EAGAIN, errno.EBUSY):
+        monkeypatch.setattr(Path, "read_text", _events_raiser(OSError(err_no, os.strerror(err_no))))
+        assert census.scope_emptied(run_scope, recorded_boot_id="boot-A", boot_id_path=boot_file, cgroup_root=cg_root) == "not_known"
+
+
+@pytest.mark.parametrize("stage", ["open", "pread", "epoll_new", "epoll_register"])
+@pytest.mark.parametrize("err_no", [errno.ENOENT, errno.ENODEV])
+def test_await_scope_emptied_errno_delegates_to_census(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, err_no: int
+) -> None:
+    """§2.2: _await_scope_emptied returns census.scope_emptied on ENOENT/ENODEV from open, pread, or epoll; never not_known first."""
+    boot_file, cg_root, scope_dir, events, run_scope = _cgroup_world(tmp_path)
+    real_scope_emptied = census.scope_emptied
+    census_calls: list[str] = []
+
+    def _spy_scope_emptied(run_scope_arg, *, recorded_boot_id, boot_id_path, cgroup_root):
+        census_calls.append(run_scope_arg)
+        return real_scope_emptied(
+            run_scope_arg,
+            recorded_boot_id=recorded_boot_id,
+            boot_id_path=boot_id_path,
+            cgroup_root=cgroup_root,
+        )
+
+    monkeypatch.setattr(census, "scope_emptied", _spy_scope_emptied)
+    err = OSError(err_no, os.strerror(err_no))
+
+    def _empty_then_raise() -> None:
+        events.write_text("populated 0\n", encoding="utf-8")
+
+    if stage == "open":
+        real_open = os.open
+
+        def _fake_open(path, flags, *args, **kwargs):
+            if Path(path) == events:
+                _empty_then_raise()
+                raise err
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _fake_open)
+    elif stage == "pread":
+        def _fake_pread(fd, n, off):
+            _empty_then_raise()
+            raise err
+
+        monkeypatch.setattr(os, "pread", _fake_pread)
+    elif stage == "epoll_new":
+        def _fake_epoll():
+            _empty_then_raise()
+            raise err
+
+        monkeypatch.setattr(select, "epoll", _fake_epoll)
+    else:
+        class _FailingRegisterEpoll:
+            def register(self, fd, mask):
+                _empty_then_raise()
+                raise err
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(select, "epoll", lambda: _FailingRegisterEpoll())
+
+    result = asyncio.run(
+        close_task._await_scope_emptied(
+            run_scope,
+            recorded_boot_id="boot-A",
+            wait_s=1.0,
+            boot_id_path=boot_file,
+            cgroup_root=cg_root,
+        )
+    )
+    assert result == "emptied"
+    assert len(census_calls) == 2  # initial populated read + delegated census.scope_emptied after the errno
+
+
+@pytest.mark.parametrize("stage", ["open", "pread", "epoll_new", "epoll_register"])
+@pytest.mark.parametrize("err_no", [errno.EACCES, errno.EPERM, errno.EIO])
+def test_await_scope_emptied_other_errno_stays_not_known(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, err_no: int
+) -> None:
+    """§2.2: any other OSError on open/pread/epoll remains not_known without a second reader call."""
+    boot_file, cg_root, scope_dir, events, run_scope = _cgroup_world(tmp_path)
+    real_scope_emptied = census.scope_emptied
+    census_calls: list[str] = []
+
+    def _spy_scope_emptied(*args, **kwargs):
+        census_calls.append(args[0] if args else "")
+        return real_scope_emptied(*args, **kwargs)
+
+    monkeypatch.setattr(census, "scope_emptied", _spy_scope_emptied)
+    err = OSError(err_no, os.strerror(err_no))
+
+    if stage == "open":
+        real_open = os.open
+
+        def _fake_open(path, flags, *args, **kwargs):
+            if Path(path) == events:
+                raise err
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _fake_open)
+    elif stage == "pread":
+        def _fake_pread(fd, n, off):
+            raise err
+
+        monkeypatch.setattr(os, "pread", _fake_pread)
+    elif stage == "epoll_new":
+        def _fake_epoll():
+            raise err
+
+        monkeypatch.setattr(select, "epoll", _fake_epoll)
+    else:
+        class _FailingRegisterEpoll:
+            def register(self, fd, mask):
+                raise err
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(select, "epoll", lambda: _FailingRegisterEpoll())
+
+    result = asyncio.run(
+        close_task._await_scope_emptied(
+            run_scope,
+            recorded_boot_id="boot-A",
+            wait_s=1.0,
+            boot_id_path=boot_file,
+            cgroup_root=cg_root,
+        )
+    )
+    assert result == "not_known"
+    assert len(census_calls) == 1
+
+
+def test_stop_generation_killunit_runs_off_loop_in_worker_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§2.3: KillUnit argv exact and invoked via asyncio.to_thread while the listener loop stays responsive."""
+    boot_file, cg_root, scope_dir, events, run_scope = _cgroup_world(tmp_path, "oc-neon-kill-g1.scope")
+    calls: list[dict] = []
+    entered = threading.Event()
+    release = threading.Event()
+    main_ident = threading.get_ident()
+
+    def _blocking_busctl(argv, **kwargs):
+        calls.append({"argv": list(argv), "kwargs": dict(kwargs), "thread": threading.current_thread()})
+        entered.set()
+        assert release.wait(timeout=5.0), "listener loop never ticked while KillUnit blocked"
+        events.write_text("populated 0\n", encoding="utf-8")
+        return _busctl_result(0)
+
+    monkeypatch.setattr(subprocess, "run", _blocking_busctl)
+
+    async def _run() -> tuple[dict, int]:
+        ticks = 0
+
+        async def _ticker() -> None:
+            nonlocal ticks
+            for _ in range(200):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.005)
+            if not entered.is_set():
+                return
+            for _ in range(5):
+                await asyncio.sleep(0.01)
+                ticks += 1
+            release.set()
+
+        ticker = asyncio.create_task(_ticker())
+        res = await close_task.stop_generation(
+            None,
+            "agy-killunit-1",
+            1,
+            witness=None,
+            run_scope=run_scope,
+            recorded_boot_id="boot-A",
+            reason="close",
+            stop_grace_s=0.1,
+            kill_grace_s=2.0,
+            boot_id_path=boot_file,
+            cgroup_root=cg_root,
+        )
+        await ticker
+        return res, ticks
+
+    res, ticks = asyncio.run(_run())
+    assert ticks >= 5
+    assert len(calls) == 1
+    assert calls[0]["thread"] is not threading.main_thread()
+    assert calls[0]["thread"].ident != main_ident
+    assert calls[0]["argv"] == _expected_killunit_argv("oc-neon-kill-g1.scope")
+    assert not any("--timeout" in part for part in calls[0]["argv"])
+    assert "timeout" not in calls[0]["kwargs"]
+    assert res["status"] == "orphans_ended"
+    assert res["code"] is None
+    assert res["scope"] == run_scope
+    assert res["detail"] == "orphans_ended (scope emptied)"
+    assert not (scope_dir / "cgroup.kill").exists()
+
+
+@pytest.mark.parametrize("reason", ["close", "replace"])
+@pytest.mark.parametrize("failure", ["nonzero", "oserror"])
+def test_stop_generation_killunit_failure_populated_is_scope_stop_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str, failure: str
+) -> None:
+    """§2.3: any KillUnit failure with census populated -> scope_stop_failed/scope_kill_refused (never process_not_known)."""
+    boot_file, cg_root, scope_dir, events, run_scope = _cgroup_world(tmp_path, "oc-neon-fail-g1.scope")
+    calls = _install_fake_busctl(
+        monkeypatch,
+        returncode=-1 if failure == "nonzero" else 0,
+        failure=None if failure == "nonzero" else "oserror",
+    )
+
+    res = asyncio.run(
+        close_task.stop_generation(
+            None,
+            "agy-fail-1",
+            1,
+            witness=None,
+            run_scope=run_scope,
+            recorded_boot_id="boot-A",
+            reason=reason,  # type: ignore[arg-type]
+            stop_grace_s=0.1,
+            kill_grace_s=0.05,
+            boot_id_path=boot_file,
+            cgroup_root=cg_root,
+        )
+    )
+    assert calls == [_expected_killunit_argv("oc-neon-fail-g1.scope")]
+    assert res["status"] == "scope_stop_failed"
+    assert res["code"] == "scope_kill_refused"
+    assert res["reason"] == reason
+    assert res["pids"] == []
+    assert res["scope"] == run_scope
+    assert not (scope_dir / "cgroup.kill").exists()
+
+
+@pytest.mark.parametrize("failure", ["nonzero", "oserror"])
+def test_stop_generation_killunit_failure_emptied_takes_success_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """§2.3: after a KillUnit failure, census emptied takes the existing success path (orphans_ended)."""
+    boot_file, cg_root, scope_dir, events, run_scope = _cgroup_world(tmp_path, "oc-neon-fail-empty-g1.scope")
+    calls = _install_fake_busctl(
+        monkeypatch,
+        returncode=1,
+        failure=None if failure == "nonzero" else "oserror",
+        on_call=lambda: events.write_text("populated 0\n", encoding="utf-8"),
+    )
+
+    res = asyncio.run(
+        close_task.stop_generation(
+            None,
+            "agy-fail-empty-1",
+            1,
+            witness=None,
+            run_scope=run_scope,
+            recorded_boot_id="boot-A",
+            reason="close",
+            stop_grace_s=0.1,
+            kill_grace_s=0.05,
+            boot_id_path=boot_file,
+            cgroup_root=cg_root,
+        )
+    )
+    assert calls == [_expected_killunit_argv("oc-neon-fail-empty-g1.scope")]
+    assert res["status"] == "orphans_ended"
+    assert res["code"] is None
+    assert res["detail"] == "orphans_ended (scope emptied)"
+    assert res["pids"] == []
+
+
+def test_stop_generation_killunit_failure_not_known_census_is_scope_stop_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§2.3: after a KillUnit failure, census not_known is also the known refusal, not not_known."""
+    boot_file, cg_root, scope_dir, events, run_scope = _cgroup_world(tmp_path, "oc-neon-fail-nk-g1.scope")
+
+    def _remove_scope_tree() -> None:
+        events.unlink()
+        scope_dir.rmdir()
+        scope_dir.parent.rmdir()
+
+    calls = _install_fake_busctl(monkeypatch, returncode=1, on_call=_remove_scope_tree)
+    res = asyncio.run(
+        close_task.stop_generation(
+            None,
+            "agy-fail-nk-1",
+            1,
+            witness=None,
+            run_scope=run_scope,
+            recorded_boot_id="boot-A",
+            reason="close",
+            stop_grace_s=0.1,
+            kill_grace_s=0.05,
+            boot_id_path=boot_file,
+            cgroup_root=cg_root,
+        )
+    )
+    assert calls == [_expected_killunit_argv("oc-neon-fail-nk-g1.scope")]
+    assert res["status"] == "scope_stop_failed"
+    assert res["code"] == "scope_kill_refused"
+    assert res["scope"] == run_scope
+
+
+def test_stop_generation_invalid_scope_segment_refuses_without_killunit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§2.3: final run_scope segment must end .scope; invalid segment is the existing invalid-path not_known without busctl."""
+    boot_file, cg_root, scope_dir, events, _ = _cgroup_world(tmp_path, "oc-neon-nosuffix-g1")
+    calls: list[list[str]] = []
+
+    def _fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return _busctl_result(0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    res = asyncio.run(
+        close_task.stop_generation(
+            None,
+            "agy-invalid-seg-1",
+            1,
+            witness=None,
+            run_scope="/engine-room.slice/oc-neon-nosuffix-g1",
+            recorded_boot_id="boot-A",
+            reason="close",
+            stop_grace_s=0.1,
+            kill_grace_s=0.05,
+            boot_id_path=boot_file,
+            cgroup_root=cg_root,
+        )
+    )
+    assert calls == []
+    assert res["status"] == "not_known"
+    assert res["code"] == "process_not_known"
+    assert "invalid" in res["detail"]
+    assert res["scope"] == "/engine-room.slice/oc-neon-nosuffix-g1"
+    assert not (scope_dir / "cgroup.kill").exists()
+
+
+@pytest.mark.parametrize("stage", ["epoll_event", "pread_event"])
+@pytest.mark.parametrize(("err_no", "expected"), [
+    (errno.ENOENT, "populated"),
+    (errno.ENODEV, "populated"),
+    (errno.EACCES, "not_known"),
+    (errno.EIO, "not_known"),
+])
+def test_scope_event_errors_follow_the_same_single_reader_rule(tmp_path, monkeypatch, stage, err_no, expected):
+    """A callback error delegates removal errno once, even if the direct reader still says populated."""
+    boot_file, cg_root, scope_dir, events, run_scope = _cgroup_world(tmp_path)
+    read_fd, write_fd = os.pipe()
+    pread = os.pread
+    reads = 0
+    census_calls = []
+    scope_reader = census.scope_emptied
+
+    def observed_reader(*args, **kwargs):
+        census_calls.append(args[0])
+        return scope_reader(*args, **kwargs)
+
+    class EventEpoll:
+        def register(self, fd, mask):
+            pass
+
+        def fileno(self):
+            return read_fd
+
+        def poll(self, timeout):
+            os.read(read_fd, 1)
+            if stage == "epoll_event":
+                raise OSError(err_no, "Fixture event error")
+            return []
+
+        def close(self):
+            pass
+
+    def event_pread(fd, size, offset):
+        nonlocal reads
+        reads += 1
+        if stage == "pread_event" and reads > 1:
+            raise OSError(err_no, "Fixture read error")
+        return pread(fd, size, offset)
+
+    monkeypatch.setattr(select, "epoll", EventEpoll)
+    monkeypatch.setattr(os, "pread", event_pread)
+    monkeypatch.setattr(census, "scope_emptied", observed_reader)
+
+    async def run():
+        asyncio.get_running_loop().call_soon(os.write, write_fd, b"x")
+        return await close_task._await_scope_emptied(
+            run_scope, recorded_boot_id="boot-A", wait_s=1,
+            boot_id_path=boot_file, cgroup_root=cg_root,
+        )
+
+    try:
+        assert asyncio.run(run()) == expected
+        assert len(census_calls) == (3 if err_no in (errno.ENOENT, errno.ENODEV) else 2)
     finally:
-        kill_file.chmod(0o600)
+        os.close(read_fd)
+        os.close(write_fd)

@@ -74,6 +74,7 @@ UNITS: tuple[str, ...] = (
     f"{WORKFLOWY_TAB}.timer",
     f"{WINDOWS_WATCH}.service",
     f"{WINDOWS_WATCH}.timer",
+    "oc-claude-host@.service",
 )
 UNIT_TIMERS: tuple[str, ...] = (
     f"{INFRA_WATCH}.timer",
@@ -255,14 +256,15 @@ def unit_text(
 #   id=oc-engine@install_commands,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Build the exact Destination 2 installation commands for all 14 declared Unit 4 units (oc-engine.service, oc-engine-alert.service, oc-infra-watch, oc-engine-daily, oc-seat-cutoff, oc-access-heal, oc-workflowy-tab, oc-windows-watch), verifying all 6 timers against config/field_ownership.toml [[units]] (system manager) with zero sudoers preflight.,
+#   comment=Build installation commands for the engine units and the non-enabled Claude host template, or render/install only the explicitly selected units with daemon-reload and no enable. The default engine installation verifies all 6 timers against config/field_ownership.toml [[units]] and enables only its existing engine service and timers; zero sudoers preflight.,
 # ]
 def install_commands(
     unit_dir: Path = UNIT_DIR,
     *,
     config_path: str | os.PathLike[str] | None = None,
+    unit_names: Sequence[str] | None = None,
 ) -> list[list[str]]:
-    """Return exact install commands for all 14 declared Unit 4 units after verifying timer rows in `[[units]]`."""
+    """Install the engine units or an explicit selection; selected-only installation never enables units."""
     rows = _load_unit_registry_rows(config_path=config_path)
     timer_managers = {
         row["timer"]: row["manager"]
@@ -275,12 +277,14 @@ def install_commands(
                 f"timer {timer_name!r} must be declared with manager='system' in config/field_ownership.toml [[units]]"
             )
     commands: list[list[str]] = []
-    for name in UNITS:
+    for name in UNITS if unit_names is None else unit_names:
         target = unit_dir / name
         commands.append(["sudo", "-n", "tee", str(target)])
         commands.append(["sudo", "-n", "chmod", "0644", str(target)])
+    commands.append(["sudo", "-n", "systemctl", "daemon-reload"])
+    if unit_names is not None:
+        return commands
     return commands + [
-        ["sudo", "-n", "systemctl", "daemon-reload"],
         ["sudo", "-n", "systemctl", "enable", f"{UNIT}.service"],
         *(["sudo", "-n", "systemctl", "enable", "--now", timer_name] for timer_name in UNIT_TIMERS),
     ]

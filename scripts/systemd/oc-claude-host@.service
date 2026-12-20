@@ -1,0 +1,17 @@
+[Unit]
+Description=Claude host for restart operation %i
+After=network.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+WorkingDirectory=@REPO@
+Slice=engine-room.slice
+# Native Claude children stay alive in this cgroup for warm adoption.
+KillMode=process
+Restart=no
+TimeoutStartSec=infinity
+ExecStart=/bin/bash "@REPO@/scripts/claude_host.sh" --operation-id %i serve
