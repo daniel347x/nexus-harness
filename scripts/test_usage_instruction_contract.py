@@ -373,3 +373,22 @@ def test_allocator_diagram_telemetry_synopsis_names_required_figure():
     )
     for choice in choices:
         assert f"`{choice.value}`" in paragraph
+
+
+def test_stores_diagram_managed_versions_are_current_code_declarations():
+    tree = ast.parse((SCRIPTS / "engine/store.py").read_text())
+    declarations = {
+        node.target.id: ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+        and node.target.id in ("MODULES", "SCHEMA_CODE_VERSIONS")
+    }
+    versions = declarations["SCHEMA_CODE_VERSIONS"]
+    guide = (ROOT / "docs/architecture/opc-stores.md").read_text()
+    database = guide.split('EDB[("', 1)[1].split('")]', 1)[0]
+    assert f"state v{versions['state'][0]}" in database
+    assert f"boom v{versions['prog.boom'][0]}" in database
+    assert "declared versions" in database
+    assert f"{len(declarations['MODULES'])} write modules" in database
+    kept = sum(status == "kept" for _, status in versions.values())
+    assert f"{kept} kept schemas" in database
