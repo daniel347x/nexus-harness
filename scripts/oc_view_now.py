@@ -1,24 +1,24 @@
-"""The boom's NOW view: what is running, and what was recently active, one program per line.
+"""The boom's NOW view over collected Room facts and labelled History.
 
-`oc.sh view` (bare) lists every program and Manager job with activity inside the window (default 48 hours):
-the running first, then the programs that need Dan (their 📇 card says halted), then the newest
-finished (a card's Owed follow-ups on the row). `-v` adds, per running or needs-you program, the card's Purpose | Result | Owed, the records pointers,
-the current Conductor's newest assistant messages and latest tool call, the previous Conductor's closing turn ending
-with its final message, the busy workers and the program's account (oc_view_summary; `--no-summary` skips it, so no
-model or agent runs: the Manager's check-in, `-v --since 1h --no-summary`). `oc.sh view "[ap:PROG]" -v` is
-the same block for one program, whatever its age.
+`oc.sh view` uses a default 48-hour window, retaining observed busy sessions outside it.
+Rows sort paused, running, needs-you and finished; compact selection keeps ten finished
+programs unless `--all` is given. `-v` expands all needs-you programs and enough newest
+running programs to reach ten, retaining at least three running programs when available.
+A named `oc.sh view "[ap:PROG]" -v` selects that program whatever its age.
 
-Sources, all read-only: OpenCode's own database for the session window and the messages (the API when the
-database cannot be read), the Claude host's inventory and transcripts, the local 📇 card store (ProgramCards),
-the seal ledger, the star store, and History's program units through `--find`'s index (history_rows): a program
-whose conversations were all trimmed keeps its row, marked 📦 trimmed, under its real name. A program whose
-Conductors are shown (running, or expanded by `-v`) also gets its sessions of any age, as a named program does,
-so an idle Conductor older than the window and its predecessors still appear. Program lines show their kind
-from Room evidence, exact non-warm live plus History member reach across all three backends, and first and last activity
-in Eastern time. Manager jobs show their kind and activity range too. The compact view makes no Workflowy call;
-verbose and `--records` read each program root note once, cache-only (oc_view.read_program_records_bounded).
-Text and --json project the same built
-snapshot, including selections, omissions and verbose material; JSON never renders or pushes a modal.
+Session, program, seat, kind and star facts come through Room; ProgramCards.load projects
+the canonical card, open Owed and reports. History supplies labelled archived program rows.
+This is not a native-process census or an exact lifetime member union: JSON agentCount uses
+the larger observed member count or History count, and text rows do not print that count.
+Selected verbose messages use oc_view_reports.report_messages, routed by Room's engine fact;
+busy OpenCode relay markers use proxy status.
+
+oc_view.read_program_records supplies Room records pointers, not Workflowy root-note scraping.
+The `--records` or verbose branch requests those pointers unless `--no-workflowy` is set.
+Optional accounts delegate to oc_view_summary; `--no-summary` skips account generation and
+display, not the selected card/message reads. Named blocks use the whole card projection and
+selected current/previous Conductor texts; all-program text uses compact cards and excerpts.
+Text and --json project the same built snapshot, selections and omissions. JSON pushes no modal.
 """
 from __future__ import annotations
 

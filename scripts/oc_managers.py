@@ -21,7 +21,7 @@ Every section is one authoritative owner's read:
   - Archive: oc_archive_daily.systemd_status() + newest daily-*.json in oc_archive_daily.report_dir().
   - Sign-in: Room.login_selection() + claude_headless.accounts live auth_status / validate_engine_auth
     (zero Mail read).
-  - Jobs: live `systemctl show` on the 11 Unit 8 Linux units and `schtasks.exe /Query /TN <task> /V /FO CSV`
+  - Jobs: live `systemctl show` on the 12 Unit 8 Linux units and `schtasks.exe /Query /TN <task> /V /FO CSV`
     on the 2 Windows tasks (display only, zero unapproved time limits).
 
 Strictly read-only (Store.reader): zero writes, zero Workflowy scraping, zero swallowed errors.

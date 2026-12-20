@@ -1,4 +1,4 @@
-"""Dan's 2026-12-07 Neon ban for standing and background work (R7, Desk D-728).
+"""Dan's 2026-12-07 Neon ban on background work.
 
 This module is the ban's sole home. Every classification reads strictly from the declared
 ``background_work`` table in ``config/allocator-providers.json`` (``standing_roles``, ``rows``,
@@ -122,7 +122,7 @@ def classify(c: Classification, *, path: str | Path | None = None) -> str:
 #   id=background-seat-policy@neon_allowed,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Single predicate for Dan's 2026-12-07 Neon background ban (R7, Desk D-728): validates own Classification (requiring own.launcher) plus optional one-hop parent/source seat and row strictly against config/allocator-providers.json background_work (delegating row membership to allocator_providers.validate_row) without short-circuiting; carried/unrecorded None parents admit Neon.,
+#   comment=Single predicate for Dan's 2026-12-07 Neon background ban: validates own Classification (requiring own.launcher) plus optional one-hop parent/source seat and row strictly against config/allocator-providers.json background_work (delegating row membership to allocator_providers.validate_row) without short-circuiting; carried/unrecorded None parents admit Neon.,
 # ]
 def neon_allowed(
     *,
@@ -168,7 +168,7 @@ def neon_allowed(
 #   id=background-seat-policy@check_launch,
 #   slice_labels=opc-basic,opc-allocator,opc-agents-prompts,
 #   kind=ast,
-#   comment=Sole enforcement point for Dan's 2026-12-07 Neon background ban (R7, Desk D-728): runs neon_allowed on every birth across all engines so undeclared identifiers refuse everywhere, raises BackgroundSeatError(neon_forbidden_for_background) when backend == 'antigravity' and not allowed, and returns 'foreground' or 'background'.,
+#   comment=Sole enforcement point for Dan's 2026-12-07 Neon background ban: runs neon_allowed on every birth across all engines so undeclared identifiers refuse everywhere, raises BackgroundSeatError(neon_forbidden_for_background) when backend == 'antigravity' and not allowed, and returns 'foreground' or 'background'.,
 # ]
 def check_launch(
     *,
@@ -191,7 +191,7 @@ def check_launch(
     )
     if backend == "antigravity" and not allowed:
         raise BackgroundSeatError(
-            "neon_forbidden_for_background: Neon is forbidden for standing or background work "
+            "neon_forbidden_for_background: Neon is forbidden for background work "
             "(Dan's instruction, December 7, 2026). Choose any non-Neon seat. Nothing started.",
             code="neon_forbidden_for_background",
         )

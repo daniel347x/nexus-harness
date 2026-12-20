@@ -10,8 +10,8 @@ Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
 # Every packed file's checksum, database quick_check, Git fsck (copies temporarily unpacked on the Linux stage),
 # every JSON in the data groups, every C delta's base and the Library's sets. Sunday 09:30 is past the worst case of
-# the daily base (05:15-06:15), the Library (06:15-09:15) and SyncBack (08:45-09:15); it waits for the lock like the
-# daily base (up to verify_lock_wait_seconds, 3600), and the 15-minute runs it displaces are expected skips. A failed
+# the daily base (05:15-06:15), the Library (06:15-09:15) and SyncBack (08:45-09:15). It blocks on run.lock with
+# no separate lock-wait deadline; TimeoutStartSec below covers the whole service. Displaced 15-minute runs skip. A failed
 # check exits 1 and turns oc.sh backup status red.
 ExecStart=/bin/bash "@OC_SH@" backup verify
 ExecStopPost=/bin/bash "@OC_SH@" engine stopped

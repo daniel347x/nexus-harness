@@ -9,8 +9,8 @@ Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
 # Started by its own timer, wsl-backup-library.timer (05:35), so the Library builds from that day's local snapshots
-# and never from a daily unit's success. Every backup run serializes on run.lock; this one waits up to
-# library_lock_wait_seconds (3600) for a running daily base, then builds. Excludes ordinary K Git data and keeps off
+# and never from a daily unit's success. This standalone Library job blocks on run.lock with
+# no separate lock-wait deadline; TimeoutStartSec below covers the whole service. Excludes ordinary K Git data and keeps off
 # SyncBack's 08:45-09:15 window; wsl-backup-1h.service catches up after.
 ExecStart=/bin/bash "@OC_SH@" backup library
 ExecStopPost=/bin/bash "@OC_SH@" engine stopped

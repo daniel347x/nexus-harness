@@ -396,10 +396,10 @@
   //   id=opc-pane@noteRetainedPills,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The note and Boom one-text windows expose existing retained operations only when their core box has more than one pill. Stable buttons select real ids through tapPill; no plus action text copy recovery version or new words owner is added.,
+  //   comment=The note and Boom one-text windows expose existing retained operations in the shared horizontally scrolling draft row only when their core box has more than one pill. Stable buttons select real ids through tapPill without wrapping over the editor or Save; no plus action text copy recovery version or new words owner is added.,
   // ]
   function retainedPills(c, box) {
-    const node = el('div', 'opc-note-retained'), buttons = new Map();
+    const node = el('div', 'opc-note-retained dr-row'), buttons = new Map();
     node.setAttribute('aria-label', 'Kept operations');
     function paint(s) {
       const ids = s.order[box] || [];

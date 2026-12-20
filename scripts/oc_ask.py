@@ -45,7 +45,7 @@ _HEADS = ("Dan's question (relayed by", "Question from ")
 
 
 class Refused(Exception):
-    """Nothing was sent, or the request cannot be satisfied: CLI exit 4."""
+    """CLI refusal or unsatisfied observation; does not imply that no Mail message committed."""
 
     def __init__(self, message: str, after: list[str] | None = None) -> None:
         super().__init__(message)
@@ -742,7 +742,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return ask(a)
     except Refused as err:
-        print(f"⛔ REFUSED: {err}. Nothing sent.", file=sys.stderr)
+        print(f"⛔ REFUSED: {err}.", file=sys.stderr)
         for line in err.after:
             print(line, file=sys.stderr)
         return EXIT_ATTENTION

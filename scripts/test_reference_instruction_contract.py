@@ -1010,3 +1010,282 @@ def test_phone_chip_guide_does_not_promise_a_cache_or_free_provider_reads():
     for current in ("STRIP_USAGE_MS", "90 s", "15 s", "raw CLI object",
                     "versioned usage envelope", "not a server cache"):
         assert current in phone
+
+
+def test_steer_reference_uses_explicit_recipients_not_coverage_or_prefix_resolution():
+    text = " ".join(_section("Steering: `oc.sh steer`").split())
+    assert "bare `--manager`, `current` and `inbox` address `role:inbox`" in text
+    for current in (
+        "`--manager desk` addresses `role:desk`",
+        "`--manager primary` addresses `role:primary`",
+        "exact recorded session id", "not a unique-prefix lookup",
+        "not watch coverage or a page tag",
+    ):
+        assert current in text
+    for obsolete in ("else the current primary", "standing agent page", "or unique prefix"):
+        assert obsolete not in text
+
+
+def test_steer_reference_separates_recorded_sender_labels_from_ruling_authority():
+    text = " ".join(_section("Steering: `oc.sh steer`").split())
+    assert "other ordinary callers use `session ID`" in text
+    for current in (
+        "recorded primary-seat metadata", "integer seat number",
+        "`manager_fork` alone is non-Manager",
+        "missing session identity is refused",
+        "complete role-specific label projection", "actual ruling grant",
+    ):
+        assert current in text
+    assert "from a Manager or its fork, relays Dan" not in text
+
+
+def test_steer_reference_names_the_optional_record_parent_and_commit_boundary():
+    text = " ".join(_section("Steering: `oc.sh steer`").split())
+    assert "capture requires explicit `--record`" in text
+    for current in (
+        "target's recorded socket", "caller's recorded socket",
+        "program's recorded `notes_ap`", "no root or ConductorState fallback",
+        "post-commit freeze failure", "does not undo the committed message",
+        "keyed retry", "required filing",
+    ):
+        assert current in text
+    for obsolete in ("always recorded", "with or without `--record`", "`in_flight`"):
+        assert obsolete not in text
+
+
+def test_steer_reference_does_not_teach_ignored_reminder_or_idle_force_behavior():
+    text = " ".join(_section("Steering: `oc.sh steer`").split())
+    assert "no current worker-reminder injection" in text
+    for current in (
+        "`--no-reminder` is parsed", "direct-steer reminder remains required",
+        "`--force-context`", "not an idle-worker override",
+        "pre-commit refusal", "replacement command is not guaranteed",
+    ):
+        assert current in text
+    assert "`--force` sends even if the worker is idle" not in text
+
+
+def test_ask_refusal_output_does_not_claim_that_an_existing_ask_was_never_sent():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_ask.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    text = ast.get_source_segment(source, main)
+    assert "Nothing sent." not in text
+    assert "REFUSED:" in text
+
+
+def test_ask_refusal_docstring_distinguishes_observation_from_a_no_send_receipt():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_ask.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    refused = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "Refused")
+    text = ast.get_docstring(refused)
+    assert "does not imply" in text
+    assert "observation" in text
+    assert "Mail message committed" in text
+
+
+def test_manager_help_counts_its_declared_linux_job_inventory():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_managers.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    inventory = next(
+        node.value for node in module.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "UNIT8_LINUX_UNITS"
+    )
+    count = len(ast.literal_eval(inventory))
+    assert f"the {count} Unit 8 Linux units" in ast.get_docstring(module)
+
+
+def test_now_module_docs_name_room_records_not_retired_local_stores():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_view_now.py").read_text(encoding="utf-8")
+    text = " ".join(ast.get_docstring(ast.parse(source)).split())
+    assert "local 📇 card store" not in text
+    for current in (
+        "Room", "ProgramCards.load", "History", "report_messages",
+        "read_program_records", "--records", "--no-workflowy",
+        "not Workflowy root-note scraping", "not a native-process census",
+    ):
+        assert current in text
+
+
+def test_now_reference_names_current_room_and_message_reading_owners():
+    text = " ".join(_section("The boom").split("**Finding a program:", 1)[0].split())
+    assert "OpenCode's own database read-only" not in text
+    for current in (
+        "Room.open_sessions", "Room.sessions_born", "Room.programs",
+        "ProgramCards.load", "Room.marks", "report_messages",
+        "Room.program", "Room.seat", "Room.reports",
+        "not a Workflowy root-note read", "not a native-process census",
+    ):
+        assert current in text
+    assert "cards, seals and stars from their local stores" not in text
+
+
+def test_now_reference_separates_text_rows_from_observed_json_agent_counts():
+    text = " ".join(_section("The boom").split("**Finding a program:", 1)[0].split())
+    assert "total agents across both backends" not in text
+    for current in (
+        "paused programs first", "running, needs-you and finished",
+        "open Owed", "agentCount", "larger of", "not an exact lifetime union",
+        "does not print that agent count", "--all", "selected window",
+    ):
+        assert current in text
+
+
+def test_now_reference_keeps_no_summary_selection_and_variable_output_explicit():
+    text = " ".join(_section("The boom").split("**Finding a program:", 1)[0].split())
+    assert "deterministic and back in seconds" not in text
+    for current in (
+        "all needs-you programs", "at least three running programs",
+        "current Conductor's newest two selected messages",
+        "whole recorded card projection", "ProgramCards.load",
+        "160 characters", "100 at the end", "up to four other busy sessions",
+        "no fixed time or token-size guarantee", "non-verbose named selector rejects",
+    ):
+        assert current in text
+    assert "cache-only read of each shown root note" not in text
+
+
+def test_now_reference_names_three_source_statuses_and_visible_core_errors():
+    text = " ".join(_section("The boom").split())
+    assert "`sourceStatus` names actual OpenCode and Claude availability." not in text
+    for current in (
+        "`opencode`, `claude` and `antigravity`",
+        "Room-backed NOW observation", "not a direct native-health probe",
+        "core read failure", "error envelope", "not a certified empty inventory",
+    ):
+        assert current in text
+
+
+def test_find_result_hints_do_not_certify_a_historical_fork_as_a_live_reader():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_view_find.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    function = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "match_lines")
+    text = ast.get_source_segment(source, function)
+    assert "the fork still holds its context" not in text
+    for current in (
+        "--file QUESTION_FILE", "recorded fork id, not proof of a live reader",
+        "this row supplies no current ask recipient",
+    ):
+        assert current in text
+
+
+def test_view_module_docs_distinguish_inspection_from_enabled_generation():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_view.py").read_text(encoding="utf-8")
+    text = " ".join(ast.get_docstring(ast.parse(source)).split())
+    assert "Observation only: this script never sends a message" not in text
+    for current in (
+        "Ordinary inspection does not message the observed sessions",
+        "not completion or acceptance",
+        "Enabled NOW account/question work delegates to oc_view_summary",
+        "--no-summary", "generation and display",
+    ):
+        assert current in text
+
+
+def test_fork_result_view_hints_do_not_certify_a_recorded_session_as_live():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_view.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    function = next(node for node in module.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "run_result_pages")
+    text = ast.get_source_segment(source, function)
+    assert "the fork still holds its context" not in text
+    for current in (
+        "--file QUESTION_FILE", "recorded fork id, not proof of a live reader",
+        "the page alone does not establish a current recipient",
+    ):
+        assert current in text
+
+
+def test_named_recent_reference_preserves_the_unrepaired_window_contract():
+    text = " ".join(_section("The boom").split())
+    assert "window.failed" in text
+    for current in (
+        "status_ok", "before session rendering", "modal request can precede",
+        "complete named/recent visualization remains required",
+        "not the authored root-note registry", "not successful runtime proof",
+        "programless sessions remain separate entries",
+    ):
+        assert current in text
+
+
+def test_running_verification_and_account_reference_do_not_invent_root_deadlines():
+    text = " ".join(_section("The boom").split())
+    assert "cache-only records read replaces its live enrichment" not in text
+    for current in (
+        "Room.programs(running=True)", "up to four", "Room.program",
+        "no Workflowy root-note byte/deadline plan",
+        "24 calls", "64 KiB", "max_lines 24",
+        "no 4.5-second deadline", "errors propagate",
+    ):
+        assert current in text
+    assert "count/byte/deadline bounded" not in text
+
+
+def test_recent_reference_names_projected_labels_and_actual_group_boundaries():
+    text = " ".join(_section("The boom").split())
+    assert "label and seat-number fields are not forwarded" in text
+    for current in (
+        "(unlabelled)", "every collected member", "without helper or same-socket merging",
+        "only standalone Manager entries", "no parked-base exclusion",
+        "complete ownership-aware visualization remains required",
+    ):
+        assert current in text
+    assert "Recorded Manager conversations are excluded before selecting N." not in text
+
+
+def test_full_reference_does_not_promise_a_parked_base_filter():
+    text = " ".join(_section("The boom").split())
+    assert "excluding parked bases" not in text
+    for current in (
+        "collected entry member not already emitted", "without parked-base filtering",
+        "intended parked-base treatment remains required", "not successful runtime proof",
+    ):
+        assert current in text
+
+
+def test_sid_reference_preserves_exact_then_unique_room_resolution():
+    text = " ".join(_section("The boom").split())
+    assert "`--sid` accepts an exact ID or a unique recorded prefix" in text
+    for current in (
+        "Room.session", "Room.session_by_prefix", "selector mismatch",
+        "not an engine inferred from SID spelling",
+    ):
+        assert current in text
+
+
+def test_view_reference_keeps_room_shows_distinct_from_lifecycle_overlays():
+    text = " ".join(_section("The boom").split())
+    assert "`shows` is a display projection, not a lifecycle enum" in text
+    for current in (
+        "`running`", "`prompt open`", "`waiting (requires action)`", "`not known`",
+        "`waiting on WAKE`", "`no prompt open`", "null when no turn or ring",
+        "`passing_since`", "`refused`", "`last_stop`", "`close_requested`",
+    ):
+        assert current in text
+    assert "status (`busy`, `waiting`, `starting`, `recovering`" not in text
+
+
+def test_worker_reference_distinguishes_named_detail_and_lean_projection():
+    text = " ".join(_section("The boom").split())
+    assert "Lean recent rows do not consult `--workers`" in text
+    for current in (
+        "all rows classified non-idle", "at most one newest remaining worker",
+        "not a liveness certificate", "reads selected worker histories",
+        "detail roster selects one row", "selector mismatch",
+    ):
+        assert current in text

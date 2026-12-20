@@ -147,3 +147,96 @@ def test_unknown_chatgpt_primary_does_not_deny_the_supplied_account_reads():
     assert "not reading any configured account" not in text
     assert "supplied" in ast.get_docstring(function)
     assert "oc.sh usage --provider chatgpt --list-accounts" in text
+
+
+def test_reference_sampling_names_the_normalized_snapshot_and_import_choice():
+    text = (ROOT / "docs/REFERENCE.md").read_text()
+    section = text.split("## Usage database:", 1)[1].split("## Telemetry:", 1)[0]
+    sample = section.split("`usage_db sample`", 1)[1].split("`oc.sh posture`", 1)[0]
+    assert "`oc.sh subscriptions snapshot`" in sample
+    assert "`--import-file PATH`" in sample
+    assert "ledger account" not in sample
+
+
+def test_reference_posture_distinguishes_live_readings_from_derived_bands():
+    text = (ROOT / "docs/REFERENCE.md").read_text()
+    section = text.split("## Usage database:", 1)[1].split("## Telemetry:", 1)[0]
+    posture = section.split("`oc.sh posture`", 1)[1].split("`usage_db query", 1)[0]
+    assert "direct provider meter readings" in posture
+    assert "Room" in posture
+    assert "six-hour" in posture
+    assert "does not compute family bands" in posture
+    assert "older than 15 minutes" not in posture
+    assert "helper starts rank unknown" not in posture
+
+
+def test_reference_pace_names_latest_stored_readings_and_optional_target():
+    text = (ROOT / "docs/REFERENCE.md").read_text()
+    section = text.split("## Usage database:", 1)[1].split("## Telemetry:", 1)[0]
+    pace = section.split("`usage_db pace", 1)[1].split("`usage_db timers", 1)[0]
+    assert "latest stored reading" in pace
+    assert "`used_percent`" in pace
+    assert "`resets_at`" in pace
+    assert "100 percent" in pace
+    assert "not known" in pace
+    assert "own-calls estimate" not in pace
+    assert "burn (1/6/24 h" not in pace
+
+
+def test_pool_diagram_filter_names_actual_closures_not_a_cash_route_rule():
+    text = (ROOT / "docs/architecture/opc-pool-choice.md").read_text()
+    candidate_filter = text.split('FILT["', 1)[1].split('"]', 1)[0]
+    assert "Room.allocator(program).closed_families" in candidate_filter
+    assert "OpenRouter retains its declared pool identity" in candidate_filter
+    assert "cash_route_closed at C7" not in candidate_filter
+
+
+def test_posture_module_scopes_record_writes_and_preserves_the_claude_memo():
+    tree = ast.parse((SCRIPTS / "oc_posture.py").read_text())
+    doc = ast.get_docstring(tree)
+    assert "shared 60 s memo" in doc
+    assert "no allocator state or usage spend" in doc
+    assert "including failed bound reads" in doc
+    assert "writes nothing" not in doc
+
+
+def test_posture_selected_owner_docs_keep_provider_owned_memo_effects_explicit():
+    source = (SCRIPTS / "oc_posture.py").read_text()
+    tree = ast.parse(source)
+    for name in ("_read_claude_meters", "read_provider_meters", "build_posture", "main"):
+        owner = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+        assert "60 s memo" in ast.get_docstring(owner), name
+        if name in ("build_posture", "main"):
+            prefix = "\n".join(source.splitlines()[owner.lineno - 8:owner.lineno - 1])
+            assert "provider-owned memo" in prefix
+            assert "zero writes" not in prefix
+            assert "write-nothing" not in prefix
+
+
+def test_posture_replay_heading_and_reference_name_current_room_facts():
+    tree = ast.parse((SCRIPTS / "oc_posture.py").read_text())
+    render = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "render")
+    strings = [node.value for node in ast.walk(render) if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+    assert any("current Room facts" in value for value in strings)
+    assert not any("nothing after this moment is read" in value for value in strings)
+    guide = (ROOT / "docs/REFERENCE.md").read_text()
+    section = guide.split("## Usage database:", 1)[1].split("## Telemetry:", 1)[0]
+    assert "`posture --at TIME`" in section
+    assert "not a historical Room snapshot" in section
+
+
+def test_usage_guide_distinguishes_stored_window_pace_from_a_new_provider_read():
+    guide = (ROOT / "docs/usage-db.md").read_text()
+    paragraph = guide.split("Quota samples preserve", 1)[1].split("\n\n", 1)[0]
+    assert "latest stored quota reading" in paragraph
+    assert "`--aim`" in paragraph
+    assert "not a new provider request" in paragraph
+    assert "choose_seat" in paragraph
+
+
+def test_allocator_diagram_provider_edge_preserves_declared_cash_pool_identity():
+    guide = (ROOT / "docs/architecture/opc-allocator.md").read_text()
+    edge = guide.split('CS -->|"A3/A4', 1)[1].split('| PV["', 1)[0]
+    assert "declared OpenRouter pool identity" in edge
+    assert "R5 pooled groups" in edge
+    assert "cash closed at C7" not in edge

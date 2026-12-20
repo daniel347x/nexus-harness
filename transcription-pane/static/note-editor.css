@@ -1,3 +1,5 @@
+@import url("drafts.css");
+
 /* The Edit Note window (note-editor.js): created on document.body when it opens, removed when it closes, so it never sits
    hidden over the page. Desktop: a large panel over a dim backdrop. Phone (/m, data-layout="sheet"): the whole visible
    screen, on the same --m-viewport-top / --m-viewport-height m.js keeps above the keyboard for the ★ sheet and the
@@ -88,6 +90,8 @@ body.opc-note-open { overflow: hidden; }
   color: inherit; font: inherit; font-size: 14px; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 .opc-note-button[hidden] { display: none; }
 .opc-note-button:disabled { opacity: .5; cursor: default; }
+/* Retained operations use drafts.css scrolling instead of wrapping away the writing space. */
+.opc-note-retained-pill { flex: none; white-space: nowrap; }
 .opc-note-save { border-color: #6f9a5c; background: #24412a; font-weight: 650; }
 /* Delete is separate from Cancel / RA&S / Save, and shares the ★ list's destructive colour. */
 .opc-note-delete, :is(#m-stars, #m-starred, #item-stars, #stars-pane) .opc-stars-note-delete { border-color: #a65951; background: #3a1d1d; color: #ffb4ab; }

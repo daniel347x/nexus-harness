@@ -889,7 +889,7 @@ def test_opencode_three_desk_routes_preserve_opencode_contract_and_resolve_bare_
 
 
 # ---------------------------------------------------------------------------
-# 6. Fail-closed mode checks, all 16 profiles strict-clean, Neon grill/explain policy preserved
+# 6. Fail-closed mode checks, all 16 profiles strict-clean, Neon grill/explain admitted
 # ---------------------------------------------------------------------------
 
 
@@ -925,7 +925,7 @@ def test_compose_system_prompt_refuses_unknown_mode_and_all_16_profiles_strict_c
     assert "PROMPT SLOT DRIFT: synthetic" in capsys.readouterr().err
     monkeypatch.undo()
 
-    # Background policy refusals STILL fire before capture/dispatch on Neon desk-explain and desk-grill.
+    # The declared background policy admits Desk explain and grill seats on Neon.
     store, room, desk, cfg = _open_world(tmp_path)
     try:
         mid = _insert_passed_message(
@@ -981,19 +981,34 @@ def test_compose_system_prompt_refuses_unknown_mode_and_all_16_profiles_strict_c
         )
         side_effects = {"captured": 0, "dispatched": 0}
         neon_explain_cfg = {**cfg, "desk_reports": {**cfg["desk_reports"], "writer": "quick-neon-xhigh"}}
+        explain_dispatches: list[dict[str, Any]] = []
+
+        def _neon_explain_capture(*_a: Any) -> str:
+            side_effects["captured"] += 1
+            return "[ap:NEONEXP]"
+
+        def _neon_explain_dispatch(**kw: Any) -> dict[str, Any]:
+            side_effects["dispatched"] += 1
+            explain_dispatches.append(kw)
+            return {"session": "agy-exp-pol", "message_id": 801, "deduped": False}
+
         rc_exp = oc_desk.cmd_explain(
             argparse.Namespace(rulings=[ruling["id"]], write_report=True, start=False, owed=False, again=False, json=True),
             neon_explain_cfg,
-            capture_page=lambda *_a: (side_effects.__setitem__("captured", side_effects["captured"] + 1), "[ap:NOPE]")[1],
-            dispatch_fn=lambda **_kw: (side_effects.__setitem__("dispatched", side_effects["dispatched"] + 1), {})[1],
+            capture_page=_neon_explain_capture,
+            dispatch_fn=_neon_explain_dispatch,
             catalog=_CATALOG,
             env=_env("ses_desk"),
             now=310.0,
             desk=desk,
         )
-        assert rc_exp == 1
-        assert json.loads(capsys.readouterr().out)["error"]["code"] == "neon_forbidden_for_background"
-        assert side_effects == {"captured": 0, "dispatched": 0}
+        assert rc_exp == 0, capsys.readouterr()
+        exp_out = json.loads(capsys.readouterr().out)
+        assert exp_out["results"][0]["session"] == "agy-exp-pol"
+        assert side_effects == {"captured": 1, "dispatched": 1}
+        assert explain_dispatches[0]["engine"] == "antigravity"
+        assert explain_dispatches[0]["row"] == "MGR_TOOL.desk_report"
+        assert explain_dispatches[0]["agent"] == "quick-neon-xhigh"
 
         round_file = _write_round_file(tmp_path, "pol-round-1.yaml")
         neon_grill_cfg = {
@@ -1008,6 +1023,18 @@ def test_compose_system_prompt_refuses_unknown_mode_and_all_16_profiles_strict_c
                 },
             },
         }
+        grill_dispatches: list[dict[str, Any]] = []
+
+        def _fake_neon_grill_dispatch(**kw: Any) -> dict[str, Any]:
+            grill_dispatches.append(kw)
+            with store.write("state") as tx:
+                tx.execute(
+                    """INSERT INTO sessions
+                       (id, engine, role, row, program, program_kind, seat, holds_seat, close_on_done, covered_seq, started_at)
+                       VALUES ('agy-grill-pol', 'antigravity', 'desk-grill', 'MGR_TOOL.desk', NULL, 'freestanding', NULL, 0, 0, 0, 100.0)"""
+                )
+            return {"session": "agy-grill-pol", "message_id": 802}
+
         rc_grill = oc_desk.cmd_ask_proxy(
             argparse.Namespace(
                 run="DK-20261218-090501",
@@ -1019,14 +1046,18 @@ def test_compose_system_prompt_refuses_unknown_mode_and_all_16_profiles_strict_c
             ),
             neon_grill_cfg,
             caller=w_sid,
-            dispatch_fn=lambda **_kw: (side_effects.__setitem__("dispatched", side_effects["dispatched"] + 1), {})[1],
+            dispatch_fn=_fake_neon_grill_dispatch,
             catalog=_CATALOG,
             env=_env(w_sid),
             now=315.0,
             desk=desk,
         )
-        assert rc_grill == 1
-        assert json.loads(capsys.readouterr().out)["error"]["code"] == "neon_forbidden_for_background"
-        assert side_effects["dispatched"] == 0
+        assert rc_grill == 0, capsys.readouterr()
+        grill_out = json.loads(capsys.readouterr().out)
+        assert grill_out["proxy_session"] == "agy-grill-pol"
+        assert len(grill_dispatches) == 1
+        assert grill_dispatches[0]["engine"] == "antigravity"
+        assert grill_dispatches[0]["row"] == "MGR_TOOL.desk"
+        assert grill_dispatches[0]["agent"] == "quick-neon-xhigh"
     finally:
         store.close()

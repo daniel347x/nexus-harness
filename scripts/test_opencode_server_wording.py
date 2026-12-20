@@ -51,6 +51,14 @@ def test_warm_status_does_not_claim_automatic_native_turn_recovery():
     assert "native turn recovery is not verified by this wrapper" in body
 
 
+def test_activate_status_separates_installation_from_native_instruction_loading():
+    body = FUNCTIONS["_run_service_operation"]
+    assert "Installation does not attest effective native instruction loading" in body
+    assert "actual Location, loaded agent and admitted instruction state" in body
+    assert "agent updates reach running sessions at their next turn" not in body
+    assert "existing sessions keep instructions they already read" not in body
+
+
 def test_pre_start_handoff_status_names_preparation_not_shell_continuity():
     body = FUNCTIONS["replace_service"]
     assert "they keep running" not in body

@@ -12,9 +12,9 @@ All DeepSeek helper and standing-seat pool selection runs through **one** choose
 flowchart TD
     START["Pooled start act (scripts/oc_seat.py _walk_choose_seat_and_start · K2 L1)<br/>helper · standing seat · worker · fork<br/>arguments: ladder · role · program | programless · parent ·<br/>standing_role · --after-refusal (optional)"]
 
-    BG["background_seat_policy.check_launch & neon_allowed (Desk D-728)<br/>validates own Classification(standing_role, row, launcher) +<br/>one-hop parent/source seat & row from Room against<br/>config/allocator-providers.json background_work (zero DB table;<br/>refuses neon_forbidden_for_background on antigravity)"]
+    BG["background_seat_policy.check_launch & neon_allowed<br/>validates own Classification(standing_role, row, launcher) +<br/>one-hop parent/source seat & row from Room against<br/>config/allocator-providers.json background_work (zero DB table;<br/>refuses neon_forbidden_for_background on antigravity)"]
 
-    FILT["Candidate pool filter (from Room + config/allocator-providers.json)<br/>4 DeepSeek pools: opencode-go · ollama · cmdcode · opendesign<br/>excludes: program/session excluded_families (maker family on every engine) ·<br/>OpenRouter cash rungs (cash_route_closed at C7 [ap:IS1M0D]) ·<br/>already-refused pool confirmed by validate_after_refusal_error"]
+    FILT["Candidate rules (Room + config/allocator-providers.json)<br/>program exclusions · Room.allocator(program).closed_families ·<br/>background/concurrent Neon admission · explicit refused entries<br/>OpenRouter retains its declared pool identity for downstream F3 admission;<br/>R5 meter comparison applies to consecutive same-model/same-effort DeepSeek pool groups"]
 
     LIVE["Stateless live provider usage read per candidate pool AT THE ACT (A3/A4 · R5, b1)<br/>oc_usage_api.read_provider -> oc_usage_{go,ollama,cmdcode,opendesign}.py<br/>(zero meter cache · zero oc_usage_wake · zero chatgpt_readiness)"]
 

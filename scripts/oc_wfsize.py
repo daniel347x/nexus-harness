@@ -10,6 +10,9 @@ and zero per-call timeouts.
 Bare invocation is a dry size measurement; --scheduled runs the nightly
 oc-wfsize.service accounting, 30-night prune (KEEP_NIGHTS = 30), and act-2
 Mail notice (job:oc-wfsize).
+
+Dry --json and --output return a JSON summary with the top 10 nodes and programs,
+not the full node map. --all expands only the text lists, not that JSON summary.
 """
 from __future__ import annotations
 
@@ -321,7 +324,7 @@ def measurement_identity(current: dict[str, Any]) -> dict[str, Any]:
 
 
 def first_report(current: dict[str, Any]) -> dict[str, Any]:
-    """Small human-readable dry-run evidence; no full node table or payload."""
+    """Dry-run JSON summary with top 10 nodes and programs; no full node map."""
     big = sorted(current["identities"].values(), key=lambda row: (-row["bytes"], row["id"]))
     return {
         **{k: v for k, v in current.items() if k not in ("nodes", "identities", "families", "programs")},
@@ -987,14 +990,14 @@ def dry_run_text(current, report, *, show_all=False) -> str:
 #   id=oc-wfsize@main,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=oc.sh wfsize defaults to a concise text dry-run measurement over Room.programs() (--all expands, --json emits JSON, --output writes JSON). --scheduled runs the nightly oc-wfsize.service state update, 30-night prune, and act-2 job:oc-wfsize notice.,
+#   comment=oc.sh wfsize defaults to a concise text dry-run measurement over Room.programs(). --all expands text lists only; --json and --output retain the JSON summary's top 10 nodes and programs without a full node map. --scheduled runs the nightly state update, 30-night prune, and conditional act-2 job:oc-wfsize notice.,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, help="write the dry-run JSON report here, not to live state")
+    parser.add_argument("--output", type=Path, help="write the dry-run JSON summary here, not to live state")
     parser.add_argument("--runtime", type=Path, help="read a synthetic or explicitly named daemon runtime")
-    parser.add_argument("--all", action="store_true", help="expand all programs, ≥100 KiB nodes, and Manager Session blocks")
-    parser.add_argument("--json", action="store_true", help="print the full dry-run measurement as JSON")
+    parser.add_argument("--all", action="store_true", help="expand text lists only; JSON retains its top 10 node and program summaries")
+    parser.add_argument("--json", action="store_true", help="print the dry-run JSON summary (top 10 nodes and programs; no full node map)")
     parser.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.scheduled:

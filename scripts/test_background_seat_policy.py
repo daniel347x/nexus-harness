@@ -1,4 +1,4 @@
-"""Unit 6 6i (R7, Desk D-728): exact declared background_seat_policy over config/allocator-providers.json."""
+"""Unit 6 6i: exact declared background_seat_policy over config/allocator-providers.json."""
 from __future__ import annotations
 
 import ast
@@ -34,7 +34,7 @@ def test_neon_refused_for_background_role_by_backend_for():
         Classification(standing_role="role:allocator", launcher="oc_standing.start"),
         Classification(row="MGR_TOOL", launcher="oc_seat.quick"),
         Classification(row="MGR_TOOL.finder", launcher="oc_view.find"),
-        Classification(row="MGR_TOOL.desk_report", launcher="oc_seat.quick"),
+        Classification(row="MGR_TOOL.inbox", launcher="oc_seat.quick"),
         Classification(launcher="oc_view.find"),
         Classification(launcher="oc_view.helper"),
         Classification(launcher="oc_view.sealed"),
@@ -54,6 +54,10 @@ def test_neon_refused_for_background_role_by_backend_for():
         Classification(standing_role="role:desk", row="MGR_TOOL.desk", launcher="oc_standing.adopt"),
         Classification(row="MGR_TOOL.desk", launcher="oc_desk.run"),
         Classification(row="MGR_TOOL.desk", launcher="memory.desk"),
+        Classification(row="MGR_TOOL.desk_report", launcher="oc_desk.explain"),
+        Classification(row="MGR_TOOL.desk_report", launcher="memory.desk_report"),
+        Classification(row="MGR_TOOL.desk", launcher="oc_desk.grill"),
+        Classification(row="MGR_TOOL.desk", launcher="memory.proxy"),
         Classification(row="IMPL.primary", launcher="oc_seat.quick"),
         Classification(row="MGR_TOOL.boom", launcher="oc_view.research"),
         Classification(row="MGR_TOOL.boom", launcher="oc_view.answer"),
@@ -177,17 +181,18 @@ def test_background_parent_seat_or_row_blocks_neon_helper():
         {"parent_seat": "role:allocator"},
         {"parent_seat": "role:inbox"},
         {"parent_row": "MGR_TOOL.finder"},
-        {"parent_row": "MGR_TOOL.desk_report"},
+        {"parent_row": "MGR_TOOL.allocator"},
     ):
         assert policy.neon_allowed(own=own_helper, **parent_kwargs) is False
         with pytest.raises(BackgroundSeatError) as exc:
             policy.check_launch(backend="antigravity", own=own_helper, **parent_kwargs)
         assert exc.value.code == "neon_forbidden_for_background"
 
-    # Foreground program, primary, or declarative Desk parent admits a Neon helper.
+    # Foreground program, primary, or declarative Desk parents admit a Neon helper.
     assert policy.neon_allowed(own=own_helper, parent_seat="program:[ap:PRG001]", parent_row="CONDUCTOR") is True
     assert policy.neon_allowed(own=own_helper, parent_seat="role:primary", parent_row="MANAGER") is True
     assert policy.neon_allowed(own=own_helper, parent_seat="role:desk", parent_row="MGR_TOOL.desk") is True
+    assert policy.neon_allowed(own=own_helper, parent_seat="role:desk", parent_row="MGR_TOOL.desk_report") is True
     assert policy.check_launch(
         backend="antigravity",
         own=own_helper,
@@ -231,7 +236,7 @@ def test_standing_adopt_uses_room_session_engine_not_agent_backend():
 
 
 def test_not_recorded_parent_admits_neon_child():
-    """Desk D-728: a carried/unrecorded parent or fork source (seat=None, row=None) admits a foreground Neon child."""
+    """A carried/unrecorded parent or fork source (seat=None, row=None) admits a foreground Neon child."""
     own_child = Classification(row="IMPL.primary", launcher="oc_seat.quick")
     assert policy.neon_allowed(
         own=own_child,
@@ -338,12 +343,13 @@ def test_fork_inherits_source_seat_and_row_background():
         policy.check_launch(backend="antigravity", own=own_fork, source_seat="role:allocator")
     assert exc1.value.code == "neon_forbidden_for_background"
 
-    assert policy.neon_allowed(own=own_fork, source_row="MGR_TOOL.desk_report") is False
+    assert policy.neon_allowed(own=own_fork, source_row="MGR_TOOL.finder") is False
     with pytest.raises(BackgroundSeatError) as exc2:
-        policy.check_launch(backend="antigravity", own=own_fork, source_row="MGR_TOOL.desk_report")
+        policy.check_launch(backend="antigravity", own=own_fork, source_row="MGR_TOOL.finder")
     assert exc2.value.code == "neon_forbidden_for_background"
 
     # Foreground or unrecorded fork source admits Neon.
+    assert policy.neon_allowed(own=own_fork, source_row="MGR_TOOL.desk_report") is True
     assert policy.neon_allowed(own=own_fork, source_seat="program:[ap:PRG001]", source_row="CONDUCTOR") is True
     assert policy.check_launch(
         backend="antigravity",
@@ -354,7 +360,7 @@ def test_fork_inherits_source_seat_and_row_background():
 
 
 def test_declarative_desk_on_neon_admits_desk_and_keeps_other_background_roles_refused():
-    """packet-r7-pool (R7): Desk-on-Neon is 100% declarative in background_work with zero Desk bypass in policy code."""
+    """Desk seats (run, report, proxy, explain, grill) are admitted on Neon declaratively in background_work with zero Desk bypass in policy code."""
     # All Desk paths and primary standing paths admit Neon declaratively.
     for kwargs in (
         {"own": Classification(standing_role="role:desk", row="MGR_TOOL.desk", launcher="oc_standing.start")},
@@ -370,6 +376,14 @@ def test_declarative_desk_on_neon_admits_desk_and_keeps_other_background_roles_r
             "parent_row": "MANAGER",
         },
         {"own": Classification(row="MGR_TOOL.desk", launcher="memory.desk")},
+        {"own": Classification(row="MGR_TOOL.desk_report", launcher="oc_desk.explain")},
+        {"own": Classification(row="MGR_TOOL.desk_report", launcher="memory.desk_report")},
+        {
+            "own": Classification(row="MGR_TOOL.desk", launcher="oc_desk.grill"),
+            "parent_seat": "role:desk",
+            "parent_row": "MGR_TOOL.desk",
+        },
+        {"own": Classification(row="MGR_TOOL.desk", launcher="memory.proxy")},
         {"own": Classification(standing_role="role:primary", row="MANAGER", launcher="oc_standing.start")},
         {"own": Classification(standing_role="role:primary", row="MANAGER", launcher="oc_standing.adopt")},
     ):
@@ -383,14 +397,13 @@ def test_declarative_desk_on_neon_admits_desk_and_keeps_other_background_roles_r
         {"own": Classification(standing_role="role:allocator", row="MGR_TOOL.allocator", launcher="oc_standing.start")},
         {"own": Classification(standing_role="role:allocator", row="MGR_TOOL.allocator", launcher="oc_standing.adopt")},
         {"own": Classification(row="MGR_TOOL", launcher="oc_seat.quick")},
-        {"own": Classification(row="MGR_TOOL.desk_report", launcher="oc_desk.explain")},
         {"own": Classification(row="MGR_TOOL.inbox", launcher="oc_seat.quick")},
         {"own": Classification(row="MGR_TOOL.allocator", launcher="oc_seat.quick")},
         {"own": Classification(row="MGR_TOOL.finder", launcher="oc_view.find")},
         {"own": Classification(row="MGR_TOOL", launcher="memory.claim-writer")},
-        {"own": Classification(row="MGR_TOOL", launcher="memory.proxy")},
         {"own": Classification(row="MGR_TOOL", launcher="memory.engine-daily")},
-        {"own": Classification(row="MGR_TOOL", launcher="oc_desk.grill"), "parent_row": "MGR_TOOL.desk"},
+        {"own": Classification(row="MGR_TOOL.finder", launcher="memory.finder")},
+        {"own": Classification(launcher="oc_engine.daily")},
         {"own": Classification(launcher="oc_standing.watch")},
         {
             "own": Classification(row="MGR_TOOL.desk", launcher="oc_desk.run"),

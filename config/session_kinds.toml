@@ -75,7 +75,7 @@ is_work = true
 [kinds.proxy]
 lifetime_class = "job"
 accounting_owner = "desk"
-default_row = "MGR_TOOL"
+default_row = "MGR_TOOL.desk"
 description = "The Desk's Grill-Me proxy."
 is_work = true
 

@@ -4,8 +4,9 @@
     oc.sh export run [--sweep]               export every non-opted-out Room program and declared opted-in Dock;
                                              the nightly sweep when due (--sweep: now) also rebuilds STARRED.md and
                                              runs Git housekeeping. Creates the repository the first time.
-    oc.sh export now "[ap:X]" --reason TEXT  bring the repository up to date for everything exported at, above or
-                                             beneath X, now (the checkpoint)
+    oc.sh export now "[ap:X]" --reason TEXT  checkpoint the innermost enclosing program or opted-in Dock;
+                                             with no enclosing unit, select eligible units beneath X, including
+                                             cut-ledger earlier-record Docks; an opted-out innermost program selects nothing
     oc.sh export dir "[ap:X]"                the folder for X's artifacts and reports (found by its name when it exists,
                                              else created; printed as a WSL path)
     oc.sh export dock add|remove|list        manage explicitly opted-in non-program Anchor Docks in export.json
@@ -13,14 +14,15 @@
     oc.sh export relocate [--to PATH] [--apply] [--allow-dirty-view] [--pause-view | --unpause-view]
                                              crash-safe move of nexus-data to Linux ext4 with read-only E: clone
     oc.sh export timer --install | --on | --off | --status
-                                             the system timer; --install leaves it OFF; --on is Dan's word
+                                             the system timer; --install does not enable or disable; --on is Dan's word
 
 The layout lives in oc_export_layout.py, manifests in oc_export_manifest.py, Git in oc_export_git.py. The export reads
 Room for program ownership/kind/card/marks, export.json Settings.docks for opted-in Docks, the cut ledger for earlier
 records, and the daemon cache (node.export, glimpse.run) for page content: it needs no Workflowy tab and writes nothing
 to Workflowy.
 
-Exit 0 done (nothing to do included) · 1 failed (nothing half-committed) · 2 not set up or busy (said plainly).
+Exit 0 command completed or scheduled admission skipped · 1 failed (earlier commits may remain) ·
+2 not set up or busy (said plainly). Exit 0 alone is not a complete export-coverage receipt.
 
 `now --reason` also takes `--reason-file FILE` ('-' is stdin): use it, or a quoted heredoc, for long prose and for
 anything holding $, a backtick or a quote.
@@ -1179,13 +1181,16 @@ class Exporter:
     #   id=oc-export@export_unit,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=One program or opted-in Dock brought up to date in two phases: prepare_unit (outside writer.lock: Room reads, daemon reads, RootBoundaries/render_chapter staged under .git/nexus-export/render/<unit>/) then apply_unit (under Repo.bulk() writer.lock: reconcile folder from root manifest, re-prepare once if moved, apply fail-closed absence removals on unfrozen unarchived missing records, publish unit and root manifests, commit, drain pending requests). Any prepare failure aborts before apply_unit and writes/removes nothing.,
+    #   comment=One program or opted-in Dock brought up to date in two phases: prepare_unit (outside writer.lock: Room reads, daemon reads, RootBoundaries/render_chapter staged under .git/nexus-export/render/<unit>/) then apply_unit (under Repo.bulk() writer.lock: reconcile folder from root manifest, re-prepare once if moved, apply fail-closed absence removals on unfrozen unarchived missing records, publish unit and root manifests, commit, drain pending requests). A prepare failure does not enter apply_unit; a later failure can retain prior commits.,
     # ]
     async def export_unit(self, unit: Unit, *, reason: str, full: bool = True,
                           extra_written=(), extra_files: dict[str, bytes] | None = None,
                           extra_records: list[dict] | None = None,
                           archived=None, leaving: dict | None = None) -> Outcome:
-        """Bring one program or opted-in Dock up to date via Prepare (no writer) -> Apply (writer.lock)."""
+        """Bring one unit up to date via Prepare (no writer) -> Apply (writer.lock).
+
+        Failure is recorded in the outcome without rolling back preceding commits.
+        """
         started = time.perf_counter()
         out = Outcome(unit=unit.core or unit.root_id[:8])
         staged_dirs: list[Path] = []
@@ -1218,7 +1223,7 @@ class Exporter:
                 if attempt == 1:
                     raise ExportFailed(f"{out.unit}: folder moved at HEAD twice during apply")
             return out
-        except Exception as error:  # noqa: BLE001 — one unit's failure never commits half of it
+        except Exception as error:  # noqa: BLE001 — record failure; prior promotion or content commits remain
             out.error = f"{type(error).__name__}: {str(error)[:300]}"
             out.error_code = tool_error_code(error)
             return out
@@ -1461,9 +1466,14 @@ class Exporter:
     #   id=oc-export@now,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=oc.sh export now HANDLE --reason, and the checkpoint before an archive's delete: exports every non-opted-out Room program or Settings.docks Dock at, above or beneath the handle (innermost-first opt-out stops immediately), plus cut-ledger earlier-record Docks beneath it; leaving=True marks each commit with an Archive line even when nothing changed. Raises ExportFailed when any fails, failing closed.,
+    #   comment=oc.sh export now HANDLE --reason and the archive checkpoint: select the innermost enclosing Room program or Settings.docks Dock; an opted-out innermost program selects nothing. With no enclosing unit select eligible units beneath the handle including cut-ledger earlier-record Docks. leaving=True adds an Archive line even when nothing changed; any failed outcome raises ExportFailed.,
     # ]
     async def now(self, handle: str, reason: str, *, leaving: bool = False, archive: str | None = None) -> list[Outcome]:
+        """Checkpoint units_for's innermost enclosing selection, or its unenclosed descendant selection.
+
+        An opted-out innermost program selects nothing. Unenclosed descendants include cut-ledger
+        earlier-record Docks; their archive destination is carried into the leaving commit.
+        """
         units = await self.units_for(handle)
         outcomes = []
         for unit in units:
@@ -1519,9 +1529,10 @@ class Exporter:
     #   id=oc-export@export_earlier,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=The checkpoint for a cut-ledger earlier-record Dock about to be archived: renders every page outside writer.lock, then applies into the program's folder under Repo.bulk() (a page's file is found by the unit manifest, README marks archived, the manifest records archived_to; one commit with an Archive line). When the program is gone (not_found), commits the pages alone under Repo.bulk() and carries them into both manifests.,
+    #   comment=The checkpoint for a cut-ledger earlier-record Dock about to be archived: renders every page outside writer.lock, then applies into the program's folder under Repo.bulk() (a page's file is found by the unit manifest, README marks archived, the manifest records archived_to; one commit with an Archive line). The result.error_code == not_found branch commits pages alone under Repo.bulk() and carries them into both manifests. Failure returns an error outcome without rolling back preceding commits.,
     # ]
     async def export_earlier(self, unit: Unit, *, reason: str) -> Outcome:
+        """Checkpoint earlier-record pages, recording failure without rolling back preceding commits."""
         started = time.perf_counter()
         out = Outcome(unit=f"{unit.core} (earlier record)")
         try:
@@ -1613,7 +1624,7 @@ class Exporter:
             out.commits += result.commits
             out.changed, out.files, out.lines = result.changed, len(extra_files), result.lines
             return out
-        except Exception as error:  # noqa: BLE001 — nothing half-committed; the archive is refused and retries
+        except Exception as error:  # noqa: BLE001 — record failure; prior commits are not rolled back
             out.error = f"{type(error).__name__}: {str(error)[:300]}"
             out.error_code = tool_error_code(error)
             return out
@@ -1889,9 +1900,10 @@ def timer_state(*, unit_dir: Path | None = None, registry_path: Path | None = No
 #   id=oc-export@timer,
 #   slice_labels=opc-export,opc-runtime-code,
 #   kind=ast,
-#   comment=X-12 export timer installer: validates oc-export.timer via oc_tripwire.check_timer_registry_for_enable before writing, reloading, or enabling, derives system/user manager and default unit dir solely from its registry row, binds canonical stable_entry oc.sh, and preserves off-by-default --install plus --on/--off/--status.,
+#   comment=X-12 export timer installer: validates oc-export.timer via oc_tripwire.check_timer_registry_for_enable before writing, reloading, or enabling, derives system/user manager and default unit dir solely from its registry row, binds canonical stable_entry oc.sh, and installs without enabling or disabling the timer. --on/--off change enablement; --status reads it.,
 # ]
 def timer(action: str, *, unit_dir: Path | None = None, registry_path: Path | None = None) -> int:
+    """Install without enabling or disabling; on/off change enablement, and status reads the actual state."""
     import pwd
     manager = _resolve_timer_manager(registry_path=registry_path)
     target_dir = _timer_unit_dir(manager, unit_dir=unit_dir)
@@ -1919,7 +1931,7 @@ def timer(action: str, *, unit_dir: Path | None = None, registry_path: Path | No
                 registry_path=registry_path,
             )
         _run_systemctl(manager, "daemon-reload")
-        print("installed; the timer is OFF until `oc.sh export timer --on` (Dan's word)")
+        print("installed; no timer enable or disable requested; read the state below (`oc.sh export timer --on` is Dan's word)")
     elif action == "on":
         timer_target = target_dir / timer_unit
         if timer_target.exists():
@@ -2380,6 +2392,7 @@ def cmd_run(args, *, settings_file: Path | None = None, status_file: Path | None
 
 def cmd_now(args, *, settings_file: Path | None = None, store=None, room=None,
             memory_state_dir: Path | None = None) -> int:
+    """Run the explicit checkpoint and report an empty eligible-unit selection without a coverage claim."""
     settings = load_settings(settings_file)
     repo = open_repo(settings, create=False, settings_file=settings_file)
     mem_state = memory_state_dir if memory_state_dir is not None else _memory_state_for_repo(repo)
@@ -2389,7 +2402,7 @@ def cmd_now(args, *, settings_file: Path | None = None, store=None, room=None,
         outcomes = asyncio.run(with_source(repo, settings, body, store=store, room=room, memory_state_dir=mem_state))
         print_outcomes(outcomes)
         if not outcomes:
-            print(f"nothing exported at, above or beneath {args.handle}")
+            print(f"no eligible export unit selected for {args.handle}")
         return 0
 
 
@@ -2554,7 +2567,7 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="verb", required=True)
     run = sub.add_parser("run", help="export non-opted-out Room programs and opted-in Docks (and sweep when due)")
     run.add_argument("--sweep", action="store_true", help="run the full sweep now")
-    now = sub.add_parser("now", help="the checkpoint: export everything at, above or beneath a handle, now")
+    now = sub.add_parser("now", help="checkpoint the innermost enclosing program or opted-in Dock (opt-out selects nothing); otherwise eligible units beneath the handle")
     now.add_argument("handle")
     prose_flag(now, "--reason", required=True, help="why this checkpoint runs, in your own words")
     folder = sub.add_parser("dir", help="the folder for a page's artifacts and reports")
@@ -2578,7 +2591,7 @@ def main(argv=None) -> int:
     rel.add_argument("--pause-view", action="store_true", help="pause E: read-only view publication")
     rel.add_argument("--unpause-view", action="store_true", help="resume E: read-only view publication")
     rel.add_argument("--json", action="store_true", help="print structured JSON result")
-    tm = sub.add_parser("timer", help="the system timer: --install (off) | --on | --off | --status")
+    tm = sub.add_parser("timer", help="the system timer: --install (does not enable) | --on | --off | --status")
     group = tm.add_mutually_exclusive_group(required=True)
     for flag in ("install", "on", "off", "status"):
         group.add_argument(f"--{flag}", action="store_const", const=flag, dest="action")

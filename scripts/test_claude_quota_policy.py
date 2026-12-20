@@ -41,7 +41,7 @@ def running(tmp_path, monkeypatch):
         default_email_org=(f1.EMAIL_A, f1.ORG_A),
     )
     monkeypatch.setattr(launch_mod, "CLI", str(fake))
-    facts = {"weekly": 0.98, "hourly": 0.1, "extra": True, "peer_weekly": 0.2}
+    facts = {"weekly": 98.0, "hourly": 10.0, "extra": True, "peer_weekly": 20.0}
 
     def bound(_folder):
         peer = _folder == str(peer_login)
@@ -76,6 +76,32 @@ def launch(host, cwd, role):
     )["execution_id"]
 
 
+def test_live_one_percent_replay_through_host_launch(tmp_path, monkeypatch):
+    """Replay the reported payload through production IPC, F1 and launch admission."""
+    with running(tmp_path, monkeypatch) as (store, host, facts, cfg, cwd):
+        usage = {
+            "seven_day": {
+                "utilization": 1.0, "utilization_precise": 0.6,
+                "resets_at": "2026-12-27T07:00:00+00:00",
+            },
+            "five_hour": None,
+            "limits": [
+                {"kind": "weekly_all", "percent": 1, "percent_precise": 0.6},
+                {"kind": "weekly_scoped", "percent": 0, "percent_precise": 0.0},
+            ],
+            "extra_usage": {"is_enabled": False},
+        }
+        host.host.bound_usage_reader = lambda _folder: {
+            "ok": True, "profile_ok": True, "usage_ok": True, "auth_refused": False,
+            "scope": f1.SCOPE_A, "usage": usage,
+        }
+        sid = launch(host, cwd, "worker")
+        metrics = accounts.parse_usage_metrics(usage)
+        assert metrics["seven_day_utilization"] == 0.01
+        assert metrics["max_window_utilization"] == 0.01
+        host.stop_and_drain(sid, 1)
+
+
 @pytest.mark.parametrize("role", ["manager", "manager_sub"])
 def test_manager_admission_and_resume_are_subscription_only(tmp_path, monkeypatch, role):
     with running(tmp_path, monkeypatch) as (store, host, facts, cfg, cwd):
@@ -89,7 +115,7 @@ def test_manager_admission_and_resume_are_subscription_only(tmp_path, monkeypatc
         host.await_initialized(sid)
         host.stop_and_drain(sid, 2)
         # Manager conversations have their own line (MANAGER_SEVEN_DAY_LIMIT = None): no usage percent refuses them.
-        for weekly, hourly in [(0.99, 0.1), (0.989999, 1.0), (1.0, 1.0)]:
+        for weekly, hourly in [(99.0, 10.0), (98.9999, 100.0), (100.0, 100.0)]:
             facts.update(weekly=weekly, hourly=hourly, extra=False)
             sid2 = launch(host, cwd, role)
             host.stop_and_drain(sid2, 1)
@@ -127,8 +153,8 @@ def test_manager_fork_keeps_parent_at_98_and_refuses_extra_at_99(tmp_path, monke
         assert "parent_login_not_kept" not in resumed["reply"]
         host.await_initialized(fork)
         host.stop_and_drain(fork, 2)
-        facts["weekly"] = 0.99
-        facts["peer_weekly"] = 0.99
+        facts["weekly"] = 99.0
+        facts["peer_weekly"] = 99.0
         with pytest.raises(HostError) as exc:
             oc_seat.start_manager_fork(
                 title="Quota refused fixture", no_wait=True, environ=env,
@@ -138,8 +164,8 @@ def test_manager_fork_keeps_parent_at_98_and_refuses_extra_at_99(tmp_path, monke
 
 
 @pytest.mark.parametrize("weekly, hourly, admitted", [
-    (0.97, 0.1, True), (0.989999, 0.1, True),
-    (0.99, 0.1, False), (0.98, 1.0, False),
+    (97.0, 10.0, True), (98.9999, 10.0, True),
+    (99.0, 10.0, False), (98.0, 100.0, False),
 ])
 @pytest.mark.parametrize("extra", [False, True])
 def test_real_note_writer_uses_explicit_attested_act(tmp_path, monkeypatch, weekly, hourly, admitted, extra):
@@ -233,7 +259,7 @@ def test_login_watch_recovery_reaches_real_resume_with_recorded_act(tmp_path, mo
             app_act="note_writer", await_confirmation=True,
         )["execution_id"]
         host.stop_and_drain(sid, 1)
-        facts.update(weekly=0.99, peer_weekly=0.98, extra=True)
+        facts.update(weekly=99.0, peer_weekly=98.0, extra=True)
         peer_dir = str(tmp_path / "claude-beta")
         f1._seed_selection(store, label="beta", config_dir=peer_dir,
                            identity=f1.ID_B, scope=f1.SCOPE_B, version=2)
@@ -261,8 +287,8 @@ def test_login_watch_recovery_reaches_real_resume_with_recorded_act(tmp_path, mo
 
 
 @pytest.mark.parametrize("weekly, extra, admitted", [
-    (0.969999, False, True), (0.97, False, False),
-    (0.98, True, True), (0.99, True, True),
+    (96.9999, False, True), (97.0, False, False),
+    (98.0, True, True), (99.0, True, True),
 ])
 def test_ordinary_admission_keeps_current_line_and_extra_usage(tmp_path, monkeypatch, weekly, extra, admitted):
     with running(tmp_path, monkeypatch) as (store, host, facts, cfg, cwd):

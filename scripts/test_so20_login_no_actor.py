@@ -447,7 +447,7 @@ def test_host_use_account_keeps_admission_attestation_and_stores_no_caller_copy(
             "engine_auth": fx["auth_reader"](None),
             "profile_ok": True,
             "observed_scope": SCOPE_PERSONAL,
-            "usage": {"seven_day": {"utilization": 0.2}, "extra_usage": {"is_enabled": False}},
+            "usage": {"seven_day": {"utilization": 20.0}, "extra_usage": {"is_enabled": False}},
         }
         with eng.write(start_write_modules()) as tx:
             state_sessions.start(tx, core_row=_row("cc-pri", role="manager", seat="role:primary"), preflight=preflight)

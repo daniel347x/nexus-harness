@@ -1004,6 +1004,7 @@ def _age(ms, now) -> str:
 
 
 def match_lines(number, match, *, now=None) -> list[str]:
+    """Render recorded match facts and explicit question-file hints, not recipient-liveness evidence."""
     now = time.time() if now is None else now
     entry, handle = match.get("entry"), f"[ap:{match['core']}]"
     if not entry:
@@ -1032,7 +1033,9 @@ def match_lines(number, match, *, now=None) -> list[str]:
             lines.append(f"   Programs: {crop('; '.join(entry['programs']), 200)}")
         looks = [f'oc.sh view "{handle}"', f'oc.sh human "{handle}"']
         if entry.get("fork"):
-            looks.append(f"oc.sh ask {entry['fork']} (the fork still holds its context)")
+            looks.append(
+                f"oc.sh ask {entry['fork']} --file QUESTION_FILE (recorded fork id, not proof of a live reader)"
+            )
         lines.append("   look closer: " + " · ".join(looks))
         return lines
     if entry.get("purpose"):
@@ -1040,7 +1043,11 @@ def match_lines(number, match, *, now=None) -> list[str]:
     looks = [f'oc.sh view "{handle}" -v']
     if entry.get("card"):
         looks.append(f'oc.sh card "{handle}" --show')
-    looks.append(f'oc.sh ask "{handle}"' if not entry.get("trimmed") else "(no ask: its conversations were trimmed)")
+    looks.append(
+        f'oc.sh ask "{handle}" --file QUESTION_FILE'
+        if not entry.get("trimmed")
+        else "(conversations trimmed; this row supplies no current ask recipient)"
+    )
     lines.append("   look closer: " + " · ".join(looks))
     return lines
 

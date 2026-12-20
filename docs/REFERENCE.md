@@ -436,41 +436,46 @@ program lifecycle and closes its exact cohort returned by the seal transaction.
 
 > Operational `oc.sh steer` / `oc.sh ask` client edges (`M2`) reconcile in `10d`. Dan's cut `[ap:U2PV19]` permanently removed `steer --offer` (`oc.sh ask` offers and Desk `oc.sh desk run --offer-token` stay).
 
-`oc.sh steer` sends a message to a program's live Conductor or worker, a standing agent page, or a Manager
-conversation (`--manager`), labelled with its true sender.
+`oc.sh steer` commits one Mail message addressed by the caller's explicit program, standing-seat or session
+operand. A body label is not delivery, handling or proof of ruling authority.
 
-- **Targets:** give a positional program root or standing agent page (e.g. `[ap:Y3DWY2]`, omitted with `--manager`),
-  or `--manager [NNN|NNN-x|ID|current|inbox|primary]`. Bare `--manager` (or `current`) reaches the Manager on duty:
-  the inbox agent while it covers, else the current primary (a non-Manager naming the current primary by number also
-  reaches the inbox while it covers). `inbox` names the inbox agent itself; `primary` names the current primary itself,
-  never the inbox (used by watch and inbox batches; Seat allocator notices still route to the inbox while it covers).
-  Dan's steering rules decide (`oc.sh managers --help`). `--sid SID` overrides the registry lookup with an explicit
-  OpenCode `ses_…` (or unique prefix), Claude `cc-…` (exact or `cc-` + 8+ hex), or Antigravity `agy-…` (exact or
-  `agy-` + 8+ hex) session id.
-- **Message kinds & sender labels:** `--file FILE` reads UTF-8 text (`-` = stdin). `--rules` sends a ruling
-  (authority): from a Manager or its fork, relays Dan's ruling as `Dan rules:` (or with `--under [ap:X]`, the Manager's
-  own `Manager-Session-‹yours› rules, under [ap:X]:`, never Dan's; from the inbox agent only `[ap:9YT8P2]`, Dan's
-  standing permission); from a Conductor, its own ruling to its program's sessions only. With `--rules` alone (Dan's
-  ruling relayed), `--adds-file F` (`-` = stdin when `--file` is a file) appends the Manager's own reading below his
-  words under `Manager-Session-‹yours› adds (its reading, not Dan's):`. `--asks` sends a correlated question;
-  `--writes` sends a non-ruling steer. Both use the same delivery default and are
-  labelled as the sender's (`Manager-Session-‹yours› writes:`, `Conductor -NNN of [ap:P] writes:`,
-  `worker on [ap:S] writes:`). Questions and steers reach a busy agent at its next supported native pause.
-  Explicit `--queue` requests delivery after the current turn ends. Fixed
-  script identities: `--allocator` (`Seat allocator`, never `--rules`), `--tripwire` (`Sentinel tripwire`,
-  `--manager --asks` to the current primary only, up to 8,000 chars), and `--desk NNN` (`Desk-NNN`, `--rules` only with
-  `--under DESK_PERMISSION` to a program, `--asks` to a program or `--manager primary` up to 64,000 chars for whole
-  stamped rulings; never Dan's). Caller identity and Manager stamps come solely from I-3 session attestation and Room
-  (retired at C7: `--session`/`--remember` stamp persistence in `scripts/.oc_config.json`; remaining Unit 4 Chain 1
-  cleanup on `oc_steer.py` pending-flag stubs waits for the final changed-dependency check).
-- **Recording & worker steers:** `--record` captures the steer as `📨 Steer · …` (`#prog-steer--expand`) in the
-  program's `📁 Working notes` else root (worker steer: under `--socket`, else ConductorState `in_flight`, else root;
-  Manager steer: in the target session's Dock; non-Manager to Manager: always recorded — worker, lead seat or helper
-  under its own socket, Conductor in Working notes else root). Dan's own words (`Dan rules:` / `Dan writes:`) and
-  Manager steers into a program (primary, sub-session, fork; own words, delegated rulings and adds below Dan's
-  words) are recorded with or without `--record`; the report door still gathers only Dan's words. For worker steers,
-  `--force` sends even if the worker is idle (normally refused because nobody awaits an idle worker), and
-  `--no-reminder` omits the one-line `steers_received` reminder appended to the message.
+- **Targets:** a positional `[ap:P]` or `program:[ap:P]` names the program recipient; `--sid ID` selects an
+  exact recorded session id, not a unique-prefix lookup or a socket-to-session resolver. With `--sid`, an optional
+  positional AP does not choose the recipient. Do not combine `--manager` with a positional program or `--sid`.
+  The bare `--manager`, `current` and `inbox` address `role:inbox`; `--manager desk` addresses `role:desk`;
+  `--manager primary` addresses `role:primary`. Selection follows those operands, not watch coverage or a page tag.
+  `--manager NNN` reads the recorded primary-seat number; `NNN-x` reads that primary's recorded `manager_sub`
+  children and exact label, with pagination. `--manager ID` reads the exact session row. Manager-target admission
+  requires the actual primary holder: current or former primary holders and `manager_sub` callers are Managers;
+  `manager_fork` alone is non-Manager. A non-Manager may send `--asks` only to the current primary or an admitted
+  open sub-session, with a 1,500-character body cap. Missing facts and closed targets are reported, not inferred.
+  Intended inbox fallback, complete coverage and notice integration remain required, not effects of this decoder.
+- **Message kinds & sender labels:** `--file FILE` reads UTF-8 text (`-` = stdin). Choose exactly one of
+  `--rules`, `--writes` or `--asks`; `--asks` commits kind `ask`, while the other two commit kind `steer`.
+  Preserve the actual ruling grant: a Manager relays Dan's actual words or its delegation, a Conductor redirects
+  its own program, and a worker or lead seat redirects its own helper. Admission and labels do not certify that
+  complete authority or ownership policy. The composer uses recorded primary-seat metadata and an integer seat
+  number for `Manager-Session-NNN`; `--rules` without `--under` uses `Dan rules:` and the relay suffix.
+  With `--under`, that Manager speaks under the named delegation; other ordinary callers use `session ID`.
+  I-3 missing session identity is refused, not treated as Dan's terminal. Truthful Dan-origin labeling and
+  complete role-specific label projection remain required. `--adds-file F` appends the caller's reading separately;
+  the labelled `Manager-Session-NNN adds (its reading, not Dan's):` prefix belongs to the relayed-Dan composition.
+  Only one file input may use stdin. Named senders end `(from SENDER, not Dan)` without a shell reply command;
+  older `reply with` and role labels remain display/history recognition, not current emission.
+  `--allocator` requires the held allocator seat; `--desk NNN` requires the held Desk seat and matching number.
+  `--tripwire` requires attested `job:oc-tripwire`, `--asks`, the current primary target and at most 8,000 characters:
+  use `--manager primary`, not the inbox route. Speaker flags do not replace the actual ruling grant.
+- **Recording & worker steers:** Workflowy capture requires explicit `--record`, independently of sender label
+  or Manager admission. `--socket` chooses the parent; otherwise an exact-session target needs the target's recorded
+  socket, a standing-seat target needs the caller's recorded socket, and a program target needs the program's recorded
+  `notes_ap`. There is no root or ConductorState fallback. Capture precedes Mail commit, and freeze follows it:
+  a post-commit freeze failure does not undo the committed message. A keyed retry can return the existing receipt
+  before capture; required filing is not supplied by an admission check or a `Dan rules:` label.
+  The CLI has no current worker-reminder injection: `--no-reminder` is parsed, but `_compose_body` supplies no
+  reminder to `compose`. The direct-steer reminder remains required. Direct-session context handling uses
+  `--force-context`, not an idle-worker override; it sends on unknown context and can refuse at a known land-by line.
+  A pre-commit refusal commits no new message; read the actual reason and any supplied remedy. A complete
+  replacement command is not guaranteed.
 - **Delivery, queueing, disposition & dry run:** asks and steers default to the next supported native pause between tool calls.
   Explicit `--queue` holds the message until the current turn ends; it does not change an ask's correlation.
   Post-commit and keyed-retry receipts read `Room.recipient_disposition` (the single delivery-aware evaluator shared with
@@ -496,26 +501,37 @@ For burn rather than status, `oc.sh view --usage --since 6h` reads the SQLite le
 or agent. It splits provider spend by named program and Manager lane, gives the window and ledger freshness,
 and takes `--program '[ap:PROG]'` for a role split or `--json` for the same data. See [Burn per program](usage-db.md#commands).
 
-`oc.sh view` alone is the NOW view (`scripts/oc_view_now.py`): every program and Manager job with activity in
-the last 48 hours (`--since 6h`, `2d`, `90m`), one line each. Running programs come first, then the programs
-that need Dan (their 📇 card says halted, stuck or kept), then those Dan has paused (⏸, *paused since …*), then the ten newest finished, each with its card's
-first Owed item; idle Manager jobs collapse into one count line (`--all` lists everything), and starred programs
-halted beyond the window get one line. Managed program and session facts come from `Room`, conversation
-bodies from the native read-only decoders, and cards, seals and stars from their existing owners. History's program units, through
-`--find`'s index, keep a program whose conversations were all trimmed in the list under its real name, marked
-`📦 trimmed (in History)` (in `--json`, one of its `markers`); no Workflowy call. The compact and `-v` lines show
-each program's kind, first and last activity in Eastern time, and total agents across all three backends (excluding
-parked seat bases, using History's count when larger, and marked `≥` when a source was unreadable).
-Manager jobs show their kind and observed activity range too; JSON keeps `agentCount`, `updatedAt` and `firstAt`,
-and adds `programKind`, `lastAt` (milliseconds), `firstAtEt` and `lastAtEt` (Eastern time strings).
-Live session states preserve `Room`'s actual phrases: only `running` / `prompt open` mean native busy;
-`waiting on ...` is a recorded wait, not guessed native activity. An explicit close request may display
-`closed`; missing facts stay not known. No shell-registry scan or quiet-grace timer supplies liveness. `--records`
-adds each listed program's cache-only records line. `-v` expands every running or needs-you program (or each
-`oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Progress | Result | Owed, the records pointers,
-the current Conductor's newest five assistant messages (and every one of its newest round) and latest tool call,
-the previous Conductor's whole closing turn (at least its last three messages) ending with its handoff-turn final,
-the busy sessions, and its **standing account** (`scripts/oc_view_summary.py`), written by the sealed writer from
+`oc.sh view` alone is the NOW view (`scripts/oc_view_now.py`) over the collected Room inventory in the selected
+window, default 48 hours (`--since 6h`, `2d`, `90m`), plus observed busy sessions outside it. It sorts paused
+programs first, then running, needs-you and finished. Needs-you means a halted card or recorded attention when
+the program is not paused, sealed or busy. Needs-you, paused and finished rows show the first open Owed item
+when present; a running row shows the open Owed count. Compact selection keeps the ten newest finished
+programs and collapses idle jobs/sessions into omission counts; `--all` lifts display caps within the selected window,
+not all history. Starred programs needing attention beyond the window get a separate line.
+
+Session inventory comes through `Room.open_sessions` and paged `Room.sessions_born`, with explicit recorded
+session lookups and program-seat reads when needed. `Room.programs` / `Room.program`, `ProgramCards.load`
+and `Room.marks` supply program lifecycle, canonical card/Owed/report and star facts. History supplies labelled
+archived program units, including eligible fully trimmed rows marked `📦 trimmed (in History)`. This is not a
+native-process census. Selected verbose messages use `oc_view_reports.report_messages`, which chooses the
+native reader from the recorded Room engine; busy OpenCode relay markers use proxy status.
+
+Text rows show program kind and observed Eastern activity range. JSON `agentCount` is the larger of the
+collected program member count and History's recorded conversation count, not an exact lifetime union across
+three engines. Text does not print that agent count. JSON also keeps `updatedAt`, `firstAt`, `programKind`,
+`lastAt` (milliseconds), `firstAtEt` and `lastAtEt`. Session display tokens come from Room's recorded `shows`,
+not a shell-registry scan or quiet-grace timer. Unknown remains unknown; read failures stay visible rather than
+certifying idle or completion.
+
+`--records` requests Room pointer lines from `Room.program`, `Room.seat` and `Room.reports`, not a Workflowy
+root-note read. `--no-workflowy` suppresses this branch despite its Room-only implementation; it is not an
+account-generation switch. `-v` expands all needs-you programs plus enough newest running programs to reach
+ten blocks, retaining at least three running programs when available; `--all` expands every collected program.
+All-program text uses compact cards, the current Conductor's newest two selected messages, latest observed
+tool call and up to four other busy sessions. A named `oc.sh view "[ap:PROG]" -v`, whatever its age, uses the
+whole recorded card projection, records pointers, selected current and previous Conductor texts, latest tool
+and up to eight other busy sessions. With generation enabled it also requests the **standing account**
+(`scripts/oc_view_summary.py`), written by the sealed writer from
 the program's records: two or three plain opening sentences (where the program stands, whether anything is
 blocked, what Dan or the Manager must decide, or that nothing needs him, so *what needs my decision?* needs no
 question), then **FOR → THE STORY SO FAR → STATUS**. The journey and
@@ -550,21 +566,29 @@ override or an inference from the title. An unknown target is not implicitly pro
 reads do not register a program: only Boom's enqueue transaction owns registration and aliases. They do not prove
 finder policy inheritance or automatic model recovery. The read-only App has no cast chooser. A running or expanded program's Conductors are
 read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
-recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
-the last hour with its Conductors' newest words, deterministic and back in seconds (measured 8–10 s, the local
-reads; no quota): the sessions' own histories and states, the local card, seal and star stores, History's program
-list and one cache-only read of each shown root note; no model call, no agent, nothing written or cached (`--json`
-gives the same detail with `summary.status: disabled`); one named program works the same way. **What carries it is
-the 📇 card, printed whole and short by design:** four fields kept with `oc.sh card` (Purpose and Result a
-paragraph each, Progress one line, Owed a few one-line items; each part warns past 700 characters and is refused past 1,400,
-`program_cards.WARN_CHARS`/`MAX_CHARS`), not the program's root note, which can run to hundreds of KB (Signal
-Swarm's about 197 KB); each paragraph prints as one line, up to about 1,000 characters. Each message is cut to its
-first and last 350 characters around `… [middle cropped] …` (`TEXT_CROP`; a short one prints whole), the previous
-Conductor's handoff final to 700 + 900 (`FINAL_CROP`), and up to eight busy sessions show their newest line
-(`WORKER_LINES`): about 1,500–2,500 tokens a program (5–8 KB measured), whatever the program's size.
-`--no-summary` needs `-v`: the compact list never calls a model, so there it changes nothing. One program can be
-boomed three ways: `-v` adds the standing account (written by a model, cached), a question goes to tool mode, and
-`-v --no-summary` is neither, the raw recent record, free and instant.
+recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: the same NOW selection
+and compact all-program blocks without account display or generation. Add `--records` for their Room pointer
+lines. A named `oc.sh view "[ap:PROG]" -v --no-summary` uses the whole recorded card projection from
+`ProgramCards.load` and `render_note`, selected current/previous messages and busy-session lines. The card
+retains Purpose, Progress, Result, open Owed, Seal and Reports when recorded; a missing card is explicit.
+Its Workflowy page is a one-way rendering, not the card source. Keep authored prose short: the main prose
+fields and rendered Owed text warn past 700 characters and refuse past 1,400 at write time
+(`program_cards.WARN_CHARS`/`MAX_CHARS`), with Progress normalized to one line. These limits do not bound
+the whole rendered card.
+
+Named blocks keep the current Conductor's newest five selected assistant texts plus its newest observed
+round's texts, and the previous Conductor's selected closing turn with at least its last three texts when
+available. Messages keep 350 characters at each end (`TEXT_CROP`), or 700 and 900 for the previous final
+(`FINAL_CROP`); short messages remain whole. All-program text shows the current Conductor's newest two
+selected messages, cropped further to 160 characters at the start and 100 at the end, and up to four other
+busy sessions instead of eight. Read gaps remain visible. There is no fixed time or token-size guarantee,
+complete-history certificate or new account build on this disabled-summary branch; it pushes no Markdown
+modal. JSON keeps the same collected detail with `summary.status: disabled`.
+
+`--no-summary` belongs to NOW: the compact list already calls no model, while a named program needs
+`-v --no-summary`; the non-verbose named selector rejects this option. Three routes stay distinct: `-v`
+requests the standing account, a question goes to tool mode, and `-v --no-summary` returns selected observed
+material without an account build.
 
 **Finding a program: `oc.sh view --find-file F`** reads the actual question file (`-` reads stdin).
 The finder builds a fresh index from Room programs, cards, live sessions and recorded fork results, with
@@ -903,23 +927,27 @@ while `update.nextAutomaticAt` belongs to the requested key's failed-attempt eli
 `live` is response-time data; it is included once in ready `summary.text`, or separately on a cold response.
 A summary failure remains data and does not discard a usable card/core snapshot.
 
-`sourceStatus` names actual OpenCode and Claude availability. `status: ok` exits 0; a usable but incomplete
-observation is `partial` and may exit 2; no usable observation is `error`, never a successful empty list.
+`sourceStatus` has `opencode`, `claude` and `antigravity` entries from the Room-backed NOW observation,
+not a direct native-health probe or separate History coverage field. A core read failure stays visible:
+text prints a ValueError with exit 2 or propagates other errors; JSON returns an error envelope,
+not a certified empty inventory. `status: ok` exits 0; a usable but incomplete
+observation is `partial` and exits 2; an unusable or failed observation is `error`, never a successful empty list.
 Warnings stay in `notes`, diagnostics may also use stderr, and unavailable lead status is null. Incomplete
 coverage qualifies counts/groups as observed only, never known zero-running, idle, completion or acceptance.
 
-`oc.sh view --running` lists server-wide active jobs/sessions once, omitting only
-positively identified Manager conversations, grouped by
-program/Manager ownership with task, agent and model/thinking (deduplicating redundant `conductor/conductor`,
-parent program/job title, duplicate socket and routine busy phase prose, with no `Peek a session:` or pure-read
-doorbell footer). Each running row carries the session's pool
+`oc.sh view --running` selects collected Room rows whose exact `shows` is running, prompt open,
+waiting (requires action), waiting on a named item, or not known. Text keeps their recorded wording,
+omits rows with recorded role manager, and groups by recorded program or standalone session.
+Lean rows carry SID, shows, role, model, available label/seat number and socket, without histories or a
+modal. Each running row also carries the session's pool
 beside its model: `claude:‹login›` and `neon:‹login›` (the public account Room projects for that session), `chatgpt:‹active›`
 (a running ChatGPT session follows the active account at its next credential resolution), `kimi:main`,
 `zai:main`, `grok:main`, `go`, `openrouter`; an unknown pool shows `pool ?`. It reads no conversation histories
-or reports and pushes no modal. Every session read uses fully paged Room questions, never native inventories or the
-usage ledger. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
-Room program-name verification (not with `--no-workflowy`; with `--records`, `--verify-programs` is not entered
-because the cache-only records read replaces its live enrichment, printing `records: unknown` for an unreadable root).
+or reports and pushes no modal. Session and explicit parent-ownership reads use Room, not native
+inventories or the usage ledger. `--verify-programs` reads paged `Room.programs(running=True)` and up to four
+matching `Room.program` rows, with no Workflowy root-note byte/deadline plan. It cannot combine with
+`--no-workflowy`. With `--records`, the text path instead reads Room pointer lines and does not enter
+verification; Room read errors remain visible rather than promising an unknown-root fallback.
 Unverified/unknown ownership stays visible; unavailable live status is an error, never “zero running”.
 `oc.sh view --running --json` projects the same observation as one JSON envelope for the seat allocator: every
 active session with its `pool` (and `follows_active` on ChatGPT rows), typed `model`/`provider`/`agent`,
@@ -931,26 +959,36 @@ and `chatgpt_active`. OpenCode `context_tokens` and unavailable call timestamps 
 from a stale usage row. Unknown stays null; `status` is `partial` with named `notes` when a source was
 down; an unreadable active list is the
 explicit error envelope with exit 2. No model call.
-`oc.sh view --recent [N]` (or `--r [N]`, default 15, ending with `+M more older entries · --recent N` when more exist)
-selects **N logical entries by latest observed update/activity,
-not creation**: all observed conductors and owned workers/helpers of one program count once; each
-independent Manager-direct job counts separately, with its lead worker's messages and its own helpers.
-Manager conversations are excluded **before selecting N**, so they consume no recent slots; Manager labels
-remain job provenance, not conversation summaries. Explicit `--title` / `--sid` still select Managers,
-including alongside `--recent N` without consuming its slots. Grouping/deduplication happens
-before limiting, across the complete session inventory. Title-only identity says **Group (unverified)**;
-registry/explicit metadata establishes program ownership. Unclassified/conflicting ownership remains visible.
-Recent makes only bounded small-root identity/registry checks (up to four roots); `--no-workflowy` skips
-even those. It does not load reports, program state or push a modal unless program roots are explicitly named.
+`oc.sh view --recent [N]` (or `--r [N]`, default 15) declares selection by latest recorded activity,
+not creation. Sessions with one recorded program group together; programless sessions remain separate entries.
+Only standalone entries whose recorded role is Manager are excluded before selecting N; a Manager row inside
+a recorded program is not separately filtered. Explicit title/SID selectors are separate
+inputs. Grouping uses Room links, not the authored root-note registry, title-derived program ownership or an
+automatic small-root Workflowy verification pass. The current named/recent selector has an unresolved source
+seam: `run_selected` reads `window.failed`, while the returned `Window` supplies `status_ok` and no `failed`
+field. Reaching that access raises AttributeError before session rendering. An earlier named-program modal
+request can precede the failure; complete named/recent visualization remains required.
 
-Running and recent share a lean entry header and one line per selected session: SID, live status,
-role/agent, model/thinking and title. Recent shows active sessions, or the newest conductor/lead and
-up to two newest workers when none are active. It fetches no histories. Program headers use the
-same ownership/verification grammar in every mode; unavailable evidence stays unverified. Both lean views add
-at most one relay marker per busy session from one proxy status batch (a footer line explains it), without
-acquiring history reads; the exact proxy inventory is at `/_proxy/status?session=SID` on the configured proxy.
-`oc.sh view "[ap:PROG]"` retains program state, registry, Ledger count and the modal, and shows
-the last three registry conductors (`--conductors N`), without an always-shown -001 or ignition.
+The declared lean projection uses an entry header and one line per selected session. A recent entry passes
+every collected member to `render_lean_entry`, not an active-or-two-newest-worker filter.
+Its label and seat-number fields are not forwarded by the current session projection, so lean recent rows
+show `(unlabelled)` even when their separate session titles are known. Programless entries remain separate,
+without helper or same-socket merging; only standalone Manager entries are excluded before the count cap.
+There is no parked-base exclusion in this grouping. The complete ownership-aware visualization remains required,
+including intended helper/continuation grouping, parked-base treatment and visible active or unresolved work.
+Running headers use a recorded program handle, with a name when requested Room verification supplies it,
+or a short standalone session ID. Recent headers use their recorded program or session/title grouping;
+these renderers do not supply a universal registry/metadata/title-derived evidence suffix.
+Complete truthful ownership and conflict presentation remain required.
+The lean renderer does not fetch histories; proxy markers are separate observations. The exact proxy inventory is at
+`/_proxy/status?session=SID` on the configured proxy. These downstream projection rules are not successful
+runtime proof past the selector seam above.
+
+The non-verbose `oc.sh view "[ap:PROG]"` loader reads Room program, kind, seat, report and collected tenure
+facts, not authored ConductorState fields. A declared Ledger handle can select a separate Workflowy Ledger
+read. Its report renderer declares the latest three collected tenure rows (`--conductors N`), without an
+always-shown -001 or ignition. The following describes that projection, not a working invocation past the
+current selector mismatch.
 An older conductor's final is the last assistant text of the turn spanning successor creation:
 the last assistant text before the first later incoming non-assistant message (a return or steer).
 If the conductor was already idle when the successor was created, it falls back to the last
@@ -959,13 +997,26 @@ Human report accounts retain both ends, cropping the middle.
 The current conductor shows ten recent first-line messages (`--lines N`). Workers are program-wide:
 five newest finished/idle workers (`--finished K`) plus every live one, with human accounts or last-assistant
 fallbacks, dispatch conductor and activity age. Idle is observation, not proof of accepted completion.
-Report/account reads are guarded and count/byte/deadline bounded; unavailable reads use visible fallbacks.
+The account reader tracks shared budgets of 24 calls and 64 KiB of returned UTF-8 text, with a guarded
+note read using max_lines 24. It retains both excerpt ends, but has no 4.5-second deadline or subprocess
+timeout; budget, Workflowy and framing errors propagate rather than guaranteeing a fallback or elapsed bound.
 Accounts served from export archives remain readable and are labelled `(archived)`; the modal shows the live part only.
-`--workers current|all|N` changes the recent worker selection (live workers remain included).
+`--workers current|all|N` has branch-specific projection rules. The non-verbose named report renderer retains
+all rows classified non-idle, then selects at most one newest remaining worker for `current`, every remaining
+worker for `all`, or N remaining workers. Its printed LIVE label is not a liveness certificate:
+the predicate is status not equal to idle. This compact report renderer reads selected worker histories
+for message excerpts, with a socket human account when available.
+The detail roster selects one row for `current`, from its narrower live set when present, otherwise the newest worker;
+`all` or `--full` selects its whole worker list, and N selects its newest N rows.
+Lean recent rows do not consult `--workers`; they pass all collected entry members.
+These are downstream source rules, not successful invocation proof past the selector mismatch.
 `--detail` restores compact conductor blocks, linked rosters and message summaries for recent/named views.
-`--full` requests `--bytes` tails for every owned session, excluding parked bases.
-`--sid` still selects exactly the requested session, children included;
-`--title` uses the same grouping, including Manager-direct native jobs. No program identities are created by viewing.
+`--full` requests a `--bytes` tail for each collected entry member not already emitted, without parked-base filtering.
+The intended parked-base treatment remains required; this downstream capability does not repair the selector mismatch.
+`--sid` accepts an exact ID or a unique recorded prefix: `Room.session` is checked first, then
+`Room.session_by_prefix` only after not found. This is recorded identity resolution, not an engine inferred from SID spelling.
+`--title` matches collected session titles and uses the same grouping, with explicit Manager rows eligible.
+These selectors also share the current mismatch above. No program identities are created by viewing.
 Named-program modal and tail flags: `--modal {navigator,human,all,tags}` chooses what the modal renders (`navigator`
 default: only the Navigator's human accounts, falling back to every human account with a notice when none exists yet;
 `human`: every `🗣️ For the human` node `#prog-human`; `all`: raw GLIMPSE of the program root with Docks descended;
@@ -973,13 +1024,22 @@ default: only the Navigator's human accounts, falling back to every human accoun
 chronological created-ascending); `--tab` names the target Workflowy tab (default `BOOM`); `--no-modal` skips the modal
 push; `--show-tools` includes one-line tool-call markers in session tails.
 **All three backends:** Claude Code (`cc-…`), OpenCode (`ses_…`) and Antigravity/Neon (`agy-…`) sessions appear wherever
-`oc.sh view` lists sessions. `Room` supplies title, ownership links (program, socket, parent) and actual
-recorded status phrases, with host/engine reasons and absent facts explicitly not known;
+`oc.sh view` lists sessions. `Room` supplies title and ownership links (program, socket, parent).
+Its `shows` is a display projection, not a lifecycle enum: a gone process wins; an observed `running`,
+`prompt open` or `waiting (requires action)` turn keeps that wording, followed by `not known`,
+then `waiting on WAKE` for a recorded ring. Otherwise a known turn projects `idle`, or `no prompt open`
+on Neon; the result is null when no turn or ring supplies a shown state.
+`passing_since`, `refused`, `last_stop` and `close_requested` are separate overlays, not aliases for `shows`;
 each session's native transcript decoder (`claude_records`, `opencode_records`, `agy_records`) supplies its messages.
-`oc.sh peek --sid cc-…` and `oc.sh search` read the same copies in the same order: live first, then History's
-reduced copy, with `--original` preferring the verified full original over History; every block and summary names
-the copy read, and `--sid` also takes History's `claude:cc-…` / `opencode:ses_…` keys. An unreachable host is said
-in the header, never read as "no Claude sessions".
+`oc.sh peek --sid cc-…` selects a live or historical branch from recorded Room facts;
+it does not fall back to History after a live read error. `--original` requests the verified full
+original on the historical branch; a missing or unsupported original is an explicit failure,
+not a reduced-copy fallback. `--sid` also accepts History's `claude:cc-…` / `opencode:ses_…` keys.
+`oc.sh search` selects unclosed Room sessions by default, a paged overlap window with `--since`,
+or exact/prefix Room identities with `--sid`, then adds matching labelled History metadata rows not
+already selected from Room. Its History time filter uses last activity, not the Room overlap predicate.
+The recorded engine and copy branch select the reader; unreadable copies and History errors are named.
+`--all` lifts the total hit cap and default per-session cap; an explicit `--per-session N` still applies.
 Running mode cannot be combined with these selectors or detail/modal options. A private commit is not running
 code: the published-source loader and resident components must take up the actual published pin. The v4
 publication hold and Manager-owned restart window above still apply. Canonical usage: Workflowy [ap:8Z49BK].
@@ -1257,11 +1317,11 @@ Destination 2 retires the separate `#mgr-watch` role, background timer shells, c
 
 > Reconciled against joined `O1` (`scripts/oc_standing.py`, `oc-standing-recover.{service,timer}`, `oc-check-in.{service,timer}`), `O2` (`scripts/oc_managers.py`), `O9` (`scripts/oc_tripwire.py`), and Unit 4 (`scripts/oc_engine.py`, `scripts/engine/capture.py`) at `d2/part2 @ c0d11e6e1` (active Unit 4 Chain 1 seam on `oc_engine.py` and `windows_duties.py`).
 
-The primary, inbox, desk and allocator are the four standing roles declared in `config/standing_roles.toml` (`scripts/oc_standing.py`, Unit 8 `O1`). All live standing state lives in `engine.sqlite3` via `Room`, core `sessions`/`messages` writers, `operations` stand-down (`N-1`) and program-wait (`N-2`) tables, F5 deadlines, Unit 6 `choose_seat` / `background_seat_policy` (Neon is forbidden for standing and background roles, including direct `--agent` and `--to agy-…` overrides; the human primary Manager is adopted, not started as a background role), and U2-P5 start/close helpers.
+The primary, inbox, desk and allocator are the four standing roles declared in `config/standing_roles.toml` (`scripts/oc_standing.py`, Unit 8 `O1`). All live standing state lives in `engine.sqlite3` via `Room`, core `sessions`/`messages` writers, `operations` stand-down (`N-1`) and program-wait (`N-2`) tables, F5 deadlines, Unit 6 `choose_seat` / `background_seat_policy` (Neon is forbidden for declared background work in `config/allocator-providers.json` `background_work`, including direct `--agent` and `--to agy-…` overrides; the human primary Manager is adopted, not started as a background role), and U2-P5 start/close helpers.
 
 - **Kept `oc.sh standing` verbs (6):**
   - `oc.sh standing holder [ROLE] [--json]`: shows current holder(s) for `primary`, `inbox`, `desk`, `allocator` with seat number, session, deadline, and stand-down facts.
-  - `oc.sh standing hand-over ROLE [--to SESSION] [--number N] [--carry FILE|-] [--agent AGENT] [--dry-run] [--json]`: seats an existing (`--to`) or freshly started session into `ROLE` (using Unit 6's `choose_seat` and `config/standing_roles.toml`, refusing Neon for background/standing roles), closes the outgoing holder atomically (`handoff_close_outgoing=True`) and stops its engine via I-8.
+  - `oc.sh standing hand-over ROLE [--to SESSION] [--number N] [--carry FILE|-] [--agent AGENT] [--dry-run] [--json]`: seats an existing (`--to`) or freshly started session into `ROLE` (using Unit 6's `choose_seat` and `config/standing_roles.toml`, refusing Neon for declared background work), closes the outgoing holder atomically (`handoff_close_outgoing=True`) and stops its engine via I-8.
   - `oc.sh standing recover [--role ROLE] [--dry-run] [--json]`: evaluates and recovers eligible dead/unseated recoverable roles (`inbox`, `desk`, `allocator`); sole scheduled owner is `job:oc-standing-recover` (`oc-standing-recover.{service,timer}`). Stopped roles carrying a matching seat-number stand-down are left alone.
   - `oc.sh standing stop ROLE [--json]`: closes the current holder of a recoverable role (`inbox`, `desk`, `allocator`) and records a seat-number-scoped stand-down (`N-1`).
   - `oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]`: sets, clears (`--clear`), or lists Dan-waits-on marks (`N-2`, `operations.program_waits`, `role:primary` writes; displayed on `oc.sh managers`'s `Dan waits on:` line; preserved across lead `--done` `F8 X5` and non-primary auto/lead seals so `role:inbox` sees it at the 5-minute `X14` boundary, and cleared only by `role:primary` `--clear` or `role:primary`/`app:*` `F8 X7` seal).
@@ -1465,8 +1525,8 @@ id, key and creation result; Room supplies delivery state, and passing is not ha
 complete diagnosis. There is no `daily/schedule/notices/` side queue or `--ack` command.
 Do not reintroduce a check-in run.
 
-**Workflowy text size.** Dedicated system timer `oc-wfsize.timer` (`19:15 UTC`, `oc-wfsize.service`, `pause`-class, literal `TimeoutStartSec=3600` / `TimeoutStopSec=3600`, `ExecStopPost= oc.sh engine stopped`, attested actor `job:oc-wfsize`) runs `oc.sh wfsize --scheduled` independently of `oc-archive-daily`. It imports `oc_archive.measure_cache`, resolves the daemon runtime via `nexus_adapter.runtime_path()` (`config/workflowy_pointers.toml` `[nexus] state_dir`), follows the coherence manifest's named base snapshot and records its timestamp and epoch; this text measurement never calls the daemon, refreshes the cache or replays the journal. Size is UTF-8 name plus note bytes, completed nodes included, not JSON record bytes. Each node belongs to its nearest program root strictly from `Room.programs(include_sealed=True, live=False)` matched by `anchor_ids.leading_ap` (zero `#prog-root` scraping), so nested programs are not counted twice. The first scheduled run silently establishes a baseline.
-`oc.sh wfsize [--all] [--json] [--output PATH] [--runtime PATH]` is a read-only dry measurement printing a concise text summary (budget line, node counts, top 15 programs, top 10 nodes, top 5 Manager Session blocks; `--all` expands, `--json` emits the full JSON schema, `--output PATH` writes that JSON file); it never changes the live baseline, queries `dev_roots`, or sends a notice.
+**Workflowy text size.** Dedicated system timer `oc-wfsize.timer` (`19:15 UTC`, `oc-wfsize.service`, `pause`-class, literal `TimeoutStartSec=3600` / `TimeoutStopSec=3600`, `ExecStopPost= oc.sh engine stopped`, attested actor `job:oc-wfsize`) runs `oc.sh wfsize --scheduled` independently of `oc-archive-daily`. It imports `oc_archive.measure_cache`, resolves the daemon runtime via `nexus_adapter.runtime_path()` (`config/workflowy_pointers.toml` `[nexus] state_dir`), follows the coherence manifest's named base snapshot and records its timestamp and epoch; this text measurement never calls the daemon, refreshes the cache or replays the journal. Size is UTF-8 name plus note bytes, completed nodes included, not JSON record bytes. Each node belongs to its nearest program root strictly from `Room.programs(include_sealed=True, live=False)` matched by `anchor_ids.leading_ap` (zero `#prog-root` scraping), so nested programs are not counted twice. The first successful scheduled measurement establishes a baseline without existing-size alerts; independent retained-root findings or read failures can still send a notice.
+`oc.sh wfsize [--all] [--json] [--output PATH] [--runtime PATH]` is a dry measurement printing a concise text summary (budget line, node counts, top 15 programs, top 10 nodes, top 5 Manager Session blocks). `--all` changes only text lists: all programs and Manager Session blocks, plus nodes at least 100 KiB or the top 10 if none meet that threshold; existing title clipping remains. `--json` prints the JSON summary, with top 10 nodes and programs, all measured Manager Session blocks and no full node map. `--output PATH` writes that same summary; `--all` does not expand either JSON form. The dry path never changes the live baseline, queries `dev_roots`, or sends a notice.
 
 The sentinel reports positive additions beside net change, so a large cut cannot cancel a new dump. Additions
 over 2 MB for the document or 1 MB for a program trigger a notice; MB means 1,000,000 bytes. New nodes and first
@@ -1543,12 +1603,12 @@ Source: `oc_carry_forward.carry` and `archive_block`.
 
 `bash scripts/oc.sh archive measure` prints one 📏 line: cache/kinds, 24-hour refresh cycles, archives, disk watch and problems, then the result path.
 Results: `measure_dir` (default `~/.local/state/opencode-companion/archive/measure`), `measure-YYYYMMDDTHHMMSS.ffffffZ.json`; if an absolute path would overflow the 600-byte line, its printed name is relative to `measure_dir`.
-Only these results are retained: newest `max(1, measure_keep)` (default 30), always this run; matching owned temporaries older than one hour are removed after publication.
+Count-only cleanup attempts to keep the newest `max(1, measure_keep)` results (default 30), always this run; removal errors are reported without changing a successful publication's exit code. Current-run temporary cleanup is separate. Removal of matching owned temporaries older than one hour remains required, but is not the current cleanup_results operation.
 Sources are read-only: no refresh, host/network call, trim, checkpoint or VACUUM; SQLite may create its own `-shm` read index and empty `-wal` (never removed here).
 Missing or corrupt sources remain explicit statuses/nulls; exit 0 means JSON published and read back, not every source measured. No target verdict is printed.
 Schema `oc-archive-measure` v1; methods `cache.v1`, `downloads.v1`, `archive.v1`, `watch.v2`, `trimming.v1`: contract [ap:MZD2GT] rev 4 §6.1.
 Downloads time whole coordinator refresh cycles (including joins/waits/publication), not standalone HTTP downloads; log times use the process local zone recorded in JSON.
-The watch reports 21 locations/subsets without cleaning any; tool-results is already included in Claude projects and is not added twice.
+The watch reports 23 locations/subsets, including archive_daily, archive_carry, archive_cuts_ledger and measure_results, without cleaning any; tool-results is already included in Claude projects and is not added twice.
 Baseline budget: at most 60 seconds wall / 4 GiB peak RSS on real sources. The later daily report reuses this API and result, not a second measurement owner.
 
 ## Usage database: every model response by program and seat
@@ -1573,23 +1633,27 @@ quartiles per seat-hour and busy hour in each pool's own unit, with token/call
 rates, relative speed and a separate post-2026-11-10 Conductor cut. `--json` is
 the pool-unit `rates` list (`--json --detail`: the whole report with seat hours); rows without a meter fit remain
 API-dollar-only in Markdown rather than mixing units.
-`usage_db sample` records one snapshot, including explicitly estimated ledger windows for
-any pool still on a ledger account (Open Design's month today; Go and Command Code read real meters). `oc.sh posture` bands those separate pools by the same
-worst-window rule as provider meters; their source data age and estimate labels stay visible.
-Posture treats a meter older than 15 minutes, or one reporting a failed or stale status, as unknown:
-it contributes no usage, room or burn. A family's bands use only its fresh logins, and read unknown when
-none is fresh. Stale login rows remain visible with their age; helper starts rank unknown after measured room,
-not as an invented cold pool. Annual Claude observations retain their shorter freshness limit.
+`usage_db sample` reads `oc.sh subscriptions snapshot` and persists its normalized account/window
+observations, preserving their source clocks and statuses. `--import-file PATH` instead persists a supplied
+normalized receipt; it does not read providers.
+`oc.sh posture` displays direct provider meter readings, selected Claude/ChatGPT logins, Room program and
+allocator records, and recorded six-hour spend by family and Room session role. It does not compute family bands,
+pace ratios, login proposals or hold releases. Its display is not a seat-selection cache or a freshness-based
+ranking rule. At a start, `choose_seat` separately evaluates declared ladder candidates and reads live meters
+for eligible pooled DeepSeek groups; failed or partial pool readings remain `not known`.
+`posture --at TIME` bounds recorded spend before a past moment and omits live meter/selected-login
+reads; its program, queue and role facts still come from current Room, not a historical Room snapshot.
 `usage_db query --file PATH` runs
 SQL against the independent ledger. It makes no model calls or runtime changes.
 `usage_db speed` reports effective tokens a second (output plus reasoning over
 stream time after first output) by provider, model, thinking level and context
 band, with waits to first output, `--by-hour` Eastern-time blocks and `--running`
 last-hour seats flagged against their model's own window median.
-`usage_db pace [--aim 85]` prints each window's line, burn (1/6/24 h, reset-aware),
-projection at the reset, state (cold/on_line/hot/dry) and peak clock — the same
-pace every window of `oc.sh usage` carries, with an own-calls estimate for a
-stale meter and OpenRouter's dollars a day.
+`usage_db pace [--aim PERCENT]` reads the latest stored reading per provider/account/window.
+Its display-only line uses that reading's `used_percent` and `resets_at`; the optional target is in
+(0, 100], with arithmetic targeting 100 percent when omitted. A missing percentage or reset makes pace
+`not known`. Balances and available peak-clock metadata are displayed separately. This is not reset-segmented
+burn, a stale-meter estimate, a posture band or quota-admission policy.
 `usage_db timers --install` (once per machine) keeps it filled and backed up: a
 meter reading every 5 minutes, a call load every 15, and `usage_db backup` daily
 into the Manager Library's `usage-db/` folder (14 days plus one per month).
@@ -1759,10 +1823,10 @@ the socket through Core Mail with steering delivery. A close-requested session r
 For both start and resume, `--socket "[ap:PARENT]"` is required when Room.program has no recorded `notes_ap`;
 otherwise that recorded pointer supplies the parent. Supply an actual permitted parent, never an inferred one.
 
-`background_seat_policy` enforces Dan's standing/background Neon exclusion independently of posture and editable or
-cached ladders for the inbox, allocator, watch, memory seats other than the Desk (declaratively admitted via
-`config/allocator-providers.json` `background_work`), automatic Desk report writers, engine daily pass,
-boom finder, sealed writers and background/tool-mode helpers; other model families remain subject only to their existing rules.
+`background_seat_policy` enforces Dan's Neon background exclusion independently of posture and editable or
+cached ladders for the inbox, allocator, watch, non-Desk memory seats, engine daily pass,
+boom finder, sealed writers and background/tool-mode helpers of those excluded roles, with every classification declared in
+`config/allocator-providers.json` `background_work`; other model families remain subject only to their existing rules.
 Boom answerers (`MGR_TOOL.boom`, `oc_view.answer`) and wall-clock optimizers,
 Towers, vetoes, and the scheduled once-over (`ANALYST.wallclock`, `ANALYST.tower`, `ANALYST.veto`) are allowed on Neon again (Dan, 2026-12-11;
 both sides of the Tower may run on Neon), counted as host `job` sessions by `oc.sh neon_switch quiet`/`drain` and

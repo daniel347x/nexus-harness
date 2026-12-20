@@ -83,7 +83,7 @@ def _auth(email: str, *, expires: str | None = "2026-12-25T00:00:00Z", logged_in
     }
 
 
-def _bound_ok(scope: str, *, seven_day: float = 0.25, extra_enabled: bool = False) -> dict:
+def _bound_ok(scope: str, *, seven_day: float = 25.0, extra_enabled: bool = False) -> dict:
     return {
         "ok": True,
         "auth_refused": False,
@@ -92,7 +92,7 @@ def _bound_ok(scope: str, *, seven_day: float = 0.25, extra_enabled: bool = Fals
         "scope": scope,
         "usage": {
             "seven_day": {"utilization": seven_day},
-            "five_hour": {"utilization": 0.1},
+            "five_hour": {"utilization": 10.0},
             "extra_usage": {"is_enabled": extra_enabled, "monthly_limit": 10000, "used_credits": 100},
         },
         "profile_error": None,
@@ -156,7 +156,7 @@ def _seed_session(store: Store, cfg: Path, sid: str, *, role: str, login_id: str
         "engine_auth": _auth(EMAIL_A if login_id == ID_A else EMAIL_B),
         "profile_ok": True,
         "observed_scope": login_scope,
-        "usage": {"seven_day": {"utilization": 0.2}, "extra_usage": {"is_enabled": False}},
+        "usage": {"seven_day": {"utilization": 20.0}, "extra_usage": {"is_enabled": False}},
     }
     with store.write(start_write_modules()) as tx:
         state_sessions.start(tx, core_row=row, preflight=pre)
@@ -192,7 +192,7 @@ def test_expiry_moves_sessions_to_selected_login(tmp_path: Path) -> None:
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
-            bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=0.2),
+            bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=20.0),
             resume_caller=lambda **kw: resumed.append(kw) or {"generation": 2},
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
@@ -226,7 +226,7 @@ def test_refuses_when_selection_is_failed_login(tmp_path: Path) -> None:
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
-            bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=0.99, extra_enabled=False),
+            bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=99.0, extra_enabled=False),
             resume_caller=lambda **kw: resumed.append(kw) or {"generation": 2},
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
@@ -251,7 +251,7 @@ def test_notices_go_to_inbox(tmp_path: Path) -> None:
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A, logged_in=False) if d is None else _auth(EMAIL_B, expires="2026-12-16T06:00:00Z"),
-            bound_reader=lambda d: _bound_ok(SCOPE_B, seven_day=0.1),
+            bound_reader=lambda d: _bound_ok(SCOPE_B, seven_day=10.0),
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
         assert len(sent) >= 3
@@ -264,7 +264,7 @@ def test_notices_go_to_inbox(tmp_path: Path) -> None:
         store.close()
 
 
-@pytest.mark.parametrize("weekly, extra", [(0.98, False), (0.99, True)])
+@pytest.mark.parametrize("weekly, extra", [(98.0, False), (99.0, True)])
 def test_watch_uses_each_sessions_subscription_policy(tmp_path, weekly, extra):
     """Ordinary exhaustion cannot move an eligible writer; extra usage cannot hide writer exhaustion."""
     store, reg, cfg, folder_b = _setup_env(tmp_path)
@@ -280,7 +280,7 @@ def test_watch_uses_each_sessions_subscription_policy(tmp_path, weekly, extra):
             store=store, now=NOW, registry_file=reg, config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
             bound_reader=lambda d: _bound_ok(SCOPE_A, seven_day=weekly, extra_enabled=extra)
-            if d is None else _bound_ok(SCOPE_B, seven_day=0.2),
+            if d is None else _bound_ok(SCOPE_B, seven_day=20.0),
             resume_caller=lambda **kw: moved.append(kw) or {"generation": 2},
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
@@ -318,7 +318,7 @@ def test_sign_in_age_reminder_never_claims_expiry(tmp_path: Path) -> None:
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B, expires=None),
-            bound_reader=lambda d: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=0.2),
+            bound_reader=lambda d: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=20.0),
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
         age_notices = [m for m in sent if m["key"].startswith("signin-age:personal:")]
@@ -346,7 +346,7 @@ def test_atomic_registry_failure_and_http200_past_expiry_and_selected_switch(tmp
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A, expires="2026-12-15T17:00:00Z") if d is None else _auth(EMAIL_B),
-            bound_reader=lambda d: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=0.3),
+            bound_reader=lambda d: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=30.0),
             resume_caller=lambda **kw: resumed.append(kw) or {"generation": 2},
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
@@ -393,7 +393,7 @@ def test_atomic_registry_failure_and_http200_past_expiry_and_selected_switch(tmp
             registry_file=reg,
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
-            bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=0.15),
+            bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=15.0),
             use_account_caller=commit_switch,
             resume_caller=lambda **kw: moved.append(kw) or {"generation": 2},
             mail_sender=lambda **kw: {"ok": True},
@@ -418,7 +418,7 @@ def test_missing_config_keys_and_systemd_unit_zero_timeouts_and_quota_wake_absen
             registry_file=reg,
             config_path=missing_cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
-            bound_reader=lambda d: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=0.2),
+            bound_reader=lambda d: _bound_ok(SCOPE_A if d is None else SCOPE_B, seven_day=20.0),
             mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
         )
         keys = {m["key"] for m in sent}

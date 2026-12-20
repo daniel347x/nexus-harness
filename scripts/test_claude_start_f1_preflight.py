@@ -405,7 +405,8 @@ def _profile_payload(acct_uuid: str, email: str, org_uuid: str) -> dict[str, Any
     return {"account": {"uuid": acct_uuid, "email": email}, "organization": {"uuid": org_uuid}}
 
 
-def _usage_payload(seven_day: float = 0.20, five_hour: float = 0.10, *, extra_enabled: bool = False) -> dict[str, Any]:
+def _usage_payload(seven_day: float = 20.0, five_hour: float = 10.0, *, extra_enabled: bool = False) -> dict[str, Any]:
+    """Build provider Shape A usage in percentage points, not internal fractions."""
     return {
         "seven_day": {"utilization": seven_day},
         "five_hour": {"utilization": five_hour},
@@ -482,11 +483,11 @@ def test_unassisted_dispatch_two_tx_ordinary_worker_and_config_dir(
         {
             TOKEN_A: {
                 "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-                "/api/oauth/usage": (200, _usage_payload(0.18, 0.05)),
+                "/api/oauth/usage": (200, _usage_payload(18.0, 5.0)),
             },
             TOKEN_B: {
                 "/api/oauth/profile": (200, _profile_payload(ACCT_B, EMAIL_B, ORG_B)),
-                "/api/oauth/usage": (200, _usage_payload(0.22, 0.04)),
+                "/api/oauth/usage": (200, _usage_payload(22.0, 4.0)),
             },
         }
     ).start(monkeypatch)
@@ -626,7 +627,7 @@ def test_unassisted_dispatch_two_tx_sealed_writer_note_writer(
         {
             TOKEN_A: {
                 "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-                "/api/oauth/usage": (200, _usage_payload(0.15, 0.05)),
+                "/api/oauth/usage": (200, _usage_payload(15.0, 5.0)),
             }
         }
     ).start(monkeypatch)
@@ -737,7 +738,7 @@ def test_unassisted_dispatch_two_tx_named_refusals_and_ipc_rejection(
     routes: dict[str, dict[str, tuple[int, Any]]] = {
         TOKEN_A: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-            "/api/oauth/usage": (200, _usage_payload(0.10, 0.05)),
+            "/api/oauth/usage": (200, _usage_payload(10.0, 5.0)),
         }
     }
     srv = _LoopbackOAuthServer(routes).start(monkeypatch)
@@ -820,14 +821,14 @@ def test_unassisted_dispatch_two_tx_named_refusals_and_ipc_rejection(
 
             # 7. Profile missing organization.uuid (unbound) -> quota_not_known.
             routes[TOKEN_A]["/api/oauth/profile"] = (200, {"account": {"uuid": ACCT_A, "email": EMAIL_A}})
-            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(0.10, 0.05))
+            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(10.0, 5.0))
             with pytest.raises(HostError) as exc:
                 _try_dispatch("ref:profile-unbound")
             assert exc.value.code == "quota_not_known"
 
             # 8. Quota exhausted (seven_day >= 0.97 and extra disabled) -> quota_exhausted.
             routes[TOKEN_A]["/api/oauth/profile"] = (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A))
-            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(0.98, 0.10, extra_enabled=False))
+            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(98.0, 10.0, extra_enabled=False))
             with pytest.raises(HostError) as exc:
                 _try_dispatch("ref:quota-exhausted")
             assert exc.value.code == "quota_exhausted"
@@ -835,7 +836,7 @@ def test_unassisted_dispatch_two_tx_named_refusals_and_ipc_rejection(
             assert not rec_file.exists()
 
             # 9. Seat cap reached (max_seats=1): first worker admits, second refuses claude_seat_cap_reached.
-            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(0.15, 0.05))
+            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(15.0, 5.0))
             ok_res = _try_dispatch("ref:seat-1")
             sid1 = ok_res["session"]
             rh.await_initialized(sid1)
@@ -899,11 +900,11 @@ def test_unassisted_fork_affinity_keep_fallback_reuse_and_model_mismatch(
     routes: dict[str, dict[str, tuple[int, Any]]] = {
         TOKEN_A: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-            "/api/oauth/usage": (200, _usage_payload(0.20, 0.05)),
+            "/api/oauth/usage": (200, _usage_payload(20.0, 5.0)),
         },
         TOKEN_B: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_B, EMAIL_B, ORG_B)),
-            "/api/oauth/usage": (200, _usage_payload(0.15, 0.05)),
+            "/api/oauth/usage": (200, _usage_payload(15.0, 5.0)),
         },
     }
     srv = _LoopbackOAuthServer(routes).start(monkeypatch)
@@ -987,7 +988,7 @@ def test_unassisted_fork_affinity_keep_fallback_reuse_and_model_mismatch(
             rh.stop_and_drain(fork_a, 1)
 
             # (b) Parent has ONLY extra usage (no subscription room) & selected != parent -> fallback to beta (2 auth, 4 HTTP).
-            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(0.98, 0.10, extra_enabled=True))
+            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(98.0, 10.0, extra_enabled=True))
             auth_calls.clear()
             srv.calls.clear()
             meta_b: dict[str, Any] = {}
@@ -1070,7 +1071,7 @@ def test_unassisted_fork_affinity_keep_fallback_reuse_and_model_mismatch(
 
             # (d) Different model -> skips parent read (0 alpha calls), reads only selected beta (1 auth + 2 HTTP).
             _seed_selection(eng, label="beta", config_dir=str(login_b_dir), identity=ID_B, scope=SCOPE_B, version=4)
-            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(0.10, 0.05))
+            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(10.0, 5.0))
             auth_calls.clear()
             srv.calls.clear()
             meta_d: dict[str, Any] = {}
@@ -1182,11 +1183,11 @@ def test_unassisted_resume_selected_follow_up_expect_login_and_fork_resume(
     routes: dict[str, dict[str, tuple[int, Any]]] = {
         TOKEN_A: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-            "/api/oauth/usage": (200, _usage_payload(0.15, 0.05)),
+            "/api/oauth/usage": (200, _usage_payload(15.0, 5.0)),
         },
         TOKEN_B: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_B, EMAIL_B, ORG_B)),
-            "/api/oauth/usage": (200, _usage_payload(0.12, 0.05)),
+            "/api/oauth/usage": (200, _usage_payload(12.0, 5.0)),
         },
     }
     srv = _LoopbackOAuthServer(routes).start(monkeypatch)
@@ -1261,7 +1262,7 @@ def test_unassisted_resume_selected_follow_up_expect_login_and_fork_resume(
 
             # follow_up=True: refuses established exhaustion (seven_day >= 0.97 + extra disabled).
             routes[TOKEN_B]["/api/oauth/profile"] = (200, _profile_payload(ACCT_B, EMAIL_B, ORG_B))
-            routes[TOKEN_B]["/api/oauth/usage"] = (200, _usage_payload(0.98, 0.10, extra_enabled=False))
+            routes[TOKEN_B]["/api/oauth/usage"] = (200, _usage_payload(98.0, 10.0, extra_enabled=False))
             with pytest.raises(HostError) as exc_exh:
                 oc_seat.resume_session(
                     sid,
@@ -1291,8 +1292,8 @@ def test_unassisted_resume_selected_follow_up_expect_login_and_fork_resume(
             # Fork session resume: sid is currently on beta with subscription room, so fork_sid inherits beta via
             # fork affinity even when login_selection is alpha; resuming fork_sid keeps beta while beta has
             # subscription room, then falls back to alpha when beta loses subscription room!
-            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(0.15, 0.05))
-            routes[TOKEN_B]["/api/oauth/usage"] = (200, _usage_payload(0.10, 0.05))
+            routes[TOKEN_A]["/api/oauth/usage"] = (200, _usage_payload(15.0, 5.0))
+            routes[TOKEN_B]["/api/oauth/usage"] = (200, _usage_payload(10.0, 5.0))
             _seed_selection(eng, label="alpha", config_dir=str(login_a_dir), identity=ID_A, scope=SCOPE_A, version=3)
             fork_r = rh.client().call(
                 "fork",
@@ -1320,7 +1321,7 @@ def test_unassisted_resume_selected_follow_up_expect_login_and_fork_resume(
             rh.stop_and_drain(fork_sid, 2)
 
             # Now beta lacks subscription room -> fork resume falls back to selected alpha with parent_login_not_kept!
-            routes[TOKEN_B]["/api/oauth/usage"] = (200, _usage_payload(0.99, 0.10, extra_enabled=True))
+            routes[TOKEN_B]["/api/oauth/usage"] = (200, _usage_payload(99.0, 10.0, extra_enabled=True))
             fr3 = oc_seat.resume_session(
                 fork_sid,
                 store=eng,
@@ -1367,7 +1368,7 @@ def test_unassisted_manager_launches_both_casings_protected_yet_enforce_account_
     routes: dict[str, dict[str, tuple[int, Any]]] = {
         TOKEN_A: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-            "/api/oauth/usage": (200, _usage_payload(0.98, 0.1, extra_enabled=False)),
+            "/api/oauth/usage": (200, _usage_payload(98.0, 10.0, extra_enabled=False)),
         }
     }
     srv = _LoopbackOAuthServer(routes).start(monkeypatch)
@@ -1546,11 +1547,11 @@ def test_unassisted_fork_parent_model_refused_by_normalizer_uses_selected_login(
     routes: dict[str, dict[str, tuple[int, Any]]] = {
         TOKEN_A: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-            "/api/oauth/usage": (200, _usage_payload(0.10, 0.05)),
+            "/api/oauth/usage": (200, _usage_payload(10.0, 5.0)),
         },
         TOKEN_B: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_B, EMAIL_B, ORG_B)),
-            "/api/oauth/usage": (200, _usage_payload(0.15, 0.05)),
+            "/api/oauth/usage": (200, _usage_payload(15.0, 5.0)),
         },
     }
     srv = _LoopbackOAuthServer(routes).start(monkeypatch)
@@ -1698,7 +1699,7 @@ def test_claude_manager_and_sub_session_match_profile_key_and_request_env(
     routes = {
         TOKEN_A: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-            "/api/oauth/usage": (200, _usage_payload(0.10, 0.05)),
+            "/api/oauth/usage": (200, _usage_payload(10.0, 5.0)),
         }
     }
     srv = _LoopbackOAuthServer(routes).start(monkeypatch)
@@ -1788,7 +1789,7 @@ def test_claude_manager_fork_inherits_clean_manager_policy_and_request_env(
     routes = {
         TOKEN_A: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-            "/api/oauth/usage": (200, _usage_payload(0.10, 0.05)),
+            "/api/oauth/usage": (200, _usage_payload(10.0, 5.0)),
         }
     }
     srv = _LoopbackOAuthServer(routes).start(monkeypatch)
@@ -1895,7 +1896,7 @@ def test_fork_refuses_canonical_manager_and_manager_sub_roles(
     routes = {
         TOKEN_A: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-            "/api/oauth/usage": (200, _usage_payload(0.10, 0.05)),
+            "/api/oauth/usage": (200, _usage_payload(10.0, 5.0)),
         }
     }
     srv = _LoopbackOAuthServer(routes).start(monkeypatch)
@@ -1976,7 +1977,7 @@ def test_claude_manager_headless_uses_canonical_manager_role_without_seat_roles_
     routes = {
         TOKEN_A: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-            "/api/oauth/usage": (200, _usage_payload(0.10, 0.05)),
+            "/api/oauth/usage": (200, _usage_payload(10.0, 5.0)),
         }
     }
     srv = _LoopbackOAuthServer(routes).start(monkeypatch)

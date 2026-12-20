@@ -157,10 +157,8 @@ def test_start_seat_dispatches_through_u2_p5_with_declared_row(tmp_path):
     assert "no Workflowy reporting socket is required" in sent["system_prompt"]
 
 
-def test_start_seat_refuses_gpt_for_desk_and_proxy(tmp_path):
-    """fb8453ade lifted the no-GPT restriction on OpenCode; R7 still enforces declarative policy."""
-    from oc_backend import SeatError
-
+def test_start_seat_proxy_uses_declared_row_and_admits_neon(tmp_path):
+    """Proxy seats use the Desk row and launch on Neon through the declared policy."""
     agents = tmp_path / "agents/memory"
     agents.mkdir(parents=True)
     (agents / "proxy.md").write_text("You are the proxy seat.\n", encoding="utf-8")
@@ -173,14 +171,16 @@ def test_start_seat_refuses_gpt_for_desk_and_proxy(tmp_path):
         dispatch=lambda **kwargs: {"session": "ses_proxy"},
     )
     assert receipt["session"] == "ses_proxy" and receipt["engine"] == "opencode"
-    assert seen == [{"backend": "opencode", "row": "MGR_TOOL", "launcher": "memory.proxy"}]
-    with pytest.raises(SeatError):
-        seats.start_seat(
-            "proxy", tmp_path / "run", "First message.",
-            model="google/gemini-4-neon", repo_root=tmp_path,
-            resolve_backend=lambda target: "antigravity",
-            dispatch=lambda **kwargs: {"session": "ses_never"},
-        )
+    assert seen == [{"backend": "opencode", "row": "MGR_TOOL.desk", "launcher": "memory.proxy"}]
+    neon_launches = []
+    neon_receipt = seats.start_seat(
+        "proxy", tmp_path / "run", "First message.",
+        model="google/gemini-4-neon", agent="quick-neon-xhigh", repo_root=tmp_path,
+        resolve_backend=lambda target: "antigravity",
+        dispatch=lambda **kwargs: (neon_launches.append(kwargs), {"session": "ses_proxy_neon"})[1],
+    )
+    assert neon_receipt["session"] == "ses_proxy_neon" and neon_receipt["engine"] == "antigravity"
+    assert neon_launches[0]["row"] == "MGR_TOOL.desk" and neon_launches[0]["engine"] == "antigravity"
 
 
 def test_start_seat_propagates_dispatch_failure(tmp_path):

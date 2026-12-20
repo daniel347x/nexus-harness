@@ -21,3 +21,12 @@ def test_installer_description_separates_written_doctrine_from_native_loading():
     assert "admitted instruction state" in doc
     assert "Manager-Session-149" in doc and "[ap:1UAPGC]" in doc
     assert "and never for a session outside home" not in doc
+
+
+def test_composer_description_names_declared_native_context_overlays():
+    path = Path(__file__).resolve().parent / "prompt_composer.py"
+    doc = " ".join(ast.get_docstring(ast.parse(path.read_text(encoding="utf-8"))).split())
+    assert "native context prose comes from declared overlay documents" in doc
+    assert "config/prompt_slots.toml" in doc
+    assert "literal string assignments" in doc
+    assert "claude_headless/context.py" not in doc

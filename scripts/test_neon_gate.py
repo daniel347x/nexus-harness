@@ -12,7 +12,7 @@ Proves:
 - Atomic fail-closed `Runtime.launch` (incl. `fork`) and `Runtime._attach` (`resume` / `load`),
   including concurrent `BEGIN IMMEDIATE` serialization against a closing gate.
 - Real scratch `Host` process `SIGKILL` survival on `tmp_path/engine.sqlite3` via `ready_fd` pipe
-  (zero sleeps, zero poll loops, zero timeouts) and Dan's D-728 Neon background ban intact.
+  (zero sleeps, zero poll loops, zero timeouts) and Dan's Neon background ban intact.
 """
 from __future__ import annotations
 
@@ -912,23 +912,26 @@ def test_closed_gate_survives_real_host_sigkill(tmp_path: Path, capsys: pytest.C
         shutil.rmtree(short_dir, ignore_errors=True)
 
 
-# ------------------------------------------------------------------ 8. Dan's Neon background ban intact (D-728)
+# ------------------------------------------------------------------ 8. Dan's Neon background ban intact
 
 
 def test_dan_neon_background_ban_intact() -> None:
     for own in (
         Classification(standing_role="role:inbox", row="MGR_TOOL.inbox", launcher="oc_standing.start"),
         Classification(standing_role="role:allocator", row="MGR_TOOL.allocator", launcher="oc_standing.start"),
-        Classification(row="MGR_TOOL", launcher="memory.proxy"),
+        Classification(row="MGR_TOOL", launcher="memory.claim-writer"),
+        Classification(launcher="oc_standing.watch"),
     ):
         with pytest.raises(BackgroundSeatError) as exc:
             background_seat_policy.check_launch(backend="antigravity", own=own)
         assert exc.value.code == "neon_forbidden_for_background"
 
-    assert (
-        background_seat_policy.check_launch(
-            backend="antigravity",
-            own=Classification(standing_role="role:desk", row="MGR_TOOL.desk", launcher="oc_standing.start"),
-        )
-        == "foreground"
-    )
+    for own in (
+        Classification(standing_role="role:desk", row="MGR_TOOL.desk", launcher="oc_standing.start"),
+        Classification(row="MGR_TOOL.desk", launcher="oc_desk.run"),
+        Classification(row="MGR_TOOL.desk_report", launcher="oc_desk.explain"),
+        Classification(row="MGR_TOOL.desk_report", launcher="memory.desk_report"),
+        Classification(row="MGR_TOOL.desk", launcher="oc_desk.grill"),
+        Classification(row="MGR_TOOL.desk", launcher="memory.proxy"),
+    ):
+        assert background_seat_policy.check_launch(backend="antigravity", own=own) == "foreground"

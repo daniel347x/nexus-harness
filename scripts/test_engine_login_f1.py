@@ -88,7 +88,7 @@ def _ok_profile(email: str, scope: str) -> dict:
     }
 
 
-def _ok_preflight(cfg: Path, *, seven_day: float = 0.25, extra_enabled: bool = False, **extra) -> dict:
+def _ok_preflight(cfg: Path, *, seven_day: float = 25.0, extra_enabled: bool = False, **extra) -> dict:
     base = {
         "config_path": str(cfg),
         "label": "personal",
@@ -100,7 +100,7 @@ def _ok_preflight(cfg: Path, *, seven_day: float = 0.25, extra_enabled: bool = F
         "observed_scope": SCOPE_A,
         "usage": {
             "seven_day": {"utilization": seven_day},
-            "five_hour": {"utilization": 0.1},
+            "five_hour": {"utilization": 10.0},
             "extra_usage": {"is_enabled": extra_enabled, "monthly_limit": 10000, "used_credits": 100},
         },
     }
@@ -317,7 +317,7 @@ def test_bound_usage_and_profile_uses_exact_same_token_bytes(tmp_path: Path) -> 
         seen.append((url, headers["Authorization"]))
         if url == accounts.CLAUDE_PROFILE_URL:
             return 200, {"account": {"uuid": "acct-1", "email": EMAIL_A}, "organization": {"uuid": "org-1"}}
-        return 200, {"seven_day": {"utilization": 0.4}, "extra_usage": {"is_enabled": False}}
+        return 200, {"seven_day": {"utilization": 40.0}, "extra_usage": {"is_enabled": False}}
 
     res = accounts.read_bound_usage_and_profile(str(folder), fetch=fake_fetch)
     assert res["ok"] is True
@@ -336,7 +336,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-mgr", role="manager"),
-                preflight=_ok_preflight(cfg, seven_day=0.98),
+                preflight=_ok_preflight(cfg, seven_day=98.0),
             )
             tx.execute("UPDATE sessions SET context_tokens = 200, context_window = 1000 WHERE id = 'cc-mgr'")
 
@@ -346,7 +346,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
                 tx,
                 core_row=_base_core_row("cc-w1", role="worker"),
                 start_args={"row": "RESEARCH.explain", "context_target": 0.72},
-                preflight=_ok_preflight(cfg, seven_day=0.20),
+                preflight=_ok_preflight(cfg, seven_day=20.0),
             )
 
         # 3. Manager fork 1 (counted against both cap 2 and fork limit 1).
@@ -354,7 +354,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-f1", role="manager_fork", parent="cc-mgr"),
-                preflight=_ok_preflight(cfg, seven_day=0.20),
+                preflight=_ok_preflight(cfg, seven_day=20.0),
             )
 
         # 4. Third counted Claude start hits seat cap (2).
@@ -363,7 +363,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
                 state_sessions.start(
                     tx,
                     core_row=_base_core_row("cc-w2", role="worker"),
-                    preflight=_ok_preflight(cfg, seven_day=0.20),
+                    preflight=_ok_preflight(cfg, seven_day=20.0),
                 )
         assert cap_exc.value.code == "claude_seat_cap_reached"
         assert cap_exc.value.details["sessions"] == ["cc-f1", "cc-w1"]
@@ -396,7 +396,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
                     tx,
                     core_row=_base_core_row("cc-held", role="worker"),
                     start_args={"row": "RESEARCH.explain"},
-                    preflight=_ok_preflight(cfg_wide, seven_day=0.99, extra_enabled=True),
+                    preflight=_ok_preflight(cfg_wide, seven_day=99.0, extra_enabled=True),
                 )
         assert held_exc.value.code == "quota_exhausted"
 
@@ -461,7 +461,7 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-mgr", role="manager", seat="role:primary"),
-                preflight=_ok_preflight(cfg, seven_day=0.98),
+                preflight=_ok_preflight(cfg, seven_day=98.0),
             )
             tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'cc-mgr'")
             state_sessions.start(
@@ -640,7 +640,7 @@ def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeyp
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-primary", role="manager", seat="role:primary"),
-                preflight=_ok_preflight(cfg, seven_day=0.98),
+                preflight=_ok_preflight(cfg, seven_day=98.0),
             )
             tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'cc-primary'")
             state_sessions.start(
@@ -831,7 +831,7 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
                 tx,
                 core_row=_base_core_row("cc-held-imm", engine="claude", role="worker"),
                 start_args={"row": "RESEARCH.explain"},
-                preflight=_ok_preflight(cfg, seven_day=0.20),
+                preflight=_ok_preflight(cfg, seven_day=20.0),
             )
             tx.execute(
                 "UPDATE sessions SET drained_generation = 1, model = 'anthropic/claude-opus-5-5' "
@@ -852,7 +852,7 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
                 boot_id="boot-1",
                 binding_sha256=hashlib.sha256(b"bind-cc-row-1-g2").hexdigest(),
                 start_args={"row": "RESEARCH.explain"},
-                preflight=_ok_preflight(cfg, seven_day=0.99, extra_enabled=True),
+                preflight=_ok_preflight(cfg, seven_day=99.0, extra_enabled=True),
             )
         assert room.session("cc-row-1", live=False)["data"]["generation"] == 2
         assert room.session("cc-row-1", live=False)["data"]["row"] == "IMPL.primary"
@@ -868,7 +868,7 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
                     boot_id="boot-1",
                     binding_sha256=hashlib.sha256(b"bind-cc-held-imm-g2a").hexdigest(),
                     start_args={"row": "IMPL.primary"},
-                    preflight=_ok_preflight(cfg, seven_day=0.99, extra_enabled=True),
+                    preflight=_ok_preflight(cfg, seven_day=99.0, extra_enabled=True),
                 )
         assert held_res_exc.value.code == "quota_exhausted"
         assert room.session("cc-held-imm", live=False)["data"]["row"] == "RESEARCH.explain"
@@ -882,7 +882,7 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
                 boot_id="boot-1",
                 binding_sha256=hashlib.sha256(b"bind-cc-held-imm-g2").hexdigest(),
                 start_args={"row": "IMPL.primary"},
-                preflight=_ok_preflight(cfg, seven_day=0.20),
+                preflight=_ok_preflight(cfg, seven_day=20.0),
             )
         assert room.session("cc-held-imm", live=False)["data"]["generation"] == 2
         assert room.session("cc-held-imm", live=False)["data"]["row"] == "RESEARCH.explain"
@@ -948,7 +948,7 @@ def test_f1_t1_room_seams_x1_resume_x3_claim_x4_snapshot_and_x15_resolve(
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-mgr", role="manager", seat="role:primary"),
-                preflight=_ok_preflight(cfg, seven_day=0.98),
+                preflight=_ok_preflight(cfg, seven_day=98.0),
             )
             tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'cc-mgr'")
             state_sessions.start(

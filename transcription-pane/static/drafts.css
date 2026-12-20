@@ -2,8 +2,15 @@
    active one lit, a pulse while it refines, then ＋. The box wears the active draft's colour as a ring (box-shadow,
    never a wider border: the text keeps its width, which the phone's keyboard shell relies on). */
 .dr-row { display: flex; align-items: center; gap: 6px; flex: none; min-width: 0; overflow-x: auto; overflow-y: hidden;
-  padding: 3px 2px; scrollbar-width: none; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
-.dr-row::-webkit-scrollbar { display: none; }
+  padding: 3px 2px; scrollbar-width: thin; scrollbar-color: #8b93a1 #151922; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
+.dr-row::-webkit-scrollbar { height: 8px; }
+.dr-row::-webkit-scrollbar-track { background: #151922; }
+.dr-row::-webkit-scrollbar-thumb { border-radius: 4px; background: #8b93a1; }
+/* A mouse needs a visible way to reach clipped pills; touch keeps its compact swipe row. */
+@media (any-hover: none) and (any-pointer: coarse) {
+  .dr-row { scrollbar-width: none; }
+  .dr-row::-webkit-scrollbar { display: none; }
+}
 .dr-row[hidden] { display: none; }
 .dr-chip, .dr-add, .dr-delete { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 11px; border-radius: 15px;
   font: inherit; font-size: 13px; line-height: 1; color: #eef2f8; cursor: pointer; touch-action: manipulation;

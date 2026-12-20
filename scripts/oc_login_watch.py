@@ -162,6 +162,12 @@ def _default_u2p5_resume(
             owned.close()
 
 
+# @beacon[
+#   id=opc@_evaluate_entry,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Classifies one enrolled login into the four health states from claude auth status and the bound profile/usage read: an unreadable auth status or an unreadable profile, usage or metric answer is unknown, a failed engine check or enrolled-scope mismatch is signed_out, a provider 401/403 is expired, and otherwise ready with loginExpiresAt verbatim even when past. Ready rows carry the parsed metrics and the ordinary subscription_eligibility answer that recovery reuses.,
+# ]
 def _evaluate_entry(
     entry: Mapping[str, Any],
     *,
@@ -345,6 +351,12 @@ def _pick_recovery_peer(
     return dict(candidates[0][2])
 
 
+# @beacon[
+#   id=opc@run_once,
+#   slice_labels=opc-claude-seats,opc-host-callers,
+#   kind=ast,
+#   comment=One login-watch pass for job:oc-login-watch (timer every 15 min): reads enrollment, evaluates each login with _evaluate_entry, writes login_watch_registry and login_watch_health in one Store.write('login'), and sends keyed role:inbox notices (configuration missing, signed out, expiring, sign-in age from Room.login_signins). Act-9 recovery then reads Room.login_selection and Room.open_sessions per failed login: Managers are only named in a notice; a failed selected login switches to the _pick_recovery_peer choice through Host.use_account and is read back through Room; every other affected session resumes through oc_seat.resume_session with expect_login and expect_generation, then receives a recovery notice through Mail.,
+# ]
 def run_once(
     *,
     store: Store,
@@ -806,7 +818,7 @@ def install(
 #   id=opc@oc_login_watch.main,
 #   slice_labels=opc-claude-seats,opc-host-core,
 #   kind=ast,
-#   comment=CLI entrypoint for job:oc-login-watch (`run`, `status`, `install`): checks enrolled Claude logins via engine auth + bound provider usage/profile, writes 4-state login_watch_registry/login_watch_health atomically, sends keyed notices to role:inbox, executes §5.1 act-9 recovery, and installs units via X-12 oc_tripwire.check_timer_registry_for_enable deriving systemd manager solely from the ONE unit registry.,
+#   comment=CLI entrypoint for job:oc-login-watch: `run` performs and prints one run_once pass (health rows, notices and act-9 recovery), `status` prints Room.login_watch_health, and `install` installs oc-login-watch.service and oc-login-watch.timer via X-12 oc_tripwire.check_timer_registry_for_enable, deriving the systemd manager solely from the ONE unit registry.,
 # ]
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Claude login health watch and §5.1 act-9 recovery.")

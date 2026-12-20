@@ -68,7 +68,7 @@ def test_a_memory_seat_launches_through_the_dispatcher_with_its_doctrine_and_dec
 
 
 @pytest.mark.parametrize(("kind", "row"), [
-    ("claim-writer", "MGR_TOOL"), ("desk", "MGR_TOOL.desk"), ("proxy", "MGR_TOOL"), ("engine-daily", "MGR_TOOL"),
+    ("claim-writer", "MGR_TOOL"), ("desk", "MGR_TOOL.desk"), ("proxy", "MGR_TOOL.desk"), ("engine-daily", "MGR_TOOL"),
     ("desk_report", "MGR_TOOL.desk_report"), ("finder", "MGR_TOOL.finder"),
 ])
 def test_every_memory_kind_declares_its_row_and_launcher(tmp_path, kind, row):
@@ -104,7 +104,7 @@ def test_a_policy_refusal_becomes_a_named_seat_error_before_any_dispatch(tmp_pat
     assert dispatch.calls == []
 
 
-@pytest.mark.parametrize("kind", ["proxy", "claim-writer", "engine-daily"])
+@pytest.mark.parametrize("kind", ["claim-writer", "engine-daily"])
 def test_neon_background_exclusion_precedes_dispatch(tmp_path, kind):
     dispatch = Dispatcher()
     with pytest.raises(oc_backend.SeatError, match="Neon"):
@@ -113,11 +113,16 @@ def test_neon_background_exclusion_precedes_dispatch(tmp_path, kind):
     assert dispatch.calls == []
 
 
-def test_neon_desk_admitted_through_real_background_seat_policy(tmp_path):
-    agent_file(tmp_path, "desk", "The Desk doctrine.")
+@pytest.mark.parametrize(("kind", "row"), [
+    ("desk", "MGR_TOOL.desk"),
+    ("desk_report", "MGR_TOOL.desk_report"),
+    ("proxy", "MGR_TOOL.desk"),
+])
+def test_neon_desk_admitted_through_real_background_seat_policy(tmp_path, kind, row):
+    agent_file(tmp_path, kind, "The Desk doctrine.")
     dispatch = Dispatcher({"session": "agy-desk-1", "message_id": "msg_1", "engine": "antigravity"})
     receipt = seats.start_seat(
-        "desk",
+        kind,
         tmp_path / "run",
         "Rule on batch.",
         agent="quick-neon-xhigh",
@@ -131,7 +136,7 @@ def test_neon_desk_admitted_through_real_background_seat_policy(tmp_path):
     assert receipt["engine"] == "antigravity"
     call, = dispatch.calls
     assert call["engine"] == "antigravity"
-    assert call["row"] == "MGR_TOOL.desk"
+    assert call["row"] == row
     assert call["agent"] == "quick-neon-xhigh"
 
 
@@ -172,8 +177,7 @@ def test_gpt_desk_and_proxy_launch_through_the_dispatcher(tmp_path, kind, model)
     assert backends == [model]
     call, = dispatch.calls
     assert call["engine"] == "opencode" and call["model"] == model and call["variant"] == "xhigh"
-    expected_row = "MGR_TOOL.desk" if kind == "desk" else "MGR_TOOL"
-    assert policies == [{"backend": "opencode", "row": expected_row, "launcher": f"memory.{kind}"}]
+    assert policies == [{"backend": "opencode", "row": "MGR_TOOL.desk", "launcher": f"memory.{kind}"}]
 
 
 def test_a_non_gpt_desk_model_is_allowed(tmp_path):
