@@ -1141,19 +1141,19 @@ def write_result(result, settings=None) -> Path:
 #   id=opc-archive@oc_archive.main,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The optionless archive measure command (allow_abbrev=False) publishes and reads back one bounded private JSON result, prints its single stable line, and applies count-only retention over published results; source failures remain data rather than CLI failures.,
+#   comment=The optionless archive measure command (allow_abbrev=False) reads sources and publishes one bounded private JSON result with count-only result retention. Exit 0 means verified publication, not complete source measurement; a publication failure reports no verified result without promising zero local effects.,
 # ]
 def main(argv=None) -> int:
-    """Exit 0 for verified publication, 1 for no successful result, 2 for usage."""
+    """Exit 0 for verified publication, 1 for no verified result, 2 for usage; source reads stay separate."""
     parser = argparse.ArgumentParser(prog='oc.sh archive', allow_abbrev=False)
-    parser.add_subparsers(dest='command', required=True).add_parser('measure', help='read-only local census')
+    parser.add_subparsers(dest='command', required=True).add_parser('measure', help='read sources and publish a local JSON result')
     parser.parse_args(argv)
     try:
         settings = oc_history_settings.load()
         result = measure(settings)
         path = write_result(result, settings)
     except (OSError, ValueError, SourceError) as error:
-        print(f'📏 measure: no result written ({short(error)}); nothing else was changed')
+        print(f'📏 measure: no verified result ({short(error)})')
         return 1
     print(summary_line(result, path))
     return 0

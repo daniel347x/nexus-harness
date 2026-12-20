@@ -1704,12 +1704,12 @@ Source: `oc_carry_forward.carry` and `archive_block`.
 
 `bash scripts/oc.sh archive measure` prints one 📏 line: cache/kinds, 24-hour refresh cycles, archives, disk watch and problems, then the result path.
 Results: `measure_dir` (default `~/.local/state/opencode-companion/archive/measure`), `measure-YYYYMMDDTHHMMSS.ffffffZ.json`; if an absolute path would overflow the 600-byte line, its printed name is relative to `measure_dir`.
-Only these results are retained: newest `max(1, measure_keep)` (default 30), always this run; matching owned temporaries older than one hour are removed after publication.
+Count-only cleanup attempts to keep the newest `max(1, measure_keep)` results (default 30), always this run; removal errors are reported without changing a successful publication's exit code. Current-run temporary cleanup is separate. Removal of matching owned temporaries older than one hour remains required, but is not the current cleanup_results operation.
 Sources are read-only: no refresh, host/network call, trim, checkpoint or VACUUM; SQLite may create its own `-shm` read index and empty `-wal` (never removed here).
 Missing or corrupt sources remain explicit statuses/nulls; exit 0 means JSON published and read back, not every source measured. No target verdict is printed.
 Schema `oc-archive-measure` v1; methods `cache.v1`, `downloads.v1`, `archive.v1`, `watch.v2`, `trimming.v1`: contract [ap:MZD2GT] rev 4 §6.1.
 Downloads time whole coordinator refresh cycles (including joins/waits/publication), not standalone HTTP downloads; log times use the process local zone recorded in JSON.
-The watch reports 21 locations/subsets without cleaning any; tool-results is already included in Claude projects and is not added twice.
+The watch reports 23 locations/subsets, including archive_daily, archive_carry, archive_cuts_ledger and measure_results, without cleaning any; tool-results is already included in Claude projects and is not added twice.
 Baseline budget: at most 60 seconds wall / 4 GiB peak RSS on real sources. The later daily report reuses this API and result, not a second measurement owner.
 
 ## Usage database: every model response by program and seat
