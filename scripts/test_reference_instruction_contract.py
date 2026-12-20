@@ -1121,7 +1121,7 @@ def test_now_reference_names_current_room_and_message_reading_owners():
     text = " ".join(_section("The boom").split("**Finding a program:", 1)[0].split())
     assert "OpenCode's own database read-only" not in text
     for current in (
-        "Room.open_sessions", "Room.sessions_born", "Room.programs",
+        "Room.open_sessions", "Room.sessions_overlapping", "Room.programs",
         "ProgramCards.load", "Room.marks", "report_messages",
         "Room.program", "Room.seat", "Room.reports",
         "not a Workflowy root-note read", "not a native-process census",

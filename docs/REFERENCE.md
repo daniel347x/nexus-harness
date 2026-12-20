@@ -509,7 +509,7 @@ when present; a running row shows the open Owed count. Compact selection keeps t
 programs and collapses idle jobs/sessions into omission counts; `--all` lifts display caps within the selected window,
 not all history. Starred programs needing attention beyond the window get a separate line.
 
-Session inventory comes through `Room.open_sessions` and paged `Room.sessions_born`, with explicit recorded
+Session inventory comes through `Room.open_sessions` and paged `Room.sessions_overlapping`, with explicit recorded
 session lookups and program-seat reads when needed. `Room.programs` / `Room.program`, `ProgramCards.load`
 and `Room.marks` supply program lifecycle, canonical card/Owed/report and star facts. History supplies labelled
 archived program units, including eligible fully trimmed rows marked `📦 trimmed (in History)`. This is not a
