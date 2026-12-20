@@ -23,6 +23,7 @@ VALID_EXTENSION_INTERFACES: frozenset[str] = frozenset({
     "X19",
     "X20",
     "X21",
+    "X22",
 })
 
 VALID_FILLER_STORE_MODULES: frozenset[str] = frozenset({
@@ -133,7 +134,7 @@ class BoundFillerContext:
 #   id=engine.state@CoreExtensions,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Immutable single-registry container built solely by engine.identity.load_extension_fillers() holding validated X1-X10, X12-X15 and X18-X21 bound hooks (X11 is core), per-(piece, iface) store_modules in {alloc, desk, purge, supervision, operations}, and BoundFillerContext instances (return_waiting and CH-S send_ring).,
+#   comment=Immutable single-registry container built solely by engine.identity.load_extension_fillers() holding validated X1-X10, X12-X15 and X18-X22 bound hooks (X11 is core; X22 is the everyday-park routing-close hook filled only by F5), per-(piece, iface) store_modules in {alloc, desk, purge, supervision, operations}, and BoundFillerContext instances (return_waiting and CH-S send_ring).,
 # ]
 class CoreExtensions:
     """Immutable bound extension-filler registry constructed solely by load_extension_fillers()."""
@@ -282,12 +283,23 @@ def seal_write_modules() -> str | tuple[str, ...]:
 
 
 def stop_write_modules(*, kind: str, close: bool = False) -> str | tuple[str, ...]:
-    """Return 'state' or the canonical sorted Store.write tuple needed by bound X5 (+ X6/X7) fillers."""
+    """Return 'state' or the Store.write tuple for bound X5 fillers, plus X6/X7 (seal) and X22 (own everyday park) on --done, X22 on --close."""
     if kind == "done":
-        return _write_modules_for(("X5", "X6", "X7"))
+        return _write_modules_for(("X5", "X6", "X7", "X22"))
     if close:
-        return _write_modules_for(("X5", "X6"))
+        return _write_modules_for(("X5", "X22"))
     return _write_modules_for(("X5",))
+
+
+# @beacon[
+#   id=engine.state@park_write_modules,
+#   slice_labels=opc-data-map,opc-seat-lifecycle,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Store.write selector for sessions.park: 'state' plus the store modules of the bound X22 everyday-park filler (F5 supervision); every everyday door opens its park transaction with it.,
+# ]
+def park_write_modules() -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by the bound X22 everyday-park filler."""
+    return _write_modules_for(("X22",))
 
 
 def start_write_modules() -> str | tuple[str, ...]:
@@ -356,6 +368,7 @@ __all__ = [
     "close_write_modules",
     "drain_write_modules",
     "failed_start_write_modules",
+    "park_write_modules",
     "pre_effect_write_modules",
     "reopen_write_modules",
     "require_executable_filler",
