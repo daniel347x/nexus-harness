@@ -242,6 +242,7 @@ RUN_COLUMNS = {
     "writerEffort": "writer_effort",
     "writer_seconds": "writer_seconds",
     "writerSeconds": "writer_seconds",
+    "actual_tokens": "actual_tokens",
     "writer_state": "writer_state",
     "writerState": "writer_state",
     "writer_completed_at": "writer_completed_at",
@@ -266,7 +267,7 @@ def _stage(
     boom: Any = None,
     **changes: Any,
 ) -> dict[str, Any]:
-    """Commit one owner-fenced run update through Boom.record_stage (attempt_key is a typed column)."""
+    """Commit typed run columns and separate detail through owner-fenced Boom.record_stage."""
     columns: dict[str, Any] = {}
     detail: dict[str, Any] = {}
     for name, value in changes.items():

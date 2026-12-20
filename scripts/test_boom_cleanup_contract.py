@@ -453,6 +453,16 @@ def test_saved_answers_survive_cache_and_pipeline_cleanup(world, monkeypatch):
 @pytest.mark.parametrize("confirmed_model", [True, False])
 def test_standing_executor_calls_the_real_shared_writer(tmp_path, monkeypatch, confirmed_model):
     """Joined T6: actual collector, summary, writer, dispatcher and Host/Core; only transport is controlled."""
+    _standing_writer_case(tmp_path, monkeypatch, confirmed_model)
+
+
+@pytest.mark.parametrize("confirmed_model", [True, False])
+def test_standing_executor_keeps_unreported_usage_unknown(tmp_path, monkeypatch, confirmed_model):
+    """Missing native result usage stays unknown even when the assistant frame reports tokens."""
+    _standing_writer_case(tmp_path, monkeypatch, confirmed_model, omit_result_usage=True)
+
+
+def _standing_writer_case(tmp_path, monkeypatch, confirmed_model, *, omit_result_usage=False):
     import functools
     import importlib.util
     import oc_view_summary as summary
@@ -484,6 +494,11 @@ def test_standing_executor_calls_the_real_shared_writer(tmp_path, monkeypatch, c
     script = owners._write_fake_writer_cli(
         tmp_path, omit_get_settings_model=not confirmed_model, record_file=record_file,
     )
+    if omit_result_usage:
+        source = script.read_text(encoding="utf-8")
+        result_usage = '\n            "usage": {"input_tokens": 120, "output_tokens": 45},\n'
+        assert source.count(result_usage) == 1
+        script.write_text(source.replace(result_usage, "\n", 1), encoding="utf-8")
     builder_calls = []
     host = owners.host_mod.Host(
         root=tmp_path / "host", socket_path=tmp_path / "host.sock", engine_store=store,
@@ -533,7 +548,18 @@ def test_standing_executor_calls_the_real_shared_writer(tmp_path, monkeypatch, c
         assert account["body"] == "Refined note text."
         assert account["account"]["published_model"] == (owners.CLAUDE_46 if confirmed_model else None)
         run = room.boom_run(row["run_id"])["data"]
-        assert run["writer_kind"] == "sealed_claude" and run["actual_tokens"] == 120
+        usage = run["detail"]["usage"]["sealed"]["usage"]
+        assert usage == {
+            "input_tokens": None if omit_result_usage else 120,
+            "output_tokens": None if omit_result_usage else 45,
+            "cache_read_input_tokens": None,
+            "cache_creation_input_tokens": None,
+        }
+        if omit_result_usage:
+            assert run["writer_kind"] == "sealed_claude" and run["actual_tokens"] is None
+        else:
+            assert run["writer_kind"] == "sealed_claude" and run["actual_tokens"] == 120
+        assert "actual_tokens" not in run["detail"]
         assert run["writer_model"] == (owners.CLAUDE_46 if confirmed_model else None)
         sessions = store.read("SELECT * FROM sessions WHERE started_by_job='job:oc-boom'")
         assert len(sessions) == 1 and sessions[0]["close_requested_by"] == "job:oc-boom"
