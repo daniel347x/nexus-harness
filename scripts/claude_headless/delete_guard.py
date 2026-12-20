@@ -331,7 +331,7 @@ def show(text):
 @dataclass
 class Refusal:
     """One refused delete: what it is, the target as written, where it resolves (None: unresolved), why, and which
-    step of the 6-step precedence refused it (`code`: managed · unresolved · danger · default · guard_error)."""
+    step of the fixed precedence refused it (`code`: managed · unresolved · danger · default · guard_error)."""
     form: str
     target: str
     paths: list | None
