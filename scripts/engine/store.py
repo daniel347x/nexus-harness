@@ -788,7 +788,7 @@ class Store:
     #   id=engine-store@Store.schema,
     #   slice_labels=opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=Apply kept schema steps under the module's ownership rule: requires name to be a 'kept' entry in static SCHEMA_CODE_VERSIONS (unlisted or retired raises StoreError), enforces writer and reader floors, preserves the already-current no-op fast path, and raises breaking floors atomically inside the schema transaction.,
+    #   comment=Apply kept schema steps under the module's ownership rule: requires name to be a 'kept' entry in static SCHEMA_CODE_VERSIONS (unlisted or retired raises StoreError), enforces writer and reader floors, preserves the already-current no-op fast path, and raises breaking floors atomically inside the schema transaction. Every pending step runs inside the module's one write transaction, on a connection opened with foreign_keys=ON, admitting DDL only on the module's own tables; there is no foreign-key-off or transient-table rebuild path.,
     # ]
     def schema(
         self,
