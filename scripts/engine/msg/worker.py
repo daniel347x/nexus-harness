@@ -648,6 +648,12 @@ def _read_effective_exclusions(tx: Any, target_session: Mapping[str, Any]) -> tu
 evaluate_wake = state_messages.evaluate_wake
 
 
+# @beacon[
+#   id=msg@check_claim_predicates,
+#   slice_labels=opc-mail,opc-away,
+#   kind=ast,
+#   comment=Every claim predicate in its existing order: away_internal first, supersession, recipient close/idle/first-input/native gates, X21 and one passing row, X11, evaluate_wake, then ManagerAway.delivery_hold and FIFO per literal address. Internal rows never block FIFO; bypass candidates skip held rows.,
+# ]
 def check_claim_predicates(
     tx: Any,
     row: Mapping[str, Any],
@@ -659,12 +665,16 @@ def check_claim_predicates(
     boot_id_path: Path = state_process.BOOT_ID_PATH,
     catalog: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str | None, dict[str, Any] | None, str | None, str | None]:
-    """Evaluate every §7 step 3 / step 1 predicate for one waiting message row.
+    """Evaluate existing claim gates plus the internal-row exclusion, away hold and bypass-aware FIFO.
 
     Returns ``(admitted, reason_code, target_session, rang_on, gone_detail)``.
     Raises ``StateRefused('required_piece_missing:F8', ...)`` when ``active_halt_incident`` is
     set and F8's X21 filler is absent.
     """
+    from .away import ManagerAway
+
+    if row["kind"] == "away":
+        return False, "away_internal", None, None, None
     if row["state"] != "waiting":
         return False, "not_waiting", None, None, None
 
@@ -739,14 +749,23 @@ def check_claim_predicates(
     if not is_due:
         return False, "wake_not_due", None, None, None
 
+    hold = ManagerAway.delivery_hold(tx, row)
+    if hold != "none":
+        return False, "manager_away" if hold == "away_held" else hold, None, None, None
+    bypass = root["key"].startswith(("emergency:", "catch-up:"))
+
     # FIFO per address and delivery class on Neon: a held queue must not strand a steer.
     # The holder's own seat_input still leads all other messages.
     if sess["seat_input"] is None or int(row["id"]) != int(sess["seat_input"]):
         earlier_rows = tx.execute(
-            'SELECT id, kind, wake, carry_of, delivery FROM messages WHERE "to" = ? AND state = \'waiting\' AND id < ? ORDER BY id ASC',
+            'SELECT * FROM messages WHERE "to" = ? AND state = \'waiting\' AND id < ? ORDER BY id ASC',
             (row["to"], int(row["id"])),
         ).fetchall()
         for erow in earlier_rows:
+            if erow["kind"] == "away":
+                continue
+            if bypass and ManagerAway.delivery_hold(tx, erow) != "none":
+                continue
             if engine == "antigravity" and row["delivery"] == "steer" and erow["delivery"] == "queue":
                 continue
             eroot = int(erow["carry_of"]) if erow["carry_of"] is not None else int(erow["id"])
@@ -1031,6 +1050,44 @@ def _maybe_carry_on_holder_change(
     return None
 
 
+# @beacon[
+#   id=msg@_record_passed,
+#   slice_labels=opc-mail,opc-away,
+#   kind=ast,
+#   comment=The one passed transition for pass_one, settle_one and Mail.step._settle_neon, under each caller's witness CAS. A catch-up report to the current role:primary holder first passes its waiting members and aliases, then itself last with the highest sequence, and completes the control; then the holder-change carry.,
+# ]
+def _record_passed(tx, *, row, passed_to, cas, now):
+    """Record one witness-proven outcome and any batch block atomically; no native witness is copied."""
+    from .away import ManagerAway
+
+    predicate, args = cas
+    fresh = tx.execute(
+        f"SELECT * FROM messages WHERE id=? AND ({predicate})", (row["id"], *args),
+    ).fetchone()
+    if fresh is None:
+        return None
+    root = state_messages.root_of(tx, fresh)
+    operation = root["key"][9:] if root["key"].startswith("catch-up:") else None
+    batch = operation is not None and state_sessions.holds(tx, passed_to, "role:primary")
+    if batch:
+        members, aliases = ManagerAway.batch_outcome_rows(tx, operation, passed_to)
+        for member in (*members, *aliases):
+            seq = _next_passed_seq(tx, passed_to)
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to=?, passed_at=?, passed_seq=? "
+                "WHERE id=? AND state='waiting'", (passed_to, now, seq, member["id"]),
+            )
+    seq = _next_passed_seq(tx, passed_to)
+    tx.execute(
+        "UPDATE messages SET state = 'passed', passed_to=?, passed_at=?, passed_seq=? "
+        f"WHERE id=? AND ({predicate})", (passed_to, now, seq, row["id"], *args),
+    )
+    if batch:
+        ManagerAway.complete(tx, operation, now=now)
+    carried = _maybe_carry_on_holder_change(tx, fresh, passed_to, now=now)
+    return {"passed_seq": seq, "carry_id": None if carried is None else int(carried["id"])}
+
+
 def _record_not_known_with_notice(
     tx: Any,
     row: Mapping[str, Any],
@@ -1053,9 +1110,11 @@ def _record_not_known_with_notice(
     )
     if cur.rowcount != 1:
         return False
+    bypass = state_messages.root_of(tx, row)["key"].startswith(("emergency:", "catch-up:"))
+    caller_key = f"not-known:{row['id']}:{row['claims']}"
     state_messages.notice(
         tx,
-        key=f"not-known:{row['id']}:{row['claims']}",
+        key=state_messages.emergency_key("engine", caller_key) if bypass else caller_key,
         sender="engine",
         to="role:primary",
         body=(
@@ -1063,6 +1122,7 @@ def _record_not_known_with_notice(
             f"entered 'not known': {reason}. Decide drop or resend via oc.sh room mail resolve."
         ),
         now=now,
+        _mint=state_messages._EMERGENCY_MINT if bypass else None,
     )
     return True
 
@@ -1071,7 +1131,7 @@ def _record_not_known_with_notice(
 #   id=msg@pass_one,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=Per-claim Mail delivery attests recipient, generation, exclusions, input, wake and witness; captures report handles and the covered target's current stop_note in that same claim snapshot. Preserve Neon holds and steering parity, mark before the single native write, then commit the witness-checked outcome and required carry or notice. Non-covered wakes never receive a note.,
+#   comment=Per-claim Mail delivery preserves recipient, native, exclusion, first-input, wake and halt gates, claim-time report and stop-note capture, and mark-before-write discipline. Adapter written outcomes use the one _record_passed owner, including catch-up batches; other outcomes keep the existing refusal or uncertainty paths.,
 # ]
 def pass_one(
     store: Store,
@@ -1088,7 +1148,7 @@ def pass_one(
     catalog: Mapping[str, Any] | None = None,
     clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
-    """Claim, mark, deliver, and record one waiting message as a per-claim pass process (U4-P3)."""
+    """Claim, mark and deliver once; route written evidence through the shared passed transition."""
     mid = parse_message_id(message_id)
 
     # 1. X-13 preflight read of halt.lock OUTSIDE SQLite (never holds SQLite writer).
@@ -1408,35 +1468,21 @@ def pass_one(
     end_ts = float(clock())
     with store.write("state") as tx:
         if write_status == "written":
-            seq = _next_passed_seq(tx, target_session["id"])
-            cur = tx.execute(
-                """UPDATE messages
-                      SET state = 'passed',
-                          passed_at = ?,
-                          passed_seq = ?
-                    WHERE id = ? AND state = 'passing'
-                      AND claim_pid = ? AND claim_start = ? AND claim_boot = ?""",
-                (
-                    end_ts,
-                    seq,
-                    mid,
-                    witness["pid"],
-                    witness["pid_start"],
-                    witness["boot_id"],
-                ),
+            recorded = _record_passed(
+                tx, row=claimed_row, passed_to=target_session["id"], now=end_ts,
+                cas=("state='passing' AND claim_pid=? AND claim_start=? AND claim_boot=?",
+                     (witness["pid"], witness["pid_start"], witness["boot_id"])),
             )
-            if cur.rowcount != 1:
+            if recorded is None:
                 return {"claimed": True, "outcome": "claim_lost_after_write", "message_id": mid}
-            carried = _maybe_carry_on_holder_change(tx, claimed_row, target_session["id"], now=end_ts)
             return {
                 "claimed": True,
                 "outcome": "passed",
                 "message_id": mid,
                 "passed_to": target_session["id"],
-                "passed_seq": seq,
+                **recorded,
                 "native_id": claimed_row["native_id"],
                 "delivery": claimed_row["delivery"],
-                "carry_id": None if carried is None else int(carried["id"]),
             }
 
         if write_status == "refused":
@@ -1525,7 +1571,7 @@ def pass_one(
 #   id=msg@settle_one,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=U4-P4 OpenCode settler for dead marked OpenCode claims: verifies passing + marked_at + opencode engine + I-9 gone claim witness, queries oc_client.oc_inbox for an exact native_id match (zero text/look heuristics), and commits passed (+ carry on holder change) or not known (+ engine notice) by CAS on the dead claim witness.,
+#   comment=OpenCode dead-marked-claim settler: keeps the I-9 and exact inbox native-id evidence, then calls the shared _record_passed with its dead witness and mark CAS, including batch outcomes. Missing exact evidence keeps the existing not-known notice path.,
 # ]
 def settle_one(
     store: Store,
@@ -1535,7 +1581,7 @@ def settle_one(
     read_proc: Callable[..., str] = state_process.read_process,
     clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
-    """Settle one dead marked OpenCode claim by exact native_id match in `oc_client.oc_inbox` (U4-P4)."""
+    """Prove an exact native inbox match, then settle through the shared passed owner under the dead witness."""
     mid = parse_message_id(message_id)
 
     with store.read_snapshot() as snap:
@@ -1580,34 +1626,19 @@ def settle_one(
 
     with store.write("state") as tx:
         if matched:
-            seq = _next_passed_seq(tx, row["passed_to"])
-            cur = tx.execute(
-                """UPDATE messages
-                      SET state = 'passed',
-                          passed_at = ?,
-                          passed_seq = ?
-                    WHERE id = ? AND state = 'passing'
-                      AND claim_pid = ? AND claim_start = ? AND claim_boot = ?
-                      AND marked_at IS NOT NULL""",
-                (
-                    ts,
-                    seq,
-                    mid,
-                    dead_witness["pid"],
-                    dead_witness["pid_start"],
-                    dead_witness["boot_id"],
-                ),
+            recorded = _record_passed(
+                tx, row=row, passed_to=row["passed_to"], now=ts,
+                cas=("state='passing' AND claim_pid=? AND claim_start=? AND claim_boot=? AND marked_at IS NOT NULL",
+                     (dead_witness["pid"], dead_witness["pid_start"], dead_witness["boot_id"])),
             )
-            if cur.rowcount != 1:
+            if recorded is None:
                 return {"settled": False, "outcome": "already_settled", "message_id": mid}
-            carried = _maybe_carry_on_holder_change(tx, row, row["passed_to"], now=ts)
             return {
                 "settled": True,
                 "outcome": "passed",
                 "message_id": mid,
                 "passed_to": row["passed_to"],
-                "passed_seq": seq,
-                "carry_id": None if carried is None else int(carried["id"]),
+                **recorded,
             }
 
         recorded = _record_not_known_with_notice(

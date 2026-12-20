@@ -64,6 +64,7 @@ id = "job:oc-boom"
 kind = "job"
 unit = "oc-boom.service"
 acts = ["own_failure", "notice", "scheduled_start", "close"]
+# away_control is the explicit ManagerAway act vocabulary; product work assigns it to units, not this seam.
 
 [[non_session_actors]]
 id = "job:oc-allocator-loop"
@@ -1336,8 +1337,8 @@ field = "key"
 plane = "managed"
 table = "messages"
 column = "key"
-owner_script = "Mail.send (sending script)"
-moment = "at message insert from producer's idempotent operation key"
+owner_script = "state.messages._insert_message_impl (producer keys from Mail.send, ManagerAway, and carry/notice owners)"
+moment = "at the sole insert from the producer's idempotent key; away: and away-batch: are minted only by ManagerAway, catch-up: only by ManagerAway.insert_report, and emergency: by send_message or the engine uncertainty notice through state.messages.emergency_key"
 
 [[fields]]
 block = "engine.state.messages"
@@ -1453,8 +1454,8 @@ field = "passed_to"
 plane = "managed"
 table = "messages"
 column = "passed_to"
-owner_script = "pass process"
-moment = "in claim transaction (cleared on return to waiting)"
+owner_script = "pass process; engine.msg.worker._record_passed"
+moment = "in the claim transaction (cleared on return to waiting); batch members and aliases receive the report's actual recipient inside _record_passed"
 
 [[fields]]
 block = "engine.state.messages"
@@ -1534,8 +1535,8 @@ field = "passed_at"
 plane = "managed"
 table = "messages"
 column = "passed_at"
-owner_script = "engine.msg.worker.pass_one; engine.msg.worker.settle_one (OpenCode); engine.msg.store.Mail.step._settle_neon (Neon)"
-moment = "in the witness-CAS transaction recording state = passed: pass outcome time, OpenCode settlement time, or Mail.step pass timestamp for a dead marked Neon claim with recorded replied_at"
+owner_script = "engine.msg.worker._record_passed, called by pass_one, settle_one (OpenCode), and Mail.step._settle_neon (Neon)"
+moment = "in the witness-CAS outcome transaction; a catch-up report's batch block passes waiting members and aliases first and the report last, at the same outcome time"
 
 [[fields]]
 block = "engine.state.messages"
@@ -1543,8 +1544,8 @@ field = "passed_seq"
 plane = "managed"
 table = "messages"
 column = "passed_seq"
-owner_script = "engine.msg.worker.pass_one; engine.msg.worker.settle_one (OpenCode); engine.msg.store.Mail.step._settle_neon (Neon)"
-moment = "in the witness-CAS transaction recording state = passed, including reply-backed dead marked Neon settlement: max(passed_seq) + 1 for the original passed_to session; holder-change carry is handled in that same transaction"
+owner_script = "engine.msg.worker._record_passed, called by pass_one, settle_one (OpenCode), and Mail.step._settle_neon (Neon)"
+moment = "assigned once as max(passed_seq) + 1 for the actual recipient in the witness-CAS transaction; a catch-up batch has members and aliases first, report last and highest; holder-change carry remains in the same transaction"
 
 [[fields]]
 block = "engine.state.messages"

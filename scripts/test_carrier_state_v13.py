@@ -131,11 +131,13 @@ def test_fresh_store_accepts_internal_away_but_mail_sendable_kinds_do_not_change
         assert state_schema.ensure(store) == 13
         with store.write("state") as tx:
             row, inserted = messages.insert_message(
-                tx, key="away:test", kind="away", sender="engine", to="role:primary",
+                tx, key="carrier-kind-test", kind="away", sender="engine", to="role:primary",
                 body=None, delivery="steer", wake="at:2000", now=1000,
+                _mint=messages._AWAY_MINT,
             )
         assert inserted and row["kind"] == "away"
-        assert Room.over(store).messages(to="role:primary", state="waiting", kind="away")["items"][0]["id"] == row["id"]
+        assert Room.over(store).messages(to="role:primary", state="waiting", kind="away")["items"] == []
+        assert Room.over(store).message_by_key("carrier-kind-test")["data"]["kind"] == "away"
     assert SENDABLE_KINDS == frozenset({"steer", "ask", "answer", "ring", "notice"})
     config = tomllib.loads(
         (Path(__file__).resolve().parents[1] / "config/field_ownership.toml").read_text(encoding="utf-8")

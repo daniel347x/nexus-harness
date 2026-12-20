@@ -1,9 +1,9 @@
 # The return loop: Mail (`I-5`), `oc.sh steer`/`ask`/`ring`, `oc.sh engine` (`M2`/`M3`), standing (`O1`), Desk intake, and `fork_return`
 
-**Beacon tags:** `opc-mail`, `opc-engine`, `opc-basic`.
+**Beacon tags:** `opc-mail`, `opc-away`, `opc-engine`, `opc-basic`.
 **Related diagrams:** [fork lane](opc-fork-lane.md) (`opc-fork-lane`), [Desk flow](opc-desk.md) (`opc-desk-delivery`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [program core](opc-program-core.md) (`opc-program-core`), [data map](opc-data-map.md) (`opc-data-map`).
 **Status:** Updated against `d2/followup-mail-range-2b` (completing Range 2B of `[ap:TDTYRZ]` rev 4 over `007042a4c` in `scripts/engine/msg/store.py` beside published Range 2A `2c146eac8` in `scripts/engine/msg/worker.py`, `scripts/engine/room.py`, `scripts/oc_steer.py`, `scripts/oc_ask.py`, `scripts/oc_room.py`, `scripts/oc_engage.py`), preserving `M2`/`M3`/`O1`/`O5`, Wave 30 Unit 4 Chain 1 cuts, `[ap:SDBV8V]` `38d5b2e59` next-pause delivery, and the run-on safeguard.
-**Dead-claim baseline:** §2 describes the existing implementation on unpublished `d2/followup-close-integration` at `01c60d583`, not an additional delivery mechanism or proof of publication.
+**Away seam After:** H4SQYT rev 2 ([ap:H4SQYT]) replaces the curated Before at `881072e4d` with one shared passed transition and the explicit hold owner below. Built on `d2/followup-carrier-build`; this source diagram is not evidence of publication or activation. Product report production and user controls remain held.
 
 All message passing, worker-return wakes, timers, standing-seat check-ins, and Conductor handoffs run through **one** table (`state.messages`), **one** send/loop path (`Mail.send` + `Mail.step`, with `MailWorker.pass_one` / `settle_one` units and in-loop dead-claim settlement), **one** wake verb (`oc.sh ring`), and **one** page-blind Conductor dispatch step (`oc.sh step`). Switchboard, legacy bookkeeping, G-U10-12 automatic PAGE/COMMITMENT starts (`[ap:U2PV19]`), and Dan's Cuts 1/2/3/5/7 (`[ap:CDRNX9]`) are removed; the `fork_return` lane, Dan's 5-minute Desk intake flow, and the rebuilt run-on safeguard (`plugins/runon-safeguard.ts`, `runon_detector.py`, `oc_runon_alert.py`, `config/runon-vocabulary.json`) stay intact.
 
@@ -22,11 +22,12 @@ flowchart TB
     end
 
     subgraph MAIL["Core Mail Engine · engine/msg/{vocab,store,worker}.py + oc_engine.py (M3)"]
-        SEND["Mail.send (I-5 · Store.write('state'))<br/>closed kinds: steer | ask | answer | ring | notice | carry<br/>deliveries: steer | queue · wakes: None | now | at:<T> | covered:<id><br/>runs F6 X14 (5-min scheduled wake), F4 X14 (door/provenance), F6 X18 (custodian)"]
-        TBL[("engine.sqlite3 · state.messages (state v10)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
+        SEND["Mail.send (I-5 · Store.write('state'))<br/>public kinds: steer | ask | answer | ring | notice<br/>deliveries: steer | queue · existing wakes and F4/F6 gates<br/>emergency=True -> send_message -> emergency_key after attestation"]
+        AWAY["ManagerAway.set_hold · begin_catch_up · insert_report<br/>explicit attested acts -> state.messages sole INSERT<br/>kind away controls and descriptors; notice catch-up report"]
+        TBL[("engine.sqlite3 · state.messages (state v13)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
         LOOP["scripts/oc_engine.py (M3 · oc-engine.service · Type=notify WatchdogSec=3600 [ap:GFLHZS] · Range 2B)<br/>run | pass | pass-one | settle-one | stop-pass | stopped | alert | status | capture | daily<br/>Step 2: session-closed: returns &amp; snapshot-prechecked program-blocked: notices via resolve_sender_notice_target + inspect_recipient<br/>checks read_halt_lock + F8 X21 while halted -> spawns per-claim unit"]
         DUTIES["M3 Scheduled Units & Windows Duties (engine/windows_duties.py + config/windows_watch.toml)<br/>oc-seat-cutoff (pause, X19 1 h [ap:MGS0KW]) · oc-infra-watch (run, [[units]] registry)<br/>oc-access-heal (run, Tailscale fail-closed empty_serve_status_output) ·<br/>oc-workflowy-tab (run) · oc-windows-watch (run) · oc-standing-recover & oc-check-in (O1)"]
-        WORK["MailWorker (scripts/engine/msg/worker.py · Range 2A)<br/>inspect_recipient + format_delivery_disposition (single delivery-aware owner)<br/>compose_delivered_text: appends stored reply_to on kind='answer' &amp; carried answers<br/>pass_one (U4-P3) · settle_one (U4-P4)"]
+        WORK["MailWorker (scripts/engine/msg/worker.py)<br/>claim: away_internal first · existing recipient/native gates · wake · delivery_hold · FIFO<br/>inspect_recipient + format_delivery_disposition remain the recipient owner<br/>pass_one · settle_one · shared _record_passed (§2)"]
     end
 
     subgraph CONS["Recipients & Kept Lanes"]
@@ -44,6 +45,7 @@ flowchart TB
     STOP --> SEND
     DUTIES --> SEND
     SEND --> TBL --> LOOP
+    AWAY --> TBL
     LOOP -->|"claim or OpenCode settle unit"| WORK
     LOOP -->|"in-loop dead-claim outcome (§2)"| TBL
     WORK --> COND
@@ -51,7 +53,7 @@ flowchart TB
     TBL --> ROOM
 ```
 
-## 2. Existing dead-claim outcomes and sequence ownership
+## 2. Dead-claim outcomes through one passed transition
 
 `Mail.step` Step 1 reads `passing` rows and the target's recorded engine, then checks the **claim process** through `I-9`; this is not a recipient-turn verdict. In-loop outcomes revalidate the claim witness, state and mark in independent `Store.write('state')` transactions. A lost CAS changes nothing.
 
@@ -64,33 +66,62 @@ flowchart TB
     UNMARK -->|"target program sealed"| RETURNED["returned / sealed"]
     UNMARK -->|"otherwise"| WAIT["waiting"]
     MARK -->|"yes"| ENGINE{"Recorded target engine"}
-    ENGINE -->|"Claude"| UNKNOWN["not known + keyed engine notice to role:primary"]
+    ENGINE -->|"Claude"| UNKNOWN["not known + keyed engine notice to role:primary<br/>key emergency:engine:not-known:… when the row's root is emergency: or catch-up:"]
     ENGINE -->|"Neon / antigravity"| NEON{"In-loop _settle_neon<br/>replied_at IS NOT NULL?"}
     NEON -->|"no"| UNKNOWN
-    NEON -->|"yes, including an error reply"| PASSED["Witness CAS: passed<br/>passed_at = writer timestamp<br/>passed_seq = max for passed_to + 1"]
+    NEON -->|"yes, including an error reply"| REC
     ENGINE -->|"OpenCode; halt lock absent"| UNIT["oc-settle unit -> MailWorker.settle_one<br/>recheck dead marked claim; read native inbox"]
     ENGINE -->|"OpenCode; halted or lock unreadable"| KEEP
     ENGINE -->|"missing or other engine"| KEEP
     UNIT --> EXACT{"Exact native_id match?"}
-    EXACT -->|"yes"| PASSED
+    EXACT -->|"yes"| REC
     EXACT -->|"no"| UNKNOWN
-    PASSED --> CARRY["Same transaction: _maybe_carry_on_holder_change<br/>seat address with a different current holder -> messages.carry"]
-    CARRY --> ROWS["Original stays passed to original session<br/>idempotent carry uses same seat address and root carry_of"]
+    LIVE["pass_one outcome: adapter written"] --> REC
+    REC["msg.worker._record_passed: the one passed transition<br/>under the caller's witness CAS"] --> BATCH{"root key catch-up:&lt;op&gt;<br/>and passed_to holds role:primary?"}
+    BATCH -->|"yes"| BLOCK["ManagerAway.batch_outcome_rows: waiting members, then aliases<br/>each: passed, passed_to, passed_at, next passed_seq<br/>report envelope passed last, highest passed_seq<br/>ManagerAway.complete: catching_up -> not_holding"]
+    BATCH -->|"no"| ONE["passed, passed_at, next passed_seq"]
+    BLOCK --> CARRY["Same transaction: _maybe_carry_on_holder_change"]
+    ONE --> CARRY
 ```
 
-There are **three existing `passed` outcome implementations**, not just the pass process and the OpenCode settler:
+The three evidence adapters now call **one** `msg.worker._record_passed` inside their existing outcome transactions:
 
-| Writer | Evidence for `passed` | Atomic effects |
+| Caller | Evidence for `passed` | CAS retained by the caller |
 |---|---|---|
-| `engine.msg.worker.pass_one` | Adapter outcome `written` | Witness CAS to `passed`, outcome-time `passed_at`, next `passed_seq`, holder-change carry |
-| `engine.msg.worker.settle_one` | Dead marked OpenCode claim and exact native inbox ID | Witness CAS to `passed`, settlement-time `passed_at`, next `passed_seq`, holder-change carry |
-| `Mail.step._settle_neon` in `engine/msg/store.py` | Dead marked Neon claim with recorded `replied_at` | Witness CAS to `passed`, loop-time `passed_at`, next `passed_seq`, holder-change carry |
+| `engine.msg.worker.pass_one` | Adapter outcome `written` | `passing` plus its own claim witness |
+| `engine.msg.worker.settle_one` | Dead marked OpenCode claim and exact native inbox ID | Dead claim witness and non-null mark |
+| `Mail.step._settle_neon` in `engine/msg/store.py` | Dead marked Neon claim with recorded `replied_at`, including errors | Dead claim witness, non-null mark and recorded reply |
 
-All three call `_next_passed_seq` (`COALESCE(MAX(passed_seq), 0) + 1` for the original `passed_to`) and `_maybe_carry_on_holder_change` inside the outcome transaction. The latter does nothing for a concrete session address, an absent holder or the same holder; `messages.carry` skips superseded roots and retains sealed-program return semantics. It does not move the original delivery or its sequence to the successor.
+`_record_passed` reads the witness CAS before any member write, assigns each passed row its one per-recipient sequence, and runs the existing holder-change carry. A catch-up report to the current primary passes its waiting members in descriptor order, then aliases in id order, then the report last, and completes the matching control. All effects share the existing `BEGIN IMMEDIATE` transaction; a failure rolls them all back. No native witness or generation is copied to members or aliases, and no passed sequence is rewritten.
 
-A recorded Neon reply may be successful or erroneous: this settlement checks `replied_at`, not `reply_error`. `passed` and a native reply are neither input coverage nor a semantic answer. The single-passing-row index serializes claims per resolved session; it does not collapse these three outcome routes, establish FIFO order or provide batch settlement. OpenCode settlement alone calls the native inbox; `Mail.step` itself makes no engine/host calls.
+A recorded Neon reply may be successful or erroneous: this settlement still checks `replied_at`, not `reply_error`. Passed delivery, native reply, coverage and semantic answering remain separate facts. OpenCode settlement alone calls the native inbox; `Mail.step` makes no engine/host calls.
 
-## 3. Removals, kept features, and remaining final check (`2a578068a`)
+## 3. Hold Manager Mail
+
+```mermaid
+flowchart TB
+    ACT["Explicit acts: role:primary holder, or attested unit act away_control<br/>ManagerAway.set_hold · begin_catch_up · insert_report"] --> INS["state.messages._insert_message_impl (sole INSERT)<br/>reserved families away: · away-batch: · catch-up: · emergency:"]
+    SEND["Mail.send(…, emergency=True)<br/>send_message -> emergency_key after attestation, wake now"] --> INS
+    INS --> CTRL[("kind='away' control away:&lt;n&gt;<br/>supersedes chain; current = not superseded")]
+    INS --> DESC[("kind='away' descriptor away-batch:&lt;op&gt;<br/>through + members[]; waiting, permanent")]
+    INS --> REP[("notice catch-up:&lt;op&gt;; ref = report AP")]
+    CTRL --> HOLD["ManagerAway.delivery_hold(tx, row)<br/>not current-primary · holder's seat_input · emergency:/catch-up: root -> none<br/>member or carry:&lt;id&gt; alias -> batch_alias_pending<br/>holding or catching_up -> away_held"]
+    DESC --> HOLD
+    HOLD --> CLAIM["check_claim_predicates<br/>kind away -> away_internal · existing gates · evaluate_wake<br/>hold -> manager_away / batch_alias_pending<br/>FIFO skips kind away; bypass candidates skip held rows"]
+    HOLD --> RECOV["due_waiting_messages(exclude_away_held) &lt;- sessions.recovery_work"]
+    HOLD --> ROOM["Room.manager_away · Room.manager_away_batch"]
+    REP --> CLAIM
+    CLAIM --> PASS["pass_one -> _record_passed (§2)"]
+    DESC --> PASS
+```
+
+The release fences `MAX(messages.id)` and records only due, non-superseded, away-held rows in one immutable descriptor. Future wakes remain intact; arrivals after release wait until the report outcome, then use ordinary Mail with no next batch. Member aliases use the existing deterministic `carry:<id>` chain and wait for the report carry. Exact former-primary addresses are never rewritten.
+
+`state.messages.emergency_key(sender, caller_key)` is the one canonical builder, including for dedupe prechecks ([ap:AMHI6K]). Emergency declaration bypasses only the away hold, never recipient, native, halt or wake gates. An uncertain bypass message gets an engine-minted emergency notice; an active catch-up report can be resent through existing uncertainty resolution but cannot be dropped while catching up.
+
+No presence, browser-local state, new delivery loop, raw-backlog fallback or retry owner is introduced. Report production, packet verification, emergency producer choices and App/CLI controls remain product work; controls stay unexposed until H4SQYT's activation order is satisfied.
+
+## 4. Removals, kept features, and remaining final check (`2a578068a`)
 
 - **Deleted whole (`M2`/`M3`/`O1`, `[ap:U2PV19]`, `[ap:CDRNX9]`):** `scripts/engine/switchboard/**`, `scripts/engine/dk/**`, `scripts/oc_doorbell.py`, `scripts/oc_doorbells.py`, `scripts/oc_landing.py`, `scripts/oc_socket_wait.py`, `scripts/oc_stamp.py`, `scripts/oc_timer.py`, `scripts/stallwatch/*`, retired legacy delivery/type/stamp config files, G-U10-12 automatic PAGE/COMMITMENT execution, steer offer flag (`[ap:U2PV19]`), and Dan Cuts 1/2/3/5/7 (`[ap:CDRNX9]`: ask check flags, steer fallback-program/note flags, D4-24 core-closed Manager continuation, and `O12` handoff-line timer).
 - **Kept intact:** `fork_return` lane, correlated `oc.sh ask` answers/offers/`--wait`/`--wait-on`, `oc.sh steer --asks`/explicit `--queue`/`--about`/`--wait`/`--deliver-wait`/speaker labels, `NNN-x` & `🔚` page reopening, `oc.sh standing` 6 kept verbs, and the rebuilt **run-on safeguard** (`plugins/runon-safeguard.ts`, `runon_detector.py`, `oc_runon_alert.py`, `config/runon-vocabulary.json`).
