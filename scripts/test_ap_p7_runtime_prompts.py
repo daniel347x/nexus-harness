@@ -557,6 +557,7 @@ def test_at_ap13_opencode_staging_quick_carrier_retirement_interim_sh_and_probe_
     pc, _, _ = _import_h22_modules()
     import oc_backend
     import opencode_server as s
+    import agent_catalog as ac
 
     assert not (REPO / "agents" / "AGENTS.md").exists(), "agents/AGENTS.md must be deleted in AP-P7"
 

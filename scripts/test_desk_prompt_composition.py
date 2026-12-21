@@ -949,6 +949,7 @@ def test_compose_system_prompt_refuses_unknown_mode_and_all_19_profiles_strict_c
         oc_seat._compose_system_prompt("antigravity", mode="desk-run", agent="quick-neon-xhigh")
     assert "PROMPT SLOT DRIFT: synthetic" in capsys.readouterr().err
     monkeypatch.undo()
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
 
     # The declared background policy admits Desk explain and grill seats on Neon.
     store, room, desk, cfg = _open_world(tmp_path)

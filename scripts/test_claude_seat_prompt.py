@@ -237,6 +237,7 @@ def test_conductor_doctrine_is_the_slot_resolved_source():
 
 def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules():
     text = sp.compose_conductor_prompt()["text"]
+    normalized = " ".join(text.split())
     for rule in ("never an in-harness subagent", "no subagent inside a", "scripts/oc_seat.sh quick --agent",
                  "Helper agents follow CAST [ap:DDXU5A]", "`ses_…`/`cc-…`/`agy-…`",
                  'oc.sh step "[ap:P]" --return "[ap:R]" --jobs-file F',
@@ -253,7 +254,7 @@ def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules
                  "oc.sh room answer M-‹n› --file F", "oc.sh checkin [--until T]",
                  'oc.sh handoff "[ap:PROG]" --covers M-‹n› --model M --variant V',
                  "The host refuses certain whole-tree walks"):
-        assert rule in text, rule
+        assert " ".join(rule.split()) in normalized, rule
     for opencode_only in ("the shell tool's `workdir`", "the `grep` and `glob` tools", "`outputPath`",
                           "plugin-provided", "OpenCode's own", "Watch your fill with the context_status tool",
                           "no Edit or Write tool", "no web tool"):

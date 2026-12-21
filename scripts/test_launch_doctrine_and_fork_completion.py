@@ -292,15 +292,18 @@ class TestPhaseB:
         }
 
         def native_read(method, path, body=None, *args, **kwargs):
+            if path == f"/api/session/{sid}":
+                return 200, {"data": {"id": sid, "location": {"directory": str(tmp_path)}}}
             if "/message" in path:
                 return 200, {"data": [{
-                    "id": "msg_previous", "time": {"completed": 1000},
+                    "id": "msg_previous", "type": "assistant", "time": {"completed": 1000},
                     "model": {"providerID": "openai", "id": "gpt-6.1-sol"},
                     "tokens": {"input": 100, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
                 }]}
-            if path == "/api/model":
+            if path.startswith("/api/model"):
                 return 200, {"data": [{
-                    "providerID": "openai", "id": "gpt-6.1-sol", "limit": {"context": 872000},
+                    "providerID": "openai", "id": "gpt-6.1-sol",
+                    "limit": {"context": 872000, "input": 872000},
                 }]}
             raise AssertionError(path)
 
