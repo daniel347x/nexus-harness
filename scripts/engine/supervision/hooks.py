@@ -96,7 +96,7 @@ def _birth_default_auto_resume(
 #   id=engine.supervision.hooks@build_f5_fillers,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=F5 CoreExtensions filler factory binding X1/X2/X3/X5/X6/X13/X19/X20 to BoundFillerContext (prefixes deadline:, base-gone:): delegates ordinary deadline destination to Deadlines.issue and seat-aware check_in_seconds (exempting role=base and seat=role:primary from automatic deadlines), retires any previous holder's waiting deadline and any role:primary birth deadline in X2 with returned_why='retired', handles incoming current deadline reports in X5's previous_covered_seq interval before own close/primary exemptions, arms/preserves a deadline in X5 only while owes_work is true and cancels idle stops with returned_why='covered', preserves current reports stranded by recipient close in X6 before own-head retirement, writes Desk D-711/M-208 auto_resume_on_mail birth intent and X1(phase='record') recovered_generations, and keeps Room-backed X20 recovery gate (CQ-K4), X19 seat-cutoff gate (SW-1), and explicit no-op X13. Also binds X22 (everyday park): the same routing-close body as X6, without F2's History purge-pending.,
+#   comment=F5 binds birth/resume, seating, claim, card, seal, host-read and recovery gates through its own pointers. Preserve deadline ownership, coverage re-arm, check-in gates and the one-shot crash ledger. X22 retires only base_gone_id on our act; X7 retires both heads at seal. No X6 routing-close or stopped-recipient re-issue remains.,
 # ]
 def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     """Build F5's 8 executable `CoreExtensions` hooks bound to `ctx`."""
@@ -399,13 +399,11 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             now=ts,
         )
 
-        if close:
-            return None
         srow = tx.execute(
-            "SELECT role, seat, started_by_job, close_requested_at, parked_reason FROM sessions WHERE id = ?",
+            "SELECT role, seat, started_by_job FROM sessions WHERE id = ?",
             (caller,),
         ).fetchone()
-        if srow is None or state_sessions.row_is_closed(srow):
+        if srow is None or state_sessions._is_purged(tx, caller):
             return None
 
         if owes_work:
@@ -439,44 +437,47 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                 ctx.return_waiting(tx, key=msg["key"], why="covered")
         return None
 
-    def _routing_close(tx: Any, session: str, now: float) -> None:
-        """The one F5 routing-close body: re-issue reports stranded at `session`, retire its deadline/base-gone rings."""
-        Deadlines.after_recipient_close(
-            tx,
-            recipient=session,
-            ctx=ctx,
-            now=float(now),
-        )
+    def _retire_heads(tx: Any, session: str, pointers: tuple[str, ...], why: str) -> None:
         sup = tx.execute(
             "SELECT deadline_id, base_gone_id FROM session_supervision WHERE session = ?",
             (session,),
         ).fetchone()
         if sup is None:
             return None
-        for mid in (sup["deadline_id"], sup["base_gone_id"]):
+        for pointer in pointers:
+            mid = sup[pointer]
             if mid is not None:
                 msg = tx.execute("SELECT key FROM messages WHERE id = ?", (int(mid),)).fetchone()
                 if msg is not None:
-                    ctx.return_waiting(tx, key=msg["key"], why="session_closed")
+                    ctx.return_waiting(tx, key=msg["key"], why=why)
         return None
 
-    def x6_close(
+    # @beacon[
+    #   id=engine.supervision.hooks@x7_seal_retire,
+    #   slice_labels=opc-session-lifecycle,opc-mail,opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=At seal retire every member's waiting deadline_id and base_gone_id as sealed, through F5's own primary-key pointers. Include stopped members and leave already returned rows unchanged.,
+    # ]
+    def x7_seal_retire(
         tx: Any,
         *,
-        session: str,
-        closer: str | None,
+        program: str,
+        caller: str,
         door: str | None,
         now: float,
     ) -> None:
-        return _routing_close(tx, session, now)
+        for row in tx.execute(
+            "SELECT id FROM sessions INDEXED BY idx_sessions_program_live_state WHERE program = ?", (program,),
+        ).fetchall():
+            _retire_heads(tx, row["id"], ("deadline_id", "base_gone_id"), "sealed")
 
     # @beacon[
-    #   id=engine.supervision.hooks@x22_everyday_park,
+    #   id=engine.supervision.hooks@x22_act_stop,
     #   slice_labels=opc-session-lifecycle,opc-mail,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=X22, filled only by F5: the routing-close body X6 already runs (Deadlines.after_recipient_close plus deadline_id/base_gone_id retirement as session_closed), called by sessions.park after an everyday park writes its columns; no History purge-pending, no other side effect, and a repeat finds nothing left to retire. X22 does not return the program-seat gone:<seat>:<session> ring: programs._seal_attested returns it as sealed, and sessions.stop returns a still-waiting one as session_closed after park in the same transaction for a closing done stop that did not seal.,
+    #   comment=Our stop act retires only F5's waiting base_gone_id ring as retired. Keep deadline_id while uncovered work is owed, do not re-route reports, and run no retirement for reconciliation's gone mark.,
     # ]
-    def x22_everyday_park(
+    def x22_act_stop(
         tx: Any,
         *,
         session: str,
@@ -484,7 +485,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         now: float,
     ) -> None:
         _ = parker
-        return _routing_close(tx, session, now)
+        return _retire_heads(tx, session, ("base_gone_id",), "retired")
 
     def x13_host_read(
         tx: Any,
@@ -569,9 +570,9 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         "X2": x2_seating,
         "X3": x3_claim,
         "X5": x5_stop,
-        "X6": x6_close,
+        "X7": x7_seal_retire,
         "X13": x13_host_read,
         "X19": x19_seat_cutoff_gate,
         "X20": x20_recovery_gate,
-        "X22": x22_everyday_park,
+        "X22": x22_act_stop,
     }

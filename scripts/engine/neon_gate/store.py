@@ -62,7 +62,7 @@ def _attested_app_open(env: Mapping[str, Any] | None, door: Any) -> str:
 #   id=engine.neon_gate@set_gate,
 #   slice_labels=opc-host-store,opc-neon-host,
 #   kind=ast,
-#   comment=Sole neon_gate CAS writer: session callers retain in-tx I-3 and role:primary or role:allocator authority; the App open path attests its unit and Dan door and observes and uses one fresh status() admission before Store.write, then repeats attestation and reads Room.open_sessions inside the write before CAS; status() is never called while the write is open.,
+#   comment=Sole Neon gate CAS writer preserves I-3 and primary-or-allocator authority. The App admits its unit and Dan door with a fresh off-transaction status read, then repeats attestation and reads Room.running_sessions before the CAS. Stopped sessions hold no live slot; status is never read inside the writer transaction.,
 # ]
 def set_gate(
     store: Store,
@@ -128,7 +128,7 @@ def set_gate(
     with store.write("neon_gate") as tx:
         if attested_actor:
             caller_id = _attested_app_open(env, door)
-            answer = Room.over(store).open_sessions(engine="antigravity", tx=tx)
+            answer = Room.over(store).running_sessions(engine="antigravity", tx=tx)
             if not answer.get("ok"):
                 error = answer.get("error") or {}
                 raise StateRefused(

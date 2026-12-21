@@ -13,7 +13,7 @@ from .. import identity, store as engine_store
 from ..identity import IdentityRefused
 from . import CoreExtensions, FillerLoadError, StateRefused, require_executable_filler
 from . import process as state_process
-from .sessions import row_is_closed
+from .sessions import ended_by_act, _is_purged
 
 STANDING_SEATS: frozenset[str] = frozenset({
     "role:primary",
@@ -587,7 +587,7 @@ def resolve_sender_notice_target(
 
     sender_row = (
         tx.execute(
-            "SELECT id, seat, holds_seat, program, close_requested_at, parked_reason FROM sessions WHERE id = ?",
+            "SELECT id, seat, holds_seat, program FROM sessions WHERE id = ?",
             (sender,),
         ).fetchone()
         if isinstance(sender, str) and sender
@@ -604,7 +604,7 @@ def resolve_sender_notice_target(
                 target = seat if (prow is not None and prow["lifecycle"] == "open") else "role:primary"
             else:
                 target = seat
-        elif not row_is_closed(sender_row):
+        elif not _is_purged(tx, sender):
             target = str(sender_row["id"])
         elif isinstance(sender_row["program"], str) and sender_row["program"]:
             prow = tx.execute(
@@ -632,7 +632,7 @@ def resolve_sender_notice_target(
 #   id=engine.state.messages@resolve_supervisor_targets,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-mail,
 #   kind=ast,
-#   comment=ONE veto-clean cross-runtime failure-supervisor target router using first-class sessions birth columns (role:primary exempt; standing seat/role -> role:primary; coupled Neon message_row carry_of-chain waiting covered: rings with closed (sessions.row_is_closed: flag or everyday) or absent waiter normalization; unconditional desk-run -> role:desk, desk-explain/grill/manager_* -> role:primary, conductor -> role:inbox, workers/helpers via sessions.parent -> resolve_sender_notice_target -> open program:P -> role:primary; self-address dropped; zero emit-time down-seat probe, zero uncoupled messages scan, zero deadlines import).,
+#   comment=One failure-supervisor router over birth facts and the coupled message's carry chain. Preserve seat, role and parent routing; normalize only absent or purged waiters, not stopped resumable ones. Drop self-addresses without a down-seat probe, unrelated message scan or supervision import.,
 # ]
 def resolve_supervisor_targets(
     tx: Any,
@@ -692,10 +692,10 @@ def resolve_supervisor_targets(
                 resolved: str | None = raw_to
             else:
                 r_sess = tx.execute(
-                    "SELECT close_requested_at, parked_reason FROM sessions WHERE id = ?",
+                    "SELECT id FROM sessions WHERE id = ?",
                     (raw_to,),
                 ).fetchone()
-                if r_sess is None or row_is_closed(r_sess):
+                if r_sess is None or _is_purged(tx, r_sess["id"]):
                     resolved = resolve_sender_notice_target(
                         tx,
                         raw_to,
@@ -752,7 +752,7 @@ def resolve_supervisor_targets(
 #   id=engine.state.messages@emit_turn_failure_notice,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-mail,
 #   kind=ast,
-#   comment=ONE committed-close-fenced turn-failure notice emitter shared across OpenCode report_native_turn_failure, Neon record_output, and Claude F1 x13_hook: checks session existence and sessions.row_is_closed (flag or everyday park; idle still notifies) inside tx, resolves targets via resolve_supervisor_targets, and inserts immutable keyed notices (<event_key_prefix>:<target>, kind='notice', delivery='steer', wake=None honoring F6 X14) without advancing covered_seq or auto-closing.,
+#   comment=One shared turn-failure emitter for all engines. Suppress only an absent, purged or act-stopped subject using the stored cause helper; reconciliation's stopped mark alone is not a cause. Preserve keyed supervisor notices and X14 without coverage or lifecycle writes.,
 # ]
 def emit_turn_failure_notice(
     tx: Any,
@@ -776,7 +776,7 @@ def emit_turn_failure_notice(
         raise StateRefused("invalid_argument", "body must be a non-empty string")
 
     sess_row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-    if sess_row is None or row_is_closed(sess_row):
+    if sess_row is None or ended_by_act(sess_row) or _is_purged(tx, session_id):
         return []
 
     message_row: Any = None
@@ -988,10 +988,10 @@ def _return_waiting_bound(
     why: str,
 ) -> bool:
     """Internal implementation exposed ONLY through BoundFillerContext.return_waiting."""
-    if why not in ("covered", "session_closed", "retired"):
+    if why not in ("covered", "session_closed", "sealed", "retired"):
         raise StateRefused(
             "invalid_argument",
-            f"return_waiting why must be 'covered', 'session_closed', or 'retired', got {why!r}",
+            f"return_waiting why must be 'covered', 'session_closed', 'sealed', or 'retired', got {why!r}",
         )
     if not isinstance(key, str) or not any(key.startswith(prefix) for prefix in key_prefixes):
         raise StateRefused(
@@ -1122,7 +1122,7 @@ def _call_read_proc(
 #   id=engine.state.messages@evaluate_wake,
 #   slice_labels=opc-data-map,opc-mail,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M> via covered_target_message_id, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, due_waiting_messages, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, sessions.row_is_closed (flag or everyday park fires closed), holds an idle-parked target (never gone), then I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'. A still-waiting gone:<session> ring on a flag-closed or everyday-parked target is due at once with rang_on closed; idle does not fire and rings are not paced. A closing done stop returns its program-seat ring after park in that same transaction, so Mail's waiting-row admission never sends that returned ring to this evaluator.,
+#   comment=One wake evaluator for time, covered input and gone session rings. Preserve carry and coverage precedence; purged targets fire deleted, and Claude/Neon I-9 gone fires gone only when the stored cause says no act ended this generation. Hold act-stopped targets independently of live_state, and never fire on an unknown process.,
 # ]
 def evaluate_wake(
     tx: Any,
@@ -1183,7 +1183,7 @@ def evaluate_wake(
         sess = None
         if target["passed_to"] is not None:
             sess = tx.execute(
-                "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at, parked_reason "
+                "SELECT id, engine, generation, live_state, stop_act_generation, pid, pid_start, boot_id, covered_seq, stop_kind "
                 "FROM sessions WHERE id = ?",
                 (target["passed_to"],),
             ).fetchone()
@@ -1191,13 +1191,13 @@ def evaluate_wake(
             target_to = target["to"]
             if isinstance(target_to, str) and target_to:
                 sess = tx.execute(
-                    "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at, parked_reason "
+                    "SELECT id, engine, generation, live_state, stop_act_generation, pid, pid_start, boot_id, covered_seq, stop_kind "
                     "FROM sessions WHERE id = ?",
                     (target_to,),
                 ).fetchone()
                 if sess is None:
                     sess = tx.execute(
-                        "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at, parked_reason "
+                        "SELECT id, engine, generation, live_state, stop_act_generation, pid, pid_start, boot_id, covered_seq, stop_kind "
                         "FROM sessions WHERE seat = ? AND holds_seat = 1",
                         (target_to,),
                     ).fetchone()
@@ -1211,9 +1211,9 @@ def evaluate_wake(
         ):
             stop_kind = sess["stop_kind"] if sess["stop_kind"] in _VALID_STOP_KINDS else "done"
             return True, (f"covered:{stop_kind}" if is_ring else None), None
-        if row_is_closed(sess):
-            return True, ("closed" if is_ring else None), None
-        if sess["parked_reason"] == "idle":
+        if _is_purged(tx, sess["id"]):
+            return True, ("deleted" if is_ring else None), None
+        if ended_by_act(sess):
             return False, None, None
         if sess["engine"] in ("claude", "antigravity"):
             pstate = _call_read_proc(
@@ -1228,14 +1228,14 @@ def evaluate_wake(
         if not target_sid:
             return False, None, None
         sess = tx.execute(
-            "SELECT engine, pid, pid_start, boot_id, close_requested_at, parked_reason FROM sessions WHERE id = ?",
+            "SELECT id, engine, generation, live_state, stop_act_generation, pid, pid_start, boot_id FROM sessions WHERE id = ?",
             (target_sid,),
         ).fetchone()
         if sess is None:
             return False, None, None
-        if row_is_closed(sess):
-            return True, ("closed" if is_ring else None), None
-        if sess["parked_reason"] == "idle":
+        if _is_purged(tx, target_sid):
+            return True, ("deleted" if is_ring else None), None
+        if ended_by_act(sess):
             return False, None, None
         if sess["engine"] in ("claude", "antigravity"):
             pstate = _call_read_proc(
@@ -1407,7 +1407,7 @@ def drop_body(
         passed_to = row["passed_to"]
         sess = (
             tx.execute(
-                "SELECT covered_seq, close_requested_at, parked_reason FROM sessions WHERE id = ?",
+                "SELECT covered_seq FROM sessions WHERE id = ?",
                 (passed_to,),
             ).fetchone()
             if passed_to is not None
@@ -1421,7 +1421,7 @@ def drop_body(
                 eligible = True
             elif tx.execute("SELECT 1 FROM messages WHERE key = ? LIMIT 1", (f"carry:{id}",)).fetchone() is not None:
                 eligible = True
-            elif passed_to is not None and row["to"] == passed_to and sess is not None and row_is_closed(sess):
+            elif passed_to is not None and row["to"] == passed_to and sess is not None and _is_purged(tx, passed_to):
                 eligible = True
 
     if not eligible:

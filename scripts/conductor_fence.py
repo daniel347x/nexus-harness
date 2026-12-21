@@ -1,9 +1,8 @@
 """One Conductor-authority fence for the CLIs and all three runtimes on I-3 + Room.seat.
 
 `engine.identity.session_identity` + `Room.seat("program:<handle>")` are the sole authority:
-an answered read with `status == 'held'`, `holder == session`, `close_requested_at is None` and no park
-(`parked_reason is None`: any park is treated like the flag, spec [ap:8A9S5O] rev 14) allows the write; any other
-holder, empty seat, close request, park, or unreadable Room/store refuses
+an answered read with `status == 'held'`, `holder == session`, no recorded stop act and no purged deletion
+allows the write. Another holder, an empty seat, an act-stopped or purged holder, or unreadable authority refuses
 fail-closed by name. Zero exception swallows, zero Workflowy YAML or cached verdicts.
 """
 from __future__ import annotations
@@ -153,7 +152,7 @@ def _session_answer(session_id: str, *, room: Room | None = None) -> tuple[dict 
 #   id=conductor-fence@room_hold_refusal,
 #   slice_labels=opc-addressing,opc-engine,
 #   kind=ast,
-#   comment=One Room.seat answer as a refusal: None only when ok is True, status is held, holder equals session, close_requested_at is None and parked_reason is None (any park treated like the flag, spec [ap:8A9S5O] rev 14); refuses non-holder, empty seat, close_requested, parked, or any unreadable Room/store error by name.,
+#   comment=Read one Room seat answer: allow the matching holder only when no act ended it and it is not purged. Preserve named refusals for another holder, an empty seat and unreadable authority; use no retired park or close field.,
 # ]
 def room_hold_refusal(
     program: Any,
@@ -175,12 +174,10 @@ def room_hold_refusal(
     data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
     status = data.get("status")
     holder = data.get("holder")
-    if status == "held" and holder == session and data.get("close_requested_at") is None and data.get("parked_reason") is None:
+    if status == "held" and holder == session and not data.get("ended_by_act") and data.get("purge_state") != "purged":
         return None
-    if status == "held" and holder == session and data.get("close_requested_at") is not None:
-        return f"Conductor {session} for {handle} has close_requested_at set; refusing write."
     if status == "held" and holder == session:
-        return f"Conductor {session} for {handle} is {data.get('parked_reason')}-parked; refusing write."
+        return f"Conductor {session} for {handle} has been stopped by an act or deleted; refusing write."
     if status == "held":
         return f"Conductor {session} no longer holds program:{handle} (current holder: {holder}); refusing write."
     if status == "no_holder":
@@ -291,7 +288,7 @@ def workflowy_refusal(
 #   id=conductor-fence@conductor_wait_superseded,
 #   slice_labels=opc-addressing,opc-engine,
 #   kind=ast,
-#   comment=Room.seat-backed superseded callback: returns False while caller holds program:<handle> with close_requested_at None and no park, True when another holder holds it or seat is empty/closed/parked, and raises ConductorHoldUnknown on any Room/store error.,
+#   comment=Room seat-backed superseded callback: the matching holder remains current until an act ends it or it is purged; another or absent holder is superseded, while unreadable authority raises ConductorHoldUnknown rather than guessing.,
 # ]
 def conductor_wait_superseded(
     program: Any,
@@ -314,8 +311,8 @@ def conductor_wait_superseded(
         if (
             data.get("status") == "held"
             and data.get("holder") == caller_sid
-            and data.get("close_requested_at") is None
-            and data.get("parked_reason") is None
+            and not data.get("ended_by_act")
+            and data.get("purge_state") != "purged"
         ):
             return False
         if data.get("status") in ("held", "no_holder"):

@@ -42,7 +42,7 @@ U2_P18_SESSION_KEYS = frozenset({
     "id", "engine", "role", "row", "program", "socket", "parent", "model",
     "generation", "login", "login_dir", "process", "turn",
     "context_tokens", "context_window", "context_at", "shows",
-    "close_requested_at", "stop_kind", "stopped_at", "covered_seq",
+    "live_state", "last_activity_at", "ended_by_act", "purge_state", "stop_kind", "stopped_at", "covered_seq",
 })
 
 
@@ -157,6 +157,8 @@ def _seed_session(
     started_by_job: str | None = None,
     close_requested_at: float | None = None,
     close_requested_by: str | None = None,
+    live_state: str = "running",
+    last_activity_at: float | None = None,
     generation: int | None = None,
     pid: int | None = None,
     pid_start: int | None = None,
@@ -175,20 +177,20 @@ def _seed_session(
                 id, engine, program, socket, role, model, generation,
                 pid, pid_start, boot_id, binding_sha256,
                 seat, seat_number, holds_seat, covered_seq,
-                started_at, started_by_job, close_requested_at, close_requested_by,
+                started_at, started_by_job, close_requested_at, close_requested_by, live_state, last_activity_at,
                 program_kind, close_on_done, label, row, login, login_dir
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?, 0,
-                ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
                 ?, 0, ?, ?, ?, ?
             )""",
             (
                 sid, engine, program, socket, role, model, generation,
                 pid, pid_start, boot_id, _sha256("bind-" + sid) if engine != "opencode" else None,
                 seat, seat_number, holds_seat,
-                started_at, started_by_job, close_requested_at, close_requested_by,
+                started_at, started_by_job, close_requested_at, close_requested_by, live_state, last_activity_at,
                 "program" if program is not None else "freestanding",
                 label, row, login, login_dir,
             ),
@@ -199,7 +201,7 @@ def test_app_pairings_schema_module_cutover_and_ownership_rows(tmp_path: Path) -
     """C1/C2 DDL, single-module 'app' prefix ownership, zero new ALLOWED_MODULE_PAIRS, cutover, and TOML rows."""
     assert "app" in MODULES
     assert SCHEMA_CODE_VERSIONS["app"] == (1, "kept")
-    assert SCHEMA_CODE_VERSIONS["state"] == (13, "kept")
+    assert SCHEMA_CODE_VERSIONS["state"] == (16, "kept")
     assert len(ALLOWED_MODULE_PAIRS) == 5
     assert len(ALLOWED_MODULE_COMPOSITIONS) == 17
     assert any(name == "app" for name, _fn in cutover.KEPT_SCHEMA_ENSURERS)
@@ -287,6 +289,7 @@ def test_app_pairings_schema_module_cutover_and_ownership_rows(tmp_path: Path) -
             "resume",
             "note_writer",
             "open_neon_gate",
+            "desk_escalate",
         ],
     }
     units_by_name = {u["unit"]: u for u in raw["units"]}
@@ -296,7 +299,7 @@ def test_app_pairings_schema_module_cutover_and_ownership_rows(tmp_path: Path) -
         "manager": "system",
         "class": "continuous_service",
     }
-    assert actors_by_id["job:oc-mem-claims"]["acts"] == ["own_failure", "notice", "scheduled_start", "close"]
+    assert actors_by_id["job:oc-mem-claims"]["acts"] == ["own_failure", "notice", "scheduled_start", "close", "desk_escalate"]
     assert actors_by_id["job:oc-mem-ingest"]["acts"] == ["own_failure"]
 
     app_fields = [f["column"] for f in raw["fields"] if f["block"] == "engine.app.app_pairings"]
@@ -837,15 +840,15 @@ def test_room_sessions_overlapping_and_seat_by_number_with_eqp() -> None:
     room = Room.over(store)
     try:
         # Closed before window [100, 200] -> excluded.
-        _seed_session(store, "s-before", engine="claude", role="manager", started_at=10.0, close_requested_at=99.0, close_requested_by="engine")
+        _seed_session(store, "s-before", engine="claude", role="manager", started_at=10.0, live_state="stopped", last_activity_at=99.0)
         # Closed overlapping window (started before, closed inside) -> included.
-        _seed_session(store, "s-closed-in", engine="claude", role="manager", program="[ap:PRG001]", started_at=50.0, close_requested_at=150.0, close_requested_by="engine")
+        _seed_session(store, "s-closed-in", engine="claude", role="manager", program="[ap:PRG001]", started_at=50.0, live_state="stopped", last_activity_at=150.0)
         # Open started at 50.0 (tie on started_at!) -> included.
         _seed_session(store, "s-open-tie", engine="opencode", role="worker", program="[ap:PRG001]", started_at=50.0)
         # Open started inside window -> included.
         _seed_session(store, "s-open-in", engine="antigravity", role="manager", seat="role:primary", seat_number=2, holds_seat=1, socket="[ap:SOC002]", label="mgr-2", started_at=180.0)
         # Historical seat_number=1 -> for seat_by_number.
-        _seed_session(store, "s-hist-seat1", engine="claude", role="manager", seat="role:primary", seat_number=1, holds_seat=0, socket="[ap:SOC001]", label="mgr-1", started_at=40.0, close_requested_at=90.0, close_requested_by="engine")
+        _seed_session(store, "s-hist-seat1", engine="claude", role="manager", seat="role:primary", seat_number=1, holds_seat=0, socket="[ap:SOC001]", label="mgr-1", started_at=40.0, live_state="stopped", last_activity_at=90.0)
         # Started after window -> excluded.
         _seed_session(store, "s-after", engine="claude", role="worker", started_at=201.0)
 
@@ -1319,6 +1322,7 @@ def test_oc_room_session_verb_u2_p18_json_and_text(tmp_path: Path, capsys: pytes
     try:
         state_schema.ensure(store)
         app_schema.ensure(store)
+        purge_schema.ensure(store)  # Locked §2.2: session projects the recorded purge state.
         _seed_session(
             store,
             "cc-p18-1",
@@ -1351,7 +1355,7 @@ def test_oc_room_session_verb_u2_p18_json_and_text(tmp_path: Path, capsys: pytes
     assert data["generation"] == 2
     assert data["login"] == "max-a"
     assert data["context_tokens"] is None
-    assert data["close_requested_at"] is None
+    assert data["live_state"] == "running"  # Locked §2.2: current lifecycle projection.
 
     # 2. Missing session -> not_found envelope.
     rc_miss = oc_room.main(["session", "cc-absent", "--json", "--index-only", "--db", str(db_path)])

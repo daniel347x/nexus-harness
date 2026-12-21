@@ -22,7 +22,6 @@ from engine.purge import (
     build_f2_fillers,
     ensure as ensure_purge,
     on_purge_fence,
-    on_session_close,
     reconcile_purge_uses_for_boot,
 )
 from engine.snapshots import SNAPSHOTS_SCHEMA, SCHEMA_NAME as SNAPSHOTS_SCHEMA_NAME, ensure as ensure_snapshots
@@ -391,16 +390,15 @@ def _seed_session(
 def test_load_extension_fillers_and_field_ownership_toml():
     exts = identity.load_extension_fillers()
     assert "F2" in exts.pieces
-    assert exts.get_hook("F2", "X6") is on_session_close
+    assert exts.get_hook("F2", "X6") is None
     assert exts.get_hook("F2", "X12") is on_purge_fence
     assert exts.get_hook("F2", "X1") is None
     assert exts.get_hook("F2", "X2") is None
-    assert exts.store_modules_for("F2", "X6") == frozenset({"purge"})
     assert exts.store_modules_for("F2", "X12") == frozenset({"purge"})
 
     # Core write-module helpers: close/seat cover X6/X12 (F2 purge + F5 supervision);
     # start also includes F3 alloc + F8 operations (X1); reopen_write_modules() covers X12 only (F2 purge).
-    assert close_write_modules() == ("purge", "state", "supervision")
+    assert close_write_modules() == ("state", "supervision")
     assert start_write_modules() == ("alloc", "operations", "purge", "state", "supervision")
     assert seat_write_modules() == ("purge", "state", "supervision")
     assert reopen_write_modules() == ("purge", "state")
@@ -409,7 +407,7 @@ def test_load_extension_fillers_and_field_ownership_toml():
     ctx = exts.context_for("F2")
     assert ctx is not None
     built = build_f2_fillers(ctx)
-    assert set(built.keys()) == {"X6", "X12"}
+    assert set(built.keys()) == {"X12"}
 
     # TOML parse, F2 non_session_actors, and exact 1-to-1 F2 [[fields]] match against PRAGMA table_info.
     with identity.DEFAULT_OWNERSHIP_CONFIG.open("rb") as fh:
@@ -418,7 +416,7 @@ def test_load_extension_fillers_and_field_ownership_toml():
     f2_rows = [r for r in data["extension_fillers"] if r["piece"] == "F2"]
     assert len(f2_rows) == 1
     assert f2_rows[0]["factory"] == "engine.purge.fillers:build_f2_fillers"
-    assert f2_rows[0]["interfaces"] == ["X6", "X12"]
+    assert f2_rows[0]["interfaces"] == ["X12"]
     assert f2_rows[0]["store_modules"] == ["purge"]
 
     actors = identity.load_non_session_actors(identity.DEFAULT_OWNERSHIP_CONFIG)
@@ -463,7 +461,7 @@ def test_load_extension_fillers_and_field_ownership_toml():
         store.close()
 
 
-def test_x6_inserts_purges_pending_via_real_closes_and_writes_zero_purge_uses():
+def test_stop_acts_do_not_schedule_purges_or_write_purge_uses():
     store = Store.memory()
     try:
         state_schema.ensure(store)
@@ -498,37 +496,26 @@ def test_x6_inserts_purges_pending_via_real_closes_and_writes_zero_purge_uses():
 
         # Close via real sessions.request_close (attested primary caller) and close_failed_start.
         with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session="cc-worker", by="cc-primary", env=primary_env, now=200.0)
-            state_sessions.request_close(tx, session="ses_oc1", by="cc-primary", env=primary_env, now=201.0)
+            state_sessions.mark_stopped(tx, session="cc-worker", cause="act", by="cc-primary", env=primary_env, now=200.0)
+            state_sessions.mark_stopped(tx, session="ses_oc1", cause="act", by="cc-primary", env=primary_env, now=201.0)
             state_sessions.close_failed_start(tx, session="agy-with-cid", now=202.0)
             state_sessions.close_failed_start(tx, session="agy-null-cid", now=203.0)
 
         rows = {r["target"]: dict(r) for r in store.read("SELECT * FROM purges")}
-        assert rows["cc-worker"]["engine"] == "claude"
-        assert rows["cc-worker"]["engine_session_id"] == "cc-worker"
-        assert rows["cc-worker"]["state"] == "pending"
-        assert rows["cc-worker"]["plan_count"] == 0
+        assert set(rows) == {"ses_oc1"}
 
         # Existing row was not overwritten.
         assert rows["ses_oc1"]["state"] == "withdrawn"
         assert rows["ses_oc1"]["plan_count"] == 2
         assert rows["ses_oc1"]["why"] == "kept"
 
-        # Antigravity preserves both non-null engine_session_id and NULL engine_session_id.
-        assert rows["agy-with-cid"]["engine"] == "antigravity"
-        assert rows["agy-with-cid"]["engine_session_id"] == "conv-abc"
-        assert rows["agy-with-cid"]["state"] == "pending"
-        assert rows["agy-null-cid"]["engine"] == "antigravity"
-        assert rows["agy-null-cid"]["engine_session_id"] is None
-        assert rows["agy-null-cid"]["state"] == "pending"
-
         # X6 writes ZERO purge_uses rows.
         assert store.read("SELECT * FROM purge_uses") == []
 
         # Missing session row refuses loudly.
         with pytest.raises(StateRefused) as exc_info:
-            with store.write(("purge", "state")) as tx:
-                on_session_close(tx, session="no-such-session")
+            with store.write(close_write_modules()) as tx:
+                state_sessions.mark_stopped(tx, session="no-such-session", cause="act", by="cc-primary", env=primary_env)
         assert exc_info.value.code == "no_session_row"
     finally:
         store.close()

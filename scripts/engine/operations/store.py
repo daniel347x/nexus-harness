@@ -247,13 +247,13 @@ def cancel_unrunnable_waiting_restart_requests(
         for row in waiting_rows:
             requester = row["requested_by"]
             srow = tx.execute(
-                "SELECT engine, generation, close_requested_at FROM sessions WHERE id = ?",
+                "SELECT engine, generation, live_state, stop_act_generation FROM sessions WHERE id = ?",
                 (requester,),
             ).fetchone()
             if srow is None:
                 continue
             cancel_reason: str | None = None
-            if srow["close_requested_at"] is not None:
+            if sessions.ended_by_act(srow) or sessions._is_purged(tx, requester):
                 cancel_reason = "requester_closed"
             elif (
                 requester in gone_map
@@ -502,7 +502,9 @@ def record_standing_stand_down(
 
 def stand_down_write_modules() -> tuple[str, ...]:
     """Canonical sorted Store.write module tuple unioning `close_write_modules()` with `'operations'`."""
-    close_mods = close_write_modules()
+    from ..state import park_write_modules
+
+    close_mods = park_write_modules()
     mods = {close_mods} if isinstance(close_mods, str) else set(close_mods)
     comp = tuple(sorted(mods | {"operations", "state"}))
     if comp not in ALLOWED_MODULE_COMPOSITIONS:
@@ -517,7 +519,7 @@ def stand_down_write_modules() -> tuple[str, ...]:
 #   id=engine.operations.store@stand_down_standing_seat,
 #   slice_labels=opc-engine,opc-data-map,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Atomic N-1 standing stand-down: in ONE Store.write(stand_down_write_modules()) tx attests primary or seat holder, closes expected_holder via core sessions.request_close(expect_seat=seat) (running X6, zero direct sessions SQL), and records standing_stand_downs scoped to that seat_number.,
+#   comment=Atomic standing stand-down keeps primary-or-holder authority and the expect-seat CAS, records an act stop through Core X22 and the existing stand-down row for the exact seat_number, and leaves tenure in place. Its composition is the stop-act modules plus operations; seat mail holds while direct mail can wake the holder.,
 # ]
 def stand_down_standing_seat(
     store: Store,
@@ -557,9 +559,10 @@ def stand_down_standing_seat(
                 f"session {holder_id!r} has no recorded seat_number for {seat!r}",
             )
         snum = int(target["seat_number"])
-        close_res = sessions.request_close(
+        close_res = sessions.mark_stopped(
             tx,
             session=holder_id,
+            cause="act",
             by=caller,
             env=env,
             expect_seat=seat,
@@ -929,7 +932,7 @@ def record_program_archive(
                 "program_still_open",
                 f"program {pid} lifecycle is {prog_data.get('lifecycle')!r}, must be 'sealed'",
             )
-        open_ans = Room.over(store).open_sessions(program=pid, live=False, tx=tx)
+        open_ans = Room.over(store).running_sessions(program=pid, live=False, tx=tx)
         if not open_ans["ok"]:
             raise StateRefused(str(open_ans["code"]), str(open_ans["message"]))
         if open_ans.get("items"):

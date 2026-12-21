@@ -30,11 +30,10 @@ SESSIONS_47 = frozenset({
     "seat", "seat_number", "holds_seat", "seat_input",
     "covered_seq", "stop_kind", "stopped_at", "stop_note",
     "context_tokens", "context_window", "context_at",
-    "started_at", "started_by_job", "close_requested_at", "close_requested_by",
+    "started_at", "started_by_job", "live_state", "last_activity_at", "stop_act_generation", "ended_by_act",
     "engine_session_id", "program_kind", "transcript_path", "run_dir", "cwd", "effort", "run_scope",
     "drained_generation", "close_on_done", "label", "excluded_families", "prompt_source",
     "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read", "app_act",
-    "parked_reason", "parked_generation", "parked_at", "idle_at",
 })
 
 MESSAGES_36 = frozenset({
@@ -134,6 +133,8 @@ def _insert_session(store: Store, sid: str, **cols: Any) -> None:
         "holds_seat": 0,
         "covered_seq": 0,
         "close_on_done": 0,
+        "live_state": "running",
+        "last_activity_at": 100.0,
         **cols,
     }
     names = list(row.keys())
@@ -185,10 +186,7 @@ def test_done_closed_gone_lead_shows_done_but_keeps_process_gone(tmp_path, monke
             seat="program:[ap:FIN001]", seat_number=1, holds_seat=1,
             pid=1003, pid_start=33333, boot_id="boot-1", generation=1,
             stop_kind="done", stopped_at=200.0,
-            parked_reason="everyday" if closed_by == "everyday" else None,
-            parked_generation=1 if closed_by == "everyday" else None,
-            parked_at=200.0 if closed_by == "everyday" else None,
-            close_requested_at=200.0 if closed_by == "flag" else None,
+            live_state="stopped", stop_act_generation=1,
         )
         room = Room.over(store)
         session = room.session("lead-done")["data"]
@@ -197,7 +195,7 @@ def test_done_closed_gone_lead_shows_done_but_keeps_process_gone(tmp_path, monke
         assert session["process"] == "gone"
         assert program["shows"] == "done"
         assert program["lead_state"]["process"] == "gone"
-        assert "lead-done" not in {row["id"] for row in room.open_sessions()["items"]}
+        assert "lead-done" not in {row["id"] for row in room.running_sessions()["items"]}
     finally:
         store.close()
 
@@ -589,7 +587,7 @@ def test_session_shows_first_match_projects_40_core_fields_incl_requested_and_st
         assert data["oldest_refused"]["key"] == "m-ref-1"
         assert data["refused"]["why"] == "no_login"
         assert data["last_stop"] == {"stopped_at": 1234.0, "stop_kind": "partial", "covered_seq": 4, "stop_note": None}
-        assert data["close_requested"] is None
+        assert data["live_state"] == "running"  # Locked §2.2: no retired projection.
 
         oc_res = room.session("s-full-oc")
         assert oc_res["ok"] is True
@@ -730,7 +728,7 @@ def test_session_projection_and_shows_without_owes_work(tmp_path: Path, monkeypa
         assert lbl["data"]["excluded_families"] == ["qwen"]
 
         # Open sessions batched live read (at most 1 _read_opencode_active, 0 _read_opencode_recent_messages).
-        res = room.open_sessions()
+        res = room.running_sessions()
         assert res["ok"] is True
         assert len(active_calls) == 1
         assert recent_calls == []
@@ -758,7 +756,7 @@ def test_session_projection_and_shows_without_owes_work(tmp_path: Path, monkeypa
 
         # When OpenCode active endpoint is unreachable (None) -> "not known".
         active_result[0] = None
-        oc_down = {item["id"]: item for item in room.open_sessions(engine="opencode")["items"]}
+        oc_down = {item["id"]: item for item in room.running_sessions(engine="opencode")["items"]}
         assert oc_down["oc-active"]["turn"] == "not known"
         assert oc_down["oc-idle"]["shows"] == "not known"
 
@@ -866,7 +864,7 @@ def test_process_from_read_process(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         _insert_session(store, "oc-livepid", engine="opencode", pid=4001, pid_start=12345, boot_id="boot-cur")
 
         room = Room.over(store)
-        items = {item["id"]: item for item in room.open_sessions(live=False)["items"]}
+        items = {item["id"]: item for item in room.running_sessions(live=False)["items"]}
         assert items["c-alive"]["process"] == "alive"
         assert items["c-zombie"]["process"] == "gone"
         assert items["c-absent"]["process"] == "gone"
@@ -882,7 +880,7 @@ def test_process_from_read_process(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             raise AssertionError("OpenCode must never invoke read_process")
 
         monkeypatch.setattr(room_mod, "read_process", forbid_read_process)
-        oc_only = room.open_sessions(engine="opencode", live=False)
+        oc_only = room.running_sessions(engine="opencode", live=False)
         assert oc_only["ok"] is True
         assert oc_only["items"][0]["process"] == "not known"
     finally:
@@ -944,7 +942,7 @@ def test_tx_read_makes_no_native_or_http_call(tmp_path: Path, monkeypatch: pytes
             assert room.seat("program:[ap:TXP001]", tx=tx)["data"]["holder"] == "s-tx-alive"
             assert room.seat_holders(tx=tx)["ok"] is True
 
-            os_res = {item["id"]: item for item in room.open_sessions(tx=tx)["items"]}
+            os_res = {item["id"]: item for item in room.running_sessions(tx=tx)["items"]}
             assert os_res["s-tx-alive"]["turn"] is None and os_res["s-tx-alive"]["shows"] is None
             assert os_res["s-tx-gone"]["turn"] is None and os_res["s-tx-gone"]["shows"] == "gone"
             assert os_res["s-tx-oc"]["turn"] is None and os_res["s-tx-oc"]["shows"] == "waiting on covered:7"
@@ -962,7 +960,7 @@ def test_tx_read_makes_no_native_or_http_call(tmp_path: Path, monkeypatch: pytes
             assert len(room.rings(waiter="s-tx-oc", tx=tx)["items"]) == 1
 
         # Also with live=False outside a transaction: zero native calls.
-        non_live = {item["id"]: item for item in room.open_sessions(live=False)["items"]}
+        non_live = {item["id"]: item for item in room.running_sessions(live=False)["items"]}
         assert non_live["s-tx-alive"]["turn"] is None and non_live["s-tx-alive"]["shows"] is None
         assert non_live["s-tx-gone"]["shows"] == "gone"
         assert non_live["s-tx-oc"]["shows"] == "waiting on covered:7"
@@ -1008,8 +1006,9 @@ def test_seat_and_seat_holders():
             "seat_number": 2,
             "engine": "claude",
             "program": None,
-            "close_requested_at": None,
-            "parked_reason": None,
+            "live_state": "running",
+            "ended_by_act": False,
+            "purge_state": None,
             "seat_input": 55,
         }
 
@@ -1023,7 +1022,7 @@ def test_seat_and_seat_holders():
         assert [item["seat"] for item in all_holders["items"]] == [
             "program:[ap:AAA001]", "program:[ap:BBB002]", "role:primary",
         ]
-        assert all_holders["items"][0]["close_requested_at"] == 500.0
+        assert all_holders["items"][0]["live_state"] == "running"
 
         prog_holders = room.seat_holders(prefix="program:")
         assert [item["holder"] for item in prog_holders["items"]] == ["p-lead-a", "p-lead-b"]
@@ -1059,25 +1058,25 @@ def test_open_sessions_all_core_filters(monkeypatch: pytest.MonkeyPatch):
         _insert_session(
             store, "s4-closed", engine="claude", role="worker", parent="p1",
             socket="[ap:SOC001]", program="[ap:PRG001]", prompt_source="dispatch",
-            close_requested_at=999.0, close_requested_by="s1",
+            live_state="stopped", stop_act_generation=1,
         )
         room = Room.over(store)
 
-        assert [i["id"] for i in room.open_sessions(live=False)["items"]] == ["s1", "s2", "s3"]
-        assert [i["id"] for i in room.open_sessions(engine="claude", live=False)["items"]] == ["s1"]
-        assert [i["id"] for i in room.open_sessions(role="worker", live=False)["items"]] == ["s1", "s3"]
-        assert [i["id"] for i in room.open_sessions(engine="antigravity", role="worker", live=False)["items"]] == ["s3"]
-        assert [i["id"] for i in room.open_sessions(parent="p1", live=False)["items"]] == ["s1", "s2"]
-        assert [i["id"] for i in room.open_sessions(parent="p1", role="helper", live=False)["items"]] == ["s2"]
-        assert [i["id"] for i in room.open_sessions(socket="[ap:soc001]", live=False)["items"]] == ["s1", "s3"]
-        assert [i["id"] for i in room.open_sessions(program="[ap:PRG001]", live=False)["items"]] == ["s1", "s2"]
-        assert [i["id"] for i in room.open_sessions(prompt_source="dispatch", live=False)["items"]] == ["s1", "s3"]
-        assert all("binding_sha256" not in i for i in room.open_sessions(live=False)["items"])
+        assert [i["id"] for i in room.running_sessions(live=False)["items"]] == ["s1", "s2", "s3"]
+        assert [i["id"] for i in room.running_sessions(engine="claude", live=False)["items"]] == ["s1"]
+        assert [i["id"] for i in room.running_sessions(role="worker", live=False)["items"]] == ["s1", "s3"]
+        assert [i["id"] for i in room.running_sessions(engine="antigravity", role="worker", live=False)["items"]] == ["s3"]
+        assert [i["id"] for i in room.running_sessions(parent="p1", live=False)["items"]] == ["s1", "s2"]
+        assert [i["id"] for i in room.running_sessions(parent="p1", role="helper", live=False)["items"]] == ["s2"]
+        assert [i["id"] for i in room.running_sessions(socket="[ap:soc001]", live=False)["items"]] == ["s1", "s3"]
+        assert [i["id"] for i in room.running_sessions(program="[ap:PRG001]", live=False)["items"]] == ["s1", "s2"]
+        assert [i["id"] for i in room.running_sessions(prompt_source="dispatch", live=False)["items"]] == ["s1", "s3"]
+        assert all("binding_sha256" not in i for i in room.running_sessions(live=False)["items"])
 
-        assert room.open_sessions(engine="other")["code"] == "invalid_argument"
-        assert room.open_sessions(socket="bad")["code"] == "invalid_argument"
-        assert room.open_sessions(program="bad")["code"] == "invalid_argument"
-        assert room.open_sessions(role=" ")["code"] == "invalid_argument"
+        assert room.running_sessions(engine="other")["code"] == "invalid_argument"
+        assert room.running_sessions(socket="bad")["code"] == "invalid_argument"
+        assert room.running_sessions(program="bad")["code"] == "invalid_argument"
+        assert room.running_sessions(role=" ")["code"] == "invalid_argument"
     finally:
         store.close()
 
@@ -1134,7 +1133,7 @@ def test_session_by_label_and_sessions_born_and_by_engine_session_id():
         )
         _insert_session(
             store, "s-l2", engine="claude", role="worker", label="closed-label",
-            close_requested_at=150.0, started_at=100.0, engine_session_id="eng-shared",
+            live_state="stopped", last_activity_at=150.0, started_at=100.0, engine_session_id="eng-shared",
         )
         _insert_session(store, "s-l3", engine="opencode", role="worker", started_at=100.0)
         _insert_session(store, "s-l4", engine="antigravity", role="worker", started_at=200.0)
@@ -1146,7 +1145,7 @@ def test_session_by_label_and_sessions_born_and_by_engine_session_id():
         lbl = room.session_by_label("my-label")
         assert lbl["ok"] is True and lbl["data"]["id"] == "s-l1"
         assert set(lbl["data"].keys()) == SESSIONS_47 and "binding_sha256" not in lbl["data"]
-        assert room.session_by_label("closed-label")["code"] == "not_found"
+        assert room.session_by_label("closed-label")["data"]["id"] == "s-l2"  # Locked §5.2: stopped label wakes.
         assert room.session_by_label("   ")["code"] == "invalid_argument"
 
         # sessions_born: inclusive [since, until] and composite (started_at, id) keyset paging.
@@ -1670,16 +1669,16 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             room.proxy_exchanges("oc-1")
             px1 = room.proxy_exchanges_by_account("acct-idx", limit=1)
             room.proxy_exchanges_by_account("acct-idx", limit=1, cursor=px1["next_cursor"])
-            room.open_sessions(live=False)
-            room.open_sessions(engine="claude", live=False)
-            room.open_sessions(role="worker", live=False)
-            room.open_sessions(engine="claude", role="conductor", live=False)
-            room.open_sessions(parent="p-root", live=False)
-            room.open_sessions(socket="[ap:SOC901]", live=False)
-            room.open_sessions(program="[ap:IDX001]", live=False)
-            room.open_sessions(prompt_source="dispatch", live=False)
-            room.sessions(program="[ap:IDX001]", close_requested=True, live=False)
-            room.sessions(program="[ap:IDX001]", close_requested=False, live=False)
+            room.running_sessions(live=False)
+            room.running_sessions(engine="claude", live=False)
+            room.running_sessions(role="worker", live=False)
+            room.running_sessions(engine="claude", role="conductor", live=False)
+            room.running_sessions(parent="p-root", live=False)
+            room.running_sessions(socket="[ap:SOC901]", live=False)
+            room.running_sessions(program="[ap:IDX001]", live=False)
+            room.running_sessions(prompt_source="dispatch", live=False)
+            room.sessions(program="[ap:IDX001]", live_state="stopped", live=False)
+            room.sessions(program="[ap:IDX001]", live_state="running", live=False)
             room.sessions_by_parent("mgr-1", limit=10, live=False)
             room.sessions_by_parent("mgr-1", role="manager_fork", limit=10, live=False)
             room.session_by_prefix("c-")
@@ -1789,7 +1788,7 @@ def test_no_answer_synthesized_for_an_absent_row():
             lambda: bare_room.session("s1"),
             lambda: bare_room.seat("role:primary"),
             lambda: bare_room.seat_holders(),
-            lambda: bare_room.open_sessions(live=False),
+            lambda: bare_room.running_sessions(live=False),
             lambda: bare_room.session_by_prefix("s"),
             lambda: bare_room.session_by_label("lbl"),
             lambda: bare_room.sessions_born(0.0, 10.0),
@@ -1880,7 +1879,7 @@ def test_room_open_read_only_never_writes_or_migrates(tmp_path: Path):
                 assert room.program("[ap:RO0001]", live=False)["ok"] is True
                 assert room.program_kind("[ap:RO0001]")["data"]["kind"] == "full"
                 assert room.programs(live=False)["ok"] is True
-                assert room.open_sessions(live=False)["ok"] is True
+                assert room.running_sessions(live=False)["ok"] is True
                 assert room.seat_holders()["ok"] is True
                 assert room.cutover()["data"]["boot_id"] == "boot-ro"
                 assert room.messages(state="waiting")["ok"] is True

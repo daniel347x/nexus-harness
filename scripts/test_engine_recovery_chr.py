@@ -208,6 +208,14 @@ def test_due_waiting_messages_and_recovery_work_and_room(
     _setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-1")
     store = Store.memory()
     state_schema.ensure(store)
+    from engine.purge.schema import ensure as ensure_purge
+    ensure_purge(store)
+    from engine.operations.schema import ensure as ensure_operations
+    ensure_operations(store)
+    with store.write("purge") as tx:
+        tx.execute(
+            "INSERT INTO purges(target, engine, state, members_json) VALUES ('ses_gone_closed', 'claude', 'purged', '[]')"
+        )
     clock_now = {"t": 1000.0}
     room = Room(store, clock=lambda: clock_now["t"])
     try:
@@ -295,12 +303,13 @@ def test_due_waiting_messages_and_recovery_work_and_room(
                 "INSERT INTO messages(key, kind, sender, \"to\", body, wake, delivery, created_at, state, claims) "
                 "VALUES ('pri-gone', 'steer', 'ses_cond', 'role:primary', 'done', 'gone:ses_gone_closed', 'steer', 107.0, 'waiting', 0)"
             ).lastrowid
-            tx.execute(
+            m_inbox = tx.execute(
                 "INSERT INTO messages(key, kind, sender, \"to\", body, wake, delivery, created_at, state, claims) "
                 "VALUES ('inb-seat', 'steer', 'ses_primary', 'role:inbox', 'hi', 'now', 'steer', 108.0, 'waiting', 0)"
-            )
+            ).lastrowid
             assert sessions.recovery_work(tx, "ses_primary", now=1000.0) == {"status": "due", "message_id": m_pri}
-            assert sessions.recovery_work(tx, "ses_inbox", now=1000.0) == {"status": "none", "message_id": None}
+            assert sessions.recovery_work(tx, "ses_inbox", now=1000.0) == {"status": "due", "message_id": m_inbox}
+            tx.execute("UPDATE messages SET state = 'returned' WHERE id = ?", (m_inbox,))
 
             # covered:<M> becomes due once target M (addressed to another session) is returned
             m_target = tx.execute(
@@ -391,6 +400,8 @@ def test_next_generation_attested_peer_x20_read_only_and_manual_resume(
 
     store = Store.memory()
     state_schema.ensure(store)
+    from engine.purge.schema import ensure as ensure_purge
+    ensure_purge(store)
     with store.write("supervision") as tx:
         tx.execute(
             "CREATE TABLE recovered_generations("

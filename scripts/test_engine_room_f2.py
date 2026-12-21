@@ -39,6 +39,8 @@ def _seed_session(
     program_kind: str | None = None,
     engine_session_id: str | None = None,
     close_requested_at: float | None = None,
+    live_state: str = "running",
+    last_activity_at: float | None = None,
     transcript_path: str | None = None,
     run_dir: str | None = None,
     run_scope: str | None = None,
@@ -54,8 +56,8 @@ def _seed_session(
             "id, engine, program, role, generation, pid, pid_start, boot_id, "
             "holds_seat, covered_seq, started_at, close_requested_at, "
             "engine_session_id, program_kind, transcript_path, run_dir, run_scope, "
-            "drained_generation, close_on_done"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 100.0, ?, ?, ?, ?, ?, ?, ?, 0)",
+            "drained_generation, close_on_done, live_state, last_activity_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 100.0, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
             (
                 sid,
                 engine,
@@ -72,6 +74,8 @@ def _seed_session(
                 run_dir,
                 run_scope,
                 drained_generation,
+                live_state,
+                last_activity_at,
             ),
         )
 
@@ -502,7 +506,7 @@ def test_widened_trim_facts_and_post_c7_neon_inventory(tmp_path: Path, monkeypat
             program="[ap:P30001]",
             program_kind="program",
             engine_session_id="cid-300",
-            close_requested_at=150.0,
+            live_state="stopped", last_activity_at=150.0,
             transcript_path="/tmp/t300.pb",
         )
         _seed_session(
@@ -512,7 +516,7 @@ def test_widened_trim_facts_and_post_c7_neon_inventory(tmp_path: Path, monkeypat
             program=None,
             program_kind="freestanding",
             engine_session_id=None,
-            close_requested_at=151.0,
+            live_state="stopped", last_activity_at=151.0,
         )
         _seed_session(
             store,
@@ -603,7 +607,7 @@ def test_widened_trim_facts_and_post_c7_neon_inventory(tmp_path: Path, monkeypat
             assert room.trim_facts("agy-prog", tx=tx)["ok"] is True
 
         # Post-C7 Neon inventory: open_sessions(engine='antigravity', live=False) U purges_active (non-foreign antigravity).
-        open_ids = [s["id"] for s in room.open_sessions(engine="antigravity", live=False)["items"]]
+        open_ids = [s["id"] for s in room.running_sessions(engine="antigravity", live=False)["items"]]
         active_purge_ids = [
             p["target"]
             for p in room.purges_active(limit=50)["items"]

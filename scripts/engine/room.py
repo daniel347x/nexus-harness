@@ -34,7 +34,7 @@ from .relay.schema import canon_ap
 from .relay.store import RelayStore
 from .state import sessions as state_sessions
 from .state.process import read_process
-from .state.schema import ACTIVE_PREDICATE, LOGICAL_OPEN_PREDICATE
+from .state.schema import RUNNING_PREDICATE
 from .store import StaleBuildError, Store, StoreError
 
 
@@ -66,45 +66,6 @@ _IN_Q_OVERFLOW = 0x00004000
 _IN_IGNORED = 0x00008000
 _INOTIFY_EVENT_HDR = struct.Struct("iIII")
 _LIBC_INOTIFY: Any = None
-
-
-class IdleParkReader:
-    """Bound in-transaction reads for sessions.park(reason='idle'); Core decides, this only answers."""
-
-    __slots__ = ("_room",)
-
-    def __init__(self, room: "Room") -> None:
-        self._room = room
-
-    def turn(self, tx: Any, row: Any, proc_state: str) -> str:
-        """The existing engine turn answer: Claude status file, Neon messages on `tx`; OpenCode has none."""
-        if row["engine"] == "claude":
-            return _read_claude_turn(row, proc_state)
-        if row["engine"] == "antigravity":
-            return self._room._neon_turn(row, proc_state, reader=tx)[0]
-        return "not known"
-
-    def warm_retained(self, tx: Any, session: str, now: float) -> bool:
-        """True iff `session` has an unreleased warm-base retention reaching past `now`."""
-        ans = self._room.warm_bases(session=session, tx=tx)
-        if not ans.get("ok"):
-            raise StoreError(f"warm_bases read failed: {ans.get('message')}")
-        return any(
-            item["released_at"] is None and item["until"] is not None and float(item["until"]) > float(now)
-            for item in ans["items"]
-        )
-
-    def stood_down(self, tx: Any, row: Any) -> bool:
-        """True iff the row holds a standing seat whose current seat_number has a recorded stand-down."""
-        seat = row["seat"]
-        if row["holds_seat"] != 1 or seat not in Room._F8_STANDING_SEATS:
-            return False
-        ans = self._room.standing_stand_down(seat, tx=tx)
-        if not ans.get("ok"):
-            if ans.get("code") == "not_found":
-                return False
-            raise StoreError(f"standing_stand_down read failed: {ans.get('message')}")
-        return int(ans["data"]["seat_number"]) == row["seat_number"]
 
 
 class RoomWatchError(StoreError):
@@ -663,6 +624,7 @@ class _SnapshotTx:
 
     def __init__(self, snap: Any):
         self._snap = snap
+        self.store = snap.store
 
     def read(self, sql: str, args: Sequence[Any] = ()) -> list[sqlite3.Row]:
         return list(self._snap.read(sql, args))
@@ -817,7 +779,7 @@ def _is_paused(paused_until: Any, now: float) -> bool:
 #   id=engine-room@_project_session_core,
 #   slice_labels=opc-room-api,opc-data-map,
 #   kind=ast,
-#   comment=Project all 55 non-secret session columns, including birth-immutable app_act and current last-stop stop_note, through Room session and session-list reads; never expose binding_sha256 or reconstruct absent facts.,
+#   comment=Project non-secret current session facts, including live state, activity and the single cause helper. Omit the six retired columns and binding secret; preserve immutable birth facts and the current last-stop note without reconstructing missing data.,
 # ]
 def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
     """Project all 55 non-secret session columns, including app_act, stop_note and the park columns; omit binding_sha256."""
@@ -851,8 +813,10 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
         "context_at": row["context_at"],
         "started_at": row["started_at"],
         "started_by_job": row["started_by_job"],
-        "close_requested_at": row["close_requested_at"],
-        "close_requested_by": row["close_requested_by"],
+        "live_state": row["live_state"],
+        "last_activity_at": row["last_activity_at"],
+        "stop_act_generation": row["stop_act_generation"],
+        "ended_by_act": state_sessions.ended_by_act(row),
         "engine_session_id": row["engine_session_id"],
         "program_kind": row["program_kind"],
         "transcript_path": row["transcript_path"],
@@ -873,10 +837,6 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
         "app_act": row["app_act"],
         "pool": row["pool"],
         "pool_read": row["pool_read"],
-        "parked_reason": row["parked_reason"],
-        "parked_generation": row["parked_generation"],
-        "parked_at": row["parked_at"],
-        "idle_at": row["idle_at"],
     }
 
 
@@ -970,7 +930,7 @@ def _read_claude_turn(row: sqlite3.Row, proc_state: str) -> str:
 #   id=engine.room@_session_shows,
 #   slice_labels=opc-room-api,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=First-match session summary: I-9 process gone returns done only for stored stop_kind=done and Room.session_is_closed (flag set or everyday park), otherwise gone; live processes keep turn and waiting-ring precedence. The independent process payload is unchanged.,
+#   comment=First-match session summary: an I-9 gone process shows done only for a stored done stop ended by our act, otherwise gone. Preserve live turn and waiting-ring precedence without rewriting the independent process fact.,
 # ]
 def _session_shows(
     engine: str,
@@ -979,15 +939,11 @@ def _session_shows(
     waiting_rings: list[dict[str, Any]],
     *,
     stop_kind: str | None,
-    close_requested_at: float | None,
-    parked_reason: str | None,
+    ended_by_act: bool,
 ) -> str | None:
     """§3.3 summary: a gone process with a recorded done close shows done, not a process rewrite."""
     if proc_state == "gone":
-        if stop_kind == "done" and Room.session_is_closed({
-            "close_requested_at": close_requested_at,
-            "parked_reason": parked_reason,
-        }):
+        if stop_kind == "done" and ended_by_act:
             return "done"
         return "gone"
     if turn in ("running", "waiting (requires action)", "prompt open"):
@@ -1016,11 +972,6 @@ def _session_overlays(
         if (row["stopped_at"] is not None or row["stop_kind"] is not None)
         else None
     )
-    close_requested = (
-        {"at": row["close_requested_at"], "by": row["close_requested_by"]}
-        if row["close_requested_at"] is not None
-        else None
-    )
     passing_since = (
         (passing["marked_at"] if passing["marked_at"] is not None else passing["created_at"])
         if passing is not None
@@ -1037,7 +988,6 @@ def _session_overlays(
     )
     return {
         "last_stop": last_stop,
-        "close_requested": close_requested,
         "passing_since": passing_since,
         "refused": refused,
     }
@@ -1256,7 +1206,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only authority over core state including 55 non-secret session columns and current last_stop.stop_note; retains core-hook, bounded Desk, supervision, off-transaction live context and all kept subsystem readers. Check reader floors on every call, propagate unlisted schema errors, report stale builds as unknown_coverage, use indexed bounded queries, and never write or synthesize absent facts.,
+#   comment=Strictly read-only authority for current session live state, activity, cause and purge facts alongside the kept subsystem reads. Check reader floors, preserve off-transaction native context and bounded indexes, and never write or synthesize absent facts.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -1497,6 +1447,8 @@ class Room:
         """Project 55 non-secret session columns including stop_note, plus existing live and message overlays."""
         data = _project_session_core(row)
         sid = row["id"]
+        purge = self._sql_read("SELECT state FROM purges WHERE target = ?", (sid,), tx=reader)
+        data["purge_state"] = purge[0]["state"] if purge else None
         engine = row["engine"]
         holds_seat = bool(row["holds_seat"])
         seat = row["seat"]
@@ -1543,8 +1495,7 @@ class Room:
         shows = _session_shows(
             engine, proc_state, turn, waiting_rings,
             stop_kind=row["stop_kind"],
-            close_requested_at=row["close_requested_at"],
-            parked_reason=row["parked_reason"],
+            ended_by_act=state_sessions.ended_by_act(row),
         )
         overlays = _session_overlays(row, passing, oldest_refused)
         data.update({
@@ -1812,7 +1763,7 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Read one session by PK with 55 non-secret columns, current stop_note and last_stop.stop_note, excluding binding_sha256. Preserve three-value process, bounded owes_work and message overlays; OpenCode model/context columns remain NULL and live_context/tokens/outcome enrichment stays off-transaction and live-only, without fabricated zeros or absent-row fallback.,
+    #   comment=Read one session by primary key with current non-secret lifecycle and birth facts, the cause helper and one purge-state primary-key read. Preserve three-value process, owed work, message overlays and off-transaction OpenCode context without fabricated defaults or retired fields.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
@@ -1869,8 +1820,7 @@ class Room:
             shows = _session_shows(
                 engine, data["process"], turn, data["waiting_rings"],
                 stop_kind=data["stop_kind"],
-                close_requested_at=data["close_requested_at"],
-                parked_reason=data["parked_reason"],
+                ended_by_act=data["ended_by_act"],
             )
             data.update({
                 "turn": turn,
@@ -1894,7 +1844,7 @@ class Room:
         """Current holder of one seat via idx_sessions_seat_held, or status no_holder."""
         target = _non_empty_str(seat, "seat")
         rows = self._sql_read(
-            "SELECT id, seat, seat_number, engine, program, close_requested_at, parked_reason, seat_input "
+            "SELECT id, seat, seat_number, engine, program, generation, stop_act_generation, live_state, seat_input "
             "FROM sessions INDEXED BY idx_sessions_seat_held WHERE holds_seat = 1 AND seat = ?",
             (target,),
             tx=tx,
@@ -1910,8 +1860,9 @@ class Room:
                 "seat_number": row["seat_number"],
                 "engine": row["engine"],
                 "program": row["program"],
-                "close_requested_at": row["close_requested_at"],
-                "parked_reason": row["parked_reason"],
+                "live_state": row["live_state"],
+                "ended_by_act": state_sessions.ended_by_act(row),
+                "purge_state": self._purge_state(row["id"], tx=tx),
                 "seat_input": row["seat_input"],
             }
         )
@@ -1928,7 +1879,7 @@ class Room:
         if prefix is not None:
             upper = _prefix_upper_bound(prefix)
             rows = self._sql_read(
-                "SELECT id, seat, seat_number, engine, program, close_requested_at, parked_reason, seat_input "
+                "SELECT id, seat, seat_number, engine, program, generation, stop_act_generation, live_state, seat_input "
                 "FROM sessions INDEXED BY idx_sessions_seat_held "
                 "WHERE holds_seat = 1 AND seat >= ? AND seat < ? ORDER BY seat ASC",
                 (prefix, upper),
@@ -1936,7 +1887,7 @@ class Room:
             )
         else:
             rows = self._sql_read(
-                "SELECT id, seat, seat_number, engine, program, close_requested_at, parked_reason, seat_input "
+                "SELECT id, seat, seat_number, engine, program, generation, stop_act_generation, live_state, seat_input "
                 "FROM sessions INDEXED BY idx_sessions_seat_held "
                 "WHERE holds_seat = 1 AND seat >= '' ORDER BY seat ASC",
                 (),
@@ -1949,8 +1900,9 @@ class Room:
                 "seat_number": row["seat_number"],
                 "engine": row["engine"],
                 "program": row["program"],
-                "close_requested_at": row["close_requested_at"],
-                "parked_reason": row["parked_reason"],
+                "live_state": row["live_state"],
+                "ended_by_act": state_sessions.ended_by_act(row),
+                "purge_state": self._purge_state(row["id"], tx=tx),
                 "seat_input": row["seat_input"],
             }
             for row in rows
@@ -2417,13 +2369,13 @@ class Room:
         return self._answer(items=items, more=more, cursor=next_cursor)
 
     # @beacon[
-    #   id=engine-room@Room.open_sessions,
+    #   id=engine-room@Room.running_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=The logical-open read (spec [ap:8A9S5O] rev 14): close_requested_at IS NULL AND (parked_reason IS NULL OR parked_reason = 'idle'), so idle-parked rows stay visible and warm-resumable while everyday rows drop out; filters through the logical-open partial indexes (idx_sessions_open_engine_role, idx_sessions_open_parent_role, sessions_open_login_idx) or idx_sessions_socket / idx_sessions_program, Python-sorts by id with no limit, defaults to live=True projections (process, passing, rings, refused, shows, one batched OpenCode active-list call), excludes binding_sha256 and omits owes_work. Inventories, status, overlap holds and asks use it.,
+    #   comment=Read running session facts over the running partial indexes, with engine, role, parent, socket, program, prompt source, login and pool filters. Preserve live process and turn projections and one batched OpenCode active read; caps and inventories share this one predicate.,
     # ]
     @_query
-    def open_sessions(
+    def running_sessions(
         self,
         *,
         engine: str | None = None,
@@ -2437,79 +2389,58 @@ class Room:
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Logically open sessions (active plus idle-parked), with §3.3 shows and batched OpenCode active read."""
+        """Running rows with their independent engine process and turn observations."""
         return self._unclosed_sessions(
-            LOGICAL_OPEN_PREDICATE,
+            RUNNING_PREDICATE,
             engine=engine, role=role, parent=parent, socket=socket, program=program,
             prompt_source=prompt_source, login=login, pool=pool, tx=tx, live=live,
         )
 
     # @beacon[
-    #   id=engine-room@Room.active_sessions,
-    #   slice_labels=opc-room-api,opc-data-map,opc-claude-seats,
-    #   kind=ast,
-    #   comment=The active read (spec [ap:8A9S5O] rev 14): logical-open AND parked_reason IS NULL, the rows still holding a live process or slot, over the same logical-open partial indexes and projection as open_sessions. Caps, the daily/seat/optimizer cutoffs, login failover, live process counts, open_counted, fork pre-checks, close_covered and new idle-park candidates use it; it excludes both idle and everyday parks.,
-    # ]
-    @_query
-    def active_sessions(
-        self,
-        *,
-        engine: str | None = None,
-        role: str | None = None,
-        parent: str | None = None,
-        socket: str | None = None,
-        program: str | None = None,
-        prompt_source: str | None = None,
-        login: str | None = None,
-        pool: str | None = None,
-        tx: Any = None,
-        live: bool = True,
-    ) -> dict[str, Any]:
-        """Active sessions: unclosed and unparked, the rows that hold a process or a slot."""
-        return self._unclosed_sessions(
-            f"{LOGICAL_OPEN_PREDICATE} AND parked_reason IS NULL",
-            engine=engine, role=role, parent=parent, socket=socket, program=program,
-            prompt_source=prompt_source, login=login, pool=pool, tx=tx, live=live,
-        )
-
-    # @beacon[
-    #   id=engine-room@Room.parked_sessions,
+    #   id=engine-room@Room.stopped_sessions,
     #   slice_labels=opc-room-api,opc-data-map,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=The parked read (spec [ap:8A9S5O] rev 14): bounded id-keyset page of parked_reason IS NOT NULL rows with optional reason (idle/everyday) and engine, limit 1..500, each projected like Room.session plus stop_owed from Core sessions.park_stop_owed (the stored-fact stop-retry trigger). History capture, the sweep, idle recovery, seal, App parked views and job:oc-park's committed-idle retry read it.,
+    #   comment=Bounded stopped-session keyset over idx_sessions_stopped_activity, ordered by last_activity_at and id, optionally before an inactivity cutoff or on one engine. Retention, capture and stopped inventories read the same recorded facts without a park or close predicate.,
     # ]
     @_query
-    def parked_sessions(
+    def stopped_sessions(
         self,
         *,
-        reason: str | None = None,
         engine: str | None = None,
+        inactive_before: float | None = None,
         limit: int = 200,
         cursor: str | None = None,
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Parked sessions by id keyset, optionally one reason and one engine."""
-        if reason is not None and reason not in ("idle", "everyday"):
-            raise ValueError("reason must be 'idle' or 'everyday'")
+        """Stopped rows by activity and id, including explicitly unknown activity."""
         if engine is not None and engine not in _ENGINES:
             raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
         limit = _limit(limit)
         if limit > 500:
             raise ValueError("limit must be at most 500")
-        after_id = self._text_cursor("parked_sessions", cursor)
-        where = ["parked_reason IS NOT NULL"]
+        after = _uncursor("stopped_sessions", cursor)
+        where = ["live_state = 'stopped'"]
         args: list[Any] = []
-        if reason is not None:
-            where.append("parked_reason = ?")
-            args.append(reason)
+        if inactive_before is not None:
+            where.append("last_activity_at <= ?")
+            args.append(_finite_number(inactive_before, "inactive_before"))
         if engine is not None:
             where.append("engine = ?")
             args.append(engine)
-        if after_id is not None:
-            where.append("id > ?")
-            args.append(after_id)
-        sql = f"SELECT * FROM sessions WHERE {' AND '.join(where)} ORDER BY id ASC LIMIT ?"
+        if after is not None:
+            if not isinstance(after, list) or len(after) != 2 or not isinstance(after[1], str):
+                raise ValueError("invalid cursor for this question")
+            if after[0] is None:
+                where.append("(last_activity_at IS NOT NULL OR (last_activity_at IS NULL AND id > ?))")
+                args.append(after[1])
+            else:
+                where.append("(last_activity_at > ? OR (last_activity_at = ? AND id > ?))")
+                args.extend([after[0], after[0], after[1]])
+        sql = (
+            "SELECT * FROM sessions INDEXED BY idx_sessions_stopped_activity "
+            f"WHERE {' AND '.join(where)} ORDER BY last_activity_at ASC, id ASC LIMIT ?"
+        )
         args.append(limit + 1)
         live_enabled = bool(live and tx is None)
 
@@ -2522,9 +2453,11 @@ class Room:
                 item = self._project_session_view(
                     row, reader=reader, live_enabled=live_enabled, include_opencode_messages=False,
                 )
-                item["stop_owed"] = state_sessions.park_stop_owed(row)
                 items.append(item)
-            next_cursor = _cursor("parked_sessions", page[-1]["id"]) if (more and page) else None
+            next_cursor = (
+                _cursor("stopped_sessions", [page[-1]["last_activity_at"], page[-1]["id"]])
+                if (more and page) else None
+            )
             return self._answer(items=items, more=more, cursor=next_cursor)
 
         if tx is not None:
@@ -2533,25 +2466,99 @@ class Room:
             return run(snap)
 
     # @beacon[
-    #   id=engine-room@Room.session_is_closed,
+    #   id=engine-room@Room.stopped_undrained_sessions,
     #   slice_labels=opc-room-api,opc-data-map,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Public close semantics for a stored or projected session row: delegates to the one Core helper sessions.row_is_closed (flag set or everyday-parked; idle is open). Claims and other callers needing close semantics use it instead of re-deriving the predicate.,
+    #   comment=The bounded lifecycle reconciliation population of act-stopped undrained Claude or Neon rows, read through idx_sessions_stopped_undrained. A witnessed gone mark does not enter this cohort.,
     # ]
-    @classmethod
-    def session_is_closed(cls, row: Mapping[str, Any]) -> bool:
-        """True iff the row is closed under Core close semantics (flag set or everyday-parked)."""
-        return state_sessions.row_is_closed(row)
+    @_query
+    def stopped_undrained_sessions(self, engine: str, *, tx: Any = None) -> dict[str, Any]:
+        """Read the stop acts whose generations have not yet drained."""
+        if engine not in ("claude", "antigravity"):
+            raise ValueError("engine must be claude or antigravity")
+        rows = self._sql_read(
+            "SELECT * FROM sessions INDEXED BY idx_sessions_stopped_undrained "
+            "WHERE live_state = 'stopped' AND engine IN ('claude', 'antigravity') "
+            "AND stop_act_generation IS generation AND (drained_generation IS NULL OR drained_generation < generation) "
+            "AND engine = ? ORDER BY id", (engine,), tx=tx,
+        )
+        return self._answer(items=[_project_session_core(row) for row in rows], more=False, cursor=None)
 
     # @beacon[
-    #   id=engine-room@Room.idle_park_reader,
+    #   id=engine-room@Room.stood_down,
     #   slice_labels=opc-room-api,opc-session-lifecycle,opc-claude-host-sessions,opc-neon-host,
     #   kind=ast,
-    #   comment=The bound idle reader oc_park passes into sessions.park(reason='idle') so Core never imports Room: turn() reuses _read_claude_turn (pid/procStart-verified status file) and Room._neon_turn(reader=tx) on the transaction, warm_retained() reads warm_bases, stood_down() reads the standing stand-down for the holder's seat_number. Core admits only the exact idle answers.,
+    #   comment=Read the existing standing-seat stand-down fact for this holder's exact seat_number. Seat-addressed mail holds on this fact; direct mail still wakes the session, and a later tenure is not stood down.,
     # ]
-    def idle_park_reader(self) -> "IdleParkReader":
-        """Return the bound in-transaction idle reader for sessions.park(reason='idle')."""
-        return IdleParkReader(self)
+    def stood_down(self, row: Mapping[str, Any], tx: Any = None) -> bool:
+        """True exactly for the holder's recorded stood-down standing tenure."""
+        seat = row["seat"]
+        if row["holds_seat"] != 1 or seat not in self._F8_STANDING_SEATS:
+            return False
+        ans = self.standing_stand_down(seat, tx=tx)
+        if not ans.get("ok"):
+            if ans.get("code") == "not_found":
+                return False
+            raise StoreError(f"standing_stand_down read failed: {ans.get('message')}")
+        return int(ans["data"]["seat_number"]) == row["seat_number"]
+
+    # @beacon[
+    #   id=engine-room@Room.wake_candidates,
+    #   slice_labels=opc-room-api,opc-session-lifecycle,opc-mail,
+    #   kind=ast,
+    #   comment=Mail- and owed-work-bounded Claude/Neon wake population. Exclude warm and away controls, purged sessions and stood-down seat mail, but keep direct mail; return stopped rows or I-9 gone processes without scanning session history.,
+    # ]
+    @_query
+    def wake_candidates(self, engines: Sequence[str] = ("claude", "antigravity"), *, tx: Any = None) -> dict[str, Any]:
+        """Read wake candidates from live work, never from all session history."""
+        if not engines or any(engine not in ("claude", "antigravity") for engine in engines):
+            raise ValueError("engines must contain only claude and antigravity")
+
+        def run(reader: Any) -> dict[str, Any]:
+            candidates: dict[str, Any] = {}
+            for message in self._sql_read(
+                "SELECT id, \"to\" FROM messages INDEXED BY idx_messages_state "
+                "WHERE state = 'waiting' AND kind != 'away' "
+                "AND (sender IS NULL OR sender != 'job:oc-base-warm')", tx=reader,
+            ):
+                rows = self._sql_read("SELECT * FROM sessions WHERE id = ?", (message["to"],), tx=reader)
+                if not rows:
+                    rows = self._sql_read(
+                        "SELECT * FROM sessions WHERE seat = ? AND holds_seat = 1", (message["to"],), tx=reader,
+                    )
+                    if rows and self.stood_down(rows[0], tx=reader):
+                        continue
+                if rows:
+                    candidates[rows[0]["id"]] = rows[0]
+            for row in self._sql_read(
+                "SELECT DISTINCT s.* FROM messages AS m INDEXED BY idx_messages_owes_work "
+                "JOIN sessions AS s ON s.id = m.passed_to "
+                "WHERE m.state = 'passed' AND (m.sender IS NULL OR m.sender != 'job:oc-base-warm') "
+                "AND m.passed_seq > s.covered_seq", tx=reader,
+            ):
+                candidates[row["id"]] = row
+            items = []
+            for sid, row in sorted(candidates.items()):
+                if row["engine"] not in engines:
+                    continue
+                purge = self._sql_read("SELECT state FROM purges WHERE target = ?", (sid,), tx=reader)
+                if purge and purge[0]["state"] == "purged":
+                    continue
+                process = read_process(row["pid"], row["pid_start"], row["boot_id"])
+                if row["live_state"] == "stopped" or process == "gone":
+                    item = _project_session_core(row)
+                    item.update(process=process, purge_state=purge[0]["state"] if purge else None)
+                    items.append(item)
+            return self._answer(items=items, more=False, cursor=None)
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    def _purge_state(self, session: str, *, tx: Any = None) -> str | None:
+        rows = self._sql_read("SELECT state FROM purges WHERE target = ?", (session,), tx=tx)
+        return rows[0]["state"] if rows else None
 
     def _unclosed_sessions(
         self,
@@ -2644,54 +2651,41 @@ class Room:
     #   id=engine-room@Room.sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Program-bounded keyset-paged session reader (Unit 5 B7): requires canonical program [ap:CORE], filters by close_requested bool via idx_sessions_program_close_requested (True) or idx_sessions_program (False), caps limit 1..500, orders id ASC with immutable id cursor, and projects each row via _project_session_view incl. I-9 process.,
+    #   comment=Program-bounded session keyset page over idx_sessions_program_live_state, optionally filtered by running or stopped, ordered by immutable id with limit at most 500. Preserve each row's independent process projection and expose no retired close filter.,
     # ]
     @_query
     def sessions(
         self,
         *,
         program: str,
-        close_requested: bool = True,
+        live_state: str | None = None,
         limit: int = 200,
         cursor: str | None = None,
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Program-bounded keyset-paged sessions filtered by close_requested (Unit 5 B7)."""
+        """Program-bounded keyset page, optionally filtered by recorded live state."""
         pid = _ap_handle(program)
-        if not isinstance(close_requested, bool):
-            raise ValueError("close_requested must be a bool")
+        if live_state is not None and live_state not in ("running", "stopped"):
+            raise ValueError("live_state must be running or stopped")
         limit = _limit(limit)
         if limit > 500:
             raise ValueError("limit must be at most 500")
         after_id = self._text_cursor("sessions", cursor)
 
-        if close_requested:
-            if after_id is None:
-                sql = (
-                    "SELECT * FROM sessions INDEXED BY idx_sessions_program_close_requested "
-                    "WHERE program = ? AND close_requested_at IS NOT NULL ORDER BY id ASC LIMIT ?"
-                )
-                args: list[Any] = [pid, limit + 1]
-            else:
-                sql = (
-                    "SELECT * FROM sessions INDEXED BY idx_sessions_program_close_requested "
-                    "WHERE program = ? AND close_requested_at IS NOT NULL AND id > ? ORDER BY id ASC LIMIT ?"
-                )
-                args = [pid, after_id, limit + 1]
-        else:
-            if after_id is None:
-                sql = (
-                    "SELECT * FROM sessions INDEXED BY idx_sessions_program "
-                    "WHERE program = ? AND close_requested_at IS NULL ORDER BY id ASC LIMIT ?"
-                )
-                args = [pid, limit + 1]
-            else:
-                sql = (
-                    "SELECT * FROM sessions INDEXED BY idx_sessions_program "
-                    "WHERE program = ? AND close_requested_at IS NULL AND id > ? ORDER BY id ASC LIMIT ?"
-                )
-                args = [pid, after_id, limit + 1]
+        where = ["program = ?"]
+        args: list[Any] = [pid]
+        if live_state is not None:
+            where.append("live_state = ?")
+            args.append(live_state)
+        if after_id is not None:
+            where.append("id > ?")
+            args.append(after_id)
+        sql = (
+            "SELECT * FROM sessions INDEXED BY idx_sessions_program_live_state "
+            f"WHERE {' AND '.join(where)} ORDER BY id ASC LIMIT ?"
+        )
+        args.append(limit + 1)
 
         live_enabled = bool(live and tx is None)
 
@@ -2823,19 +2817,25 @@ class Room:
     #   id=engine-room@Room.session_by_label,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Exact lookup of a logically open labeled session (active or idle-parked; everyday frees the label) through UNIQUE partial index idx_sessions_open_label, returning 55 non-secret session columns or not_found.,
+    #   comment=Resolve a label to its unique running row first, otherwise the newest stopped row carrying that label, otherwise not_found. A stopped target is resumable; the running-label index owns live uniqueness.,
     # ]
     @_query
     def session_by_label(self, label: str, *, tx: Any = None) -> dict[str, Any]:
         """Exact lookup of an open session by its unique label via idx_sessions_open_label."""
         target = _non_empty_str(label, "label")
         rows = self._sql_read(
-            f"SELECT * FROM sessions WHERE {LOGICAL_OPEN_PREDICATE} AND label = ?",
+            f"SELECT * FROM sessions WHERE {RUNNING_PREDICATE} AND label = ?",
             (target,),
             tx=tx,
         )
         if not rows:
-            return self._answer(error=("not_found", f"no open session with label {target!r}"))
+            rows = self._sql_read(
+                "SELECT * FROM sessions INDEXED BY idx_sessions_stopped_activity "
+                "WHERE live_state = 'stopped' AND label = ? ORDER BY started_at DESC, id DESC LIMIT 1",
+                (target,), tx=tx,
+            )
+        if not rows:
+            return self._answer(error=("not_found", f"no session with label {target!r}"))
         return self._answer(data=_project_session_core(rows[0]))
 
     # @beacon[
@@ -2897,7 +2897,7 @@ class Room:
     #   id=engine-room@Room.sessions_overlapping,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Bounded time-window overlap reader (O27 #3, §3.14.6) executing a disjoint UNION ALL over the un-narrowed idx_sessions_open_started_at and idx_sessions_close_requested_at: deliberately every un-flag-closed row (active, idle- and everyday-parked) plus flag-closed rows, not either open predicate; optional engine/role/program filters, (started_at ASC, id ASC) ordering, limit<=500, composite keyset paging, zero table scan.,
+    #   comment=Activity-window reader preserves the existing signature and started_at/id paging. Its disjoint indexed arms select running rows started by the window end, and stopped rows whose last activity reaches the window start. No synthetic lifetime timestamp or retired close predicate is used.,
     # ]
     @_query
     def sessions_overlapping(
@@ -2960,17 +2960,17 @@ class Room:
             return " AND ".join(clauses), args
 
         open_where, open_args = _arm_filters(
-            ["close_requested_at IS NULL", "started_at <= ?"],
+            ["live_state = 'running'", "started_at <= ?"],
             [end_ts],
         )
         closed_where, closed_args = _arm_filters(
-            ["close_requested_at IS NOT NULL", "close_requested_at >= ?", "started_at <= ?"],
+            ["live_state = 'stopped'", "last_activity_at >= ?", "started_at <= ?"],
             [start_ts, end_ts],
         )
         sql = (
             f"SELECT * FROM sessions INDEXED BY idx_sessions_open_started_at WHERE {open_where} "
             f"UNION ALL "
-            f"SELECT * FROM sessions INDEXED BY idx_sessions_close_requested_at WHERE {closed_where} "
+            f"SELECT * FROM sessions INDEXED BY idx_sessions_stopped_activity WHERE {closed_where} "
             f"ORDER BY started_at ASC, id ASC LIMIT ?"
         )
         rows = self._sql_read(sql, (*open_args, *closed_args, limit + 1), tx=tx)
@@ -3260,7 +3260,7 @@ class Room:
                 scheduled_period_s = schedule.get(canonical_target)
 
             advisories: list[str] = []
-            if holder_state is not None and holder_state.get("close_requested_at") is None:
+            if holder_state is not None and holder_state.get("purge_state") != "purged":
                 if holder_state.get("engine") == "antigravity" and holder_state.get("generation") is not None:
                     latest_reply: sqlite3.Row | None = None
                     for st in ("passed", "not known"):
@@ -3307,7 +3307,7 @@ class Room:
     #   id=engine-room@Room.ask_obligation,
     #   slice_labels=opc-room-api,opc-mail,opc-data-questions,
     #   kind=ast,
-    #   comment=Explicit Priority 1-7 ask obligation reader separating mail_state, covered, custodian, sender_disposition (delivery='steer'), answer chain (_resolve_answer_chain), and qualifying recorded desk_rulings; Priority 5 recorded_sender_closed wins over Priority 6 answer_returned while keeping returned answer evidence separately visible, never reading messages.replied_at as answeredness.,
+    #   comment=Keep the seven ask-obligation priorities and their independent mail, coverage, custody and answer evidence. A qualifying recorded deleted-sender ruling supplies recorded_sender_deleted ahead of returned-answer evidence; native prompt replies are not semantic answers.,
     # ]
     @_query
     def ask_obligation(self, message_id: int | str, *, tx: Any = None) -> dict[str, Any]:
@@ -3413,7 +3413,7 @@ class Room:
             elif has_active_answer and latest_answer["state"] == "not known":
                 obligation_state = "answer_not_known"
             elif (not has_active_answer) and recorded_ruling_id is not None:
-                obligation_state = "recorded_sender_closed"
+                obligation_state = "recorded_sender_deleted"
             elif latest_answer is not None and recorded_ruling_id is None:
                 obligation_state = "answer_returned"
             else:
@@ -3999,7 +3999,7 @@ class Room:
     #   id=engine-room@Room.trim_facts,
     #   slice_labels=opc-room-api,opc-data-map,opc-trim,
     #   kind=ast,
-    #   comment=Bounded purge/trim fact bundle for one session: host, close, seat, process and program-scope facts; indexed active Mail excluding internal away rows; rings, owed work, marks and F2 purge/capture rows. Missing source tables remain unknown_coverage.,
+    #   comment=Bounded purge and trim facts for one session include live_state and last_activity_at, seat, process, program scope and indexed active Mail excluding away controls. Preserve rings, owed work, marks, purge and capture facts; missing source tables remain explicit unknown coverage.,
     # ]
     @_query
     def trim_facts(self, session_id: str, *, tx: Any = None) -> dict[str, Any]:
@@ -4108,7 +4108,8 @@ class Room:
                     "holds_seat": holds_seat,
                     "covered_seq": row["covered_seq"],
                     "stop_kind": row["stop_kind"],
-                    "close_requested_at": row["close_requested_at"],
+                    "live_state": row["live_state"],
+                    "last_activity_at": row["last_activity_at"],
                     "engine": row["engine"],
                     "engine_session_id": row["engine_session_id"],
                     "transcript_path": row["transcript_path"],
@@ -7175,7 +7176,7 @@ class Room:
             return self._answer(items=[])
         marks = ", ".join("?" for _ in counted)
         sql = (
-            f"SELECT * FROM sessions WHERE {LOGICAL_OPEN_PREDICATE} AND parked_reason IS NULL "
+            f"SELECT * FROM sessions WHERE {RUNNING_PREDICATE} "
             f"AND engine = ? AND role IN ({marks})"
         )
 
@@ -7204,7 +7205,7 @@ class Room:
             forks: list[dict[str, Any]] = []
             for eng in _ENGINES:
                 rows = self._sql_read(
-                    f"SELECT * FROM sessions WHERE {LOGICAL_OPEN_PREDICATE} "
+                    f"SELECT * FROM sessions WHERE {RUNNING_PREDICATE} "
                     "AND engine = ? AND role = 'manager_fork'",
                     (eng,),
                     tx=reader,
@@ -7216,7 +7217,7 @@ class Room:
                     parent_id = row["parent"]
                     if parent_id is not None:
                         prows = self._sql_read(
-                            "SELECT id, seat, holds_seat, close_requested_at FROM sessions WHERE id = ?",
+                            "SELECT id, seat, holds_seat, live_state FROM sessions WHERE id = ?",
                             (parent_id,),
                             tx=reader,
                         )
@@ -7224,15 +7225,15 @@ class Room:
                             pr = prows[0]
                             item["parent_seat"] = pr["seat"]
                             item["parent_holds_seat"] = bool(pr["holds_seat"])
-                            item["parent_close_requested_at"] = pr["close_requested_at"]
+                            item["parent_live_state"] = pr["live_state"]
                         else:
                             item["parent_seat"] = None
                             item["parent_holds_seat"] = False
-                            item["parent_close_requested_at"] = None
+                            item["parent_live_state"] = None
                     else:
                         item["parent_seat"] = None
                         item["parent_holds_seat"] = False
-                        item["parent_close_requested_at"] = None
+                        item["parent_live_state"] = None
                     forks.append(item)
             forks.sort(key=lambda r: r["id"])
             return self._answer(items=forks)

@@ -4,7 +4,6 @@ from __future__ import annotations
 from .fillers import (
     build_f2_fillers,
     on_purge_fence,
-    on_session_close,
     reconcile_purge_uses_for_boot,
 )
 from .schema import PURGE_SCHEMA, SCHEMA_NAME, ensure
@@ -14,7 +13,6 @@ __all__ = (
     "PURGE_SCHEMA",
     "ensure",
     "build_f2_fillers",
-    "on_session_close",
     "on_purge_fence",
     "reconcile_purge_uses_for_boot",
 )

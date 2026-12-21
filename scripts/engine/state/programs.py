@@ -509,7 +509,7 @@ def _seal_attested(
         if _operations_kept():
             require_executable_filler("F8", "X7", registry=loaded_exts)
 
-    check_tx_modules(tx, loaded_exts, ("X6", "X7"))
+    check_tx_modules(tx, loaded_exts, ("X7", "X22"))
 
     row = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (prog_id,)).fetchone()
     if row is None:
@@ -591,7 +591,7 @@ def _seal_attested(
         )
 
     sess_rows = tx.execute(
-        "SELECT id, generation, close_requested_at FROM sessions WHERE program = ? ORDER BY id",
+        "SELECT id, generation, live_state FROM sessions WHERE program = ? ORDER BY id",
         (prog_id,),
     ).fetchall()
     for sr in sess_rows:
@@ -610,10 +610,14 @@ def _seal_attested(
             )
 
     app_door = door if actor.startswith("app:") else None
+    # F5 records seal as the cause before X22 can retire a running base's ring.
+    for piece, hook in loaded_exts.hooks_for("X7"):
+        if piece == "F5":
+            hook(tx, program=prog_id, caller=actor, door=app_door, now=ts)
     closed_pairs: list[tuple[str, int | None]] = []
     for sr in sess_rows:
-        if sr["close_requested_at"] is None:
-            close_res = sessions._close_session_attested(
+        if sr["live_state"] == "running":
+            close_res = sessions._mark_stopped_attested(
                 tx,
                 session=sr["id"],
                 actor=actor,
@@ -624,8 +628,9 @@ def _seal_attested(
             if close_res["changed"]:
                 closed_pairs.append((sr["id"], sr["generation"]))
 
-    for _piece, hook in loaded_exts.hooks_for("X7"):
-        hook(tx, program=prog_id, caller=actor, door=app_door, now=ts)
+    for piece, hook in loaded_exts.hooks_for("X7"):
+        if piece != "F5":
+            hook(tx, program=prog_id, caller=actor, door=app_door, now=ts)
 
     return {
         "id": prog_id,
@@ -641,7 +646,7 @@ def _seal_attested(
 #   id=engine.state.programs@seal,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Seals a program in one transaction returning locked SealAnswer ({id, sealed, already_sealed, returned, closed, tenures_ended}): attests caller once, verifies generalized X6/X7 tx.modules (CH-W) and Rule 7 F8 X7 when operations kept, ends tenures with sealed carries and O(1) gone: returns, returns waiting messages, closes open sessions via X6, and runs bound X7.,
+#   comment=Seal in one transaction with existing authority, tenure and waiting-mail returns. The X7/X22 composition includes F5's sealed-member head retirement before member act stops, so running base rings retain the true sealed reason. Preserve other X7 owners and engine-stop pairs; no X6 close routing or retention bypass remains.,
 # ]
 def seal(
     tx: Any,
