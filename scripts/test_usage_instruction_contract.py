@@ -19,7 +19,10 @@ def test_usage_documentation_names_the_shared_claude_memo():
     assert "zero flocks" not in module_doc
     for name in ("claude_usage", "account_usage", "claude_accounts_usage"):
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
-        assert "60 s memo" in ast.get_docstring(function)
+        if name == "claude_usage":
+            assert "typed access" in ast.get_docstring(function)
+        else:
+            assert "60 s memo" in ast.get_docstring(function)
         prefix = "\n".join(source.splitlines()[function.lineno - 8:function.lineno - 1])
         assert "60 s memo" in prefix
         assert "zero caches" not in prefix
@@ -39,9 +42,9 @@ def test_usage_help_names_the_shared_claude_read_boundary():
     assert "60 s memo" in epilog
     assert "zero local caches" not in epilog
     assert "--provider grok --renew" in epilog
-    assert "60 s memo" in ast.get_docstring(main)
+    assert "subscription owner's one quota reply" in ast.get_docstring(main)
     prefix = "\n".join(source.splitlines()[main.lineno - 8:main.lineno - 1])
-    assert "60 s memo" in prefix
+    assert "oc_subscriptions.readings" in prefix
     assert "zero caches" not in prefix
 
 

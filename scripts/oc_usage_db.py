@@ -108,7 +108,7 @@ def build(
     sampler=None,
     registry_path=None,
 ):
-    """Build through native owners, sample the full normalized snapshot, and settle without a billing backfill."""
+    """Build schema v8 through native owners, sample the full normalized snapshot, and settle without a billing backfill."""
     from usage_db_claude import ingest_claude
     from usage_db_horizon import run_daily
     from usage_db_lines import label_lines
