@@ -1,7 +1,7 @@
 """Single host-internal pidfd-verified generation stop actuator (U3-P7 / packet-u3i L217).
 
 Serves both admitted callers: ``reason='close'`` (I-8 permanent close) and ``reason='replace'``
-(internal admitted U2-P5 live-generation replacement). Writes neither ``close_requested_at``,
+(internal admitted U2-P5 live-generation replacement). Writes neither lifecycle state,
 ``host.sqlite3``, nor ``drained_generation``; never stores ``close_stuck``; never uses bare
 ``os.kill`` or sleep polling.
 """

@@ -2138,7 +2138,7 @@ class Runtime:
 
         # Overlapping steps (15-s15:71): if our start lost the unique-key race, attach nothing and close own session.
         if not dispatched.get("deduped") and started_sid != m1_target:
-            oc_seat.close_session(started_sid, store=store, room=room, host=self.host, env=self.env)
+            oc_seat.stop_session(started_sid, store=store, room=room, host=self.host, env=self.env)
             return {
                 "session": m1_target,
                 "m1_message_id": m1_id,
@@ -2228,7 +2228,9 @@ class Runtime:
         if not (isinstance(ans, dict) and ans.get("ok") is True and isinstance(ans.get("data"), dict)):
             return False
         data = ans["data"]
-        return data.get("close_requested_at") is None and data.get("process") != "gone"
+        return data.get("purge_state") != "purged" and (
+            data.get("ended_by_act") or data.get("process") != "gone"
+        )
 
     # @beacon[
     #   id=oc-relay@Runtime.send_stage_back,
@@ -2290,11 +2292,11 @@ class Runtime:
         return canonical_mid
 
     def close_stage_session(self, sid: str, *, run: RelayRun | None = None) -> dict[str, Any]:
-        """Close one stage session through Core I-8 (`oc_seat.close_session`)."""
+        """Stop one stage session through the one stop door."""
         import oc_seat
 
         store, room = self._store_and_room(run)
-        return oc_seat.close_session(sid, store=store, room=room, host=self.host, env=self.env)
+        return oc_seat.stop_session(sid, store=store, room=room, host=self.host, env=self.env)
 
     def run_claim(self, item: dict, git: Evidence, worktree: str, *, own_outputs=False, on_run=None) -> Evidence:
         if git.status != "available" or not git.value.get("head"):
@@ -4950,7 +4952,7 @@ def status(args, *, store: Store | None = None) -> int:
                     session_info = {
                         "id": sid,
                         "process": sdata.get("process"),
-                        "close_requested_at": sdata.get("close_requested_at"),
+                        "live_state": sdata.get("live_state"),
                     }
             target_mid = leg.get("back_message_id") or leg.get("m1_message_id")
             msg_state = None
@@ -5026,7 +5028,7 @@ def seats(args, *, runtime: Runtime | None = None, store: Store | None = None) -
 #   id=oc-relay@cancel,
 #   slice_labels=opc-relay-series,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Records series cancellation and closes every active stage session (leg, piece check, audit) through Core I-8 via oc_seat.close_session.,
+#   comment=Record series cancellation and stop every active stage session through oc_seat.stop_session, preserving the recorded stage set and the one engine-stop door.,
 # ]
 def cancel(args, *, runtime: Runtime | None = None, store: Store | None = None,
            env: Mapping[str, Any] | None = None) -> int:

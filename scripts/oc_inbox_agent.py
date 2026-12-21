@@ -190,7 +190,7 @@ def status(store: Store, *, live: bool = True) -> tuple[int, dict[str, Any]]:
                 "seat_number": None,
                 "engine": None,
                 "process": None,
-                "close_requested_at": None,
+                "live_state": None,
                 "deadline": "not recorded",
             },
         )
@@ -208,10 +208,12 @@ def status(store: Store, *, live: bool = True) -> tuple[int, dict[str, Any]]:
             str(dl_res.get("message", f"Room.deadline({holder}) failed")),
         )
 
-    close_requested_at = sess.get("close_requested_at")
+    live_state = sess.get("live_state")
     process = sess.get("process")
-    if close_requested_at is not None or process == "gone":
+    if sess.get("purge_state") == "purged" or (process == "gone" and not sess.get("ended_by_act")):
         rc = EXIT_ATTENTION
+    elif live_state == "stopped":
+        rc = EXIT_OK
     elif process == "alive":
         rc = EXIT_OK
     elif process == "not known":
@@ -228,7 +230,7 @@ def status(store: Store, *, live: bool = True) -> tuple[int, dict[str, Any]]:
             "seat_number": seat_data.get("seat_number"),
             "engine": sess.get("engine"),
             "process": process,
-            "close_requested_at": close_requested_at,
+            "live_state": live_state,
             "deadline": deadline_info,
         },
     )
@@ -611,8 +613,8 @@ def main(
                 print(f"{INBOX_SEAT} · no_holder")
             else:
                 close_part = (
-                    f" · close_requested_at {data['close_requested_at']}"
-                    if data["close_requested_at"] is not None
+                    f" · live_state {data['live_state']}"
+                    if data["live_state"] is not None
                     else ""
                 )
                 print(

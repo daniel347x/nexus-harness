@@ -854,8 +854,8 @@ def _report_turn_failure(room: Room, a: dict, *, env=None) -> dict:
         return sess_ans
 
     sess_data = sess_ans["data"]
-    if sess_data.get("close_requested_at") is not None:
-        return room._answer(data={"emitted": False, "skipped": "close_requested", "notices": []})
+    if sess_data.get("purge_state") == "purged" or sess_data.get("ended_by_act"):
+        return room._answer(data={"emitted": False, "skipped": "session_stopped", "notices": []})
     if sess_data.get("engine") != "opencode":
         raise StateRefused(
             "invalid_argument",
@@ -965,8 +965,8 @@ def _room_close(room: Room, a: dict, *, env=None, host=None) -> dict:
     import oc_seat
 
     try:
-        # oc.sh room close is an everyday-close door: park everyday, or the Defect-3 retry on a flagged row.
-        res = oc_seat.park_session(
+        # The CLI close spelling uses the one idempotent stop door.
+        res = oc_seat.stop_session(
             a["target"],
             store=room.store,
             room=room,
@@ -2454,7 +2454,7 @@ def _render_tree_lines(nodes: list[dict], depth: int = 0) -> list[str]:
     indent = "  " * (depth + 1)
     for node in nodes:
         row = node.get("session") or {}
-        proc = "closed" if row.get("close_requested_at") is not None else (row.get("process") or "not known")
+        proc = row.get("live_state") or row.get("process") or "not known"
         out.append(
             f"{indent}{row.get('id') or '?'} · {row.get('role') or '?'} · {row.get('engine') or '?'} · {proc}"
         )
@@ -2620,7 +2620,7 @@ def present(answer: dict, verb: str) -> str:
                 f"model {data['model']}" if data.get("model") is not None else "",
                 f"generation {data['generation']}" if data.get("generation") is not None else "",
                 f"login {data['login']}" if data.get("login") is not None else "",
-                f"close_requested_at {data['close_requested_at']}" if data.get("close_requested_at") is not None else "",
+                f"live_state {data['live_state']}" if data.get("live_state") else "",
             )
             if part
         )
@@ -2664,7 +2664,7 @@ def present(answer: dict, verb: str) -> str:
                 lines.append(f"last_turn_outcome not known{why}")
     elif verb == "sessions" and answer.get("items") is not None:
         for row in answer["items"]:
-            proc = "closed" if row.get("close_requested_at") is not None else (row.get("process") or "not known")
+            proc = row.get("live_state") or row.get("process") or "not known"
             lines.append(
                 f"session:{row.get('id') or '?'} · {row.get('role') or '?'} · {row.get('engine') or '?'}"
                 f" · {proc} · parent {row.get('parent') or 'none'} · as of {at}"
@@ -2993,7 +2993,7 @@ def _format_cutover(answer: dict) -> str:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads (including read-only primary-key purge <target> lookup via Room.purge returning exit 4 on not_found and exit 5 on unknown_coverage) and Store.open(create=False) for I-3 attested writes including session-meta set (delegated to engine.state.sessions.declare_socket), program-meta set, report-turn-failure (delegated to engine.state.sessions.report_native_turn_failure), mail resolve, seal (delegated to oc_seal.seal), close (delegated to oc_seat.close_session), and pause/unpause (delegated to oc_pause.act); isolates relay roots, session, and cutover --apply; maps StateRefused, SealRefusal, SeatError, and Mail/Relay errors to typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing/not_found(entity), 5 conflict/unknown_coverage/not_known, 75 stale_build).,
+#   comment=Room CLI keeps strict read-only queries, including Room.purge, and I-3 attested writes through their owners. Close delegates to oc_seat.stop_session; metadata, native-failure reporting, Mail resolution, seal and pause retain their typed error and ownership boundaries.,
 # ]
 def main(argv=None, *, env=None, wf_factory=None) -> int:
     """Dispatch once through Room or an existing writable Store, using current domain errors and typed JSON/text."""

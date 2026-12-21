@@ -183,7 +183,7 @@ def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
         if seat_data["status"] == "no_holder":
             expect_holder = None
         elif seat_data["status"] == "held":
-            if seat_data.get("close_requested_at") is None:
+            if seat_data.get("purge_state") != "purged":
                 raise PrimaryAlreadySeatedError(
                     f"primary_already_seated: {PRIMARY_SEAT} is already held by {seat_data['holder']}"
                 )

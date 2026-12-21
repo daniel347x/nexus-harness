@@ -2,8 +2,8 @@
 
 Public CLI `resume-frontend` and direct un-admitted `fork`/`resume`/`load` entry points are deleted.
 - `_host_resume_frontend` is an internal helper called strictly by Unit 2's admitted U2-P5 act.
-- `info`, `context_of`, and `sessions_on_socket` read strictly from `Room.session` / `Room.open_sessions`.
-- `close` executes I-8 `sessions.request_close` plus host `antigravity` `operation='close'`.
+- `info`, `context_of`, and `sessions_on_socket` read through Room session and running-session reads.
+- `close` delegates to the one act-stop door and the witnessed Neon engine stop.
 """
 from __future__ import annotations
 
@@ -256,8 +256,8 @@ def info(execution_id: str, *, room: Any = None, out: Callable[[str], Any] = pri
     model = data.get("model") or data.get("requested_model")
     if model:
         bits.append(f"model={model}")
-    if data.get("close_requested_at") is not None:
-        bits.append("close_requested")
+    if data.get("live_state"):
+        bits.append(data["live_state"])
     if data.get("stop_kind"):
         bits.append(f"stop={data['stop_kind']}")
     out(f"{eid} · " + " · ".join(bits))
@@ -269,7 +269,7 @@ def info(execution_id: str, *, room: Any = None, out: Callable[[str], Any] = pri
 #   id=oc-agy@close,
 #   slice_labels=opc-neon-host,opc-claude-seats,
 #   kind=ast,
-#   comment=Everyday-close door for one Antigravity session (spec [ap:8A9S5O] rev 14): delegates under I-3 to the one everyday-close module oc_seat.park_session (park everyday committed first in park_write_modules(), wait_for_no_passing, the owed host antigravity close validated as already_absent/orphans_ended; a flagged row is the Defect-3 close_session stop retry; process not known refuses with nothing retried). Never calls request_close itself.,
+#   comment=Stop one Neon session under I-3 through oc_seat.stop_session; the Core act commits before the one witnessed engine stop, and unsettled receipts remain Desk-owned.,
 # ]
 def close(
     execution_id: str,
@@ -279,7 +279,7 @@ def close(
     by: str | None = None,
     env: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Everyday-close `execution_id` through oc_seat.park_session and stop its witnessed Neon frontend."""
+    """Stop `execution_id` through the one stop door."""
     import oc_seat
 
     eid = exact_id(execution_id)
@@ -287,7 +287,7 @@ def close(
         raise SeatError(f"invalid Antigravity execution id: {execution_id!r}", EXIT_ERROR, code="invalid_handle")
     conn = host if host is not None else connect(wait=True)
     try:
-        res = oc_seat.park_session(eid, store=store, host=conn, env=env, by=by)
+        res = oc_seat.stop_session(eid, store=store, host=conn, env=env, by=by)
     except oc_seat.EngineStopFailed as exc:
         raise SeatError(
             f"Antigravity host close did not stop {eid}: {exc.code}: {exc}", EXIT_ERROR, code=exc.code, pids=exc.pids,
@@ -297,15 +297,15 @@ def close(
 
 
 def sessions_on_socket(socket: str, *, room: Any = None) -> list[dict[str, Any]]:
-    """Return open Antigravity sessions on `socket` strictly from Room.open_sessions."""
+    """Return running Neon sessions on a socket through Room."""
     active_room, owned_store = _open_room(room)
     try:
-        ans = active_room.open_sessions(engine="antigravity", socket=socket)
+        ans = active_room.running_sessions(engine="antigravity", socket=socket)
     finally:
         if owned_store is not None:
             owned_store.close()
     if not isinstance(ans, dict) or not ans.get("ok"):
         code = ans.get("code") if isinstance(ans, dict) else "room_error"
-        msg = ans.get("message") if isinstance(ans, dict) else "Room.open_sessions failed"
-        raise SeatError(f"Room.open_sessions failed: {code}: {msg}", EXIT_ERROR, code=str(code or "room_error"))
+        msg = ans.get("message") if isinstance(ans, dict) else "Room.running_sessions failed"
+        raise SeatError(f"Room.running_sessions failed: {code}: {msg}", EXIT_ERROR, code=str(code or "room_error"))
     return list(ans.get("items") or [])

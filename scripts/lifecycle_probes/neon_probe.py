@@ -87,7 +87,7 @@ RECORD_KEYS = (
     "setup_complete", "durability", "choices", "own_turn", "tasks", "fully_idle",
     "wake_pending", "active_response", "pending_inputs", "native_retry_active",
     "protocol_unknown_reason", "terminal_error", "last_input_uuid", "last_input_at",
-    "created_at", "exited_at", "exit_code", "exit_code_unknown", "close_requested_at",
+    "created_at", "exited_at", "exit_code", "exit_code_unknown", "live_state",
     "close_timed_out", "run_dir", "last_hook_reference", "acp_offsets",
     "binary_version", "mcp_preload", "start_failure",
     "context_binding_hash",

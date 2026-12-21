@@ -19,7 +19,7 @@ Exact 6-step act:
      Core I-8 and refuses, leaving outgoing seated.
   4. ONE `sessions.seat(case 1, handoff_close_outgoing=True, first_input=M1[key=f"handoff:{succ}"],
      protected_proof=...)` transaction running `x11_prove_protected_seating` CAS, carries, and
-     outgoing `close_requested_at`. A losing concurrent act or CAS failure closes its successor via
+     outgoing act-stop mark. A losing concurrent act or CAS failure stops its successor via
      I-8 and refuses.
   5. Desk D-648 point 2 delivery watch: `oc_seat.await_first_input_delivery` on successor's `M1`
      (read-only, zero timer/poll) and receipt output.
@@ -133,26 +133,13 @@ def _close_successor_on_failure(
     env: Mapping[str, Any] | None,
     host: Any = None,
 ) -> dict[str, Any]:
-    """Close an unseated/unconfirmed/losing successor via Core I-8 without spoofing any actor."""
-    closed_row = False
-    close_error: str | None = None
-    closed_generation: int | None = None
+    """Stop an unseated or losing successor through the same admitted stop door."""
+    import oc_seat
     try:
-        room = Room.over(store)
-        with store.write(engine_state.close_write_modules()) as tx:
-            state_sessions.request_close(tx, session=successor_id, by=caller_id, env=env)
-            closed_ans = room.session(successor_id, tx=tx, live=False)
-            if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
-                closed_generation = closed_ans["data"]["generation"]
-        closed_row = True
-        state_sessions.wait_for_no_passing(store, session=successor_id)
-    except (StateRefused, StoreError) as exc:
-        close_error = f"{getattr(exc, 'code', type(exc).__name__)}: {exc}"
-    try:
-        _stop_engine_process(successor_id, successor_engine, generation=closed_generation, host=host)
-    except Exception:  # noqa: BLE001 — best-effort engine stop after refusal
-        pass
-    return {"closed_row": closed_row, "close_error": close_error}
+        oc_seat.stop_session(successor_id, store=store, host=host, by=caller_id, env=env)
+    except (StateRefused, StoreError, oc_backend.SeatError, RuntimeError) as exc:
+        return {"closed_row": False, "close_error": f"{getattr(exc, 'code', type(exc).__name__)}: {exc}"}
+    return {"closed_row": True, "close_error": None}
 
 
 def _handoff_m1_body(program: str, seat_number: int, note_text: str | None) -> str:
@@ -230,7 +217,7 @@ def execute_handoff(
                 oc_backend.EXIT_ERROR,
                 code="no_authority",
             )
-        if seat_data.get("close_requested_at") is not None:
+        if seat_data.get("purge_state") == "purged":
             raise oc_backend.SeatError(
                 f"❌ close_requested: caller {caller_id!r} already has close requested",
                 oc_backend.EXIT_ERROR,
@@ -373,7 +360,7 @@ def execute_handoff(
             try:
                 if succ_engine == "opencode":
                     succ_row = oc_seat._require_room_session(target_room, succ_id, live=False)
-                    if succ_row.get("close_requested_at") is not None:
+                    if succ_row.get("purge_state") == "purged":
                         raise oc_backend.SeatError(
                             f"❌ close_requested: successor {succ_id} has close requested",
                             oc_backend.EXIT_ERROR,

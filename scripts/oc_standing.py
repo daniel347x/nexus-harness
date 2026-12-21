@@ -508,7 +508,7 @@ def holder(
                     "latest_seat_number": latest_num,
                     "engine": sdata.get("engine") or "not known",
                     "process": sdata.get("process") or "not known",
-                    "close_requested_at": sdata.get("close_requested_at"),
+                    "live_state": sdata.get("live_state"),
                     "generation": sdata.get("generation"),
                     "live_context": sdata.get("live_context"),
                     "last_turn_outcome": sdata.get("last_turn_outcome"),
@@ -526,7 +526,7 @@ def holder(
                     "latest_seat_number": latest_num,
                     "engine": None,
                     "process": "not known",
-                    "close_requested_at": None,
+                    "live_state": None,
                     "generation": None,
                     "live_context": None,
                     "last_turn_outcome": None,
@@ -548,8 +548,8 @@ def _format_holder_line(entry: Mapping[str, Any]) -> str:
         bits.append(f"held {num_str} by {entry['holder']}")
         bits.append(f"engine={entry.get('engine') or 'not known'}")
         bits.append(f"process={entry.get('process') or 'not known'}")
-        if entry.get("close_requested_at") is not None:
-            bits.append(f"close_requested={_iso_utc(entry['close_requested_at'])}")
+        if entry.get("live_state") is not None:
+            bits.append(f"live_state={entry['live_state']}")
         dl = entry.get("deadline")
         if isinstance(dl, Mapping):
             dl_state = dl.get("state", "not recorded")
@@ -652,7 +652,7 @@ def hand_over(
 
         eff_catalog = oc_seat.load_provider_catalog() if catalog is None else catalog
         ts = time.time() if now is None else float(now)
-        eff_close = close_session_fn or oc_seat.close_session
+        eff_close = close_session_fn or oc_seat.stop_session
         eff_stop_engine = stop_engine_fn or oc_seat._stop_session_engine
 
         if to is not None:
@@ -909,9 +909,17 @@ def hand_over(
 # ------------------------------------------------------------------ Verb 3: recover
 
 
+# @beacon[
+#   id=oc-standing@recover,
+#   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,
+#   kind=ast,
+#   comment=The standing replacement owner: preserve stand-down tenure, ordinary stopped holders and the crash path; the attested lifecycle act starts and seats its named stuck-holder replacement through Core's cutoff admission, then uses the stop door for the outgoing engine.,
+# ]
 def recover(
-    *,
     role: str | None = None,
+    *,
+    replace_holder: str | None = None,
+    actor: str | None = None,
     dry_run: bool = False,
     store: Store | None = None,
     room: Room | None = None,
@@ -925,10 +933,10 @@ def recover(
     start_session_fn: Callable[..., str] | None = None,
     close_session_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Sole standing-seat recovery owner (`job:oc-standing-recover`, Design §3.5 case 5 & §5.1 act 6)."""
+    """Recover a crashed holder, or replace the lifecycle loop's named stuck holder."""
     actor = _attest_job_actor(
-        expected_bare_unit="oc-standing-recover",
-        required_act="standing_recover",
+        expected_bare_unit="oc-lifecycle" if actor == "job:oc-lifecycle" else "oc-standing-recover",
+        required_act="seat_cutoff_replace" if actor == "job:oc-lifecycle" else "standing_recover",
         env=env,
     )
     roles = load_standing_roles(roles_path)
@@ -948,7 +956,7 @@ def recover(
     eff_catalog = oc_seat.load_provider_catalog() if catalog is None else catalog
     eff_choose = choose_seat_fn or oc_seat_posture.choose_seat
     eff_start = start_session_fn or oc_seat._start_engine_session
-    eff_close = close_session_fn or oc_seat.close_session
+    eff_close = close_session_fn or oc_seat.stop_session
 
     target_store, target_room, owned = _open_store_and_room(store, room)
     try:
@@ -978,7 +986,7 @@ def recover(
                 failed = True
                 continue
 
-            # F8 N-1: check seat_number-scoped stand-down BEFORE close_requested_at.
+            # The recorded standing-tenure stand-down still precedes replacement.
             if sd is not None:
                 outcomes.append({
                     "role": r,
@@ -1004,22 +1012,20 @@ def recover(
                     target_room.session(hid, live=live),
                     label=f"Room.session({hid})",
                 )["data"]
-                if sess.get("close_requested_at") is not None:
-                    reason = "close_requested"
+                if replace_holder is not None:
+                    reason = "seat_cutoff"
+                    expect_holder = replace_holder
+                    expect_holder_generation = sess.get("generation")
+                elif sess.get("purge_state") == "purged":
+                    reason = "session_deleted"
                     expect_holder = hid
                     expect_holder_generation = sess.get("generation")
-                elif Room.session_is_closed(sess):
-                    # An everyday park is a close for routing: the holder may be replaced, like the flag.
-                    reason = "parked_everyday"
-                    expect_holder = hid
-                    expect_holder_generation = sess.get("generation")
-                elif sess.get("parked_reason") == "idle":
-                    # Session recovery is the one admitted wake of an idle-parked holder; never race or replace it.
+                elif sess.get("ended_by_act"):
                     outcomes.append({
                         "role": r,
                         "seat": seat,
                         "status": "noop",
-                        "reason": "parked_idle",
+                        "reason": "stopped",
                         "holder": hid,
                     })
                     continue
@@ -1174,6 +1180,7 @@ def recover(
                         expect_holder_generation=expect_holder_generation,
                         first_input=first_input,
                         attested_recovery=True,
+                        handoff_close_outgoing=replace_holder is not None,
                         env=env,
                         catalog=eff_catalog,
                         now=ts,
@@ -1205,7 +1212,13 @@ def recover(
                 failed = True
                 continue
 
-            # Act 2 notice after Tx 2 commits (never inside Tx 2; N-7 leaves process_gone holder unclosed).
+            if replace_holder is not None:
+                # Seating already committed the mark; the idempotent door owns the engine effect.
+                oc_seat.stop_session(
+                    replace_holder, store=target_store, room=target_room, host=host,
+                    env=env, attested_actor=True,
+                )
+            # Act 2 notice after Tx 2 commits.
             seated_num = int(seat_res["seat_number"])
             iso_ts = _iso_utc(ts)
             notice_body = (
@@ -1256,7 +1269,7 @@ def recover(
 #   id=oc-standing@cmd_recover,
 #   slice_labels=opc-seat-lifecycle,opc-manager,
 #   kind=ast,
-#   comment=CLI handler for `oc.sh standing recover` (sole kernel-attested job:oc-standing-recover owner): evaluates role:inbox/desk/allocator against Room.seat, Room.seat_latest_number, and seat_number-scoped standing_stand_downs, holds OpenCode unclosed (not known) and stood-down seats, seats successors in strictly two transactions with X-4 starter close on Tx 2 refusal, leaves process_gone predecessors unclosed (N-7), and sends one keyed standing-recover notice to role:primary.,
+#   comment=CLI standing recovery delegates to the existing attested replacement owner. Preserve recorded stand-down, two-transaction start and seating, stopped-holder wakes, crash handling and the keyed primary notice.,
 # ]
 def cmd_recover(
     args: argparse.Namespace,

@@ -20,7 +20,7 @@ import pytest
 
 import engine.state as state
 from engine import identity
-from engine.msg.store import Mail
+from engine.msg.store import Mail, _ReadOnlyTxView
 from engine.msg import worker
 from engine.operations import store as operations
 from engine.room import Room
@@ -141,6 +141,11 @@ def world(tmp_path, monkeypatch):
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     for _, ensure in cutover.KEPT_SCHEMA_ENSURERS:
         ensure(store)
+    with store.write("neon_gate") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO neon_gate (id, state, set_at, set_by, version) "
+            "VALUES (1, 'open', '2026-12-21T00:00:00Z', 'private-test', 1)"
+        )
     _seed(store, MANAGER, engine="opencode", role="manager", seat="role:primary")
     try:
         yield SimpleNamespace(
@@ -255,7 +260,7 @@ def test_p1_stop_then_direct_steer_wakes_and_delivers(world, engine, sid):
     oc_seat.stop_session(sid, store=world.store, host=_StopHost(world), env=MANAGER_ENV)
     mid = _send(world, sid)
     with world.store.read_snapshot() as tx:
-        disposition = worker.inspect_recipient(tx, sid, boot_id_path=world.boot)
+        disposition = worker.inspect_recipient(_ReadOnlyTxView(tx), sid, boot_id_path=world.boot)
     assert disposition["disposition"] == ("deliverable" if engine == "opencode" else "stopped")
     if engine != "opencode":
         assert disposition["deliverable_now"] is False and disposition["action_needed"] == "wake"
@@ -264,7 +269,7 @@ def test_p1_stop_then_direct_steer_wakes_and_delivers(world, engine, sid):
         assert len(rpc.calls) == 1
         assert _row(world.store, sid)["generation"] == 2
         assert world.x20 == [], "An ordinary wake must not call the crash gate."
-        assert world.store.read("SELECT * FROM recovered_generations WHERE session_id = ?", (sid,)) == []
+        assert world.store.read("SELECT * FROM recovered_generations WHERE session = ?", (sid,)) == []
     result, calls = _pass(world, mid)
     assert result["claimed"] is True and result["outcome"] == "passed"
     assert len(calls) == 1
@@ -318,6 +323,12 @@ def test_p2_stop_is_idempotent_and_always_calls_the_engine(world, capsys, engine
     second = oc_seat.stop_session(sid, store=world.store, host=host, env=MANAGER_ENV)
     assert first["changed"] is True and second["changed"] is False
     assert second["status"] == "already_stopped"
+    assert first["status"] == "stopped"
+    assert first["stop_result"] == (
+        (200, {"interrupted": True}) if engine == "opencode" else {"status": "already_absent", "generation": 1}
+    )
+    assert second["stop_result"] == first["stop_result"]
+    assert "desk_item" not in first and "desk_item" not in second
     assert _row(world.store, sid) == before
     assert len(interrupts if engine == "opencode" else host.calls) == 2
     assert not capsys.readouterr().err
@@ -328,7 +339,10 @@ def test_p2_unsettled_stop_commits_and_files_one_desk_ask_without_a_retry(world)
     _seed(world.store, "cc-stuck")
     host = _StopHost(world, status="close_stuck")
     for _ in range(2):
-        oc_seat.stop_session("cc-stuck", store=world.store, host=host, env=MANAGER_ENV)
+        result = oc_seat.stop_session("cc-stuck", store=world.store, host=host, env=MANAGER_ENV)
+        assert result["status"] in ("stopped", "already_stopped")
+        assert result["stop_result"] == {"status": "close_stuck", "generation": 1}
+        assert result["desk_item"] == "lifecycle-unsettled:cc-stuck:1:stop_close_stuck"
     assert len(host.calls) == 2, "Each stop act calls the engine once, without a retry loop."
     assert _row(world.store, "cc-stuck")["live_state"] == "stopped"
     rows = world.store.read(
@@ -377,7 +391,7 @@ def test_p4b_crash_recovers_once_then_files_one_crash_loop_desk_ask(world):
     _seed(world.store, "cc-crash")
     with world.store.write("supervision") as tx:
         tx.execute(
-            "INSERT INTO session_supervision (session_id, auto_resume_on_mail) VALUES ('cc-crash', 1)"
+            "INSERT INTO session_supervision (session, deadline_n, auto_resume_on_mail) VALUES ('cc-crash', 0, 1)"
         )
     _send(world, "cc-crash")
     rpc = _ResumeRPC(world)
@@ -385,7 +399,7 @@ def test_p4b_crash_recovers_once_then_files_one_crash_loop_desk_ask(world):
     assert len(rpc.calls) == 1 and len(world.x20) == 1
     assert _row(world.store, "cc-crash")["generation"] == 2
     assert len(world.store.read(
-        "SELECT * FROM recovered_generations WHERE session_id = 'cc-crash' AND generation = 2",
+        "SELECT * FROM recovered_generations WHERE session = 'cc-crash' AND generation = 2",
     )) == 1
     (world.proc / "9001/stat").unlink()
     with world.store.write("state") as tx:
@@ -407,8 +421,8 @@ def test_p9c_only_purged_mail_returns_session_deleted(world, purge_state):
     _seed(world.store, "cc-deletion", stopped=True)
     with world.store.write("purge") as tx:
         tx.execute(
-            "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
-            "VALUES ('cc-deletion', 'claude', 'private-native', ?, 0)", (purge_state,),
+            "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, plan_notice_key, members_json) "
+            "VALUES ('cc-deletion', 'claude', 'private-native', ?, 0, 'private-plan', '[]')", (purge_state,),
         )
     mid = _send(world, "cc-deletion")
     result = Mail(world.store).step(
@@ -426,9 +440,9 @@ def test_p9c_only_purged_mail_returns_session_deleted(world, purge_state):
         assert _message(world.store, mid)["state"] == "returned"
         notices = world.store.read(
             'SELECT key, "to" FROM messages WHERE key = ?',
-            (f"session-deleted:{mid}:cc-deletion",),
+            (f"session-deleted:{mid}:role:primary",),
         )
-        assert [tuple(row) for row in notices] == [(f"session-deleted:{mid}:cc-deletion", MANAGER)]
+        assert [tuple(row) for row in notices] == [(f"session-deleted:{mid}:role:primary", "role:primary")]
         rpc = _ResumeRPC(world)
         _recover(world, rpc)
         assert rpc.calls == []
@@ -443,9 +457,9 @@ def test_p9c_opencode_404_returns_deleted_and_not_closed(world):
     assert row["state"] == "returned" and row["returned_why"] == "session_deleted"
     notices = world.store.read(
         'SELECT key, "to" FROM messages WHERE key = ?',
-        (f"session-deleted:{mid}:ses_native_deleted",),
+        (f"session-deleted:{mid}:role:primary",),
     )
-    assert [tuple(row) for row in notices] == [(f"session-deleted:{mid}:ses_native_deleted", MANAGER)]
+    assert [tuple(row) for row in notices] == [(f"session-deleted:{mid}:role:primary", "role:primary")]
 
 
 @pytest.mark.parametrize("engine,sid", [
@@ -464,7 +478,7 @@ def test_p11b_stand_down_holds_seat_mail_before_either_engine_branch(world, engi
     _send(world, "role:inbox", key="private-seat-ask", kind="ask")
     with world.store.read_snapshot() as tx:
         answer = worker.inspect_recipient(
-            tx, "role:inbox", read_proc=lambda *args, **kwargs: "alive", boot_id_path=world.boot,
+            _ReadOnlyTxView(tx), "role:inbox", read_proc=lambda *args, **kwargs: "alive", boot_id_path=world.boot,
         )
     assert answer["disposition"] == "stood_down" and answer["deliverable_now"] is False
     rpc = _ResumeRPC(world)
@@ -636,7 +650,9 @@ def test_dblock_p1_real_claude_reader_keeps_fact_free_frames_uncommitted(world):
     session = _projector(world)
     noise = {"type": "system", "subtype": "thinking_tokens", "thinking_tokens": 1}
     frames = [
-        {"type": "stream_event", "event": {"type": "message_start"}},
+        {"type": "stream_event", "event": {"type": "message_start", "message": {
+            "model": "claude-opus-4-6", "usage": {"input_tokens": 17},
+        }}},
         *[{"type": "stream_event", "event": {"type": "content_block_delta",
            "delta": {"type": "text_delta", "text": "x"}}} for _ in range(50)],
         *[noise for _ in range(20)],

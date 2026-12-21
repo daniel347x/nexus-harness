@@ -20,6 +20,7 @@ from pathlib import Path
 import pwd
 import subprocess
 import sys
+import time
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
@@ -226,6 +227,12 @@ def _send_resume_rpc(rpc_client: Any, engine: str, session_id: str, generation: 
     raise ValueError(f"unsupported recovery engine: {engine!r}")
 
 
+# @beacon[
+#   id=opc@oc_session_recover.run_once,
+#   slice_labels=opc-claude-host-sessions,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Read Room.wake_candidates, wake act-stopped sessions only for due mail and crash-recover gone sessions for owed or due work. Core owns cause, generation and X20; keyed unsettled asks use the recovery job's existing Mail attestation, without a retry or wait loop.,
+# ]
 def run_once(
     *,
     store: Store | None = None,
@@ -236,7 +243,7 @@ def run_once(
     env: Mapping[str, str] | None = None,
     out: Any = None,
 ) -> tuple[int, list[dict[str, Any]]]:
-    """Run one recovery pass over open Claude and Neon sessions."""
+    """Wake mail-bounded Claude and Neon candidates, distinguishing our stop act from a crash."""
     stream = sys.stdout if out is None else out
     owned_store: Store | None = None
     results: list[dict[str, Any]] = []
@@ -250,34 +257,23 @@ def run_once(
             active_store = store
 
         room = Room(active_store)
-        claude_ans = room.open_sessions(engine="claude", live=False)
-        if claude_ans.get("ok") is not True:
-            err = claude_ans.get("error") or claude_ans
-            print(f"store_read_error: open_sessions(claude) -> {err.get('code')}: {err.get('message')}", file=stream)
+        candidates = room.wake_candidates()
+        if candidates.get("ok") is not True:
+            err = candidates.get("error") or candidates
+            print(f"store_read_error: wake_candidates -> {err.get('code')}: {err.get('message')}", file=stream)
             return 1, results
-        neon_ans = room.open_sessions(engine="antigravity", live=False)
-        if neon_ans.get("ok") is not True:
-            err = neon_ans.get("error") or neon_ans
-            print(f"store_read_error: open_sessions(antigravity) -> {err.get('code')}: {err.get('message')}", file=stream)
-            return 1, results
-
-        rows = sorted(
-            [*claude_ans["items"], *neon_ans["items"]],
-            key=lambda r: str(r.get("id") or ""),
-        )
+        rows = candidates["items"]
         program_open_cache: dict[str, bool] = {}
         rpc_client = client
-        mail: Mail | None = None
 
         for row in rows:
             sid = str(row["id"])
             engine = str(row["engine"])
             gen = row.get("generation")
-            if row.get("close_requested_at") is not None:
+            if row.get("purge_state") == "purged":
                 continue
-            # Logical-open already excludes everyday parks. A standing seat stays excluded from crash recovery,
-            # but its idle-parked holder is admitted: this is its one non-crash wake (spec [ap:8A9S5O] rev 14).
-            if row.get("seat") in STANDING_SEATS and row.get("parked_reason") != "idle":
+            ordinary = row["ended_by_act"]
+            if not ordinary and row.get("seat") in STANDING_SEATS:
                 continue
             prog = row.get("program")
             if prog is not None:
@@ -299,6 +295,20 @@ def run_once(
             rw_status = rw_ans["data"].get("status")
             if rw_status not in ("owed", "due"):
                 continue
+            if ordinary:
+                from engine.msg.store import _ReadOnlyTxView
+                from engine.state import messages as state_messages
+                with active_store.read_snapshot() as snapshot:
+                    tx = _ReadOnlyTxView(snapshot)
+                    addresses = [sid]
+                    if row["holds_seat"] == 1 and row.get("seat") and not room.stood_down(row, tx=tx):
+                        addresses.append(row["seat"])
+                    due = state_messages.due_waiting_messages(
+                        tx, addresses, now=time.time(), exclude_warm=True,
+                        exclude_away_held=True, limit=1,
+                    )
+                if not due:
+                    continue
 
             proc_state = _check_process_state(row, proc=proc, boot_id_path=boot_id_path)
             if proc_state == "alive":
@@ -323,24 +333,13 @@ def run_once(
                 code = exc.code or "refused"
                 print(f"{sid} g{gen}: refused {code}", file=stream)
                 entry: dict[str, Any] = {"session": sid, "generation": gen, "status": "refused", "code": code}
-                if code == "already_auto_recovered":
-                    if mail is None:
-                        mail = Mail(active_store)
-                    notice_key = f"recover-loop:{sid}:{gen}"
-                    notice_body = (
-                        f"Session {sid} generation {gen} exited again after automatic recovery; "
-                        "automatic recovery stopped and manual review/resume is required."
+                reason = "crash_loop" if code == "already_auto_recovered" else code
+                if reason in ("crash_loop", "snapshot_missing", "cwd_not_recorded", "effort_not_recorded"):
+                    from oc_seat import escalate_unsettled
+                    entry["desk_item"] = escalate_unsettled(
+                        sid, reason, store=active_store, row=row, detail=str(exc),
+                        attested_actor=True, env=env,
                     )
-                    mail.send(
-                        kind="notice",
-                        to="role:inbox",
-                        key=notice_key,
-                        body=notice_body,
-                        attested_actor=True,
-                        act="notice",
-                        env=env,
-                    )
-                    entry["notice_key"] = notice_key
                 results.append(entry)
                 continue
 
@@ -361,7 +360,7 @@ def run_once(
 #   id=opc@oc_session_recover.main,
 #   slice_labels=opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Crashed-session continuation act (act 8 / CH-R) and the idle-park wake: scans logical-open Claude and Neon sessions via Room (everyday parks excluded; an idle-parked held standing seat admitted, spec [ap:8A9S5O] rev 14, while unparked standing seats stay excluded), checks OS I-9 read_process and Room.recovery_work, sends one narrow 3-field recovery resume RPC per candidate as attested job:oc-session-recover so CH-R and X20 decide in core, emits one keyed recover-loop notice to role:inbox on already_auto_recovered, and installs its systemd unit/timer via X-12 oc_tripwire.check_timer_registry_for_enable deriving manager solely from the ONE unit registry.,
+#   comment=Mail wake and crash continuation entry point over run_once, plus the existing registry-driven installer. A stopped session takes due mail ordinarily; X20 applies only to a crash, and unsettled cases become keyed Desk asks.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(

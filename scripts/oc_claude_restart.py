@@ -32,14 +32,14 @@ def _build_close_covered_parser() -> argparse.ArgumentParser:
         prog="oc_claude_restart.py",
         description=(
             "Close open Claude-host sessions (claude, antigravity) whose core "
-            "sessions.owes_work reads false, through the everyday-close door oc_seat.park_session."
+            "sessions.owes_work reads false, through the one stop door oc_seat.stop_session."
         ),
     )
     parser.add_argument(
         "--close-covered",
         action="store_true",
         required=True,
-        help="standalone pass everyday-closing active Claude-host sessions with owes_work == False via oc_seat.park_session",
+        help="stop running Claude-host sessions with no owed work through the one stop door",
     )
     parser.add_argument(
         "--socket-path",
@@ -66,7 +66,7 @@ def _room_error(label: str, answer: Any) -> oc_backend.SeatError:
 #   id=opc@close_covered,
 #   slice_labels=opc-basic,opc-claude-restart,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Read ACTIVE Claude/Neon sessions (Room.active_sessions(engine, live=False): idle- and everyday-parked rows are never read, so an idle-parked kept-open seat is never upgraded to everyday) and owes_work through Room; everyday-close each covered row through oc_seat.park_session (spec [ap:8A9S5O] rev 14), reporting refusals or stop failures in failed rather than closed.,
+#   comment=Read running Claude/Neon sessions and owed work through Room, then stop covered rows through oc_seat.stop_session. Preserve explicit failures and Desk-owned unsettled receipts in the result.,
 # ]
 def close_covered(
     *,
@@ -76,7 +76,7 @@ def close_covered(
     socket_path: Path | str | None = None,
     env: Mapping[str, Any] | None = None,
 ) -> dict[str, list[str]]:
-    """Everyday-close covered active sessions through park_session and distinguish closed, failed, and kept sessions."""
+    """Stop covered running sessions through the one stop door."""
     owned = False
     if room is not None:
         target_store, target_room = room.store, room
@@ -90,9 +90,9 @@ def close_covered(
     try:
         open_rows: list[dict[str, Any]] = []
         for engine in _CLAUDE_HOST_ENGINES:
-            ans = target_room.active_sessions(engine=engine, live=False)
+            ans = target_room.running_sessions(engine=engine, live=False)
             if not isinstance(ans, dict) or ans.get("ok") is not True:
-                raise _room_error(f"Room.active_sessions(engine={engine!r})", ans)
+                raise _room_error(f"Room.running_sessions(engine={engine!r})", ans)
             open_rows.extend(ans.get("items") or [])
         open_rows.sort(key=lambda row: str(row["id"]))
 
@@ -111,7 +111,7 @@ def close_covered(
             try:
                 if conn is None and socket_path is not None:
                     conn = oc_backend.connect(socket_path=socket_path, require_seats=False, wait=True)
-                oc_seat.park_session(
+                oc_seat.stop_session(
                     sid,
                     store=target_store,
                     room=target_room,
