@@ -125,15 +125,20 @@ class _PagedFakeRoom:
             return {"ok": False, "code": "unknown_coverage", "error": "mark_marks missing"}
         pages = self.star_pages if kwargs.get("kind") == "star" else self.keep_pages
         subject = kwargs.get("subject")
+        prefix = kwargs.get("subject_prefix")
         if subject is not None:
             flat = [row for page in pages for row in page if row["subject"] == subject]
             return {"ok": True, "items": flat, "has_more": False, "next_cursor": None}
+        matching = [
+            row for page in pages for row in page
+            if prefix is None or row["subject"].startswith(prefix)
+        ]
         idx = int(kwargs["cursor"]) if kwargs.get("cursor") is not None else 0
-        page = pages[idx] if idx < len(pages) else []
-        has_more = idx + 1 < len(pages)
+        page = matching[idx:idx + 1]
+        has_more = idx + 1 < len(matching)
         return {
             "ok": True,
-            "items": list(page),
+            "items": page,
             "has_more": has_more,
             "next_cursor": str(idx + 1) if has_more else None,
         }

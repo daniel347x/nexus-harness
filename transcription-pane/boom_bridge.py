@@ -218,7 +218,7 @@ class BoomBridge:
 
     def _program(self, handle):
         """One verified standing account, or the actual empty state of a recorded core-only program."""
-        found = self._read_optional('boom', handle, include_runs=True, body=True)
+        found = self._read_optional('boom', handle, body=True)
         page = self._read_optional('program', handle, live=False)
         if found is None and page is None:
             raise BoomError(404, f'No recorded program matches {handle}.', detail_code='not_found')

@@ -40,19 +40,13 @@ def _has_boom_overlay(*, room=None) -> bool:
     """Return True iff ``engine.sqlite3`` holds any enabled ``crunch_overlay:boom`` ladder row."""
     from engine.store import StoreError
 
-    answer = _engine_answer(room=room, overlay_scope=None, resolved=False)
+    answer = _engine_answer(room=room, overlay_scope="boom", resolved=False)
     items = answer.get("items")
     if items is None and isinstance(answer.get("data"), dict):
         items = answer["data"].get("items")
     if not isinstance(items, list):
         raise StoreError("Room.allocator_ladders(resolved=False) returned non-list items")
-    return any(
-        isinstance(row, dict)
-        and row.get("scope_kind") == "crunch_overlay"
-        and row.get("scope_key") == "boom"
-        and bool(row.get("enabled"))
-        for row in items
-    )
+    return any(isinstance(row, dict) and bool(row.get("enabled")) for row in items)
 
 
 def _boom_ladders(*, room=None) -> dict | None:

@@ -57,9 +57,10 @@ class FakeRoom:
         self.calls.append('login_signins')
         return self.answer or {'ok': True, 'data': self.signins}
 
-    def running_sessions(self):  # §2.2 Room.running_sessions
-        self.calls.append('running_sessions')
-        return self.answer or {'ok': True, 'items': self.sessions}
+    def running_sessions(self, *, engine=None):  # §2.2 Room.running_sessions
+        self.calls.append(('running_sessions', engine))
+        items = [row for row in self.sessions if engine is None or row.get('engine') == engine]
+        return self.answer or {'ok': True, 'items': items}
 
 
 class LegacyRoom:
@@ -96,7 +97,8 @@ def test_status_projects_the_selector_every_label_and_room_login_rows():
     assert rows['personal']['active'] is False
     assert payload['running_accounts'] == [{'label': 'personal', 'count': 1}]
     assert payload['running_accounts_available'] is False and payload['running_accounts_unrecorded'] == 1
-    assert room.calls == ['login_watch_health', 'login_signins', 'running_sessions']  # §2.2
+    assert room.calls == ['login_watch_health', 'login_signins',
+                          ('running_sessions', 'claude'), ('running_sessions', 'antigravity')]  # §2.2
     assert room.store.closed is True
 
 

@@ -113,14 +113,19 @@ def universe(view, now_ms, claude_rows, opencode_rows, pins, *, settings=None, _
 
 
 def membership(room: Room) -> dict[str, None]:
-    """Keys that keep a whole display unit available: Room's active ★ and 📌 mark subjects."""
-    subjects = {row['subject'] for kind in ('star', 'showcase') for row in drain_marks(room, kind)[0]}
+    """Keys that keep a whole display unit available: Room's active ★ and 📌 program/session mark subjects."""
+    subjects = {
+        row['subject']
+        for kind in ('star', 'showcase')
+        for prefix in ('program:', 'session:')
+        for row in drain_marks(room, kind, subject_prefix=prefix)[0]
+    }
     return dict.fromkeys(key for key in subjects if key.startswith(('program:', 'session:')))
 
 
 def sealed_cores(room: Room) -> set[str]:
-    """Program cores Room records as sealed now, read from the program rows themselves."""
-    rows, _ = drain_programs(room, include_sealed=True)
+    """Program cores Room records as sealed now, read from the sealed program rows themselves."""
+    rows, _ = drain_programs(room, lifecycle='sealed', include_sealed=True)
     return {core_of(row['id']) for row in rows if row.get('lifecycle') == 'sealed'}
 
 

@@ -61,11 +61,13 @@ class Room:
                 return answer({'found': True, **self.rows[sid]})
         return answer({'found': False})
 
-    def marks(self, *, kind, limit, cursor):
+    def marks(self, *, kind, limit, cursor, subject_prefix=None):
         self.calls.append(('marks', kind, cursor))
-        if cursor is None and len(self.names) > 1:
-            return answer(items=self.names[:1], has_more=True, next_cursor='second page')
-        return answer(items=self.names[1:] if cursor is not None else self.names)
+        names = self.names if subject_prefix is None else [
+            row for row in self.names if str(row.get('subject', '')).startswith(subject_prefix)]
+        if cursor is None and len(names) > 1:
+            return answer(items=names[:1], has_more=True, next_cursor='second page')
+        return answer(items=names[1:] if cursor is not None else names)
 
     def running_sessions(self, *, engine=None, live=True, **kwargs):
         self.calls.append(('running_sessions', engine, live))

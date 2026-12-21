@@ -103,17 +103,22 @@ APP_ROOM_CALLS = [
     ("card", ("[ap:ABC123]",), {}),                                                    # pane_program_cards._card
     ("desk_history", (), {"since_ms": 0, "ruling_id": None, "limit": 200, "cursor": None}),  # desk_history.py
     ("login_selection", (), {}),                                                       # claude_accounts.py
-    ("marks", (), {"kind": "star", "limit": 500, "cursor": None}),                     # universe.py
-    ("marks", (), {"kind": "showcase", "limit": 500, "cursor": None}),                 # universe.py
     ("marks", (), {"kind": "star", "limit": 500, "cursor": None,
-                   "subject_prefix": "program:"}),                                     # pane_program_cards
+                   "subject_prefix": "program:"}),                                     # universe.py / pane_program_cards
+    ("marks", (), {"kind": "star", "limit": 500, "cursor": None,
+                   "subject_prefix": "session:"}),                                     # universe.py
+    ("marks", (), {"kind": "showcase", "limit": 500, "cursor": None,
+                   "subject_prefix": "program:"}),                                     # universe.py
+    ("marks", (), {"kind": "showcase", "limit": 500, "cursor": None,
+                   "subject_prefix": "session:"}),                                     # universe.py
+    ("marks", (), {"kind": "star", "subject": "program:[ap:ABC123]", "limit": 500,
+                   "cursor": None}),                                                   # pane_program_cards.program_card
     ("messages", (), {"to": "role:inbox", "state": "waiting", "limit": 500, "cursor": None,
                       "created_after": 0.0}),                                          # standing_agents.py
     *[("messages", (), {"passed_to": SID_X, "state": state, "limit": 200})
       for state in ("passed", "not known", "returned")],                               # server.py events
-    ("running_sessions", (), {}),                                                      # claude_accounts.py (§2.2)
-    ("running_sessions", (), {"engine": "claude"}),                                    # server.py (§2.2)
-    ("running_sessions", (), {"engine": "antigravity"}),                               # server.py (§2.2)
+    ("running_sessions", (), {"engine": "claude"}),                                    # server.py / claude_accounts.py (§2.2)
+    ("running_sessions", (), {"engine": "antigravity"}),                               # server.py / claude_accounts.py (§2.2)
     ("running_sessions", (), {"engine": "opencode"}),                                  # native_status / server (§2.2)
     ("running_sessions", (), {"role": "manager", "live": False}),                      # claude_live.py (§2.2)
     ("running_sessions", (), {"socket": "[ap:ABC123]"}),                               # pane_room / view_writer (§2.2)
@@ -127,7 +132,10 @@ APP_ROOM_CALLS = [
     ("program_kind", ("[ap:ABC123]",), {}),                                            # pane_tokens.py
     ("programs", (), {"limit": 200, "cursor": None}),                                  # pane_room.drain_programs
     ("programs", (), {"include_sealed": True}),                                        # server.py
-    ("programs", (), {"limit": 200, "cursor": None, "include_sealed": True}),          # cards / universe
+    ("programs", (), {"limit": 200, "cursor": None, "lifecycle": "sealed",
+                      "include_sealed": True}),                                        # cards / universe
+    ("programs", (), {"limit": 200, "cursor": None, "mark": "star",
+                      "include_sealed": True}),                                        # cards snapshot
     ("purge", (SID_X,), {}),                                                           # server.py
     ("reports", (), {"program": "[ap:ABC123]", "include_also": True,
                      "include_briefs": True, "limit": 20}),                            # pane_program_cards -> ProgramCards.load

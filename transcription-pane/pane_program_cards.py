@@ -112,11 +112,11 @@ def _hub_seals(programs: dict[str, dict]) -> dict:
 #   id=opc-pane@pane_program_cards.seal_block,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=The program-seal answer's seal facts read from Room's program rows at the request: sealed cores with sealed_at and sealed_by, the recorded facts. A seal kind/outcome, a reopened core and the retired seal queue are not recorded by Room and answer None; a failed Room read raises CardReadError with the core's error code, never an empty seal set.,
+#   comment=The program-seal answer's seal facts read from Room's sealed program rows selected by lifecycle='sealed' and include_sealed=True at the request: sealed cores with sealed_at and sealed_by, the recorded facts. A seal kind/outcome, a reopened core and the retired seal queue are not recorded by Room and answer None; a failed Room read raises CardReadError with the core's error code, never an empty seal set.,
 # ]
 def seal_block(room: Room) -> dict:
     """Sealed programs from Room; facts Room does not record answer None, never a guess."""
-    rows, _ = drain_programs(room, include_sealed=True)
+    rows, _ = drain_programs(room, lifecycle="sealed", include_sealed=True)
     return _hub_seals({_core(row['id']): row for row in rows})
 
 
@@ -124,12 +124,13 @@ def seal_block(room: Room) -> dict:
 #   id=opc-pane@pane_program_cards.snapshot,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=The V1 card page built live for one request: starred programs in star order from Room.marks joined to Room.programs(include_sealed=True) and delegated through ProgramCards.load(..., room=room, program=row) on the caller's borrowed request Room (full Owed and 10 visible Reports plus earlier count with briefs; identical display_card projection when row is None after complete drain_programs; StateRefused and ValueError mapped to CardReadError), plus the seal block. Zero publication, revision, positions, migration gate or private grouping rule; a stale star with no recorded program or card is skipped.,
+#   comment=The V1 card page built live for one request: starred programs in star order from Room.marks joined to Room.programs(mark='star', include_sealed=True) and the sealed inventory from Room.programs(lifecycle='sealed', include_sealed=True) merged by core, delegated through ProgramCards.load(..., room=room, program=row) on the caller's borrowed request Room (full Owed and 10 visible Reports plus earlier count with briefs; identical display_card projection when row is None for a stale star; StateRefused and ValueError mapped to CardReadError), plus the seal block from the merged rows. Zero publication, revision, positions, migration gate or private grouping rule; a stale star with no recorded program or card is skipped; no unstarred open program body is projected.,
 # ]
 def snapshot(room: Room) -> dict:
     """Every starred program the card page can show, built from Room for this request."""
-    rows, _ = drain_programs(room, include_sealed=True)
-    by_core = {_core(row['id']): row for row in rows}
+    starred_rows, _ = drain_programs(room, mark="star", include_sealed=True)
+    sealed_rows, _ = drain_programs(room, lifecycle="sealed", include_sealed=True)
+    by_core = {_core(row['id']): row for row in (*starred_rows, *sealed_rows)}
     programs, cores = {}, []
     for star in _starred(room):
         core = _star_core(star['subject'])
@@ -152,7 +153,7 @@ def program_card(room: Room, core) -> dict:
     identity = _core(core)
     row = _optional_data(room.program(f'[ap:{identity}]'), f'program({identity})')
     card = _card(room, identity, program=row)
-    starred = any(_star_core(star['subject']) == identity for star in _starred(room))
+    starred = bool(drain_marks(room, "star", subject=f"program:[ap:{identity}]")[0])
     return _entry(identity, row, card, starred=starred)
 
 

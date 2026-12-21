@@ -349,21 +349,22 @@ class AccountSwitch:
                 'running_accounts_unrecorded': running['unrecorded']}
 
     def _running_accounts(self, room):
-        """Running Claude/Neon sessions grouped by the login each start recorded; a null login counts as unrecorded."""
-        answer = room.running_sessions()
-        if not isinstance(answer, dict) or answer.get('ok') is not True:
-            message = (answer or {}).get('message') if isinstance(answer, dict) else None
-            raise AccountError(503, 'unavailable',
-                               f'Room.running_sessions() answered: {message or "no reading"}')
+        """Claude/Neon running sessions grouped by the login each start recorded, read per supported engine."""
         counts, unrecorded = {}, 0
-        for item in answer.get('items') or []:
-            if not isinstance(item, dict) or item.get('engine') not in ('claude', 'antigravity'):
-                continue
-            label = item.get('login')
-            if isinstance(label, str) and valid_label(label):
-                counts[label] = counts.get(label, 0) + 1
-            else:
-                unrecorded += 1
+        for engine in ('claude', 'antigravity'):
+            answer = room.running_sessions(engine=engine)
+            if not isinstance(answer, dict) or answer.get('ok') is not True:
+                message = (answer or {}).get('message') if isinstance(answer, dict) else None
+                raise AccountError(503, 'unavailable',
+                                   f'Room.running_sessions(engine={engine!r}) answered: {message or "no reading"}')
+            for item in answer.get('items') or []:
+                if not isinstance(item, dict) or item.get('engine') != engine:
+                    continue
+                label = item.get('login')
+                if isinstance(label, str) and valid_label(label):
+                    counts[label] = counts.get(label, 0) + 1
+                else:
+                    unrecorded += 1
         return {'accounts': [{'label': label, 'count': counts[label]} for label in sorted(counts)],
                 'complete': unrecorded == 0, 'unrecorded': unrecorded}
 

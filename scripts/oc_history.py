@@ -1494,12 +1494,12 @@ def _program_core(handle):
 #   id=opc-history@_room_names,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Read every active name-mark page through Room and match its exact session subject; no engine-prefix routing, mark-store bypass or migration fallback.,
+#   comment=Read every active session-prefixed name-mark page through Room's subject_prefix='session:' selector and map its exact session subject; no engine-prefix routing, mark-store bypass or migration fallback.,
 # ]
 def _room_names(room):
     names, cursor = {}, None
     while True:
-        page = room.marks(kind='name', limit=100, cursor=cursor)
+        page = room.marks(kind='name', subject_prefix='session:', limit=100, cursor=cursor)
         if page['ok'] is not True:
             raise RuntimeError('Room name marks refused: ' + compact(page['error']))
         for row in page['items']:

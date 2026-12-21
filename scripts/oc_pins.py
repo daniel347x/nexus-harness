@@ -60,7 +60,7 @@ class _SnapshotTx:
 #   id=opc-history@SessionPins,
 #   slice_labels=opc-history,opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=Program and session star/Keep facade: reads strictly through paginated Room.marks(kind='star'|'keep') resolving session engines via Room.session (zero prefix derivation, zero direct store readers, zero retained/snapshot/standing); writes attest I-3 actor (session_identity + check_caller or attested app:* unit) before committing inside MarkStore.batch().,
+#   comment=Program and session star/Keep facade: reads strictly through paginated Room.marks(kind='star'|'keep', subject_prefix=...) selecting only the program/session namespaces and resolving session engines via Room.session (zero prefix derivation, zero direct store readers, zero retained/snapshot/standing); writes attest I-3 actor (session_identity + check_caller or attested app:* unit) before committing inside MarkStore.batch().,
 # ]
 class SessionPins:
     """Active star and Keep facade over Room.marks (reads) and MarkStore (I-3 attested writes)."""
@@ -154,8 +154,9 @@ class SessionPins:
         *,
         kind: str,
         subject: str | None = None,
+        subject_prefix: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Read every active mark row of kind (and optional subject) through paginated Room.marks."""
+        """Read every active mark row of kind (and optional exact subject or prefix) through paginated Room.marks."""
         items: list[dict[str, Any]] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
@@ -163,6 +164,8 @@ class SessionPins:
             kwargs: dict[str, Any] = {"kind": kind, "limit": 100}
             if subject is not None:
                 kwargs["subject"] = subject
+            if subject_prefix is not None:
+                kwargs["subject_prefix"] = subject_prefix
             if cursor is not None:
                 kwargs["cursor"] = cursor
             ans = room.marks(**kwargs)
@@ -216,23 +219,25 @@ class SessionPins:
 
     @classmethod
     def _room_entries(cls, room: Any) -> dict[str, dict[str, Any]]:
-        """Every active program and session star entry read strictly through Room.marks."""
+        """Every active program and session star entry read strictly through Room.marks prefix selectors."""
         kept = {
             row["subject"]
-            for row in cls._paginate_marks(room, kind="keep")
+            for prefix in ("program:", "session:")
+            for row in cls._paginate_marks(room, kind="keep", subject_prefix=prefix)
             if isinstance(row, dict) and isinstance(row.get("subject"), str)
         }
         entries: dict[str, dict[str, Any]] = {}
-        for row in cls._paginate_marks(room, kind="star"):
-            if not isinstance(row, dict):
-                continue
-            subject = row.get("subject")
-            if not isinstance(subject, str) or not subject.startswith(("program:", "session:")):
-                continue
-            entry: dict[str, Any] = {"pinned_at": float(row["set_at"])}
-            if subject in kept:
-                entry["mark"] = "keep"
-            entries[cls._wire_key(room, subject)] = entry
+        for prefix in ("program:", "session:"):
+            for row in cls._paginate_marks(room, kind="star", subject_prefix=prefix):
+                if not isinstance(row, dict):
+                    continue
+                subject = row.get("subject")
+                if not isinstance(subject, str) or not subject.startswith(("program:", "session:")):
+                    continue
+                entry: dict[str, Any] = {"pinned_at": float(row["set_at"])}
+                if subject in kept:
+                    entry["mark"] = "keep"
+                entries[cls._wire_key(room, subject)] = entry
         return entries
 
     @staticmethod
