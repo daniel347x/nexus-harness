@@ -212,3 +212,46 @@ def test_required_runon_alert_prechecks_emergency_key_before_second_capture(stor
     row = _row(store, first["message_id"])
     assert row["key"] == messages.emergency_key("ses-sender", "runon:ses-sender:required")
     assert _claim(store, row["id"])[0]
+
+
+@pytest.mark.parametrize("door", ["loopback", "paired:verified-request", "cloudflare_access:dan@example.invalid"])
+def test_published_actual_door_flows_through_owner_and_retry_adapter(store, monkeypatch, door):
+    import oc_away
+    monkeypatch.setattr(identity, "attested_unit", lambda **k: ("app", "oc-manager-app"))
+    monkeypatch.setattr(oc_away, "_unit_read", lambda: {"ok": False, "error": "Unit reading unavailable"})
+    owner = ManagerAway(store, clock=lambda: 2000)
+    control = owner.set_hold(OP, attested_actor=True, env={}, door=door)
+    original = _insert(store, "held-ask", kind="ask")
+    release = owner.begin_catch_up(OP, attested_actor=True, env={}, door=door)
+    descriptor = Room.over(store).message_by_key(f"away-batch:{OP}")["data"]
+    assert release["revision"] == 2
+    with pytest.raises(StateRefused) as missing:
+        oc_away.retry(store, operation=OP, expected_revision=2, attested_actor=True, env={})
+    assert missing.value.code == "invalid_door"
+    assert Room.over(store).manager_away()["data"]["revision"] == 2
+    retried = oc_away.retry(
+        store, operation=OP, expected_revision=2, attested_actor=True, env={}, door=door,
+    )
+    assert retried["control"]["revision"] == 3
+    for row in (control, release, descriptor, retried["control"]):
+        actual = Room.over(store).message(row["id"])["data"]
+        assert actual["door"] == door and actual["author_kind"] == "app_notice"
+        assert actual["original_text"] is None and actual["reply_segments_json"] is None
+        assert not classify_message(actual).promote
+    assert Room.over(store).manager_away_batch(OP)["data"]["descriptor"]["members"] == [original["id"]]
+    assert Room.over(store).message(original["id"])["data"]["kind"] == "ask"
+
+
+def test_emergency_preserves_published_one_way_notice_kind(store, tmp_path, monkeypatch):
+    _hold(store)
+    text = tmp_path / "notice.md"
+    text.write_text("An explicit one-way emergency notice.")
+    monkeypatch.setattr(oc_ask, "emit_delivery_and_context_notes", lambda *a, **k: None)
+    args = oc_steer.build_parser().parse_args([
+        "--manager", "primary", "--notice", "--emergency", "--key", "one-way", "--file", str(text),
+    ])
+    assert oc_steer.run(args, store=store, env={"OPENCODE_SESSION_ID": "ses-primary"}) == 0
+    row = Room.over(store).message_by_key(
+        messages.emergency_key("ses-primary", "steer:ses-primary:one-way"),
+    )["data"]
+    assert row["kind"] == "notice" and _claim(store, row["id"])[0]

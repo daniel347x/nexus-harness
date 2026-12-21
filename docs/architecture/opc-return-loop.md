@@ -137,7 +137,7 @@ Every `kind='away'` body is durable control or membership state, not delivered c
 
 Explicit CLI and Inbox emergency choices use the canonical sender-key mint before capture or custody insertion. Tripwire trip/recovery, the engine alert, actual OOM incidents and required run-on alerts declare emergencies. Generic `UnitNotices.final_failure` remains ordinary held Mail. Every existing purge, generation, native and halt gate remains.
 
-No presence, browser-local state, second delivery owner or raw-backlog fallback is introduced. App controls remain pending the separately owned actual-door carrier correction; source implementation is not activation. The existing Mail outcome alone settles the originals and completes the control.
+No presence, browser-local state, second delivery owner or raw-backlog fallback is introduced. The published actual-door carrier from [ap:E76DXE] is consumed explicitly by `oc_away.retry(door=...)` and the existing ManagerAway acts. App route integration and activation remain separate. The existing Mail outcome alone settles the originals and completes the control.
 
 ## 4. Removals, kept features, and remaining final check (`2a578068a`)
 

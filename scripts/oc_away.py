@@ -129,18 +129,19 @@ def status(room: Room, *, unit_reader: Callable[[], dict[str, Any]] | None = Non
 #   id=oc-away@retry,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=App and primary CLI delegate genuine expected-revision Retry to ManagerAway.retry_catch_up, never a private retry owner. Preserve its accepted control separately from the later status reading, so a diagnostic failure cannot disguise a committed revision.,
+#   comment=App and primary CLI delegate genuine expected-revision Retry and the explicit actual request door to ManagerAway.retry_catch_up, never a private retry or door owner. Preserve its accepted control separately from the later status reading, so a diagnostic failure cannot disguise a committed revision.,
 # ]
 def retry(
     store: Store, *, operation: str, expected_revision: int | None = None,
     caller: str | None = None, env: Mapping[str, Any] | None = None,
     attested_actor: bool = False,
+    door: str | None = None,
 ) -> dict[str, Any]:
     room = Room.over(store)
     current = _data(room.manager_away())
     revision = current["revision"] if expected_revision is None else expected_revision
     control = ManagerAway(store).retry_catch_up(
-        operation, revision, caller=caller, env=env, attested_actor=attested_actor,
+        operation, revision, caller=caller, env=env, attested_actor=attested_actor, door=door,
     )
     return {"ok": True, "control": control, "status": status(room)}
 
