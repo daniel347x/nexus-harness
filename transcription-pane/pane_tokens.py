@@ -1327,7 +1327,7 @@ def _burn_now(pills, sources, edge):
 #   id=opc-pane@_burn,
 #   slice_labels=opc-pane,opc-usage-store,opc-provider-billing,
 #   kind=ast,
-#   comment=Tokens burn keeps its observed-at chart history model dimensions and recorded-login call placement. Pill inventory adds enabled registry accounts with a saved reading at the edge and joins only their registry-id and bare-label meter keys. Every edge meter comes from one saved_readings call on the request connection with typed classification and selected stored descriptions; null-clock readings have empty series and saved figures are never withheld after reset.,
+#   comment=Tokens burn keeps its observation-clock chart history model dimensions and recorded-login call placement. Pill inventory adds enabled registry accounts with a saved edge reading and joins recorded registry-id keys with their matching bare-label series independently of current enrollment. Every edge meter comes from one saved_readings call on the request connection with typed classification and selected stored descriptions; null-clock readings have empty series and saved figures are never withheld after reset.,
 # ]
 def _burn(conn, lib, cache, grid, t, asof):
     """The view's subscription burn for its grid (t0, bucket seconds, count) ending at t; see the beacon above."""
@@ -1352,7 +1352,15 @@ def _burn(conn, lib, cache, grid, t, asof):
     import oc_subscriptions
     enrolled = oc_subscriptions.accounts(include_disabled=False)
     aliases = {(a.provider, label): a.id for a in enrolled for label in (a.label, a.id)}
-    ids = {a.id for a in enrolled}
+    # A recorded registry-id key also identifies its legacy bare-label series, independently of current enrollment.
+    for meter in meters:
+        provider, ref = meter['provider'], meter['account']
+        prefix = provider + ':'
+        if ref.startswith(prefix) and ref != prefix:
+            aliases.setdefault((provider, ref), ref)
+            aliases.setdefault((provider, ref[len(prefix):]), ref)
+    enrolled_ids = {a.id for a in enrolled}
+    ids = set(enrolled_ids)
     for meter in meters:
         original = meter['account']
         ref = aliases.get((meter['provider'], original), original)
@@ -1367,7 +1375,7 @@ def _burn(conn, lib, cache, grid, t, asof):
         for item in reading['windows'] + reading['balances']:
             raw = {**item['raw'], 'provider_data': item['provider_data']}
             raw['estimated'] = reading['provider'] == 'ledger' or bool(item['provider_data'].get('estimated'))
-            if (reading['provider'], ref) in aliases:
+            if ref in enrolled_ids:
                 raw['account'] = {'origin': ENROLLED}
             meter = _meter_description(reading['provider'], ref, item['window'], raw, item['unit'], item['limit'],
                                        [item[key] for key in typed], (True, item['last_sampled_at']), [])

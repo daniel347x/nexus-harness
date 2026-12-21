@@ -55,7 +55,7 @@ def test_proof13_tokens_saved_inventory_series_aliases_and_weeks(tmp_path, monke
     ]
     monkeypatch.setattr(oc_subscriptions, "accounts", lambda *a, **k: registry if not a else [registry[1]])
     conn = connect(tmp_path / "ledger")
-    def persist(ref, observed, sampled, percent=81):
+    def persist(ref, observed, sampled, percent=81, key=None):
         provider, label = ref.split(":", 1)
         reading = {"id": ref, "provider": provider, "account": {"label": label, "origin": "enrolled"},
                    "status": "ok", "observed_at": observed, "windows": [
@@ -63,7 +63,7 @@ def test_proof13_tokens_saved_inventory_series_aliases_and_weeks(tmp_path, monke
                         "unit": "percent", "percent_used": percent, "resets_at": T+604800},
                        {"id": "fable", "label": "Fable weekly", "scope": "model", "model": "fable", "kind": "weekly",
                         "seconds": 604800, "unit": "percent", "percent_used": 22, "resets_at": T+604800}]}
-        rows = usage_db_quota._rows_from_reading(reading, "fixture", sampled, account_override=ref)
+        rows = usage_db_quota._rows_from_reading(reading, "fixture", sampled, account_override=key or ref)
         usage_db_quota._persist(conn, rows, sampled)
         conn.commit()
     persist("neon:third", None, T-100)
@@ -75,11 +75,16 @@ def test_proof13_tokens_saved_inventory_series_aliases_and_weeks(tmp_path, monke
     assert all(not w["periods"] for p in pills for w in p["windows"])
     persist("neon:third", T-10, T-5)
     # Native legacy bare-label series keys join the registry id, without a guessed identity.
-    conn.execute("UPDATE quota_readings SET account='third' WHERE provider='neon' AND observed_at IS NOT NULL")
-    conn.commit()
+    persist("neon:third", T-9, T-4, key="third")
     burn = pane_tokens._burn(conn, lib, pane_tokens.RequestWork(), (T-3600, 900, 4), T, T)
     assert len([p for p in burn["pills"] if p["account"] == "neon:third" and not p["model"]]) == 1
     assert not any(p["account"] == "third" for p in burn["pills"])
+    # In-interval registry-id and bare-label rows remain the same identity even after enrollment is disabled.
+    monkeypatch.setattr(oc_subscriptions, "accounts", lambda *a, **k: [])
+    disabled = pane_tokens._burn(conn, lib, pane_tokens.RequestWork(), (T-3600, 900, 4), T, T)
+    assert len([p for p in disabled["pills"] if p["account"] == "neon:third" and not p["model"]]) == 1
+    assert not any(p["account"] == "third" for p in disabled["pills"])
+    monkeypatch.setattr(oc_subscriptions, "accounts", lambda *a, **k: registry if not a else [registry[1]])
     marks = pane_tokens.Directory._marks(conn)
     assert marks["claudeWeeks"] == [{"account": "work", "from": T, "resetsAt": T+604800}]
     conn.close()
