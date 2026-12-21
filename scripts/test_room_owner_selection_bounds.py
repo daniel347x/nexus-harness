@@ -26,7 +26,7 @@ def test_unanswered_ask_page_uses_one_owner_snapshot_and_advances_past_filtered_
             tx.execute('INSERT INTO messages(key, kind, sender, "to", reply_to, wake, delivery, created_at, '
                        "state, claims, returned_why) VALUES (?, 'answer', 'job:fixture', 'job:fixture', ?, "
                        "'now', 'steer', 1, ?, 0, ?)",
-                       (f"answer-{number}", mid, "returned" if number == 7 else "waiting",
+                       (f"answer:{mid}", mid, "returned" if number == 7 else "waiting",
                         "dropped" if number == 7 else None))
     tx_seen, plans = [], []
     obligation, sql_read = room.ask_obligation, room._sql_read
