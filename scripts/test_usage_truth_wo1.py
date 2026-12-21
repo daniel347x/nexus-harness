@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 from claude_headless.host import Host
-from engine import state as engine_state
 from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import StateRefused, schema, sessions
@@ -77,24 +76,48 @@ def test_proof_1_success_is_recorded_through_host_dispatch(host_world, execution
     assert room.session(SID, live=False)["data"]["effort"] == "high"
 
 
-def test_proof_1_close_during_native_await_reports_post_reply_refusal(host_world):
+@pytest.mark.parametrize("transition", ["stopped", "purged", "stale"])
+def test_proof_1_effort_reply_keeps_stopped_generation_and_refuses_purged_or_stale(host_world, transition):
     host, store, room = host_world
     sent = []
 
     async def native(method, request):
         sent.append((method, request))
         await asyncio.sleep(0)
-        with store.write(engine_state.close_write_modules()) as tx:
-            sessions.request_close(tx, session=SID, by="claude-host", failed_start_by_host=True, now=200)
+        # Lifecycle join ruling M-26534: stopping does not invalidate an accepted
+        # native effort fact; deletion and the exact generation still fence it.
+        with store.write("state") as tx:
+            sessions.mark_stopped(tx, session=SID, cause="gone", actor="job:oc-lifecycle", now=200)
+            if transition == "stale":
+                tx.execute("UPDATE sessions SET generation = 2 WHERE id = ?", (SID,))
+        if transition == "purged":
+            with store.write("purge") as tx:
+                tx.execute(
+                    "INSERT INTO purges(target, engine, state, members_json) VALUES (?, 'claude', 'purged', '[]')",
+                    (SID,),
+                )
         return {"status": "success", "response": {"native": "kept"}}
 
     reply = _effort_dispatch(host, native)
     assert sent == [("apply_effort", {"effort": "high"})]
-    assert room.session(SID, live=False)["data"]["close_requested_at"] == 200
-    assert room.session(SID, live=False)["data"]["effort"] == "medium"
+    row = room.session(SID, live=False)["data"]
+    assert row["live_state"] == "stopped"
     assert reply["status"] == "success" and reply["response"] == {"native": "kept"}
-    assert reply["requested_effort_refusal"]["code"] == "requested_effort_conflict"
-    assert "generation" in reply["requested_effort_refusal"]["message"]
+    if transition == "stopped":
+        assert row["effort"] == "high"
+        assert "requested_effort_refusal" not in reply
+    else:
+        assert row["effort"] == "medium"
+        expected = "session_deleted" if transition == "purged" else "requested_effort_conflict"
+        assert reply["requested_effort_refusal"]["code"] == expected
+
+
+def test_effort_act_propagates_unknown_purge_coverage(host_world):
+    _, store, _ = host_world
+    store.schema("purge", purge_schema.PURGE_SCHEMA, min_writer_version=1, min_reader_version=2)
+    with pytest.raises(StateRefused) as caught:
+        sessions.record_requested_effort(store, SID, 1, "high")
+    assert caught.value.code == "unknown_coverage"
 
 
 @pytest.mark.parametrize("status", ["error", "cancelled", None])

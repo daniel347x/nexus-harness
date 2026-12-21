@@ -1280,26 +1280,32 @@ def start(
 #   id=engine-state-sessions@record_requested_effort,
 #   slice_labels=opc-claude-host-sessions,opc-engine,
 #   kind=ast,
-#   comment=Records canonical requested Claude effort after a successful native reply through Store.write('state'); the current generation and unclosed Claude row must match the CAS or requested_effort_conflict is raised.,
+#   comment=Records canonical requested Claude effort after a successful native reply through Store.write('state'); Room.purge owns deletion and coverage refusals while the exact Claude generation CAS raises requested_effort_conflict on mismatch. Stopped non-purged generations remain eligible.,
 # ]
 def record_requested_effort(store: Any, session_id: str, generation: int, effort: str) -> None:
-    """Record the current requested effort, not proof of execution or a history of earlier calls."""
+    """Record an accepted effort for the exact non-purged generation, including a stopped one."""
     import model_catalog
+    from ..room import Room
 
     efforts = model_catalog.canonical_efforts()
     if not isinstance(effort, str) or effort not in efforts:
         raise StateRefused("invalid_argument", f"Claude effort must be in {efforts}, got {effort!r}")
     with store.write("state") as tx:
+        purge_ans = Room.over(tx.store).purge(session_id, tx=tx)
+        if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+            raise StateRefused(purge_ans["code"], purge_ans["message"])
+        if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
+            raise StateRefused("session_deleted", f"session {session_id!r} is deleted")
         cur = tx.execute(
             """UPDATE sessions SET effort = ?
-               WHERE id = ? AND generation = ? AND engine = 'claude' AND close_requested_at IS NULL""",
+               WHERE id = ? AND generation = ? AND engine = 'claude'""",
             (effort, session_id, generation),
         )
         if cur.rowcount == 0:
             raise StateRefused(
                 "requested_effort_conflict",
                 f"requested effort not recorded: session {session_id!r} generation {generation!r} "
-                "is no longer an unclosed Claude generation",
+                "is no longer the matching Claude generation",
             )
 
 
