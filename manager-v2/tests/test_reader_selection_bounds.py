@@ -199,3 +199,39 @@ def test_turn_sender_join_selects_only_native_ids_in_returned_slice(large_world,
         assert payload["turns"][0]["author_kind"] == "job"
     else:
         assert payload["changed"] is False and payload["turns"] == []
+
+
+def test_room_selected_sets_preserve_empty_defaults_and_filtered_keysets(large_world):
+    """Exact sets compose with existing predicates and do not become a total-result cap."""
+    wanted_subjects = [f"session:unrelated-{number:05}" for number in range(5000)]
+    with _room() as room:
+        empty = room.marks(subjects=[], include_tag_defs=True)
+        assert empty["ok"] and empty["items"] == [] and empty["has_more"] is False
+        assert empty["data"]["tag_defs"] == []
+        assert len(room.marks(limit=3)["items"]) == 3
+        subjects, cursor = [], None
+        while True:
+            page = room.marks(kind="name", subjects=wanted_subjects, limit=127, cursor=cursor)
+            assert page["ok"], page
+            subjects.extend(row["subject"] for row in page["items"])
+            if not page["has_more"]:
+                break
+            assert page["next_cursor"] and page["next_cursor"] != cursor
+            cursor = page["next_cursor"]
+        assert subjects == wanted_subjects
+
+        assert room.messages(passed_to=CLAUDE_SID, state="passed", native_ids=[], limit=2)["items"] == []
+        wanted_native = ["old-native-1", "old-native-4999", "u-1"]
+        observed, cursor = [], None
+        while True:
+            page = room.messages(
+                passed_to=CLAUDE_SID, state="passed", native_ids=wanted_native,
+                native_id_required="nonempty", is_carry=False, limit=1, cursor=cursor,
+            )
+            assert page["ok"], page
+            observed.extend(row["native_id"] for row in page["items"])
+            if not page["has_more"]:
+                break
+            assert page["next_cursor"] and page["next_cursor"] != cursor
+            cursor = page["next_cursor"]
+        assert observed == wanted_native
