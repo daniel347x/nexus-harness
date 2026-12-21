@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from engine.room import Room
-from engine.state import StateRefused, park_write_modules, resume_write_modules, sessions
+from engine.state import StateRefused, messages, park_write_modules, resume_write_modules, sessions
 from test_lifecycle_core import _primary, _seed, _store
 
 
@@ -108,3 +108,20 @@ def test_record_output_activity_is_monotonic_and_fence_checked():
                 read_offset=40, activity_at=100.0,
             )["updated"]
             assert tx.execute("SELECT last_activity_at FROM sessions WHERE id = 'cc-output'").fetchone()[0] == 80.0
+
+
+@pytest.mark.parametrize("program", [None, "[ap:NT001]"])
+def test_notice_target_keeps_stopped_parent_and_reroutes_only_purged_parent(program):
+    with _store() as store:
+        with store.write("state") as tx:
+            if program is not None:
+                tx.execute("INSERT INTO programs(id, kind, lifecycle, stance) VALUES (?, 'full', 'open', 'done')", (program,))
+            _seed(tx, "cc-parent", live_state="stopped", stop_act_generation=1, program=program)
+            assert messages.resolve_sender_notice_target(tx, "cc-parent") == "cc-parent"  # Locked §5.3.
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges(target, engine, state, members_json) VALUES ('cc-parent', 'claude', 'purged', '[]')"
+            )
+        with store.write("state") as tx:
+            expected = f"program:{program}" if program is not None else "role:primary"
+            assert messages.resolve_sender_notice_target(tx, "cc-parent") == expected  # Kept deletion fallback, §5.3.
