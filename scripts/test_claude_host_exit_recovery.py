@@ -1433,3 +1433,80 @@ def test_p3b_neon_nonresident_live_replacement_nonempty_pgrp_withholds_drain(tmp
     finally:
         h.close_stores()
         eng.close()
+
+
+def test_operator_replace_live_refuses_a_fatal_undrained_claude_spool(tmp_path, monkeypatch):
+    """Pin the operator-clear deviation ruled on in M-31232; never invent a drain receipt."""
+    _live_resume_fixtures._bind_f1_x1(tmp_path, monkeypatch, "_f1_fatal_operator_replace")
+    monkeypatch.setattr(
+        close_task.census, "by_binding", lambda *a, **k: {"processes": [], "unknown_proc_entries": []},
+    )
+    eng = _live_resume_fixtures._open_engine(tmp_path)
+    built = []
+
+    def builder(gen_dir, **kwargs):
+        built.append(kwargs["generation"])
+        return {
+            "argv": [sys.executable, "-u", "-c",
+                     "import time; print('corrupt native frame', flush=True); time.sleep(120)"],
+            "env": dict(os.environ),
+        }
+
+    h = host_mod.Host(
+        root=tmp_path / "host", socket_path=tmp_path / "h.sock", engine_store=eng,
+        auth_reader=_live_resume_fixtures._fake_auth_reader,
+        bound_usage_reader=_live_resume_fixtures._fake_bound_usage_reader,
+        launch_builder=builder,
+    )
+    tracked = []
+
+    async def scenario():
+        tail = asyncio.create_task(channels.tail_tick(h))
+        try:
+            uid = str(uuid.uuid4())
+            launched = await h.launch(
+                native_uuid=uid, cwd=str(tmp_path), model="anthropic/claude-opus-4-6",
+                effort="high", system_prompt="", auto_initialize=False,
+            )
+            execution_id = launched["execution_id"]
+            session = h.sessions[uid]
+            tracked.append(session)
+            with eng.write("state") as tx:
+                session_writers.confirm_model(
+                    tx, session=execution_id, generation=1, model="anthropic/claude-opus-4-6",
+                )
+            await _wait_for(lambda: session.tasks[1].done())
+            assert isinstance(session.tasks[1].exception(), json.JSONDecodeError)
+            assert session.reader_error is not None
+            assert session.process.returncode is None
+            with pytest.raises(host_mod.SendBusy) as refused:
+                await h.resume(
+                    execution_id=execution_id, expect_generation=1, live_replacement=True,
+                    model="anthropic/claude-opus-4-6", auto_initialize=False,
+                    stop_grace_s=1.0, kill_grace_s=0.5,
+                )
+            assert refused.value.code == "generation_end_not_known"
+            assert session.process.returncode is not None
+            assert session.drained_event.is_set()
+            row = eng.read("SELECT * FROM sessions WHERE id = ?", (execution_id,))[0]
+            assert row["drained_generation"] is None
+            assert row["generation"] == 2 and row["pid"] is None
+            assert built == [1], "Admission must not spawn a successor without the required end proof."
+            with pytest.raises(json.JSONDecodeError):
+                host_mod._drain_spool_file_to_eof(
+                    h, execution_id, 1, launched["spool"], 0,
+                    applied_model="anthropic/claude-opus-4-6",
+                )
+            assert eng.read(
+                "SELECT drained_generation FROM sessions WHERE id = ?", (execution_id,),
+            )[0]["drained_generation"] is None
+        finally:
+            await _cleanup_sessions(h, tmp_path / "cgroup", tracked)
+            tail.cancel()
+            await asyncio.gather(tail, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()

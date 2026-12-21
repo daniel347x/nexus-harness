@@ -444,8 +444,11 @@ bash scripts/oc.sh claude_accounts use <LABEL> [--expected-version N] [--json]
    Hook path, delete-guard and initial settings DB work use the same worker.
    Non-transient reader errors log immediately, appear in `health.reader_errors`, fail pending
    controls and one-shot results, and refuse new sends or controls with `reader_failed`.
-   They withhold drain and require explicit `--replace-live` or close; there is no automatic
-   corrupt-spool recovery. Warm handoff adds
+   They withhold drain; there is no automatic corrupt-spool recovery. A Claude
+   `--replace-live` attempt stops such a generation but still refuses
+   `generation_end_not_known` when the failed reader withheld drain. An honest operator
+   end with output explicitly not drained remains an open contract item; no drain bypass
+   is implemented. Warm handoff adds
   no final flush. Sidechain frames
   (`parent_tool_use_id` non-null or `isSidechain: true`) never update primary context or model
   witness. On verified pidfd exit, `exited` closes stdin, drains stdout/stderr to EOF, fails any
