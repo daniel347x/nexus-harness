@@ -31,21 +31,21 @@ from engine.login import schema as login_schema
 from engine.state import StateRefused
 import seat_roles
 
-PRIVATE = {
-    ".credentials.json",
-    ".claude.json",
-    "backups",
-    "cache",
-    "telemetry",
-    "statsig",
-    "remote-settings.json",
-    "policy-limits.json",
-    "policy-limits.json.stamp.json",
-    ".oauth_refresh.lock",
-    ".oauth_refresh.lock.owner",
-    "OC-SENTINEL-DO-NOT-DELETE",
-}
-RELINKABLE = {".last-cleanup", ".last-update-result.json"}
+SHARED_STORES: frozenset[str] = frozenset({
+    "projects",
+    "sessions",
+    "file-history",
+    "todos",
+    "session-env",
+    "history.jsonl",
+    "settings.json",
+    "plugins",
+    "skills",
+    "agents",
+    "commands",
+    "rules",
+    "CLAUDE.md",
+})
 PROJECT_KEYS = {
     "allowedTools",
     "hasTrustDialogAccepted",
@@ -1488,14 +1488,39 @@ def record_signin(
     return {"label": label, "signed_in_at": signed_in_at}
 
 
-def private_store_name(name: str) -> bool:
-    """Account state and local snapshots are not active shared stores."""
-    return (
-        name in PRIVATE
-        or name.startswith((".credentials.", ".claude.json.", "policy-limits.", "remote-settings."))
-        or name.endswith("~")
-        or re.search(r"\.(?:bak|backup)(?:[.\-]|$)", name) is not None
-    )
+def _link_target_in_default(target: Path, source: Path) -> Path | None:
+    """Return the one-hop canonical path inside `source` when `target` is a symlink into it; else None."""
+    if not target.is_symlink():
+        return None
+    raw = Path(os.readlink(target))
+    joined = raw if raw.is_absolute() else (target.parent / raw)
+    norm = Path(os.path.normpath(str(joined)))
+    source_real = source.resolve()
+    try:
+        hop = norm.parent.resolve() / norm.name if norm.name else norm.resolve()
+    except RuntimeError:
+        return None
+    if hop.is_relative_to(source_real):
+        return hop
+    return None
+
+
+def is_link_into_default(target: Path, source: Path) -> bool:
+    """True iff `target` is a symlink whose immediate recorded target lies inside `source`."""
+    return _link_target_in_default(target, source) is not None
+
+
+def is_canonical_link(target: Path, entry: Path, source: Path) -> bool:
+    """True iff `target` is a symlink to `source / entry.name` (or resolves to the same existing entry)."""
+    if not target.is_symlink():
+        return False
+    hop = _link_target_in_default(target, source)
+    if hop is not None and hop == source.resolve() / entry.name:
+        return True
+    try:
+        return entry.exists() and target.resolve() == entry.resolve()
+    except RuntimeError:
+        return False
 
 
 def _read_optional_json(path: Path) -> dict[str, Any]:
@@ -1512,7 +1537,7 @@ def _read_optional_json(path: Path) -> dict[str, Any]:
 #   id=opc@claude_account_shared_directory,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Link active non-account stores to canonical ~/.claude while keeping account credentials and private caches local; mirror_preferences=False leaves live .claude.json writers untouched.,
+#   comment=Link only existing entries named in SHARED_STORES to canonical ~/.claude (refusing any non-canonical conflict before mutating) and unlink stale non-allowlisted symlinks pointing into ~/.claude; mirror_preferences=False leaves live .claude.json writers untouched.,
 # ]
 def prepare_shared_directory(
     directory: str | Path,
@@ -1521,34 +1546,31 @@ def prepare_shared_directory(
     check_only: bool = False,
     mirror_preferences: bool = True,
 ) -> dict[str, Any]:
-    """Prepare shared links; mirror_preferences=False never reads or rewrites private config."""
+    """Link only allowlisted stores and unlink stale links into ~/.claude; mirror_preferences=False skips .claude.json."""
     home_p = Path.home() if home is None else Path(home)
     source, target_dir = home_p / ".claude", Path(directory)
     if target_dir.resolve() == source.resolve():
         raise ValueError("the default directory must remain unset, never prepared as an extra login")
     shared: list[str] = []
     private: list[str] = []
-    entries = list(source.iterdir()) if source.exists() else []
+    entries = sorted(source.iterdir(), key=lambda p: p.name) if source.exists() else []
     for entry in entries:
         name = entry.name
-        if private_store_name(name):
+        if name not in SHARED_STORES:
             private.append(name)
             continue
         target = target_dir / name
-        if target.is_symlink() and target.resolve() == entry.resolve():
+        if is_canonical_link(target, entry, source):
             shared.append(name)
             continue
-        if (target.exists() or target.is_symlink()) and not (name in RELINKABLE and not target.is_dir()):
+        if target.exists() or target.is_symlink():
             raise ValueError(f"{target}: existing store is not the canonical link; preserve/migrate it first")
         shared.append(name)
-    changelog = source / "cache/changelog.md"
-    cache = target_dir / "cache"
-    if changelog.exists():
-        if (cache.exists() or cache.is_symlink()) and not cache.is_dir():
-            raise ValueError(f"{cache}: cache must be a directory")
-        target = cache / "changelog.md"
-        if target.is_dir():
-            raise ValueError(f"{target}: changelog must be a file")
+    stale_links: list[str] = []
+    if target_dir.exists():
+        for existing in sorted(target_dir.iterdir(), key=lambda p: p.name):
+            if existing.name not in SHARED_STORES and is_link_into_default(existing, source):
+                stale_links.append(existing.name)
     destination: dict[str, Any] = {}
     if mirror_preferences:
         original = _read_optional_json(home_p / ".claude.json")
@@ -1565,29 +1587,20 @@ def prepare_shared_directory(
                 else:
                     own.pop(key, None)
     result = {
-        "shared": sorted([*shared, *(["cache/changelog.md"] if changelog.exists() else [])]),
+        "shared": sorted(shared),
         "private": sorted(private),
+        "unlinked": sorted(stale_links),
         "project_preferences": "mirrored from default" if mirror_preferences else "unchanged (live account state)",
     }
     if check_only:
         return result
     target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name in stale_links:
+        (target_dir / name).unlink()
     for name in shared:
         target = target_dir / name
-        if (
-            name in RELINKABLE
-            and (target.exists() or target.is_symlink())
-            and not (target.is_symlink() and target.resolve() == (source / name).resolve())
-        ):
-            target.unlink()
         if not target.is_symlink():
             target.symlink_to(source / name, target_is_directory=(source / name).is_dir())
-    if changelog.exists():
-        cache.mkdir(exist_ok=True)
-        target = cache / "changelog.md"
-        if not target.is_symlink() or target.resolve() != changelog.resolve():
-            target.unlink(missing_ok=True)
-            target.symlink_to(changelog)
     if mirror_preferences:
         _write_json_atomic(target_dir / ".claude.json", destination)
     return result
