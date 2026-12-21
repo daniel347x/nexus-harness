@@ -93,7 +93,7 @@ def _close_room(room) -> None:
 #   id=usage-db@build,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Build the existing ledger through Room and native ingesters with direct catalog prices then an injected test sampler or sample(snapshot=oc_subscriptions.snapshot) before owner-fact settlement. Never fills or rewrites billing evidence. Records builds and canonical meter gaps then retires closed tap files and runs the existing horizon and vacuum work after commit.,
+#   comment=Require PRAGMA user_version == 8 and build the existing ledger through Room and native ingesters with direct catalog prices then an injected test sampler or sample(snapshot=oc_subscriptions.snapshot) before owner-fact settlement. Never fills or rewrites billing evidence. Records builds and canonical meter gaps then retires closed tap files and runs the existing horizon and vacuum work after commit.,
 # ]
 def build(
     db,

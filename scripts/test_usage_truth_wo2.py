@@ -168,6 +168,25 @@ def test_proof9_main_reply_exit_and_saved_tables(db, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["saved_error"]
 
 
+def test_proof9_main_signed_out_endpoint_renders_the_owner_reply(monkeypatch, capsys):
+    """The red leg reaches main itself, with the former native path inert for baseline isolation."""
+    item = reading(ok=False)
+    item["saved"] = {"id": item["id"], "provider": "neon", "windows": [
+        {**item["windows"][0], "observed_at": T-100, "last_sampled_at": T-50}], "balances": []}
+    item["windows"] = []
+    expected = snapshot(item)
+    expected.pop("engines")
+    expected.update(backend="usage", saved_error=None)
+    calls = []
+    monkeypatch.setattr(subscriptions, "readings",
+                        lambda **kw: calls.append(kw) or copy.deepcopy(expected), raising=False)
+    monkeypatch.setattr(oc_usage, "_neon_single_account_usage",
+                        lambda label, **kw: copy.deepcopy(item), raising=False)
+    assert oc_usage.main(["--json", "--account", "neon:third"]) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+    assert calls == [{"provider": None, "account": "neon:third"}]
+
+
 def test_proof10_pace_delegates_and_uses_selected_description(db, monkeypatch):
     persist(db, reading(percent=10), T)
     legacy = reading(observed=None, percent=86)
@@ -176,9 +195,9 @@ def test_proof10_pace_delegates_and_uses_selected_description(db, monkeypatch):
     persist(db, reading(percent=99), T+20, key="third")
     persist(db, reading("claude:old", observed=None, percent=12), T)
     rows = quota.display_pace(db, now=T+30)
-    assert {r["account"] for r in rows} == {"neon:third", "claude:old"}
     row = next(r for r in rows if r["account"] == "neon:third")
     assert row["used_percent"] == 86
+    assert {r["account"] for r in rows} == {"neon:third", "claude:old"}
     identity = quota.normalize_window_identity("neon", legacy["windows"][0])
     assert (row["window_scope"], row["window_kind"], row["window_seconds"]) == (
         identity["scope"], identity["kind"], identity["seconds"])
