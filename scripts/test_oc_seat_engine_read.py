@@ -165,11 +165,27 @@ def test_no_row_refuses_by_name():
             (oc_seat.cmd_state, argparse.Namespace(sid="missing_sid", json=False)),
             (oc_seat.cmd_info, argparse.Namespace(sid="missing_sid", tail=0, json=False)),
             (oc_seat.cmd_cancel, argparse.Namespace(sid="missing_sid", note="stop")),
-            (oc_seat.cmd_close, argparse.Namespace(sid="missing_sid")),
         ):
             with pytest.raises(oc_backend.SeatError) as exc:
                 fn(ns, store=store, room=room)
             assert exc.value.code == "no_session_row"
+
+        # [ap:40QKKD] rev 5 §4.1 & fix 304541c1f ([ap:QUJ039], veto [ap:PYIXLH]): oc_seat.stop_session reads
+        # Room.session(sid, tx=tx, live=False) inside Store.write after mark_stopped's I-3 check_caller, so an
+        # unattested cmd_close refuses `no_identity` before any target lookup, and an attested I-3 caller refuses
+        # a missing row with `no_session_row`.
+        with pytest.raises(oc_backend.SeatError) as unauth_exc:
+            oc_seat.cmd_close(argparse.Namespace(sid="missing_sid"), store=store, room=room, env={})
+        assert unauth_exc.value.code == "no_identity"
+
+        caller_env = {
+            "CC_CONTEXT_EXECUTION_ID": "opaque_primary_mgr",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": "secret-1",
+        }
+        with pytest.raises(oc_backend.SeatError) as auth_exc:
+            oc_seat.cmd_close(argparse.Namespace(sid="missing_sid"), store=store, room=room, env=caller_env)
+        assert auth_exc.value.code == "no_session_row"
     finally:
         store.close()
 
