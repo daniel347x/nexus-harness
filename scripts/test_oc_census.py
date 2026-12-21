@@ -732,7 +732,35 @@ def test_new_backup_config_lines_are_the_locked_section_5_11_ones(census):
     assert decisions["kind"] == "tree" and decisions["way"] == "windowed"
     assert decisions["paths"] == ["~/.local/state/opencode-companion/backup"]
     assert decisions["line"] == 100_000_000 and decisions["judged_from"] == "now"
-    assert decisions["owner"] == "[ap:64F35O]"
+    assert decisions["owner"] == "the Manager on duty"
+
+
+def test_census_owners_follow_the_recorded_manager_assignment(census):
+    config = census.load_table()
+    lines = {line['id']: line for line in config['lines']}
+    assigned = set('''
+        store:claude-live store:opencode store:opencode-side store:usage store:tap
+        store:view-summaries store:view-questions store:memory-cap store:history
+        history:trim usage:horizon backup:{unit} backup:store backup:disk
+        memory:available memory:host memory:opencode memory:app memory:keeper
+        memory:proxy pty loop map:behind store:first-inputs store:nexus-data
+        nexus:write nexus:view store:runtime-source runtime:prune store:claude-side
+        log:journal store:neon store:neon-index store:engine store:backup-decisions
+    '''.split())
+    cited = {line['id'] for line in config['lines'] if 'DR-20261221-109' in line['basis']}
+    assert cited == assigned
+    assert all(lines[line_id]['owner'] == 'the Manager on duty' for line_id in assigned)
+    assert config['entry_default']['owner'] == 'the Manager on duty'
+    assert 'DR-20261221-109' in config['entry_default']['basis']
+    assert {line['id'] for line in config['lines'] if line['owner'] == 'b196a429'} == {
+        'store:memory-index', 'store:memory-vectors', 'store:memory-state',
+        'store:memory-claims', 'memory:trim',
+    }
+    assert {line['owner'] for line in config['lines']} == {'the Manager on duty', 'b196a429'}
+    rule = {**lines['history:trim'], 'judged_from': 'now', 'value': NOW,
+            'record': {'at': census.stamp(NOW), 'ok': False}}
+    report = census.judge(table(rule), measured(rule), now=NOW)
+    assert report['items'][0]['detail']['owner'] == 'the Manager on duty'
 
 
 def test_backup_config_uses_the_catalog_loader_directly(census, monkeypatch):
@@ -897,7 +925,7 @@ def test_table_failure_also_removes_its_copy(census, tmp_path):
 def test_locked_table_has_every_explicit_line_and_the_right_lines():
     config = json.loads((ROOT / "config/census.json").read_text())
     lines = {r["id"]: r for r in config["lines"]}
-    assert len(config["roots"]) == 10 and config["revision"] == "P4-2.10-w7"
+    assert len(config["roots"]) == 10 and config["revision"] == "P4-2.10-w8"
     assert "~/oc-worktrees" in config["roots"]
     assert "/var/lib/opencode-companion/runtime" in config["roots"]
     expected = {"store:claude-live", "store:opencode", "store:opencode-side", "store:neon", "store:usage",

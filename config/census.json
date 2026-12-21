@@ -1,5 +1,5 @@
 {
-  "revision": "P4-2.10-w7",
+  "revision": "P4-2.10-w8",
   "about": "P4 [ap:4DPUFC] rev 2.8 limits table plus [ap:YPAYMJ] Amendment 3 and [ap:PYL0DZ] item 5 (kept M1 windows e6f397d3): the one limits table. Decimal GB and MB, binary GiB and MiB. Missing activation evidence means measured, pending activation. After the destination keeper declares arrival, set after_arrival to true on the affected lines and bump revision; the producer then carries that literal flag in item detail. It is absent today.",
   "roots": [
     "~/.local/state/opencode-companion",
@@ -21,8 +21,8 @@
     "line": null,
     "growth_7d": 6000000,
     "judged_from": "now",
-    "owner": "the watch seat",
-    "basis": "P4 section 4.2: every other top-level entry, while it has no class"
+    "owner": "the Manager on duty",
+    "basis": "P4 section 4.2: every other top-level entry, while it has no class; owner assigned by DR-20261221-109"
   },
   "lines": [
     {
@@ -30,42 +30,42 @@
       "paths": ["~/.claude/projects", "~/.local/state/opencode-companion/claude-headless/????????-????-????-????-????????????"],
       "way": "windowed", "line": 25000000000,
       "judged_from": {"activation": "S1:first_trim", "after_days": 30},
-      "rule": "history:trim", "owner": "[ap:2250HK]", "basis": "rev 3 section 5.8, S1"
+      "rule": "history:trim", "owner": "the Manager on duty", "basis": "rev 3 section 5.8, S1; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:opencode", "kind": "sqlite",
       "paths": ["~/.local/share/opencode/opencode.db"], "backup_group": "B",
       "way": "windowed", "line": 6000000000,
       "judged_from": {"activation": "S1:first_trim", "after_days": 30},
-      "rule": "history:trim", "owner": "[ap:2250HK]", "basis": "rev 3 section 5.4, S3"
+      "rule": "history:trim", "owner": "the Manager on duty", "basis": "rev 3 section 5.4, S3; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:opencode-side", "kind": "tree",
       "paths": ["~/.local/share/opencode/shell", "~/.local/share/opencode/tool-output", "~/.local/share/opencode/snapshot"],
       "way": "windowed", "line": 2000000000,
       "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.4; native seven-day pruning"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.4; native seven-day pruning; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:neon", "kind": "tree",
       "paths": ["~/.local/state/opencode-companion/claude-headless/antigravity", "~/.gemini/antigravity-cli/conversations", "~/.gemini/antigravity-cli/brain"],
       "way": "windowed", "line": 25000000000,
       "judged_from": "now",
-      "rule": "history:trim", "owner": "[ap:AK9X3T]", "basis": "rev 3 section 5.3"
+      "rule": "history:trim", "owner": "the Manager on duty", "basis": "rev 3 section 5.3; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:usage", "kind": "sqlite",
       "paths": ["~/.local/state/opencode-companion/usage.sqlite"], "backup_group": "E",
       "way": "windowed", "line": 8000000000,
       "judged_from": {"activation": "S4", "after_days": 14},
-      "rule": "usage:horizon", "owner": "[ap:2250HK]", "basis": "rev 3 section 5.5, S4"
+      "rule": "usage:horizon", "owner": "the Manager on duty", "basis": "rev 3 section 5.5, S4; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:tap", "kind": "file",
       "paths": ["~/.local/state/opencode-payload-proxy/openai-usage*.jsonl"],
       "way": "windowed", "line": 300000000,
       "judged_from": {"activation": "S4", "after_days": 14},
-      "rule": "usage:horizon", "owner": "[ap:2250HK]", "basis": "rev 3 section 5.5, S4"
+      "rule": "usage:horizon", "owner": "the Manager on duty", "basis": "rev 3 section 5.5, S4; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:memory-index", "kind": "sqlite",
@@ -99,7 +99,7 @@
       "id": "store:backup-decisions", "kind": "tree",
       "paths": ["~/.local/state/opencode-companion/backup"],
       "way": "windowed", "line": 100000000, "judged_from": "now",
-      "owner": "[ap:64F35O]", "basis": "rev 3 section 5.11; the one shared decision ledger (active/consumed) and shrink credits, pruned at 90 days, 0.1 GB"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.11; the one shared decision ledger (active/consumed) and shrink credits, pruned at 90 days, 0.1 GB; owner assigned by DR-20261221-109"
     },
     {
       "id": "memory:trim", "kind": "status",
@@ -113,60 +113,60 @@
       "paths": ["~/.local/state/opencode-companion/view-summaries"],
       "exclude": ["~/.local/state/opencode-companion/view-summaries/v2/questions"],
       "way": "windowed", "line": 4000000000, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.8; its own seven-day idle sweep, S0 measures only"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.8; its own seven-day idle sweep, S0 measures only; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:view-questions", "kind": "tree",
       "paths": ["~/.local/state/opencode-companion/view-summaries/v2/questions"],
       "way": "archive", "line": 2000000000, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "[ap:NO3P6I] section 1.4; permanent by contract, watch only"
+      "owner": "the Manager on duty", "basis": "[ap:NO3P6I] section 1.4; permanent by contract, watch only; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:memory-cap", "kind": "sqlite",
       "paths": ["~/.local/state/opencode-companion/memory-cap/events.sqlite3"],
       "way": "windowed", "line": 500000000, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.8; its own seven-day prune"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.8; its own seven-day prune; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:engine", "kind": "sqlite",
       "paths": ["~/.local/state/opencode-companion/engine/engine.sqlite3"], "backup_group": "N",
       "way": "windowed", "line": 500000000, "judged_from": "now",
-      "owner": "[ap:KAGHVA]", "basis": "rev 3 section 5.8, E1; live bytes and WAL reported separately"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.8, E1; live bytes and WAL reported separately; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:history", "kind": "sqlite",
       "paths": ["~/.local/state/opencode-companion/history/archive.sqlite3"], "backup_group": "D",
       "way": "archive", "line": 20000000000, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.8, S1 watch only; permanent archive"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.8, S1 watch only; permanent archive; owner assigned by DR-20261221-109"
     },
     {
       "id": "history:trim", "kind": "status",
       "source": {"type": "daily_record", "path": "~/.local/state/opencode-companion/history/trim-status.json", "activation": "S1"},
       "way": "windowed", "line": {"stale_seconds": 129600},
       "judged_from": {"activation": "S1", "after_days": 0},
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.2; P4 section 4.1 status contract, S1"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.2; P4 section 4.1 status contract, S1; owner assigned by DR-20261221-109"
     },
     {
       "id": "usage:horizon", "kind": "status",
       "source": {"type": "daily_record", "path": "~/.local/state/opencode-companion/usage-horizon/status.json", "activation": "S4"},
       "way": "windowed", "line": {"stale_seconds": 129600},
       "judged_from": {"activation": "S4", "after_days": 0},
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.5; P4 section 4.1 status contract, S4"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.5; P4 section 4.1 status contract, S4; owner assigned by DR-20261221-109"
     },
     {
       "id": "backup:{unit}", "kind": "status", "source": {"type": "backup_units"},
       "way": "alarm", "line": {"daily_seconds": 2700}, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.7, S5; result, duration and MemoryPeak"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.7, S5; result, duration and MemoryPeak; owner assigned by DR-20261221-109"
     },
     {
       "id": "backup:store", "kind": "tree", "paths": ["/mnt/e/WSL-Backup"],
       "way": "alarm", "line": 500000000000, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.7, S5"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.7, S5; owner assigned by DR-20261221-109"
     },
     {
       "id": "backup:disk", "kind": "status", "source": {"type": "disk_free", "path": "/mnt/e"},
       "way": "alarm", "line": 1099511627776, "comparison": "below", "reason": "disk_low",
-      "judged_from": "now", "owner": "[ap:2250HK]", "basis": "rev 3 section 5.7, S5"
+      "judged_from": "now", "owner": "the Manager on duty", "basis": "rev 3 section 5.7, S5; owner assigned by DR-20261221-109"
     },
     {
       "id": "backup:unaccounted", "kind": "status",
@@ -178,49 +178,49 @@
     {
       "id": "memory:available", "kind": "status", "source": {"type": "vitals_memory"},
       "way": "alarm", "line": 53687091200, "comparison": "below", "span_seconds": 600,
-      "judged_from": "now", "owner": "[ap:2250HK]", "basis": "rev 3 section 4.8"
+      "judged_from": "now", "owner": "the Manager on duty", "basis": "rev 3 section 4.8; owner assigned by DR-20261221-109"
     },
     {
       "id": "memory:host", "kind": "process",
       "source": {"executable_paths": ["*/python*"], "comm_patterns": ["python*"], "script_paths": ["/var/lib/opencode-companion/runtime/*/scripts/claude_host.py", "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_host.py"]},
       "way": "alarm", "line": 2147483648, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 4.8, host core only"
+      "owner": "the Manager on duty", "basis": "rev 3 section 4.8, host core only; owner assigned by DR-20261221-109"
     },
     {
       "id": "memory:opencode", "kind": "process",
       "source": {"executable_paths": ["*/opencode"], "args": ["serve"]},
       "way": "alarm", "line": 2147483648, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 4.8"
+      "owner": "the Manager on duty", "basis": "rev 3 section 4.8; owner assigned by DR-20261221-109"
     },
     {
       "id": "memory:app", "kind": "process",
       "source": {"executable_paths": ["*/python*"], "script_paths": ["/var/lib/opencode-companion/runtime/*/transcription-pane/server.py", "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/server.py"]},
       "way": "alarm", "line": 3221225472, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 4.8"
+      "owner": "the Manager on duty", "basis": "rev 3 section 4.8; owner assigned by DR-20261221-109"
     },
     {
       "id": "memory:keeper", "kind": "process",
       "source": {"executable_paths": ["*/python*"], "script_paths": ["/var/lib/opencode-companion/runtime/*/scripts/oc_engine.py", "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_engine.py"], "args": ["run"]},
       "way": "alarm", "line": 2147483648, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 4.8"
+      "owner": "the Manager on duty", "basis": "rev 3 section 4.8; owner assigned by DR-20261221-109"
     },
     {
       "id": "memory:proxy", "kind": "process",
       "source": {"executable_paths": ["*/python*"], "script_paths": ["/var/lib/opencode-companion/runtime/*/proxy/oc_payload_proxy.py", "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/proxy/oc_payload_proxy.py"]},
       "way": "alarm", "line": 2147483648, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 4.8"
+      "owner": "the Manager on duty", "basis": "rev 3 section 4.8; owner assigned by DR-20261221-109"
     },
     {
       "id": "pty", "kind": "process",
       "source": {"executable_paths": ["*/opencode-pty"], "args": ["daemon"]},
       "way": "alarm", "line": 4294967296, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.8, S7; an operator chooses any later recycle"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.8, S7; an operator chooses any later recycle; owner assigned by DR-20261221-109"
     },
     {
       "id": "loop", "kind": "status", "source": {"type": "vitals_loop"},
       "way": "alarm", "line": {"stall_ms": 2000, "lag_p99_ms": 500, "hourly_busy_pct": 20},
       "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 sections 9 and 11, line 3"
+      "owner": "the Manager on duty", "basis": "rev 3 sections 9 and 11, line 3; owner assigned by DR-20261221-109"
     },
     {
       "id": "workflowy", "kind": "status",
@@ -253,7 +253,7 @@
       "source": {"type": "map", "path": "~/.local/state/opencode-companion/map-refresh/25a49a99-1dbc-4f66-9cd3-d8a9f60ec976.json"},
       "way": "alarm", "line": 86400,
       "judged_from": {"activation": "C11.1", "after_days": 0},
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.9; oldest unrefreshed first-parent commit on main, C11.1"
+      "owner": "the Manager on duty", "basis": "rev 3 section 5.9; oldest unrefreshed first-parent commit on main, C11.1; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:neon-index", "kind": "sqlite",
@@ -261,16 +261,16 @@
       "source": {"type": "neon_index", "conversations_path": "~/.gemini/antigravity-cli/conversations"},
       "way": "windowed", "line": 2000000000,
       "judged_from": "now",
-      "owner": "[ap:AK9X3T]",
-      "basis": "P4 section 4.2: physical bytes, WAL bytes, live vs free pages from header, saved conversation count ([ap:2CF1GK])"
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.2: physical bytes, WAL bytes, live vs free pages from header, saved conversation count ([ap:2CF1GK]); owner assigned by DR-20261221-109"
     },
     {
       "id": "store:first-inputs", "kind": "tree",
       "paths": ["~/.local/state/opencode-companion/first-inputs"],
       "way": "windowed", "line": 300000000,
       "judged_from": {"activation": "S1:first_trim", "after_days": 30},
-      "rule": "history:trim", "owner": "[ap:2250HK]",
-      "basis": "P4 section 4.2, 4.4, S2: 74 MB in 1,756 files on 12-07; each file leaves with its conversation's forget"
+      "rule": "history:trim", "owner": "the Manager on duty",
+      "basis": "P4 section 4.2, 4.4, S2: 74 MB in 1,756 files on 12-07; each file leaves with its conversation's forget; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:nexus-data", "kind": "tree",
@@ -281,8 +281,8 @@
         "status_path": "~/.local/state/opencode-companion/export/status.json"
       },
       "way": "archive", "line": 40000000000, "churn_7d_limit": 50000000, "judged_from": "now",
-      "owner": "[ap:2250HK]",
-      "basis": "P4 section 4.2, 4.4, S10.6: writable copy .git and working tree (weekly on E:, daily on ~/nexus-data after S10.5); 50 MB 7-day churn check"
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.2, 4.4, S10.6: writable copy .git and working tree (weekly on E:, daily on ~/nexus-data after S10.5); 50 MB 7-day churn check; owner assigned by DR-20261221-109"
     },
     {
       "id": "nexus:write", "kind": "status",
@@ -290,8 +290,8 @@
       "way": "alarm",
       "line": {"foreground_wait_s": 10, "oldest_request_s": 300, "apply_s_p50": 1, "stale_seconds": 3600},
       "judged_from": {"activation": "S10", "after_days": 0},
-      "owner": "[ap:2250HK]",
-      "basis": "P4 section 4.1, 4.2, S10.6: foreground wait > 10 s, pending request > 5 min, median apply > 1 s (from S10.5), stale > 1 h"
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.1, 4.2, S10.6: foreground wait > 10 s, pending request > 5 min, median apply > 1 s (from S10.5), stale > 1 h; owner assigned by DR-20261221-109"
     },
     {
       "id": "nexus:view", "kind": "status",
@@ -299,8 +299,8 @@
       "way": "alarm",
       "line": {"view_behind_s": 900, "stale_seconds": 3600},
       "judged_from": {"activation": "S10.5", "after_days": 0},
-      "owner": "[ap:2250HK]",
-      "basis": "P4 section 4.2, S10.5: E: clone more than 15 minutes behind Linux copy, or publication blocked"
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.2, S10.5: E: clone more than 15 minutes behind Linux copy, or publication blocked; owner assigned by DR-20261221-109"
     },
     {
       "id": "store:runtime-source", "kind": "tree",
@@ -309,16 +309,16 @@
       "way": "windowed", "line": 4000000000,
       "judged_from": "now",
       "rule": "runtime:prune",
-      "owner": "[ap:2250HK]",
-      "basis": "P4 section 4.1, 4.2, 11d: per-commit published-source trees and hardlinked blob pool, daily SourceStore.prune, 2,000,000-entry walk ceiling, 4 GB plateau line"
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.1, 4.2, 11d: per-commit published-source trees and hardlinked blob pool, daily SourceStore.prune, 2,000,000-entry walk ceiling, 4 GB plateau line; owner assigned by DR-20261221-109"
     },
     {
       "id": "runtime:prune", "kind": "status",
       "source": {"type": "runtime_prune"},
       "way": "windowed", "line": {"stale_seconds": 129600, "worktrees_unknown_days": 7},
       "judged_from": "now",
-      "owner": "[ap:2250HK]",
-      "basis": "P4 section 4.1, 4.2, 11d: runtime-source prune status record from source prune (or not recorded)"
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.1, 4.2, 11d: runtime-source prune status record from source prune (or not recorded); owner assigned by DR-20261221-109"
     },
     {
       "id": "scratch:oc-scratch", "kind": "tree",
@@ -357,15 +357,15 @@
       "paths": ["~/.claude"],
       "exclude": ["~/.claude/projects"],
       "way": "alarm", "line": 1000000000, "judged_from": "now",
-      "owner": "[ap:2250HK]",
-      "basis": "P4 section 4.4, S0: ~/.claude excluding projects (plugins, skills, session-env, shell-snapshots, sessions); alarm only, no pruner built yet"
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.4, S0: ~/.claude excluding projects (plugins, skills, session-env, shell-snapshots, sessions); alarm only, no pruner built yet; owner assigned by DR-20261221-109"
     },
     {
       "id": "log:journal", "kind": "status",
       "source": {"type": "journal_usage"},
       "way": "archive", "line": null, "judged_from": "now",
-      "owner": "[ap:2250HK]",
-      "basis": "P4 section 4.4: reported on purpose; journald's own cap bounds system and user journals"
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.4: reported on purpose; journald's own cap bounds system and user journals; owner assigned by DR-20261221-109"
     }
   ]
 }
