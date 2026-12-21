@@ -52,7 +52,9 @@ from .worker import (
     _target_program_lifecycle,
     check_claim_predicates,
     inspect_recipient,
+    notify_session_deleted,
     read_halt_lock,
+    session_deleted,
 )
 
 
@@ -165,6 +167,7 @@ class _ReadOnlyTxView:
 
     def __init__(self, snap: Any) -> None:
         self._snap = snap
+        self.store = snap.store
 
     def execute(self, sql: str, args: Any = ()) -> _ReadOnlyCursor:
         return _ReadOnlyCursor(self._snap.read(sql, args))
@@ -241,30 +244,15 @@ def _evaluate_program_blocked_notice(
         read_proc=read_proc,
         boot_id_path=boot_id_path,
     )
-    if disp["program_lifecycle"] != "open" or disp["disposition"] not in ("holder_closed", "no_holder"):
+    if disp["program_lifecycle"] != "open" or disp["disposition"] != "no_holder":
         return None
 
     holder = disp["holder_row"]
     if not is_current_f5_report:
-        holder_closed_at_or_after_accept = (
-            disp["disposition"] == "holder_closed"
-            and holder is not None
-            and holder["close_requested_at"] is not None
-            and row["created_at"] is not None
-            and float(holder["close_requested_at"]) >= float(row["created_at"])
-        )
-        if not holder_closed_at_or_after_accept:
-            sender = row["sender"]
-            sender_row = (
-                tx.execute(
-                    "SELECT close_requested_at FROM sessions WHERE id = ?",
-                    (sender,),
-                ).fetchone()
-                if isinstance(sender, str) and sender
-                else None
-            )
-            if sender_row is not None and sender_row["close_requested_at"] is None:
-                return None
+        sender = row["sender"]
+        sender_row = tx.execute("SELECT id FROM sessions WHERE id = ?", (sender,)).fetchone()
+        if sender_row is not None and not session_deleted(tx, sender):
+            return None
 
         target = state_messages.resolve_sender_notice_target(
             tx,
@@ -280,10 +268,7 @@ def _evaluate_program_blocked_notice(
     holder_token = str(holder["id"]) if holder is not None else "no-holder"
     notice_key = f"program-blocked:{mid}:{holder_token}:{target}"
     prog_id = str(disp["program"] or to_addr[len("program:") :])
-    if disp["disposition"] == "holder_closed" and holder is not None:
-        reason_detail = f"holder_closed (holder {holder['id']} has close requested)"
-    else:
-        reason_detail = "no_holder (no current Conductor)"
+    reason_detail = "no_holder (no current Conductor)"
     body = (
         f"Message M-{mid} ({row['kind']}) to {to_addr} is blocked ({reason_detail}): "
         f"stored (waiting), NOT delivered; resume required "
@@ -680,7 +665,7 @@ class Mail:
                         traceback.print_exc(file=sys.stderr)
                         errors.append(f"launch-settle:M-{mid}: {type(exc).__name__}: {exc}")
 
-        # Step 2: Final-fact returns on waiting rows (superseded, or session_closed on a closed target: flag or everyday park, never idle; NEVER sealed)
+        # Step 2: final-fact returns on waiting rows (superseded or purged direct target).
         # and post-acceptance program-blocked notices (leaving program waiting rows strictly waiting).
         return_candidates: list[int] = []
         blocked_candidates: list[int] = []
@@ -697,8 +682,7 @@ class Mail:
                     return_candidates.append(mid)
                     continue
                 if not _is_seat_address(row["to"]):
-                    srows = snap.read("SELECT close_requested_at, parked_reason FROM sessions WHERE id = ?", (row["to"],))
-                    if srows and state_sessions.row_is_closed(srows[0]):
+                    if session_deleted(view, row["to"]):
                         return_candidates.append(mid)
                     continue
                 blocked = _evaluate_program_blocked_notice(
@@ -733,88 +717,15 @@ class Mail:
                         return {"id": _mid, "returned_why": "superseded"}
                     return None
                 if not _is_seat_address(fresh["to"]):
-                    srow = cur_tx.execute(
-                        "SELECT close_requested_at, parked_reason FROM sessions WHERE id = ?",
-                        (fresh["to"],),
-                    ).fetchone()
-                    if srow is not None and state_sessions.row_is_closed(srow):
+                    if session_deleted(cur_tx, fresh["to"]):
                         cur = cur_tx.execute(
-                            "UPDATE messages SET state = 'returned', returned_why = 'session_closed' "
+                            "UPDATE messages SET state = 'returned', returned_why = 'session_deleted' "
                             "WHERE id = ? AND state = 'waiting'",
                             (_mid,),
                         )
                         if cur.rowcount == 1:
-                            if (
-                                fresh["kind"] in _BLOCKED_NOTICE_KINDS
-                                and fresh["sender"] != "job:oc-base-warm"
-                            ):
-                                sender = fresh["sender"]
-                                target = state_messages.resolve_sender_notice_target(
-                                    cur_tx,
-                                    sender,
-                                    exclude_to=fresh["to"],
-                                    fallback_if_excluded=None,
-                                )
-                                if target is not None:
-                                    carry_ids = [
-                                        int(r["id"])
-                                        for r in cur_tx.execute(
-                                            "SELECT id FROM messages WHERE carry_of = ? ORDER BY id ASC",
-                                            (root_id,),
-                                        ).fetchall()
-                                    ]
-                                    chain_ids = sorted({root_id, _mid, *carry_ids})
-                                    ring_wakes = tuple(f"covered:{cid}" for cid in chain_ids)
-                                    ring_addresses = [target]
-                                    sender_row = (
-                                        cur_tx.execute(
-                                            "SELECT id, seat, holds_seat, close_requested_at "
-                                            "FROM sessions WHERE id = ?",
-                                            (sender,),
-                                        ).fetchone()
-                                        if isinstance(sender, str) and sender
-                                        else None
-                                    )
-                                    if (
-                                        sender_row is not None
-                                        and sender_row["close_requested_at"] is None
-                                        and sender_row["holds_seat"] == 1
-                                        and sender_row["seat"] == target
-                                        and sender_row["id"] != target
-                                    ):
-                                        ring_addresses.append(str(sender_row["id"]))
-                                    wake_ph = ", ".join("?" for _ in ring_wakes)
-                                    ring_rows: list[Any] = []
-                                    for ring_addr in ring_addresses:
-                                        ring_rows.extend(
-                                            cur_tx.execute(
-                                                f'SELECT id, carry_of FROM messages '
-                                                f'WHERE "to" = ? AND state = \'waiting\' '
-                                                f"AND kind = 'ring' AND wake IN ({wake_ph}) "
-                                                f"ORDER BY id ASC",
-                                                (ring_addr, *ring_wakes),
-                                            ).fetchall()
-                                        )
-                                    already_ringing = any(
-                                        not state_messages.is_superseded(
-                                            cur_tx,
-                                            int(r["carry_of"]) if r["carry_of"] is not None else int(r["id"]),
-                                        )
-                                        for r in ring_rows
-                                    )
-                                    if not already_ringing:
-                                        state_messages.notice(
-                                            cur_tx,
-                                            key=f"session-closed:{_mid}:{target}",
-                                            sender="engine",
-                                            to=target,
-                                            body=(
-                                                f"Message M-{_mid} ({fresh['kind']}) to closed session {fresh['to']} "
-                                                f"was not delivered (returned: session_closed)"
-                                            ),
-                                            now=ts,
-                                        )
-                            return {"id": _mid, "returned_why": "session_closed"}
+                            notify_session_deleted(cur_tx, dict(fresh), now=ts)
+                            return {"id": _mid, "returned_why": "session_deleted"}
                 return None
 
             res = _run_tx(f"return-waiting:M-{mid}", _return_one)

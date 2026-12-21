@@ -135,6 +135,14 @@ def _patch_process(monkeypatch: pytest.MonkeyPatch, verdict_by_pid: dict[int | N
     monkeypatch.setattr(sessions_mod, "read_process", _fake_read_process)
 
 
+def _seed_purged(store: Store, sid: str, *, engine: str = "opencode") -> None:
+    with store.write("purge") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO purges (target, engine, state, members_json) VALUES (?, ?, 'purged', '[]')",
+            (sid, engine),
+        )
+
+
 def _seed_session_row(
     store: Store,
     sid: str,
@@ -148,13 +156,18 @@ def _seed_session_row(
     pid_start: int | None = None,
     boot_id: str | None = None,
     generation: int | None = None,
-    close_requested_at: float | None = None,
-    close_requested_by: str | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
     started_by_job: str | None = None,
     program: str | None = None,
     now: float = _NOW,
 ) -> None:
     eff_gen = generation if generation is not None else (1 if engine in ("claude", "antigravity") else None)
+    eff_stop_gen = (
+        stop_act_generation
+        if stop_act_generation is not None
+        else (eff_gen if live_state == "stopped" and engine in ("claude", "antigravity") else None)
+    )
     eff_boot = boot_id if boot_id is not None else ("boot-test-1" if engine in ("claude", "antigravity") else None)
     eff_bind = _CC_BINDING_SHA256 if engine in ("claude", "antigravity") else None
     eff_run_dir = "/tmp/test-run" if engine in ("claude", "antigravity") else None
@@ -169,7 +182,7 @@ def _seed_session_row(
                 spool, read_offset, seat, seat_number, holds_seat, seat_input,
                 covered_seq, stop_kind, stopped_at,
                 context_tokens, context_window, context_at,
-                started_at, started_by_job, close_requested_at, close_requested_by,
+                started_at, started_by_job, live_state, stop_act_generation, last_activity_at,
                 engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
                 drained_generation, close_on_done, label, excluded_families, prompt_source
             ) VALUES (
@@ -179,7 +192,7 @@ def _seed_session_row(
                 NULL, NULL, ?, ?, ?, NULL,
                 0, NULL, NULL,
                 NULL, NULL, NULL,
-                ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
                 NULL, ?, NULL, ?, ?, ?, NULL,
                 NULL, 0, NULL, NULL, NULL
             )""",
@@ -199,8 +212,9 @@ def _seed_session_row(
                 holds_seat,
                 now,
                 started_by_job,
-                close_requested_at,
-                close_requested_by,
+                live_state,
+                eff_stop_gen,
+                now,
                 "program" if program else "freestanding",
                 eff_run_dir,
                 eff_cwd,
@@ -331,8 +345,7 @@ def test_recover_eligible_unheld_closed_gone_holds_alive_not_known(
         seat="role:allocator",
         seat_number=3,
         holds_seat=0,
-        close_requested_at=_NOW - 50.0,
-        close_requested_by="mgr-primary-1",
+        live_state="stopped",
     )
     _patch_process(monkeypatch, {2001: "gone"})
 
@@ -357,13 +370,14 @@ def test_recover_eligible_unheld_closed_gone_holds_alive_not_known(
     assert by_role["inbox"]["detail"] == "opencode_holder_unclosed"
     assert room.seat("role:inbox")["data"]["holder"] == "oc-inbox-1"
 
-    # Claude process_gone replaced; N-7 leaves cc-desk-gone UNCLOSED while X2 retires its waiting deadline ('retired').
+    # Claude process_gone replaced; N-7 leaves cc-desk-gone unmarked while X2 retires its waiting deadline ('retired').
     assert by_role["desk"]["status"] == "recovered"
     assert by_role["desk"]["reason"] == "process_gone"
     assert by_role["desk"]["session"] == "oc-new-desk"
     assert by_role["desk"]["seat_number"] == 21
     old_desk = room.session("cc-desk-gone", live=False)["data"]
-    assert old_desk["close_requested_at"] is None
+    assert old_desk["live_state"] == "running"
+    assert old_desk["ended_by_act"] is False
     assert old_desk["holds_seat"] == 0
     old_desk_dl = room.deadline("cc-desk-gone")["data"]
     assert old_desk_dl["message"]["state"] == "returned"
@@ -378,12 +392,24 @@ def test_recover_eligible_unheld_closed_gone_holds_alive_not_known(
     assert by_role["allocator"]["session"] == "oc-new-alloc"
     assert by_role["allocator"]["seat_number"] == 4
 
-    # Close-requested OpenCode inbox holder becomes eligible and is recovered as #11.
+    # Act-stopped OpenCode inbox holder is NOT replaced (mail wakes it: noop/stopped, §5.4).
     with store.write("state") as tx:
-        tx.execute(
-            "UPDATE sessions SET close_requested_at = ?, close_requested_by = 'mgr-primary-1' WHERE id = 'oc-inbox-1'",
-            (_NOW + 20.0,),
-        )
+        tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = 'oc-inbox-1'")
+    res_stopped = oc_standing.recover(
+        role="inbox",
+        store=store,
+        room=room,
+        env={},
+        now=_NOW + 25.0,
+        catalog=_CATALOG,
+        choose_seat_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("stopped holder wakes on mail")),
+    )
+    assert res_stopped["failed"] is False
+    assert res_stopped["outcomes"][0]["status"] == "noop"
+    assert res_stopped["outcomes"][0]["reason"] == "stopped"
+
+    # Purged OpenCode inbox holder becomes eligible and is recovered as #11.
+    _seed_purged(store, "oc-inbox-1", engine="opencode")
     res2 = oc_standing.recover(
         role="inbox",
         store=store,
@@ -395,7 +421,7 @@ def test_recover_eligible_unheld_closed_gone_holds_alive_not_known(
     )
     assert res2["failed"] is False
     assert res2["outcomes"][0]["status"] == "recovered"
-    assert res2["outcomes"][0]["reason"] == "close_requested"
+    assert res2["outcomes"][0]["reason"] == "session_deleted"
     assert res2["outcomes"][0]["session"] == "oc-new-closed"
     assert res2["outcomes"][0]["seat_number"] == 11
 
@@ -491,7 +517,7 @@ def test_recover_seating_writes_first_input_once_and_deadline(
     _seed_primary(store)
     _attest_unit(monkeypatch, tmp_path, "oc-standing-recover.service")
 
-    # Seed closed inbox holder #7 with one uncovered seat-addressed passed message.
+    # Seed purged inbox holder #7 with one uncovered seat-addressed passed message.
     _seed_session_row(
         store,
         "oc-inbox-7",
@@ -499,9 +525,9 @@ def test_recover_seating_writes_first_input_once_and_deadline(
         seat="role:inbox",
         seat_number=7,
         holds_seat=1,
-        close_requested_at=_NOW - 5.0,
-        close_requested_by="mgr-primary-1",
+        live_state="stopped",
     )
+    _seed_purged(store, "oc-inbox-7", engine="opencode")
     with store.write("state") as tx:
         tx.execute(
             """INSERT INTO messages (
@@ -632,7 +658,7 @@ def test_recover_seating_writes_first_input_once_and_deadline(
                 "unknown_proc_entries": [],
             }
 
-    close_res = oc_seat.close_session(
+    close_res = oc_seat.stop_session(
         "cc-recover-started-1",
         store=store,
         room=room,
@@ -641,8 +667,11 @@ def test_recover_seating_writes_first_input_once_and_deadline(
         attested_actor=True,
     )
     assert close_res["changed"] is True
-    assert room.session("cc-recover-started-1", live=False)["data"]["close_requested_by"] == "job:oc-standing-recover"
-    assert room.deadline("cc-recover-started-1")["data"]["message"]["state"] == "returned"
+    assert close_res["status"] == "stopped"
+    stopped_cc = room.session("cc-recover-started-1", live=False)["data"]
+    assert stopped_cc["live_state"] == "stopped"
+    assert stopped_cc["ended_by_act"] is True
+    assert room.deadline("cc-recover-started-1")["data"]["message"]["state"] == "waiting"
     assert host_calls == [("close_session", {"session_id": "cc-recover-started-1", "generation": 1})]
 
 
@@ -650,7 +679,7 @@ def test_recover_seating_writes_first_input_once_and_deadline(
 
 
 def test_recover_closes_its_start_on_cas_loss(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """When holder changes or stand-down lands between Tx 1 and Tx 2, Tx 2 rolls back and S_new is closed via X-4."""
+    """When holder changes or stand-down lands between Tx 1 and Tx 2, Tx 2 rolls back and S_new is stopped via stop_session."""
     store = _make_store()
     room = Room(store)
     primary_env = _seed_primary(store)
@@ -663,13 +692,13 @@ def test_recover_closes_its_start_on_cas_loss(monkeypatch: pytest.MonkeyPatch, t
         seat="role:inbox",
         seat_number=1,
         holds_seat=1,
-        close_requested_at=_NOW - 10.0,
-        close_requested_by="mgr-primary-1",
+        live_state="stopped",
     )
+    _seed_purged(store, "oc-inbox-1", engine="opencode")
     interrupted: list[str] = []
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: interrupted.append(sid))
 
-    # Case A: holder changes between Tx 1 and Tx 2 -> holder_changed -> S_new closed by job:oc-standing-recover.
+    # Case A: holder changes between Tx 1 and Tx 2 -> holder_changed -> S_new stopped by job:oc-standing-recover.
     def _start_then_race_holder(**kwargs: Any) -> str:
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **_kw: {"id": "oc-loser-1"})
         sid = oc_seat._start_engine_session(**kwargs)
@@ -697,12 +726,12 @@ def test_recover_closes_its_start_on_cas_loss(monkeypatch: pytest.MonkeyPatch, t
     assert out_a["closed_new_session"] == "oc-loser-1"
     loser_a = room.session("oc-loser-1", live=False)["data"]
     assert loser_a["holds_seat"] == 0
-    assert loser_a["close_requested_at"] is not None
-    assert loser_a["close_requested_by"] == "job:oc-standing-recover"
-    assert room.deadline("oc-loser-1")["data"]["message"]["state"] == "returned"
+    assert loser_a["live_state"] == "stopped"
+    assert loser_a["ended_by_act"] is True
+    assert room.deadline("oc-loser-1")["data"]["message"]["state"] == "waiting"
     assert "oc-loser-1" in interrupted
 
-    # Case B: stand-down lands between Tx 1 and Tx 2 -> Tx 2 recheck refuses stood_down -> S_new closed via X-4.
+    # Case B: stand-down lands between Tx 1 and Tx 2 -> Tx 2 recheck refuses stood_down -> S_new stopped via stop_session.
     _seed_session_row(
         store,
         "oc-alloc-5",
@@ -710,9 +739,9 @@ def test_recover_closes_its_start_on_cas_loss(monkeypatch: pytest.MonkeyPatch, t
         seat="role:allocator",
         seat_number=5,
         holds_seat=1,
-        close_requested_at=_NOW - 5.0,
-        close_requested_by="mgr-primary-1",
+        live_state="stopped",
     )
+    _seed_purged(store, "oc-alloc-5", engine="opencode")
 
     def _start_then_stand_down(**kwargs: Any) -> str:
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **_kw: {"id": "oc-loser-2"})
@@ -738,8 +767,9 @@ def test_recover_closes_its_start_on_cas_loss(monkeypatch: pytest.MonkeyPatch, t
     assert rc_b == oc_standing.EXIT_REFUSED
     loser_b = room.session("oc-loser-2", live=False)["data"]
     assert loser_b["holds_seat"] == 0
-    assert loser_b["close_requested_by"] == "job:oc-standing-recover"
-    assert room.deadline("oc-loser-2")["data"]["message"]["state"] == "returned"
+    assert loser_b["live_state"] == "stopped"
+    assert loser_b["ended_by_act"] is True
+    assert room.deadline("oc-loser-2")["data"]["message"]["state"] == "waiting"
     assert "oc-loser-2" in interrupted
     assert primary_env  # keep primary fixture referenced
 
@@ -748,20 +778,21 @@ def test_recover_closes_its_start_on_cas_loss(monkeypatch: pytest.MonkeyPatch, t
 
 
 def test_recover_holds_stood_down_seat(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """stop -> recover holds stood_down (even with close_requested_at set); unheld also holds; manual hand-over supersedes."""
+    """stop -> recover holds stood_down (even with act-stop set); unheld also holds; manual hand-over supersedes."""
     store = _make_store()
     room = Room(store)
     primary_env = _seed_primary(store)
     _seed_session_row(store, "oc-inbox-1", engine="opencode", seat="role:inbox", seat_number=1, holds_seat=1)
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda _sid: None)
 
-    # Primary stands down inbox (#1). Note close_requested_at is set while holds_seat stays 1!
+    # Primary stands down inbox (#1). Note live_state='stopped' while holds_seat stays 1!
     oc_standing.stop("inbox", store=store, room=room, env=primary_env, now=_NOW, stop_engine_fn=lambda *a, **k: None)
     stopped_row = room.session("oc-inbox-1", live=False)["data"]
-    assert stopped_row["close_requested_at"] is not None
+    assert stopped_row["live_state"] == "stopped"
+    assert stopped_row["ended_by_act"] is True
     assert stopped_row["holds_seat"] == 1
 
-    # Recover MUST check stand-down before close_requested_at and hold stood_down.
+    # Recover MUST check stand-down before holder state and hold stood_down.
     _attest_unit(monkeypatch, tmp_path, "oc-standing-recover.service")
     res1 = oc_standing.recover(
         role="inbox",
@@ -807,12 +838,10 @@ def test_recover_holds_stood_down_seat(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert ho["seat_number"] == 2
     assert room.standing_stand_down("role:inbox")["data"]["seat_number"] == 1
 
-    # Now closing oc-inbox-2 (#2) allows recover to re-seat as #3!
+    # Purging oc-inbox-2 (#2) allows recover to re-seat as #3!
+    _seed_purged(store, "oc-inbox-2", engine="opencode")
     with store.write("state") as tx:
-        tx.execute(
-            "UPDATE sessions SET close_requested_at = ?, close_requested_by = 'mgr-primary-1' WHERE id = 'oc-inbox-2'",
-            (_NOW + 40.0,),
-        )
+        tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = 'oc-inbox-2'")
     monkeypatch.setattr(oc_client, "oc_create_session", lambda **_kw: {"id": "oc-inbox-3"})
     res3 = oc_standing.recover(
         role="inbox",
@@ -874,8 +903,10 @@ def test_stop_guarded_close_records_stand_down(monkeypatch: pytest.MonkeyPatch) 
     assert res["holder"] == "cc-desk-1"
     assert res["seat_number"] == 4
     assert stopped_engines == [("claude", "cc-desk-1", 1)]
-    assert room.session("cc-desk-1", live=False)["data"]["close_requested_by"] == "cc-desk-1"
-    assert room.deadline("cc-desk-1")["data"]["message"]["state"] == "returned"
+    stopped_desk = room.session("cc-desk-1", live=False)["data"]
+    assert stopped_desk["live_state"] == "stopped"
+    assert stopped_desk["ended_by_act"] is True
+    assert room.deadline("cc-desk-1")["data"]["message"]["state"] == "waiting"
     sd = room.standing_stand_down("role:desk")["data"]
     assert sd["seat_number"] == 4
     assert sd["stood_down_by"] == "cc-desk-1"
@@ -1084,11 +1115,11 @@ def test_seating_renews_largest_n_deadline_with_supersedes() -> None:
     assert ho2["seat_number"] == 2
     assert ho2["previous"] == "oc-adopt-1"
     prev_sess = room.session("oc-adopt-1", live=False)["data"]
-    assert prev_sess["close_requested_at"] is not None
-    assert prev_sess["close_requested_by"] == "mgr-primary-1"
+    assert prev_sess["live_state"] == "stopped"
+    assert prev_sess["ended_by_act"] is True
     assert prev_sess["holds_seat"] is False
     assert room.deadline("oc-adopt-1")["data"]["message"]["state"] == "returned"
-    assert room.deadline("oc-adopt-1")["data"]["message"]["returned_why"] == "session_closed"
+    assert room.deadline("oc-adopt-1")["data"]["message"]["returned_why"] == "retired"
     assert stopped_outgoing == [("opencode", "oc-adopt-1", None)]
     dl_kept = room.deadline("oc-adopt-2")["data"]
     assert dl_kept["deadline_n"] == 1
@@ -1354,10 +1385,12 @@ def test_hand_over_fresh_start_adopt_number_carry_dry_run_neon_ban_and_tx2_close
     )
     assert adopted["seat_number"] == 11
     assert "Stdin carry text." in room.message_by_key("bind:role:inbox:11")["data"]["body"]
-    # Hand-over closed the outgoing #10 holder atomically.
-    assert room.session("oc-inbox-10", live=False)["data"]["close_requested_at"] is not None
+    # Hand-over stopped the outgoing #10 holder atomically.
+    out10 = room.session("oc-inbox-10", live=False)["data"]
+    assert out10["live_state"] == "stopped"
+    assert out10["ended_by_act"] is True
 
-    # Refusal in Tx 2 after Tx 1 start closes S_new via close_session before raising.
+    # Refusal in Tx 2 after Tx 1 start stops S_new via stop_session before raising.
     closed_sids: list[str] = []
 
     def _start_and_race(**kwargs: Any) -> str:
@@ -1370,7 +1403,7 @@ def test_hand_over_fresh_start_adopt_number_carry_dry_run_neon_ban_and_tx2_close
             tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'oc-inbox-12'")
         return sid
 
-    orig_close = oc_seat.close_session
+    orig_close = oc_seat.stop_session
 
     def _spy_close(sid: str, **kw: Any) -> dict[str, Any]:
         closed_sids.append(sid)
@@ -1390,8 +1423,10 @@ def test_hand_over_fresh_start_adopt_number_carry_dry_run_neon_ban_and_tx2_close
         )
     assert exc_race.value.code == "holder_changed"
     assert closed_sids == ["oc-inbox-race"]
-    assert room.session("oc-inbox-race", live=False)["data"]["close_requested_by"] == "mgr-primary-1"
-    assert room.deadline("oc-inbox-race")["data"]["message"]["state"] == "returned"
+    race_sess = room.session("oc-inbox-race", live=False)["data"]
+    assert race_sess["live_state"] == "stopped"
+    assert race_sess["ended_by_act"] is True
+    assert room.deadline("oc-inbox-race")["data"]["message"]["state"] == "waiting"
 
 
 # ------------------------------------------------------------------ 13. config/standing_roles.toml & zero env override
@@ -1644,7 +1679,9 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
     assert ho_adopt["engine"] == "antigravity"
     assert ho_adopt["session"] == "agy-desk-adopt-2"
     assert ho_adopt["seat_number"] == 2
-    assert room.session("agy-desk-start-1", live=False)["data"]["close_requested_at"] is not None
+    desk_out = room.session("agy-desk-start-1", live=False)["data"]
+    assert desk_out["live_state"] == "stopped"
+    assert desk_out["ended_by_act"] is True
     assert stopped_desk == [("antigravity", "agy-desk-start-1", 1)]
 
     # 3. recover(role="desk") passes neon_allowed=True, recovers desk on Neon cleanly,
@@ -1665,7 +1702,9 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
     assert rec_desk["outcomes"][0]["status"] == "recovered"
     assert rec_desk["outcomes"][0]["session"] == "agy-desk-recover-3"
     assert rec_desk["outcomes"][0]["seat_number"] == 3
-    assert room.session("agy-desk-adopt-2", live=False)["data"]["close_requested_at"] is None
+    desk_prev = room.session("agy-desk-adopt-2", live=False)["data"]
+    assert desk_prev["live_state"] == "running"
+    assert desk_prev["ended_by_act"] is False
     assert room.deadline("agy-desk-adopt-2")["data"]["message"]["state"] == "returned"
     assert room.deadline("agy-desk-adopt-2")["data"]["message"]["returned_why"] == "retired"
     assert seen_neon_allowed[-1] == ("desk_dispatcher", True)
@@ -1709,8 +1748,7 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
             seat=f"role:{bg_role}",
             seat_number=1,
             holds_seat=0,
-            close_requested_at=_NOW,
-            close_requested_by="mgr-primary-1",
+            live_state="stopped",
         )
         rec_bg = oc_standing.recover(
             role=bg_role,

@@ -106,7 +106,7 @@ def _project_session_display(data: Mapping[str, Any]) -> dict[str, Any]:
         "shows": data["shows"],
         "seat": data["seat"],
         "program": data["program"],
-        "close_requested_at": data["close_requested_at"],
+        "live_state": data["live_state"],
         "error": None,
     }
 
@@ -135,7 +135,7 @@ def _read_sessions(room: Room, *, sessions: Sequence[str], program_seats: bool) 
                         "shows": None,
                         "seat": None,
                         "program": None,
-                        "close_requested_at": None,
+                        "live_state": None,
                         "error": {"code": "not_found", "message": err.get("message") or f"session not found: {sid}"},
                     }
                 )
@@ -176,7 +176,7 @@ def _read_sessions(room: Room, *, sessions: Sequence[str], program_seats: bool) 
                             "shows": None,
                             "seat": holder.get("seat"),
                             "program": holder.get("program"),
-                            "close_requested_at": holder.get("close_requested_at"),
+                            "live_state": holder.get("live_state"),
                             "error": {"code": "not_found", "message": err.get("message") or f"session not found: {hid}"},
                         }
                     )

@@ -3,15 +3,14 @@
 
 - Public `start` delegates strictly to Unit 2's admitted U2-P5 dispatch act; private `_host_launch`
   is called ONLY by Unit 2's U2-P5.
-- `status`, `info`, and `socket` read strictly from `Room.session` / `Room.open_sessions` (plus
+- `status`, `info`, and `socket` read strictly from `Room.session` / `Room.running_sessions` (plus
   `sessions.transcript_path` for `info --tail`, display only, never scanning `~/.claude/projects`).
 - `follow-up` enforces Design §3.7 item 5 (G7) over `Room.session(S)` and strict exact-`ids`
   `config/context_profiles.json` lookup (forbidding `match` regexes, `fallback: true`, and code
   defaults; never refusing `not known`), resumes a gone session through U2-P5, and sends via
   `Mail.send`.
 - `wait` records an I-10 ring via `Mail.send`.
-- `cancel` executes I-8 `sessions.request_close` (refusing `role == 'manager'`) and host
-  `close_session`.
+- `cancel` delegates to the one stop door, preserving its existing Manager-specific restriction.
 """
 from __future__ import annotations
 
@@ -540,8 +539,8 @@ def info(
         bits.append(f"login={data['login']}")
     if data.get("engine_session_id"):
         bits.append(f"native={data['engine_session_id']}")
-    if data.get("close_requested_at") is not None:
-        bits.append("close_requested")
+    if data.get("live_state"):
+        bits.append(data["live_state"])
     out(f"{eid} · " + " · ".join(bits))
     if tail and tail > 0:
         tpath = data.get("transcript_path")
@@ -562,7 +561,7 @@ def info(
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Enforce G7 on Room facts then send via real Mail with steering delivery by default and explicit queue preserved; a gone or parked session resumes through oc_seat.resume_session(sid, expect_generation) (parked: its stop guard, then next_generation unparks) with the same Store/Room/host/env before the follow-up.,
+#   comment=Enforce G7 on Room facts, resume a stopped or gone Claude session through the admitted resume door, then send through Mail with steering default and explicit queue preserved. Only purged deletion prevents a wake.,
 # ]
 def follow_up(
     execution_id: str,
@@ -606,15 +605,14 @@ def follow_up(
         row = dict(ans["data"])
         if str(row.get("role") or "").lower() == "manager":
             raise SeatError(f"{eid} is a Manager session; scripts do not follow up on it", EXIT_ERROR, code="manager_refused")
-        if row.get("close_requested_at") is not None:
-            raise SeatError(f"{eid} already has close requested", EXIT_ERROR, code="already_closed")
+        if row.get("purge_state") == "purged":
+            raise SeatError(f"{eid} is deleted", EXIT_ERROR, code="session_deleted")
 
         guard = enforce_context_guard(eid, row, force=force, profiles_path=profiles_path, out=out)
 
         resumed = False
-        # A parked row (spec [ap:8A9S5O] rev 14) resumes through the same act: its parked stop guard, then the
-        # next_generation that unparks; a gone process resumes as before.
-        if row.get("process") == "gone" or row.get("parked_reason") is not None:
+        # The resume door retains native drain proof before advancing the generation.
+        if row.get("process") == "gone" or row.get("live_state") == "stopped":
             resume_fn = resumer
             if resume_fn is None:
                 import oc_seat
@@ -702,20 +700,20 @@ def wait(
 #   id=oc-claude@sessions_on_socket,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Read open Claude sessions on one socket strictly from bounded Room.open_sessions(engine='claude', socket=AP).,
+#   comment=Read running Claude sessions on one socket strictly through Room.running_sessions.,
 # ]
 def sessions_on_socket(socket: str, *, room: Any = None, store: Any = None) -> list[dict[str, Any]]:
-    """Return open Claude sessions on `socket` strictly from Room.open_sessions."""
+    """Return running Claude sessions on a socket through Room."""
     active_room, owned_store = _open_room(room, store)
     try:
-        ans = active_room.open_sessions(engine="claude", socket=socket)
+        ans = active_room.running_sessions(engine="claude", socket=socket)
     finally:
         if owned_store is not None:
             owned_store.close()
     if not isinstance(ans, dict) or not ans.get("ok"):
         code = ans.get("code") if isinstance(ans, dict) else "room_error"
-        msg = ans.get("message") if isinstance(ans, dict) else "Room.open_sessions failed"
-        raise SeatError(f"Room.open_sessions failed: {code}: {msg}", EXIT_ERROR, code=str(code or "room_error"))
+        msg = ans.get("message") if isinstance(ans, dict) else "Room.running_sessions failed"
+        raise SeatError(f"Room.running_sessions failed: {code}: {msg}", EXIT_ERROR, code=str(code or "room_error"))
     return list(ans.get("items") or [])
 
 
@@ -723,7 +721,7 @@ def sessions_on_socket(socket: str, *, room: Any = None, store: Any = None) -> l
 #   id=oc-claude@cancel,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Everyday-close door for one non-Manager Claude session (spec [ap:8A9S5O] rev 14): refuses role manager, then delegates to the one everyday-close module oc_seat.park_session under I-3 (park everyday committed first, wait_for_no_passing, the owed host stop validated as already_absent/orphans_ended; a flagged row is the Defect-3 close_session stop retry). Never calls request_close itself.,
+#   comment=Stop a non-Manager Claude session through oc_seat.stop_session under the existing I-3 authority; retain the Manager-specific caller restriction and structured engine receipts.,
 # ]
 def cancel(
     execution_id: str,
@@ -735,7 +733,7 @@ def cancel(
     env: Mapping[str, Any] | None = None,
     out: Callable[[str], Any] = print,
 ) -> dict[str, Any]:
-    """Everyday-close one non-Manager Claude session through oc_seat.park_session; never close a Manager."""
+    """Stop one non-Manager Claude session through the one stop door."""
     from engine.room import Room
     from engine.store import Store
     import oc_seat
@@ -754,7 +752,7 @@ def cancel(
             raise SeatError(f"{eid} is a Manager session; cancel refuses Manager close", EXIT_ERROR, code="manager_refused")
         conn = host if host is not None else connect(wait=True)
         try:
-            res = oc_seat.park_session(eid, store=active_store, host=conn, env=env, by=by)
+            res = oc_seat.stop_session(eid, store=active_store, host=conn, env=env, by=by)
         except oc_seat.EngineStopFailed as exc:
             raise SeatError(f"Claude host close_session did not stop {eid}: {exc.code}: {exc}", EXIT_ERROR, code=exc.code) from None
         out(f"🛑 {eid} closed" + (f" ({note.strip()})" if note.strip() else ""))

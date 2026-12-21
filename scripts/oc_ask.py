@@ -396,7 +396,7 @@ def advisory_program_context_note(disp: Mapping[str, Any]) -> str | None:
     if disp.get("target_kind") != "program":
         return None
     holder_state = disp.get("holder_state")
-    if not isinstance(holder_state, Mapping) or holder_state.get("close_requested_at") is not None:
+    if not isinstance(holder_state, Mapping) or holder_state.get("purge_state") == "purged":
         return None
     ev = oc_claude.evaluate_context_guard(holder_state)
     state = ev.get("state")
@@ -562,7 +562,7 @@ def _resolve_target(
             return f"program:{ap}", None
         if prog_ans.get("code") != "not_found":
             raise Refused(f"{prog_ans.get('code')}: {prog_ans.get('message')}")
-        open_ans = room.open_sessions(socket=ap, live=False)
+        open_ans = room.running_sessions(socket=ap, live=False)
         if not open_ans["ok"]:
             raise Refused(f"{open_ans.get('code')}: {open_ans.get('message')}")
         items = open_ans["items"]

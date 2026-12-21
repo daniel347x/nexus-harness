@@ -73,8 +73,10 @@ class FakeRoom:
                 disp = "program_sealed"
             elif not lead:
                 disp = "no_holder"
-            elif isinstance(ls, dict) and ls.get("close_requested_at") is not None:
-                disp = "holder_closed"
+            elif isinstance(ls, dict) and ls.get("purge_state") == "purged":
+                disp = "target_deleted"
+            elif isinstance(ls, dict) and ls.get("live_state") == "stopped":
+                disp = "stopped"
             else:
                 disp = "deliverable"
             return {
@@ -97,7 +99,7 @@ class FakeRoom:
             }
         return {"ok": False, "error": {"code": "not_found", "message": f"missing {target}"}}
 
-    def open_sessions(self, *, program=None, live=True):
+    def running_sessions(self, *, program=None, live=True):
         if self._error:
             return {"ok": False, "error": self._error}
         return {"ok": True, "items": [s for s in self._sessions if program is None or s.get("program") == program]}
@@ -276,6 +278,8 @@ def _open_real_engage_store(tmp_path: Path, name: str = "engine.sqlite3"):
 
     store = Store.open(tmp_path / name, create=True)
     state_schema.ensure(store)
+    from engine.purge import schema as purge_schema
+    purge_schema.ensure(store)
     CardsStore(store)
     prog_reports.ensure(store)
     Boom.ensure(store)
@@ -295,10 +299,10 @@ def _seed_program_with_lead(store, program_ap: str, lead_id: str) -> None:
             """
             INSERT INTO sessions (
                 id, engine, program, role, seat, seat_number, holds_seat,
-                covered_seq, close_on_done, started_at,
+                covered_seq, close_on_done, started_at, live_state,
                 context_tokens, context_window, context_target
             )
-            VALUES (?, 'claude', ?, 'conductor', ?, 1, 1, 0, 0, 1000.0, 20000, 200000, 0.75)
+            VALUES (?, 'claude', ?, 'conductor', ?, 1, 1, 0, 0, 1000.0, 'running', 20000, 200000, 0.75)
             """,
             (lead_id, program_ap, f"program:{program_ap}"),
         )

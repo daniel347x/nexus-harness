@@ -824,18 +824,24 @@ def test_cut_verbs_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
     finally:
         store.close()
 
-    # AST + runtime proof: zero engine.seats imports, zero STATE_DIR/_SEATS, zero module-level live paths.
-    assert not hasattr(oc_inbox_agent, "STATE_DIR")
-    assert not hasattr(oc_inbox_agent, "_SEATS")
-    assert not hasattr(oc_inbox_agent, "seats")
-    for attr_name, val in vars(oc_inbox_agent).items():
+    # Check the module's design, not scratch attributes injected by claude_rig.host_main.isolate.
+    src = Path(oc_inbox_agent.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    assert not ({"STATE_DIR", "_SEATS", "seats"} & names)
+    defined = {
+        target.id
+        for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign))
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        if isinstance(target, ast.Name)
+    }
+    for attr_name in defined:
+        val = getattr(oc_inbox_agent, attr_name)
         assert not isinstance(val, Path), f"module attribute {attr_name!r} holds a Path: {val!r}"
         if isinstance(val, str):
             for forbidden_frag in (".local/state", ".config/opencode", "/mnt/c", "inbox-agent"):
                 assert forbidden_frag not in val, f"module attribute {attr_name!r} holds live path fragment: {val!r}"
 
-    src = Path(oc_inbox_agent.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(src)
     # The capture reader is imported locally; it must not add module-level live paths.
     for node in tree.body:
         if isinstance(node, ast.Import):

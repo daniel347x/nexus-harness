@@ -64,6 +64,8 @@ def repo_phone_addresses(monkeypatch, tmp_path):
 def env(tmp_path: Path):
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    from engine.purge import schema as purge_schema
+    purge_schema.ensure(store)
     ensure_mark_schema(store)
     CardsStore(store)
     ensure_reports_schema(store)
@@ -90,7 +92,7 @@ def env(tmp_path: Path):
                 spool, read_offset, seat, seat_number, holds_seat, seat_input,
                 covered_seq, stop_kind, stopped_at,
                 context_tokens, context_window, context_at,
-                started_at, started_by_job, close_requested_at, close_requested_by,
+                started_at, started_by_job, live_state, last_activity_at,
                 engine_session_id, program_kind, transcript_path, run_dir, run_scope,
                 drained_generation, close_on_done, label, excluded_families, prompt_source
             ) VALUES (
@@ -100,7 +102,7 @@ def env(tmp_path: Path):
                 NULL, NULL, ?, 1, 1, NULL,
                 0, NULL, NULL,
                 NULL, NULL, NULL,
-                100.0, NULL, NULL, NULL,
+                100.0, NULL, 'running', 100.0,
                 NULL, 'program', NULL, NULL, NULL,
                 NULL, 0, NULL, NULL, NULL
             )""",
@@ -521,8 +523,8 @@ def test_active_desk_run_owed_close_scope_unified_across_card_and_room(env, tmp_
     with store.write("state") as tx:
         for sid in ("ses_dr_open", "ses_dr_fin", "ses_dr_sup", "ses_dr_norow"):
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
-                "VALUES (?, 'opencode', 'desk-run', 0, 0, 0)",
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, live_state) "
+                "VALUES (?, 'opencode', 'desk-run', 0, 0, 0, 'running')",
                 (sid,),
             )
     with store.write("desk") as dtx:

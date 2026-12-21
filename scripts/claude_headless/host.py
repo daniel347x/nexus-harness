@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 import fcntl
 import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import secrets
@@ -62,7 +64,35 @@ from .root_search import judge as judge_root_search
 from .store import Store, private_dir
 from .wire import IPC_LIMIT, PARSE_LIMIT, member_raw, read_packet, write_packet
 
+def _engine_activity_time(value: Any) -> float | None:
+    """Parse the engine's recorded timestamp; never substitute a host clock."""
+    if isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            stamp = float(value)
+        elif isinstance(value, str):
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                return None
+            stamp = parsed.timestamp()
+        else:
+            return None
+    except (ValueError, OverflowError):
+        return None
+    return stamp if math.isfinite(stamp) else None
+
+
 logger = logging.getLogger(__name__)
+
+def _session_deleted(store: Any, sid: str, *, tx: Any = None) -> bool:
+    """Read deletion only through its Room owner."""
+    answer = Room(store).purge(sid, tx=tx)
+    if answer.get("code") == "not_found":
+        return False
+    if not answer.get("ok"):
+        raise StateRefused(answer.get("code") or "unknown_coverage", str(answer.get("message")))
+    return answer["data"]["state"] == "purged"
 
 STATE_ROOT = Path.home() / ".local/state/opencode-companion/claude-headless"
 SOCKET_PATH = Path(f"/tmp/opencode/cc-{os.getuid()}/host.sock")
@@ -645,15 +675,17 @@ class NativeSession:
             return ("engine_store_unavailable", "engine.sqlite3 store is not configured")
         with engine_store.read_snapshot() as snap:
             srows = snap.read(
-                "SELECT generation, pid, model, close_requested_at, program, excluded_families "
+                "SELECT generation, pid, model, engine, live_state, stop_act_generation, program, excluded_families "
                 "FROM sessions WHERE id = ?",
                 (self.execution_id,),
             )
             if not srows:
                 return ("no_session_row", f"session {self.execution_id!r} has no row in engine.sqlite3")
             srow = srows[0]
-            if srow["close_requested_at"] is not None:
-                return ("close_requested", f"session {self.execution_id!r} has close requested")
+            if _session_deleted(engine_store, self.execution_id, tx=snap):
+                return ("session_deleted", f"session {self.execution_id!r} is deleted")
+            if session_writers.ended_by_act(srow):
+                return ("session_stopped", f"our stop act ended session {self.execution_id!r}")
             if srow["generation"] != self.generation:
                 return (
                     "generation_mismatch",
@@ -971,6 +1003,7 @@ class NativeSession:
         clear_claude_model: bool = False,
         wire_refusal: Mapping[str, Any] | None = None,
         turn_ended: bool = False,
+        activity_at: float | None = None,
     ) -> dict[str, Any]:
         if self.host.engine_store is None:
             return {"updated": False}
@@ -987,6 +1020,7 @@ class NativeSession:
                 clear_claude_model=clear_claude_model,
                 wire_refusal=wire_refusal,
                 turn_ended=turn_ended,
+                activity_at=activity_at,
             )
 
     def _send_delete_denial_notice(
@@ -1228,7 +1262,7 @@ class NativeSession:
     #   id=claude-headless@NativeSession._project_frame,
     #   slice_labels=opc-claude-host-sessions,opc-claude-seats,
     #   kind=ast,
-    #   comment=Project resident or ended-spool Claude frames under R32-1 and return whether this frame committed: only usage, model clears, wire refusals, main-chain turn ends, live control handling or the first get_settings confirmation commit at their own ends after acts. Isolate sidechains, preserve one-shot results and copy a single modelUsage.contextWindow as recorded engine size, never a profile cap.,
+    #   comment=Project Claude facts through the generation/spool fence. Live complete assistant and user frames carry engine timestamp activity, result carries written_at, including sidechains; ended replay carries no activity. Commit exactly the non-offset writer arguments or the existing control and initial-settings acts; token deltas remain memory-only.,
     # ]
     def _project_frame(self, event: Mapping[str, Any], text: str, end_offset: int) -> bool:
         """Commit the closed fact/act predicate at this frame's end; return False for memory-only projection."""
@@ -1242,6 +1276,9 @@ class NativeSession:
         wire_refusal: dict[str, Any] | None = None
         one_shot_result: dict[str, Any] | None = None
         acted = False
+        activity_at = None
+        if self.process is not None and typ in ("assistant", "user", "result"):
+            activity_at = _engine_activity_time(event.get("written_at" if typ == "result" else "timestamp"))
 
         if typ == "control_request":
             if self.process is not None:
@@ -1337,27 +1374,16 @@ class NativeSession:
                 if info.get("status") == "rejected":
                     wire_refusal = {"kind": "rate_limit_rejected", "offset": end_offset, "rate_limit_info": dict(info)}
 
-        # Only these facts and the two named act branches make a frame durable.
+        # The decision is derived from the same non-offset arguments sent to Core.
         turn_ended = typ == "result" and not is_sidechain
-        committed = (
-            context_tokens is not None
-            or context_window is not None
-            or context_at is not None
-            or clear_model
-            or wire_refusal is not None
-            or turn_ended
-            or acted
-        )
+        output_args = {key: value for key, value in {
+            "context_tokens": context_tokens, "context_window": context_window, "context_at": context_at,
+            "clear_claude_model": clear_model, "wire_refusal": wire_refusal,
+            "turn_ended": turn_ended, "activity_at": activity_at,
+        }.items() if value is not None and value is not False}
+        committed = bool(output_args) or acted
         if committed:
-            self._record_output_commit(
-                end_offset,
-                context_tokens=context_tokens,
-                context_window=context_window,
-                context_at=context_at,
-                clear_claude_model=clear_model,
-                wire_refusal=wire_refusal,
-                turn_ended=turn_ended,
-            )
+            self._record_output_commit(end_offset, **output_args)
         if one_shot_result is not None and self.one_shot_future is not None and not self.one_shot_future.done():
             self.one_shot_future.set_result(one_shot_result)
         return committed
@@ -1964,13 +1990,13 @@ class Host:
                 )
             except BaseException as exc:
                 pre_exec = (not spawn_attempted) or bool(getattr(exc, "before_process_ran", False))
-                mods = engine_state.failed_start_write_modules() if pre_exec else engine_state.close_write_modules()
+                mods = engine_state.failed_start_write_modules() if pre_exec else engine_state.park_write_modules()
                 with self.engine_store.write(mods) as tx:
                     session_writers.close_failed_start(tx, session=execution_id, before_process_ran=pre_exec)
                 raise
 
             witness_dict = process.proof
-            close_requested = False
+            stop_requested = False
             try:
                 if witness_dict is not None:
                     with self.engine_store.write("state") as tx:
@@ -1983,9 +2009,9 @@ class Host:
                             spool=spool_path,
                             engine_session_id=sid,
                         )
-                        close_requested = bool(rp["close_requested"])
+                        stop_requested = bool(rp["stop_requested"])
 
-                if close_requested:
+                if stop_requested:
                     # U3-P1: a host that records a pid for a close-requested session ends that process immediately.
                     await close_task.stop_generation(
                         self,
@@ -2001,7 +2027,7 @@ class Host:
                     process.close_readers()
                     if sealed_writer:
                         raise SendBusy(
-                            "close_requested",
+                            "session_stopped",
                             "session close was requested before one-shot writer initialized",
                             extra={"execution_id": execution_id, "generation": 1},
                         )
@@ -2012,7 +2038,7 @@ class Host:
                         "model": None,
                         "route_supported": False,
                         "pid": witness_dict["pid"] if witness_dict else None,
-                        "close_requested": True,
+                        "stop_requested": True,
                         "run_dir": str(session_dir),
                     }
 
@@ -2050,7 +2076,7 @@ class Host:
                         proc=self.proc,
                         boot_id_path=self.boot_id_path,
                     )
-                with self.engine_store.write(engine_state.close_write_modules()) as tx:
+                with self.engine_store.write(engine_state.park_write_modules()) as tx:
                     session_writers.close_failed_start(tx, session=execution_id, before_process_ran=False)
                 raise
 
@@ -2416,13 +2442,13 @@ class Host:
                 )
             except BaseException as exc:
                 pre_exec = (not spawn_attempted) or bool(getattr(exc, "before_process_ran", False))
-                mods = engine_state.failed_start_write_modules() if pre_exec else engine_state.close_write_modules()
+                mods = engine_state.failed_start_write_modules() if pre_exec else engine_state.park_write_modules()
                 with self.engine_store.write(mods) as tx:
                     session_writers.close_failed_start(tx, session=execution_id, before_process_ran=pre_exec)
                 raise
 
             witness_dict = process.proof
-            close_requested = False
+            stop_requested = False
             try:
                 if witness_dict is not None:
                     with self.engine_store.write("state") as tx:
@@ -2435,9 +2461,9 @@ class Host:
                             spool=spool_path,
                             engine_session_id=sid,
                         )
-                        close_requested = bool(rp["close_requested"])
+                        stop_requested = bool(rp["stop_requested"])
 
-                if close_requested:
+                if stop_requested:
                     await close_task.stop_generation(
                         self,
                         execution_id,
@@ -2457,7 +2483,7 @@ class Host:
                         "model": None,
                         "route_supported": False,
                         "pid": witness_dict["pid"] if witness_dict else None,
-                        "close_requested": True,
+                        "stop_requested": True,
                         "run_dir": str(child_session_dir),
                     }
 
@@ -2493,7 +2519,7 @@ class Host:
                         proc=self.proc,
                         boot_id_path=self.boot_id_path,
                     )
-                with self.engine_store.write(engine_state.close_write_modules()) as tx:
+                with self.engine_store.write(engine_state.park_write_modules()) as tx:
                     session_writers.close_failed_start(tx, session=execution_id, before_process_ran=False)
                 raise
 
@@ -2582,7 +2608,7 @@ class Host:
                         boot_id_path=self.boot_id_path,
                     )
                     if is_new_start:
-                        with self.engine_store.write(engine_state.close_write_modules()) as tx:
+                        with self.engine_store.write(engine_state.park_write_modules()) as tx:
                             session_writers.close_failed_start(
                                 tx,
                                 session=session.execution_id,
@@ -2667,8 +2693,8 @@ class Host:
             pre_cutover_boot = pre_cut_rows[0]["boot_id"] if pre_cut_rows else None
         if pre_row["engine"] != "claude":
             raise ValueError(f"Host.resume handles Claude sessions only, got engine={pre_row['engine']!r}")
-        if pre_row["close_requested_at"] is not None:
-            raise SendBusy("close_requested", f"session {exec_id!r} has close requested")
+        if _session_deleted(self.engine_store, exec_id):
+            raise SendBusy("session_deleted", f"session {exec_id!r} is deleted")
         if pre_row["generation"] != expect_generation:
             raise SendBusy(
                 "stale_generation",
@@ -2751,8 +2777,6 @@ class Host:
 
             if row["engine"] != "claude":
                 raise ValueError(f"Host.resume handles Claude sessions only, got engine={row['engine']!r}")
-            if row["close_requested_at"] is not None:
-                raise SendBusy("close_requested", f"session {exec_id!r} has close requested")
             if row["generation"] != expect_generation:
                 raise SendBusy(
                     "stale_generation",
@@ -2850,7 +2874,7 @@ class Host:
                     attested_peer=attested_peer if recovery else None,
                 )
 
-            # Step 4: if g was alive, stop via stop_generation(reason='replace') (NO close_requested_at) and drain g.
+            # Step 4: stop a live replaced generation and drain it without recording an act stop.
             if g_state == "alive":
                 if old_session is not None:
                     old_session.closing = True
@@ -2943,7 +2967,7 @@ class Host:
             )
 
             witness_dict = process.proof
-            close_requested = False
+            stop_requested = False
             if witness_dict is not None:
                 with self.engine_store.write("state") as tx:
                     rp = session_writers.record_process(
@@ -2955,9 +2979,9 @@ class Host:
                         spool=new_spool,
                         engine_session_id=sid,
                     )
-                    close_requested = bool(rp["close_requested"])
+                    stop_requested = bool(rp["stop_requested"])
 
-            if close_requested:
+            if stop_requested:
                 await close_task.stop_generation(
                     self,
                     exec_id,
@@ -2977,7 +3001,7 @@ class Host:
                     "model": None,
                     "route_supported": False,
                     "pid": witness_dict["pid"] if witness_dict else None,
-                    "close_requested": True,
+                    "stop_requested": True,
                     "run_dir": str(session_dir),
                 }
 
@@ -3027,7 +3051,7 @@ class Host:
     #   id=opc@Host.stop_session,
     #   slice_labels=opc-claude-host-sessions,opc-host-core,
     #   kind=ast,
-    #   comment=I-8 pidfd-verified stop actuator delegating strictly to close_task.stop_generation without writing host.sqlite3, close_requested_at, or drained_generation; served even while host is exiting so drain holders can be ended.,
+    #   comment=Pidfd-verified engine actuator delegates to close_task.stop_generation without writing live state or a drain receipt; served during host exit so drain holders can be stopped.,
     # ]
     async def stop_session(
         self,
@@ -3495,10 +3519,11 @@ class Host:
                         if not (
                             "scheduled_start" in actor_row["acts"]
                             or "standing_recover" in actor_row["acts"]
+                            or "seat_cutoff_replace" in actor_row["acts"]
                         ):
                             raise SendBusy(
                                 "act_not_listed",
-                                f"{kind}:{unit} does not list 'scheduled_start' or 'standing_recover'",
+                                f"{kind}:{unit} does not list a declared session birth act",
                             )
                         attested_peer = f"{kind}:{unit}"
                     elif method == "launch" and isinstance(params, dict) and params.get("app_act") is not None:

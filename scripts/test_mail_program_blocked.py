@@ -99,6 +99,14 @@ def _seed_program(
         )
 
 
+def _seed_purged(store: Store, sid: str, *, engine: str = "opencode") -> None:
+    with store.write("purge") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO purges (target, engine, state, members_json) VALUES (?, ?, 'purged', '[]')",
+            (sid, engine),
+        )
+
+
 def _seed_session(
     store: Store,
     sid: str,
@@ -111,13 +119,19 @@ def _seed_session(
     holds_seat: int = 0,
     seat_input: int | None = None,
     covered_seq: int = 0,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
     generation: int | None = None,
     pid: int | None = None,
     pid_start: int | None = None,
     boot_id: str | None = None,
 ) -> dict[str, str]:
     eff_gen = generation if generation is not None else (1 if engine in ("claude", "antigravity") else None)
+    eff_stop_gen = (
+        stop_act_generation
+        if stop_act_generation is not None
+        else (eff_gen if live_state == "stopped" and engine in ("claude", "antigravity") else None)
+    )
     secret = f"sec-{sid}" if engine in ("claude", "antigravity") else None
     bhash = _sha256(secret) if secret else None
     run_dir = "/tmp/run-r2b" if engine in ("claude", "antigravity") else None
@@ -128,8 +142,8 @@ def _seed_session(
                 id, engine, program, socket, parent, role,
                 generation, pid, pid_start, boot_id, binding_sha256, run_dir,
                 seat, seat_number, holds_seat, seat_input, covered_seq,
-                started_at, close_requested_at, program_kind, close_on_done
-            ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 900.0, ?, ?, 0)""",
+                started_at, live_state, stop_act_generation, last_activity_at, program_kind, close_on_done
+            ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 900.0, ?, ?, 900.0, ?, 0)""",
             (
                 sid,
                 engine,
@@ -146,7 +160,8 @@ def _seed_session(
                 holds_seat,
                 seat_input,
                 covered_seq,
-                close_requested_at,
+                live_state,
+                eff_stop_gen,
                 "program" if program else "freestanding",
             ),
         )
@@ -272,9 +287,9 @@ def test_worktree_import_origins() -> None:
 def test_mail_step_program_blocked_notice_rules_and_idempotence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R2.4: Exact two-clause trigger across all 4 normative sender/holder cases,
-    no_holder behavior, self-loop exclusion via resolve_sender_notice_target,
-    unchanged waiting mail, and zero write-tx churn once the notice exists."""
+    """R2.4 (lifecycle §5.1): Exact no_holder + deleted/non-session sender trigger, stopped-holder
+    exclusion (wakes on mail), self-loop exclusion via resolve_sender_notice_target, unchanged
+    waiting mail, and zero write-tx churn once the notice exists."""
     _setup_fake_proc(tmp_path, monkeypatch)
     store = _open_store(tmp_path, "r24_core.sqlite3")
     try:
@@ -290,20 +305,20 @@ def test_mail_step_program_blocked_notice_rules_and_idempotence(
         )
         _seed_passed_seat_input(store, "ses_pri_open", "role:primary", key="m1:pri_open")
 
-        # Case 1 & 2 program: already-closed Conductor (close_requested_at=1000.0 < created_at=1010.0)
+        # Stopped Claude Conductor holds [ap:R24P1] -> wakes on mail, NEVER program-blocked!
         _seed_program(store, "[ap:R24P1]", lifecycle="open")
         _seed_session(
             store,
-            "ses_cond_p1",
-            engine="opencode",
+            "cc-cond-p1",
+            engine="claude",
             role="conductor",
             program="[ap:R24P1]",
             seat="program:[ap:R24P1]",
             seat_number=1,
             holds_seat=1,
-            close_requested_at=1000.0,
+            live_state="stopped",
         )
-        m_case1 = _insert_waiting(
+        m_stopped_holder = _insert_waiting(
             store,
             key="r24:c1",
             kind="steer",
@@ -313,7 +328,7 @@ def test_mail_step_program_blocked_notice_rules_and_idempotence(
             created_at=1010.0,
         )
 
-        # Case 4d/4e program: open program with NO holder
+        # Open program with NO holder
         _seed_program(store, "[ap:R24P4]", lifecycle="open")
         m_noh_open_pri = _insert_waiting(
             store,
@@ -325,7 +340,7 @@ def test_mail_step_program_blocked_notice_rules_and_idempotence(
             created_at=1010.0,
         )
 
-        # --- Sub-case 1: open role:primary sent to ALREADY-closed P1 (and unheld P4) -> ZERO notices & ZERO write tx!
+        # --- Sub-case 1: live session sender sent to stopped-holder P1 and unheld P4 -> ZERO notices & ZERO write tx!
         write_calls, counting_write = _count_writes(store)
         monkeypatch.setattr(store, "write", counting_write)
         res1 = _run_step(store, tmp_path, now=1015.0)
@@ -334,118 +349,46 @@ def test_mail_step_program_blocked_notice_rules_and_idempotence(
         assert write_calls == []
         assert store.read("SELECT key FROM messages WHERE key LIKE 'program-blocked:%'") == []
         room = Room.over(store)
-        assert room.message(m_case1)["data"]["state"] == "waiting"
+        assert room.message(m_stopped_holder)["data"]["state"] == "waiting"
         assert room.message(m_noh_open_pri)["data"]["state"] == "waiting"
 
-        # --- Sub-case 3: open role:primary sends to OPEN P2 and P2B, THEN holders close at (>=) created_at!
-        _seed_program(store, "[ap:R24P2]", lifecycle="open")
-        _seed_session(
-            store,
-            "ses_cond_p2",
-            engine="opencode",
-            role="conductor",
-            program="[ap:R24P2]",
-            seat="program:[ap:R24P2]",
-            seat_number=1,
-            holds_seat=1,
-            close_requested_at=None,
-        )
-        m_case3_eq = _insert_waiting(
-            store,
-            key="r24:c3_eq",
-            kind="steer",
-            sender="ses_pri_open",
-            to="program:[ap:R24P2]",
-            body="Ruling accepted at exact close timestamp",
-            created_at=1020.0,
-        )
-        _seed_program(store, "[ap:R24P2B]", lifecycle="open")
-        _seed_session(
-            store,
-            "ses_cond_p2b",
-            engine="opencode",
-            role="conductor",
-            program="[ap:R24P2B]",
-            seat="program:[ap:R24P2B]",
-            seat_number=1,
-            holds_seat=1,
-            close_requested_at=None,
-        )
-        m_case3_after = _insert_waiting(
-            store,
-            key="r24:c3_after",
-            kind="ask",
-            sender="ses_pri_open",
-            to="program:[ap:R24P2B]",
-            body="Ask accepted before close (e.g. passing->refused->waiting race)",
-            created_at=1020.0,
-        )
-        # Holders close AT (1020.0) and AFTER (1025.0) message creation while ses_pri_open is STILL open!
+        # --- Sub-case 2: stopping ses_pri_open (not purged) STILL emits ZERO notices (stopped sender wakes)!
         with store.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = 1020.0 WHERE id = 'ses_cond_p2'")
-            tx.execute("UPDATE sessions SET close_requested_at = 1025.0 WHERE id = 'ses_cond_p2b'")
-
-        res3 = _run_step(store, tmp_path, now=1030.0)
-        assert res3["errors"] == []
-        notices_after_3 = {
-            r["key"]: dict(r)
-            for r in store.read("SELECT * FROM messages WHERE key LIKE 'program-blocked:%' ORDER BY id ASC")
-        }
-        k3_eq = f"program-blocked:{m_case3_eq}:ses_cond_p2:role:primary"
-        k3_after = f"program-blocked:{m_case3_after}:ses_cond_p2b:role:primary"
-        assert set(notices_after_3) == {k3_eq, k3_after}
-        # Verify exact metadata and body contract
-        n_eq = notices_after_3[k3_eq]
-        assert n_eq["sender"] == "engine"
-        assert n_eq["kind"] == "notice"
-        assert n_eq["to"] == "role:primary"
-        assert n_eq["delivery"] == "steer"
-        assert n_eq["wake"] == "now"
-        assert f"M-{m_case3_eq}" in n_eq["body"]
-        assert "steer" in n_eq["body"]
-        assert "program:[ap:R24P2]" in n_eq["body"]
-        assert "holder_closed" in n_eq["body"] and "ses_cond_p2" in n_eq["body"]
-        assert 'stored (waiting), NOT delivered; resume required (oc.sh launch "[ap:R24P2]" --resume ...)' in n_eq["body"]
-        assert "deliver automatically after successor startup" in n_eq["body"]
-
-        n_after = notices_after_3[k3_after]
-        assert f"M-{m_case3_after}" in n_after["body"] and "ask" in n_after["body"]
-        assert "program:[ap:R24P2B]" in n_after["body"] and "ses_cond_p2b" in n_after["body"]
-
-        # Original messages strictly unchanged in state='waiting' (and Case 1 / P4 STILL have zero notices!)
-        assert room.message(m_case3_eq)["data"]["state"] == "waiting"
-        assert room.message(m_case3_after)["data"]["state"] == "waiting"
-        assert room.message(m_case1)["data"]["state"] == "waiting"
-
-        # Repeat Mail.step -> ZERO write transactions opened (snapshot precheck hits UNIQUE idx_messages_key)!
-        write_calls_3b, counting_write_3b = _count_writes(store)
-        monkeypatch.setattr(store, "write", counting_write_3b)
-        res3b = _run_step(store, tmp_path, now=1035.0)
+            tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = 'ses_pri_open'")
+        write_calls_s, counting_write_s = _count_writes(store)
+        monkeypatch.setattr(store, "write", counting_write_s)
+        res_s = _run_step(store, tmp_path, now=1025.0)
         monkeypatch.undo()
-        assert res3b["errors"] == []
-        assert write_calls_3b == []
-        assert len(store.read("SELECT id FROM messages WHERE key LIKE 'program-blocked:%'")) == 2
+        assert res_s["errors"] == []
+        assert write_calls_s == []
+        assert store.read("SELECT key FROM messages WHERE key LIKE 'program-blocked:%'") == []
 
-        # --- Sub-case 2: ses_pri_open now closes (handover) while m_case1 & m_noh_open_pri are still waiting!
-        with store.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = 1040.0 WHERE id = 'ses_pri_open'")
-
+        # --- Sub-case 3: purging ses_pri_open triggers notice ONLY for unheld P4 (NEVER stopped-holder P1)!
+        _seed_purged(store, "ses_pri_open", engine="opencode")
         res2 = _run_step(store, tmp_path, now=1045.0)
         assert res2["errors"] == []
         notices_after_2 = {
             r["key"]: dict(r)
             for r in store.read("SELECT * FROM messages WHERE key LIKE 'program-blocked:%' ORDER BY id ASC")
         }
-        k1 = f"program-blocked:{m_case1}:ses_cond_p1:role:primary"
         k4_pri = f"program-blocked:{m_noh_open_pri}:no-holder:role:primary"
-        assert set(notices_after_2) == {k3_eq, k3_after, k1, k4_pri}
-        assert "holder_closed" in notices_after_2[k1]["body"] and "ses_cond_p1" in notices_after_2[k1]["body"]
-        assert "no_holder" in notices_after_2[k4_pri]["body"]
-        assert 'stored (waiting), NOT delivered; resume required (oc.sh launch "[ap:R24P4]" --resume ...)' in notices_after_2[k4_pri]["body"]
-        assert room.message(m_case1)["data"]["state"] == "waiting"
+        assert set(notices_after_2) == {k4_pri}
+        n_pri = notices_after_2[k4_pri]
+        assert n_pri["sender"] == "engine"
+        assert n_pri["kind"] == "notice"
+        assert n_pri["to"] == "role:primary"
+        assert n_pri["delivery"] == "steer"
+        assert n_pri["wake"] == "now"
+        assert f"M-{m_noh_open_pri}" in n_pri["body"]
+        assert "steer" in n_pri["body"]
+        assert "program:[ap:R24P4]" in n_pri["body"]
+        assert "no_holder" in n_pri["body"]
+        assert 'stored (waiting), NOT delivered; resume required (oc.sh launch "[ap:R24P4]" --resume ...)' in n_pri["body"]
+        assert "deliver automatically after successor startup" in n_pri["body"]
+        assert room.message(m_stopped_holder)["data"]["state"] == "waiting"
         assert room.message(m_noh_open_pri)["data"]["state"] == "waiting"
 
-        # Next Mail.step -> ZERO write tx!
+        # Next Mail.step -> ZERO write tx (snapshot precheck hits UNIQUE idx_messages_key)!
         write_calls_2b, counting_write_2b = _count_writes(store)
         monkeypatch.setattr(store, "write", counting_write_2b)
         res2b = _run_step(store, tmp_path, now=1050.0)
@@ -453,7 +396,7 @@ def test_mail_step_program_blocked_notice_rules_and_idempotence(
         assert res2b["errors"] == []
         assert write_calls_2b == []
 
-        # --- Sub-case 4: closed desk-run, closed worker of [ap:P3], closed Conductor of [ap:P3], and non-session actors
+        # --- Sub-case 4: purged desk-run, purged worker of unheld [ap:R24P3], purged prior Conductor, and non-session actors
         _seed_program(store, "[ap:R24P3]", lifecycle="open")
         _seed_session(
             store,
@@ -463,29 +406,32 @@ def test_mail_step_program_blocked_notice_rules_and_idempotence(
             program="[ap:R24P3]",
             seat="program:[ap:R24P3]",
             seat_number=1,
-            holds_seat=1,
-            close_requested_at=1000.0,
+            holds_seat=0,
+            live_state="stopped",
         )
+        _seed_purged(store, "ses_cond_p3", engine="opencode")
         _seed_session(
             store,
-            "ses_desk_run_closed",
+            "ses_desk_run_del",
             engine="opencode",
             role="desk-run",
-            close_requested_at=1015.0,
+            live_state="stopped",
         )
+        _seed_purged(store, "ses_desk_run_del", engine="opencode")
         _seed_session(
             store,
-            "ses_worker_p3_closed",
+            "ses_worker_p3_del",
             engine="opencode",
             role="worker",
             program="[ap:R24P3]",
-            close_requested_at=1015.0,
+            live_state="stopped",
         )
+        _seed_purged(store, "ses_worker_p3_del", engine="opencode")
         m_desk = _insert_waiting(
             store,
             key="r24:c4_desk",
             kind="steer",
-            sender="ses_desk_run_closed",
+            sender="ses_desk_run_del",
             to="program:[ap:R24P3]",
             body="Desk ruling to P3",
             created_at=1010.0,
@@ -494,7 +440,7 @@ def test_mail_step_program_blocked_notice_rules_and_idempotence(
             store,
             key="r24:c4_wrk",
             kind="steer",
-            sender="ses_worker_p3_closed",
+            sender="ses_worker_p3_del",
             to="program:[ap:R24P3]",
             body="Worker of P3 reporting to blocked P3",
             created_at=1010.0,
@@ -505,7 +451,7 @@ def test_mail_step_program_blocked_notice_rules_and_idempotence(
             kind="steer",
             sender="ses_cond_p3",
             to="program:[ap:R24P3]",
-            body="Closed conductor self-targeted message",
+            body="Deleted prior conductor self-targeted message",
             created_at=1010.0,
         )
         m_job = _insert_waiting(
@@ -520,7 +466,7 @@ def test_mail_step_program_blocked_notice_rules_and_idempotence(
         m_app = _insert_waiting(
             store,
             key="r24:c4_app",
-            kind="steer",
+            kind="ask",
             sender="app:oc-manager-app",
             to="program:[ap:R24P4]",
             body="App message to unheld P4",
@@ -535,9 +481,9 @@ def test_mail_step_program_blocked_notice_rules_and_idempotence(
             for r in store.read("SELECT * FROM messages WHERE key LIKE 'program-blocked:%' ORDER BY id ASC")
         }
         expected_c4 = {
-            f"program-blocked:{m_desk}:ses_cond_p3:role:primary",
-            f"program-blocked:{m_wrk}:ses_cond_p3:role:primary",
-            f"program-blocked:{m_self_cond}:ses_cond_p3:role:primary",
+            f"program-blocked:{m_desk}:no-holder:role:primary",
+            f"program-blocked:{m_wrk}:no-holder:role:primary",
+            f"program-blocked:{m_self_cond}:no-holder:role:primary",
             f"program-blocked:{m_job}:no-holder:role:primary",
             f"program-blocked:{m_app}:no-holder:role:primary",
         }
@@ -546,14 +492,14 @@ def test_mail_step_program_blocked_notice_rules_and_idempotence(
             # Never loops onto blocked program:[ap:R24P3] or program:[ap:R24P4]
             assert notices_after_4[k]["to"] == "role:primary"
 
-        # Repeat Mail.step -> ZERO write tx across all 9 emitted notices!
+        # Repeat Mail.step -> ZERO write tx across all 6 emitted notices!
         write_calls_4b, counting_write_4b = _count_writes(store)
         monkeypatch.setattr(store, "write", counting_write_4b)
         res4b = _run_step(store, tmp_path, now=1065.0)
         monkeypatch.undo()
         assert res4b["errors"] == []
         assert write_calls_4b == []
-        assert len(store.read("SELECT id FROM messages WHERE key LIKE 'program-blocked:%'")) == 9
+        assert len(store.read("SELECT id FROM messages WHERE key LIKE 'program-blocked:%'")) == 6
     finally:
         store.close()
 
@@ -570,7 +516,7 @@ def test_mail_step_program_blocked_exclusions_wake_supersession_standing_kinds_a
     boot_id = _setup_fake_proc(tmp_path, monkeypatch, alive_pids=((7701, 8801),))
     store = _open_store(tmp_path, "r24_excl.sqlite3")
     try:
-        # Open blocked program [ap:R24EX] (no_holder) and another open blocked program [ap:R24EX2] (holder_closed)
+        # Open blocked program [ap:R24EX] (no_holder) and another open unheld program [ap:R24EX2] (prior holder unseated)
         _seed_program(store, "[ap:R24EX]", lifecycle="open")
         _seed_program(store, "[ap:R24EX2]", lifecycle="open")
         _seed_session(
@@ -581,13 +527,13 @@ def test_mail_step_program_blocked_exclusions_wake_supersession_standing_kinds_a
             program="[ap:R24EX2]",
             seat="program:[ap:R24EX2]",
             seat_number=1,
-            holds_seat=1,
-            close_requested_at=1000.0,
+            holds_seat=0,
+            live_state="stopped",
         )
         # Sealed and null-lifecycle programs
         _seed_program(store, "[ap:R24SEAL]", lifecycle="sealed")
         _seed_program(store, "[ap:R24NULL]", lifecycle=None)
-        # Standing seats: role:inbox (closed holder) and role:desk (no holder), role:allocator (no holder)
+        # Standing seats: role:inbox (stopped holder) and role:desk (no holder), role:allocator (no holder)
         _seed_session(
             store,
             "ses_inb_closed",
@@ -596,7 +542,7 @@ def test_mail_step_program_blocked_exclusions_wake_supersession_standing_kinds_a
             seat="role:inbox",
             seat_number=1,
             holds_seat=1,
-            close_requested_at=1000.0,
+            live_state="stopped",
         )
         # Alive worker watched by wake=gone: and waiting message watched by wake=covered:
         _seed_session(
@@ -765,12 +711,11 @@ def test_mail_step_program_blocked_exclusions_wake_supersession_standing_kinds_a
 
         # ONLY m_carry emitted a program-blocked notice so far!
         notices_t1 = {r["key"] for r in store.read("SELECT key FROM messages WHERE key LIKE 'program-blocked:%'")}
-        assert notices_t1 == {f"program-blocked:{m_carry}:ses_ex2_closed:role:primary"}
+        assert notices_t1 == {f"program-blocked:{m_carry}:no-holder:role:primary"}
 
-        # Now advance time past at:2000 AND close cc-alive-watch (making gone: due) AND return m_other_wait (making covered: due)
-        with store.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = 2005.0 WHERE id = 'cc-alive-watch'")
-        # Pass 1 at 2010.0: at:2000 and gone: are due immediately; m_other_wait returns session_closed in Step 2
+        # Now advance time past at:2000 AND purge cc-alive-watch (making gone: due) AND return m_other_wait (making covered: due)
+        _seed_purged(store, "cc-alive-watch", engine="claude")
+        # Pass 1 at 2010.0: at:2000 and gone: are due immediately; m_other_wait returns session_deleted in Step 2
         res_t2 = _run_step(store, tmp_path, now=2010.0, read_proc=state_process.read_process)
         assert res_t2["errors"] == []
         notices_t2 = {r["key"] for r in store.read("SELECT key FROM messages WHERE key LIKE 'program-blocked:%'")}
@@ -782,7 +727,7 @@ def test_mail_step_program_blocked_exclusions_wake_supersession_standing_kinds_a
         assert res_t3["errors"] == []
         notices_t3 = {r["key"] for r in store.read("SELECT key FROM messages WHERE key LIKE 'program-blocked:%'")}
         assert notices_t3 == {
-            f"program-blocked:{m_carry}:ses_ex2_closed:role:primary",
+            f"program-blocked:{m_carry}:no-holder:role:primary",
             f"program-blocked:{m_future_at}:no-holder:role:primary",
             f"program-blocked:{m_unmet_gone}:no-holder:role:primary",
             f"program-blocked:{m_unmet_cov}:no-holder:role:primary",
@@ -818,8 +763,8 @@ def test_mail_step_program_blocked_revalidates_inside_write_tx_on_race(
             program="[ap:R24RAC]",
             seat="program:[ap:R24RAC]",
             seat_number=1,
-            holds_seat=1,
-            close_requested_at=1000.0,
+            holds_seat=0,
+            live_state="stopped",
         )
         _seed_session(store, "ses_rac_new", engine="opencode", role="conductor", program="[ap:R24RAC]")
         _insert_waiting(
@@ -841,7 +786,6 @@ def test_mail_step_program_blocked_revalidates_inside_write_tx_on_race(
             if not raced["done"]:
                 raced["done"] = True
                 with orig_write("state") as race_tx:
-                    race_tx.execute("UPDATE sessions SET holds_seat = 0 WHERE id = 'ses_rac_old'")
                     race_tx.execute(
                         "UPDATE sessions SET seat = 'program:[ap:R24RAC]', seat_number = 2, holds_seat = 1 "
                         "WHERE id = 'ses_rac_new'"
@@ -886,6 +830,36 @@ def test_mail_step_program_blocked_preserves_waiting_mail_and_successor_startup_
         _seed_passed_seat_input(store, "ses_mgr_r24", "role:primary", key="m1:mgr_r24")
 
         _seed_program(store, "[ap:R24CAR]", lifecycle="open")
+        # Waiting ruling from non-session sender on unheld [ap:R24CAR] triggers ONE program-blocked notice!
+        m_wait = _insert_waiting(
+            store,
+            key="car:wait_ruling",
+            kind="steer",
+            sender="job:oc-boom",
+            to="program:[ap:R24CAR]",
+            body="Dan's waiting ruling",
+            created_at=1000.0,
+        )
+
+        # Step 1: Mail.step emits ONE program-blocked notice AND picks it for role:primary in the SAME pass!
+        res1 = _run_step(store, tmp_path, now=1010.0)
+        assert res1["errors"] == []
+        room = Room.over(store)
+        notice_key = f"program-blocked:{m_wait}:no-holder:role:primary"
+        notice_ans = room.message_by_key(notice_key)
+        assert notice_ans["ok"] is True
+        notice_id = int(notice_ans["data"]["id"])
+        assert [p["id"] for p in res1["picked"]] == [notice_id]
+        assert res1["picked"][0]["target_session"] == "ses_mgr_r24"
+
+        # Original waiting ruling is completely untouched
+        wait_row = room.message(m_wait)["data"]
+        assert wait_row["state"] == "waiting"
+        assert wait_row["claims"] == 0
+        assert wait_row["passed_to"] is None
+        assert wait_row["returned_why"] is None
+
+        # Seed prior holder ses_c1 with one covered and one uncovered passed steer, then hand over to ses_c2.
         _seed_session(
             store,
             "ses_c1",
@@ -896,9 +870,9 @@ def test_mail_step_program_blocked_preserves_waiting_mail_and_successor_startup_
             seat_number=1,
             holds_seat=1,
             covered_seq=2,
+            live_state="stopped",
         )
         _seed_passed_seat_input(store, "ses_c1", "program:[ap:R24CAR]", key="m1:c1")
-
         with store.write("state") as tx:
             m_cov, _ = state_messages.insert_message(
                 tx, key="car:cov", kind="steer", sender="ses_mgr_r24", to="program:[ap:R24CAR]", body="Covered steer", delivery="steer", now=950.0
@@ -914,36 +888,6 @@ def test_mail_step_program_blocked_preserves_waiting_mail_and_successor_startup_
                 "UPDATE messages SET state='passed', passed_to='ses_c1', passed_seq=3, passed_at=965.0 WHERE id=?",
                 (m_uncov["id"],),
             )
-        # Open primary sends waiting ruling while ses_c1 is still OPEN, then ses_c1 closes!
-        m_wait = _insert_waiting(
-            store,
-            key="car:wait_ruling",
-            kind="steer",
-            sender="ses_mgr_r24",
-            to="program:[ap:R24CAR]",
-            body="Dan's waiting ruling",
-            created_at=1000.0,
-        )
-        with store.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = 1005.0 WHERE id = 'ses_c1'")
-
-        # Step 1: Mail.step emits ONE program-blocked notice AND picks it for role:primary in the SAME pass!
-        res1 = _run_step(store, tmp_path, now=1010.0)
-        assert res1["errors"] == []
-        room = Room.over(store)
-        notice_key = f"program-blocked:{m_wait}:ses_c1:role:primary"
-        notice_ans = room.message_by_key(notice_key)
-        assert notice_ans["ok"] is True
-        notice_id = int(notice_ans["data"]["id"])
-        assert [p["id"] for p in res1["picked"]] == [notice_id]
-        assert res1["picked"][0]["target_session"] == "ses_mgr_r24"
-
-        # Original waiting ruling is completely untouched
-        wait_row = room.message(m_wait)["data"]
-        assert wait_row["state"] == "waiting"
-        assert wait_row["claims"] == 0
-        assert wait_row["passed_to"] is None
-        assert wait_row["returned_why"] is None
 
         # Seat successor Conductor ses_c2 via real state_sessions.seat
         _seed_session(store, "ses_c2", engine="opencode", role="conductor", program="[ap:R24CAR]")
@@ -1016,32 +960,22 @@ def test_mail_step_program_blocked_preserves_waiting_mail_and_successor_startup_
 def test_mail_step2_session_closed_delegates_to_shared_resolve_sender_notice_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Range 2B deletion/consolidation: Mail.step Step 2 replaces its inline sender-target loop
-    with state_messages.resolve_sender_notice_target (exact exclude_to & fallback_if_excluded)
-    for BOTH direct session_closed returns and program-blocked notices."""
+    """Range 2B deletion/consolidation (lifecycle §5.1): Mail.step Step 2 delegates to
+    state_messages.resolve_sender_notice_target (exact exclude_to & fallback_if_excluded)
+    for BOTH direct session_deleted returns and program-blocked notices."""
     _setup_fake_proc(tmp_path, monkeypatch)
     store = _open_store(tmp_path, "r24_shared_resolver.sqlite3")
     try:
         _seed_program(store, "[ap:R24SHR]", lifecycle="open")
         _seed_session(
             store,
-            "ses_shr_cond",
-            engine="opencode",
-            role="conductor",
-            program="[ap:R24SHR]",
-            seat="program:[ap:R24SHR]",
-            seat_number=1,
-            holds_seat=1,
-            close_requested_at=1000.0,
-        )
-        _seed_session(
-            store,
-            "ses_shr_closed_target",
+            "ses_shr_del_target",
             engine="opencode",
             role="worker",
             program="[ap:R24SHR]",
-            close_requested_at=1000.0,
+            live_state="stopped",
         )
+        _seed_purged(store, "ses_shr_del_target", engine="opencode")
         _seed_session(
             store,
             "ses_shr_open_sender",
@@ -1049,21 +983,21 @@ def test_mail_step2_session_closed_delegates_to_shared_resolve_sender_notice_tar
             role="worker",
             program="[ap:R24SHR]",
         )
-        # Direct session_closed message
+        # Direct session_deleted message
         m_direct = _insert_waiting(
             store,
             key="shr:direct",
             kind="steer",
             sender="ses_shr_open_sender",
-            to="ses_shr_closed_target",
+            to="ses_shr_del_target",
             created_at=1010.0,
         )
-        # Program-blocked message from closed worker of same program (fallback_if_excluded='role:primary')
+        # Program-blocked message from deleted worker of same unheld program (fallback_if_excluded='role:primary')
         m_prog = _insert_waiting(
             store,
             key="shr:prog",
             kind="steer",
-            sender="ses_shr_closed_target",
+            sender="ses_shr_del_target",
             to="program:[ap:R24SHR]",
             created_at=1010.0,
         )
@@ -1099,17 +1033,17 @@ def test_mail_step2_session_closed_delegates_to_shared_resolve_sender_notice_tar
         monkeypatch.undo()
         assert res["errors"] == []
 
-        # Verify direct session_closed return delegated with exclude_to=fresh['to'], fallback_if_excluded=None
+        # Verify direct session_deleted return delegated with exclude_to=fresh['to'], fallback_if_excluded=None
         assert any(
             c["sender"] == "ses_shr_open_sender"
-            and c["exclude_to"] == "ses_shr_closed_target"
+            and c["exclude_to"] == "ses_shr_del_target"
             and c["fallback_if_excluded"] is None
             and c["result"] == "ses_shr_open_sender"
             for c in resolver_calls
         )
         # Verify program-blocked delegated with exclude_to='program:[ap:R24SHR]', fallback_if_excluded='role:primary'
         assert any(
-            c["sender"] == "ses_shr_closed_target"
+            c["sender"] == "ses_shr_del_target"
             and c["exclude_to"] == "program:[ap:R24SHR]"
             and c["fallback_if_excluded"] == "role:primary"
             and c["result"] == "role:primary"
@@ -1117,7 +1051,7 @@ def test_mail_step2_session_closed_delegates_to_shared_resolve_sender_notice_tar
         )
 
         room = Room.over(store)
-        assert room.message_by_key(f"session-closed:{m_direct}:ses_shr_open_sender")["ok"] is True
-        assert room.message_by_key(f"program-blocked:{m_prog}:ses_shr_cond:role:primary")["ok"] is True
+        assert room.message_by_key(f"session-deleted:{m_direct}:ses_shr_open_sender")["ok"] is True
+        assert room.message_by_key(f"program-blocked:{m_prog}:no-holder:role:primary")["ok"] is True
     finally:
         store.close()

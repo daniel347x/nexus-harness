@@ -13,6 +13,8 @@ from engine.state import messages as state_messages
 from engine.state import schema as state_schema
 from engine.store import Store
 from engine.supervision import schema as supervision_schema
+from engine.purge import schema as purge_schema
+from engine.operations import ensure as operations_ensure
 
 _WITNESS = {"pid": 4242, "pid_start": 99001, "boot_id": "boot-test-1"}
 _CATALOG: dict[str, Any] = {
@@ -33,6 +35,8 @@ def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     supervision_schema.ensure(store)
+    purge_schema.ensure(store)
+    operations_ensure(store)
     return store
 
 
@@ -69,7 +73,7 @@ def _seed_session(
     seat_number: int | None = None,
     holds_seat: int = 0,
     seat_input: int | None = None,
-    close_requested_at: float | None = None,
+    stopped: bool = False,
     excluded_families: list[str] | None = None,
 ) -> None:
     if engine == "opencode":
@@ -85,7 +89,7 @@ def _seed_session(
             seat, seat_number, holds_seat, seat_input,
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
-            started_at, started_by_job, close_requested_at, close_requested_by,
+            started_at, started_by_job, live_state, stop_act_generation,
             engine_session_id, program_kind, transcript_path, run_dir, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
@@ -95,7 +99,7 @@ def _seed_session(
             ?, ?, ?, ?,
             0, NULL, NULL,
             NULL, NULL, NULL,
-            1000.0, NULL, ?, NULL,
+            1000.0, NULL, ?, ?,
             NULL, ?, NULL, NULL, NULL,
             NULL, 0, NULL, ?, NULL
         )""",
@@ -115,7 +119,8 @@ def _seed_session(
             seat_number,
             holds_seat,
             seat_input,
-            close_requested_at,
+            "stopped" if stopped else "running",
+            generation if stopped else None,
             "program" if program else "freestanding",
             json.dumps(excluded_families) if excluded_families is not None else None,
         ),
@@ -150,6 +155,12 @@ def _insert_msg(
 
 def _empty_exts() -> CoreExtensions:
     return CoreExtensions(hooks={}, store_modules={}, contexts={}, pieces=())
+
+def _seed_deleted(tx: Any, sid: str, engine: str = "claude") -> None:
+    tx.execute(
+        "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, members_json) "
+        "VALUES (?, ?, 'private-native', 'purged', 0, '[]')", (sid, engine),
+    )
 
 
 @pytest.mark.parametrize("engine", ["claude", "antigravity"])
@@ -192,7 +203,7 @@ def test_covered_wake_process_liveness_before_and_after_pass(
 @pytest.mark.parametrize("engine", ["claude", "antigravity", "opencode"])
 @pytest.mark.parametrize("message_state", ["waiting", "passed"])
 @pytest.mark.parametrize("kind", ["ring", "steer"])
-def test_covered_wake_close_is_due_even_before_pass(
+def test_covered_wake_does_not_fire_on_an_act_stop(
     tmp_path: Path, engine: str, message_state: str, kind: str,
 ) -> None:
     store = _open_store(tmp_path)
@@ -203,7 +214,7 @@ def test_covered_wake_close_is_due_even_before_pass(
     try:
         with store.write("state") as tx:
             _seed_session(tx, "cc-mgr", role="manager")
-            _seed_session(tx, "worker", engine=engine, close_requested_at=1001.0)
+            _seed_session(tx, "worker", engine=engine, stopped=True)
             mid = _insert_msg(tx, key="closed-input", to="worker")
             if message_state == "passed":
                 tx.execute(
@@ -212,12 +223,12 @@ def test_covered_wake_close_is_due_even_before_pass(
                 )
             assert evaluate_wake(
                 tx, {"wake": f"covered:{mid}", "kind": kind}, now=1100.0, read_proc=no_process_read,
-            ) == (True, "closed" if kind == "ring" else None, None)
+            ) == (False, None, None)
     finally:
         store.close()
 
 
-@pytest.mark.parametrize("terminal", ["covered", "returned", "closed", "gone"])
+@pytest.mark.parametrize("terminal", ["covered", "returned", "deleted", "gone"])
 @pytest.mark.parametrize("kind", ["ring", "steer"])
 def test_covered_wake_waits_for_newest_generation_carry(
     tmp_path: Path, terminal: str, kind: str,
@@ -226,7 +237,7 @@ def test_covered_wake_waits_for_newest_generation_carry(
     boot_path = tmp_path / "boot_id"
     boot_path.write_text("boot-test-1", encoding="utf-8")
     try:
-        with store.write("state") as tx:
+        with store.write(("purge", "state")) as tx:
             _seed_session(tx, "cc-mgr", role="manager")
             _seed_session(tx, "worker")
             m1 = _insert_msg(tx, key="generation-one-input", to="worker")
@@ -272,9 +283,9 @@ def test_covered_wake_waits_for_newest_generation_carry(
             if terminal == "covered":
                 tx.execute("UPDATE sessions SET covered_seq = 3, stop_kind = 'partial' WHERE id = 'worker'")
             elif terminal == "returned":
-                tx.execute("UPDATE messages SET state = 'returned', returned_why = 'session_closed' WHERE id = ?", (c1,))
-            elif terminal == "closed":
-                tx.execute("UPDATE sessions SET close_requested_at = 1050.0 WHERE id = 'worker'")
+                tx.execute("UPDATE messages SET state = 'returned', returned_why = 'session_deleted' WHERE id = ?", (c1,))
+            elif terminal == "deleted":
+                _seed_deleted(tx, "worker")
 
             label = "covered:partial" if terminal == "covered" else terminal
             for watched in (m1, c1):
@@ -321,16 +332,16 @@ def test_covered_wake_resolves_current_seat_holder_and_prefers_passed_to(tmp_pat
             _seed_session(tx, "cc-mgr", role="manager")
             _seed_program(tx, "[ap:WAKE]")
             _seed_session(tx, "retired", engine="opencode", seat=seat, seat_number=1,
-                          holds_seat=0, close_requested_at=1001.0)
+                          holds_seat=0, stopped=True)
             _seed_session(tx, "current", engine="opencode", seat=seat, seat_number=2, holds_seat=1)
             mid = _insert_msg(tx, key="seat-input", to=seat)
             wake = {"wake": f"covered:{mid}", "kind": "ring"}
             assert evaluate_wake(tx, wake, now=1100.0) == (False, None, None)
             tx.execute("UPDATE messages SET state = 'passed', passed_to = 'retired', passed_seq = 1 WHERE id = ?", (mid,))
-            assert evaluate_wake(tx, wake, now=1100.0) == (True, "closed", None)
+            assert evaluate_wake(tx, wake, now=1100.0) == (False, None, None)
             tx.execute("UPDATE messages SET state = 'waiting', passed_to = NULL, passed_seq = NULL WHERE id = ?", (mid,))
-            tx.execute("UPDATE sessions SET close_requested_at = 1002.0 WHERE id = 'current'")
-            assert evaluate_wake(tx, wake, now=1100.0) == (True, "closed", None)
+            tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = 'current'")
+            assert evaluate_wake(tx, wake, now=1100.0) == (False, None, None)
     finally:
         store.close()
 
@@ -376,7 +387,7 @@ def test_claim_rechecks_predicates(tmp_path: Path) -> None:
     try:
         with store.write("state") as tx:
             _seed_session(tx, "cc-mgr", role="manager")
-            _seed_session(tx, "cc-target", engine="claude", close_requested_at=1001.0)
+            _seed_session(tx, "cc-target", engine="claude", stopped=True)
             mid = _insert_msg(tx, key="k1", to="cc-target", body="do work")
 
         called: list[Any] = []
@@ -390,7 +401,7 @@ def test_claim_rechecks_predicates(tmp_path: Path) -> None:
             exts=_empty_exts(),
         )
         assert res["claimed"] is False
-        assert res["reason"] == "session_closed"
+        assert res["reason"] == "session_stopped"
         assert called == []
 
         # Live Claude process reading gone or not known also refuses claim.
@@ -1300,7 +1311,7 @@ def test_compose_delivered_text_names_every_rang_on_condition_even_with_caller_b
         "covered:halted",
         "covered:waiting",
         "covered:handoff",
-        "closed",
+        "deleted",
         "returned",
         "time",
     )
@@ -1700,14 +1711,16 @@ def test_single_wake_evaluator_parity_carry_of_chains(
         boot_path.write_text("boot-oos1-2\n", encoding="utf-8")
         _assert_all(True, "gone", "host rebooted")
 
-        # Pre-pass close takes precedence over gone.
+        # A recorded stop act keeps its owed input even when the process is gone.
         with store.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = 1090.0 WHERE id = 'wk-carry'")
-        _assert_all(True, "closed")
+            tx.execute(
+                "UPDATE sessions SET live_state = 'stopped', stop_act_generation = generation WHERE id = 'wk-carry'"
+            )
+        _assert_all(False, None)
 
         # Returned newest carry takes precedence over session state.
         with store.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = NULL WHERE id = 'wk-carry'")
+            tx.execute("UPDATE sessions SET live_state = 'running', stop_act_generation = NULL WHERE id = 'wk-carry'")
             tx.execute("UPDATE messages SET state = 'returned', returned_why = 'dropped' WHERE id = ?", (c2,))
         _assert_all(True, "returned")
     finally:
@@ -1716,13 +1729,13 @@ def test_single_wake_evaluator_parity_carry_of_chains(
 
 @pytest.mark.parametrize("engine", ["claude", "antigravity", "opencode"])
 @pytest.mark.parametrize("via_seat", [False, True])
-def test_single_wake_evaluator_parity_pre_pass_close(
+def test_single_wake_evaluator_parity_pre_pass_deletion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     engine: str,
     via_seat: bool,
 ) -> None:
-    """Pre-pass close makes covered:M due identically across worker.evaluate_wake, _wake_is_due, and Room.recovery_work without reading OS process."""
+    """Purged deletion makes covered:M due through the same three production readers."""
     from engine.room import Room, _SnapshotTx
 
     _seed_private_proc(tmp_path, monkeypatch, boot_id="boot-oos1-close", live_pids={5001: 7001})
@@ -1756,7 +1769,7 @@ def test_single_wake_evaluator_parity_pre_pass_close(
                 pid=5001,
                 pid_start=7001,
                 boot_id="boot-oos1-close",
-                close_requested_at=1050.0,
+                stopped=True,
             )
             # M1 stays state='waiting' (never passed; passed_to IS NULL).
             m1 = _insert_msg(
@@ -1785,15 +1798,18 @@ def test_single_wake_evaluator_parity_pre_pass_close(
                     body="watch",
                 )
 
+        with store.write("purge") as tx:
+            _seed_deleted(tx, "wk-closed", engine)
+
         def _forbid_proc(*_args: Any, **_kwargs: Any) -> str:
-            raise AssertionError("close_requested_at must release wake without an OS process read")
+            raise AssertionError("Purged deletion releases the wake without an OS process read.")
 
         with store.read_snapshot() as snap:
             rtx = _SnapshotTx(snap)
             wake_str = f"covered:{m1}"
             assert evaluate_wake(rtx, {"wake": wake_str, "kind": "ring"}, now=1100.0, read_proc=_forbid_proc) == (
                 True,
-                "closed",
+                "deleted",
                 None,
             )
             assert state_messages._wake_is_due(rtx, wake_str, 1100.0, read_proc=_forbid_proc) is True
@@ -2005,11 +2021,11 @@ def test_single_wake_evaluator_parity_process_gone_and_not_known(
         store.close()
 
 
-def test_r1_representative_pass_process_session_closed_return_and_notice_delivery(
+def test_r1_representative_pass_process_deleted_return_and_notice_delivery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R1 representative cross-layer proof: Step 2 returns closed-Neon steer and queues a real deliverable notice picked in the next pass."""
+    """Return a deleted-target steer and deliver its real sender notice in the next pass."""
     from engine.msg.store import Mail
 
     _seed_private_proc(tmp_path, monkeypatch, boot_id="boot-r1-rep", live_pids={6001: 8001})
@@ -2039,7 +2055,7 @@ def test_r1_representative_pass_process_session_closed_return_and_notice_deliver
                 pid=6001,
                 pid_start=8001,
                 boot_id="boot-r1-rep",
-                close_requested_at=1050.0,
+                stopped=True,
             )
             m_first = _insert_msg(
                 tx,
@@ -2063,6 +2079,9 @@ def test_r1_representative_pass_process_session_closed_return_and_notice_deliver
                 body="stage-1 veto steer",
             )
 
+        with store.write("purge") as tx:
+            _seed_deleted(tx, "agy-wk-rep", "antigravity")
+
         res = Mail(store, clock=lambda: 1100.0).step(
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=lambda _cmd: None,
@@ -2071,17 +2090,17 @@ def test_r1_representative_pass_process_session_closed_return_and_notice_deliver
             catalog=_CATALOG,
         )
         assert res["errors"] == []
-        assert any(r["id"] == m_lost and r["returned_why"] == "session_closed" for r in res["returned"])
+        assert any(r["id"] == m_lost and r["returned_why"] == "session_deleted" for r in res["returned"])
         notice_rows = store.read(
             "SELECT id, key, sender, \"to\", kind, state, body FROM messages WHERE key = ?",
-            (f"session-closed:{m_lost}:program:[ap:R1REP1]",),
+            (f"session-deleted:{m_lost}:program:[ap:R1REP1]",),
         )
         assert len(notice_rows) == 1
         nrow = notice_rows[0]
         assert nrow["sender"] == "engine"
         assert nrow["to"] == "program:[ap:R1REP1]"
         assert nrow["kind"] == "notice"
-        assert "session_closed" in nrow["body"]
+        assert "session_deleted" in nrow["body"]
         # The newly inserted notice is picked in Step 3 of the SAME pass for cc-cond-rep and delivered by pass_one!
         assert any(p["id"] == nrow["id"] and p["target_session"] == "cc-cond-rep" for p in res["picked"])
 
@@ -2106,7 +2125,7 @@ def test_r1_representative_pass_process_session_closed_return_and_notice_deliver
         assert p_res["outcome"] == "passed"
         assert len(delivered_calls) == 1
         assert delivered_calls[0][0] == "claude"
-        assert "session_closed" in str(delivered_calls[0][1])
+        assert "session_deleted" in str(delivered_calls[0][1])
     finally:
         store.close()
 

@@ -4,7 +4,7 @@
     oc.sh engage "[ap:A]" ["[ap:B]" …] [--all] [--json]
 
 Destination 2 (U9-P1): reads every state fact strictly from Room (`Room.program`, `Room.program_kind`,
-`Room.seat`, `Room.open_sessions`, `Room.card`, `Room.owed`, `Room.reports`, `Room.messages`,
+`Room.seat`, `Room.running_sessions`, `Room.card`, `Room.owed`, `Room.reports`, `Room.messages`,
 `Room.active_answer_for`, `Room.resolve_boom_program`), with zero legacy state readers, zero default
 decider fabrication, zero engine-prefix inference, and zero Room/Desk swallows.
 """
@@ -223,7 +223,7 @@ def _read_card_and_owed(room: Any, program_ap: str) -> tuple[dict[str, Any], lis
 #   id=oc-engage@read_program,
 #   slice_labels=opc-engage,opc-addressing,
 #   kind=ast,
-#   comment=Read one program's engagement facts strictly from Room (program, program_kind, recipient_disposition(delivery='steer'), seat, open_sessions, card, owed, reports, messages, active_answer_for, resolve_boom_program); maps active_answer_for not_found to active_answer=None while every other Room error and malformed envelope raises loudly.,
+#   comment=Read engagement strictly through Room, including delivery disposition and running-session inventory. A stopped Conductor wakes on mail and is not presented as live; answer, report, owed-work and read-error handling stay separate.,
 # ]
 def read_program(room: Any, handle: str) -> dict[str, Any]:
     """Read one program strictly from Room. Maps active_answer_for not_found to active_answer=None and program not_found to {handle, error}; raises RuntimeError on other Room errors or malformed envelopes."""
@@ -249,7 +249,7 @@ def read_program(room: Any, handle: str) -> dict[str, Any]:
 
     seat_ans = _check_room(room.seat(f"program:{ap}"), "seat")
     seat = seat_ans.get("data") or {}
-    open_ans = _check_room(room.open_sessions(program=ap, live=True), "open_sessions")
+    open_ans = _check_room(room.running_sessions(program=ap, live=True), "running_sessions")
     open_sessions = [s for s in (open_ans.get("items") or []) if isinstance(s, dict)]
 
     card, owed_items, reports = _read_card_and_owed(room, ap)
@@ -324,10 +324,10 @@ def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     shows = lead_state.get("shows") if lead_state else None
-    if disposition == "holder_closed" or (lead_state and lead_state.get("close_requested_at") is not None):
-        status, is_live, why = "closed", False, "close requested on Conductor"
-    elif disposition == "holder_process_gone":
-        status, is_live, why = "gone", False, "process is gone"
+    if disposition == "target_deleted":
+        status, is_live, why = "deleted", False, "Conductor session is deleted"
+    elif disposition == "stopped" or (lead_state and lead_state.get("live_state") == "stopped"):
+        status, is_live, why = "stopped (wakes on mail)", False, "the Conductor wakes on mail"
     elif disposition == "process_not_known":
         status, is_live, why = "not known", None, "process is not known"
     elif disposition == "program_sealed":

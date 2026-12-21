@@ -84,6 +84,16 @@ def read_halt_lock(path: Path | str = DEFAULT_HALT_LOCK) -> tuple[str, str | Non
 def _is_seat_address(to_addr: str) -> bool:
     return to_addr in STANDING_SEATS or to_addr.startswith("program:")
 
+def session_deleted(tx: Any, sid: str) -> bool:
+    """Read the purge owner's recorded deletion fact through Room only."""
+    from ..room import Room
+    answer = Room(tx.store).purge(sid, tx=tx)
+    if answer.get("code") == "not_found":
+        return False
+    if not answer.get("ok"):
+        raise StateRefused(answer.get("code") or "unknown_coverage", str(answer.get("message")))
+    return answer["data"]["state"] == "purged"
+
 
 def _target_program_lifecycle(tx: Any, to_addr: str, target_session: Mapping[str, Any] | None = None) -> str | None:
     prog_id: str | None = None
@@ -101,7 +111,7 @@ def _target_program_lifecycle(tx: Any, to_addr: str, target_session: Mapping[str
 #   id=msg@inspect_recipient,
 #   slice_labels=opc-mail,opc-addressing,opc-data-questions,
 #   kind=ast,
-#   comment=Single pure delivery-aware recipient-eligibility evaluator shared by MailWorker.check_claim_predicates and Room.recipient_disposition: validates recipient and messages.delivery strictly, evaluates Priorities 1-14 (programs, seats, sessions, sessions.row_is_closed (flag or everyday park) and the idle-park hold, first_input_gate, generation, I-9 OS process, and 38d5b2e59 delivery-aware Neon prompt holds), and returns closed disposition, blocking_state, deliverable_now, action_needed, and claim_reason.,
+#   comment=The one delivery-aware eligibility reader: resolve the address and sealed program, check purged deletion and the standing-tenure stand-down, then live state, first input, generation, process and Neon prompt admission. Stopped Claude/Neon sessions hold for wake; stopped OpenCode sessions remain deliverable.,
 # ]
 def inspect_recipient(
     tx: Any,
@@ -263,37 +273,36 @@ def inspect_recipient(
 
     assert sess is not None
 
-    # Priority 8: closed resolved holder / target session (flag set or everyday park: sessions.row_is_closed).
-    if state_sessions.row_is_closed(sess):
-        if target_kind == "program":
-            disp, action = "holder_closed", "resume_required"
-        elif target_kind == "standing_seat":
-            disp, action = "holder_closed", "seat_recovery_or_launch"
-        else:
-            disp, action = "target_closed", "none"
+    # Deletion is orthogonal to running state. No pending, planned or deleting fence.
+    if session_deleted(tx, sess["id"]):
         return _result(
-            disposition=disp,
+            disposition="target_deleted",
             deliverable_now=False,
-            action_needed=action,
-            claim_reason="session_closed",
+            action_needed="none",
+            claim_reason="session_deleted",
             program=prog_id,
             program_lifecycle=program_lifecycle,
             holder_row=sess,
             session=sess,
         )
 
-    # Priority 8b: an idle-parked holder / target is held, never delivered and never gone: its process and slot are
-    # freed and only the one admitted wake (session recovery / explicit resume -> next_generation) unparks it.
-    if sess["parked_reason"] == "idle":
+    from ..room import Room
+    if target_kind == "standing_seat" and Room(tx.store).stood_down(sess, tx=tx):
         return _result(
-            disposition="parked_idle",
+            disposition="stood_down",
             deliverable_now=False,
-            action_needed="resume_or_recover",
-            claim_reason="session_parked_idle",
+            action_needed="wait",
+            claim_reason="stood_down",
             program=prog_id,
             program_lifecycle=program_lifecycle,
             holder_row=sess,
             session=sess,
+        )
+    if sess["engine"] in ("claude", "antigravity") and sess["live_state"] == "stopped":
+        return _result(
+            disposition="stopped", deliverable_now=False, action_needed="wake",
+            claim_reason="session_stopped", program=prog_id, program_lifecycle=program_lifecycle,
+            holder_row=sess, session=sess,
         )
 
     # Priority 9: first-input gate (§5.2) on held seats (message_id == seat_input bypasses).
@@ -346,12 +355,11 @@ def inspect_recipient(
         else:
             pstate = read_proc(sess["pid"], sess["pid_start"], sess["boot_id"])
         if pstate == "gone":
-            disp = "holder_process_gone" if target_kind in ("program", "standing_seat") else "process_gone"
             return _result(
-                disposition=disp,
+                disposition="stopped",
                 deliverable_now=False,
-                action_needed="resume_or_recover",
-                claim_reason="process_gone",
+                action_needed="wake",
+                claim_reason="session_stopped",
                 program=prog_id,
                 program_lifecycle=program_lifecycle,
                 holder_row=sess,
@@ -427,7 +435,7 @@ def inspect_recipient(
 #   id=msg@format_delivery_disposition,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=Single delivery-aware disposition formatter shared by oc_steer, oc_ask, and oc_room: suppresses stale notes on passed/passing rows, emits turn-boundary wording strictly for explicit delivery='queue' Neon holds (blocking_state='passed'), and renders truthful uncertainty, in-flight, closed-holder, absent-holder, sealed, and advisory notices.,
+#   comment=Single disposition formatter for CLI Mail callers: preserve uncertainty, queue, in-flight, sealed and advisory wording; stopped sessions wake on mail, deleted targets cannot resume and stood-down seat mail remains held.,
 # ]
 def format_delivery_disposition(
     disp: Mapping[str, Any],
@@ -477,10 +485,10 @@ def format_delivery_disposition(
             )
         if msg_state == "returned":
             why = message_row.get("returned_why") or "returned"
-            if target_kind == "session" and disposition == "target_closed":
+            if target_kind == "session" and disposition == "target_deleted":
                 return _pack(
-                    "target_closed",
-                    f"⚠️ target_closed: direct target {target} already has close requested; {label} is returned ({why})",
+                    "target_deleted",
+                    f"⚠️ target_deleted: direct target {target} is deleted; {label} is returned ({why})",
                 )
             if disposition == "program_sealed":
                 return _pack(
@@ -503,17 +511,13 @@ def format_delivery_disposition(
         )
 
     prog_ap = disp.get("program") or (target[len("program:") :] if target.startswith("program:") else target)
-    if disposition == "holder_closed":
-        if target_kind == "program":
-            return _pack(
-                "holder_closed",
-                f"⚠️ holder_closed: {label} stored (waiting), NOT delivered — {target} holder {holder} has close requested; "
-                f'resume required (oc.sh launch "{prog_ap}" --resume ...)',
-            )
+    if disposition == "stopped":
         return _pack(
-            "holder_closed",
-            f"⚠️ holder_closed: {label} stored (waiting), NOT delivered — {target} has closed holder {holder}; "
-            "awaiting standing recovery or seating",
+            "stopped", f"{label} stored (waiting) — {target}{holder_clause} is stopped; the session wakes to take it",
+        )
+    if disposition == "stood_down":
+        return _pack(
+            "stood_down", f"{label} stored (waiting) — {target}{holder_clause} is stood down",
         )
     if disposition == "no_holder":
         if target_kind == "program":
@@ -538,11 +542,10 @@ def format_delivery_disposition(
             f"⚠️ lifecycle_not_recorded: {label} stored (waiting), NOT delivered — {target} lifecycle is not recorded; "
             "declare lifecycle before delivery",
         )
-    if disposition == "target_closed":
+    if disposition == "target_deleted":
         return _pack(
-            "target_closed",
-            f"⚠️ target_closed: direct target {target} already has close requested; "
-            f"{label} is waiting and will be returned session_closed",
+            "target_deleted",
+            f"⚠️ target_deleted: target {target} is deleted; {label} will be returned session_deleted",
         )
     if disposition == "neon_prompt_open":
         if blocking_state == "passed":
@@ -566,18 +569,6 @@ def format_delivery_disposition(
         return _pack(
             "neon_prompt_open",
             f"⚠️ neon_prompt_open: {label} to {target}{holder_clause} is waiting (blocking_state={blocking_state})",
-        )
-    if disposition == "parked_idle":
-        return _pack(
-            "parked_idle",
-            f"⚠️ parked_idle: {label} stored (waiting), NOT delivered — {target}{holder_clause} is idle-parked; "
-            "it is delivered after recovery or an explicit resume unparks it",
-        )
-    if disposition in ("holder_process_gone", "process_gone"):
-        return _pack(
-            disposition,
-            f"⚠️ {disposition}: {label} stored (waiting), NOT delivered — {target}{holder_clause} process is gone; "
-            "resume or recover required",
         )
     if disposition == "process_not_known":
         return _pack(
@@ -697,8 +688,8 @@ def check_claim_predicates(
     sess = insp["session"]
     if sess is None:
         return False, "no_target_holder", None, None, None
-    if insp["claim_reason"] == "session_closed":
-        return False, "session_closed", None, None, None
+    if insp["claim_reason"] == "session_deleted":
+        return False, "session_deleted", None, None, None
 
     # X-13: required F8 gate X21 when halt.lock holds live incident I.
     if active_halt_incident is not None:
@@ -1131,7 +1122,7 @@ def _record_not_known_with_notice(
 #   id=msg@pass_one,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=Per-claim Mail delivery preserves recipient, native, exclusion, first-input, wake and halt gates, claim-time report and stop-note capture, and mark-before-write discipline. Adapter written outcomes use the one _record_passed owner, including catch-up batches; other outcomes keep the existing refusal or uncertainty paths.,
+#   comment=Per-claim Mail delivery preserves native, exclusion, first-input, wake, halt and witness gates; admits stopped OpenCode through X1 at mark, touches successful activity and returns HTTP 404 as session_deleted. Written evidence keeps the shared _record_passed owner and catch-up batches.,
 # ]
 def pass_one(
     store: Store,
@@ -1148,7 +1139,7 @@ def pass_one(
     catalog: Mapping[str, Any] | None = None,
     clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
-    """Claim, mark and deliver once; route written evidence through the shared passed transition."""
+    """Claim and deliver once; admit stopped OpenCode at mark and touch successful activity."""
     mid = parse_message_id(message_id)
 
     # 1. X-13 preflight read of halt.lock OUTSIDE SQLite (never holds SQLite writer).
@@ -1330,10 +1321,10 @@ def pass_one(
     # For OpenCode, recheck X11 write-half against the current session row inside the mark tx
     # so an in-flight switch that nulled requested_model refuses cleanly before mark/write.
     mark_ts = float(clock())
-    with store.write("state") as tx:
+    with store.write(_write_modules_for(("X1",), exts=loaded_exts) if target_session["engine"] == "opencode" else "state") as tx:
         if target_session["engine"] == "opencode":
             fresh_row = tx.execute("SELECT * FROM sessions WHERE id = ?", (target_session["id"],)).fetchone()
-            if fresh_row is None or state_sessions.row_is_closed(fresh_row):
+            if fresh_row is None or session_deleted(tx, target_session["id"]):
                 return {"claimed": True, "outcome": "target_unavailable_before_mark", "message_id": mid}
             fresh_sess = dict(fresh_row)
             exclusions, ex_err = _read_effective_exclusions(tx, fresh_sess)
@@ -1351,6 +1342,15 @@ def pass_one(
                 proof_ok, proof_why = bool(proof["proved"]), proof["code"] or "not_proved"
             else:
                 proof_ok, proof_why = True, None
+            if proof_ok:
+                try:
+                    state_sessions.mark_running(
+                        tx, session=target_session["id"], actor="engine", exts=loaded_exts, now=mark_ts,
+                    )
+                except StateRefused as exc:
+                    if exc.code.startswith("required_piece_missing:"):
+                        raise
+                    proof_ok, proof_why = False, exc.code
             if not proof_ok:
                 tx.execute(
                     """UPDATE messages
@@ -1414,6 +1414,9 @@ def pass_one(
         else:
             if 200 <= int(http_status) < 300:
                 write_status = "written"
+            elif int(http_status) == 404:
+                write_status = "deleted"
+                write_detail = f"http_404: {str(data)[:240]}"
             elif 400 <= int(http_status) < 500:
                 write_status = "refused"
                 write_detail = f"http_{http_status}: {str(data)[:240]}"
@@ -1475,6 +1478,7 @@ def pass_one(
             )
             if recorded is None:
                 return {"claimed": True, "outcome": "claim_lost_after_write", "message_id": mid}
+            state_sessions.touch_activity(tx, target_session["id"], end_ts)
             return {
                 "claimed": True,
                 "outcome": "passed",
@@ -1484,6 +1488,18 @@ def pass_one(
                 "native_id": claimed_row["native_id"],
                 "delivery": claimed_row["delivery"],
             }
+
+        if write_status == "deleted":
+            cur = tx.execute(
+                "UPDATE messages SET state = 'returned', returned_why = 'session_deleted' "
+                "WHERE id = ? AND state = 'passing' AND claim_pid = ? AND claim_start = ? AND claim_boot = ?",
+                (mid, witness["pid"], witness["pid_start"], witness["boot_id"]),
+            )
+            if cur.rowcount:
+                state_sessions.mark_stopped(tx, session=target_session["id"], cause="gone", actor="engine")
+                notify_session_deleted(tx, claimed_row, now=end_ts)
+            return {"claimed": True, "outcome": "returned" if cur.rowcount else "claim_lost",
+                    "message_id": mid, "returned_why": "session_deleted"}
 
         if write_status == "refused":
             lifecycle = _target_program_lifecycle(tx, claimed_row["to"], target_session)
@@ -1659,10 +1675,52 @@ def settle_one(
 
 
 # @beacon[
+#   id=msg@notify_session_deleted,
+#   slice_labels=opc-mail,
+#   kind=ast,
+#   comment=The shared deleted-target notice for stored purged rows and OpenCode HTTP 404: preserve sender routing, the carry set and covered-ring suppression, with one session-deleted key.,
+# ]
+def notify_session_deleted(tx: Any, row: Mapping[str, Any], *, now: float) -> None:
+    """Keep the existing sender notice and covered-ring suppression on a deleted target."""
+    if row["kind"] not in ("steer", "ask", "answer", "carry") or row["sender"] == "job:oc-base-warm":
+        return
+    target = state_messages.resolve_sender_notice_target(
+        tx, row["sender"], exclude_to=row["to"], fallback_if_excluded=None,
+    )
+    if target is None:
+        return
+    mid = int(row["id"])
+    root_id = int(row["carry_of"]) if row["carry_of"] is not None else mid
+    carry_ids = [int(item["id"]) for item in tx.execute(
+        "SELECT id FROM messages WHERE carry_of = ? ORDER BY id ASC", (root_id,),
+    ).fetchall()]
+    wakes = tuple(f"covered:{item}" for item in sorted({root_id, mid, *carry_ids}))
+    addresses = [target]
+    sender = tx.execute("SELECT id, seat, holds_seat FROM sessions WHERE id = ?", (row["sender"],)).fetchone()
+    if sender is not None and sender["holds_seat"] == 1 and sender["seat"] == target and sender["id"] != target:
+        addresses.append(sender["id"])
+    placeholders = ", ".join("?" for _ in wakes)
+    for address in addresses:
+        for ring in tx.execute(
+            f'SELECT id, carry_of FROM messages WHERE "to" = ? AND state = \'waiting\' '
+            f"AND kind = 'ring' AND wake IN ({placeholders}) ORDER BY id ASC", (address, *wakes),
+        ).fetchall():
+            if not state_messages.is_superseded(
+                tx, int(ring["carry_of"]) if ring["carry_of"] is not None else int(ring["id"]),
+            ):
+                return
+    state_messages.notice(
+        tx, key=f"session-deleted:{mid}:{target}", sender="engine", to=target,
+        body=f"Message M-{mid} ({row['kind']}) to deleted session {row['to']} was not delivered (returned: session_deleted)",
+        now=now,
+    )
+
+
+# @beacon[
 #   id=msg@MailWorker,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Destination 2 thin facade over pass_one (U4-P3) and settle_one (U4-P4): holds store and clock only with zero Door, Seats, Meta, or look heuristics.,
+#   comment=Destination 2 thin facade over pass_one and settle_one; holds store and clock only.,
 # ]
 class MailWorker:
     """Thin Destination 2 worker facade over `pass_one` and `settle_one`."""

@@ -58,7 +58,7 @@ def _seed_session(
     seat: str | None = None,
     seat_number: int | None = None,
     holds_seat: int = 0,
-    close_requested_at: float | None = None,
+    stopped: bool = False,
     model: str | None = None,
     requested_model: str | None = None,
     context_tokens: int | None = None,
@@ -83,7 +83,7 @@ def _seed_session(
                 generation, pid, pid_start, boot_id, binding_sha256, run_dir,
                 seat, seat_number, holds_seat, covered_seq,
                 context_tokens, context_window, context_at, context_target,
-                started_at, close_requested_at, program_kind, close_on_done
+                started_at, live_state, program_kind, close_on_done
             ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1000.0, ?, ?, 0)""",
             (
                 sid,
@@ -106,7 +106,7 @@ def _seed_session(
                 context_window,
                 context_at,
                 context_target,
-                close_requested_at,
+                "stopped" if stopped else "running",
                 "program" if program else "freestanding",
             ),
         )
@@ -202,7 +202,7 @@ def test_ask_accepts_standing_seats_and_socket_target(tmp_path: Path) -> None:
         _seed_session(store, "cc-sock-unique", engine="claude", socket="[ap:SOCK01]")
         _seed_session(store, "ses_sock_dup1", engine="opencode", socket="[ap:SOCK02]")
         _seed_session(store, "ses_sock_dup2", engine="opencode", socket="[ap:SOCK02]")
-        _seed_session(store, "ses_sock_closed", engine="opencode", socket="[ap:SOCK03]", close_requested_at=1050.0)
+        _seed_session(store, "ses_sock_closed", engine="opencode", socket="[ap:SOCK03]", stopped=True)
         qf = _write_q(tmp_path, "addr.md", "Routing test.")
 
         for key, cli, expected_to in (

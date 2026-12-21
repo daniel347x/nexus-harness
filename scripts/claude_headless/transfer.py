@@ -59,7 +59,7 @@ _CLOSED_NEON_STATES: frozenset[str] = frozenset({
     "closing_failed_start",
 })
 
-# Exact 50-column sessions layout in scripts/engine/state/schema.py (41 step-1 + 7 step-2 + 2 step-3).
+# Carried session fields, including the lifecycle facts; retired park and close fields are never written.
 _SESSION_COLUMNS: tuple[str, ...] = (
     "id",
     "engine",
@@ -90,8 +90,9 @@ _SESSION_COLUMNS: tuple[str, ...] = (
     "context_at",
     "started_at",
     "started_by_job",
-    "close_requested_at",
-    "close_requested_by",
+    "live_state",
+    "last_activity_at",
+    "stop_act_generation",
     "engine_session_id",
     "program_kind",
     "transcript_path",
@@ -238,6 +239,7 @@ def _base_session_row() -> dict[str, Any]:
     row["holds_seat"] = 0
     row["covered_seq"] = 0
     row["close_on_done"] = 0
+    row["live_state"] = "running"
     return row
 
 
@@ -326,6 +328,7 @@ def map_legacy_claude_row(
         spool=spool,
         read_offset=read_offset,
         started_at=_opt_finite_float(record.get("first_launched_at")),
+        last_activity_at=_opt_finite_float(record.get("first_launched_at")),
         program_kind="program" if program is not None else None,
         run_dir=run_dir,
         cwd=_opt_str(record.get("cwd")),
@@ -428,7 +431,7 @@ def map_legacy_neon_row(
     if is_closed:
         closed_at = _opt_finite_float(close_obj.get("closed_at"))
         requested_at = _opt_finite_float(close_obj.get("requested_at"))
-        close_requested_at: float | None = (
+        last_activity_at: float | None = (
             closed_at if closed_at is not None else (requested_at if requested_at is not None else float(now))
         )
         model: str | None = None
@@ -438,7 +441,7 @@ def map_legacy_neon_row(
         spool: str | None = None
         read_offset: int | None = None
     else:
-        close_requested_at = None
+        last_activity_at = started_at
         model = _canonical_live_neon_model(body.get("choices"))
         pid, pid_start, boot_id = _parse_witness(body.get("pid"), body.get("process_witness"))
         spool = str(Path(run_dir) / "stdout.bin") if run_dir is not None else None
@@ -467,8 +470,9 @@ def map_legacy_neon_row(
         spool=spool,
         read_offset=read_offset,
         started_at=started_at,
-        close_requested_at=close_requested_at,
-        close_requested_by=None,
+        live_state="stopped" if is_closed else "running",
+        last_activity_at=last_activity_at,
+        stop_act_generation=gen if is_closed else None,
         engine_session_id=engine_session_id,
         program_kind="program" if program is not None else None,
         run_dir=run_dir,
@@ -578,7 +582,7 @@ def transfer_host_at_c7(
 
         if closed_neon_ids:
             exts = engine_identity.load_extension_fillers()
-            write_modules: str | tuple[str, ...] = engine_state.close_write_modules()
+            write_modules: str | tuple[str, ...] = engine_state.park_write_modules()
         else:
             exts = None
             write_modules = "state"

@@ -14,7 +14,7 @@ Runs as listed system unit `job:oc-login-watch` (`oc-login-watch.service`, zero 
 - Runs §5.1 act-9 recovery on provider auth refusal (`expired`) or established exhaustion: switches
   `login_selection` via peer-attested `Host.use_account` when the failed login is selected (most
   subscription room first, enrollment order breaking ties), moves active non-Manager Claude sessions
-  from `Room.active_sessions(engine='claude', login=L)` (a parked row is skipped; `login_resume` refuses it too,
+  from `Room.running_sessions(engine='claude', login=L)` (a stopped row is skipped; `login_resume` refuses it too,
   spec [ap:8A9S5O] rev 14) through U2-P5 (`expect_login`, `expect_generation`),
   and leaves Managers untouched while naming them in a notice to `role:inbox`.
 """
@@ -529,10 +529,10 @@ def run_once(
                 f"Claude login {failed_label} ({reason_tag}) blocks its next provider call. "
                 f"Renew via `oc.sh claude_accounts login {failed_label}` ({accounts.LOGIN_RUNBOOK}).",
             )
-        active = room.active_sessions(engine="claude", login=failed_identity, live=False)
+        active = room.running_sessions(engine="claude", login=failed_identity, live=False)
         if active.get("ok") is not True:
             err = active.get("error") or active
-            raise StateRefused(err.get("code") or "room_error", err.get("message") or "Room.active_sessions failed")
+            raise StateRefused(err.get("code") or "room_error", err.get("message") or "Room.running_sessions failed")
         hard_sessions = [
             sess for sess in active["items"] if hard_tier(row, _session_policy(row, watch_limit, sess))
         ]

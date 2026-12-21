@@ -14,7 +14,7 @@ Single OS-process owner per Neon generation:
   the exact ``sessions.record_output`` transaction under R32-1's two-case generation fence.
 - Stops generations strictly via ``close_task.stop_generation`` (``reason='close'`` for I-8 or
   internal ``reason='replace'`` during admitted live-generation replacement), clearing ``run_scope``
-  post-drain only with ``AND close_requested_at IS NULL``.
+  post-drain under Core's current-generation and stopped-act checks.
 """
 from __future__ import annotations
 
@@ -1353,11 +1353,11 @@ def agy_attach_blockers(
             "ended_on_later_boot": False,
             "witness": None,
         }
-    if row.get("close_requested_at") is not None:
+    if row.get("purge_state") == "purged":
         return {
             "ok": False,
-            "code": "close_requested",
-            "detail": f"session {row.get('id')!r} has close requested",
+            "code": "session_deleted",
+            "detail": f"session {row.get('id')!r} is deleted",
             "g_state": "not known",
             "ended_on_later_boot": False,
             "witness": None,
@@ -1752,14 +1752,17 @@ class Native:
             return ("engine_store_unavailable", "engine.sqlite3 store is not configured")
         with engine_store.read_snapshot() as snap:
             srows = snap.read(
-                "SELECT generation, pid, close_requested_at FROM sessions WHERE id = ?",
+                "SELECT generation, pid, engine, live_state, stop_act_generation FROM sessions WHERE id = ?",
                 (self.execution_id,),
             )
             if not srows:
                 return ("no_session_row", f"session {self.execution_id!r} has no row in engine.sqlite3")
             srow = srows[0]
-            if srow["close_requested_at"] is not None:
-                return ("close_requested", f"session {self.execution_id!r} has close requested")
+            from .host import _session_deleted
+            if _session_deleted(engine_store, self.execution_id, tx=snap):
+                return ("session_deleted", f"session {self.execution_id!r} is deleted")
+            if session_writers.ended_by_act(srow):
+                return ("session_stopped", f"our stop act ended session {self.execution_id!r}")
             if srow["generation"] != self.generation:
                 return (
                     "generation_mismatch",
@@ -2017,6 +2020,7 @@ class Native:
         context_window: int | None = None,
         context_at: float | None = None,
         neon_replies: Sequence[tuple[str, float | None, str | None]] = (),
+        activity_at: float | None = None,
     ) -> dict[str, Any]:
         engine_store = self.host.engine_store
         if engine_store is None:
@@ -2032,18 +2036,27 @@ class Native:
                 context_window=context_window,
                 context_at=context_at,
                 neon_replies=neon_replies,
-                # A correlated session/prompt reply is Neon's native turn completion: it starts the idle clock.
+                activity_at=activity_at,
+                # Native completion remains a separate fact from input coverage.
                 turn_ended=bool(neon_replies),
             )
 
+    # @beacon[
+    #   id=opc-neon-host@Native._project_frame,
+    #   slice_labels=opc-neon-host,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Project ACP facts and permission acts with a commit predicate derived from writer arguments. Live tool calls, permission requests and prompt replies carry observation-time activity; chunks, usage, controls and replayed load do not add activity.,
+    # ]
     def _project_frame(self, frame: Mapping[str, Any], end_offset: int) -> bool:
-        """Commit only usage, prompt replies or permission acts at this end; return the commit decision."""
+        """Commit writer arguments or permission acts; live tool and prompt activity uses projection time."""
         context_tokens: int | None = None
         context_window: int | None = None
         context_at: float | None = None
         neon_replies: list[tuple[str, float | None, str | None]] = []
         control_rpc_reply: tuple[str, bool, Any] | None = None
         permission_write: bytes | None = None
+        activity_at: float | None = None
+        live = self.process is not None and not self._replaying_load
 
         identity = frame.get("id")
         is_response = isinstance(identity, (str, int)) and not isinstance(identity, bool) and (
@@ -2069,7 +2082,11 @@ class Native:
                         err_val = frame["error"]
                         reply_error = err_val if isinstance(err_val, str) else _canonical(err_val)
                     neon_replies.append((id_str, time.time(), reply_error))
+                    if live:
+                        activity_at = neon_replies[-1][1]
         elif frame.get("method") == "session/request_permission":
+            if live:
+                activity_at = time.time()
             params = frame.get("params") if isinstance(frame.get("params"), Mapping) else {}
             options = params.get("options") if isinstance(params.get("options"), list) else []
             allow = next((item for item in options if isinstance(item, Mapping) and item.get("kind") == "allow_once"), None)
@@ -2084,6 +2101,8 @@ class Native:
             params = frame.get("params") if isinstance(frame.get("params"), Mapping) else {}
             update = params.get("update") if isinstance(params.get("update"), Mapping) else {}
             kind = update.get("sessionUpdate")
+            if live and kind in ("tool_call", "tool_call_update"):
+                activity_at = time.time()
             if kind == "usage_update":
                 size = update.get("size")
                 used = update.get("used")
@@ -2102,21 +2121,13 @@ class Native:
 
         if permission_write is not None:
             self.writes.put_nowait({"kind": "permission", "data": permission_write})
-        committed = (
-            context_tokens is not None
-            or context_window is not None
-            or context_at is not None
-            or bool(neon_replies)
-            or permission_write is not None
-        )
+        output_args = {key: value for key, value in {
+            "context_tokens": context_tokens, "context_window": context_window, "context_at": context_at,
+            "neon_replies": neon_replies if neon_replies else None, "activity_at": activity_at,
+        }.items() if value is not None}
+        committed = bool(output_args) or permission_write is not None
         if committed:
-            self._record_output_commit(
-                end_offset,
-                context_tokens=context_tokens,
-                context_window=context_window,
-                context_at=context_at,
-                neon_replies=neon_replies,
-            )
+            self._record_output_commit(end_offset, **output_args)
         if control_rpc_reply is not None:
             id_str, is_err, payload = control_rpc_reply
             self.control_rpcs.discard(id_str)
@@ -2591,14 +2602,14 @@ class Runtime:
                 )
             except BaseException as exc:
                 pre_exec = (not spawn_attempted) or bool(getattr(exc, "before_process_ran", False))
-                mods = engine_state.failed_start_write_modules() if pre_exec else engine_state.close_write_modules()
+                mods = engine_state.failed_start_write_modules() if pre_exec else engine_state.park_write_modules()
                 with self.host.engine_store.write(mods) as tx:
                     session_writers.close_failed_start(tx, session=exec_id, before_process_ran=pre_exec)
                 raise
 
             witness_dict = process.proof
             attested_scope = process.run_scope
-            close_requested = False
+            stop_requested = False
             try:
                 if witness_dict is not None:
                     with self.host.engine_store.write("state") as tx:
@@ -2611,9 +2622,9 @@ class Runtime:
                             spool=spool_path,
                             run_scope=attested_scope,
                         )
-                        close_requested = bool(rp["close_requested"])
+                        stop_requested = bool(rp["stop_requested"])
 
-                if close_requested:
+                if stop_requested:
                     await close_task.stop_generation(
                         self,
                         exec_id,
@@ -2633,7 +2644,7 @@ class Runtime:
                         "pid": witness_dict["pid"] if witness_dict else None,
                         "run_scope": attested_scope,
                         "run_dir": str(session_dir),
-                        "close_requested": True,
+                        "stop_requested": True,
                     }
 
                 session = Native(
@@ -2673,7 +2684,7 @@ class Runtime:
                         boot_id_path=self.boot_id_path,
                         cgroup_root=self.cgroup_root,
                     )
-                with self.host.engine_store.write(engine_state.close_write_modules()) as tx:
+                with self.host.engine_store.write(engine_state.park_write_modules()) as tx:
                     session_writers.close_failed_start(tx, session=exec_id, before_process_ran=False)
                 raise
 
@@ -2700,7 +2711,7 @@ class Runtime:
                         boot_id_path=self.boot_id_path,
                         cgroup_root=self.cgroup_root,
                     )
-                    with self.host.engine_store.write(engine_state.close_write_modules()) as tx:
+                    with self.host.engine_store.write(engine_state.park_write_modules()) as tx:
                         session_writers.close_failed_start(tx, session=exec_id, before_process_ran=False)
                     raise
             return {
@@ -2792,7 +2803,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._attach,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Narrow D-3/B2/CH-R/F3 expected-generation Neon resume/load on I-9 agy_attach_blockers and R32-1: verifies root system-prompt.txt before advancing generation, enforces CH-R attested_peer on recovery=True (forbidding model/effort overrides and forcing live_replacement=False), enforces fail-closed neon_gate.require_open inside BEGIN IMMEDIATE before next_generation under resume_write_modules(), drains prior generation under drain_write_modules(), clears run_scope via clear_run_scope_after_drain (AND close_requested_at IS NULL), reads {requested_model, cwd, effort, run_dir} from next_res, always refreshes private session_dir/workspace/.agents/hooks.json (PreInvocation + PreToolUse) and passes --add-dir <private_ws> when resolved cwd differs from private_ws, spawns g+1 in engine-room.slice, and runs synchronous setup_acp by default.,
+    #   comment=Resume or load Neon through the recorded generation, birth snapshot and native drain proof. Read deletion through Room, keep CH-R and F3 admission, then advance and clear the drained scope before spawn. A failed scope-clear CAS reports stale generation, never an inferred stop cause. Preserve private hooks and synchronous ACP setup.,
     # ]
     async def _attach(
         self,
@@ -2809,7 +2820,7 @@ class Runtime:
         stop_grace_s: float = close_task.STOP_GRACE_S,
         kill_grace_s: float = close_task.KILL_GRACE_S,
     ) -> dict[str, Any]:
-        """Resume or load a Neon session into generation g+1 under narrow D-3, B2, and CH-R rules."""
+        """Resume or load under D-3, B2 and CH-R, preserving drain proof and reporting a stale scope-clear CAS."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
@@ -2840,6 +2851,10 @@ class Runtime:
 
         sid = _session_key(execution_id)
         exec_id = _execution_id_for(sid)
+
+        from .host import _session_deleted
+        if _session_deleted(self.host.engine_store, exec_id):
+            raise SendBusy("session_deleted", f"session {exec_id!r} is deleted")
 
         async with self.spawn_lock:
             current_boot = _read_boot_id(self.boot_id_path)
@@ -2928,7 +2943,7 @@ class Runtime:
                     attested_peer=attested_peer if recovery else None,
                 )
 
-            # Step 4: if g was alive, stop via stop_generation(reason='replace') (NO close_requested_at) and drain g.
+            # Step 4: stop a live replaced generation and drain it without recording an act stop.
             if g_state == "alive":
                 if old_session is not None:
                     old_session.closing = True
@@ -2978,13 +2993,13 @@ class Runtime:
                     with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
                         session_writers.record_drained(tx, session=exec_id, generation=g)
 
-                # Step 5 (Desk D-576 Note 2): clear g's run_scope post-drain ONLY when close_requested_at IS NULL.
+                # Step 5: Core clears the old scope only after the admitted generation's drain.
                 with self.host.engine_store.write("state") as tx:
                     cleared = session_writers.clear_run_scope_after_drain(tx, session=exec_id, generation=new_gen)
                 if not cleared:
                     raise SendBusy(
-                        "close_requested",
-                        f"Neon session {exec_id!r} closed or changed before post-drain run_scope clear; g's scope preserved",
+                        "stale_generation",
+                        f"Neon session {exec_id!r} no longer matches the post-drain scope-clear CAS for generation {new_gen}",
                     )
 
             # Step 6: read {requested_model, cwd, effort, run_dir} strictly from next_res & root birth snapshot.
@@ -3041,7 +3056,7 @@ class Runtime:
 
             witness_dict = process.proof
             attested_scope = process.run_scope
-            close_requested = False
+            stop_requested = False
             if witness_dict is not None:
                 with self.host.engine_store.write("state") as tx:
                     rp = session_writers.record_process(
@@ -3053,9 +3068,9 @@ class Runtime:
                         spool=new_spool,
                         run_scope=attested_scope,
                     )
-                    close_requested = bool(rp["close_requested"])
+                    stop_requested = bool(rp["stop_requested"])
 
-            if close_requested:
+            if stop_requested:
                 await close_task.stop_generation(
                     self,
                     exec_id,
@@ -3075,7 +3090,7 @@ class Runtime:
                     "pid": witness_dict["pid"] if witness_dict else None,
                     "run_scope": attested_scope,
                     "run_dir": str(session_dir),
-                    "close_requested": True,
+                    "stop_requested": True,
                 }
 
             session = Native(
@@ -3460,7 +3475,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._handle_hook,
     #   slice_labels=opc-neon-host,opc-delete-guard,opc-host-core,
     #   kind=ast,
-    #   comment=Internal Neon hook handler for Runtime.dispatch(operation='_hook'): verifies (execution_id, generation, binding) via hmac.compare_digest against live Native session (or sessions.binding_sha256 on adopted generations), registers an active hook event before awaiting run_hook_thread off-loop, records conversation-scoped validated transcriptPath on PreInvocation/PreToolUse via per-generation memo and sessions.record_transcript_path CAS (skipping distinct child subagents and invalid paths without terminating, returning strict protojson terminate/deny and scheduling synchronous-closing deduplicated close_task.stop_generation on a confirmed conflict (the shared writer refused a different or unreadable file at the same generation; same-file spellings pass) without setting close_requested_at), evaluates PreToolUse run_command taking cwd strictly from the hook payload with Neon I-3 attested oc_delete_guard.send_denial_notice, and delegates PostToolUse/PreInvocation to agy_hooks.handle_hook + DeliveryQueue.,
+    #   comment=Validate Neon hook identity by generation and binding, retain active-hook ownership and transcript-path CAS, and stop a confirmed path conflict without inventing lifecycle state. Preserve private-workspace hooks, delete-guard admission and the existing delivery queue.,
     # ]
     async def _handle_hook(
         self,
@@ -3496,7 +3511,7 @@ class Runtime:
                     f"Neon hook binding unverifiable for {sess.execution_id!r} generation {generation}",
                 )
             rows = self.host.engine_store.read(
-                "SELECT binding_sha256 FROM sessions WHERE id = ? AND generation = ? AND close_requested_at IS NULL",
+                "SELECT binding_sha256 FROM sessions WHERE id = ? AND generation = ?",
                 (sess.execution_id, generation),
             )
             stored_hash = rows[0]["binding_sha256"] if rows else None

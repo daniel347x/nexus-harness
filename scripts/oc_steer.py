@@ -342,7 +342,7 @@ def _read_only_tx(store: Store) -> Any:
 #   id=oc-steer@manager_admission,
 #   slice_labels=opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Sole strictly read-only Manager-steer admission predicate (11-s11:103, S1 [ap:CGDE07], D4-24 (b) / packet-so-r20 A1, X-8 for oc_managers): evaluates (room, caller_id, target) over built Room + I-3 facts, permitting Manager self-sends with zero 'yourself' refusal, classifying role:primary and role=='manager_sub' callers as Managers while keeping manager_fork and attested units as non-Managers (keeping job:oc-tripwire 8000-char --asks cap), enforcing no_primary_holder / non_manager_rules / too_long / no_longer_current, and refusing target_closed on core-closed Manager rows (close_requested_at IS NOT NULL; D4-24 continuation cut by Dan [ap:CDRNX9]).,
+#   comment=The one read-only Manager-steer admission predicate over Room and I-3 facts. Preserve self-send, caller-role, current-primary and tripwire rules; read deletion through Room.purge rather than a label or seat snapshot. Stopped Managers take mail; purged targets answer target_deleted.,
 # ]
 def manager_admission(
     room: Room,
@@ -429,8 +429,19 @@ def manager_admission(
     else:
         return (False, "invalid_target", f"invalid Manager target {target!r}", None, None, False)
 
+    target_id = primary_id if target_row is None else target_row["id"]
+    purge_ans = room.purge(target_id)
+    if not purge_ans.get("ok") and purge_ans.get("code") != "not_found":
+        return (
+            False, str(purge_ans.get("code") or "unknown_coverage"),
+            str(purge_ans.get("message") or "Room.purge failed"), None, None, False,
+        )
+    target_deleted = purge_ans.get("ok") is True and purge_ans["data"]["state"] == "purged"
+
     # Current primary holder or role:primary seat (S1: Manager self-send admitted with zero 'yourself' refusal).
     if target_row is None or target_row.get("id") == primary_id:
+        if target_deleted:
+            return (False, "target_deleted", f"session {target_id} is deleted", "current", None, False)
         if is_manager_caller:
             return (True, None, None, None, "deliver", False)
         if is_tripwire:
@@ -485,12 +496,12 @@ def manager_admission(
                 False,
             )
         status_line = f"status: current primary is {primary_id}"
-        if target_row.get("close_requested_at") is None:
+        if not target_deleted:
             return (True, None, status_line, None, "deliver", False)
         return (
             False,
-            "target_closed",
-            f"session {target_row.get('id')} is closed; current primary is {primary_id}",
+            "target_deleted",
+            f"session {target_row.get('id')} is deleted; current primary is {primary_id}",
             "current",
             None,
             False,
@@ -506,11 +517,11 @@ def manager_admission(
             None,
             False,
         )
-    if target_row.get("close_requested_at") is not None:
+    if target_deleted:
         return (
             False,
-            "target_closed",
-            f"session {target_row.get('id')} is closed",
+            "target_deleted",
+            f"session {target_row.get('id')} is deleted",
             "current",
             None,
             False,
@@ -632,7 +643,7 @@ def _resolve_target(
                     return None, None, f"{code}: {msg}"
                 for item in page.get("items") or ():
                     if item.get("label") == target_label:
-                        if item.get("close_requested_at") is None:
+                        if item.get("live_state") == "running":
                             if open_match is None:
                                 open_match = item
                         elif closed_match is None:
@@ -652,11 +663,7 @@ def _resolve_target(
             if open_match is not None:
                 return open_match["id"], open_match, None
             if closed_match is not None:
-                return (
-                    None,
-                    None,
-                    f"target_closed: sub-session {target_label} ({closed_match['id']}) is closed",
-                )
+                return closed_match["id"], closed_match, None
             return (
                 None,
                 None,

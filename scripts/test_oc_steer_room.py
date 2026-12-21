@@ -38,7 +38,7 @@ def _sha256(secret: str) -> str:
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "u4_4a_steer.sqlite3", create=True)
     exts = identity.load_extension_fillers()
-    required_schemas = {"state"}
+    required_schemas = {"state", "purge", "operations"}
     for iface in VALID_EXTENSION_INTERFACES:
         for piece, _hook in exts.hooks_for(iface):
             required_schemas.update(exts.store_modules_for(piece, iface))
@@ -78,7 +78,7 @@ def _seed_session(
     holds_seat: int = 0,
     generation: int | None = None,
     binding_secret: str | None = None,
-    close_requested_at: float | None = None,
+    deleted_at: float | None = None,
     model: str | None = None,
     requested_model: str | None = None,
     context_tokens: int | None = None,
@@ -109,7 +109,7 @@ def _seed_session(
                 generation, pid, pid_start, boot_id, binding_sha256, run_dir,
                 seat, seat_number, holds_seat, covered_seq,
                 context_tokens, context_window, context_at, context_target,
-                started_at, close_requested_at, program_kind, close_on_done, label
+                started_at, live_state, program_kind, close_on_done, label
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1000.0, ?, ?, 0, ?)""",
             (
                 sid,
@@ -133,12 +133,18 @@ def _seed_session(
                 context_window,
                 context_at,
                 context_target,
-                close_requested_at,
+                "stopped" if deleted_at is not None else "running",
                 "program" if program else "freestanding",
                 label,
             ),
         )
 
+    if deleted_at is not None:
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, members_json) "
+                "VALUES (?, ?, ?, 'purged', 0, '[]')", (sid, engine, sid),
+            )
     if engine == "claude":
         return {
             "CC_CONTEXT_EXECUTION_ID": sid,
@@ -152,6 +158,32 @@ def _seed_session(
             "AGY_CONTEXT_BINDING": secret or "",
         }
     return {"OPENCODE_SESSION_ID": sid}
+
+
+def test_stopped_labelled_manager_sub_resolves_and_takes_an_ordinary_steer(tmp_path):
+    store = _open_store(tmp_path)
+    try:
+        _seed_session(
+            store, "ses_primary_stopped_proof", role="manager", seat="role:primary",
+            seat_number=418, holds_seat=1,
+        )
+        _seed_session(
+            store, "ses_labelled_stopped", role="manager_sub", parent="ses_primary_stopped_proof",
+            label="418-a",
+        )
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = 'ses_labelled_stopped'")
+        room = Room.over(store)
+        args = oc_steer.build_parser().parse_args(["--manager", "418-a", "--writes"])
+        target, row, refusal = oc_steer._resolve_target(args, room)
+        assert target == "ses_labelled_stopped" and refusal is None
+        assert row["live_state"] == "stopped"
+        verdict = oc_steer.manager_admission(
+            room, "ses_primary_stopped_proof", row, kind="writes", text_len=20,
+        )
+        assert verdict[0] is True and verdict[1] is None
+    finally:
+        store.close()
 
 
 def _patch_attested_unit(
@@ -212,7 +244,7 @@ def test_mail_send_i3_session_and_attested_job_and_system_senders(
         oc_env = _seed_session(store, "ses_caller_1", engine="opencode")
         cc_env = _seed_session(store, "cc-caller-1", engine="claude")
         agy_env = _seed_session(store, "agy-caller-1", engine="antigravity")
-        _seed_session(store, "ses_closed_1", engine="opencode", close_requested_at=1100.0)
+        _seed_session(store, "ses_closed_1", engine="opencode", deleted_at=1100.0)
 
         # Valid session callers on all three engines
         row_oc, created = mail.send(kind="steer", body="hello", key="k-oc", to="role:inbox", env=oc_env)
@@ -258,15 +290,11 @@ def test_mail_send_i3_session_and_attested_job_and_system_senders(
             mail.send(kind="steer", body="x", key="k-multi", to="role:inbox", env={**oc_env, **cc_env})
         assert err_multi.value.code == "several_identities"
 
-        with pytest.raises(StateRefused) as err_closed:
-            mail.send(
-                kind="steer",
-                body="x",
-                key="k-closed",
-                to="role:inbox",
-                env={"OPENCODE_SESSION_ID": "ses_closed_1"},
-            )
-        assert err_closed.value.code == "close_requested"
+        row_stopped, created = mail.send(
+            kind="steer", body="A stopped caller can send.", key="k-stopped", to="role:inbox",
+            env={"OPENCODE_SESSION_ID": "ses_closed_1"},
+        )
+        assert created is True and row_stopped["sender"] == "ses_closed_1"
 
         # Kernel-attested listed unit + act_not_listed + not_attested
         _patch_attested_unit(monkeypatch, tmp_path, unit="oc-tripwire.service", acts=["own_failure", "notice"])
@@ -736,7 +764,7 @@ def test_steer_queue_sets_delivery_on_every_engine(tmp_path: Path) -> None:
 def test_unknown_caller_refused(tmp_path: Path) -> None:
     store = _open_store(tmp_path)
     try:
-        _seed_session(store, "ses_closed_caller", close_requested_at=1005.0)
+        _seed_session(store, "ses_closed_caller", deleted_at=1005.0)
         f = _write_text(tmp_path, "u.md", "Blocked.")
         captures: list[tuple[str, str]] = []
 
@@ -748,7 +776,6 @@ def test_unknown_caller_refused(tmp_path: Path) -> None:
             {},
             {"OPENCODE_SESSION_ID": "ses_a", "CC_CONTEXT_EXECUTION_ID": "cc-b"},
             {"OPENCODE_SESSION_ID": "ses_unrowed"},
-            {"OPENCODE_SESSION_ID": "ses_closed_caller"},
         ):
             args = oc_steer.build_parser().parse_args(
                 ["--manager", "--writes", "--record", "--socket", "[ap:SOCK99]", "--file", str(f)]
@@ -2014,7 +2041,7 @@ def test_manager_admission_self_current_former_open_and_non_manager_rules(
             seat="role:primary",
             seat_number=424,
             holds_seat=0,
-            close_requested_at=None,
+            deleted_at=None,
         )
         _seed_session(
             store,
@@ -2024,7 +2051,7 @@ def test_manager_admission_self_current_former_open_and_non_manager_rules(
             seat="role:primary",
             seat_number=423,
             holds_seat=0,
-            close_requested_at=1234.0,
+            deleted_at=1234.0,
         )
 
         # 2. S1 [ap:CGDE07] / Dan [ap:JPPLWL]: Manager self-send admitted with zero 'yourself' refusal.
@@ -2090,8 +2117,8 @@ def test_manager_admission_self_current_former_open_and_non_manager_rules(
         )
         assert oc_steer.manager_admission(room, "cc-primary-cur", "cc-primary-old-closed", kind="writes") == (
             False,
-            "target_closed",
-            "session cc-primary-old-closed is closed; current primary is cc-primary-cur",
+            "target_deleted",
+            "session cc-primary-old-closed is deleted; current primary is cc-primary-cur",
             "current",
             None,
             False,
@@ -2106,7 +2133,7 @@ def test_manager_admission_self_current_former_open_and_non_manager_rules(
         )
         err_closed = capsys.readouterr().err
         assert rc_closed == oc_steer.EXIT_CLI_REFUSED
-        assert "target_closed" in err_closed
+        assert "target_deleted" in err_closed
         assert "pending_d4_24" not in err_closed
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
 
@@ -2134,6 +2161,8 @@ def test_manager_admission_is_read_only_and_reads_no_workflowy_directory(
     db_path = tmp_path / "u4_adm_ro.sqlite3"
     store = Store.open(db_path, create=True)
     state_schema.ensure(store)
+    from engine.purge import schema as purge_schema
+    purge_schema.ensure(store)
     try:
         pri_env = _seed_session(
             store, "cc-pri-ro", engine="claude", role="manager", seat="role:primary", seat_number=430, holds_seat=1
@@ -2146,7 +2175,7 @@ def test_manager_admission_is_read_only_and_reads_no_workflowy_directory(
             seat="role:primary",
             seat_number=429,
             holds_seat=0,
-            close_requested_at=1500.0,
+            deleted_at=1500.0,
         )
     finally:
         store.close()
@@ -2160,8 +2189,8 @@ def test_manager_admission_is_read_only_and_reads_no_workflowy_directory(
         )
         assert oc_steer.manager_admission(ro_room, "cc-pri-ro", "cc-pri-ro-closed") == (
             False,
-            "target_closed",
-            "session cc-pri-ro-closed is closed; current primary is cc-pri-ro",
+            "target_deleted",
+            "session cc-pri-ro-closed is deleted; current primary is cc-pri-ro",
             "current",
             None,
             False,
@@ -2183,17 +2212,17 @@ def test_manager_admission_is_read_only_and_reads_no_workflowy_directory(
         )
         err_dry = capsys.readouterr().err
         assert rc == oc_steer.EXIT_CLI_REFUSED
-        assert "target_closed" in err_dry
+        assert "target_deleted" in err_dry
         assert "pending_d4_24" not in err_dry
         assert store2.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
     finally:
         store2.close()
 
 
-def test_manager_admission_refuses_target_closed_on_core_closed_manager_rows(
+def test_manager_admission_refuses_deleted_manager_rows(
     tmp_path: Path,
 ) -> None:
-    """11-s11:166 + Dan [ap:CDRNX9]: every core-closed Manager row refuses target_closed for every caller."""
+    """Only purged deletion makes a recorded Manager target unresumable."""
     store = _open_store(tmp_path)
     try:
         _seed_session(
@@ -2207,14 +2236,14 @@ def test_manager_admission_refuses_target_closed_on_core_closed_manager_rows(
             seat="role:primary",
             seat_number=432,
             holds_seat=0,
-            close_requested_at=1600.0,
+            deleted_at=1600.0,
         )
         _seed_session(
             store,
             "cc-sub-closed",
             engine="claude",
             role="manager_fork",
-            close_requested_at=1601.0,
+            deleted_at=1601.0,
         )
         _seed_session(store, "ses_worker_cut", role="worker")
         room = Room.over(store)
@@ -2222,8 +2251,8 @@ def test_manager_admission_refuses_target_closed_on_core_closed_manager_rows(
         # Manager caller targeting core-closed former primary -> target_closed (instead='current')
         assert oc_steer.manager_admission(room, "cc-pri-cut", "cc-former-closed", kind="writes") == (
             False,
-            "target_closed",
-            "session cc-former-closed is closed; current primary is cc-pri-cut",
+            "target_deleted",
+            "session cc-former-closed is deleted; current primary is cc-pri-cut",
             "current",
             None,
             False,
@@ -2232,8 +2261,8 @@ def test_manager_admission_refuses_target_closed_on_core_closed_manager_rows(
         for caller in ("cc-pri-cut", "ses_worker_cut"):
             assert oc_steer.manager_admission(room, caller, "cc-sub-closed", kind="asks") == (
                 False,
-                "target_closed",
-                "session cc-sub-closed is closed",
+                "target_deleted",
+                "session cc-sub-closed is deleted",
                 "current",
                 None,
                 False,
@@ -2262,6 +2291,9 @@ def test_manager_admission_takes_i3s_whole_caller_domain_attested_jobs_as_non_ma
         class _SpyRoom:
             def seat(self, seat: str) -> dict:
                 return real_room.seat(seat)
+
+            def purge(self, sid: str) -> dict:
+                return real_room.purge(sid)
 
             def session(self, sid: str, *, live: bool = True) -> dict:
                 session_calls.append(sid)
@@ -2997,7 +3029,7 @@ def test_manager_nnn_resolves_primary_by_seat_number_refusing_none(
             seat="role:primary",
             seat_number=418,
             holds_seat=0,
-            close_requested_at=1700000000.0,
+            deleted_at=1700000000.0,
         )
         worker_env = _seed_session(store, "ses_worker_m4", role="worker")
         f = _write_text(tmp_path, "m4.md", "Manager target check.")
@@ -3047,7 +3079,7 @@ def test_manager_nnn_resolves_primary_by_seat_number_refusing_none(
             env=cur_env,
         )
         assert rc_closed == oc_steer.EXIT_CLI_REFUSED
-        assert "target_closed" in capsys.readouterr().err
+        assert "target_deleted" in capsys.readouterr().err
 
         # 4. Absent number --manager 999 refuses not_found; --manager 0 refuses invalid_argument.
         capsys.readouterr()
@@ -3231,7 +3263,7 @@ def test_manager_nnn_x_resolves_open_sub_refuses_closed_missing_and_pages(
             role="manager_sub",
             parent="cc-pri-420",
             label="420-b",
-            close_requested_at=1700000000.0,
+            deleted_at=1700000000.0,
         )
         # Closed row followed by an open row carrying the same label: open row wins.
         _seed_session(
@@ -3241,7 +3273,7 @@ def test_manager_nnn_x_resolves_open_sub_refuses_closed_missing_and_pages(
             role="manager_sub",
             parent="cc-pri-420",
             label="420-c",
-            close_requested_at=1700000001.0,
+            deleted_at=1700000001.0,
         )
         _seed_session(
             store,
@@ -3301,7 +3333,7 @@ def test_manager_nnn_x_resolves_open_sub_refuses_closed_missing_and_pages(
             env=pri_420_env,
         )
         assert rc_closed == oc_steer.EXIT_CLI_REFUSED
-        assert "target_closed" in capsys.readouterr().err
+        assert "target_deleted" in capsys.readouterr().err
         assert room.message_by_key("steer:cc-pri-420:sub-closed")["ok"] is False
 
         # 3. No manager_sub carries label (including when only a manager_fork carries it) -> no_session_labelled.
@@ -3411,7 +3443,7 @@ def test_manager_sub_caller_is_manager_and_manager_fork_stays_non_manager(
             seat="role:primary",
             seat_number=418,
             holds_seat=0,
-            close_requested_at=1700000000.0,
+            deleted_at=1700000000.0,
         )
         sub_a_env = _seed_session(
             store,
@@ -3436,7 +3468,7 @@ def test_manager_sub_caller_is_manager_and_manager_fork_stays_non_manager(
             role="manager_sub",
             parent="cc-pri-420",
             label="420-c",
-            close_requested_at=1700000005.0,
+            deleted_at=1700000005.0,
         )
         fork_env = _seed_session(
             store,
@@ -3468,10 +3500,10 @@ def test_manager_sub_caller_is_manager_and_manager_fork_stays_non_manager(
             True, None, None, None, "deliver", False
         )
         assert oc_steer.manager_admission(room, "cc-sub-420-a", "cc-sub-420-c-closed", kind="writes")[0:2] == (
-            False, "target_closed"
+            False, "target_deleted"
         )
         assert oc_steer.manager_admission(room, "cc-sub-420-a", "cc-pri-418-closed", kind="writes")[0:2] == (
-            False, "target_closed"
+            False, "target_deleted"
         )
 
         # Live CLI: manager_sub sends non-asks (> MANAGER_CAP) to primary, former primary, another sub-session, and self.
@@ -3494,7 +3526,7 @@ def test_manager_sub_caller_is_manager_and_manager_fork_stays_non_manager(
             store=store,
             env=sub_a_env,
         ) == oc_steer.EXIT_CLI_REFUSED
-        assert "target_closed" in capsys.readouterr().err
+        assert "target_deleted" in capsys.readouterr().err
 
         # 2. manager_fork stays strictly non-Manager (SE-SO-09 (iii)) against primary AND manager_sub targets.
         for target_arg in ("role:primary", "cc-pri-420", "cc-sub-420-a"):
@@ -3514,7 +3546,7 @@ def test_manager_sub_caller_is_manager_and_manager_fork_stays_non_manager(
             False, "no_longer_current"
         )
         assert oc_steer.manager_admission(room, "cc-fork-420-1", "cc-sub-420-c-closed", kind="asks")[0:2] == (
-            False, "target_closed"
+            False, "target_deleted"
         )
 
         # Live CLI: manager_fork and worker targeting --manager 420-a must go through manager_admission.
