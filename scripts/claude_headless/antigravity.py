@@ -3576,7 +3576,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._handle_hook,
     #   slice_labels=opc-neon-host,opc-delete-guard,opc-host-core,
     #   kind=ast,
-    #   comment=Validate Neon hook identity and track the whole coroutine for warm drain. Run memoized transcript-path CAS with typed lock retry and PreToolUse delete-guard on host-db; reserve neon-hook workers for strictly local DeliveryQueue work. Preserve conflict-stop actuation, private workspace hooks and hook replies.,
+    #   comment=Validate Neon hook identity and track the whole coroutine for warm drain. Serialize committed transcript-path memo and CAS on host-db so concurrent duplicates do zero extra writes; use typed lock retry and keep PreToolUse delete-guard there too. Reserve neon-hook for local DeliveryQueue work; preserve conflict-stop actuation and replies.,
     # ]
     async def _handle_hook(
         self,
@@ -3586,7 +3586,7 @@ class Runtime:
         binding: str,
         raw: str,
     ) -> dict[str, Any]:
-        """Keep hook DB work on host-db and local delivery work on the hook executor."""
+        """Serialize hook DB work and committed path memo on host-db; keep delivery local."""
         from .host import SendBusy, _run_db_step_with_lock_retry
 
         if not isinstance(execution_id, str) or not execution_id.strip():
@@ -3655,6 +3655,10 @@ class Runtime:
                     )
                 elif sess._recorded_transcript_path != validated_tpath and self.host.engine_store is not None:
                     def record_path() -> tuple[bool, str | None, dict[str, Any] | None]:
+                        # The serialized worker owns the check-and-memo step too:
+                        # a duplicate queued before the first commit still does zero writes.
+                        if sess._recorded_transcript_path == validated_tpath:
+                            return True, None, None
                         conflict_msg: str | None = None
                         conflict_info: dict[str, Any] | None = None
                         with self.host.engine_store.write("state") as tx:
@@ -3696,6 +3700,8 @@ class Runtime:
                                         "run_scope": sess.run_scope if sess.run_scope is not None else row["run_scope"],
                                         "recorded_boot_id": sess.boot_id if sess.boot_id is not None else row["boot_id"],
                                     }
+                        if ok:
+                            sess._recorded_transcript_path = validated_tpath
                         return ok, conflict_msg, conflict_info
 
                     completed, recorded = await _run_db_step_with_lock_retry(
@@ -3705,8 +3711,6 @@ class Runtime:
                     if not completed:
                         return ({"response_text": "{}"}, None)
                     ok, conflict_msg, conflict_info = recorded
-                    if ok:
-                        sess._recorded_transcript_path = validated_tpath
                     if conflict_info is not None and conflict_msg is not None:
                         if event_name == "PreInvocation":
                             reply_obj: dict[str, Any] = {
