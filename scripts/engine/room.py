@@ -2695,7 +2695,7 @@ class Room:
     #   id=engine-room@Room.stopped_sessions,
     #   slice_labels=opc-room-api,opc-data-map,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Bounded stopped-session keyset over idx_sessions_stopped_activity, ordered by last_activity_at and id. Optional engine, role and inactivity predicates select stored facts in SQL before full session projection. Retention, capture and complete stopped inventories retain the unfiltered default without a park or close predicate.,
+    #   comment=Stopped-session activity/id keyset with optional engine, role, program and inactivity predicates selected in SQL before full projection. Preserve unknown activity, cursor order and complete unfiltered retention/capture inventories through the existing stopped activity index, without a park or close predicate.,
     # ]
     @_query
     def stopped_sessions(
@@ -2703,17 +2703,20 @@ class Room:
         *,
         engine: str | None = None,
         role: str | None = None,
+        program: str | None = None,
         inactive_before: float | None = None,
         limit: int = 200,
         cursor: str | None = None,
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Stopped rows selected in SQL before projection, retaining activity/id paging and unknown activity."""
+        """Stopped members selected by stored role/program facts before activity/id paging and projection."""
         if engine is not None and engine not in _ENGINES:
             raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
         if role is not None:
             role = _non_empty_str(role, "role")
+        if program is not None:
+            program = _ap_handle(program)
         limit = _limit(limit)
         if limit > 500:
             raise ValueError("limit must be at most 500")
@@ -2729,6 +2732,9 @@ class Room:
         if role is not None:
             where.append("role = ?")
             args.append(role)
+        if program is not None:
+            where.append("program = ?")
+            args.append(program)
         if after is not None:
             if not isinstance(after, list) or len(after) != 2 or not isinstance(after[1], str):
                 raise ValueError("invalid cursor for this question")

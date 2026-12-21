@@ -667,7 +667,7 @@ async def finish(
 #   id=oc_seal@seal,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=One seal door for CLI, App and Room: preview the program's running and stopped members, commit Core seal with its F5 ring retirement and act stops, then record landed writes before the post-commit engine stops and account. Already-sealed readback uses stopped member pages, never retired facts.,
+#   comment=One seal door for CLI, App and Room: preview only the selected program's running/stopped Room members before projection; commit Core seal and its existing F5 retirement/act stops, then record landed writes before engine stops and account. Already-sealed readback stays on its stopped member pages.,
 # ]
 async def seal(
     *,
@@ -690,7 +690,7 @@ async def seal(
     mark_store: Any = None,
     landed_writes: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Execute the one program seal act (I-11 programs.seal + CH-W seal_write_modules + oc_seal.finish)."""
+    """Preview one program's selected Room members or execute its unchanged Core seal and finish acts."""
     prog_id, _core = _parse_program(program)
 
     owned = store is None
@@ -718,15 +718,13 @@ async def seal(
             stopped_members: list[dict[str, Any]] = []
             cursor = None
             while True:
-                page = active_room.stopped_sessions(limit=200, cursor=cursor, live=False)
+                page = active_room.stopped_sessions(program=prog_id, limit=200, cursor=cursor, live=False)
                 if not page.get("ok"):
                     raise Refusal(
                         str(page.get("code") or "unknown_coverage"),
                         str(page.get("message") or "Room.stopped_sessions refused"),
                     )
-                stopped_members.extend(
-                    row for row in page["items"] if row["program"] == prog_id
-                )
+                stopped_members.extend(page["items"])
                 if not page["has_more"]:
                     break
                 if not page["next_cursor"] or page["next_cursor"] == cursor:
