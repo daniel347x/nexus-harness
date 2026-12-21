@@ -421,7 +421,7 @@ line or a heading: an absent committed answer is `unknown`, not a new gate.
 **Series report:** one `series_report` fence with `series`, `cast`, `legs`,
 `pieces`, `totals`, `judgment`, `prescreen`, `clean`, `audit`, `exit`,
 `series_result` and `then`. `audit` has `verdict`, `confidence`,
-`work_order_items` and `socket`; verdict is `GO`, `AMEND`, `deferred`,
+`work_order_items` and `socket`; verdict is `GO`, `AMEND`, `NO-GO`, `deferred`,
 `running` or `none`. The report lists `check_due` stops (including a hold under
 another reason), re-opens with their checks, ordered and pending hand-ups,
 unstarted step-up attempts, and acceptance recordings with old and new digests

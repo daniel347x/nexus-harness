@@ -1,5 +1,6 @@
 """Source-data checks for the relay guide's current stage and root teaching."""
 
+import ast
 from pathlib import Path
 
 
@@ -48,3 +49,23 @@ def test_relay_resume_and_prescreen_do_not_teach_a_daemon_owner():
     source = _text("scripts/oc_relay.py")
     assert "commit_resume(run, args, admitted" in source
     assert "Relay resumed:" in source
+
+
+def test_relay_report_verdict_list_includes_no_go():
+    guide = _text("docs/relay.md")
+    report = guide.split("**Series report:**", 1)[1].split(
+        "## Writes and lifetime", 1
+    )[0]
+    assert "`GO`, `AMEND`, `NO-GO`" in report
+    assert "`deferred`" in report
+    assert "`running`" in report
+    assert "`none`" in report
+    schema = ast.parse(_text("scripts/engine/relay/schema.py"))
+    verdicts = next(
+        node.value
+        for node in schema.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "VERDICTS"
+    )
+    assert ast.literal_eval(verdicts) == ("GO", "AMEND", "NO-GO")
