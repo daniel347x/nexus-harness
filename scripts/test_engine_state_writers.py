@@ -258,6 +258,9 @@ def _seed_session(
     requested_ladder: str | None = None,
     covered_seq: int = 0,
     close_on_done: int = 0,
+    live_state: str = "running",
+    last_activity_at: float | None = 100.0,
+    stop_act_generation: int | None = None,
     close_requested_at: float | None = None,
     started_by_job: str | None = None,
     run_scope: str | None = None,
@@ -282,6 +285,7 @@ def _seed_session(
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
             started_at, started_by_job, close_requested_at, close_requested_by,
+            live_state, last_activity_at, stop_act_generation,
             engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
@@ -291,7 +295,7 @@ def _seed_session(
             ?, ?, ?, ?, ?, NULL,
             ?, NULL, NULL,
             NULL, NULL, NULL,
-            100.0, ?, ?, NULL,
+            100.0, ?, ?, NULL, ?, ?, ?,
             NULL, ?, NULL, ?, ?, ?, ?,
             ?, ?, NULL, NULL, NULL
         )""",
@@ -316,6 +320,9 @@ def _seed_session(
             covered_seq,
             started_by_job,
             close_requested_at,
+            live_state,
+            last_activity_at,
+            stop_act_generation,
             "program" if program is not None else "freestanding",
             f"/tmp/run/{sid}" if is_host else None,
             eff_cwd,
@@ -535,9 +542,9 @@ def test_seat_is_one_cas_with_carries():
             assert "Carried: first handed to ses_c1" in res["carries"][0]["body"]
             assert sessions.holds(tx, "ses_c1", "program:[ap:P10004]") is False
             assert sessions.holds(tx, "ses_c2", "program:[ap:P10004]") is True
-            c1_row = tx.execute("SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_c1'").fetchone()
-            assert c1_row["close_requested_at"] == 130.0
-            assert c1_row["close_requested_by"] == "ses_c1"
+            c1_row = tx.execute("SELECT * FROM sessions WHERE id = 'ses_c1'").fetchone()
+            assert c1_row["live_state"] == "stopped"  # Locked §4.3: hand-over is an act stop.
+            assert sessions.ended_by_act(c1_row)
     finally:
         store.close()
 
@@ -590,13 +597,14 @@ def test_seat_authority_four_cases(tmp_path, monkeypatch):
             assert exc.value.code == "no_authority"
 
             # Close OpenCode primary -> Case 4 bootstrap succeeds.
-            sessions.request_close(tx, session="ses_oc_mgr", by="ses_oc_mgr", env={}, now=102.0)
+            sessions.mark_stopped(tx, session="ses_oc_mgr", cause="act", by="ses_oc_mgr", env={}, now=102.0)
             res4b = sessions.seat(
                 tx,
                 seat="role:primary",
                 session="agy_mgr2",
                 expect_holder="ses_oc_mgr",
                 first_input=_first_input("fi-m2-ok", sender="engine"),
+                caller="ses_oc_mgr",  # Locked §5.4: an act-stopped holder can still act.
                 env={},
                 now=103.0,
             )
@@ -899,14 +907,14 @@ def test_stop_close_parks_own_session_everyday_in_the_same_transaction(tmp_path,
 
         res = sessions.stop(store, caller="ses_w1", covers=m1["id"], kind="partial", close=True, env={}, now=200.0)
         assert res == {"covered_seq": 1, "changed": True, "closes": [("ses_w1", None)], "seal": None}
-        row = store.read(
-            "SELECT covered_seq, stop_kind, close_requested_at, parked_reason, parked_at FROM sessions WHERE id = 'ses_w1'"
-        )[0]
+        row = store.read("SELECT * FROM sessions WHERE id = 'ses_w1'")[0]
         assert row["covered_seq"] == 1
         assert row["stop_kind"] == "partial"
         # The closing stop is an everyday park in the same transaction (spec [ap:8A9S5O] rev 14): flag unset, no X6.
         assert row["close_requested_at"] is None
-        assert (row["parked_reason"], row["parked_at"]) == ("everyday", 200.0)
+        assert row["live_state"] == "stopped"
+        assert sessions.ended_by_act(row)  # Locked §4.3.
+        assert row["last_activity_at"] == 200.0
         assert x6_calls == []
     finally:
         store.close()
@@ -915,10 +923,10 @@ def test_stop_close_parks_own_session_everyday_in_the_same_transaction(tmp_path,
 def test_request_close_once(tmp_path, monkeypatch):
     mod_name = "_test_2c_w_close_once"
     x6_count = {"n": 0}
-    _reg_mod(monkeypatch, mod_name, {"make_f2": lambda ctx: {"X6": lambda tx, **kw: x6_count.__setitem__("n", x6_count["n"] + 1)}})
+    _reg_mod(monkeypatch, mod_name, {"make_f2": lambda ctx: {"X22": lambda tx, **kw: x6_count.__setitem__("n", x6_count["n"] + 1)}})
     cfg = _write_ownership_toml(
         tmp_path,
-        fillers_toml=f'[[extension_fillers]]\npiece = "F2"\nfactory = "{mod_name}:make_f2"\ninterfaces = ["X6"]\n',
+        fillers_toml=f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_f2"\ninterfaces = ["X22"]\n',
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
 
@@ -928,12 +936,12 @@ def test_request_close_once(tmp_path, monkeypatch):
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             _seed_session(tx, "ses_w1", role="worker")
 
-            r1 = sessions.request_close(tx, session="ses_w1", by="ses_mgr", env={}, now=300.0)
-            assert r1 == {"close_requested_at": 300.0, "changed": True}
+            r1 = sessions.mark_stopped(tx, session="ses_w1", cause="act", by="ses_mgr", env={}, now=300.0)
+            assert r1["changed"] is True
             assert x6_count["n"] == 1
 
-            r2 = sessions.request_close(tx, session="ses_w1", by="ses_mgr", env={}, now=400.0)
-            assert r2 == {"close_requested_at": 300.0, "changed": False}
+            r2 = sessions.mark_stopped(tx, session="ses_w1", cause="act", by="ses_mgr", env={}, now=400.0)
+            assert r2["changed"] is False
             assert x6_count["n"] == 1
     finally:
         store.close()
@@ -1358,7 +1366,7 @@ def test_return_waiting_bound_to_registry_piece_and_rejects_unowned_key_family(t
 
             # Owned key family transitions waiting -> returned ('covered'); second call returns False.
             assert ctx.return_waiting(tx, key="deadline:ses_w1:1", why="covered") is True
-            assert ctx.return_waiting(tx, key="deadline:ses_w1:1", why="session_closed") is False
+            assert ctx.return_waiting(tx, key="deadline:ses_w1:1", why="sealed") is False
             row = tx.execute("SELECT state, returned_why FROM messages WHERE id = ?", (m_dl["id"],)).fetchone()
             assert row["state"] == "returned"
             assert row["returned_why"] == "covered"
@@ -1383,6 +1391,10 @@ def test_drop_body_requires_passed_or_returned_and_attested_caller(tmp_path, mon
 
     store = _open_store()
     try:
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges(target, engine, state, members_json) VALUES ('ses_closed', 'opencode', 'purged', '[]')"
+            )
         with store.write("state") as tx:
             _seed_session(tx, "ses_w1", role="worker", covered_seq=1)
             _seed_session(tx, "ses_closed", role="worker", close_requested_at=500.0)
@@ -1605,8 +1617,7 @@ def test_seal_ends_tenures_closes_open_sessions_calls_x6_x7_and_leaves_passing_r
             assert sessions.holds(tx, "agy_lead", "program:[ap:P10024]") is False
             ring1 = tx.execute("SELECT state, returned_why FROM messages WHERE id = ?", (gone_ring_id,)).fetchone()
             assert ring1["state"] == "returned" and ring1["returned_why"] == "sealed"
-            assert {e["session"] for e in x6_events} == {"agy_lead", "ses_worker"}
-            assert all(e["door"] is None for e in x6_events)
+            assert x6_events == []  # Locked §1.1: no X6 close routing.
             assert len(x7_events) == 1 and x7_events[0]["program"] == "[ap:P10024]" and x7_events[0]["door"] is None
 
             # Seal P10025 by attested app:oc-manager-app with door='app:phone'; passing gone: ring stays 'passing' and door forwards to X6/X7!
@@ -1619,7 +1630,7 @@ def test_seal_ends_tenures_closes_open_sessions_calls_x6_x7_and_leaves_passing_r
             assert seal2["sealed"] is True
             ring2 = tx.execute("SELECT state FROM messages WHERE id = ?", (seat_res2["gone_ring_id"],)).fetchone()
             assert ring2["state"] == "passing"
-            assert x6_events == [{"session": "agy_lead2", "closer": "app:oc-manager-app", "door": "app:phone", "now": 210.0}]
+            assert x6_events == []  # Locked §1.1: only the kept X7 owners run.
             assert x7_events == [{"program": "[ap:P10025]", "caller": "app:oc-manager-app", "door": "app:phone", "now": 210.0}]
 
             # Idempotent repeat seal is a no-op with zero extra X7 calls.
@@ -1809,9 +1820,11 @@ def test_stop_close_on_done_parks_non_quick_lead_everyday_in_same_tx(tmp_path, m
 
         # Done stop with close_on_done=1 parks everyday in the SAME transaction (flag unset, no X6) and X5(close=True).
         sessions.stop(store, caller="ses_cod", covers=m2["id"], kind="done", env={}, now=200.0)
-        row = store.read("SELECT close_requested_at, parked_reason, parked_at FROM sessions WHERE id = 'ses_cod'")[0]
+        row = store.read("SELECT * FROM sessions WHERE id = 'ses_cod'")[0]
         assert row["close_requested_at"] is None
-        assert (row["parked_reason"], row["parked_at"]) == ("everyday", 200.0)
+        assert row["live_state"] == "stopped"
+        assert sessions.ended_by_act(row)
+        assert row["last_activity_at"] == 200.0
         assert x6_calls == []
         assert x5_calls[-1]["close"] is True
     finally:
@@ -1964,8 +1977,8 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         assert store.read("SELECT close_requested_at FROM sessions WHERE id = 'ses_w_cod'")[0]["close_requested_at"] is None
         assert x6_calls == []
         sessions.stop(store, caller="ses_w_cod", covers=mw2["id"], kind="done", env={}, now=120.0)
-        cod = store.read("SELECT close_requested_at, parked_reason FROM sessions WHERE id = 'ses_w_cod'")[0]
-        assert (cod["close_requested_at"], cod["parked_reason"]) == (None, "everyday")  # everyday park, flag unset
+        cod = store.read("SELECT * FROM sessions WHERE id = 'ses_w_cod'")[0]
+        assert cod["live_state"] == "stopped" and sessions.ended_by_act(cod)  # Locked §4.3.
         assert x6_calls == []
         assert x5_calls[-1]["close"] is True
 
@@ -1990,12 +2003,13 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         assert p1["sealed_at"] == 200.0
         assert p1["sealed_by"] == "ses_q1_lead"
         assert p1["stance"] == "done"
-        lead1 = store.read("SELECT holds_seat, close_requested_at, close_requested_by, parked_reason FROM sessions WHERE id = 'ses_q1_lead'")[0]
+        lead1 = store.read("SELECT * FROM sessions WHERE id = 'ses_q1_lead'")[0]
         assert lead1["parked_reason"] is None  # Step 3 sealed (flag written), so Step 4 skipped the everyday park
-        worker1 = store.read("SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_q1_worker'")[0]
-        assert lead1["holds_seat"] == 0 and lead1["close_requested_at"] == 200.0 and lead1["close_requested_by"] == "ses_q1_lead"
-        assert worker1["close_requested_at"] == 200.0 and worker1["close_requested_by"] == "ses_q1_lead"
-        assert sorted(c["session"] for c in x6_calls) == ["ses_q1_lead", "ses_q1_worker"]
+        worker1 = store.read("SELECT * FROM sessions WHERE id = 'ses_q1_worker'")[0]
+        assert lead1["holds_seat"] == 0 and lead1["live_state"] == "stopped"
+        assert worker1["live_state"] == "stopped"
+        assert sessions.ended_by_act(lead1) and sessions.ended_by_act(worker1)
+        assert x6_calls == []  # Locked §4.3: seal stops through X22, not X6.
         assert len(x7_calls) == 1 and x7_calls[0]["program"] == "[ap:QS0001]"
         assert [r["program"] for r in store.read("SELECT program FROM alloc_quick_seal_log")] == ["[ap:QS0001]"]
         for mid in (mq1_wait_prog["id"], mq1_wait_worker["id"]):
@@ -2030,11 +2044,11 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         assert p3["lifecycle"] == "open"
         assert p3["sealed_at"] is None and p3["sealed_by"] is None
         assert p3["stance"] == "done"
-        lead3 = store.read("SELECT holds_seat, close_requested_at, parked_reason, parked_at FROM sessions WHERE id = 'ses_q3_lead'")[0]
+        lead3 = store.read("SELECT * FROM sessions WHERE id = 'ses_q3_lead'")[0]
         assert lead3["holds_seat"] == 1
         # Unsealed, so close_on_done=1 is the lead's everyday park (flag unset, no X6).
         assert lead3["close_requested_at"] is None
-        assert (lead3["parked_reason"], lead3["parked_at"]) == ("everyday", 300.0)
+        assert lead3["live_state"] == "stopped" and sessions.ended_by_act(lead3)
         assert x6_calls == []
         assert x7_calls == []
         m3w = store.read("SELECT state, returned_why FROM messages WHERE id = ?", (mq3_wait_prog["id"],))[0]
@@ -2274,6 +2288,10 @@ def test_seat_refuses_closed_holder_and_program_mismatch_and_calls_x12_x2(tmp_pa
 
     store = _open_store()
     try:
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges(target, engine, state, members_json) VALUES ('ses_closed', 'opencode', 'purged', '[]')"
+            )
         with store.write("state") as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10030]", kind="full", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
@@ -2290,7 +2308,7 @@ def test_seat_refuses_closed_holder_and_program_mismatch_and_calls_x12_x2(tmp_pa
                     tx, seat="program:[ap:P10030]", session="ses_closed", expect_holder=None,
                     first_input=_first_input("fi-cl"), caller="ses_mgr", birth_program="[ap:P10030]", env={},
                 )
-            assert exc.value.code == "close_requested"
+            assert exc.value.code == "session_deleted"  # Locked §5.4: only purged deletion refuses.
 
             # Wrong program refuses program_mismatch.
             with pytest.raises(StateRefused) as exc:
@@ -2421,18 +2439,18 @@ def test_done_close_returns_program_gone_ring_and_keeps_paced_notice(engine, clo
         assert answer == {"covered_seq": 1, "changed": True, "closes": [("notice_lead", 1)], "seal": None}
         with store.write("state") as tx:
             ring = dict(tx.execute("SELECT * FROM messages WHERE id = ?", (seated["gone_ring_id"],)).fetchone())
-            assert (ring["state"], ring["returned_why"]) == ("returned", "session_closed")
+            assert (ring["state"], ring["returned_why"]) == ("returned", "retired")
             assert check_claim_predicates(tx, ring, now=200.0) == (False, "not_waiting", None, None, None)
             # The raw evaluator is unchanged; only waiting rows may reach it in Mail.
-            assert messages.evaluate_wake(tx, ring, now=200.0) == (True, "closed", None)
+            assert messages.evaluate_wake(tx, ring, now=200.0) == (False, None, None)  # Locked §5.3.
             notices = tx.execute("SELECT * FROM messages WHERE key LIKE 'stop-done:%'").fetchall()
             assert len(notices) == 1
             assert notices[0]["kind"] == "notice" and notices[0]["to"] == "role:inbox"
             assert notices[0]["state"] == "waiting" and notices[0]["wake"].startswith("at:")
             assert messages.evaluate_wake(tx, notices[0], now=200.0) == (False, None, None)
             row = tx.execute("SELECT * FROM sessions WHERE id = 'notice_lead'").fetchone()
-            assert (row["stop_kind"], row["parked_reason"], row["close_requested_at"], row["holds_seat"]) == (
-                "done", "everyday", None, 1,
+            assert (row["stop_kind"], row["live_state"], row["close_requested_at"], row["holds_seat"]) == (
+                "done", "stopped", None, 1,
             )
             program = tx.execute("SELECT * FROM programs WHERE id = '[ap:FIN001]'").fetchone()
             assert (program["stance"], program["stance_by"], program["lifecycle"]) == ("done", "notice_lead", "open")
@@ -2444,12 +2462,12 @@ def test_done_close_returns_program_gone_ring_and_keeps_paced_notice(engine, clo
     "action, expected_state, expected_why, expected_rang",
     [
         ("done-open", "waiting", None, "gone"),
-        ("quick-seal", "returned", "sealed", "closed"),
-        ("everyday", "waiting", None, "closed"),
-        ("partial", "waiting", None, "closed"),
-        ("failed", "waiting", None, "closed"),
-        ("halted", "waiting", None, "closed"),
-        ("handoff", "waiting", None, "closed"),
+        ("quick-seal", "returned", "sealed", None),
+        ("everyday", "waiting", None, None),
+        ("partial", "waiting", None, None),
+        ("failed", "waiting", None, None),
+        ("halted", "waiting", None, None),
+        ("handoff", "waiting", None, None),
         ("death", "waiting", None, "gone"),
         ("idle", "waiting", None, None),
     ],
@@ -2474,12 +2492,12 @@ def test_program_gone_ring_finish_fences(tmp_path, monkeypatch, action, expected
             )
         elif action == "everyday":
             with store.write(park_write_modules()) as tx:
-                sessions.park(tx, session="notice_lead", reason="everyday", by="ses_mgr", env={}, now=200.0)
+                sessions.mark_stopped(tx, session="notice_lead", cause="act", by="ses_mgr", env={}, now=200.0)
         elif action == "idle":
             # A stored idle park is logically open, even when its process is gone.
             with store.write("state") as tx:
                 tx.execute(
-                    "UPDATE sessions SET parked_reason = 'idle', parked_generation = 1, parked_at = 200.0 "
+                    "UPDATE sessions SET live_state = 'stopped', stop_act_generation = 1 "
                     "WHERE id = 'notice_lead'"
                 )
         with store.write("state") as tx:
@@ -2490,7 +2508,7 @@ def test_program_gone_ring_finish_fences(tmp_path, monkeypatch, action, expected
             admitted, reason, _target, claim_rang, _detail = check_claim_predicates(tx, ring, now=200.0)
             assert (admitted, reason, claim_rang) == (
                 (False, "not_waiting", None) if expected_state == "returned"
-                else (False, "wake_not_due", None) if action == "idle"
+                else (False, "wake_not_due", None) if expected_rang is None
                 else (True, None, expected_rang)
             )
     finally:
@@ -2512,28 +2530,27 @@ def test_request_close_admits_attested_starting_job_only_for_own_started_by_job(
             # Unlisted/non-attested cgroup refuses not_attested.
             monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", tmp_path / "missing_cg")
             with pytest.raises(StateRefused) as exc:
-                sessions.request_close(tx, session="agy_daily", attested_actor=True, env={})
+                sessions.mark_stopped(tx, session="agy_daily", cause="act", attested_actor=True, env={})
             assert exc.value.code == "not_attested"
 
             # Listed job WITHOUT "close" act (job:oc-boom) refuses act_not_listed.
             _setup_cgroup(tmp_path, monkeypatch, "oc-boom")
             with pytest.raises(StateRefused) as exc:
-                sessions.request_close(tx, session="agy_daily", attested_actor=True, env={})
+                sessions.mark_stopped(tx, session="agy_daily", cause="act", attested_actor=True, env={})
             assert exc.value.code == "act_not_listed"
 
             # Listed job WITH "close" (job:oc-engine-daily) CANNOT close another job's or human session -> no_authority.
             _setup_cgroup(tmp_path, monkeypatch, "oc-engine-daily")
             for other_sid in ("agy_claims", "agy_human"):
                 with pytest.raises(StateRefused) as exc:
-                    sessions.request_close(tx, session=other_sid, attested_actor=True, env={})
+                    sessions.mark_stopped(tx, session=other_sid, cause="act", attested_actor=True, env={})
                 assert exc.value.code == "no_authority"
 
             # job:oc-engine-daily CAN close its own started_by_job session; door is forced None for non-app actor.
-            res = sessions.request_close(tx, session="agy_daily", attested_actor=True, door="ignored", env={}, now=500.0)
-            assert res == {"close_requested_at": 500.0, "changed": True}
-            row = tx.execute("SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'agy_daily'").fetchone()
-            assert row["close_requested_at"] == 500.0
-            assert row["close_requested_by"] == "job:oc-engine-daily"
+            res = sessions.mark_stopped(tx, session="agy_daily", cause="act", attested_actor=True, door="ignored", env={}, now=500.0)
+            assert res["changed"] is True
+            row = tx.execute("SELECT * FROM sessions WHERE id = 'agy_daily'").fetchone()
+            assert row["live_state"] == "stopped" and sessions.ended_by_act(row)
     finally:
         store.close()
 
@@ -2541,10 +2558,10 @@ def test_request_close_admits_attested_starting_job_only_for_own_started_by_job(
 def test_request_close_expect_seat_cas_and_calls_x6(tmp_path, monkeypatch):
     mod_name = "_test_2c_w_close_cas_x6"
     x6_calls: list[dict[str, Any]] = []
-    _reg_mod(monkeypatch, mod_name, {"make_f2": lambda ctx: {"X6": lambda tx, **kw: x6_calls.append(kw)}})
+    _reg_mod(monkeypatch, mod_name, {"make_f2": lambda ctx: {"X22": lambda tx, **kw: x6_calls.append(kw)}})
     cfg = _write_ownership_toml(
         tmp_path,
-        fillers_toml=f'[[extension_fillers]]\npiece = "F2"\nfactory = "{mod_name}:make_f2"\ninterfaces = ["X6"]\n',
+        fillers_toml=f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_f2"\ninterfaces = ["X22"]\n',
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
 
@@ -2558,27 +2575,27 @@ def test_request_close_expect_seat_cas_and_calls_x6(tmp_path, monkeypatch):
 
             # Unauthorized caller with expect_seat refuses no_authority.
             with pytest.raises(StateRefused) as exc:
-                sessions.request_close(tx, session="ses_desk", by="ses_rando", expect_seat="role:desk", env={})
+                sessions.mark_stopped(tx, session="ses_desk", cause="act", by="ses_rando", expect_seat="role:desk", env={})
             assert exc.value.code == "no_authority"
 
             # Authorized caller targeting non-holder refuses holder_changed with zero writes / zero X6.
             with pytest.raises(StateRefused) as exc:
-                sessions.request_close(tx, session="ses_old_desk", by="ses_mgr", expect_seat="role:desk", env={})
+                sessions.mark_stopped(tx, session="ses_old_desk", cause="act", by="ses_mgr", expect_seat="role:desk", env={})
             assert exc.value.code == "holder_changed"
             assert x6_calls == []
 
             # Authorized caller with matching expect_seat succeeds and invokes X6(door=None).
-            res = sessions.request_close(
-                tx, session="ses_desk", by="ses_mgr", expect_seat="role:desk", door="not-app", env={}, now=600.0
+            res = sessions.mark_stopped(
+                tx, session="ses_desk", cause="act", by="ses_mgr", expect_seat="role:desk", door="not-app", env={}, now=600.0
             )
-            assert res == {"close_requested_at": 600.0, "changed": True}
-            assert x6_calls == [{"session": "ses_desk", "closer": "ses_mgr", "door": None, "now": 600.0}]
+            assert res["changed"] is True
+            assert x6_calls == [{"session": "ses_desk", "parker": "ses_mgr", "now": 600.0}]
 
             # Attested app actor forwards door to X6.
             _setup_cgroup(tmp_path, monkeypatch, "oc-manager-app")
             x6_calls.clear()
-            sessions.request_close(tx, session="ses_old_desk", attested_actor=True, door="app:desktop", env={}, now=610.0)
-            assert x6_calls == [{"session": "ses_old_desk", "closer": "app:oc-manager-app", "door": "app:desktop", "now": 610.0}]
+            sessions.mark_stopped(tx, session="ses_old_desk", cause="act", attested_actor=True, door="app:desktop", env={}, now=610.0)
+            assert x6_calls == [{"session": "ses_old_desk", "parker": "app:oc-manager-app", "now": 610.0}]
     finally:
         store.close()
 
@@ -2857,14 +2874,12 @@ def test_opencode_two_tx_model_switch_clears_before_and_writes_on_2xx_without_wi
             assert done_row["requested_ladder"] == "safe_ladder"
             assert done_row["requested_rung"] == "r1"
 
-            # Closed session refuses Tx1 and returns updated=False on Tx2.
-            sessions.request_close(tx, session="ses_oc", by="ses_mgr", env={}, now=200.0)
-            with pytest.raises(StateRefused) as exc:
-                sessions.begin_opencode_model_switch(tx, session="ses_oc", requested_model="openai/gpt-6-sol", catalog=_CATALOG)
-            assert exc.value.code == "close_requested"
+            # Locked §1.1: a stopped resumable session is not a closed refusal.
+            sessions.mark_stopped(tx, session="ses_oc", cause="act", by="ses_mgr", env={}, now=200.0)
+            sessions.begin_opencode_model_switch(tx, session="ses_oc", requested_model="openai/gpt-6-sol", catalog=_CATALOG)
             assert sessions.complete_opencode_model_switch(
                 tx, session="ses_oc", succeeded=True, requested_model="openai/gpt-6-sol"
-            ) == {"updated": False}
+            ) == {"updated": True}
     finally:
         store.close()
 
@@ -2998,7 +3013,7 @@ def test_host_output_commit_two_case_fence_and_post_drain_run_scope_clear(tmp_pa
                 tx, session="agy_h1", generation=1, pid=5001, pid_start=900,
                 spool="/tmp/spool-g1.jsonl", engine_session_id="eng-1", run_scope="scope-g1",
             )
-            assert rp == {"updated": True, "close_requested": False}
+            assert rp == {"updated": True, "stop_requested": False}
             h1 = dict(tx.execute("SELECT * FROM sessions WHERE id = 'agy_h1'").fetchone())
             assert h1["boot_id"] == "boot-A" and h1["spool"] == "/tmp/spool-g1.jsonl" and h1["read_offset"] == 0
             assert h1["run_scope"] == "scope-g1" and h1["engine_session_id"] == "eng-1"
@@ -3078,15 +3093,15 @@ def test_host_output_commit_two_case_fence_and_post_drain_run_scope_clear(tmp_pa
             sessions.confirm_model(tx, session="agy_h2", generation=1, model="google/gemini-4-neon")
             sessions.next_generation(tx, session="agy_h2", expected_generation=1, boot_id="boot-A", binding_sha256=_sha256("h2b"), live_replacement=True)
             sessions.record_drained(tx, session="agy_h2", generation=1)
-            tx.execute("UPDATE sessions SET close_requested_at = 330.0, close_requested_by = 'ses_sender' WHERE id = 'agy_h2'")
-            assert sessions.clear_run_scope_after_drain(tx, session="agy_h2", generation=2) is False
-            assert tx.execute("SELECT run_scope FROM sessions WHERE id = 'agy_h2'").fetchone()["run_scope"] == "scope-h2"
+            tx.execute("UPDATE sessions SET live_state = 'stopped', stop_act_generation = generation WHERE id = 'agy_h2'")
+            assert sessions.clear_run_scope_after_drain(tx, session="agy_h2", generation=2) is True
+            assert tx.execute("SELECT run_scope FROM sessions WHERE id = 'agy_h2'").fetchone()["run_scope"] is None
 
             # 7. Spawning g=2 via record_process atomically switches spool and resets read_offset=0; transcript_path & declare_socket CAS.
             rp2 = sessions.record_process(
                 tx, session="agy_h1", generation=2, pid=6002, pid_start=950, spool="/tmp/spool-g2.jsonl", run_scope="scope-g2",
             )
-            assert rp2 == {"updated": True, "close_requested": False}
+            assert rp2 == {"updated": True, "stop_requested": False}
             h1_spawn2 = tx.execute("SELECT spool, read_offset, run_scope FROM sessions WHERE id = 'agy_h1'").fetchone()
             assert h1_spawn2["spool"] == "/tmp/spool-g2.jsonl" and h1_spawn2["read_offset"] == 0 and h1_spawn2["run_scope"] == "scope-g2"
 
@@ -3241,7 +3256,7 @@ def test_record_output_closed_passed_error_suppressed_while_progress_advances(tm
 
             srow = dict(tx.execute("SELECT * FROM sessions WHERE id = 'agy_cp'").fetchone())
             assert srow["close_requested_at"] is None
-            assert (srow["parked_reason"], srow["parked_generation"], srow["parked_at"]) == ("everyday", 1, 290.0)
+            assert srow["live_state"] == "stopped" and sessions.ended_by_act(srow)
             assert srow["read_offset"] == 256
             assert srow["context_tokens"] == 4200
             assert srow["context_window"] == 200000
@@ -3310,7 +3325,7 @@ def test_record_output_closed_passed_error_suppressed_while_progress_advances(tm
                 tx, session="agy_pre", expected_generation=1, boot_id="boot-A",
                 binding_sha256=_sha256("pre-b2"), live_replacement=True, now=310.0,
             )
-            sessions.request_close(tx, session="agy_pre", by="ses_sender", env={}, now=315.0)
+            sessions._mark_stopped_attested(tx, session="agy_pre", actor="ses_sender", now=315.0)
             ro_pre = sessions.record_output(
                 tx, session="agy_pre", spool_generation=1, spool_path="/tmp/s-pre-g1.jsonl",
                 read_offset=320, neon_replies=[("rpc-pre", 316.0, "late-pre-drain-err")], now=317.0,
@@ -3362,7 +3377,7 @@ def test_record_output_closed_passing_and_not_known_keep_reply_without_notice_an
                 (m_nk["id"],),
             )
 
-            sessions.request_close(tx, session="agy_settle", by="ses_sender", env={}, now=250.0)
+            sessions._mark_stopped_attested(tx, session="agy_settle", actor="ses_sender", now=250.0)
             ro = sessions.record_output(
                 tx,
                 session="agy_settle",
@@ -3472,7 +3487,7 @@ def test_record_output_open_error_and_closed_normal_reply_unchanged(tmp_path, mo
                 tx, key="ctrl-closed-ok", kind="steer", sender="ses_sender", to="agy_closed_ok", body="ok", delivery="steer",
             )
             _mark_passed(tx, m_ok["id"], passed_to="agy_closed_ok", passed_seq=1, generation=1, native_id="rpc-ok")
-            sessions.request_close(tx, session="agy_closed_ok", by="ses_sender", env={}, now=340.0)
+            sessions._mark_stopped_attested(tx, session="agy_closed_ok", actor="ses_sender", now=340.0)
             ro_ok = sessions.record_output(
                 tx,
                 session="agy_closed_ok",
@@ -4208,8 +4223,8 @@ def test_seat_program_case2_admits_attested_active_desk_run_and_handoff_close():
                 ("ses_dr_live", "desk-run", None, None, 0, None),
             ):
                 tx.execute(
-                    """INSERT INTO sessions (id, engine, program, role, seat, seat_number, holds_seat, covered_seq, close_on_done)
-                       VALUES (?, 'opencode', ?, ?, ?, ?, ?, 0, 0)""",
+                    """INSERT INTO sessions (id, engine, program, role, seat, seat_number, holds_seat, covered_seq, close_on_done, live_state)
+                       VALUES (?, 'opencode', ?, ?, ?, ?, ?, 0, 0, 'running')""",
                     (sid, p_id, role, seat, snum, holds),
                 )
             # Seed one uncovered seat-addressed message on ses_cond_1 to verify carry.
@@ -4276,8 +4291,8 @@ def test_seat_program_case2_admits_attested_active_desk_run_and_handoff_close():
                 now=210.0,
             )
             assert res2["seat_number"] == 3
-            old2 = tx.execute("SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_cond_2'").fetchone()
-            assert old2["close_requested_at"] is not None and old2["close_requested_by"] == "ses_dr_live"
+            old2 = tx.execute("SELECT * FROM sessions WHERE id = 'ses_cond_2'").fetchone()
+            assert old2["live_state"] == "stopped" and sessions.ended_by_act(old2)
     finally:
         store.close()
 
@@ -4335,9 +4350,9 @@ def test_seat_program_case2_refuses_non_open_or_unattested_desk_run():
                 ("ses_dr_closed", 150.0),
             ):
                 tx.execute(
-                    "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, close_requested_at) "
+                    "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, live_state) "
                     "VALUES (?, 'opencode', 'desk-run', 0, 0, 0, ?)",
-                    (sid, close_at),
+                    (sid, "stopped" if close_at is not None else "running"),
                 )
         _seed_desk_run_row(store, run_id="DK-M-FIN", desk_session="ses_dr_fin", state="finished", legacy_imported=0)
         _seed_desk_run_row(store, run_id="DK-M-SUP", desk_session="ses_dr_sup", state="superseded", legacy_imported=0)
@@ -4348,7 +4363,7 @@ def test_seat_program_case2_refuses_non_open_or_unattested_desk_run():
         assert _try_seat(store, "ses_dr_fin") == "no_authority"
         assert _try_seat(store, "ses_dr_sup") == "no_authority"
         assert _try_seat(store, "ses_dr_legacy") == "no_authority"
-        assert _try_seat(store, "ses_dr_closed") == "close_requested"
+        assert _try_seat(store, "ses_dr_closed") == "no_authority"  # Locked §2.2: not an active Desk run.
         # Holder remained untouched.
         assert store.read("SELECT id FROM sessions WHERE seat = ? AND holds_seat = 1", (f"program:{prog}",))[0]["id"] == "ses_cond_cur"
     finally:
@@ -4373,8 +4388,8 @@ def test_seat_program_case2_refuses_non_open_or_unattested_desk_run():
                 (prog,),
             )
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
-                "VALUES ('ses_dr_notbl', 'opencode', 'desk-run', 0, 0, 0)"
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, live_state) "
+                "VALUES ('ses_dr_notbl', 'opencode', 'desk-run', 0, 0, 0, 'running')"
             )
         assert _try_seat(store_no_desk, "ses_dr_notbl") == "unknown_coverage"
     finally:

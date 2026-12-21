@@ -134,7 +134,7 @@ class BoundFillerContext:
 #   id=engine.state@CoreExtensions,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Immutable single-registry container built solely by engine.identity.load_extension_fillers() holding validated X1-X10, X12-X15 and X18-X22 bound hooks (X11 is core; X22 is the everyday-park routing-close hook filled only by F5), per-(piece, iface) store_modules in {alloc, desk, purge, supervision, operations}, and BoundFillerContext instances (return_waiting and CH-S send_ring).,
+#   comment=Immutable single registry of validated bound hooks, per-interface store modules and filler contexts. X22 is F5's act-stop base-ring retirement; X7 includes F5's sealed-member ring retirement. Core X11 remains unfilled and no routing-close body remains.,
 # ]
 class CoreExtensions:
     """Immutable bound extension-filler registry constructed solely by load_extension_fillers()."""
@@ -275,17 +275,17 @@ def check_tx_modules(
 #   id=engine.state@seal_write_modules,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-registry multi-module selector for Store.write(...) across bound X6/X7 fillers (CH-W): returns 'state' or canonical sorted tuple in ALLOWED_MODULE_COMPOSITIONS; paired with stop/start/seat/birth(X1,X2,X12,X6)/close(X6,X19)/resume/reopen/drain/failed_start/pre_effect(X1,X12)/claim(X3)_write_modules and check_tx_modules.,
+#   comment=Single-registry seal transaction selector for bound X7 and X22 fillers. Derive the canonical admitted Store.write composition from the actual bound modules; no close-routing or purge-scheduling hook participates.,
 # ]
 def seal_write_modules() -> str | tuple[str, ...]:
-    """Return 'state' or the canonical sorted Store.write tuple needed by bound X6/X7 fillers."""
-    return _write_modules_for(("X6", "X7"))
+    """Return the canonical Store.write composition for seal and its stop acts."""
+    return _write_modules_for(("X7", "X22"))
 
 
 def stop_write_modules(*, kind: str, close: bool = False) -> str | tuple[str, ...]:
-    """Return 'state' or the Store.write tuple for bound X5 fillers, plus X6/X7 (seal) and X22 (own everyday park) on --done, X22 on --close."""
+    """Select X5, plus X7 and X22 for seal or X22 for a closing stop."""
     if kind == "done":
-        return _write_modules_for(("X5", "X6", "X7", "X22"))
+        return _write_modules_for(("X5", "X7", "X22"))
     if close:
         return _write_modules_for(("X5", "X22"))
     return _write_modules_for(("X5",))
@@ -295,34 +295,34 @@ def stop_write_modules(*, kind: str, close: bool = False) -> str | tuple[str, ..
 #   id=engine.state@park_write_modules,
 #   slice_labels=opc-data-map,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Store.write selector for sessions.park: 'state' plus the store modules of the bound X22 everyday-park filler (F5 supervision); every everyday door opens its park transaction with it.,
+#   comment=Store.write selector for the stop act: state plus the modules of bound F5 X22. The stop door and stand-down owner use this exact composition; reconciliation's gone mark needs state only.,
 # ]
 def park_write_modules() -> str | tuple[str, ...]:
-    """Return 'state' or the canonical sorted Store.write tuple needed by the bound X22 everyday-park filler."""
+    """Return the composition needed by the bound X22 act-stop filler."""
     return _write_modules_for(("X22",))
 
 
 def start_write_modules() -> str | tuple[str, ...]:
-    """Return 'state' or the canonical sorted Store.write tuple needed by bound X1/X12/X6 fillers."""
-    return _write_modules_for(("X1", "X12", "X6"))
+    """Select the bound X1 and X12 birth modules."""
+    return _write_modules_for(("X1", "X12"))
 
 
 def seat_write_modules() -> str | tuple[str, ...]:
-    """Return 'state' or the canonical sorted Store.write tuple needed by bound X2/X12/X6 fillers."""
-    return _write_modules_for(("X2", "X12", "X6"))
+    """Select X2 and X12, plus X22 for an outgoing holder's stop act."""
+    return _write_modules_for(("X2", "X12", "X22"))
 
 
 def birth_write_modules(*, queue: bool = False) -> str | tuple[str, ...]:
-    """Return 'state' or the canonical sorted Store.write tuple needed by bound X1/X2/X12/X6 fillers (+ 'alloc' when queue=True)."""
+    """Select birth and seating modules, plus allocator ownership for a queued birth."""
     return _write_modules_for(
-        ("X1", "X2", "X12", "X6"),
+        ("X1", "X2", "X12", "X22"),
         extra_modules=("alloc",) if queue else (),
     )
 
 
 def close_write_modules() -> str | tuple[str, ...]:
-    """Return 'state' or the canonical sorted Store.write tuple needed by bound X6/X19 fillers."""
-    return _write_modules_for(("X6", "X19"))
+    """Select the stop-act and existing cutoff-gate modules."""
+    return _write_modules_for(("X22", "X19"))
 
 
 def resume_write_modules() -> str | tuple[str, ...]:
@@ -341,8 +341,8 @@ def drain_write_modules() -> str | tuple[str, ...]:
 
 
 def failed_start_write_modules() -> str | tuple[str, ...]:
-    """Return 'state' or the canonical sorted Store.write tuple needed by bound X6/X12 fillers."""
-    return _write_modules_for(("X6", "X12"))
+    """Select X22 for a failed start's stop act and X12 for an explicit pre-spawn failure proof."""
+    return _write_modules_for(("X22", "X12"))
 
 
 def pre_effect_write_modules() -> str | tuple[str, ...]:

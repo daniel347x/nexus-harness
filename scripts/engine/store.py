@@ -2,10 +2,11 @@
 
 What a caller learns:
 
-- ``Store.open(path=None, *, create=False)``: enforces F1's three live-store refusals (``/mnt/``, test process,
+- ``Store.open(path=None, *, create=False, exclusive=False)``: enforces F1's three live-store refusals (``/mnt/``, test process,
   unadmitted checkout) BEFORE any ``mkdir``, maintenance-lock open, ``sqlite3.connect``, pragmas, or schema step;
   takes a shared non-blocking ``flock`` on ``maintenance_lock_path(path)`` (refusing ``store_maintenance`` while
-  exclusively locked) and refuses ``store_missing`` when absent unless ``create=True``; sets
+  exclusively locked), or an exclusive hold (refusing ``store_in_use`` while any holder exists);
+  refuses ``store_missing`` when absent unless ``create=True``; sets
   ``auto_vacuum=INCREMENTAL`` on brand-new stores and WAL/FULL/busy_timeout/foreign_keys with a 64 MiB
   ``journal_size_limit`` at log reset (SQLite owns automatic PASSIVE checkpoints); validates every existing
   ``engine_schema`` row against the static literal ``SCHEMA_CODE_VERSIONS`` table and writer floors before running
@@ -28,7 +29,8 @@ What a caller learns:
   file-backed ``"state"`` commits touch 0-byte ``state.wake`` post-COMMIT (raising ``StateWakeSignalError`` on
   ``OSError`` while leaving the committed row intact).
 - ``store.schema(name, steps, min_writer_version=0, min_reader_version=0)``: requires ``name`` to be a ``"kept"``
-  entry in ``SCHEMA_CODE_VERSIONS``.
+  entry in ``SCHEMA_CODE_VERSIONS``. A ``RebuildTable(table, create_sql, index_sql)`` step redefines an owned
+  table inside that same schema transaction, with foreign keys off only under ``_held`` and restored afterwards.
 """
 from __future__ import annotations
 
@@ -76,18 +78,18 @@ ALLOWED_MODULE_COMPOSITIONS: frozenset[tuple[str, ...]] = frozenset({
     ("operations", "state"),
     ("purge", "state"),
     ("state", "supervision"),
-    # 3-tuples (6 — non-empty subsets of {alloc, operations, purge, supervision} sorted with state)
+    # 3-tuples (7 — feature subsets with state, including the Desk close composition)
     ("alloc", "operations", "state"),
     ("alloc", "purge", "state"),
     ("alloc", "state", "supervision"),
+    ("desk", "state", "supervision"),
     ("operations", "purge", "state"),
     ("operations", "state", "supervision"),
     ("purge", "state", "supervision"),
-    # 4-tuples (5 — including Desk close with bound F2/F5 X6/X19 fillers)
+    # 4-tuples (4)
     ("alloc", "operations", "purge", "state"),
     ("alloc", "operations", "state", "supervision"),
     ("alloc", "purge", "state", "supervision"),
-    ("desk", "purge", "state", "supervision"),
     ("operations", "purge", "state", "supervision"),
     # 5-tuple (1)
     ("alloc", "operations", "purge", "state", "supervision"),
@@ -126,12 +128,12 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One literal schema code-version table, including state 12 for step-10 sessions.app_act, step-11 sessions.stop_note and the step-12 park columns with narrowed open indexes; keeps existing kept/retired membership and rejects unlisted schemas or exceeded writer/reader floors at Store.open, transactions and Room reads, without lazy imports or guessed versions.,
+#   comment=One literal schema code-version table, including state 16 for the carrier followed by atomic lifecycle SQL/rebuild/SQL steps; keeps existing kept/retired membership and rejects unlisted schemas or exceeded writer/reader floors at Store.open, transactions and Room reads, without lazy imports or guessed versions.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     # Kept schemas (23 literal entries; unbuilt feature schemas land with their owning units)
     "engine": (11, "kept"),
-    "state": (12, "kept"),
+    "state": (16, "kept"),
     "seats.forks": (1, "kept"),
     "desk": (4, "kept"),
     "alloc": (4, "kept"),
@@ -185,10 +187,9 @@ BUSY_SECONDS = 30.0
 WAL_LIMIT = 64 * 1024 * 1024
 LOCK_SECONDS = 2 * BUSY_SECONDS
 
-# Kept retirement / FK-cleanup allowlists and passive module-load constants until later units retire them.
+# Kept retirement allowlists and passive module-load constants until later units retire them.
 RETIRED_TABLES: frozenset[str] = frozenset({"desk_deliveries", "seats_deliveries", "sb_digest"})
 RETIRED_SCHEMA_NAMES: frozenset[str] = frozenset({"seats.deliveries", "sb.digest"})
-FK_CLEANUP_TABLES: frozenset[str] = frozenset({"desk_runs", "desk_rulings"})
 RETENTION_DELETE_LIMIT = 500
 RETENTION_EXAMINE_LIMIT = 2000
 PROG_KINDS: tuple[str, ...] = (
@@ -270,6 +271,21 @@ class StateWakeSignalError(StoreError):
 
 class WriteRefused(StoreError):
     """A write outside the writing module's own tables, or any write through ``read``: nothing was written."""
+
+
+# @beacon[
+#   id=engine-store@RebuildTable,
+#   slice_labels=opc-engine,opc-data-map,opc-stores,
+#   kind=ast,
+#   comment=One Store-owned table redefinition step for Store.schema: the caller gives the table, its full new CREATE naming the table, and its index statements. Store copies through a transient table with foreign keys off for that transaction, under the module's authorizer rule, and proves the same columns, rows, inventory, foreign keys and integrity before commit.,
+# ]
+@dataclass(frozen=True)
+class RebuildTable:
+    """One schema step: redefine an owned table from verbatim DDL, preserving columns, rows and indexes."""
+
+    table: str
+    create_sql: str
+    index_sql: tuple[str, ...]
 
 
 # @beacon[
@@ -408,7 +424,7 @@ def default_path() -> Path:
 #   id=engine-store@maintenance_lock_path,
 #   slice_labels=opc-engine,opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Returns the canonical U8-P9 maintenance lock path '<resolved_store>.maintenance.lock' shared by Store.open/Store.reader (LOCK_SH|LOCK_NB) and backup restore_in_place (LOCK_EX|LOCK_NB).,
+#   comment=Returns the canonical U8-P9 maintenance lock path '<resolved_store>.maintenance.lock' shared by Store.open/Store.reader (LOCK_SH|LOCK_NB), Store.open(exclusive=True) and backup restore_in_place (LOCK_EX|LOCK_NB).,
 # ]
 def maintenance_lock_path(path: str | os.PathLike[str]) -> Path:
     """Canonical maintenance lock path ``<resolved_store>.maintenance.lock`` (U8-P9, 15-s15:115)."""
@@ -416,13 +432,15 @@ def maintenance_lock_path(path: str | os.PathLike[str]) -> Path:
     return Path(f"{resolved}.maintenance.lock")
 
 
-def _acquire_maintenance_lock(resolved: Path, *, create: bool) -> int:
-    """Take a non-blocking shared ``flock`` on ``maintenance_lock_path(resolved)`` for a store connection's life.
+def _acquire_maintenance_lock(resolved: Path, *, create: bool, exclusive: bool = False) -> int:
+    """Take the non-blocking shared or exclusive maintenance ``flock`` for a store connection's life.
 
-    Refuses ``store_maintenance`` when exclusively locked and ``store_missing`` when ``resolved`` is absent
-    outside ``create=True`` — without creating parent directories or stray lockfiles on missing paths.
+    Shared opens refuse ``store_maintenance`` under an exclusive holder; exclusive opens refuse ``store_in_use``
+    under any holder. Missing paths outside ``create=True`` refuse without creating directories or lockfiles.
     """
     lock_path = maintenance_lock_path(resolved)
+    lock_mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    refusal = "store_in_use" if exclusive else "store_maintenance"
     if not create:
         if not resolved.parent.exists():
             raise StoreError(f"store_missing: no engine store at {resolved}")
@@ -434,10 +452,10 @@ def _acquire_maintenance_lock(resolved: Path, *, create: bool) -> int:
                     raise StoreError(f"store_missing: no engine store at {resolved}") from None
                 try:
                     try:
-                        fcntl.flock(probe_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        fcntl.flock(probe_fd, lock_mode | fcntl.LOCK_NB)
                     except OSError as err:
                         if isinstance(err, BlockingIOError) or err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                            raise StoreError(f"store_maintenance: {resolved} is locked for maintenance") from None
+                            raise StoreError(f"{refusal}: {resolved} is locked for maintenance") from None
                         raise
                 finally:
                     os.close(probe_fd)
@@ -450,10 +468,10 @@ def _acquire_maintenance_lock(resolved: Path, *, create: bool) -> int:
     try:
         os.fchmod(fd, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, lock_mode | fcntl.LOCK_NB)
         except OSError as err:
             if isinstance(err, BlockingIOError) or err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                raise StoreError(f"store_maintenance: {resolved} is locked for maintenance") from None
+                raise StoreError(f"{refusal}: {resolved} is locked for maintenance") from None
             raise
         if not create and not resolved.exists():
             raise StoreError(f"store_missing: no engine store at {resolved}")
@@ -553,11 +571,11 @@ def _is_unadmitted_git_checkout() -> bool:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=One SQLite store across 20 MODULES with exact-table and prefix authorization, static ALLOWED_MODULE_COMPOSITIONS, C7 cutover_write, F1 live-store refusals, shared non-blocking maintenance flock and explicit create. Store.open keeps one 30 s busy bound and WAL/FULL/foreign_keys, adds journal_size_limit=WAL_LIMIT (64 MiB at log reset), and leaves automatic PASSIVE checkpoints to SQLite. Preserve brand-new incremental vacuum, literal schema floors, post-COMMIT state.wake and writer-floor checks inside BEGIN IMMEDIATE.,
+#   comment=One SQLite store across 20 MODULES with exact-table and prefix authorization, static ALLOWED_MODULE_COMPOSITIONS, C7 cutover_write, F1 live-store refusals, shared or exclusive non-blocking maintenance flock and explicit create. Store.open keeps one 30 s busy bound and WAL/FULL/foreign_keys, adds journal_size_limit=WAL_LIMIT (64 MiB at log reset), and leaves automatic PASSIVE checkpoints to SQLite. Preserve brand-new incremental vacuum, literal schema floors, post-COMMIT state.wake and writer-floor checks inside BEGIN IMMEDIATE.,
 # ]
 class Store:
     """One engine store: one SQLite connection enforcing I-1's module/pair authority, static literal schema floors,
-    F1 live-store open guards, and U8-P9 shared maintenance flock, shared across threads under ``_held``.
+    F1 live-store open guards, and U8-P9 shared or exclusive maintenance flock, shared across threads under ``_held``.
     File writers keep the 30 s busy bound and a 64 MiB WAL reset limit with SQLite-owned checkpoints."""
 
     def __init__(self, db: sqlite3.Connection, path: Path | None, *, _maint_lock_fd: int | None = None):
@@ -603,20 +621,22 @@ class Store:
             self._hydrate_schema_table()
         self._mode = _READ_ONLY
         self.schema("engine", ENGINE_SCHEMA, min_writer_version=11, min_reader_version=10)
-        # Adopt ownership of the shared maintenance flock ONLY after __init__ cannot raise,
+        # Adopt ownership of the maintenance flock ONLY after __init__ cannot raise,
         # preventing __del__ double-close on failed opens.
         self._maint_lock_fd = _maint_lock_fd
 
     # ------------------------------------------------------------------ opening
 
     @classmethod
-    def open(cls, path: str | os.PathLike | None = None, *, create: bool = False) -> "Store":
+    def open(
+        cls, path: str | os.PathLike | None = None, *, create: bool = False, exclusive: bool = False,
+    ) -> "Store":
         """Open a private WSL writer; F1 refuses /mnt/, live store in tests, and live store from unadmitted checkouts
         BEFORE any mkdir, maintenance-lock open, sqlite3.connect, pragmas, or ENGINE_SCHEMA step.
 
-        U8-P9 (15-s15:115): acquires a shared non-blocking flock on ``maintenance_lock_path(path)`` for the
-        connection's life (refusing ``store_maintenance`` when exclusively locked) and refuses ``store_missing``
-        when the store file is absent unless ``create=True``.
+        U8-P9: holds the shared maintenance flock (``store_maintenance`` under an exclusive holder), or with
+        ``exclusive=True`` the exclusive flock (``store_in_use`` under any holder), until close. Missing stores
+        refuse ``store_missing`` unless ``create=True``.
         Keeps SQLite's automatic PASSIVE checkpoint and bounds the reused WAL to ``WAL_LIMIT`` at log reset.
         """
         path = Path(path) if path else default_path()
@@ -637,7 +657,7 @@ class Store:
                 raise StoreError(f"live_store_refused_from_checkout: use a private engine path ({resolved})")
         if not isinstance(create, bool):
             raise ValueError(f"create must be a bool, got {create!r}")
-        maint_fd = _acquire_maintenance_lock(resolved, create=create)
+        maint_fd = _acquire_maintenance_lock(resolved, create=create, exclusive=exclusive)
         db: sqlite3.Connection | None = None
         try:
             is_brand_new = create and (not resolved.exists() or resolved.stat().st_size == 0)
@@ -765,7 +785,7 @@ class Store:
                 raise
 
     def close(self) -> None:
-        """Close the SQLite connection first, then release the shared maintenance flock (U8-P9)."""
+        """Close the SQLite connection first, then release its maintenance flock (U8-P9)."""
         with self._held():
             try:
                 self.db.close()
@@ -793,7 +813,7 @@ class Store:
     #   id=engine-store@Store.schema,
     #   slice_labels=opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=Apply kept schema steps under the module's ownership rule: requires name to be a 'kept' entry in static SCHEMA_CODE_VERSIONS (unlisted or retired raises StoreError), enforces writer and reader floors, preserves the already-current no-op fast path, and raises breaking floors atomically inside the schema transaction.,
+    #   comment=Apply kept schema steps and floors under the module's ownership rule, preserving the already-current fast path. Pending RebuildTable steps bind their table to that owner, turn foreign keys OFF before BEGIN and restore ON after commit, rollback or wake error, all inside _held; the rebuild and floors commit in the same transaction.,
     # ]
     def schema(
         self,
@@ -803,7 +823,7 @@ class Store:
         min_writer_version: int = 0,
         min_reader_version: int = 0,
     ) -> int:
-        """Bring a ``'kept'`` schema's tables to ``len(steps)`` under its module's write authority."""
+        """Apply kept SQL or RebuildTable steps and floors atomically, restoring foreign keys under ``_held``."""
         entry = SCHEMA_CODE_VERSIONS.get(name)
         if entry is None:
             raise StoreError(f"unknown schema name {name!r}: not listed in SCHEMA_CODE_VERSIONS")
@@ -823,43 +843,109 @@ class Store:
                 and self._min_readers.get(name, 0) >= min_reader_version
             ):
                 return self._versions[name]
-            with self.write(module) as tx:
-                row = self._run("SELECT version FROM engine_schema WHERE name=?", (name,)).fetchone()
-                version = row[0] if row else 0
-                disk_writer, disk_reader = self._disk_floors(name)
-                if disk_writer > wanted:
-                    raise StaleBuildError(name, disk_writer, wanted)
-                self._in_schema = True
-                try:
-                    for step in steps[version:]:
-                        for statement in ([step] if isinstance(step, str) else step):
-                            tx.execute(statement)
-                finally:
-                    self._in_schema = False
-                new_version = max(version, wanted)
-                new_writer = max(disk_writer, int(min_writer_version))
-                new_reader = max(disk_reader, int(min_reader_version))
-                if version < wanted or new_writer != disk_writer or new_reader != disk_reader:
-                    if self._has_floor_columns:
-                        self._run(
-                            "INSERT INTO engine_schema(name, version, updated_at, min_writer_version, "
-                            "min_reader_version) VALUES (?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
-                            "version=excluded.version, updated_at=excluded.updated_at, "
-                            "min_writer_version=excluded.min_writer_version, "
-                            "min_reader_version=excluded.min_reader_version",
-                            (name, new_version, time.time(), new_writer, new_reader),
-                        )
-                    else:
-                        self._run(
-                            "INSERT INTO engine_schema(name, version, updated_at) VALUES (?,?,?) "
-                            "ON CONFLICT(name) DO UPDATE SET version=excluded.version, "
-                            "updated_at=excluded.updated_at",
-                            (name, new_version, time.time()),
-                        )
+            rebuilds = [
+                step for step in steps[self._versions.get(name, 0):] if isinstance(step, RebuildTable)
+            ]
+            for step in rebuilds:
+                if not self._module_owns_table(module, step.table):
+                    raise WriteRefused(f"{module} schema cannot rebuild unowned table {step.table!r}")
+            if rebuilds and (self._tx is not None or self._read_tx is not None):
+                raise StoreError("a table rebuild inside an open transaction or read snapshot")
+            try:
+                if rebuilds:
+                    self._run("PRAGMA foreign_keys=OFF")
+                    if self._run("PRAGMA foreign_keys").fetchone()[0] != 0:
+                        raise StoreError("RebuildTable requires PRAGMA foreign_keys=OFF before BEGIN")
+                with self.write(module) as tx:
+                    row = self._run("SELECT version FROM engine_schema WHERE name=?", (name,)).fetchone()
+                    version = row[0] if row else 0
+                    disk_writer, disk_reader = self._disk_floors(name)
+                    if disk_writer > wanted:
+                        raise StaleBuildError(name, disk_writer, wanted)
+                    self._in_schema = True
+                    try:
+                        for step in steps[version:]:
+                            if isinstance(step, RebuildTable):
+                                self._rebuild_table(tx, step)
+                            else:
+                                for statement in ([step] if isinstance(step, str) else step):
+                                    tx.execute(statement)
+                    finally:
+                        self._in_schema = False
+                    new_version = max(version, wanted)
+                    new_writer = max(disk_writer, int(min_writer_version))
+                    new_reader = max(disk_reader, int(min_reader_version))
+                    if version < wanted or new_writer != disk_writer or new_reader != disk_reader:
+                        if self._has_floor_columns:
+                            self._run(
+                                "INSERT INTO engine_schema(name, version, updated_at, min_writer_version, "
+                                "min_reader_version) VALUES (?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
+                                "version=excluded.version, updated_at=excluded.updated_at, "
+                                "min_writer_version=excluded.min_writer_version, "
+                                "min_reader_version=excluded.min_reader_version",
+                                (name, new_version, time.time(), new_writer, new_reader),
+                            )
+                        else:
+                            self._run(
+                                "INSERT INTO engine_schema(name, version, updated_at) VALUES (?,?,?) "
+                                "ON CONFLICT(name) DO UPDATE SET version=excluded.version, "
+                                "updated_at=excluded.updated_at",
+                                (name, new_version, time.time()),
+                            )
+            finally:
+                if rebuilds:
+                    try:
+                        self._run("PRAGMA foreign_keys=ON")
+                        if self._run("PRAGMA foreign_keys").fetchone()[0] != 1:
+                            raise StoreError("failed to restore PRAGMA foreign_keys=ON after RebuildTable")
+                    except BaseException:
+                        self.close()
+                        raise
             self._versions[name] = max(version, wanted)
             self._min_writers[name] = max(self._min_writers.get(name, 0), disk_writer, int(min_writer_version))
             self._min_readers[name] = max(self._min_readers.get(name, 0), disk_reader, int(min_reader_version))
             return self._versions[name]
+
+    def _rebuild_table(self, tx: "Tx", step: RebuildTable) -> None:
+        """Redefine one owned table without a rename; the schema transaction rolls back every failed check."""
+        if self._run("PRAGMA foreign_keys").fetchone()[0] != 0:
+            raise StoreError("RebuildTable requires PRAGMA foreign_keys=OFF")
+        fk_rows = self._run("PRAGMA foreign_key_check").fetchall()
+        if fk_rows:
+            raise StoreError(f"foreign_key_check before rebuilding {step.table}: {[tuple(r) for r in fk_rows]}")
+
+        table = '"' + step.table.replace('"', '""') + '"'
+        transient = '"' + (step.table + "__rebuild").replace('"', '""') + '"'
+        before_columns = [tuple(row) for row in self._run(f"PRAGMA table_xinfo({table})")]
+        columns = ", ".join('"' + row[1].replace('"', '""') + '"' for row in before_columns)
+        before_count = self._run(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        inventory_sql = (
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE NOT (type='table' AND name=?) ORDER BY type, name"
+        )
+        before_inventory = [tuple(row) for row in self._run(inventory_sql, (step.table,))]
+        self._run(f"CREATE TABLE {transient} AS SELECT {columns} FROM {table}")
+        tx.execute(f"DROP TABLE {table}")
+        tx.execute(step.create_sql)
+        after_columns = [tuple(row) for row in self._run(f"PRAGMA table_xinfo({table})")]
+        if after_columns != before_columns:
+            raise StoreError(f"rebuild column mismatch for {step.table}: {after_columns} != {before_columns}")
+        tx.execute(f"INSERT INTO {table} ({columns}) SELECT {columns} FROM {transient}")
+        self._run(f"DROP TABLE {transient}")
+        for statement in step.index_sql:
+            tx.execute(statement)
+        after_count = self._run(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        if after_count != before_count:
+            raise StoreError(f"rebuild row-count mismatch for {step.table}: {after_count} != {before_count}")
+        after_inventory = [tuple(row) for row in self._run(inventory_sql, (step.table,))]
+        if after_inventory != before_inventory:
+            raise StoreError(f"rebuild inventory mismatch for {step.table}: {after_inventory} != {before_inventory}")
+        fk_rows = self._run("PRAGMA foreign_key_check").fetchall()
+        if fk_rows:
+            raise StoreError(f"foreign_key_check after rebuilding {step.table}: {[tuple(r) for r in fk_rows]}")
+        integrity = [row[0] for row in self._run(f"PRAGMA integrity_check({table})")]
+        if integrity != ["ok"]:
+            raise StoreError(f"integrity_check failed for {step.table}: {integrity}")
 
     # @beacon[
     #   id=engine-store@Store.check_reader_floors,
@@ -945,54 +1031,6 @@ class Store:
     def drop_retired_tables(self, tables: Sequence[str], *, schema_names: Sequence[str] = ()) -> list[str]:
         """Retire closed-allowlist tables and their schema versions (see ``commit_retired_drop``)."""
         return self.commit_retired_drop(tables, schema_names=schema_names)
-
-    # @beacon[
-    #   id=engine@Store.rebuild_table_drop_fk,
-    #   slice_labels=opc-engine,opc-data-map,
-    #   kind=ast,
-    #   comment=Rebuilds an FK_CLEANUP_TABLES table whose shipped DDL still references desk_deliveries, copying every row through a side table in one trusted transaction: identical column order, row count and index shapes, PRAGMA foreign_key_check empty, and an interruption (F-1) rolls back to the old table; an already-clean or absent table is an idempotent no-op returning False.,
-    # ]
-    def rebuild_table_drop_fk(self, table: str, new_create_sql: str, index_sqls: Sequence[str]) -> bool:
-        """Rebuild ``table`` without its obsolete ``desk_deliveries`` foreign key, preserving every row and index."""
-        if getattr(self, "read_only", False):
-            raise WriteRefused("a read never writes")
-        if not (isinstance(table, str) and table in FK_CLEANUP_TABLES):
-            raise WriteRefused(f"table {table!r} is not in FK_CLEANUP_TABLES")
-        if not (isinstance(new_create_sql, str) and "desk_deliveries" not in new_create_sql.lower()):
-            raise WriteRefused("replacement DDL must not reference desk_deliveries")
-        existing = self.read("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,))
-        if not existing or "desk_deliveries" not in (existing[0]["sql"] or "").lower():
-            return False
-        tmp_table = f"{table}__w2c_rebuild"
-        tmp_create_sql = re.sub(
-            rf'(CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)["`]?\b{re.escape(table)}\b["`]?',
-            rf'\1"{tmp_table}"', new_create_sql, count=1, flags=re.IGNORECASE,
-        )
-        with self._own():
-            current = self.read("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,))
-            if not current or "desk_deliveries" not in (current[0]["sql"] or "").lower():
-                return False
-            before_cols = [r["name"] for r in self._run(f'PRAGMA table_info("{table}")').fetchall()]
-            before_count = self._run(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
-            self._run(f'DROP TABLE IF EXISTS "{tmp_table}"')
-            self._run(tmp_create_sql)
-            new_cols = [r["name"] for r in self._run(f'PRAGMA table_info("{tmp_table}")').fetchall()]
-            if new_cols != before_cols:
-                raise StoreError(f"rebuild column mismatch for {table}: {new_cols} != {before_cols}")
-            self._run(f'INSERT INTO "{tmp_table}" SELECT * FROM "{table}"')
-            self._run(f'DROP TABLE "{table}"')
-            self._run(new_create_sql)
-            self._run(f'INSERT INTO "{table}" SELECT * FROM "{tmp_table}"')
-            self._run(f'DROP TABLE "{tmp_table}"')
-            for idx_sql in index_sqls:
-                self._run(idx_sql)
-            after_count = self._run(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
-            if after_count != before_count:
-                raise StoreError(f"rebuild row-count mismatch for {table}: {after_count} != {before_count}")
-            fk_rows = self._run(f'PRAGMA foreign_key_check("{table}")').fetchall()
-            if fk_rows:
-                raise StoreError(f"foreign_key_check failed on {table}: {[tuple(r) for r in fk_rows[:5]]}")
-        return True
 
     # ------------------------------------------------------------------ write and read
 

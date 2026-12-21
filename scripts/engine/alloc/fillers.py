@@ -432,21 +432,15 @@ def _serialize_pool_read(
     )
 
 
-# @beacon[
-#   id=engine.alloc.fillers@build_f3_fillers,
-#   slice_labels=opc-allocator,opc-engine,opc-seat-lifecycle,
-#   kind=ast,
-#   comment=F3 CoreExtensions filler factory binding X1 (H2 Neon start/resume gate via engine.neon_gate.require_open, Desk D-368 fail-closed OpenRouter check, Kimi R17 active-session count through Room.active_sessions on start and pre_effect, and immutable OpenCode birth sessions.{pool,pool_read} recording with zero alloc table writes) and X7 (direct atomic delegation to Allocator.on_program_sealed). The Kimi pool_start_gate counts Room.active_sessions(engine='opencode', pool) and also gates an OpenCode resume-from-parked on the stored birth pool, never rewriting pool/pool_read.,
-# ]
 def _check_pool_start_gate(tx: Any, pool: str, *, provider_path: str | Path | None) -> None:
-    """Kimi R17 pool_start_gate over Room.active_sessions(engine='opencode', pool) (a parked row holds no slot)."""
+    """Kimi R17 pool gate counts running rows; stopped rows hold no slot."""
     try:
         limit = allocator_providers.pool_start_gate(pool, path=provider_path)
     except allocator_providers.ProviderDataError as exc:
         raise StateRefused("pool_start_gate_unreadable", str(exc)) from None
     if limit is None:
         return None
-    ans = Room.over(tx.store).active_sessions(engine="opencode", pool=pool, tx=tx, live=False)
+    ans = Room.over(tx.store).running_sessions(engine="opencode", pool=pool, tx=tx, live=False)
     if not ans["ok"]:
         raise StateRefused(str(ans["code"]), str(ans["message"]))
     ids = sorted(str(r["id"]) for r in ans["items"])
@@ -465,17 +459,23 @@ def _check_pool_start_gate(tx: Any, pool: str, *, provider_path: str | Path | No
     return None
 
 
-def _parked_opencode_pool(tx: Any, session: str | None) -> tuple[bool, str | None]:
-    """(parked, stored birth pool) of the resume target, read from the stored row through Room."""
+def _stopped_opencode_pool(tx: Any, session: str | None) -> tuple[bool, str | None]:
+    """Read the resume target's stopped state and immutable birth pool through Room."""
     if session is None:
         return False, None
     ans = Room.over(tx.store).session(session, tx=tx, live=False)
     if not ans["ok"]:
         raise StateRefused(str(ans["code"]), str(ans["message"]))
     data = ans["data"]
-    return data["parked_reason"] is not None, data["pool"]
+    return data["live_state"] == "stopped", data["pool"]
 
 
+# @beacon[
+#   id=engine.alloc.fillers@build_f3_fillers,
+#   slice_labels=opc-allocator,opc-engine,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=F3 X1 preserves Neon and OpenRouter admissions and immutable OpenCode pool facts. Kimi caps count Room.running_sessions at birth and on a stopped OpenCode resume, excluding the stopped target without rewriting its pool. X7 retains the allocator's atomic seal delegation.,
+# ]
 def build_f3_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     """Build F3's bound `X1` and `X7` extension fillers."""
     _ = ctx
@@ -559,8 +559,8 @@ def build_f3_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             if engine == "opencode" and mode == "resume":
                 # Resume-from-parked re-checks the stored birth pool's gate (never rewriting pool/pool_read);
                 # an ordinary resume of an unparked row already holds its slot.
-                parked, stored_pool = _parked_opencode_pool(tx, session)
-                if parked and stored_pool is not None:
+                stopped, stored_pool = _stopped_opencode_pool(tx, session)
+                if stopped and stored_pool is not None:
                     _check_pool_start_gate(tx, stored_pool, provider_path=provider_path)
                 return None
 

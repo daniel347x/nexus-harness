@@ -38,6 +38,8 @@ def _insert_session(tx, session_id: str, **overrides) -> None:
         "close_on_done": 0,
     }
     row.update(overrides)
+    if tx.store._versions["state"] >= 16:
+        row.setdefault("live_state", "running")
     cols = ", ".join(row.keys())
     placeholders = ", ".join("?" for _ in row)
     tx.execute(f"INSERT INTO sessions({cols}) VALUES ({placeholders})", tuple(row.values()))
@@ -66,7 +68,7 @@ def test_app_act_migration_keeps_old_rows_null():
         store.schema("state", STATE_SCHEMA[:9], min_writer_version=9, min_reader_version=9)
         with store.write("state") as tx:
             _insert_session(tx, "old-writer", role="worker")
-        assert ensure(store) == 12
+        assert ensure(store) == 16
         row = store.read("SELECT app_act, stop_note FROM sessions WHERE id = 'old-writer'")[0]
         assert row["app_act"] is None
         assert row["stop_note"] is None
@@ -79,7 +81,7 @@ def test_stop_note_migration_from_step_10_preserves_app_act_and_keeps_old_rows_n
         with store.write("state") as tx:
             _insert_session(tx, "prior-act", role="worker", app_act="note_writer")
             _insert_session(tx, "prior-plain", role="worker")
-        assert ensure(store) == 12
+        assert ensure(store) == 16
         rows = store.read("SELECT id, app_act, stop_note FROM sessions ORDER BY id")
         assert [(r["id"], r["app_act"], r["stop_note"]) for r in rows] == [
             ("prior-act", "note_writer", None),
@@ -108,7 +110,7 @@ def test_state_12_floors_refuse_every_floor_9_to_11_reader_and_writer_before_any
 def test_ensure_raises_both_floors_to_12_in_the_step_12_transaction():
     with Store.memory() as store:
         store.schema("state", STATE_SCHEMA[:11], min_writer_version=9, min_reader_version=9)
-        assert ensure(store) == 12
+        assert store.schema("state", STATE_SCHEMA[:12], min_writer_version=12, min_reader_version=12) == 12
         row = store.read("SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'")[0]
         assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (12, 12, 12)
 
@@ -117,9 +119,9 @@ def test_three_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 12
-        assert ensure(store) == 12
-        assert ensure(store) == 12  # idempotent
+        assert len(STATE_SCHEMA) == 16
+        assert ensure(store) == 16
+        assert ensure(store) == 16  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -131,7 +133,7 @@ def test_three_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 12, 12, 12)
+        ) == ("state", 16, 16, 16)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -162,6 +164,7 @@ def test_three_tables_and_their_indexes():
                 "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read",
                 "cwd", "effort", "app_act", "stop_note",
                 "parked_reason", "parked_generation", "parked_at", "idle_at",
+                "live_state", "last_activity_at", "stop_act_generation",
             ],
             "messages": [
                 "id", "key", "kind", "sender", "to", "body", "record", "reply_to",
@@ -176,7 +179,7 @@ def test_three_tables_and_their_indexes():
             "cutover": ["id", "boot_id", "recorded_at"],
         }
         assert (len(expected_columns["programs"]), len(expected_columns["sessions"]),
-                 len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 56, 36, 3)
+                 len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 59, 36, 3)
 
         for table, want_cols in expected_columns.items():
             info = store.read(f"PRAGMA table_info({table})")
@@ -257,7 +260,7 @@ def test_three_tables_and_their_indexes():
             )
             for r in sess_idx_rows
         }
-        assert len(sess_indexes) == 16
+        assert len(sess_indexes) == 17
         assert sess_indexes == {
             "idx_sessions_seat_held": (1, 1, ["seat"]),
             "idx_sessions_seat_seat_number": (0, 1, ["seat", "seat_number"]),
@@ -270,9 +273,10 @@ def test_three_tables_and_their_indexes():
             "idx_sessions_open_label": (1, 1, ["label"]),
             "sessions_open_login_idx": (0, 1, ["login"]),
             "sessions_open_pool_idx": (0, 1, ["engine", "pool"]),
-            "idx_sessions_program_close_requested": (0, 1, ["program"]),
+            "idx_sessions_program_live_state": (0, 1, ["program", "live_state"]),
             "idx_sessions_open_started_at": (0, 1, ["started_at"]),
-            "idx_sessions_close_requested_at": (0, 1, ["close_requested_at", "started_at"]),
+            "idx_sessions_stopped_activity": (0, 1, ["last_activity_at", "id"]),
+            "idx_sessions_stopped_undrained": (0, 1, ["engine", "id"]),
             "idx_sessions_parent_id": (0, 1, ["parent", "id"]),
             "idx_sessions_daily_counted": (0, 1, ["started_by_job", "id"]),
         }
@@ -532,7 +536,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=13, min_writer_version=13, min_reader_version=13 WHERE name='state'"
+            "UPDATE engine_schema SET version=17, min_writer_version=17, min_reader_version=17 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -540,7 +544,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 13 and open_exc.value.code_version == 12
+        assert open_exc.value.disk_floor == 17 and open_exc.value.code_version == 16
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)
@@ -630,8 +634,8 @@ def test_partial_indexes_on_open_rows():
 
         # 2. sessions(label) UNIQUE WHERE close_requested_at IS NULL
         with store.write("state") as tx:
-            _insert_session(tx, "s-lbl-c1", label="base-a", close_requested_at=10.0)
-            _insert_session(tx, "s-lbl-c2", label="base-a", close_requested_at=20.0)
+            _insert_session(tx, "s-lbl-c1", label="base-a", live_state="stopped")
+            _insert_session(tx, "s-lbl-c2", label="base-a", live_state="stopped")
             _insert_session(tx, "s-lbl-o1", label="base-a", close_requested_at=None)
             _insert_session(tx, "s-lbl-n1", label=None, close_requested_at=None)
             _insert_session(tx, "s-lbl-n2", label=None, close_requested_at=None)
@@ -659,7 +663,7 @@ def test_partial_indexes_on_open_rows():
             r["detail"]
             for r in store.read(
                 "EXPLAIN QUERY PLAN SELECT id FROM sessions "
-                "WHERE engine = 'claude' AND role = 'worker' AND close_requested_at IS NULL AND (parked_reason IS NULL OR parked_reason = 'idle')"
+                "WHERE engine = 'claude' AND role = 'worker' AND live_state = 'running'"
             )
         )
         assert "idx_sessions_open_engine_role" in eqp_engine_role
@@ -668,7 +672,7 @@ def test_partial_indexes_on_open_rows():
             r["detail"]
             for r in store.read(
                 "EXPLAIN QUERY PLAN SELECT id FROM sessions "
-                "WHERE parent = 'cc-1' AND role = 'helper' AND close_requested_at IS NULL AND (parked_reason IS NULL OR parked_reason = 'idle')"
+                "WHERE parent = 'cc-1' AND role = 'helper' AND live_state = 'running'"
             )
         )
         assert "idx_sessions_open_parent_role" in eqp_parent_role
@@ -820,9 +824,9 @@ def test_field_rows_name_each_column_once():
         "usage-db-build.service": ("job:usage-db-build", ["own_failure", "notice"]),
         "oc-upgrade-watch.service": ("job:oc-upgrade-watch", ["own_failure", "notice"]),
         "oc-base-warm.service": ("job:oc-base-warm", ["own_failure", "warm_prompt"]),
-        "oc-engine-daily.service": ("job:oc-engine-daily", ["own_failure", "scheduled_start", "close"]),
-        "oc-mem-claims.service": ("job:oc-mem-claims", ["own_failure", "notice", "scheduled_start", "close"]),
-        "oc-optimizer.service": ("job:oc-optimizer", ["own_failure", "notice", "scheduled_start", "close"]),
+        "oc-engine-daily.service": ("job:oc-engine-daily", ["own_failure", "scheduled_start", "close", "desk_escalate"]),
+        "oc-mem-claims.service": ("job:oc-mem-claims", ["own_failure", "notice", "scheduled_start", "close", "desk_escalate"]),
+        "oc-optimizer.service": ("job:oc-optimizer", ["own_failure", "notice", "scheduled_start", "close", "desk_escalate"]),
         "oc-engine-alert.service": ("job:oc-engine-alert", ["own_failure", "notice"]),
         "oc-infra-watch.service": ("job:oc-infra-watch", ["own_failure", "notice"]),
         "oc-history-sweep.service": ("job:oc-history-sweep", ["own_failure", "notice", "purge_sweep"]),
@@ -831,7 +835,7 @@ def test_field_rows_name_each_column_once():
         "oc-archive-daily.service": ("job:oc-archive-daily", ["own_failure", "notice", "dev_artifacts_clean", "archive_target", "archive_program"]),
         "oc-phone-links.service": ("job:oc-phone-links", ["own_failure"]),
         "oc-login-watch.service": ("job:oc-login-watch", ["own_failure", "notice", "login_resume", "use_account"]),
-        "oc-session-recover.service": ("job:oc-session-recover", ["own_failure", "notice", "session_recover"]),
+        "oc-session-recover.service": ("job:oc-session-recover", ["own_failure", "notice", "session_recover", "desk_escalate"]),
         "oc-mem-ingest.service": ("job:oc-mem-ingest", ["own_failure"]),
         "usage-db-sample.service": ("job:usage-db-sample", ["own_failure"]),
         "usage-db-backup.service": ("job:usage-db-backup", ["own_failure"]),
@@ -839,7 +843,6 @@ def test_field_rows_name_each_column_once():
         "oc-standing-recover.service": ("job:oc-standing-recover", ["own_failure", "notice", "standing_recover", "close"]),
         "oc-check-in.service": ("job:oc-check-in", ["own_failure", "notice"]),
         "oc-allocator-check-in.service": ("job:oc-allocator-check-in", ["own_failure", "notice"]),
-        "oc-seat-cutoff.service": ("job:oc-seat-cutoff", ["own_failure", "notice", "seat_cutoff_close"]),
         "oc-access-heal.service": ("job:oc-access-heal", ["own_failure", "notice", "access_heal"]),
         "oc-workflowy-tab.service": ("job:oc-workflowy-tab", ["own_failure", "notice", "workflowy_tab"]),
         "oc-windows-watch.service": ("job:oc-windows-watch", ["own_failure", "notice"]),
@@ -848,7 +851,7 @@ def test_field_rows_name_each_column_once():
             [
                 "own_failure", "mail", "close", "seal", "reopen", "pause", "pairing",
                 "new_manager", "interrupt", "account_default", "account_switch",
-                "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate",
+                "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate", "desk_escalate",
             ],
         ),
         "oc-opencode-restart.service": ("job:oc-opencode-restart", ["own_failure", "notice", "opencode_restart"]),
@@ -862,12 +865,12 @@ def test_field_rows_name_each_column_once():
         "oc-export.service": ("job:oc-export", ["own_failure", "notice"]),
         "oc-vitals.service": ("job:oc-vitals", ["own_failure"]),
         "oc-wfsize.service": ("job:oc-wfsize", ["own_failure", "notice"]),
-        "oc-park.service": ("job:oc-park", ["own_failure", "idle_park"]),
+        "oc-lifecycle.service": ("job:oc-lifecycle", ["own_failure", "notice", "lifecycle_reconcile", "lifecycle_stop", "seat_cutoff_replace", "desk_escalate"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 43
+    assert isinstance(raw_actors, list) and len(raw_actors) == 42
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 43
+    assert len(loaded_actors) == 42
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-boom.service",
@@ -878,7 +881,7 @@ def test_field_rows_name_each_column_once():
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
     fields = [row for row in fields if row["block"].startswith("engine.state.")]
-    assert len(fields) == 116
+    assert len(fields) == 119
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen: list[tuple[str, str]] = []
@@ -897,7 +900,7 @@ def test_field_rows_name_each_column_once():
         by_table[row["table"]] = by_table.get(row["table"], 0) + 1
         by_pair[pair] = row
 
-    assert by_table == {"programs": 22, "sessions": 56, "messages": 36, "cutover": 2}
+    assert by_table == {"programs": 22, "sessions": 59, "messages": 36, "cutover": 2}
     assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
     seen_set = set(seen)
     assert ("cutover", "id") not in seen_set
@@ -908,13 +911,12 @@ def test_field_rows_name_each_column_once():
 
     run_scope_row = by_pair[("sessions", "run_scope")]
     assert "MOVING" not in run_scope_row["moment"] and "MOVING" not in run_scope_row["owner_script"]
-    assert "close_requested_at IS NULL" in run_scope_row["moment"]
+    assert "prior-drain proof" in run_scope_row["moment"]  # Locked §4.3 preserves the real drain invariant.
 
     close_by_row = by_pair[("sessions", "close_requested_by")]
-    assert "attested listed job:‹unit›" in close_by_row["moment"]
-    assert '"close"' in close_by_row["moment"]
-    assert "started_by_job" in close_by_row["moment"]
-    assert "WHERE close_requested_at IS NULL AND started_by_job = 'job:‹unit›'" in close_by_row["moment"]
+    assert close_by_row["owner_script"] == "retired"  # Locked §2.1, lifecycle clearing.
+    assert "No later reader or writer" in close_by_row["moment"]
+    assert by_pair[("sessions", "live_state")]["owner_script"].endswith("mark_stopped")
 
     store = Store.memory()
     try:

@@ -1,7 +1,7 @@
 """Real-owner acceptance tests A1-A21 for F5 supervision deadline ownership and lifetime ([ap:2NMN5L] rev 3).
 
 Drives real private Store, state/supervision/operations/alloc/desk/purge/mark/neon_gate/login/app schemas,
-real F5/F8 registered fillers, sessions.start/seat/stop/request_close, oc_ring.checkin/ring_at,
+real F5/F8 registered fillers, sessions.start/seat/stop/mark_stopped, oc_ring.checkin/ring_at,
 oc_card.run_stop, Mail.step, pass_one, Keeper.run, and Room readback. Only native adapters, unit launch,
 OS witnesses, and passive transaction ordering are inert seams. Never assigns or exports HOME.
 """
@@ -651,7 +651,7 @@ def build_pinned_old_cohort_db(tmp_path: Path, scenario: str) -> tuple[Path, dic
     meta = json.loads(proc.stdout.strip().splitlines()[-1])
     meta["old_source_pin"] = OLD_SOURCE_PIN
     meta["fixture_sha256"] = _sha256_file(db_path)
-    # [ap:8A9S5O] rev 14, "State v12": migration precedes starting current residents.
+    # The current schema migration precedes starting residents (carrier [ap:AZQ9CC], floors 13).
     # Keep the pinned old-owner database intact; migrate a copy through the real schema owner.
     migrated_path = tmp_path / f"migrated_{scenario}.sqlite3"
     shutil.copy2(db_path, migrated_path)
@@ -661,9 +661,13 @@ def build_pinned_old_cohort_db(tmp_path: Path, scenario: str) -> tuple[Path, dic
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'engine_schema'"
             )
         ]
-        assert state_schema.ensure(current) == 12
+        assert state_schema.ensure(current) == 16
         for table in tables:
             columns = [row[1] for row in original.execute(f'PRAGMA table_info("{table}")')]
+            if table == "sessions":
+                retired = {"close_requested_at", "close_requested_by", "parked_reason",
+                           "parked_generation", "parked_at", "idle_at"}
+                columns = [column for column in columns if column not in retired]  # Locked §2.1 clears these.
             selected = ", ".join(f'"{column}"' for column in columns)
             before = original.execute(f'SELECT {selected} FROM "{table}"').fetchall()
             after = current.read(f'SELECT {selected} FROM "{table}"')
@@ -672,7 +676,7 @@ def build_pinned_old_cohort_db(tmp_path: Path, scenario: str) -> tuple[Path, dic
         new_schemas = current.read("SELECT * FROM engine_schema WHERE name != 'state'")
         assert sorted(old_schemas, key=repr) == sorted((tuple(row) for row in new_schemas), key=repr)
         version = current.read("SELECT version, min_reader_version, min_writer_version FROM engine_schema WHERE name = 'state'")[0]
-        assert tuple(version) == (12, 12, 12)
+        assert tuple(version) == (16, 16, 16)
         assert all(
             all(row[column] is None for column in ("parked_reason", "parked_generation", "parked_at", "idle_at"))
             for row in current.read("SELECT * FROM sessions")
@@ -1010,8 +1014,8 @@ def test_helper_deadline_uses_actual_parent_and_existing_fallback(tmp_path: Path
                 caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")}, now=1052.0,
             )
         with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session="ses-parent-closed-prog", by="ses-primary", env=_env_oc("ses-primary"), now=1055.0)
-            state_sessions.request_close(tx, session="ses-parent-closed-free", by="ses-primary", env=_env_oc("ses-primary"), now=1056.0)
+            state_sessions.mark_stopped(tx, session="ses-parent-closed-prog", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=1055.0)
+            state_sessions.mark_stopped(tx, session="ses-parent-closed-free", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=1056.0)
 
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
@@ -1031,8 +1035,8 @@ def test_helper_deadline_uses_actual_parent_and_existing_fallback(tmp_path: Path
             )
 
         assert Room(store).deadline("ses-h1")["data"]["message"]["to"] == "ses-parent-open"
-        assert Room(store).deadline("ses-h2")["data"]["message"]["to"] == "program:[ap:A5PRG]"
-        assert Room(store).deadline("ses-h3")["data"]["message"]["to"] == "role:primary"
+        assert Room(store).deadline("ses-h2")["data"]["message"]["to"] == "ses-parent-closed-prog"  # Locked §5.3.
+        assert Room(store).deadline("ses-h3")["data"]["message"]["to"] == "ses-parent-closed-free"  # Stopped parents wake.
 
         # Real delivery to open parent worker succeeds.
         h1_dl_id = Room(store).deadline("ses-h1")["data"]["deadline_id"]
@@ -1227,9 +1231,9 @@ def test_new_checkin_or_subject_finish_wins_before_report_coverage(tmp_path: Pat
         chk = oc_ring.checkin(store, until=9000.0, env=_env_oc("ses-w-chk"), now=2080.0)
         # 2) ses-w-fin finishes cleanly (nothing owed).
         state_sessions.stop(store, caller="ses-w-fin", covers=w_fin_in, kind="done", env=_env_oc("ses-w-fin"), now=2081.0)
-        # 3) ses-w-cls closes explicitly.
+        # 3) Locked §5.5: our act stops the subject, but its uncovered work remains owed.
         with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session="ses-w-cls", by="ses-primary", env=_env_oc("ses-primary"), now=2082.0)
+            state_sessions.mark_stopped(tx, session="ses-w-cls", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=2082.0)
 
         # Supervisor covers all three old reports.
         state_sessions.stop(store, caller="ses-cond", covers=r_cls, kind="waiting", env=_env_oc("ses-cond"), now=2100.0)
@@ -1241,7 +1245,9 @@ def test_new_checkin_or_subject_finish_wins_before_report_coverage(tmp_path: Pat
         assert dl_chk["last_checkin_at"] == 2080.0
 
         assert Room(store).deadline("ses-w-fin")["data"]["deadline_n"] == 1
-        assert Room(store).deadline("ses-w-cls")["data"]["deadline_n"] == 1
+        stopped = Room(store).deadline("ses-w-cls")["data"]
+        assert stopped["deadline_n"] == 2  # Locked §5.5: stopping does not forgive owed work.
+        assert stopped["message"]["state"] == "waiting"
     finally:
         store.close()
 
@@ -1424,7 +1430,7 @@ def test_handover_keeps_report_with_current_holder(tmp_path: Path) -> None:
 
 
 def test_recipient_close_preserves_original_due_time(tmp_path: Path) -> None:
-    """A11: Closing direct parent or recipient with uncovered report reissues at ORIGINAL future/due time."""
+    """A11: A stopped recipient keeps its original report; coverage, not stopping, issues a successor."""
     store = _open_full_store(tmp_path / "a11.sqlite3")
     try:
         _bootstrap_primary_and_inbox(store, now=1000.0)
@@ -1444,7 +1450,7 @@ def test_recipient_close_preserves_original_due_time(tmp_path: Path) -> None:
         _deliver_oc(store, rc["seat_input"], now=1052.0)
         state_sessions.stop(store, caller="ses-cond", covers=rc["seat_input"], kind="waiting", env=_env_oc("ses-cond"), now=1053.0)
 
-        # Subcase 1: Future waiting direct-parent report -> parent closes -> reissued at exact original future time!
+        # Locked §5.5: a stopped direct parent keeps its original future report.
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx, core_row=_core_row("ses-parent", role="worker", program="[ap:A11PRG]", parent="ses-cond", started_at=1060.0),
@@ -1463,14 +1469,14 @@ def test_recipient_close_preserves_original_due_time(tmp_path: Path) -> None:
         assert Room(store).message(h_r1)["data"]["to"] == "ses-parent"
 
         with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session="ses-parent", by="ses-primary", env=_env_oc("ses-primary"), now=2000.0)
+            state_sessions.mark_stopped(tx, session="ses-parent", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=2000.0)
         h_dl2 = Room(store).deadline("ses-helper")["data"]
-        assert h_dl2["deadline_n"] == 2
-        assert h_dl2["message"]["to"] == "program:[ap:A11PRG]"
+        assert h_dl2["deadline_n"] == 1  # Locked §5.5: no recipient-close reissue.
+        assert h_dl2["message"]["to"] == "ses-parent"
         assert h_dl2["message"]["wake"] == "at:9999.0"  # exact original future time, not 2000+1800
-        assert h_dl2["message"]["supersedes"] == h_r1
+        assert h_dl2["deadline_id"] == h_r1
 
-        # Subcase 2: Already-overdue passed uncovered report at Conductor -> Conductor closes -> exact original past time!
+        # Locked §5.5: an overdue report already passed to a stopped Conductor is not recalled or reissued.
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx, core_row=_core_row("ses-worker", role="worker", program="[ap:A11PRG]", parent="ses-cond", started_at=1070.0),
@@ -1485,15 +1491,15 @@ def test_recipient_close_preserves_original_due_time(tmp_path: Path) -> None:
         _deliver_oc(store, w_r1, now=1600.0)  # uncovered at ses-cond
 
         with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session="ses-cond", by="ses-primary", env=_env_oc("ses-primary"), now=2500.0)
+            state_sessions.mark_stopped(tx, session="ses-cond", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=2500.0)
         w_dl2 = Room(store).deadline("ses-worker")["data"]
-        assert w_dl2["deadline_n"] == 2
+        assert w_dl2["deadline_n"] == 1  # Locked §5.5.
         assert w_dl2["message"]["to"] == "program:[ap:A11PRG]"
         assert w_dl2["message"]["wake"] == "at:1500.0"  # already due immediately, no grace interval!
-        assert w_dl2["message"]["state"] == "waiting"
-        assert w_dl2["message"]["supersedes"] == w_r1
+        assert w_dl2["message"]["state"] == "passed"
+        assert w_dl2["deadline_id"] == w_r1
 
-        # Subcase 3: Direct parent covers report WITH --close -> X6 skips covered report, X5 re-arms at now+period (once)!
+        # Locked §5.5: real coverage still re-arms once, addressed to the stopped but resumable parent.
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx, core_row=_core_row("ses-p2", role="worker", program="[ap:A11PRG]", started_at=2600.0),
@@ -1513,8 +1519,8 @@ def test_recipient_close_preserves_original_due_time(tmp_path: Path) -> None:
             store, caller="ses-p2", covers=h2_r1, kind="done", close=True, env=_env_oc("ses-p2"), now=2800.0
         )
         h2_dl2 = Room(store).deadline("ses-h2")["data"]
-        assert h2_dl2["deadline_n"] == 2  # single successor (X5, not X6 + X5 duplicate!)
-        assert h2_dl2["message"]["to"] == "program:[ap:A11PRG]"  # routed past newly closed ses-p2
+        assert h2_dl2["deadline_n"] == 2  # One coverage successor, locked §5.5.
+        assert h2_dl2["message"]["to"] == "ses-p2"  # Locked §5.3: a stopped parent keeps its notice.
         assert h2_dl2["message"]["wake"] == f"at:{2800.0 + check_in_seconds('helper')}"
     finally:
         store.close()
@@ -1525,8 +1531,9 @@ def test_recipient_close_preserves_original_due_time(tmp_path: Path) -> None:
 # ==============================================================================
 
 
-def test_blocked_current_deadline_notifies_primary_once(tmp_path: Path) -> None:
-    """A12: Due current F5 report on unheld/closed-holder open program emits one keyed primary notice."""
+def test_blocked_current_deadline_notifies_primary_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A12: An unheld program notifies once; a stopped holder is resumable, not blocked."""
+    monkeypatch.setattr("oc_client.oc_prompt", lambda *_args, **_kwargs: (200, {"ok": True}))
     store = _open_full_store(tmp_path / "a12.sqlite3")
     try:
         _bootstrap_primary_and_inbox(store, now=1000.0)
@@ -1564,7 +1571,7 @@ def test_blocked_current_deadline_notifies_primary_once(tmp_path: Path) -> None:
                 birth_program="[ap:A12CLS]", caller="ses-primary", env=_env_oc("ses-primary"), now=1051.0,
             )
         with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session="ses-old-cond", by="ses-primary", env=_env_oc("ses-primary"), now=1055.0)
+            state_sessions.mark_stopped(tx, session="ses-old-cond", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=1055.0)
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx, core_row=_core_row("ses-w-cls", role="worker", program="[ap:A12CLS]", parent="ses-old-cond", started_at=1060.0),
@@ -1574,7 +1581,7 @@ def test_blocked_current_deadline_notifies_primary_once(tmp_path: Path) -> None:
         r_cls = Room(store).deadline("ses-w-cls")["data"]["deadline_id"]
         assert Room(store).message(r_cls)["data"]["to"] == "program:[ap:A12CLS]"
 
-        # When due (t=2100): ONE keyed notice each to role:primary; originals stay waiting!
+        # Locked §5.1: only the unheld program is blocked; the stopped holder can take its mail.
         step1 = Mail(store, clock=lambda: 2100.0).step(
             halt_lock_path=tmp_path / "no-halt.lock", launch_unit=lambda _c: None, catalog=_CATALOG
         )
@@ -1582,17 +1589,16 @@ def test_blocked_current_deadline_notifies_primary_once(tmp_path: Path) -> None:
         keys = sorted(r["key"] for r in store.read("SELECT key FROM messages WHERE key LIKE 'program-blocked:%'"))
         assert keys == sorted([
             f"program-blocked:{r_unh}:no-holder:role:primary",
-            f"program-blocked:{r_cls}:ses-old-cond:role:primary",
         ])
         assert Room(store).message(r_unh)["data"]["state"] == "waiting"
-        assert Room(store).message(r_cls)["data"]["state"] == "waiting"
+        assert Room(store).message(r_cls)["data"]["returned_why"] is None  # Locked §5.1: not closed.
 
         # Repeated Mail.step emits ZERO duplicates.
         step2 = Mail(store, clock=lambda: 2200.0).step(
             halt_lock_path=tmp_path / "no-halt.lock", launch_unit=lambda _c: None, catalog=_CATALOG
         )
         assert not step2["errors"]
-        assert len(store.read("SELECT id FROM messages WHERE key LIKE 'program-blocked:%'")) == 2
+        assert len(store.read("SELECT id FROM messages WHERE key LIKE 'program-blocked:%'")) == 1  # Locked §5.1.
 
         # Race: valid holder seated between snapshot precheck and transactional revalidation -> ZERO stale notice!
         with store.write("state") as tx:
@@ -1638,8 +1644,9 @@ def test_blocked_current_deadline_notifies_primary_once(tmp_path: Path) -> None:
         store.close()
 
 
-def test_other_rings_and_non_f5_mail_keep_existing_disposition(tmp_path: Path) -> None:
-    """A13: Ordinary timer rings and non-F5 program mail keep their existing disposition (preservation)."""
+def test_other_rings_and_non_f5_mail_keep_existing_disposition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A13: Stopping a holder does not strand ordinary rings or program mail."""
+    monkeypatch.setattr("oc_client.oc_prompt", lambda *_args, **_kwargs: (200, {"ok": True}))
     store = _open_full_store(tmp_path / "a13.sqlite3")
     try:
         _bootstrap_primary_and_inbox(store, now=1000.0)
@@ -1659,15 +1666,15 @@ def test_other_rings_and_non_f5_mail_keep_existing_disposition(tmp_path: Path) -
         # Ordinary timer ring to program:[ap:A13PRG].
         t_res = oc_ring.ring_at(store, 1500.0, env=_env_oc("ses-c13"), now=1052.0)
         assert t_res["to"] == "program:[ap:A13PRG]"
-        # Close conductor at t=1060.
+        # Stop the Conductor by our own act at t = 1060.
         with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session="ses-c13", by="ses-primary", env=_env_oc("ses-primary"), now=1060.0)
-        # Open sender sends steer AFTER holder closed -> CLI already warned, so NO program-blocked notice!
+            state_sessions.mark_stopped(tx, session="ses-c13", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=1060.0)
+        # Locked §5.1: mail sent after the stop is stored for the resumable holder.
         m_after, _ = Mail(store, clock=lambda: 1070.0).send(
             kind="steer", body="late steer", key="a13:steer:after", to="program:[ap:A13PRG]",
             env=_env_oc("ses-primary"), now=1070.0,
         )
-        # Steer sent BEFORE holder closed -> DOES get program-blocked notice!
+        # Mail sent before the stop is equally resumable, with no close-only blocked notice.
         with store.write("state") as tx:
             m_before, _ = state_messages.insert_message(
                 tx, key="a13:steer:before", kind="steer", sender="ses-primary", to="program:[ap:A13PRG]",
@@ -1679,7 +1686,7 @@ def test_other_rings_and_non_f5_mail_keep_existing_disposition(tmp_path: Path) -
         )
         assert not res["errors"]
         keys = {r["key"] for r in store.read("SELECT key FROM messages WHERE key LIKE 'program-blocked:%'")}
-        assert f"program-blocked:{m_before['id']}:ses-c13:role:primary" in keys
+        assert not any(k.startswith(f"program-blocked:{m_before['id']}:") for k in keys)  # Locked §5.1.
         assert not any(k.startswith(f"program-blocked:{t_res['id']}:") for k in keys)
         assert not any(k.startswith(f"program-blocked:{m_after['id']}:") for k in keys)
     finally:
@@ -1729,7 +1736,7 @@ def test_refused_and_uncertain_report_delivery_stays_honest(tmp_path: Path) -> N
 
 
 def test_normal_finish_stops_future_deadline_recurrence(tmp_path: Path) -> None:
-    """A15: Normal no-owed finish and close retire waiting head; later old-report coverage issues nothing."""
+    """A15: Coverage completion stops recurrence; an explicit stop alone preserves the waiting head."""
     store = _open_full_store(tmp_path / "a15.sqlite3")
     try:
         _bootstrap_primary_and_inbox(store, now=1000.0)
@@ -1760,12 +1767,12 @@ def test_normal_finish_stops_future_deadline_recurrence(tmp_path: Path) -> None:
         state_sessions.stop(store, caller=recipient_sid, covers=r_done, kind="waiting", env=_env_oc(recipient_sid), now=1700.0)
         assert Room(store).deadline("ses-w-done")["data"]["deadline_n"] == 1
 
-        # Explicit close retires waiting head as session_closed.
+        # Locked §5.5: an explicit stop does not retire the subject's waiting deadline.
         r_cls = Room(store).deadline("ses-w-close")["data"]["deadline_id"]
         with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session="ses-w-close", by="ses-primary", env=_env_oc("ses-primary"), now=1710.0)
-        assert Room(store).message(r_cls)["data"]["state"] == "returned"
-        assert Room(store).message(r_cls)["data"]["returned_why"] == "session_closed"
+            state_sessions.mark_stopped(tx, session="ses-w-close", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=1710.0)
+        assert Room(store).message(r_cls)["data"]["state"] == "waiting"  # Locked §5.5.
+        assert Room(store).message(r_cls)["data"]["returned_why"] is None
     finally:
         store.close()
 
@@ -2218,7 +2225,7 @@ def test_startup_preserves_nonmatching_deadline_classes(tmp_path: Path) -> None:
         _deliver_oc(store, r_closed, now=1450.0)
         _deliver_oc(store, r_no_owed, now=1451.0)
         with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session="ses-closed", by="ses-primary", env=_env_oc("ses-primary"), now=1452.0)
+            state_sessions.mark_stopped(tx, session="ses-closed", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=1452.0)
         # Cover through r_no_owed on the actual passed_to recipient (role:inbox on old code, role:primary on new code).
         rec_no_owed = Room(store).message(r_no_owed)["data"]["passed_to"]
         state_sessions.stop(store, caller=rec_no_owed, covers=r_no_owed, kind="waiting", env=_env_oc(rec_no_owed), now=1455.0)

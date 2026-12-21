@@ -5,6 +5,7 @@ import math
 from typing import Any
 
 from engine.room import Room
+from engine.purge.schema import ensure as ensure_purge
 from engine.state.schema import ensure as ensure_state
 from engine.store import Store
 
@@ -31,6 +32,7 @@ def test_seat_holders_carry_seat():
     store = Store.memory()
     try:
         ensure_state(store)
+        ensure_purge(store)
         _insert_session(
             store, "old-holder", seat="program:[ap:WRM001]", seat_number=1, holds_seat=0,
             program="[ap:WRM001]",
@@ -73,7 +75,7 @@ def test_seat_holders_carry_seat():
         ]
         for item in all_res["items"]:
             assert set(item.keys()) == {
-                "seat", "holder", "seat_number", "engine", "program", "close_requested_at", "parked_reason", "seat_input",
+                "seat", "holder", "seat_number", "engine", "program", "live_state", "ended_by_act", "purge_state", "seat_input",
             }
             assert item["seat"] and item["holder"]
 

@@ -10,6 +10,7 @@
     oc.sh engine alert [--json]               OnFailure= final-failure report from MONITOR_* env only (U4-P10 duty 1)
     oc.sh engine infra-watch [--json]         declared-unit watch over owner managers, never self (U4-P10 duty 2)
     oc.sh engine status [--json]              live systemctl show + loopback probes (display only; zero heartbeat)
+    oc.sh engine schema-apply state [--json]  exclusive maintenance hold, state ensure, durable floor readback verdict
     oc.sh engine capture [--json]             save keeper stacks via engine.capture (diagnostic only)
     oc.sh engine restart [--json]             capture first, then synchronous systemctl restart + single live reading
     oc.sh engine daily [--dry-run] [--direct] act-5 daily pass through oc-engine-daily.service (--direct for unit/tests)
@@ -1955,6 +1956,63 @@ def windows_watch(
     )
 
 
+# ---------------------------------------------------------------------------------------------- schema activation
+
+# @beacon[
+#   id=oc-engine@cmd_schema_apply,
+#   slice_labels=opc-engine,opc-data-map,
+#   kind=ast,
+#   comment=Floor activation act oc.sh engine schema-apply state: opens the live store under the exclusive maintenance hold, runs state.schema.ensure, and returns the engine_schema readback (v13, unchanged or not_known) as the verdict.,
+# ]
+def cmd_schema_apply(*, as_json: bool = False) -> int:
+    """Apply state under the maintenance hold; report fresh durable floors and restored foreign keys, then close."""
+    from engine.state import schema as state_schema
+    from engine.store import Store, StoreError, default_path
+
+    receipt: dict[str, Any] = {
+        "outcome": "not_known", "row": None, "foreign_keys": None, "error": None,
+    }
+    try:
+        store = Store.open(default_path(), exclusive=True)
+    except (StoreError, OSError) as error:
+        receipt["outcome"] = "store_in_use" if str(error).startswith("store_in_use:") else "not_known"
+        receipt["error"] = f"{type(error).__name__}: {error}"
+    else:
+        try:
+            try:
+                state_schema.ensure(store)
+            except BaseException as error:  # The readback is required even after an interrupted or committed act.
+                receipt["error"] = f"{type(error).__name__}: {error}"
+            try:
+                rows = store.read(
+                    "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name='state'"
+                )
+                receipt["row"] = list(rows[0]) if rows else None
+                receipt["foreign_keys"] = store.read("PRAGMA foreign_keys")[0][0]
+                if receipt["foreign_keys"] != 1:
+                    raise StoreError("schema readback requires PRAGMA foreign_keys=1")
+                if receipt["row"] == [13, 13, 13]:
+                    receipt["outcome"] = "v13"
+                elif receipt["row"] == [12, 12, 12]:
+                    receipt["outcome"] = "unchanged"
+                else:
+                    raise StoreError(f"unexpected state schema readback: {receipt['row']}")
+            except BaseException as error:
+                detail = f"{type(error).__name__}: {error}"
+                receipt["error"] = f"{receipt['error']}; readback: {detail}" if receipt["error"] else detail
+        finally:
+            store.close()
+    if as_json:
+        print(json.dumps(receipt, ensure_ascii=False))
+    else:
+        print(
+            f"schema-apply state: {receipt['outcome']} · row={receipt['row']} "
+            f"· foreign_keys={receipt['foreign_keys']}"
+            + (f" · error={receipt['error']}" if receipt["error"] else "")
+        )
+    return 0 if receipt["outcome"] == "v13" else 1
+
+
 # ---------------------------------------------------------------------------------------------- CLI entry
 
 # @beacon[
@@ -1982,9 +2040,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 #   id=oc-engine@_main,
 #   slice_labels=opc-engine,opc-engine-check,opc-runtime-code,
 #   kind=ast,
-#   comment=Destination 2 engine CLI dispatcher covering keeper/delivery, supervision and Windows duties, capture/restart, daily and install; windows-watch prints its validated executing source commit even in the installed unit's compact output.,
+#   comment=Destination 2 engine CLI dispatcher covering keeper/delivery, supervision and Windows duties, capture/restart, daily, install and the closed schema-apply state maintenance act; windows-watch prints its validated executing source commit even in the installed unit's compact output.,
 # ]
 def _main(argv: Sequence[str] | None = None) -> int:
+    """Dispatch engine operator acts; schema-apply owns its exclusive open instead of the ordinary shared open."""
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -2023,6 +2082,10 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     status_p = verbs.add_parser("status", help="live systemd status and loopback probes (display only)")
     status_p.add_argument("--json", action="store_true")
+
+    schema_p = verbs.add_parser("schema-apply", help="apply state schema under an exclusive maintenance hold")
+    schema_p.add_argument("schema", choices=("state",))
+    schema_p.add_argument("--json", action="store_true")
 
     capture_p = verbs.add_parser("capture", help="capture live keeper stacks via engine.capture")
     capture_p.add_argument("--json", action="store_true")
@@ -2092,6 +2155,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     if args.verb == "status":
         return status(as_json=args.json)
+
+    if args.verb == "schema-apply":
+        return cmd_schema_apply(as_json=args.json)
 
     if args.verb in ("capture", "restart"):
         from engine.capture import CAPTURED, PARTIAL

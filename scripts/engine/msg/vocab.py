@@ -40,6 +40,7 @@ STATES: frozenset[str] = frozenset({"waiting", "passing", "passed", "not known",
 RETURNED_WHYS: frozenset[str] = frozenset({
     "sealed",
     "session_closed",
+    "session_deleted",
     "superseded",
     "dropped",
     "covered",
@@ -48,6 +49,7 @@ RETURNED_WHYS: frozenset[str] = frozenset({
 RANG_ON_VALUES: frozenset[str] = frozenset({
     "gone",
     "closed",
+    "deleted",
     "returned",
     "time",
     "covered:done",

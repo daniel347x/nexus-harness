@@ -72,39 +72,6 @@ def _deleting_target_for_native(tx: Any, engine: str, native_id: str) -> str | N
 
 
 # @beacon[
-#   id=engine.purge.fillers@on_session_close,
-#   slice_labels=opc-engine-stores,opc-trim,opc-data-map,
-#   kind=ast,
-#   comment=F2 X6 close hook: reads closed session (engine, engine_session_id) inside core's ('purge','state') close transaction and inserts purges.pending with ON CONFLICT(target) DO NOTHING (preserving NULL engine_session_id on Antigravity); writes zero purge_uses rows.,
-# ]
-def on_session_close(
-    tx: Any,
-    *,
-    session: str,
-    closer: str | None = None,
-    door: str | None = None,
-    now: float | int | str | None = None,
-) -> None:
-    """Insert a `purges.pending` row atomically inside a core close transaction (X6; zero `purge_uses` writes)."""
-    del closer, door, now
-    sid = _non_empty_str(session, "session")
-    row = tx.execute(
-        "SELECT engine, engine_session_id FROM sessions WHERE id = ?",
-        (sid,),
-    ).fetchone()
-    if row is None:
-        raise StateRefused("no_session_row", f"X6 close hook: session {sid!r} has no row")
-    eng = _valid_engine(row["engine"])
-    native_id = row["engine_session_id"] if eng == "antigravity" else sid
-    tx.execute(
-        "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
-        "VALUES (?, ?, ?, 'pending', 0) "
-        "ON CONFLICT(target) DO NOTHING",
-        (sid, eng, native_id),
-    )
-
-
-# @beacon[
 #   id=engine.purge.fillers@on_purge_fence,
 #   slice_labels=opc-engine-stores,opc-trim,opc-data-map,
 #   kind=ast,
@@ -305,12 +272,11 @@ def reconcile_purge_uses_for_boot(tx: Any, *, current_boot_id: str, now: str) ->
 #   id=engine.purge.fillers@build_f2_fillers,
 #   slice_labels=opc-engine-stores,opc-trim,opc-data-map,
 #   kind=ast,
-#   comment=Static F2 filler factory loaded by engine.identity.load_extension_fillers() returning strictly X6 and X12 hooks (zero X1/X2 registration).,
+#   comment=Static F2 factory binds only the existing X12 purge fence and purge-use writer. Stopping a session creates no purge row; retention selection belongs to History.,
 # ]
 def build_f2_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
-    """Return F2's static core fillers narrowed strictly to `X6` and `X12`."""
+    """Return only the existing purge fence and use writer."""
     del ctx
     return {
-        "X6": on_session_close,
         "X12": on_purge_fence,
     }

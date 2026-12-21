@@ -26,10 +26,14 @@ backfill), bringing managed fact columns to 112 while preserving compatibility f
 fact columns, no backfill) and drops and recreates six partial indexes on the logical-open predicate (the daily-counted
 open arm on the active predicate), leaving idx_sessions_open_started_at and idx_sessions_close_requested_at unchanged;
 narrowed partial indexes are a breaking change, so both compatibility floors rise to 12 in the same transaction.
+Step 13 ([ap:AZQ9CC] rev 3) rebuilds messages through Store's RebuildTable step so kind also admits internal
+away records, preserving the same 36 columns, 12 indexes and every row and id. Both floors rise to 13.
 """
 from __future__ import annotations
 
-from ..store import Store
+from dataclasses import replace
+
+from ..store import RebuildTable, Store
 
 SCHEMA_NAME: str = "state"
 
@@ -38,14 +42,15 @@ SCHEMA_NAME: str = "state"
 # exact texts so SQLite can match every open read to an index; everyday-parked rows are in neither.
 LOGICAL_OPEN_PREDICATE: str = "close_requested_at IS NULL AND (parked_reason IS NULL OR parked_reason = 'idle')"
 ACTIVE_PREDICATE: str = "close_requested_at IS NULL AND parked_reason IS NULL"
+RUNNING_PREDICATE: str = "live_state = 'running'"
 
 # @beacon[
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=12-step state DDL: programs 22, sessions 56 including step-10 app_act, step-11 stop_note and step-12 park columns (parked_reason idle/everyday, parked_generation CHECKed per engine, parked_at, idle_at), messages 36 and cutover 2+1; 116 managed facts; step 12 drops and recreates six partial indexes on the logical-open predicate (daily-counted open arm active), keeps both overlap indexes, zero SQL defaults or backfill.,
+#   comment=State DDL retains carrier steps 1-13. Lifecycle steps 14-16 add live_state, monotonic last_activity_at and stop_act_generation, widen messages returned_why and rang_on through the existing RebuildTable owner, backfill stored facts, clear six retired columns and replace the partial indexes. One Store.schema call commits every pending step and floors 16/16 atomically.,
 # ]
-STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
+STATE_SCHEMA: tuple[tuple[str, ...] | RebuildTable, ...] = (
     (
         """CREATE TABLE IF NOT EXISTS programs (
             id TEXT PRIMARY KEY NOT NULL,
@@ -284,6 +289,132 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
         "OR (engine IN ('claude', 'antigravity') "
         "AND (drained_generation IS NULL OR generation IS NULL OR drained_generation < generation)))",
     ),
+    # Step 13 (carrier [ap:AZQ9CC] rev 3): one additional kind, no other table or index change.
+    RebuildTable(
+        table="messages",
+        create_sql="""CREATE TABLE messages (
+            id INTEGER PRIMARY KEY,
+            key TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('steer', 'ask', 'answer', 'ring', 'notice', 'carry', 'away')),
+            sender TEXT,
+            "to" TEXT NOT NULL,
+            body TEXT,
+            record TEXT,
+            reply_to INTEGER,
+            supersedes INTEGER,
+            carry_of INTEGER,
+            wake TEXT NOT NULL CHECK (
+                wake = 'now'
+                OR (substr(wake, 1, 3) = 'at:' AND length(trim(substr(wake, 4))) > 0)
+                OR (substr(wake, 1, 8) = 'covered:' AND length(trim(substr(wake, 9))) > 0)
+                OR (substr(wake, 1, 5) = 'gone:' AND length(trim(substr(wake, 6))) > 0)
+            ),
+            delivery TEXT NOT NULL CHECK (delivery IN ('steer', 'queue')),
+            created_at REAL NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('waiting', 'passing', 'passed', 'not known', 'returned')),
+            passed_to TEXT,
+            native_id TEXT,
+            generation INTEGER,
+            claim_pid INTEGER,
+            claim_start INTEGER,
+            claim_boot TEXT,
+            claims INTEGER NOT NULL,
+            rang_on TEXT CHECK (
+                rang_on IS NULL OR rang_on IN (
+                    'gone', 'closed', 'returned', 'time',
+                    'covered:done', 'covered:partial', 'covered:failed',
+                    'covered:halted', 'covered:waiting', 'covered:handoff'
+                )
+            ),
+            marked_at REAL,
+            passed_at REAL,
+            passed_seq INTEGER,
+            replied_at REAL,
+            reply_error TEXT,
+            refused_at REAL,
+            refused_why TEXT,
+            returned_why TEXT CHECK (
+                returned_why IS NULL
+                OR returned_why IN ('sealed', 'session_closed', 'superseded', 'dropped', 'covered', 'retired')
+            ),
+            body_dropped_at REAL,
+            door TEXT CHECK (door IS NULL OR substr(door, 1, 18) = 'cloudflare_access:' OR substr(door, 1, 7) = 'paired:' OR door = 'loopback'),
+            original_text TEXT,
+            reply_segments_json TEXT,
+            author_kind TEXT CHECK (author_kind IS NULL OR author_kind IN ('dan_app', 'app_notice', 'agent', 'job', 'author_not_recorded')),
+            ref TEXT
+        )""",
+        index_sql=(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_key ON messages(key)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_passing_passed_to ON messages(passed_to) WHERE state = 'passing'",
+            "CREATE INDEX IF NOT EXISTS idx_messages_supersedes ON messages(supersedes)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_state ON messages(state)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_carry_of ON messages(carry_of)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_passed_to_state ON messages(passed_to, state)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_owes_work ON messages(passed_to, passed_seq) WHERE state = 'passed' AND (sender IS NULL OR sender != 'job:oc-base-warm')",
+            'CREATE INDEX IF NOT EXISTS idx_messages_to_state_id ON messages("to", state, id)',
+            "CREATE INDEX IF NOT EXISTS idx_messages_drop_body ON messages(id) WHERE body IS NOT NULL AND state IN ('passed', 'returned')",
+            'CREATE INDEX IF NOT EXISTS idx_messages_to_wake_id ON messages("to", wake, id) WHERE wake IS NOT NULL',
+            "CREATE INDEX IF NOT EXISTS idx_messages_ref ON messages(ref) WHERE ref IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages(sender, id)",
+        ),
+    ),
+)
+
+# Consecutive steps preserve the locked SQL / rebuild / SQL order. Store.schema
+# owns one transaction for all pending steps, including its foreign-key policy.
+STATE_SCHEMA += (
+    (
+        "ALTER TABLE sessions ADD COLUMN live_state TEXT "
+        "CHECK (live_state IS NULL OR live_state IN ('running', 'stopped'))",
+        "ALTER TABLE sessions ADD COLUMN last_activity_at REAL",
+        "ALTER TABLE sessions ADD COLUMN stop_act_generation INTEGER",
+    ),
+    replace(
+        STATE_SCHEMA[12],
+        create_sql=STATE_SCHEMA[12].create_sql.replace(
+            "'sealed', 'session_closed', 'superseded'",
+            "'sealed', 'session_closed', 'session_deleted', 'superseded'",
+        ).replace("'gone', 'closed', 'returned', 'time'", "'gone', 'closed', 'deleted', 'returned', 'time'"),
+    ),
+    (
+        "UPDATE sessions SET live_state = CASE "
+        "WHEN close_requested_at IS NOT NULL OR parked_reason IS NOT NULL THEN 'stopped' ELSE 'running' END",
+        "UPDATE sessions SET stop_act_generation = CASE WHEN engine IN ('claude', 'antigravity') THEN "
+        "CASE WHEN parked_reason IS NOT NULL THEN parked_generation "
+        "WHEN close_requested_at IS NOT NULL THEN generation ELSE NULL END ELSE NULL END",
+        "UPDATE sessions SET last_activity_at = NULLIF(MAX("
+        "COALESCE(idle_at, -1), COALESCE(context_at, -1), COALESCE(stopped_at, -1), "
+        "COALESCE(parked_at, -1), COALESCE(close_requested_at, -1), COALESCE(started_at, -1)), -1)",
+        "UPDATE sessions SET parked_reason = NULL, parked_generation = NULL, parked_at = NULL, "
+        "idle_at = NULL, close_requested_at = NULL, close_requested_by = NULL",
+        "DROP INDEX idx_sessions_open_label",
+        "CREATE UNIQUE INDEX idx_sessions_open_label ON sessions(label) "
+        "WHERE live_state = 'running' AND label IS NOT NULL",
+        "DROP INDEX idx_sessions_open_engine_role",
+        "CREATE INDEX idx_sessions_open_engine_role ON sessions(engine, role) WHERE live_state = 'running'",
+        "DROP INDEX idx_sessions_open_parent_role",
+        "CREATE INDEX idx_sessions_open_parent_role ON sessions(parent, role) WHERE live_state = 'running'",
+        "DROP INDEX sessions_open_login_idx",
+        "CREATE INDEX sessions_open_login_idx ON sessions(login) WHERE live_state = 'running' AND login IS NOT NULL",
+        "DROP INDEX sessions_open_pool_idx",
+        "CREATE INDEX sessions_open_pool_idx ON sessions(engine, pool) "
+        "WHERE live_state = 'running' AND pool IS NOT NULL",
+        "DROP INDEX idx_sessions_open_started_at",
+        "CREATE INDEX idx_sessions_open_started_at ON sessions(started_at) WHERE live_state = 'running'",
+        "DROP INDEX idx_sessions_daily_counted",
+        "CREATE INDEX idx_sessions_daily_counted ON sessions(started_by_job, id) "
+        "WHERE started_by_job = 'job:oc-engine-daily' AND (live_state = 'running' "
+        "OR (engine IN ('claude', 'antigravity') "
+        "AND (drained_generation IS NULL OR generation IS NULL OR drained_generation < generation)))",
+        "DROP INDEX idx_sessions_close_requested_at",
+        "DROP INDEX idx_sessions_program_close_requested",
+        "CREATE INDEX idx_sessions_stopped_activity ON sessions(last_activity_at, id) WHERE live_state = 'stopped'",
+        "CREATE INDEX idx_sessions_stopped_undrained ON sessions(engine, id) "
+        "WHERE live_state = 'stopped' AND engine IN ('claude', 'antigravity') "
+        "AND stop_act_generation IS generation AND (drained_generation IS NULL OR drained_generation < generation)",
+        "CREATE INDEX idx_sessions_program_live_state ON sessions(program, live_state) WHERE program IS NOT NULL",
+    ),
 )
 
 
@@ -291,13 +422,13 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies state schema 12 through the existing Store.schema owner and raises both compatibility floors to 12 in the same transaction, because step 12 narrows partial indexes that floor-9..11 readers would query; recorded floors remain monotonic and old rows receive no guessed backfill.,
+#   comment=Apply the carrier and lifecycle steps in one Store.schema transaction with both floors equal to the final step count, 16. The messages rebuild keeps the carrier's away kind, columns, indexes, ids and inbound foreign keys; lifecycle backfill and retired-column clearing are atomic with it.,
 # ]
 def ensure(store: Store) -> int:
-    """Install state schema 12 with compatibility floors 12 (narrowed indexes); never lower a recorded floor."""
+    """Install the lifecycle schema and floors 16/16 in one Store-owned transaction."""
     return store.schema(
         SCHEMA_NAME,
         STATE_SCHEMA,
-        min_writer_version=12,
-        min_reader_version=12,
+        min_writer_version=len(STATE_SCHEMA),
+        min_reader_version=len(STATE_SCHEMA),
     )

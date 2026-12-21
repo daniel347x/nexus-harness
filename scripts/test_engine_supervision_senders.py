@@ -91,6 +91,8 @@ def test_bound_filler_context_send_ring_enforcement(
 
     store = Store.memory()
     state_schema.ensure(store)
+    from engine.purge.schema import ensure as ensure_purge
+    ensure_purge(store)
     try:
         with store.write("state") as tx:
             tx.execute(
@@ -179,6 +181,8 @@ def test_sessions_seat_case3_requires_attested_caller_and_passes_caller_to_x2(
 
     store = Store.memory()
     state_schema.ensure(store)
+    from engine.purge.schema import ensure as ensure_purge
+    ensure_purge(store)
     try:
         with store.write("state") as tx:
             tx.execute(

@@ -175,7 +175,7 @@ def _check_held_generation_one_input(
 def _active_session_ids(tx: Any, *, role_in: tuple[str, ...] | None = None, **filters: Any) -> list[str]:
     """Ids of Room.active_sessions rows (held slots) for the cap counts; F1 keeps no second open-row reader."""
     room, reader_tx = _room_for_tx(tx)
-    ans = room.active_sessions(tx=reader_tx, live=False, **filters)
+    ans = room.running_sessions(tx=reader_tx, live=False, **filters)
     if not ans["ok"]:
         raise StateRefused(str(ans["code"]), str(ans["message"]))
     return sorted(str(r["id"]) for r in ans["items"] if role_in is None or r["role"] in role_in)
@@ -215,20 +215,23 @@ def _check_fork_gate(
     pre: Mapping[str, Any],
     config_path: str | Path | None,
 ) -> None:
-    """Enforce §3.7 item 3 self-fork caller re-read, Manager fork limit (12), and fork context limit."""
+    """Keep self-fork admission and caps, reading deletion only through Room.purge."""
     if role not in ("manager_fork", "conductor_fork"):
         return
     if not parent:
         raise StateRefused("caller_not_found", f"{role} requires a parent session id")
     prow = tx.execute(
-        """SELECT id, role, generation, binding_sha256, close_requested_at, context_tokens, context_window
+        """SELECT id, role, generation, binding_sha256, context_tokens, context_window
            FROM sessions WHERE id = ?""",
         (parent,),
     ).fetchone()
     if prow is None:
         raise StateRefused("caller_not_found", f"fork parent session {parent!r} does not exist")
-    if prow["close_requested_at"] is not None:
-        raise StateRefused("caller_closed", f"fork parent session {parent!r} has close requested")
+    purge_ans = Room.over(tx.store).purge(parent, tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
+        raise StateRefused("session_deleted", f"fork parent session {parent!r} is deleted")
     expected_parent_roles = ("manager", "manager_sub") if role == "manager_fork" else ("conductor",)
     if prow["role"] not in expected_parent_roles:
         want_txt = " or ".join(repr(r) for r in expected_parent_roles)
@@ -320,8 +323,8 @@ def _check_claude_gate(
 
     # 1. Claude seat cap over active rows: new starts and resume-from-parked of counted roles (the parked target is
     # not active, so it never counts against itself); an ordinary resume of an unparked row already holds its seat.
-    resume_from_parked = existing is not None and existing["parked_reason"] is not None
-    if (mode == "start" or resume_from_parked) and role in _counted_claude_roles():
+    resume_from_stopped = existing is not None and existing["live_state"] == "stopped"
+    if (mode == "start" or resume_from_stopped) and role in _counted_claude_roles():
         cap = read_config_int("claude_max_seats", config_path=config_path)
         ids = _active_session_ids(tx, engine="claude", role_in=tuple(_counted_claude_roles()))
         if len(ids) >= cap:
@@ -410,7 +413,7 @@ def _record_f1_session_columns(
 #   id=engine-login@build_fillers,
 #   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,opc-data-map,
 #   kind=ast,
-#   comment=Builds F1 bound fillers for seat/fork caps, the shared role/act subscription admission policy, birth-immutable row/context_target/app_act and login facts; resumes read stored identity through Room, X3/X4/X15 preserve held-generation inputs, X4 verifies initialize account/scope, and X13 delegates refusal notices to messages.emit_turn_failure_notice (same-tx committed-close fence, claude-refusal:<sid>:<gen>:<offset>:<target>, wake=None). Seat cap and Manager fork limit count Room.active_sessions (no raw open-row SQL) and apply to start OR resume-from-parked, decided by the stored parked_reason; the parked target never counts against itself.,
+#   comment=F1 preserves subscription admission, immutable birth and login facts, generation inputs and refusal notices. Caps count Room.running_sessions at birth or stopped resume. Parent deletion is read through Room.purge with coverage failures propagated; stopped parents remain eligible callers.,
 # ]
 def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
     """Build F1's bound fillers, including close-fenced X13 refusal notices via `messages.emit_turn_failure_notice`."""
@@ -461,7 +464,7 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
                 )
             elif mode == "resume" and role == "manager_fork":
                 # Resume-from-parked re-checks the fork limit (start OR resume-from-parked, spec [ap:8A9S5O] rev 14).
-                if _stored_session(tx, session)["parked_reason"] is not None:
+                if _stored_session(tx, session)["live_state"] == "stopped":
                     _check_manager_fork_limit(tx, parent=parent, config_path=config_path)
             if engine == "claude":
                 _check_claude_gate(

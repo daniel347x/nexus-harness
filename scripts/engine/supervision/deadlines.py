@@ -178,7 +178,7 @@ def _evaluate_adoption_candidate(
     session_id: str,
     expected_deadline_id: int,
 ) -> dict[str, Any] | None:
-    """Evaluate §2.8's complete current-head root/carry adoption predicate inside `tx` or snapshot."""
+    """Evaluate adoption inside the transaction or snapshot, with deletion read through Room.purge."""
     head = tx.execute(
         "SELECT * FROM session_supervision WHERE session = ?",
         (session_id,),
@@ -205,7 +205,12 @@ def _evaluate_adoption_candidate(
         return None
 
     # Condition 1: open, not automatically primary-exempt, and actually owes work.
-    if state_sessions.row_is_closed(subject):
+    from ..room import Room
+
+    purge_ans = Room.over(tx.store).purge(session_id, tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         return None
     if subject["seat"] == "role:primary":
         return None
@@ -292,7 +297,7 @@ def _evaluate_adoption_candidate(
 #   id=engine.supervision.deadlines@Deadlines,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Single writer for session_supervision deadline pointers, base-gone pointers, and last_checkin_at (F5, [ap:2NMN5L] rev 3): current-head recognition (current_report), worker/helper shared supervisor routing via resolve_supervisor_targets, exact waiting-head preservation, coverage/recipient-close recurrence (after_report_coverage, after_recipient_close), finite handled-root/carry startup adoption with current Mail work taking priority, clockless base-gone rings, and checkin() as sole last_checkin_at writer with fail-closed check_in_seconds.,
+#   comment=Single F5 owner of deadline and base-gone pointers and check-in time. Preserve recognition, coverage recurrence, routing and finite startup adoption. Read deletion through Room.purge with its coverage refusal; stopped subjects still owe work and stopped recipients take mail. No recipient-close recurrence remains.,
 # ]
 class Deadlines:
     """Single-owner writer of `session_supervision` deadline & base-gone rings (`supervision` + `state`)."""
@@ -498,7 +503,12 @@ class Deadlines:
                 continue
             seen_subjects.add(subject_id)
 
-            if state_sessions.row_is_closed(subject):
+            from ..room import Room
+
+            purge_ans = Room.over(tx.store).purge(subject_id, tx=tx)
+            if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+                raise StateRefused(purge_ans["code"], purge_ans["message"])
+            if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
                 continue
             if subject["seat"] == "role:primary":
                 continue
@@ -516,112 +526,6 @@ class Deadlines:
                 subject_id,
                 next_until,
                 f"report M-{raw['id']} covered by {recipient}",
-                ctx=ctx,
-                sender="engine",
-                now=ts,
-            )
-            issued.append(res)
-        return issued
-
-    @staticmethod
-    def after_recipient_close(
-        tx: Any,
-        *,
-        recipient: str,
-        ctx: BoundFillerContext,
-        now: float,
-    ) -> list[dict[str, Any]]:
-        """Preserve current F5 reports stranded by closing `recipient` at their original due time."""
-        if not isinstance(recipient, str) or not recipient.strip():
-            raise StateRefused("invalid_argument", f"recipient must be a non-empty string, got {recipient!r}")
-        ts = _validate_finite(now, "now")
-
-        rec_row = tx.execute(
-            "SELECT id, covered_seq, seat, holds_seat FROM sessions WHERE id = ?",
-            (recipient,),
-        ).fetchone()
-        if rec_row is None:
-            return []
-        covered_seq = int(rec_row["covered_seq"])
-
-        # Bounded discovery strictly from closing recipient's direct waiting & uncovered passed relations.
-        waiting_direct = tx.execute(
-            'SELECT * FROM messages WHERE "to" = ? AND state = \'waiting\' ORDER BY id ASC',
-            (recipient,),
-        ).fetchall()
-        uncovered_passed = tx.execute(
-            """SELECT * FROM messages
-               WHERE passed_to = ?
-                 AND state = 'passed'
-                 AND (sender IS NULL OR sender != 'job:oc-base-warm')
-                 AND passed_seq > ?
-               ORDER BY passed_seq ASC, id ASC""",
-            (recipient, covered_seq),
-        ).fetchall()
-
-        issued: list[dict[str, Any]] = []
-        seen_subjects: set[str] = set()
-        for raw in (*waiting_direct, *uncovered_passed):
-            report = Deadlines.current_report(tx, raw)
-            if report is None:
-                continue
-            root = report["root"]
-            root_id = int(root["id"])
-            subject = report["subject"]
-            subject_id = str(subject["id"])
-            if subject_id in seen_subjects:
-                continue
-
-            if state_sessions.row_is_closed(subject):
-                continue
-            if subject["seat"] == "role:primary":
-                continue
-            if not state_sessions.owes_work(tx, subject_id):
-                continue
-
-            # Never clobber an in-flight passing/not-known carry or a passed uncovered carry already at another current holder.
-            canonical_to, is_seat = _is_seat_recipient(root["to"])
-            carries = tx.execute(
-                "SELECT id, state, passed_to, passed_seq FROM messages WHERE carry_of = ? ORDER BY id ASC",
-                (root_id,),
-            ).fetchall()
-            blocked_by_active_member = False
-            for member in (root, *carries):
-                if int(member["id"]) == int(raw["id"]):
-                    continue
-                if member["state"] in ("passing", "not known"):
-                    blocked_by_active_member = True
-                    break
-                if (
-                    is_seat
-                    and member["state"] == "passed"
-                    and isinstance(member["passed_to"], str)
-                    and member["passed_to"] != recipient
-                    and member["passed_seq"] is not None
-                    and state_sessions.holds(tx, member["passed_to"], canonical_to)
-                ):
-                    other_row = tx.execute(
-                        "SELECT covered_seq FROM sessions WHERE id = ?",
-                        (member["passed_to"],),
-                    ).fetchone()
-                    if other_row is not None and int(other_row["covered_seq"]) < int(member["passed_seq"]):
-                        blocked_by_active_member = True
-                        break
-            if blocked_by_active_member:
-                continue
-
-            # Recheck current head in-tx before issuing.
-            fresh = Deadlines.current_report(tx, raw)
-            if fresh is None or int(fresh["head"]["deadline_id"]) != root_id:
-                continue
-
-            seen_subjects.add(subject_id)
-            orig_until = _parse_original_deadline_until(root)
-            res = Deadlines.issue(
-                tx,
-                subject_id,
-                orig_until,
-                f"recipient {recipient} closed",
                 ctx=ctx,
                 sender="engine",
                 now=ts,

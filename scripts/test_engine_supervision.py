@@ -110,7 +110,7 @@ def _seed_session(
             started_at, started_by_job, close_requested_at, close_requested_by,
             engine_session_id, program_kind, transcript_path, run_dir, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source,
-            cwd, effort
+            cwd, effort, live_state
         ) VALUES (
             ?, ?, ?, NULL, NULL, ?,
             ?, ?, NULL, NULL,
@@ -121,7 +121,7 @@ def _seed_session(
             ?, ?, ?, NULL,
             NULL, ?, NULL, NULL, NULL,
             ?, ?, NULL, '[]', NULL,
-            ?, ?
+            ?, ?, 'running'
         )""",
         (
             sid,
@@ -862,7 +862,7 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
     exts = identity.load_extension_fillers()
     assert "F5" in exts.pieces
     assert set(exts.context_for("F5").key_prefixes) == {"deadline:", "base-gone:"}
-    for iface in ("X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20"):
+    for iface in ("X1", "X2", "X3", "X5", "X7", "X13", "X19", "X20", "X22"):
         assert exts.get_hook("F5", iface) is not None
         assert exts.store_modules_for("F5", iface) == frozenset({"supervision"})
 
@@ -1067,11 +1067,11 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
 
         # X6 close returns BOTH waiting deadline: and base-gone: rings as session_closed.
         with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session="cc-base", by="ses-oc-mgr", env={}, now=1070.0)
+            state_sessions.mark_stopped(tx, session="cc-base", cause="act", by="ses-oc-mgr", env={}, now=1070.0)
         d_closed = store.read("SELECT state, returned_why FROM messages WHERE id = ?", (base_resumed["deadline_id"],))[0]
         g_closed = store.read("SELECT state, returned_why FROM messages WHERE id = ?", (bg2["id"],))[0]
-        assert (d_closed["state"], d_closed["returned_why"]) == ("returned", "session_closed")
-        assert (g_closed["state"], g_closed["returned_why"]) == ("returned", "session_closed")
+        assert (d_closed["state"], d_closed["returned_why"]) == ("waiting", None)  # Locked §5.5 keeps O22.
+        assert (g_closed["state"], g_closed["returned_why"]) == ("returned", "retired")
 
         # X2 seating: role:primary is exempt and cancels any prior waiting birth deadline with why='retired';
         # non-primary seats issue when none live and retire any previous holder's waiting deadline.
@@ -1207,9 +1207,9 @@ def test_x19_seat_cutoff_cohort_a_with_real_f5_filler(
 ) -> None:
     # Production config/field_ownership.toml declares both F5 filler and M3's job:oc-seat-cutoff actor.
     actors = identity.load_non_session_actors()
-    assert actors["oc-seat-cutoff.service"]["id"] == "job:oc-seat-cutoff"
-    assert actors["oc-seat-cutoff.service"]["acts"] == ["own_failure", "notice", "seat_cutoff_close"]
-    monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-seat-cutoff"))
+    assert actors["oc-lifecycle.service"]["id"] == "job:oc-lifecycle"
+    assert "seat_cutoff_replace" in actors["oc-lifecycle.service"]["acts"]
+    monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-lifecycle"))
 
     store = _open_store(tmp_path)
     try:
@@ -1248,13 +1248,7 @@ def test_x19_seat_cutoff_cohort_a_with_real_f5_filler(
 
         with pytest.raises(StateRefused) as err:
             with store.write(close_write_modules()) as tx:
-                state_sessions.request_close(
-                    tx,
-                    session="ses-inbox",
-                    attested_actor=True,
-                    seat_cutoff=True,
-                    now=5000.0,
-                )
+                state_sessions.seat_cutoff_due(tx, "ses-inbox", 5000.0)
         assert err.value.code == "cutoff_not_elapsed"
 
         # Incoming X3 claim at t=8050 must NOT update last_checkin_at (still 4500.0).
@@ -1283,17 +1277,11 @@ def test_x19_seat_cutoff_cohort_a_with_real_f5_filler(
 
         # At t=8200 (> 4500 + 3600), Cohort A admits close and X6 returns waiting deadline as session_closed.
         with store.write(close_write_modules()) as tx:
-            res = state_sessions.request_close(
-                tx,
-                session="ses-inbox",
-                attested_actor=True,
-                seat_cutoff=True,
-                now=8200.0,
-            )
-        assert res["changed"] is True
+            res = state_sessions.seat_cutoff_due(tx, "ses-inbox", 8200.0)
+        assert res is True
         dl = Room(store).deadline("ses-inbox")["data"]
-        assert dl["message"]["state"] == "returned"
-        assert dl["message"]["returned_why"] == "session_closed"
+        assert dl["message"]["state"] == "waiting"
+        assert dl["message"]["returned_why"] is None
     finally:
         store.close()
 

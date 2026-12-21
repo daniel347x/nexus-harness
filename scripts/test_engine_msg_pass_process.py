@@ -1561,7 +1561,9 @@ def test_single_wake_evaluator_identity_and_no_duplicate_covered_logic() -> None
     assert not hasattr(msg_worker, "_gone_reason")
     worker_src = inspect.getsource(msg_worker)
     assert "def evaluate_wake" not in worker_src
-    assert '"covered:"' not in worker_src and "'covered:'" not in worker_src
+    # Formatting and claim-time stop-note capture read covered: metadata, but never decide its wake.
+    claim_src = inspect.getsource(msg_worker.check_claim_predicates)
+    assert '"covered:"' not in claim_src and "'covered:'" not in claim_src
     wake_is_due_src = inspect.getsource(state_messages._wake_is_due)
     assert '"covered:"' not in wake_is_due_src and "'covered:'" not in wake_is_due_src
 
