@@ -885,9 +885,14 @@ gate is not a guarantee of another successful start. The selected row is carried
 attempt, including its actual agent, model, effort, pool, pool reading, ladder and rung. A selection rung
 is not an attempt counter.
 
-`run_stage_seat` observes `Room.session` through `Room.open_state_watch`. A nonblank recorded `stop_kind`
-supplies done or attention first. Otherwise Claude or Neon process disappearance supplies gone;
-OpenCode `live_state = stopped` supplies the distinct stopped end category.
+`run_stage_seat` observes `Room.session(S, live=False)` through `Room.open_state_watch`. A nonblank recorded
+`stop_kind` other than `"waiting"` supplies `done` (for `"done"`) or `attention` (`partial`, `failed`, `halted`,
+`handoff`) first; `stop_kind = "waiting"` is an intermediate pause and never terminates the wait. Next,
+`purge_state = "purged"` supplies `gone` (`deleted`). When `ended_by_act` is true, Part C administrative close
+(`explicit_closed = 1`) supplies `stopped` (`closed`), while a non-explicit act stop (`explicit_closed IS NULL`,
+such as Rule C idle eviction) holds so Mail / `job:oc-session-recover` can wake the seat when its correlated
+answer lands. When `ended_by_act` is false, Claude or Neon I-9 process disappearance supplies `gone`
+(`process_gone`) and OpenCode `live_state = stopped` supplies `stopped` (`stopped`).
 No terminal fact means waiting for a Room state change, with no unknown-state deadline or prose-error classifier.
 After an end, the role checks only its recorded attempt-scoped deliverable: nonblank
 `answer.md` or parseable finder match/none lines. Usable output is retained with its recorded end category.
