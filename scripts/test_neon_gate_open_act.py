@@ -1,7 +1,8 @@
 """SMQ1AB rev 3: the real gate writer, Room reader, HTTP adapter and desktop press.
 
 Only external observations are inert: calling-unit attestation, subscription status,
-and the native process verdict. SQLite writes and the logical-open query are real.
+and the native process verdict. SQLite writes and the running-session query are real.
+Lifecycle fixtures and readers follow [ap:40QKKD] rev 5, §2.2.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ import oc_neon_switch
 import oc_subscriptions as subscriptions
 from engine import identity
 from engine.neon_gate import schema as gate_schema, store as gate
+from engine.purge import schema as purge_schema
 from engine.room import Room
 import engine.room as room_module
 from engine.state import StateRefused, schema as state_schema
@@ -35,6 +37,8 @@ ACTIVE = {"id": "neon:work", "provider": "neon", "enabled": True, "active": True
 def store(tmp_path):
     value = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(value)
+    # [ap:40QKKD] rev 5, §2.2: session projections include the recorded purge state.
+    purge_schema.ensure(value)
     gate_schema.ensure(value)
     with value.write("neon_gate") as tx:
         tx.execute("INSERT INTO neon_gate VALUES (1, 'closed', '2026-12-20T00:00:00Z', 'fixture', 7)")
@@ -119,7 +123,8 @@ def test_app_cannot_close_before_observing_facts(store, facts):
 
 
 def test_failed_authority_reads_neither_fact(store, facts, monkeypatch):
-    monkeypatch.setattr(Room, "open_sessions", lambda *a, **kw: pytest.fail("session fact read before authority"))
+    # [ap:40QKKD] rev 5, §2.2: running_sessions replaces the retired reader.
+    monkeypatch.setattr(Room, "running_sessions", lambda *a, **kw: pytest.fail("session fact read before authority"))
     monkeypatch.setattr(subscriptions, "status", lambda **kw: pytest.fail("login fact read before authority"))
     refuses(store, "dan_door_required", door="loopback")
 
@@ -188,20 +193,21 @@ def test_real_registry_and_native_login_are_fresh_per_press(store, tmp_path, mon
     assert error.details["reason"]
 
 
-def seed_neon(store, *, parked_reason=None, close_requested_at=None):
+def seed_neon(store, *, live_state="running"):
+    # [ap:40QKKD] rev 5, §2.1: fixtures record live_state, not retired park or close facts.
     with store.write("state") as tx:
         tx.execute(
             "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, "
-            "generation, parked_reason, parked_generation, close_requested_at) VALUES "
-            "('agy-fixture', 'antigravity', 'manager', 0, 0, 0, 1, ?, ?, ?)",
-            (parked_reason, 1 if parked_reason is not None else None, close_requested_at),
+            "generation, live_state) VALUES "
+            "('agy-fixture', 'antigravity', 'manager', 0, 0, 0, 1, ?)",
+            (live_state,),
         )
 
 
 @pytest.mark.parametrize("process", ["alive", "not known", "unexpected", None])
-@pytest.mark.parametrize("parked_reason", [None, "idle"])
-def test_open_sessions_process_blocks(store, facts, monkeypatch, process, parked_reason):
-    seed_neon(store, parked_reason=parked_reason)
+# [ap:40QKKD] rev 5, §2.2: only recorded running sessions occupy this inventory.
+def test_running_sessions_process_blocks(store, facts, monkeypatch, process):
+    seed_neon(store)
     monkeypatch.setattr(room_module, "read_process", lambda *a: process)
     error = refuses(store, "neon_session_live")
     assert error.details == {"sessions": [{"id": "agy-fixture", "process": process}]}
@@ -216,21 +222,22 @@ def test_gone_open_session_does_not_block(store, facts, monkeypatch):
     assert len(facts.attestations) == 2
 
 
-@pytest.mark.parametrize("parked_reason, closed", [("everyday", None), (None, 123.0)])
-def test_uses_landed_logical_open_inventory(store, facts, monkeypatch, parked_reason, closed):
-    seed_neon(store, parked_reason=parked_reason, close_requested_at=closed)
+def test_uses_landed_running_inventory(store, facts, monkeypatch):
+    seed_neon(store, live_state="stopped")
     monkeypatch.setattr(room_module, "read_process", lambda *a: "alive")
     assert press(store)["state"] == "open"
 
 
 def test_session_read_failure_is_not_empty(store, facts, monkeypatch):
-    monkeypatch.setattr(Room, "open_sessions", lambda *a, **kw: {
+    # [ap:40QKKD] rev 5, §2.2: running_sessions owns the session fact.
+    monkeypatch.setattr(Room, "running_sessions", lambda *a, **kw: {
         "ok": False, "code": "unknown_coverage", "message": "fixture coverage missing"})
     refuses(store, "unknown_coverage")
 
 
 def test_missing_process_field_is_not_gone(store, facts, monkeypatch):
-    monkeypatch.setattr(Room, "open_sessions", lambda *a, **kw: {
+    # [ap:40QKKD] rev 5, §2.2: running_sessions keeps independent process facts.
+    monkeypatch.setattr(Room, "running_sessions", lambda *a, **kw: {
         "ok": True, "items": [{"id": "agy-missing-process"}]})
     error = refuses(store, "neon_session_live")
     assert error.details == {"sessions": [{"id": "agy-missing-process", "process": None}]}
@@ -238,7 +245,8 @@ def test_missing_process_field_is_not_gone(store, facts, monkeypatch):
 
 def test_session_fact_uses_writer_transaction_after_login(store, facts, monkeypatch):
     real_status = subscriptions.status
-    real_read = Room.open_sessions
+    # [ap:40QKKD] rev 5, §2.2: use the join's sole running inventory.
+    real_read = Room.running_sessions
     seen = []
 
     def status(*, ctx):
@@ -254,7 +262,8 @@ def test_session_fact_uses_writer_transaction_after_login(store, facts, monkeypa
         return real_read(self, engine=engine, tx=tx)
 
     monkeypatch.setattr(subscriptions, "status", status)
-    monkeypatch.setattr(Room, "open_sessions", read)
+    # [ap:40QKKD] rev 5, §2.2: observe the real running reader in the writer transaction.
+    monkeypatch.setattr(Room, "running_sessions", read)
     monkeypatch.setattr(room_module, "read_process", lambda *a: "alive")
     refuses(store, "neon_session_live")
     assert len(seen) == 1
@@ -273,8 +282,8 @@ def test_second_connection_writes_while_status_is_in_progress(store, facts, monk
             other = Store.open(store.path)
             started.wait()
             with other.write("state") as tx:
-                tx.execute("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
-                           "VALUES ('cc-concurrent', 'claude', 'worker', 0, 0, 0)")
+                tx.execute("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, live_state) "
+                           "VALUES ('cc-concurrent', 'claude', 'worker', 0, 0, 0, 'running')")
         except BaseException as error:
             errors.append(error)
         finally:
@@ -358,11 +367,12 @@ def test_app_cas_is_not_retried_and_first_row_uses_zero(store, facts):
 @pytest.mark.parametrize("role", [True, False])
 def test_session_path_stays_independent(store, facts, monkeypatch, role):
     with store.write("state") as tx:
-        tx.execute("INSERT INTO sessions (id, engine, role, seat, holds_seat, covered_seq, close_on_done) "
-                   "VALUES ('ses_primary_fixture', 'opencode', 'manager', ?, ?, 0, 0)",
+        tx.execute("INSERT INTO sessions (id, engine, role, seat, holds_seat, covered_seq, close_on_done, live_state) "
+                   "VALUES ('ses_primary_fixture', 'opencode', 'manager', ?, ?, 0, 0, 'running')",
                    ("role:primary" if role else None, int(role)))
     monkeypatch.setattr(subscriptions, "status", lambda **kw: pytest.fail("session path read subscriptions"))
-    monkeypatch.setattr(Room, "open_sessions", lambda *a, **kw: pytest.fail("session path read open sessions"))
+    # [ap:40QKKD] rev 5, §2.2: session callers must not read the running inventory.
+    monkeypatch.setattr(Room, "running_sessions", lambda *a, **kw: pytest.fail("session path read running sessions"))
     before = recorded(store)
     args = dict(state="open", expected_version=7, env={"OPENCODE_SESSION_ID": "ses_primary_fixture"},
                 door=False)
@@ -495,8 +505,8 @@ def test_http_first_row_uses_zero(app):
 
 def test_http_real_competing_writer_causes_cas_refusal(app, store, facts, monkeypatch):
     with store.write("state") as tx:
-        tx.execute("INSERT INTO sessions (id, engine, role, seat, holds_seat, covered_seq, close_on_done) "
-                   "VALUES ('ses_competing', 'opencode', 'manager', 'role:primary', 1, 0, 0)")
+        tx.execute("INSERT INTO sessions (id, engine, role, seat, holds_seat, covered_seq, close_on_done, live_state) "
+                   "VALUES ('ses_competing', 'opencode', 'manager', 'role:primary', 1, 0, 0, 'running')")
     real_status = subscriptions.status
     other_saved = []
 
