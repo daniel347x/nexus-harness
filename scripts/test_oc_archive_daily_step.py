@@ -1107,7 +1107,8 @@ def test_daily_cut_uses_room_archive_target_records_created_dock_and_reuses_afte
         ))
         row_unc = next(r for r in res_uncertain["cuts"] if r["program"] == "[ap:OPEN17]")
         assert row_unc["outcome"] == "held"
-        assert row_unc["held_roots"][0]["reason"] == "container_create_uncertain"
+        assert row_unc["held_roots"][0]["reason"] == "cut_stopped"
+        assert "container_create_uncertain" in row_unc["held_roots"][0]["detail"]
         assert not any(verb == "move" for _, verb, _ in wf_uncertain.calls)
         assert room.archive_target("[ap:OPEN17]")["code"] == "not_found"
 

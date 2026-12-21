@@ -127,11 +127,14 @@ _AP_RE = re.compile(r"^(?:\[ap:([A-Za-z0-9]{3,})\]|ap:([A-Za-z0-9]{3,})|([A-Za-z
 
 
 class CutRefused(RuntimeError):
-    """Fail-closed refusal of a cut, move-root, export, or receipt act."""
+    """Refusal of a cut, move-root, export, or receipt act, with optional per-handle refusals."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self, code: str, message: str, *, refusals: list[dict[str, str]] | None = None,
+    ) -> None:
         self.code = code
         self.message = message
+        self.refusals = refusals
         super().__init__(f"{code}: {message}")
 
 
@@ -740,7 +743,7 @@ async def _resolve_live_ancestry(wf: Any, handle: str, *, label_name: str) -> tu
 #   id=oc-archive-cut@apply_cut,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Explicit caller-named cut (dry run default): attests caller (program seat or role:primary) via aligned I-3, checks Room.program and cuts.jsonl integrity before any effect, runs non-deduplicated cache.refresh, validates all handles for non-overlap, ancestry, already_in_target retry skip, and NEXUS freeze.status/verify BEFORE dock.create or any node.move, refuses container_create_uncertain on lost dock.create reply with zero moves, and appends one fsynced cuts.jsonl receipt.,
+#   comment=Explicit caller-named cut (dry run default): attests caller (program seat or role:primary) via aligned I-3, checks Room.program and cuts.jsonl integrity before any effect, runs non-deduplicated cache.refresh, validates all handles for non-overlap, ancestry, already_in_target retry skip, and NEXUS freeze.status/verify BEFORE dock.create or any node.move; pre-move freeze refusals name every refused handle and any such refusal moves nothing; refuses container_create_uncertain on lost dock.create reply with zero moves and appends one fsynced cuts.jsonl receipt.,
 # ]
 async def apply_cut(
     wf: Any,
@@ -759,7 +762,7 @@ async def apply_cut(
     actor: str | None = None,
     on_target_created: Callable[[str, str | None], None] | None = None,
 ) -> dict[str, Any]:
-    """Validate and optionally execute an explicit caller-named frozen-page cut."""
+    """Validate every queued frozen page before effects; collect refusals or move sequentially."""
     prog_handle, _ = _canonical_program(program)
     if not pages:
         raise CutRefused("invalid_argument", "at least one page handle is required (--pages / --handles)")
@@ -846,46 +849,53 @@ async def apply_cut(
             )
 
     # Validate NEXUS freeze.status + freeze.verify for every queued handle BEFORE dock.create / move.
+    refusals: list[dict[str, str]] = []
     for item in queued:
         uid = item["uuid"]
         try:
-            st = await oc_freeze.status(wf, uid)
-        except oc_freeze.FreezeUnavailable as error:
-            raise CutRefused("freeze_unavailable", str(error)) from None
-        if st.get("success") is not True:
-            raise CutRefused("freeze_status_failed", f"node.freeze.status({uid}) failed: {st.get('error')}")
-        reg = st.get("register")
-        if reg is not None and (not isinstance(reg, dict) or reg.get("readable") is False):
-            raise CutRefused("freeze_register_unreadable", f"freeze register unreadable for {uid}")
-        if st.get("enclosing_frozen_roots"):
-            raise CutRefused(
-                "enclosed_by_frozen_root",
-                f"handle {item['handle']} ({uid}) lies inside an enclosing frozen root",
-            )
-        if st.get("pins"):
-            raise CutRefused(
-                "pinned_target",
-                f"handle {item['handle']} ({uid}) has active pins in freeze register",
-            )
-        if st.get("registered_without_mark"):
-            raise CutRefused(
-                "freeze_register_mismatch",
-                f"handle {item['handle']} ({uid}) has registered_without_mark anomalies",
-            )
-        frozen_roots = {
-            str(r.get("root") or r.get("handle"))
-            for r in (st.get("frozen_roots") or ())
-            if isinstance(r, dict) and (r.get("root") or r.get("handle"))
-        }
-        if uid not in frozen_roots:
-            raise CutRefused(
-                "unfrozen_cut_handle",
-                f"handle {item['handle']} ({uid}) is not a registered frozen root",
-            )
-        try:
-            await oc_freeze.check_frozen(wf, [uid])
-        except oc_freeze.ArchiveRefused as error:
-            raise CutRefused("contested_or_unverified_cut_handle", str(error)) from None
+            try:
+                st = await oc_freeze.status(wf, uid)
+            except oc_freeze.FreezeUnavailable as error:
+                raise CutRefused("freeze_unavailable", str(error)) from None
+            if st.get("success") is not True:
+                raise CutRefused("freeze_status_failed", f"node.freeze.status({uid}) failed: {st.get('error')}")
+            reg = st.get("register")
+            if reg is not None and (not isinstance(reg, dict) or reg.get("readable") is False):
+                raise CutRefused("freeze_register_unreadable", f"freeze register unreadable for {uid}")
+            if st.get("enclosing_frozen_roots"):
+                raise CutRefused(
+                    "enclosed_by_frozen_root",
+                    f"handle {item['handle']} ({uid}) lies inside an enclosing frozen root",
+                )
+            if st.get("pins"):
+                raise CutRefused(
+                    "pinned_target",
+                    f"handle {item['handle']} ({uid}) has active pins in freeze register",
+                )
+            if st.get("registered_without_mark"):
+                raise CutRefused(
+                    "freeze_register_mismatch",
+                    f"handle {item['handle']} ({uid}) has registered_without_mark anomalies",
+                )
+            frozen_roots = {
+                str(r.get("root") or r.get("handle"))
+                for r in (st.get("frozen_roots") or ())
+                if isinstance(r, dict) and (r.get("root") or r.get("handle"))
+            }
+            if uid not in frozen_roots:
+                raise CutRefused(
+                    "unfrozen_cut_handle",
+                    f"handle {item['handle']} ({uid}) is not a registered frozen root",
+                )
+            try:
+                await oc_freeze.check_frozen(wf, [uid])
+            except oc_freeze.ArchiveRefused as error:
+                raise CutRefused("contested_or_unverified_cut_handle", str(error)) from None
+        except CutRefused as error:
+            refusals.append({"uuid": uid, "code": error.code, "message": error.message})
+    if refusals:
+        first = refusals[0]
+        raise CutRefused(first["code"], first["message"], refusals=refusals)
 
     prog_title = str(prog_row.get("title") or prog_handle)
     target_name = name.strip() if isinstance(name, str) and name.strip() else f"{prog_title} · earlier record"
