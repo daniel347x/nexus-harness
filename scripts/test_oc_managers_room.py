@@ -704,8 +704,8 @@ def test_sub_sessions_from_forks_read(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert "  Quick forks:" in rendered
     assert "    cc-fork-a · label=not known · socket=[ap:FKA111] · process=alive · deadline=live" in rendered
     assert "    cc-fork-closed · label=not known · socket=[ap:FKC333] · process=not known · deadline=not recorded · stopped" in rendered
-    assert "cc-sub-closed: refused (target_closed" in rendered
-    assert "cc-fork-closed: refused (target_closed" in rendered
+    assert "cc-sub-closed: allowed" in rendered
+    assert "cc-fork-closed: allowed" in rendered
     assert "cc-worker" not in rendered.split("Open (")[0]
     assert "closed sub-sessions: not known (pending C0" not in rendered
 

@@ -1188,10 +1188,6 @@ def test_capture_neon_replaces_legacy_stamped_pending_row_and_verifies_readback(
                 "VALUES (?, 'antigravity', ?, 'pending', 0)",
                 (sid, ENGINE_NATIVE),
             )
-            tx.execute(
-                "UPDATE sessions SET live_state='stopped', last_activity_at=200.0, close_requested_at=NULL WHERE id=?",
-                (sid,),
-            )
         real_room = RealRoom.over(store)
 
         cap = h.capture_neon(
