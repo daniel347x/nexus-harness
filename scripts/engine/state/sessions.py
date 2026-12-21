@@ -1444,6 +1444,16 @@ def complete_opencode_model_switch(
     return {"updated": cur.rowcount == 1}
 
 
+def _stop_source_commit() -> str | None:
+    """Read this loaded source identity, with no diagnostic caller override."""
+    import published_source
+    try:
+        source = published_source.identity_from_file(__file__)
+    except published_source.SourceError:
+        return None
+    return source["commit"] if source is not None else None
+
+
 # @beacon[
 #   id=engine.state.sessions@_record_stop,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-data-map,
@@ -1477,11 +1487,6 @@ def _record_stop(
             touch_activity(tx, session, now)
     finish_mode = "after_turn" if intent_kind == "core_act" and actor == session else "immediate"
     stop_id = str(uuid.uuid4())
-    import published_source
-    try:
-        source = published_source.identity_from_file(__file__)
-    except published_source.SourceError:
-        source = None
     tx.execute(
         """INSERT INTO session_stop_receipts
            (stop_id, session_id, engine, generation, target_witness_json, intent_kind,
@@ -1490,7 +1495,7 @@ def _record_stop(
         (
             stop_id, session, engine, generation,
             json.dumps(dict(target_witness), sort_keys=True) if target_witness is not None else None,
-            intent_kind, actor, entry_point, door, now, source["commit"] if source is not None else None,
+            intent_kind, actor, entry_point, door, now, _stop_source_commit(),
             json.dumps(dict(requester), sort_keys=True) if requester is not None else None, finish_mode,
         ),
     )
@@ -1565,13 +1570,19 @@ def record_stop_actuation(
     if event is not None:
         observed = dict(event)
         observed.setdefault("at", ts)
-        observed["actuator"] = {"pid": os.getpid(), "witness": process.capture_witness(os.getpid())}
+        observed["actuator"] = {
+            "pid": os.getpid(), "witness": process.capture_witness(os.getpid()),
+            "source_commit": _stop_source_commit(),
+        }
         acts.append(observed)
     if result is not None:
         final = result
         acts.append({
             "kind": "result", "state": "observed", "at": ts, "result": result,
-            "actuator": {"pid": os.getpid(), "witness": process.capture_witness(os.getpid())},
+            "actuator": {
+                "pid": os.getpid(), "witness": process.capture_witness(os.getpid()),
+                "source_commit": _stop_source_commit(),
+            },
         })
     tx.execute(
         """UPDATE session_stop_receipts
