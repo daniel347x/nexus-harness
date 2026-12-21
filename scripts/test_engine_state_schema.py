@@ -68,7 +68,7 @@ def test_app_act_migration_keeps_old_rows_null():
         store.schema("state", STATE_SCHEMA[:9], min_writer_version=9, min_reader_version=9)
         with store.write("state") as tx:
             _insert_session(tx, "old-writer", role="worker")
-        assert ensure(store) == 16
+        assert ensure(store) == 17
         row = store.read("SELECT app_act, stop_note FROM sessions WHERE id = 'old-writer'")[0]
         assert row["app_act"] is None
         assert row["stop_note"] is None
@@ -81,7 +81,7 @@ def test_stop_note_migration_from_step_10_preserves_app_act_and_keeps_old_rows_n
         with store.write("state") as tx:
             _insert_session(tx, "prior-act", role="worker", app_act="note_writer")
             _insert_session(tx, "prior-plain", role="worker")
-        assert ensure(store) == 16
+        assert ensure(store) == 17
         rows = store.read("SELECT id, app_act, stop_note FROM sessions ORDER BY id")
         assert [(r["id"], r["app_act"], r["stop_note"]) for r in rows] == [
             ("prior-act", "note_writer", None),
@@ -119,9 +119,9 @@ def test_three_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 16
-        assert ensure(store) == 16
-        assert ensure(store) == 16  # idempotent
+        assert len(STATE_SCHEMA) == 17
+        assert ensure(store) == 17
+        assert ensure(store) == 17  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -133,7 +133,7 @@ def test_three_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 16, 16, 16)
+        ) == ("state", 17, 17, 17)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -164,7 +164,7 @@ def test_three_tables_and_their_indexes():
                 "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read",
                 "cwd", "effort", "app_act", "stop_note",
                 "parked_reason", "parked_generation", "parked_at", "idle_at",
-                "live_state", "last_activity_at", "stop_act_generation",
+                "live_state", "last_activity_at", "stop_act_generation", "explicit_closed",
             ],
             "messages": [
                 "id", "key", "kind", "sender", "to", "body", "record", "reply_to",
@@ -179,7 +179,7 @@ def test_three_tables_and_their_indexes():
             "cutover": ["id", "boot_id", "recorded_at"],
         }
         assert (len(expected_columns["programs"]), len(expected_columns["sessions"]),
-                 len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 59, 36, 3)
+                 len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 60, 36, 3)
 
         for table, want_cols in expected_columns.items():
             info = store.read(f"PRAGMA table_info({table})")
@@ -536,7 +536,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=17, min_writer_version=17, min_reader_version=17 WHERE name='state'"
+            "UPDATE engine_schema SET version=18, min_writer_version=18, min_reader_version=18 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -544,7 +544,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 17 and open_exc.value.code_version == 16
+        assert open_exc.value.disk_floor == 18 and open_exc.value.code_version == 17
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)
@@ -881,7 +881,7 @@ def test_field_rows_name_each_column_once():
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
     fields = [row for row in fields if row["block"].startswith("engine.state.")]
-    assert len(fields) == 119
+    assert len(fields) == 120
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen: list[tuple[str, str]] = []
@@ -900,7 +900,7 @@ def test_field_rows_name_each_column_once():
         by_table[row["table"]] = by_table.get(row["table"], 0) + 1
         by_pair[pair] = row
 
-    assert by_table == {"programs": 22, "sessions": 59, "messages": 36, "cutover": 2}
+    assert by_table == {"programs": 22, "sessions": 60, "messages": 36, "cutover": 2}
     assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
     seen_set = set(seen)
     assert ("cutover", "id") not in seen_set

@@ -11,7 +11,7 @@ Every persistent store in the Engine Room has **one** owner, **one** read contra
 ```mermaid
 flowchart LR
     subgraph STATE["Managed State & Host Restart Stores"]
-        EDB[("engine.sqlite3<br/>20 write modules · 23 kept schemas (declared versions: state v16 · warm v2 · relay v2 · boom v4)<br/>shared <store>.maintenance.lock flock (C0/U8-P9)<br/>sole reader: Room (I-4)")]
+        EDB[("engine.sqlite3<br/>20 write modules · 23 kept schemas (declared versions: state v17 · warm v2 · relay v2 · boom v4)<br/>shared <store>.maintenance.lock flock (C0/U8-P9)<br/>sole reader: Room (I-4)")]
         RET["job:oc-engine-retention (oc_engine_retention.py · daily)<br/>3 independent single-module steps:<br/>1) state drop_body + incremental_vacuum<br/>2) proxy ProxyStore.prune_older_than<br/>3) refusals prune_refusals (30 d)"]
         HDB[("host.sqlite3 (0o600 · WAL 64 MiB)<br/>sole writer: claude_headless/restart_record.py<br/>2 tables: restart_operations · restart_drained_streams<br/>(ZERO session/message/meta state)")]
     end

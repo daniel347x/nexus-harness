@@ -1749,6 +1749,15 @@ owner_script = "engine.state.sessions.mark_stopped; next_generation; mark_runnin
 moment = "Our stop act records the Claude or Neon generation; only admission clears it. Reconciliation preserves it. OpenCode keeps NULL."
 
 [[fields]]
+block = "engine.state.sessions"
+field = "explicit_closed"
+plane = "managed"
+table = "sessions"
+column = "explicit_closed"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Once at the admitted explicit administrative close through mark_stopped: NULL to 1, idempotent, independent of coverage and native exit. State step 17 is schema-only with zero production readers or writers until landing 2."
+
+[[fields]]
 block = "usage_db_store.ingest_sessions"
 field = "parked_settled_generation"
 plane = "derived"

@@ -125,9 +125,9 @@ def test_p5_migrated_carrier_store_preserves_messages_and_resumes_parked_claude(
         )
         old_foreign_keys = inbound()
         assert len(old_foreign_keys) == 4
-        assert schema.ensure(store) == 16
+        assert schema.ensure(store) == 17
         floors = store.read("SELECT min_reader_version, min_writer_version FROM engine_schema WHERE name = 'state'")[0]
-        assert tuple(floors) == (16, 16)
+        assert tuple(floors) == (17, 17)
         assert [tuple(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == old_messages
         assert [tuple(row) for row in store.read(
             "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages' ORDER BY name"
