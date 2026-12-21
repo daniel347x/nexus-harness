@@ -2898,7 +2898,7 @@ def dispatch_two_tx(
                     ring_row, _rc = state_messages.send_message(
                         tx,
                         kind="ring",
-                        body=f"session {sid} finished M-{m1_id}",
+                        body=f"session {sid} wake on M-{m1_id}",
                         key=eff_ring_key,
                         to=eff_ring_to,
                         delivery="steer",
@@ -3820,7 +3820,7 @@ def _run_opencode_self_fork(
         ring_row, _c2 = state_messages.send_message(
             tx,
             kind="ring",
-            body=f"self-fork {new_id} finished M-{m1_id}",
+            body=f"self-fork {new_id} wake on M-{m1_id}",
             key=f"ring:{eff_ring_to}:{m1_id}",
             to=eff_ring_to,
             delivery="steer",

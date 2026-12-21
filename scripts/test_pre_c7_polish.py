@@ -471,7 +471,7 @@ def test_gap1_manager_fork_auto_wake_targets_role_primary_across_all_engines_and
         eng, payload = delivered[0]
         assert eng == "antigravity"
         assert payload["execution_id"] == prim_2
-        assert f"session {res_cc['session']} finished M-{res_cc['message_id']}" in payload["text"]
+        assert f"session {res_cc['session']} wake on M-{res_cc['message_id']}" in payload["text"]
         assert "(rang_on: covered:done)" in payload["text"]
         assert "receipt_ap: [ap:RCPT01]" in payload["text"]
         assert "human_page_ap: [ap:HUMN01]" in payload["text"]

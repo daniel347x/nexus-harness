@@ -330,16 +330,21 @@ def test_completion_hints_do_not_teach_retired_seat_wait(store: Store, start_sea
     assert "Template only (not runnable)" not in out
     if branch in ("refusal", "dry_run"):
         assert "no input was created" in out
+        assert "Input wake" not in out
         assert "Completion wake" not in out
         assert "oc.sh ring --on" not in out
         assert "content" not in start_seams
     elif branch == "resume":
-        assert f"Completion wake armed for ses_tower111111111: ring M-" in out
+        assert f"Input wake armed for ses_tower111111111: ring M-" in out
         assert f"-> program:{P}" in out
+        assert "single-shot on M-" in out and "covered:waiting" in out
+        assert "multi-round final Result arrives via oc.sh steer --writes" in out
         assert "idempotent: oc.sh ring --on M-" in out
     else:
-        assert f"Completion wake armed for ses_newpass1111111: ring M-15607 -> program:{P}" in out
-        assert "covers M-15606; idempotent: oc.sh ring --on M-15606" in out
+        assert f"Input wake armed for ses_newpass1111111: ring M-15607 -> program:{P}" in out
+        assert "single-shot on M-15606 cover, incl. covered:waiting" in out
+        assert "idempotent: oc.sh ring --on M-15606" in out
+        assert ("multi-round final Result arrives via oc.sh steer --writes" in out) is (branch in ("tower", "veto"))
         assert start_seams["keep_open"] is (branch in ("tower", "veto"))
 
 
@@ -890,7 +895,7 @@ def test_oc_optimizer_start_and_resume_admit_active_desk_run_via_core_owner(stor
 
     assert O.cmd_resume(P, "ses_veto1111111111", mode="veto", note="rev 2", store=store, env=dr_env, now=NOW + 5) == 0
     out_res = capsys.readouterr().out
-    assert "Completion wake armed for ses_veto1111111111:" in out_res
+    assert "Input wake armed for ses_veto1111111111:" in out_res
     assert "-> ses_dr_open1111111" in out_res
 
     # Standing role:desk, finished desk-run, and unseated worker exit 2 (no_authority) before any socket capture.
@@ -952,7 +957,11 @@ def test_oc_optimizer_start_reads_contract_c_receipt_and_prints_armed_ring(store
     rc = O.cmd_start(P, mode="veto", note="draft [ap:SPEC01] rev 1", store=store, env=lead_env, now=NOW)
     out = capsys.readouterr().out
     assert rc == 0
-    assert f"🛎️ Completion wake armed for ses_veto_new111111: ring M-15607 -> program:{P} (covers M-15606; idempotent: oc.sh ring --on M-15606)" in out
+    assert (
+        f"🛎️ Input wake armed for ses_veto_new111111: ring M-15607 -> program:{P} "
+        "(single-shot on M-15606 cover, incl. covered:waiting; multi-round final Result arrives via oc.sh steer --writes; "
+        "idempotent: oc.sh ring --on M-15606)"
+    ) in out
     assert "Template only" not in out
 
     # 2. Deduped start (message_id present, ring_id=None) -> runnable oc.sh ring --on M-15606.
@@ -979,7 +988,10 @@ def test_oc_optimizer_start_reads_contract_c_receipt_and_prints_armed_ring(store
     rc_dup = O.cmd_start(P, mode="tower", note="grill rev 1", store=store, env=lead_env, now=NOW)
     out_dup = capsys.readouterr().out
     assert rc_dup == 0
-    assert "🛎️ Completion wake for ses_tower_dup11111: oc.sh ring --on M-15606" in out_dup
+    assert (
+        "🛎️ Input wake for ses_tower_dup11111: oc.sh ring --on M-15606 "
+        "(single-shot on M-15606 cover, incl. covered:waiting; multi-round final Result arrives via oc.sh steer --writes)"
+    ) in out_dup
     assert "Template only" not in out_dup
 
     # 3. Missing message_id fail-honest fallback points at oc.sh room mail --to <sid> --newest.
@@ -991,12 +1003,12 @@ def test_oc_optimizer_start_reads_contract_c_receipt_and_prints_armed_ring(store
     out_blk = capsys.readouterr().out
     assert "ses_clock111111111" in out_blk
     assert "oc.sh optimizer status" in out_blk and "oc.sh optimizer release" in out_blk
-    assert "Completion wake" not in out_blk and "oc.sh ring --on" not in out_blk and "Template only" not in out_blk
+    assert "Input wake" not in out_blk and "Completion wake" not in out_blk and "oc.sh ring --on" not in out_blk and "Template only" not in out_blk
 
     assert O.cmd_start(P, mode="veto", note="draft [ap:SPEC01] rev 1", dry_run=True, store=store, env=lead_env, now=NOW) == 0
     out_dry = capsys.readouterr().out
     assert "--keep-open" in out_dry
-    assert "Completion wake" not in out_dry and "oc.sh ring --on" not in out_dry and "Template only" not in out_dry
+    assert "Input wake" not in out_dry and "Completion wake" not in out_dry and "oc.sh ring --on" not in out_dry and "Template only" not in out_dry
 
 
 def test_oc_optimizer_tower_veto_round1_done_then_warm_resume_and_atomic_ring(store: Store, monkeypatch, capsys):
