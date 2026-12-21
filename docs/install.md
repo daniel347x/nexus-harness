@@ -243,11 +243,11 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     desktop App answers at `http://127.0.0.1:9911`, and `/m` opens on the phone
     if configured.
 
-11. **WSL · system units and timers (44 declared system units in `config/field_ownership.toml`: 37 timers, 4 continuous services, 3 watchdog daemons, plus `oc-engine-alert.service` = 82 unit files).**
+11. **WSL · system units and timers (`config/field_ownership.toml` declares 45 system rows: 37 timer jobs, 5 continuous services and 3 watchdog daemons).**
     First install the validated `scripts/sudoers/91-wsl-backup` sudoers rule from
     [Backup → Installation](backup.md#installation) for the setup user
     and applicable local paths. There is no mail-worker sudoers rule (`oc.sh
-    engine install` runs zero sudoers preflight). All 44 declared units in
+    engine install` runs zero sudoers preflight). All 45 declared rows in
     `config/field_ownership.toml` are **system** units under
     `/etc/systemd/system/` (zero user timers), and every timer installer validates each timer against
     `config/field_ownership.toml` through `oc_tripwire.check_timer_registry_for_enable`
@@ -265,6 +265,7 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     oc base_warm install
     oc login_watch install
     oc session_recover install
+    oc park install
     bash "$C/scripts/restart_oc_server.sh" --install-restart-unit
     sudo -n systemctl daemon-reload
     sudo -n systemctl enable --now oc-opencode-restart.timer
@@ -297,7 +298,7 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
       `oc-opencode-restart.{service,timer}` (stop-gated OpenCode restarts) without
       calling `systemctl`, so run the `daemon-reload` and `enable --now` lines
       right after it.
-    - `oc engine install` writes all 15 declared Unit 4 system unit files:
+    - `oc engine install` writes all 17 files in `scripts/oc_engine.py::UNITS`:
       `oc-engine.service` (the single-job Mail delivery loop, enabled at boot
       and started via `sudo -n systemctl start oc-engine`, with
       `RestartPreventExitStatus=75`), `oc-engine-alert.service` (the
@@ -306,9 +307,15 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
       (daily act-5 check-over), `oc-seat-cutoff` (standing-seat cutoff),
       `oc-access-heal`, `oc-workflowy-tab`, and `oc-windows-watch`, and the root
       boot pin `oc-cgroup-ns-pin.service` (PID 1's cgroup namespace for unit
-      attestation), enabling and starting the pin and all 6 timers; it reads the
-      pin back and exits 2 if it is unreadable. Check with `oc engine status`;
+      attestation), plus `oc-opencode.service` and `oc-claude-host@.service`.
+      It enables and starts the pin and all 6 timers; it reads the pin back and
+      exits 2 if it is unreadable. The engine is enabled but not started by this
+      installer; neither runtime unit is enabled or started here. The existing
+      OpenCode and host launch owners start those units. Check with `oc engine status`;
       preview daily with `oc engine daily --dry-run`.
+    - `oc park install` writes and enables `oc-park.{service,timer}` through
+      the registry's system manager. Its timer is hourly and non-persistent;
+      the job uses the required `[park].idle_s` from `config/seat_roles.toml`.
     - `oc export run` creates the `nexus-data` repository ([nexus-data](nexus-data.md));
       `oc export timer --install` writes `oc-export.{service,timer}` **off**
       (enabled by `oc export timer --on` on Dan's word).
@@ -329,7 +336,9 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
       `oc-allocator-check-in`, `oc-boom`, `oc-engine-retention`, and `oc-wfsize`
       (with `oc-manager-app.service` in step 10, `oc-payload-proxy.service` in
       step 8, `oc-memory-cap-watch.service` in step 12, and `oc-tripwire.service`
-      in step 13 completing all 44 declared `[[units]]` rows). Render their
+      in step 13 completing all 45 declared `[[units]]` rows). The registry
+      names 82 service/timer files; the separate alert unit and non-enabled
+      Claude host template bring this installation inventory to 84 files. Render their
       templates into `/etc/systemd/system/` and enable their timers:
 
       ```bash

@@ -1,17 +1,17 @@
-# Engine single-job loop, 42-unit registry, supervision notices, retention, and Windows duties
+# Engine single-job loop, declared-unit registry, supervision notices, retention, and Windows duties
 
 **Beacon tags:** `opc-engine-check`, `opc-engine`, `opc-runtime-code`.
 **Related diagrams:** [return loop](opc-return-loop.md) (`opc-return-loop`), [tripwire](opc-tripwire.md) (`opc-tripwire`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`), [data map](opc-data-map.md) (`opc-data-map`), [stores](opc-stores.md) (`opc-stores`).
 **Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_engine.py`, `scripts/engine/keeper.py`, `scripts/engine/supervision/{schema,notices,deadlines,hooks}.py`, `scripts/engine/windows_duties.py`, `scripts/oc_engine_retention.py`, `scripts/oc_standing.py`, `scripts/oc_tripwire.py`, `scripts/oc_memory_cap.py`, `config/field_ownership.toml`, `config/windows_watch.toml`, `scripts/systemd/*.{service,timer}`). Seam `pending final changed-dependency check`: `Unit 4 Chain 1 chunk 1 [ap:A8I9P0]` (remaining `oc_engine.py` / `keeper.py` / `windows_duties.py` / `supervision/deadlines.py` edits not yet merged in Wave 30).
 
-The minute-polling check timer, private `engine-check.json` state, and retired sweep/mail/strand units are gone. In Destination 2, **`oc-engine.service`** runs one single-job delivery loop (`Keeper`) under systemd's 1-hour `Type=notify` watchdog; every watched unit is declared once in `config/field_ownership.toml` (**42 `[[units]]`**, **42 `[[non_session_actors]]`**), reports stops through `ExecStopPost=oc.sh engine stopped`, escalates engine failure through `OnFailure=oc-engine-alert.service`, and publishes single-head notices strictly into `engine.sqlite3:unit_notices` + `messages` (`UnitNotices`).
+The minute-polling check timer, private `engine-check.json` state, and retired sweep/mail/strand units are gone. In Destination 2, **`oc-engine.service`** runs one single-job delivery loop (`Keeper`) under systemd's 1-hour `Type=notify` watchdog. `config/field_ownership.toml` declares watched units and non-session actors separately: 45 `[[units]]` rows and 43 `[[non_session_actors]]` rows. Stop reporting uses `ExecStopPost=oc.sh engine stopped`, engine failure uses `OnFailure=oc-engine-alert.service`, and `UnitNotices` publishes single-head notices into `engine.sqlite3:unit_notices` + `messages`.
 
-## 1. Single-job engine loop, supervision hooks, and 42-unit watch topology
+## 1. Single-job engine loop, supervision hooks, and declared-unit watch topology
 
 ```mermaid
 flowchart TB
     subgraph REG["One Unit & Actor Registry (config/field_ownership.toml)"]
-        U42["42 [[units]] (all manager='system'):<br/>3 watchdog_daemon (oc-engine · oc-tripwire · oc-memory-cap-watch)<br/>3 continuous_service (oc-manager-app · oc-payload-proxy · oc-phone-links)<br/>36 timer_job (30 halt_class='pause' · 6 halt_class='run')<br/>42 [[non_session_actors]] (41 job:* + app:oc-manager-app)"]
+        U42["45 [[units]] (all manager='system'):<br/>3 watchdog_daemon (oc-engine · oc-tripwire · oc-memory-cap-watch)<br/>5 continuous_service (oc-manager-app · oc-payload-proxy · oc-phone-links · oc-cgroup-ns-pin · oc-opencode)<br/>37 timer_job (31 halt_class='pause' · 6 halt_class='run')<br/>43 [[non_session_actors]] (42 job:* + app:oc-manager-app)"]
     end
 
     subgraph LOOP["Single-Job Engine Loop (oc-engine.service -> oc.sh engine run)"]
@@ -58,9 +58,9 @@ flowchart TB
 | **3. Command memory-cap & OOM watch** | `[ap:MGS0KW]` | `scripts/oc_memory_cap.py` + `oc-memory-cap-watch.service` (`WatchdogSec=3600`), enforcing per-command cgroups under `engine-room-tools.slice`. |
 | **4. Bounded 1h seat cutoff** | `[ap:53D8V2]` | `oc-seat-cutoff.{service,timer}` (`oc.sh engine seat-cutoff`) + `F5` `X19` gate (`supervision/hooks.py`). |
 
-## 3. Unit 4 installed units (`scripts/oc_engine.py::UNITS`, 15 files) & single-head `UnitNotices`
+## 3. Engine installer units (`scripts/oc_engine.py::UNITS`, 17 files) & single-head `UnitNotices`
 
-- **15 Unit 4 system unit files (`oc.sh engine install`):** `oc-engine.service`, `oc-engine-alert.service`, `oc-infra-watch.{service,timer}`, `oc-engine-daily.{service,timer}`, `oc-seat-cutoff.{service,timer}`, `oc-access-heal.{service,timer}`, `oc-workflowy-tab.{service,timer}`, `oc-windows-watch.{service,timer}` (every timer validated against `config/field_ownership.toml` `[[units]]`), and the root boot pin `oc-cgroup-ns-pin.service` (`enable --now`, then read back through `engine.identity.pinned_init_cgroup_ns`; exit 2 on refusal; a `continuous_service` row that infra-watch judges active/exited as all-clear).
+- **17 installed system unit files (`oc.sh engine install`):** `oc-engine.service`, `oc-engine-alert.service`, `oc-infra-watch.{service,timer}`, `oc-engine-daily.{service,timer}`, `oc-seat-cutoff.{service,timer}`, `oc-access-heal.{service,timer}`, `oc-workflowy-tab.{service,timer}`, `oc-windows-watch.{service,timer}` (every timer validated against `config/field_ownership.toml` `[[units]]`), the root boot pin `oc-cgroup-ns-pin.service`, `oc-opencode.service` and `oc-claude-host@.service`. Full installation enables and starts the pin and six timers, and enables the engine without starting it. The two runtime units are installed without enable or start; their existing launch owners start them. The pin is read back through `engine.identity.pinned_init_cgroup_ns`, with exit 2 on refusal; its `continuous_service` row lets infra-watch judge active/exited as all-clear.
 - **Four `UnitNotices` verbs (`engine/supervision/notices.py`):** `stopped` (unconditional non-success publish), `completed_run`/`completed_pass` (all-clear only when an open fault stands), `observe` (dedup over canonical fault identity excluding `invocation_id`), and `final_failure` (independent `unit-final:` escalation that never touches `unit_notices`).
 - **Display-only status (`oc.sh engine status --json`):** queries live `systemctl show` and loopback probes (`_probe_loopback`); zero heartbeat files and zero side stores.
 
