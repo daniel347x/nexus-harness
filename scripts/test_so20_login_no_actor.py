@@ -328,7 +328,7 @@ def test_claude_restart_account_interactive_no_actor_leaves_exact_s38_row(
                 profile_reader=fx["profile_reader"],
                 prepare_dir_fn=lambda directory, mirror_preferences=False: None,
                 target_commit="a" * 40,
-                health_fn=lambda: {"host_pid": 61001, "process_witness": old_w},
+                health_fn=lambda: {"host_pid": 61001, "process_witness": old_w, "operation_id": "old-test-start"},
                 open_pidfd_fn=_open_fake_pidfd,
                 signal_pidfd_fn=lambda fd, sig: None,
                 wait_pidfd_fn=lambda fd: None,
