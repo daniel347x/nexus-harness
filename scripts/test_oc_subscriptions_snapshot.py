@@ -88,3 +88,48 @@ def test_snapshot_on_absent_registry_reports_no_registry_and_exits_nonzero(tmp_p
     assert out["registry"]["source"] == "no_registry"
     assert out["accounts"] == []
     assert not missing.exists()
+
+
+def test_usage_readings_do_not_build_discarded_engine_diagnostics(tmp_path, monkeypatch):
+    """A36: the usage reply keeps live account facts without discarded all-engine fan-out."""
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    with Store.memory() as store:
+        state_schema.ensure(store)
+        with store.write("state") as tx:
+            for number in range(5000):
+                tx.execute(
+                    "INSERT INTO sessions(id, engine, role, holds_seat, covered_seq, close_on_done, "
+                    "live_state, last_activity_at) VALUES (?, 'opencode', 'worker', 0, 0, 0, 'stopped', 1)",
+                    (f"unrelated-{number}",),
+                )
+        path = _write(tmp_path, [
+            {"provider": "kimi", "label": "main", "credentials": [
+                {"kind": "opencode", "integration": "kimi-code-plan-global", "id": "cred_k"}]},
+        ])
+        monkeypatch.setattr(subs, "registry_path", lambda p=None: path if p is None else Path(p))
+        monkeypatch.setattr(subs, "_read_new_raw", lambda *_args, **_kwargs: {
+            "ok": True, "status": "ok", "observed_at": 1700000000.0,
+            "windows": [], "balances": [],
+        })
+        monkeypatch.setattr(subs.Context, "integrations", lambda self: [
+            {"id": "kimi-code-plan-global", "connections": [{"type": "credential", "id": "cred_k"}]},
+        ])
+        diagnostics = []
+
+        def engine_answers(_ctx):
+            diagnostics.append("all engine diagnostics")
+            return {"fixture": {"status": "ok"}}
+
+        monkeypatch.setattr(subs, "_engine_answers", engine_answers)
+        payload = subs.readings(provider="kimi")
+        assert payload["accounts"][0]["id"] == "kimi:main"
+        assert payload["accounts"][0]["active"] is True
+        assert "engines" not in payload
+        assert diagnostics == []
+
+        # The actual snapshot interface still requests and exposes its diagnostics.
+        snapshot = subs.snapshot(provider="kimi")
+        assert snapshot["engines"] == {"fixture": {"status": "ok"}}
+        assert diagnostics == ["all engine diagnostics"]
