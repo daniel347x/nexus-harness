@@ -314,14 +314,21 @@ resume (`oc.sh seat resume`) preserves stored choices and sends no original turn
 
 Check any enrolled account's room without selecting it: `oc.sh usage --account ‹label› --json`
 (for example, `third`). Without `--provider`, a bare label means Claude; use `--account P:LABEL`, or
-`--provider P --account LABEL`, to name another provider. Focused JSON uses that provider's raw key;
-it does not add a normalized `subscription` envelope. Default `oc.sh usage --json` returns
-`observed_at`, `claude_accounts` rows with `label`, `selected`, `status` and `reading`,
-`chatgpt`, `chatgpt_accounts`, `neon_accounts` and `providers`. Inspect those account rows instead
-of repeating named reads; default JSON has no top-level `claude` or `subscriptions` object.
-The separate `oc.sh subscriptions snapshot [--provider P] [--all]` command prints concise normalized
-account JSON, omitting disabled accounts unless `--all` is supplied. These are different output
-shapes, not interchangeable paths or a guarantee of a new network request for every read.
+`--provider P --account LABEL`, to name another provider. All quota views render
+`oc_subscriptions.readings`: default and focused JSON share `schemaVersion: 1`, `backend: "usage"`,
+`generated_at`, `registry`, `providers`, `accounts` and `saved_error`. Each `accounts[]` entry has
+its registry `id` (`P:LABEL`), `provider`, `account`, `status`, `windows` and `balances`.
+`account.label` names the login, `account.active` marks its active state, and `providers[].active`
+names the provider's active registry id. Inspect these account entries instead of repeating named reads.
+A non-`ok` account includes dated `saved` readings when available. After a saved window's reset,
+its stored percentage stays visible, labelled as read before that reset, not as a current figure.
+An unreadable saved store is named in `saved_error` without dropping live readings. A built reply
+exits 0, even with failed live accounts or `saved_error`; a registry error exits 1 with
+`status: registry_error`. Provider and account filters do not change this reply shape.
+The separate `oc.sh subscriptions snapshot [--provider P] [--all]` command prints a live-only
+normalized snapshot without saved fallback, omitting disabled accounts unless `--all` is supplied.
+ChatGPT `--list-accounts` and Grok `--renew` retain their own acts and output shapes. No quota read
+guarantees a new network request on every invocation.
 
 Claude quota reads through `oc_usage.claude_usage` verify native authentication and
 use the same token bytes for bound profile and usage, checking the enrolled identity and billing scope.
@@ -481,12 +488,12 @@ Workflowy runbook [ap:D8NOYW] § *ChatGPT accounts*); `opencode auth list --form
 shows their saved IDs. The binding is operator-supplied, not a token-identity comparison.
 `oc.sh usage --provider chatgpt --list-accounts --json` shows configured entries and actual
 active OpenCode ID from the secret-free integration API. `chatgpt_accounts list --json` shows the
-saved native logins beside that label mapping. `--provider chatgpt --json` reads
-that active binding; add `--account work` or `--account chatgpt:work` for the other quota, with the
-normalized `subscription` beside the unchanged raw `chatgpt`. Existing bare `--account work` alone still
-means Claude. Per-home renewal state and account/binding-specific caches never pool credentials or stale
-readings. Missing/unmapped/unreachable active status stays UNKNOWN. With no ChatGPT registry, plain usage
-retains the default Codex-only reading, not a verified OpenCode match. Full enrollment/manual commands:
+saved native logins beside that label mapping. `--provider chatgpt --json` returns the one normalized
+reply for the enrolled ChatGPT accounts, with the active registry id in `providers[].active`.
+Add `--account work` or `--account chatgpt:work` to focus that provider's named login without changing
+the reply shape. Existing bare `--account work` alone still means Claude. Saved quota belongs to
+its registry id, never another login. Missing, unmapped or unreachable active status stays unknown;
+the display does not infer a binding from a default Codex home. Full enrollment/manual commands:
 [ap:D8NOYW], *ChatGPT accounts*. Real A→B→A acceptance with new turns and active-ID/quota readback remains
 operator work, not a synthetic-test claim.
 

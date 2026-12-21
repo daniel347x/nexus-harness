@@ -63,17 +63,20 @@ def test_usage_account_help_names_the_explicit_provider_override():
     assert "--provider P --account LABEL" in help_text
 
 
-def test_manager_guide_names_raw_usage_rows_not_a_subscription_envelope():
+def test_manager_guide_names_the_one_normalized_usage_reply():
     guide = (ROOT / "docs/claude-headless-manager.md").read_text(encoding="utf-8")
     section = guide.split("Check any enrolled account's room", 1)[1].split(
         "Claude quota reads", 1
     )[0]
-    assert "`claude_accounts` rows" in section
-    for field in ("observed_at", "chatgpt", "chatgpt_accounts", "neon_accounts", "providers"):
+    for field in ("generated_at", "registry", "providers", "accounts", "saved_error"):
         assert f"`{field}`" in section
-    assert "`label`, `selected`, `status` and `reading`" in section
-    assert "`subscriptions.accounts`" not in section
-    assert "adds the normalized" not in section
+    for value in ("schemaVersion: 1", 'backend: "usage"', "oc_subscriptions.readings",
+                  "account.label", "account.active", "providers[].active", "status: registry_error"):
+        assert value in section
+    assert "`saved`" in section and "read before that reset" in section
+    assert "live-only" in section and "without saved fallback" in section
+    for obsolete in ("`claude_accounts`", "`chatgpt_accounts`", "`neon_accounts`", "raw key"):
+        assert obsolete not in section
     assert "subscriptions snapshot [--provider P] [--all]" in section
 
 
@@ -107,17 +110,22 @@ def test_manager_guide_distinguishes_read_time_stamps_from_bound_memo_age():
 
 def test_reference_usage_summary_names_actual_default_and_focused_shapes():
     guide = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
-    assert "`observed_at`, `claude_accounts`" in guide
     section = guide.split("- **Usage account readings:**", 1)[1].split(
         "- **Grok subscription quota:**", 1
     )[0]
-    for field in ("chatgpt", "chatgpt_accounts", "neon_accounts", "providers"):
+    for field in ("generated_at", "registry", "providers", "accounts", "saved_error"):
         assert f"`{field}`" in section
     assert "subscriptions snapshot [--provider P] [--all]" in section
-    assert "no top-level `claude` or `subscriptions`" in section
-    assert "does not add `subscription`" in section
+    for value in ("schemaVersion: 1", 'backend: "usage"', "oc_subscriptions.readings",
+                  "account.label", "account.active", "providers[].active", "status: registry_error"):
+        assert value in section
+    assert "`saved`" in section and "read before that reset" in section
+    assert "Filters do not change the reply shape" in section
+    assert "live-only" in section and "without saved fallback" in section
     assert "60 s memo" in section
-    assert "`providers.kimi`" in section and "`providers.zai`" in section
+    for obsolete in ("`claude_accounts`", "`chatgpt_accounts`", "`neon_accounts`",
+                     "raw provider key", "`providers.kimi`", "`providers.zai`"):
+        assert obsolete not in section
 
 
 def test_reference_chatgpt_switch_uses_current_operands_and_observation_limits():

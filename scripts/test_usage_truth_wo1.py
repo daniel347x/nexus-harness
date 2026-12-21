@@ -55,23 +55,24 @@ def host_world(tmp_path):
         store.close()
 
 
-def _effort_dispatch(host, run_control, *, method="apply_effort"):
+def _effort_dispatch(host, run_control, *, method="apply_effort", execution_id=SID):
     host.sessions[SID.removeprefix("cc-")] = SimpleNamespace(
         execution_id=SID, generation=1, run_control=run_control,
     )
     return asyncio.run(host.dispatch({
-        "method": method, "params": {"execution_id": SID, "generation": 1, "effort": "high"},
+        "method": method, "params": {"execution_id": execution_id, "generation": 1, "effort": "high"},
     }))
 
 
-def test_proof_1_success_is_recorded_through_host_dispatch(host_world):
+@pytest.mark.parametrize("execution_id", [SID, SID.removeprefix("cc-")])
+def test_proof_1_success_is_recorded_through_host_dispatch(host_world, execution_id):
     host, _, room = host_world
 
     async def native(method, request):
         assert method == "apply_effort" and request == {"effort": "high"}
         return {"status": "success", "response": {"native": "kept"}}
 
-    reply = _effort_dispatch(host, native)
+    reply = _effort_dispatch(host, native, execution_id=execution_id)
     assert reply == {"status": "success", "response": {"native": "kept"}}
     assert room.session(SID, live=False)["data"]["effort"] == "high"
 

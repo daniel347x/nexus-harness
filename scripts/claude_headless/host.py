@@ -3321,7 +3321,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch surviving host verbs under D-3/B2/CH-R/O1 IPC boundaries and peer attestation; after native apply_effort success record requested effort against the pre-await execution id and generation, returning native success plus any named CAS refusal. Serve health and close during host exit and answer cut verbs unknown_method.,
+    #   comment=Dispatch surviving host verbs under D-3/B2/CH-R/O1 IPC boundaries and peer attestation; after native apply_effort success record requested effort against the resolved session's canonical execution id and pre-await generation, returning native success plus any named CAS refusal. Serve health and close during host exit and answer cut verbs unknown_method.,
     # ]
     async def dispatch(
         self,
@@ -3330,7 +3330,7 @@ class Host:
         peer_sock: Any = None,
         attested_peer: str | None = None,
     ) -> Any:
-        """Route kept IPC verbs and record successful effort changes with a post-reply generation CAS."""
+        """Route kept IPC verbs and record effort by canonical session id with a post-reply generation CAS."""
         method = packet.get("method")
         params = packet.get("params", {})
         if not isinstance(method, str):
@@ -3407,7 +3407,7 @@ class Host:
             reply = await sess.run_control(method, values)
             if method == "apply_effort" and reply.get("status") == "success":
                 try:
-                    session_writers.record_requested_effort(self.engine_store, exec_id, gen, values.get("effort"))
+                    session_writers.record_requested_effort(self.engine_store, sess.execution_id, gen, values.get("effort"))
                 except StateRefused as error:
                     return {
                         **reply,

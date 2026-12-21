@@ -847,9 +847,9 @@ def test_account_readme_usage_route_does_not_teach_removed_cache_or_renewal():
                      "A banked-only 429", "no poll — `refresh=1` included",
                      "Claude Code `-p /context`"):
         assert obsolete not in text
-    for current in ("refresh=1", "renew=1", "not forwarded",
-                    "claude_accounts", "chatgpt_accounts", "neon_accounts",
-                    "providers", "banked-reset", "browser integration remains unresolved"):
+    for current in ("schemaVersion: 1", 'backend: "usage"', "oc_subscriptions.readings",
+                    "providers", "accounts", "saved_error", "saved_readings",
+                    "Other queries", "are 400", "HTTP 200", "HTTP 503"):
         assert current in text
 
 
@@ -857,8 +857,8 @@ def test_account_readme_neon_does_not_invent_manual_or_hourly_reading_routes():
     text = _account_readme()
     for obsolete in ("--mode record", "next hourly native read", "One shared batch serves every view"):
         assert obsolete not in text
-    for current in ("live signed-in login", "not_known", "no pooled estimate",
-                    "no manual attribution writer", "providers.neon"):
+    for current in ("provider-filtered", "provider=neon", "Every enrolled Neon login",
+                    "providers[].active", "dated `saved` windows", "no manual attribution writer"):
         assert current in text
 
 

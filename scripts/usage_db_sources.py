@@ -32,7 +32,6 @@ from usage_db_store import (
 from usage_db_turns import capped, class_of, edited_paths, tool_classes, waits_of
 
 TAP = Path.home() / ".local/state/opencode-companion/openai-usage"
-NOT_PERSISTED = "Historical account is not recorded"
 DISCOVERY_MARK_KEY = "ingest:discovery_mark"
 STANDING_ROLES_PATH = oc_standing.STANDING_ROLES_PATH
 
