@@ -36,6 +36,7 @@ The host owns **process supervision and framed local IPC only**:
 | [Agent command memory cap](command-memory-cap.md) | Install once and warm-restart the host. Only new Claude processes pick up the `engine-room-tools.slice` shell adapter; warm adoption keeps existing environments. Neon uses session-level transient scopes under `engine-room.slice` (no per-command Neon tool wrapper, per `[ap:CDRNX9]`). |
 | Claude Code or Antigravity binary update | No host restart. Future processes use the installed binary (`/home/daniel347x/.local/bin/claude` or `/home/daniel347x/.local/bin/agy`). Existing processes keep theirs. |
 | Prompt, settings, role, or MCP launch snapshot | Start a fresh conversation/generation. Warm adoption and same-UUID resume preserve stored birth snapshots (`prompt.md`, `settings.json`, `mcp.json`, `launch.json`). |
+| Replace a live deaf or hung generation | `bash scripts/oc.sh seat resume <SESSION> --replace-live` uses the existing authorized stop, drain and next-generation door; omitting the flag still refuses a live frontend. |
 
 Every host start attempts adoption automatically from `engine.sqlite3`, `host.sqlite3`'s
 `restart_drained_streams`, and I-9 OS `/proc` reads. OpenCode is separate: see
@@ -142,14 +143,18 @@ loops):
 2. Calls `restart_record.adopted_drained_streams(host.store, start_operation, host_witness)` to
    determine the allowed writable `(session_id, generation)` set.
 3. Judges each row via `engine.state.process.read_process(pid, pid_start, boot_id)`:
-   - **`alive`:** attaches to the live process (`channels.attach`) and records `session_id` in
-     `health.warm.adopted`. **`input_stream_known` is `True` ONLY when** this host's
+    - **`alive`:** attaches to the live process (`channels.attach`). **`input_stream_known` is `True` ONLY when** this host's
      `--operation-id` row in `host.sqlite3` records `old_host_drained = 1` for this first
      successor on a warm, account, or warm-compact operation **and** names
      `(session_id, generation)` in `restart_drained_streams`. Every other adopted live generation
-     sets `input_stream_known = False`, refuses every `send`, control, or `interrupt_all` with
-     `input_stream_not_known`, continues tailing `stdout.bin` from `read_offset`, and is never
-     listed in `restart_drained_streams` on any later clean exit.
+      sets `input_stream_known = False`, refuses every `send`, control, or `interrupt_all` with
+      `input_stream_not_known`, continues tailing `stdout.bin` from `read_offset`, and is never
+      listed in `restart_drained_streams` on any later clean exit.
+      Writable generations enter startup `health.warm.adopted`; deaf ones enter
+      `health.warm.input_not_known`. Live `health.input_not_known` lists resident live deaf
+      generations and clears immediately on exit or replacement. The existing 60-second
+      `oc-session-recover` pass replaces host-proved deaf generations only when owed work or
+      due mail requires it, preserving standing seats without consuming X20 crash recovery.
    - **`gone`:** attaches with exit already known (`health.warm.ended`), drains `stdout.bin` and
      `stderr.bin` to EOF, committing durable frames under R32-1 and any uncommitted final end
      once at successful EOF, before committing `sessions.record_drained` monotonically.
@@ -212,10 +217,10 @@ All 16 verbs implemented by `Host.dispatch` (every retired verb answers `unknown
 
 | Method | `call` allowlist | Exact contract on `d2/part2` |
 |---|---|---|
-| `health` | Yes | Returns `protocol_version: 1`, `host_pid`, `process_witness`, `operation_id`, `state_root`, `socket_path`, `source`, `implemented` (`IMPLEMENTED_VERBS`), `stopping`, `drain_holders`, `warm` (`{adopted, ended, uncertain}`), Antigravity capabilities (`antigravity_interface: 1`, `antigravity_operations`), and `metrics`. Served even while `stopping` is true. |
+| `health` | Yes | Returns `protocol_version: 1`, host identity and source, implemented verbs, `stopping`, `drain_holders`, startup `warm` (`{adopted, input_not_known, ended, uncertain}`), live `input_not_known` and `reader_errors`, Antigravity capabilities and `metrics`. Live entries carry `execution_id`, `generation` and `engine`; reader failures also carry `error`. Served while stopping. |
 | `launch` | Refused (`direct_route_refused`) | Generation-1 Claude start on `engine.sqlite3` (`sessions.start` under `start_write_modules()`). Requires canonical `anthropic/<native>` model (translated once via `oc_backend.native_model_arg`), canonical effort, and absolute `cwd`. Forbids IPC `auto_initialize`, `attested_peer`, and `resume=True`. Writes immutable birth snapshot under `sessions.run_dir`, spawns `g000001` FIFO, and runs `_initialize_session`. Also supports merged **Unit 3 H6 `sealed_writer=True`** one-shot writers (`output_tokens`, `one_shot_user`, `start_key`; detailed below). *F1 start-act preflight wiring (`[ap:5KNVA4]`): pending final changed-dependency check.* |
 | `fork` | Refused | Native Claude fork (`--resume BASE --fork-session --session-id NEW`) from a base session's `run_dir` birth snapshot (`prompt.md`, `settings.json`, migrated `mcp.json`, `launch.json`), recording `sessions.start` in `engine.sqlite3` and spawning `g000001`. Forbids IPC `auto_initialize` and `attested_peer`. |
-| `resume` | Refused | Narrow expected-generation Claude resume (`execution_id`, `expect_generation`). Forbids IPC `auto_initialize`, `attested_peer`, `cwd`, and `system_prompt`. Verifies root `run_dir` birth snapshot before advancing generation (`sessions.next_generation`), drains prior generation (`sessions.record_drained`), translates canonical `requested_model` once, and runs `_initialize_session`. `recovery=True` requires `SO_PEERPIDFD`-attested `job:oc-session-recover`, forbids model/effort overrides, and forces `live_replacement=False`. |
+| `resume` | Refused | Expected-generation Claude resume preserves birth snapshots, `sessions.next_generation`, drain proof and native initialization. IPC forbids `auto_initialize`, `attested_peer`, `cwd` and `system_prompt`. `recovery=True` requires `SO_PEERPIDFD`-attested `job:oc-session-recover` and forbids model/effort overrides. Ordinary recovery cannot replace a live generation. Optional `replace_deaf=True` requires recovery and the host's own matching resident, live, unknown-input proof; only that branch admits non-crash live replacement without X20 or standing-seat exclusion. Neon resume has the same rule. |
 | `send` | Refused | I-12 zero-buffered FIFO delivery (`execution_id`, `generation`, `message_id`, `native_id`, `text`, `witness`, `delivery: "steer" \| "queue"`). `delivery="queue"` adds native `"priority": "later"`; `delivery="steer"` omits `priority` (native `"next"`). Verifies the `engine.sqlite3` passing message row, runs §5.2 protected-program readback (`_run_protected_readback` + `validate_protected_readback`) **before** the synchronous pre-write guard inside `NativeSession.writer`, runs X4 `phase="send"` hooks, and returns `written` only once every frame byte enters the kernel FIFO (or `stdin_ended_mid_frame` on mid-frame exit). |
 | `close_session` | Refused | Stops one Claude generation via `close_task.stop_generation(..., reason="close")`. Served even while `stopping` is true. |
 | `interrupt`, `apply_effort`, `apply_flag_settings`, `get_settings`, `get_context_usage` | Yes (`CONTROL_VERBS`) | Synchronous in-the-act native `control_request` / `control_response` (`NativeSession.run_control`) requiring exact `execution_id` and current integer `generation` (no `controls` table; refuses `input_stream_not_known` or `process_gone`). In-place model switching is deleted (`unknown_method`): start a new generation via `oc.sh seat resume --model …`. |
@@ -348,7 +353,10 @@ bash scripts/oc.sh claude_accounts use <LABEL> [--expected-version N] [--json]
   marking `session.ready = True`.
 - **F1 preflight wiring — pending final changed-dependency check
   (`F1 preflight wiring [ap:5KNVA4]`):** computing the F1 preflight once at the start act from
-  the bound login and quota reading (`accounts.py` + `host.py` + `fillers.py`).
+   the bound login and quota reading (`accounts.py` + `host.py` + `fillers.py`).
+- The host pre-reads `Room.login_selection` on `host-db` and passes `selected_login`
+  into `accounts.prepare_claude_preflight`; its default-executor auth/profile work touches
+  `engine_store` zero times. Direct non-host callers retain the ordinary Room read.
 - Account-switch cancellation was cut by Dan (`[ap:CDRNX9]`) and is not exposed.
 
 ---
@@ -426,12 +434,25 @@ bash scripts/oc.sh claude_accounts use <LABEL> [--expected-version N] [--json]
   `sessions.record_output` under R32-1's generation fence, after acts. The first settings reply keeps
   its separate `sessions.confirm_model` write. Memory-only frames do not write; successful EOF commits
   any uncommitted final end once, after checking for an incomplete frame. Ended-spool replay follows
-  the same rule without control acts. Reader or commit failure withholds drain; warm handoff adds
+   the same rule without control acts. Phase A hook and control acts run once per frame.
+   Phase B couples spool `fsync` and `record_output` on the dedicated single-worker
+   `host-db` executor. Memory-only live chunks do zero `fsync` and zero SQLite writes.
+   Typed `sqlite_errors.is_sqlite_locked` (`SQLITE_BUSY`/`SQLITE_LOCKED`) retries yield
+   asyncio and the worker with 0.5, 1 and 2-second capped backoff until cleared or
+   `host.stopping`; the durable cursor never skips the failed frame. Hook transcript paths
+   are memoized only after successful commit, and changed paths still reach the CAS.
+   Hook path, delete-guard and initial settings DB work use the same worker.
+   Non-transient reader errors log immediately, appear in `health.reader_errors`, fail pending
+   controls and one-shot results, and refuse new sends or controls with `reader_failed`.
+   They withhold drain and require explicit `--replace-live` or close; there is no automatic
+   corrupt-spool recovery. Warm handoff adds
   no final flush. Sidechain frames
   (`parent_tool_use_id` non-null or `isSidechain: true`) never update primary context or model
   witness. On verified pidfd exit, `exited` closes stdin, drains stdout/stderr to EOF, fails any
   pending controls or `one_shot_future`, and commits `sessions.record_drained` monotonically
-  under `drain_write_modules()`.
+   under `drain_write_modules()` on `host-db` with the same uncapped typed lock retry.
+   The resident entry and drain event remain pending until that act settles.
+   `job:oc-lifecycle` Phase 1 remains the sole observed-exit stopped-state writer.
 
 ---
 
@@ -465,13 +486,21 @@ is the host execution ID (distinct from `native_session_id` and `cc-<uuid>`).
 - **Tool-result retention and injection (`agy_delivery.py`, `agy_hooks.py`, `agy_result_codec.py`):**
   per-generation `DeliveryQueue` (`run_dir/queue.json`), launch-snapshotted `agy_hooks.py`
   (reading the generation binding strictly from inherited env), and pure reversible UTF-8
-  `BEGIN TOOL RESULT DATA` framing. Hook worker threads run off-loop under per-session locks and
-  are awaited without time bound during `Host.drain_and_exit`.
+   `BEGIN TOOL RESULT DATA` framing. Transcript-path CAS and PreToolUse delete-guard DB work
+   run on `host-db`; `neon-hook` workers perform strictly local DeliveryQueue work under
+   per-session locks. Active hook events cover both executors and are awaited without time
+   bound during `Host.drain_and_exit`.
 - **Held retained-sender and native seams — pending final changed-dependency check
   (`[ap:OG7C7M]` / `[ap:MU0SIT]`):** Neon PreToolUse delete-guard hook handling (`cwd` strictly
   from hook payload and direct `Decision` read in `antigravity.py`) and retained sender seams.
 - **Drain and quota read:** `Runtime.drain(sessions=...)` closes strictly caller-named Neon
-  sessions via I-8 `close` (`close_task.stop_generation` + `census.scope_emptied`).
+   sessions via I-8 `close` (`close_task.stop_generation` + `census.scope_emptied`).
+   `Native.exited` and the existing non-resident live-replacement path share
+   `_prove_neon_drain` (absent process group plus emptied recorded scope). Non-resident
+   replay projects unread prompt replies and context facts with `process=None`, no
+   fabricated activity, and explicit missing-file/`ShortFile` failures. Exit drain retries
+   typed SQLite locks on `host-db`; fatal readers withhold drain and refuse `send`/`rpc`
+   with `reader_failed`.
   `Runtime.quota_read()` runs `agy --log-file <tmp> usage --json` off-loop in cleaned
   `service_env.child_environment` (30 s bound) as a stateless display read, raising coded
   `VALIDATION_REQUIRED` (carrying `validation_url` locally) or `QUOTA_UNREAD` on failure.
@@ -533,7 +562,7 @@ two-transaction dispatch (`dispatch_two_tx`) on `engine.sqlite3`:
   Conductor `fork --self`; Desk-031 `[ap:X0ML97]`) stay single-line single-quoted without file
   forms.
 - **Lifecycle & readbacks:** `resume` (starts next generation without sending input; `--model`,
-  `--variant`, `--follow-up`), `state`, `info [--tail N]`, `cancel --note`, `close` (I-8),
+   `--variant`, `--follow-up`, `--replace-live`), `state`, `info [--tail N]`, `cancel --note`, `close` (I-8),
   `list`, `socket`, `forks`, `resolve` (`Room.session_by_prefix`), and `report`
   (`ForkReports.record`).
 - **Retired mechanisms (not present):** `oc.sh seat` has no polling `wait`, no `oc_doorbell.py`,

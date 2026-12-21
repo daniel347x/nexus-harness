@@ -22,11 +22,11 @@ flowchart LR
     end
 
     subgraph DISP["Host.dispatch (host.py:2958) · Surviving Verbs Only"]
-        V_CORE["health · launch (incl. H6 sealed one-shot writer)<br/>fork · resume · send · close_session (pidfd stop)<br/>kept CONTROL_VERBS (interrupt, effort; in-place model switch cut)"]
+        V_CORE["health (live input_not_known + reader_errors) · launch (incl. H6 sealed one-shot writer)<br/>fork · resume (optional recovery-only replace_deaf) · send · close_session (pidfd stop)<br/>antigravity resume accepts the same optional replace_deaf<br/>kept CONTROL_VERBS (interrupt, effort; in-place model switch cut)"]
         V_SYS["interrupt_all · use_account · account_status<br/>antigravity (Neon dispatch) · drain<br/>during host exit: ONLY health, close_session, antigravity close"]
     end
 
-    subgraph SUB["Host Internals & Stores"]
+    subgraph SUB["Host Internals & Stores · Host._db_executor host-db max_workers=1 serializes all off-loop engine_store calls"]
         LCH["launch.py (build_launch, prompt.md, output_tokens)<br/>channels.py (FIFO stdio, I-9 OS reads) · metrics.py"]
         DG["delete_guard.py + host.py:873<br/>denies uncontained recursive delete -> I-3 attested notice (call_id) to role:desk"]
         HDB[("host.sqlite3 (store.py · 2 restart tables only)<br/>restart_record.py · restart.py · transfer.py (C7 transfer)")]

@@ -1068,7 +1068,7 @@ def test_claude_delete_guard_pretooluse_and_can_use_tool_denial_notices(tmp_path
             return {"type": "control_request", "request_id": rid, "request": req}
 
         # (a) PreToolUse with tool_use_id="toolu_123" denies AND commits ONE notice keyed delete-guard:<eid>:toolu_123.
-        await sess._handle_hook_callback(_pretool_event("req-1", "toolu_123"))
+        asyncio.run(sess._handle_hook_callback(_pretool_event("req-1", "toolu_123")))
         assert len(enqueued) == 1
         hook_out = enqueued[-1]["frame"]["response"]["response"]["hookSpecificOutput"]
         assert hook_out["permissionDecision"] == "deny"
@@ -1081,14 +1081,14 @@ def test_claude_delete_guard_pretooluse_and_can_use_tool_denial_notices(tmp_path
         assert row1["data"]["sender"] == exec_id
 
         # (b) Retrying identical tool_use_id is idempotent (still 1 row); new tool_use_id creates a 2nd notice.
-        await sess._handle_hook_callback(_pretool_event("req-1b", "toolu_123"))
+        asyncio.run(sess._handle_hook_callback(_pretool_event("req-1b", "toolu_123")))
         rows_after_dup = eng.read(
             "SELECT id, key, sender FROM messages WHERE key LIKE ? ORDER BY id ASC",
             (f"delete-guard:{exec_id}:%",),
         )
         assert len(rows_after_dup) == 1
 
-        await sess._handle_hook_callback(_pretool_event("req-2", "toolu_456"))
+        asyncio.run(sess._handle_hook_callback(_pretool_event("req-2", "toolu_456")))
         rows_after_new = eng.read(
             "SELECT id, key, sender FROM messages WHERE key LIKE ? ORDER BY id ASC",
             (f"delete-guard:{exec_id}:%",),
@@ -1110,7 +1110,7 @@ def test_claude_delete_guard_pretooluse_and_can_use_tool_denial_notices(tmp_path
                 "input": {"command": 'rm -rf "$HOME"'},
             },
         }
-        await sess._handle_control_request(can_req, json.dumps(can_req))
+        asyncio.run(sess._handle_control_request(can_req, json.dumps(can_req)))
         assert enqueued[-1]["frame"]["response"]["response"]["behavior"] == "deny"
         row3 = Room.over(eng).message_by_key(f"delete-guard:{exec_id}:toolu_789")
         assert row3["ok"] is True
@@ -1118,7 +1118,7 @@ def test_claude_delete_guard_pretooluse_and_can_use_tool_denial_notices(tmp_path
 
         # (d) Missing tool_use_id still denies on both hooks without hashing command text or writing any notice.
         before_count = eng.read("SELECT COUNT(*) AS n FROM messages")[0]["n"]
-        await sess._handle_hook_callback(_pretool_event("req-4", None))
+        asyncio.run(sess._handle_hook_callback(_pretool_event("req-4", None)))
         assert enqueued[-1]["frame"]["response"]["response"]["hookSpecificOutput"]["permissionDecision"] == "deny"
 
         can_missing = {
@@ -1130,7 +1130,7 @@ def test_claude_delete_guard_pretooluse_and_can_use_tool_denial_notices(tmp_path
                 "input": {"command": 'rm -rf "$HOME"'},
             },
         }
-        await sess._handle_control_request(can_missing, json.dumps(can_missing))
+        asyncio.run(sess._handle_control_request(can_missing, json.dumps(can_missing)))
         assert enqueued[-1]["frame"]["response"]["response"]["behavior"] == "deny"
         assert eng.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == before_count
     finally:
@@ -1163,7 +1163,7 @@ def test_claude_delete_guard_managed_store_denies_without_desk_notice_on_both_ho
                 },
             },
         }
-        await sess._handle_hook_callback(pre_ev)
+        asyncio.run(sess._handle_hook_callback(pre_ev))
         hook_out = enqueued[-1]["frame"]["response"]["response"]["hookSpecificOutput"]
         assert hook_out["permissionDecision"] == "deny"
         assert "oc.sh history purge --key K [--apply]" in hook_out["permissionDecisionReason"]
@@ -1182,7 +1182,7 @@ def test_claude_delete_guard_managed_store_denies_without_desk_notice_on_both_ho
                 "input": {"command": managed_cmd},
             },
         }
-        await sess._handle_control_request(can_ev, json.dumps(can_ev))
+        asyncio.run(sess._handle_control_request(can_ev, json.dumps(can_ev)))
         can_resp = enqueued[-1]["frame"]["response"]["response"]
         assert can_resp["behavior"] == "deny"
         assert "oc.sh history purge --key K [--apply]" in can_resp["message"]
@@ -1207,7 +1207,7 @@ def test_claude_delete_guard_managed_store_denies_without_desk_notice_on_both_ho
                 },
             },
         }
-        await sess._handle_hook_callback(home_ev)
+        asyncio.run(sess._handle_hook_callback(home_ev))
         assert enqueued[-1]["frame"]["response"]["response"]["hookSpecificOutput"]["permissionDecision"] == "deny"
         rows = eng.read("SELECT key, sender, \"to\" FROM messages WHERE key LIKE 'delete-guard:%' ORDER BY id ASC")
         assert len(rows) == 1
@@ -1243,7 +1243,7 @@ def test_claude_delete_guard_notice_failure_never_overturns_denial(
                 },
             },
         }
-        await sess._handle_hook_callback(ev)
+        asyncio.run(sess._handle_hook_callback(ev))
         assert enqueued[-1]["frame"]["response"]["response"]["hookSpecificOutput"]["permissionDecision"] == "deny"
         assert eng.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
 
@@ -1262,7 +1262,7 @@ def test_claude_delete_guard_notice_failure_never_overturns_denial(
                 "input": {"command": 'rm -rf "$HOME"'},
             },
         }
-        await sess._handle_control_request(can_ev, json.dumps(can_ev))
+        asyncio.run(sess._handle_control_request(can_ev, json.dumps(can_ev)))
         assert enqueued[-1]["frame"]["response"]["response"]["behavior"] == "deny"
     finally:
         h.close_stores()
@@ -1939,11 +1939,11 @@ def test_rev4_c49_generation_two_hook_compares_transcript_files(tmp_path, same_f
                       "transcript_path": path, "cwd": str(tmp_path)},
         }}
     try:
-        await sess._handle_hook_callback(event(first, "first"))
+        asyncio.run(sess._handle_hook_callback(event(first, "first")))
         with eng.write("state") as tx:
             tx.execute("UPDATE sessions SET generation = 2 WHERE id = ?", (sess.execution_id,))
         sess.generation = 2
-        await sess._handle_hook_callback(event(second, "second"))
+        asyncio.run(sess._handle_hook_callback(event(second, "second")))
         result = enqueued[-1]["frame"]["response"]["response"]
         assert Room.over(eng).session(sess.execution_id)["data"]["transcript_path"] == first
         if same_file:
@@ -2047,7 +2047,7 @@ def test_claude_hook_response_and_callback_user_prompt_submit_matrix(tmp_path: P
             }
 
         # First UserPromptSubmit records path with zero PreToolUse and returns clean {}.
-        await sess._handle_hook_callback(_ups_event("req-u1", session_id=sess.sid, transcript_path=tpath_1))
+        asyncio.run(sess._handle_hook_callback(_ups_event("req-u1", session_id=sess.sid, transcript_path=tpath_1)))
         assert Room.over(eng).session(exec_id)["data"]["transcript_path"] == tpath_1
         assert enqueued[-1]["frame"] == {
             "type": "control_response",
@@ -2056,7 +2056,7 @@ def test_claude_hook_response_and_callback_user_prompt_submit_matrix(tmp_path: P
         assert proc.terminated == []
 
         # Repeat UserPromptSubmit with identical path stays clean and idempotent.
-        await sess._handle_hook_callback(_ups_event("req-u1b", session_id=sess.sid, transcript_path=tpath_1))
+        asyncio.run(sess._handle_hook_callback(_ups_event("req-u1b", session_id=sess.sid, transcript_path=tpath_1)))
         assert Room.over(eng).session(exec_id)["data"]["transcript_path"] == tpath_1
         assert enqueued[-1]["frame"]["response"] == {
             "subtype": "success",
@@ -2066,7 +2066,7 @@ def test_claude_hook_response_and_callback_user_prompt_submit_matrix(tmp_path: P
         assert proc.terminated == []
 
         # Conflicting transcript_path on UserPromptSubmit returns {"decision": "block", "reason": ...} and terminates.
-        await sess._handle_hook_callback(_ups_event("req-u-conflict", session_id=sess.sid, transcript_path=tpath_2))
+        asyncio.run(sess._handle_hook_callback(_ups_event("req-u-conflict", session_id=sess.sid, transcript_path=tpath_2)))
         assert Room.over(eng).session(exec_id)["data"]["transcript_path"] == tpath_1
         conflict_frame = enqueued[-1]["frame"]
         assert conflict_frame["type"] == "control_response"
@@ -2080,7 +2080,7 @@ def test_claude_hook_response_and_callback_user_prompt_submit_matrix(tmp_path: P
 
         # Session ID mismatch on UserPromptSubmit returns {"decision": "block", "reason": ...} and terminates.
         proc.terminated.clear()
-        await sess._handle_hook_callback(_ups_event("req-u-sid", session_id="wrong-sid", transcript_path=tpath_1))
+        asyncio.run(sess._handle_hook_callback(_ups_event("req-u-sid", session_id="wrong-sid", transcript_path=tpath_1)))
         sid_frame = enqueued[-1]["frame"]
         assert sid_frame["response"]["subtype"] == "success"
         assert sid_frame["response"]["request_id"] == "req-u-sid"
@@ -2109,7 +2109,7 @@ def test_claude_hook_response_and_callback_user_prompt_submit_matrix(tmp_path: P
                 },
             },
         }
-        await sess._handle_hook_callback(ptu_conflict)
+        asyncio.run(sess._handle_hook_callback(ptu_conflict))
         ptu_conflict_inner = enqueued[-1]["frame"]["response"]["response"]
         assert ptu_conflict_inner["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
         assert ptu_conflict_inner["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -2135,7 +2135,7 @@ def test_claude_hook_response_and_callback_user_prompt_submit_matrix(tmp_path: P
                 },
             },
         }
-        await sess._handle_hook_callback(ptu_sid)
+        asyncio.run(sess._handle_hook_callback(ptu_sid))
         ptu_sid_inner = enqueued[-1]["frame"]["response"]["response"]
         assert ptu_sid_inner["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
         assert ptu_sid_inner["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -2161,7 +2161,7 @@ def test_claude_hook_response_and_callback_user_prompt_submit_matrix(tmp_path: P
                 },
             },
         }
-        await sess._handle_hook_callback(ptu_clean)
+        asyncio.run(sess._handle_hook_callback(ptu_clean))
         assert enqueued[-1]["frame"] == {
             "type": "control_response",
             "response": {"subtype": "success", "request_id": "req-p-clean", "response": {}},

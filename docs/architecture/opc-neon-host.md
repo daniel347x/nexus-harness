@@ -26,8 +26,8 @@ flowchart TB
 
     subgraph RUNTIME["Neon ACP Host Core · scripts/claude_headless/{antigravity,host,agy_hooks}.py"]
         LAUNCH["Runtime.launch / fork / _attach<br/>_materialize_workspace_hooks: ALWAYS writes private workspace/.agents/hooks.json<br/>(PreInvocation flat handler + PreToolUse run_command; never writes into external cwd)<br/>resolved eff_cwd != resolved private_ws -> build_launch appends --add-dir &lt;private_ws&gt;<br/>spawns transient scope under engine-room.slice via sudo -n /usr/bin/busctl --system StartTransientUnit"]
-        HOOKS["Runtime._handle_hook<br/>verify execution, generation and binding; track active hook events<br/>same conversation: validate transcript path and record it through Core CAS<br/>child conversation: retain delete-guard hook without rewriting the parent path<br/>confirmed conflict: synchronous closing mark and existing keyed generation actuator"]
-        SEND["Native.send: overlapping ACP steering; explicit queues wait for outstanding replies<br/>Native._project_frame -> record_output with the existing generation and spool CAS<br/>live tool_call, tool_call_update, request_permission and prompt replies carry activity_at<br/>ACP has no engine time: live projection wall time; replay carries no activity<br/>commit predicate uses non-offset fact arguments or named acts, never a second frame list<br/>ended_by_act or purged suppresses late error effects; exact native request fences remain"]
+        HOOKS["Runtime._handle_hook<br/>verify execution, generation and binding; track active hook events across both executors<br/>same conversation: validate transcript path; host.run_db Core CAS with typed SQLite lock retry<br/>PreToolUse delete-guard runs on host-db; local DeliveryQueue stays on neon-hook (zero engine_store calls)<br/>child conversation keeps delete-guard without rewriting the parent path<br/>confirmed conflict: synchronous closing mark and existing keyed generation actuator"]
+        SEND["Native.send: overlapping ACP steering; explicit queues wait for outstanding replies; refuses reader_failed<br/>Native.stdout -> two-phase frame projection; fsync + record_output on host-db max_workers=1<br/>live tool_call, tool_call_update, request_permission and prompt replies carry activity_at<br/>ACP has no engine time: live projection wall time; replay carries no activity; chunks do zero fsync or SQLite<br/>typed SQLITE_BUSY/LOCKED retries in asyncio off-worker until clear or host.stopping<br/>fatal reader_error surfaces in health().reader_errors, fails pending RPCs and refuses send/rpc<br/>ended_by_act or purged suppresses late error effects; exact native request fences remain"]
         STOP["Runtime.close / explicitly named Runtime.drain / conflict stop<br/>-> close_task.stop_generation(reason='close')<br/>admitted live replacement uses reason='replace'<br/>pidfd SIGTERM -> KillUnit of recorded scope unit (off listener loop) + remaining frontend SIGKILL<br/>any KillUnit failure: census.scope_emptied decides -> emptied existing success, else scope_stop_failed / scope_kill_refused<br/>returns result; writes no close flag or drained_generation"]
         WARM["Host.drain_and_exit: separate warm-host handoff<br/>await started frames and await_hook_threads, without deadline<br/>exclude sess.closing from known_streams; mark stopping operation<br/>leave native generations running; no generation stop"]
     end
@@ -59,11 +59,11 @@ flowchart LR
     TURN -->|"prompt open"| KEEP["keep running"]
     TURN -->|"unknown past role limit"| DESK["one keyed Desk ask"]
     TURN -->|"idle past role limit"| STOP["stop_session: act mark, then generation stop"]
-    STOP --> EXIT["Native.exited"] --> DRAIN["sessions.record_drained: monotonic drained_generation after readers + pgrp + scope proof (wakes Room watch)"]
+    STOP --> EXIT["Native.exited"] --> DRAIN["sessions.record_drained on host-db; typed SQLite lock retry until clear or host.stopping<br/>monotonic drained_generation after readers + _prove_neon_drain (pgrp + scope); wakes Room watch"]
     RETRY["act-stopped undrained row observed alive"] --> RUN["reconcile running; preserve act cause"] --> LOOP
     MAIL["due mail to stopped generation"] --> NEXT["next_generation: drain proof, X1 admission, running, clear cause (preserves drained_generation)"]
     PROCESS["record_process: spawn touches activity<br/>stop_requested = ended_by_act"] --> STOP
-    REP["sessions.record_output: messages.replied_at / reply_error<br/>(fences post-act-stop error frames on passed rows)"] --> INPUT["Room.neon_input_turn(message_id) (per-input, beside opencode_input_turn)<br/>1. replied_at -> turn_ended(succeeded|failed)<br/>2. drained_generation >= msg.generation -> turn_ended(ended_without_reply)<br/>3. undrained same gen -> off-snapshot read_process: turn_open | not_known"]
+    REP["sessions.record_output on host-db; real process=None replay for non-resident live_replacement<br/>messages.replied_at / reply_error; fences post-act-stop error frames on passed rows"] --> INPUT["Room.neon_input_turn(message_id) (per-input, beside opencode_input_turn)<br/>1. replied_at -> turn_ended(succeeded|failed)<br/>2. drained_generation >= msg.generation -> turn_ended(ended_without_reply)<br/>3. undrained same gen -> off-snapshot read_process: turn_open | not_known"]
     DRAIN --> INPUT
 ```
 
@@ -90,9 +90,9 @@ flowchart TB
     FAIL["Any KillUnit failure: busctl error text not read<br/>census.scope_emptied on the recorded run_scope decides<br/>emptied -> existing success path; populated / not_known -> scope_stop_failed / scope_kill_refused"]
     FINAL["Re-read via census.scope_emptied after each wait<br/>require frontend gone and scope emptied for success"]
     ANSWER["Return already_absent / orphans_ended / scope_stop_failed / not_known / close_stuck<br/>no lifecycle-state writes"]
-    EXIT["Native.exited<br/>verified process exit + successful stdout/stderr readers + pgrp ESRCH"]
-    DREAD["census.scope_emptied: separate drain-time call<br/>same sole population rule, not the actuator's result"]
-    DRAIN["sessions.record_drained<br/>only when readers succeeded and scope_emptied says emptied"]
+    EXIT["Native.exited<br/>verified process exit + successful stdout/stderr readers"]
+    DREAD["_prove_neon_drain: sole helper shared with Runtime._attach non-resident live_replacement<br/>pgrp ESRCH + census.scope_emptied == emptied; not the actuator's result"]
+    DRAIN["sessions.record_drained on host-db; typed SQLite lock retry until clear or host.stopping<br/>only when readers succeeded and _prove_neon_drain proved empty"]
     L --> G --> SUB --> UNIT --> JOB --> ATTEST --> REC
     REC --> STOP --> READ
     READ -->|"not_known, or emptied with no live frontend"| ANSWER
@@ -103,16 +103,16 @@ flowchart TB
     KILL -->|"success; wait via add_reader"| FINAL
     FINAL -->|"still populated or frontend alive after KILL"| ANSWER
     REC --> EXIT --> DREAD
-    DREAD -->|"emptied"| DRAIN
+    DREAD -->|"proved"| DRAIN
 ```
 
 Scope setup failure before gate release kills and reaps the gated child, and marks `before_process_ran=True`. Only after the systemd job is `done` and `/proc/<pid>/cgroup` attests placement can native exec proceed; `sessions.record_process` subsequently stores the witness and `run_scope`. The scope contains descendants too and can retain a host started there before containment activation and that host's later unscoped Claude children. Scope population is not proof that every member belongs to the intended Neon generation.
 
 `census.scope_emptied` is the one population rule: unreadable boot identity, invalid scope path, malformed population data, or any `cgroup.events` read error other than `ENOENT`/`ENODEV` remains `not_known`. `ENOENT` or `ENODEV` proves empty only with its immediate parent present; a missing parent or a failed parent check is `not_known`. No `cgroup.procs` scan or service-health guess supplies an alternate answer. `close_task._await_scope_emptied` subscribes to `cgroup.events` with epoll integrated through `loop.add_reader`; waits yield the shared host loop, and `ENOENT`/`ENODEV` from `os.open`, `pread` or `epoll` defer to `census.scope_emptied` instead of returning `not_known` directly (any other `OSError` stays `not_known`). The escalation is one systemd `KillUnit` on the final `.scope` segment of the recorded `run_scope`, run off the listener loop with `asyncio.to_thread` as `sudo -n /usr/bin/busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager KillUnit ssi <unit> all 9` with zero `--timeout`. After any `KillUnit` failure the busctl error text is not read: `census.scope_emptied` on the recorded `run_scope` is the only fact that chooses; `emptied` takes the existing success path, and `populated` or `not_known` returns the known refusal `status=scope_stop_failed`, `code=scope_kill_refused`.
 
-Stop success is not a drain receipt. `Native.exited` waits for process exit and both output readers, requires the process group to be absent and the recorded scope to be emptied, then calls `sessions.record_drained`. Reader failure withholds that write. The next generation clears the prior scope only with its existing drain proof. A process spawned after our stop act is stopped again when `record_process.stop_requested` reports the stored cause.
+Stop success is not a drain receipt. `Native.exited` waits for process exit and both output readers, then verifies `_prove_neon_drain` (absent process group and emptied recorded scope). The same helper serves `Runtime._attach`'s existing non-resident `live_replacement` branch alongside real `process=None` frame replay in `_drain_spool_file_to_eof`. Exit commits `sessions.record_drained` on the sole `host-db` worker, retrying typed `sqlite_errors.is_sqlite_locked` in asyncio until cleared or `host.stopping`. Non-transient reader failure withholds that write. The next generation clears the prior scope only with its existing drain proof. A process spawned after our stop act is stopped again when `record_process.stop_requested` reports the stored cause.
 
-**One stop door:** ordinary closes and closing cards record `mark_stopped(cause='act')`; the reconciler's observed disappearance writes no cause. Transcript conflicts keep their existing generation actuator. No new population reader, timer, confirmation machinery or drain writer is added. See [host core](opc-host-core.md) for the separate warm-host handoff.
+**One stop door:** ordinary closes and closing cards record `mark_stopped(cause='act')`; the reconciler's observed disappearance (`job:oc-lifecycle` Phase 1, sole writer) writes no cause. Transcript conflicts keep their existing generation actuator. No new population reader, timer, confirmation machinery, second `mark_stopped` writer or second drain trigger is added. See [host core](opc-host-core.md) for the separate warm-host handoff.
 
 ## 3. Verified ground truth & retired legacy Neon host paths
 
