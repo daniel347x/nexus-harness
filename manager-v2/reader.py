@@ -230,9 +230,9 @@ def _pick_recorded(candidates: list[tuple[str, Any]], *, pick: str = "max") -> t
 
 # @beacon[
 #   id=opc-v2@session_meta,
-#   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,
+#   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Project one Room session dict for /api/v2 endpoints: carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), state (closed under Room.session_is_closed: the flag or an everyday park), stored parked_reason and parked_at, process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, close_requested_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name; context comes from session_context through format_context_status with window_tokens as effective_window, recorded_window_tokens as the recorded size, supported_window_source, and no planning_reference.,
+#   comment=Project one Room session dict for /api/v2 endpoints (spec [ap:40QKKD] §2.2): carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), live_state, last_activity_at, stop_act_generation, ended_by_act, purge_state, state ('closed' when live_state == 'stopped' else 'open'), process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name; context comes from session_context through format_context_status with window_tokens as effective_window, recorded_window_tokens as the recorded size, supported_window_source, and no planning_reference.,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
     """Project recorded Room facts for the App, with context projected through the one formatter."""
@@ -250,11 +250,15 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
     started_ms = _ms(started_at)
     stopped_at = row.get("stopped_at")
     context_at = row.get("context_at")
-    close_requested_at = row.get("close_requested_at")
+    live_state = row.get("live_state")
+    last_activity_at = row.get("last_activity_at")
+    stop_act_generation = row.get("stop_act_generation")
+    ended_by_act = row.get("ended_by_act")
+    purge_state = row.get("purge_state")
     last_at, last_basis = _pick_recorded([
         ("context_at", context_at),
         ("stopped_at", stopped_at),
-        ("close_requested_at", close_requested_at),
+        ("last_activity_at", last_activity_at),
         ("started_at", started_at),
     ], pick="max")
     return {
@@ -271,9 +275,12 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
         "seat_number": row.get("seat_number"),
         "holds_seat": holds_seat,
         "is_primary": is_primary,
-        "state": "closed" if Room.session_is_closed(row) else "open",
-        "parked_reason": row["parked_reason"],
-        "parked_at": row["parked_at"],
+        "live_state": live_state,
+        "last_activity_at": last_activity_at,
+        "stop_act_generation": stop_act_generation,
+        "ended_by_act": ended_by_act,
+        "purge_state": purge_state,
+        "state": "closed" if live_state == "stopped" else "open",
         "shows": row.get("shows"),
         "process": row.get("process"),
         "turn": row.get("turn"),
@@ -291,7 +298,6 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
         "stopped_at": stopped_at,
         "stop_kind": row.get("stop_kind"),
         "context_at": context_at,
-        "close_requested_at": close_requested_at,
         "last_recorded_at": last_at,
         "last_recorded_ms": _ms(last_at),
         "last_recorded_basis": last_basis,
@@ -792,13 +798,13 @@ def history_key(sid: str) -> str | None:
 #   id=opc-v2@copy_decision,
 #   slice_labels=opc-v2,opc-v2-reader,opc-history,
 #   kind=ast,
-#   comment=The one live-vs-historical decision for a rowed session: history_archive.select_copy over the session's recorded row, its recorded purge row from Room.purge(sid), and its recorded transcript_path; a purged session or a close request with no recorded transcript_path reads History, a recorded path reads that file live, and no live error falls back to History.,
+#   comment=The one live-vs-historical decision for a rowed session: history_archive.select_copy over the session's recorded row, its recorded purge row from Room.purge(sid), and its recorded transcript_path; a purged session or a stopped session with no recorded transcript_path reads History, a recorded path reads that file live, and no live error falls back to History.,
 # ]
 def copy_decision(room: Room, sid: str, row: dict[str, Any]) -> dict[str, Any]:
     """The one live-vs-historical decision for a rowed session, through history_archive.select_copy.
 
     The facts are the session's own recorded row plus its recorded purge row (`Room.purge(sid).state`); a
-    purged row or a close request with no recorded transcript_path reads History, a recorded transcript_path
+    purged row or a stopped row with no recorded transcript_path reads History, a recorded transcript_path
     reads that file live, and no live error ever falls back to History. select_copy uses its session key only
     for an id with no Room row, which this function never sees; the unrowed branch reads `record_for_id`.
     """
@@ -882,9 +888,11 @@ def history_meta(sid: str, record: dict[str, Any], marks: dict[str, Any] | None 
         "stopped_at": None,
         "stop_kind": None,
         "context_at": None,
-        "close_requested_at": None,
-        "parked_reason": None,
-        "parked_at": None,
+        "live_state": None,
+        "last_activity_at": None,
+        "stop_act_generation": None,
+        "ended_by_act": None,
+        "purge_state": None,
         "last_recorded_at": None,
         "last_recorded_ms": None,
         "last_recorded_basis": None,
@@ -1044,12 +1052,12 @@ def _time_spark(rows: list[dict[str, Any]]) -> dict[str, Any]:
 #   id=opc-v2@programs_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,
 #   kind=ast,
-#   comment=Builds /api/v2/programs from one request's Room reads (zero closed-session scan): every program page, the unclosed sessions it attributes (projected through session_meta with raw model/requested_model/effort/row/recorded times), truthful first_recorded_* and last_recorded_* program times with explicit basis, global marks, seat cards, start-time spark, and capabilities.program_sessions=True; the payload's fingerprint is the poll marker and nothing is stored.,
+#   comment=Builds /api/v2/programs from one request's Room reads (zero stopped-session scan): every program page, the running sessions via Room.running_sessions (projected through session_meta with raw model/requested_model/effort/row/recorded times), truthful first_recorded_* and last_recorded_* program times with explicit basis, global marks, seat cards, start-time spark, and capabilities.program_sessions=True; the payload's fingerprint is the poll marker and nothing is stored.,
 # ]
 def programs_payload(room: Room) -> dict[str, Any]:
-    """`GET /api/v2/programs`: Room programs, their open sessions, and the global marks beside them."""
+    """`GET /api/v2/programs`: Room programs, their running sessions, and the global marks beside them."""
     programs = drain(room, "programs")
-    sessions = answer_items(room.open_sessions(), "Room.open_sessions")
+    sessions = answer_items(room.running_sessions(), "Room.running_sessions")
     marks = marks_bridge.read_global_marks(marks_bridge.USE_DEFAULT_ENGINE_DB, room=room)
     session_marks = marks.get("sessions") or {}
     program_marks = marks.get("programs") or {}
@@ -1077,6 +1085,7 @@ def programs_payload(room: Room) -> dict[str, Any]:
             last_candidates.append(("open_session_start", row.get("started_at")))
             last_candidates.append(("open_session_stop", row.get("stopped_at")))
             last_candidates.append(("open_session_context", row.get("context_at")))
+            last_candidates.append(("open_session_activity", row.get("last_activity_at")))
         first_at, first_basis = _pick_recorded(first_candidates, pick="min")
         last_at, last_basis = _pick_recorded(last_candidates, pick="max")
         first_ms = _ms(first_at)
@@ -1146,9 +1155,9 @@ def programs_payload(room: Room) -> dict[str, Any]:
 
 # @beacon[
 #   id=opc-v2@program_sessions_payload,
-#   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,
+#   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,opc-session-lifecycle,
 #   kind=ast,
-#   comment=On-demand paginated program sessions reader (GET /api/v2/programs/<handle>/sessions): verifies Room.program(handle) (404 not_found if absent), queries indexed Room.sessions(program=handle, close_requested=..., limit<=500, cursor=...) fail-closed, reads session marks, and projects every row through session_meta.,
+#   comment=On-demand paginated program sessions reader (GET /api/v2/programs/<handle>/sessions): verifies Room.program(handle) (404 not_found if absent), queries indexed Room.sessions(program=handle, live_state=..., limit<=500, cursor=...) fail-closed, reads session marks, and projects every row through session_meta.,
 # ]
 def program_sessions_payload(
     room: Room,
@@ -1175,7 +1184,7 @@ def program_sessions_payload(
     try:
         answer = room.sessions(
             program=handle,
-            close_requested=(scope == "closed"),
+            live_state=("stopped" if scope == "closed" else "running"),
             limit=limit,
             cursor=cursor,
             live=True,
@@ -1256,20 +1265,23 @@ def reports_payload(room: Room, *, home_program: str | None, program: str | None
 
 # @beacon[
 #   id=opc-v2@managers_payload,
-#   slice_labels=opc-v2,opc-v2-reader,opc-manager,
+#   slice_labels=opc-v2,opc-v2-reader,opc-manager,opc-session-lifecycle,
 #   kind=ast,
-#   comment=GET /api/v2/managers reads the primary holder and open Managers (every seat_roles manager_conversations role: primary and sub-session) from Room; forwards seat and holds_seat beside is_primary (entry id == Room.seat role:primary holder) for exact parity with /api/v2/sessions/<sid>, and sets primary_seat_number from the held primary or Room.seat_latest_number when no holder exists. Display names never choose parent identity.,
+#   comment=GET /api/v2/managers reads the primary holder, running Managers via Room.running_sessions and non-purged stopped Managers from every Room.stopped_sessions page, using seat_roles manager_conversations for primary and sub-session membership; forwards live_state, ended_by_act, purge_state, seat and holds_seat beside is_primary (entry id == Room.seat role:primary holder) for exact parity with /api/v2/sessions/<sid>, and sets primary_seat_number from the held primary or Room.seat_latest_number when no holder exists. Display names never choose parent identity.,
 # ]
 def managers_payload(room: Room) -> dict[str, Any]:
-    """Open Managers and Room's exact primary seat number, retaining closed-primary sub-session starts."""
+    """Running and non-purged stopped Managers with Room's exact primary seat number."""
     seat = answer_data(room.seat("role:primary"), "Room.seat")
     primary = seat.get("holder")
     primary_seat_number = seat.get("seat_number") if seat.get("status") == "held" else None
     if seat.get("status") == "no_holder":
         latest = answer_data(room.seat_latest_number("role:primary"), "Room.seat_latest_number")
         primary_seat_number = latest["seat_number"]
-    sessions = [row for role in seat_roles.manager_conversation_roles()
-                for row in answer_items(room.open_sessions(role=role), "Room.open_sessions")]
+    manager_roles = seat_roles.manager_conversation_roles()
+    sessions = [row for role in manager_roles
+                for row in answer_items(room.running_sessions(role=role), "Room.running_sessions")]
+    sessions.extend(row for row in drain(room, "stopped_sessions")
+                    if row["role"] in manager_roles and row["purge_state"] != "purged")
     names = marks_bridge.read_global_marks(marks_bridge.USE_DEFAULT_ENGINE_DB, room=room).get("sessions") or {}
     managers: list[dict[str, Any]] = []
     for row in sessions:
@@ -1277,6 +1289,9 @@ def managers_payload(room: Room) -> dict[str, Any]:
         managers.append({
             "id": entry["id"],
             "runtime": entry["runtime"],
+            "live_state": entry["live_state"],
+            "ended_by_act": entry["ended_by_act"],
+            "purge_state": entry["purge_state"],
             "state": entry["state"],
             "shows": entry["shows"],
             "turn_live": entry["turn_live"],

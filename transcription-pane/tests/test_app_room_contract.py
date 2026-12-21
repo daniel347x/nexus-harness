@@ -53,8 +53,8 @@ def test_claude_events_read_the_recorded_senders_from_a_real_room(app, tmp_path)
     _ensure_store()
     transcript = _transcript(tmp_path / "claude.jsonl")
     _write("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, "
-           "transcript_path, engine_session_id, started_at, generation) "
-           "VALUES (?, 'claude', 'manager', 0, 0, 0, ?, ?, 1800000000.0, 1)",
+           "transcript_path, engine_session_id, started_at, generation, live_state, last_activity_at) "
+           "VALUES (?, 'claude', 'manager', 0, 0, 0, ?, ?, 1800000000.0, 1, 'running', 1800000000.0)",
            (SID, str(transcript), SID[3:]))
     _message(1, "passed", "u-1", "dan")
     _, base = app
@@ -111,13 +111,16 @@ APP_ROOM_CALLS = [
                       "created_after": 0.0}),                                          # standing_agents.py
     *[("messages", (), {"passed_to": SID_X, "state": state, "limit": 200})
       for state in ("passed", "not known", "returned")],                               # server.py events
-    ("open_sessions", (), {}),                                                         # claude_accounts.py
-    ("open_sessions", (), {"engine": "claude"}),                                       # server.py
-    ("open_sessions", (), {"engine": "antigravity"}),                                  # server.py
-    ("open_sessions", (), {"engine": "opencode"}),                                     # native_status / server
-    ("open_sessions", (), {"role": "manager", "live": False}),                         # claude_live.py
-    ("open_sessions", (), {"socket": "[ap:ABC123]"}),                                  # pane_room / view_writer
-    ("open_sessions", (), {"program": "[ap:ABC123]"}),                                 # pane_room.py
+    ("running_sessions", (), {}),                                                      # claude_accounts.py (§2.2)
+    ("running_sessions", (), {"engine": "claude"}),                                    # server.py (§2.2)
+    ("running_sessions", (), {"engine": "antigravity"}),                               # server.py (§2.2)
+    ("running_sessions", (), {"engine": "opencode"}),                                  # native_status / server (§2.2)
+    ("running_sessions", (), {"role": "manager", "live": False}),                      # claude_live.py (§2.2)
+    ("running_sessions", (), {"socket": "[ap:ABC123]"}),                               # pane_room / view_writer (§2.2)
+    ("running_sessions", (), {"program": "[ap:ABC123]"}),                              # pane_room.py (§2.2)
+    ("stopped_sessions", (), {}),                                                      # server.py (§2.2)
+    ("stopped_sessions", (), {"engine": "claude"}),                                    # server.py (§2.2)
+    ("sessions", (), {"program": "[ap:ABC123]", "live_state": "stopped"}),             # manager-v2/reader.py (§2.2)
     ("owed", (), {"program": "[ap:ABC123]", "limit": 20}),                             # pane_program_cards -> ProgramCards.load
     ("program", ("[ap:ABC123]",), {}),                                                 # pane_room / cards
     ("program", ("[ap:ABC123]",), {"live": False}),                                    # pane_tokens / view_writer / ProgramCards.load

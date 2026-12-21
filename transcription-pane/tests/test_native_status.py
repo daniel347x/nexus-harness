@@ -29,7 +29,7 @@ class FakeRoom:
         self.calls = []
         self.store = FakeStore()
 
-    def open_sessions(self, *, engine=None):
+    def running_sessions(self, *, engine=None):  # §2.2 Room.running_sessions
         self.calls.append(engine)
         if self.error is not None:
             raise self.error
@@ -85,14 +85,14 @@ def test_an_unreadable_active_count_is_a_named_error_beside_the_server_answer():
     room = FakeRoom({'ok': False, 'message': 'unknown_coverage: the store is not built'})
     payload = owner(room=room).status()[1]
     assert payload['reading']['opencode']['ok'] is True
-    assert payload['reading']['opencode']['activeError'].startswith('Room.open_sessions(engine="opencode") answered:')
+    assert payload['reading']['opencode']['activeError'].startswith('Room.running_sessions(engine="opencode") answered:')  # §2.2
     assert payload['reading']['items'][0]['key'] == 'opencode-sessions'
 
 
 def test_a_room_that_will_not_open_is_a_named_error_never_a_crash():
     payload = owner(room=FakeRoom(error=OSError('no engine store'))).status()[1]
     assert payload['reading']['opencode']['activeError'].startswith(
-        'Room.open_sessions(engine="opencode") could not be read: OSError')
+        'Room.running_sessions(engine="opencode") could not be read: OSError')  # §2.2
     assert payload['ok'] is True
 
 

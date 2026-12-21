@@ -80,7 +80,7 @@ def room_session(session_id):
 
 
 def room_open_managers():
-    """Room's unclosed Manager rows (``items``) for this request, from one store it closes itself."""
+    """Room's running Manager rows (``items``) for this request, from one store it closes itself."""
     from engine.room import Room
     from engine.store import Store, StoreError
     try:
@@ -88,17 +88,17 @@ def room_open_managers():
     except StoreError as error:
         raise ReaderError(503, 'read-failure', f'the engine store could not open: {error}') from error
     try:
-        answer = Room.over(store).open_sessions(role='manager', live=False)
+        answer = Room.over(store).running_sessions(role='manager', live=False)
     except StoreError as error:
         raise ReaderError(503, 'read-failure', f'the engine store could not answer: {error}') from error
     finally:
         store.close()
     if not answer.get('ok'):
         raise ReaderError(503, 'read-failure',
-                          f"Room.open_sessions(role='manager') answered {answer.get('code') or 'no envelope'}")
+                          f"Room.running_sessions(role='manager') answered {answer.get('code') or 'no envelope'}")
     items = answer.get('items')
     if not isinstance(items, list):
-        raise ReaderError(503, 'read-failure', 'Room.open_sessions(role=\'manager\') returned no items list')
+        raise ReaderError(503, 'read-failure', 'Room.running_sessions(role=\'manager\') returned no items list')
     return items
 
 
@@ -467,32 +467,34 @@ class ClaudeFacade:
 
     @staticmethod
     def _terminal(record):
-        """Ended, from Room's recorded facts: a close request, or a process read of gone."""
+        """Ended or stopped, from Room's recorded facts: purged, stopped, ended by act, or process gone."""
         if not isinstance(record, dict):
             return False
-        return record.get('close_requested_at') is not None or record.get('process') == 'gone'
+        return (record.get('purge_state') == 'purged'
+                or record.get('live_state') == 'stopped'
+                or record.get('ended_by_act') is True
+                or record.get('process') == 'gone')
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._capabilities,
     #   slice_labels=opc-pane,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=One rule per App capability from Room's recorded row: controls and nativeInput need a live process on a row that Room.session_is_closed does not close (the flag or an everyday park); reconnect follows the terminal flag alone (a Manager, claude or antigravity, process gone), so idle- and everyday-parked Managers stay resumable.,
+    #   comment=One rule per App capability from Room's recorded row (spec [ap:40QKKD] §2.2, §8.2): controls and nativeInput need a live process on a non-purged running row whose generation was not ended by our act; reconnect needs a non-purged Manager (claude or antigravity) whose process is gone, so act-stopped, crashed and planned-purge Managers stay resumable.,
     # ]
     @classmethod
     def _capabilities(cls, record):
         """What this recorded row permits right now, one rule per capability.
 
-        ``controls`` and ``nativeInput`` need a live Claude/Neon process on a row that is not closed under
-        Core close semantics (``Room.session_is_closed``: the flag, or an everyday park, whose stop may still
-        be owed); ``reconnect`` is the locked App rule (a Manager, engine claude or antigravity, no terminal
-        close flag, process gone), so an idle- or everyday-parked Manager stays resumable; ``history`` and
-        ``context`` need a recorded transcript path; ``subagents`` and ``inspect`` are Claude-only surfaces."""
-        from engine.room import Room
-
+        ``controls`` and ``nativeInput`` need a live Claude/Neon process on a non-purged running row that is
+        neither stopped nor ended by our stop act; ``reconnect`` is the locked App rule (a Manager, engine
+        claude or antigravity, not purged, process gone), so act-stopped, crashed, and planned-purge Managers
+        stay resumable; ``history`` and ``context`` need a recorded transcript path; ``subagents`` and
+        ``inspect`` are Claude-only surfaces."""
         engine = record.get('engine')
         process = record.get('process')
-        closed = record.get('close_requested_at') is not None
-        alive = process == 'alive' and not Room.session_is_closed(record)
+        purged = record.get('purge_state') == 'purged'
+        stopped_or_ending = record.get('live_state') == 'stopped' or record.get('ended_by_act') is True
+        alive = process == 'alive' and not purged and not stopped_or_ending
         manager = record.get('role') == 'Manager'
         transcript = bool(record.get('transcript_path'))
         return {'history': transcript,
@@ -502,19 +504,22 @@ class ClaudeFacade:
                 'nativeInput': bool(manager and alive),
                 'controls': bool(engine in ('claude', 'antigravity') and alive),
                 'subagents': engine == 'claude',
-                'reconnect': bool(manager and engine in ('claude', 'antigravity') and not closed
+                'reconnect': bool(manager and engine in ('claude', 'antigravity') and not purged
                                   and process == 'gone')}
 
     @classmethod
     def _lifecycle_word(cls, record):
         """The display word beside Room's recorded facts: live / pending / sleeping / ended."""
         process = record.get('process')
-        closed = record.get('close_requested_at') is not None
+        purged = record.get('purge_state') == 'purged'
+        stopped_or_ending = record.get('live_state') == 'stopped' or record.get('ended_by_act') is True
+        if purged:
+            return 'ended'
         if process == 'alive':
-            return 'pending' if closed else 'live'
+            return 'pending' if stopped_or_ending else 'live'
         if process == 'gone':
-            # A Manager that ended without a close request is asleep: Send reconnects it.
-            return 'sleeping' if record.get('role') == 'Manager' and not closed else 'ended'
+            # A non-purged Manager whose process is gone is asleep: Send reconnects it.
+            return 'sleeping' if record.get('role') == 'Manager' else 'ended'
         return 'pending'
 
     @classmethod
@@ -524,8 +529,8 @@ class ClaudeFacade:
             return ['only a registered Manager conversation is reconnected by the App.']
         if record.get('engine') not in ('claude', 'antigravity'):
             return ['this engine has no App reconnect act.']
-        if record.get('close_requested_at') is not None:
-            return ['it is closed; start a fresh Manager with New Manager.']
+        if record.get('purge_state') == 'purged':
+            return ['it has been deleted from disk; start a fresh Manager with New Manager.']
         if record.get('process') == 'alive':
             return ['it is still alive; reconnect is for a conversation whose process is gone.']
         if record.get('process') != 'gone':
@@ -537,12 +542,15 @@ class ClaudeFacade:
         return not cls._reconnect_blockers(record)
 
     def _successor_for(self, state):
-        """The newest live Manager in this workspace, from Room's open managers (display only)."""
+        """The newest live Manager in this workspace, from Room's running managers (display only)."""
         if state.get('role') != 'Manager':
             return None, True
         rows = [row for row in self.open_managers()
                 if isinstance(row, dict) and row.get('id') != state.get('execution_id')
-                and row.get('process') == 'alive' and row.get('close_requested_at') is None
+                and row.get('process') == 'alive'
+                and row.get('live_state') != 'stopped'
+                and row.get('ended_by_act') is not True
+                and row.get('purge_state') != 'purged'
                 and (state.get('engine') == 'antigravity' or row.get('cwd') == state.get('cwd'))]
         if not rows:
             return None, True
@@ -585,6 +593,8 @@ class ClaudeFacade:
         successor, _known = self._successor_for(state)
         replacement = ('The live Manager is ' + successor['title'] + '.' if successor else
                        'No live Manager in this workspace is ready yet; the list reads Room on every refresh.')
+        if state.get('purge_state') == 'purged':
+            return 'This Manager has been deleted from disk. ' + replacement
         if self._lifecycle_word(state) == 'sleeping':
             return 'This Manager is sleeping (reconnects on Send). ' + replacement
         return 'This Manager has ended. ' + replacement + ' Send to it reconnects the conversation.'

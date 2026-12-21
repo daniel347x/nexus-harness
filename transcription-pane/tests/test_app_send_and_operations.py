@@ -195,15 +195,17 @@ def app():
         instance.close()
 
 
-def session_row(sid, *, engine="claude", generation=3, process="gone", close_requested_at=None):
-    """Exactly the recorded facts `POST /api/claude/reconnect` reads from Room.session(S)."""
+def session_row(sid, *, engine="claude", generation=3, process="gone",
+                live_state="running", stop_act_generation=None, ended_by_act=False, purge_state=None):
+    """Exactly the recorded facts `POST /api/claude/reconnect` reads from Room.session(S) (§2.2)."""
     return {"id": sid, "engine": engine, "generation": generation, "process": process,
-            "close_requested_at": close_requested_at}
+            "live_state": live_state, "stop_act_generation": stop_act_generation,
+            "ended_by_act": ended_by_act, "purge_state": purge_state}
 
 
 @pytest.fixture
 def engine_store():
-    """The App's own default engine store on this test's tmp_path, migrated, with one open row."""
+    """The App's own default engine store on this test's tmp_path, migrated, with one running row (§2.1)."""
     owner = Store.open(create=True)
     state_schema.ensure(owner)
     app_schema.ensure(owner)
@@ -211,8 +213,9 @@ def engine_store():
     refusals_schema.ensure(owner)
     try:
         with owner.write("state") as tx:
-            tx.execute("INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done) "
-                       "VALUES (?, 'claude', 'manager', 2, 0, 0, 0)", (CLOSE_SID,))
+            tx.execute("INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done, "
+                       "live_state, last_activity_at) "
+                       "VALUES (?, 'claude', 'manager', 2, 0, 0, 0, 'running', 1000.0)", (CLOSE_SID,))
         yield owner
     finally:
         owner.close()
@@ -268,8 +271,8 @@ def test_send_to_a_gone_session_resumes_before_it_sends(app, engine_store, tmp_p
     with engine_store.write("state") as tx:
         tx.execute(
             "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done, "
-            "pid, pid_start, boot_id, started_at) "
-            "VALUES ('cc-gone', 'claude', 'manager', 3, 0, 0, 0, 99123, 777, 'boot-app', 1000.0)"
+            "pid, pid_start, boot_id, started_at, live_state, last_activity_at) "
+            "VALUES ('cc-gone', 'claude', 'manager', 3, 0, 0, 0, 99123, 777, 'boot-app', 1000.0, 'running', 1000.0)"
         )
     events = []
 
@@ -301,15 +304,70 @@ def test_send_to_a_gone_session_resumes_before_it_sends(app, engine_store, tmp_p
     assert stored["author_kind"] == "dan_app"
 
 
-def test_close_press_uses_the_attested_core_act_or_its_own_name(app, engine_store, tmp_path, monkeypatch):
-    # Unattested caller refuses 403 not_attested and writes nothing.
-    setup_attested_app(tmp_path, monkeypatch, attest=False)
-    closed_sid = "cc-99999999-2222-3333-4444-555555555555"
+def test_p1_app_send_resumes_stopped_and_refuses_purged_sessions(app, engine_store, tmp_path, monkeypatch):
+    """§9 P1 App case (§4.3, §5.1, §6.2): POST /api/send resumes stopped rows across all three engines and refuses purged 409 target_deleted."""
+    setup_attested_app(tmp_path, monkeypatch, attest=True)
+    setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-app")
     with engine_store.write("state") as tx:
         tx.execute(
             "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done, "
-            "close_requested_at, close_requested_by) VALUES (?, 'claude', 'worker', 1, 0, 0, 0, 99.0, 'app:oc-manager-app')",
-            (closed_sid,),
+            "pid, pid_start, boot_id, started_at, live_state, last_activity_at, stop_act_generation) "
+            "VALUES ('cc-p1-stop', 'claude', 'manager', 2, 0, 0, 0, 99201, 701, 'boot-app', 1000.0, 'stopped', 1050.0, 2)"
+        )
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done, "
+            "pid, pid_start, boot_id, started_at, live_state, last_activity_at, stop_act_generation) "
+            "VALUES ('agy-p1-stop', 'antigravity', 'manager', 3, 0, 0, 0, 99202, 702, 'boot-app', 1000.0, 'stopped', 1050.0, 3)"
+        )
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done, "
+            "started_at, live_state, last_activity_at) "
+            "VALUES ('ses_p1stop0001', 'opencode', 'manager', NULL, 0, 0, 0, 1000.0, 'stopped', 1050.0)"
+        )
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done, "
+            "pid, pid_start, boot_id, started_at, live_state, last_activity_at, stop_act_generation) "
+            "VALUES ('cc-p1-purged', 'claude', 'manager', 2, 0, 0, 0, 99203, 703, 'boot-app', 1000.0, 'stopped', 1050.0, 2)"
+        )
+    with engine_store.write("purge") as tx:
+        tx.execute(
+            "INSERT INTO purges (target, engine, state, plan_count, members_json) "
+            "VALUES ('cc-p1-purged', 'claude', 'purged', 0, '[]')"
+        )
+    resumed = []
+
+    def allow_resume(sid, **kw):
+        assert engine_store.read('SELECT id FROM messages WHERE "to" = ?', (sid,)) == [], \
+            "resume must run strictly before Mail insertion (§4.3)"
+        resumed.append((sid, kw["expect_generation"], kw["attested_actor"], kw["door"]))
+        gen = kw["expect_generation"]
+        return {"session": sid, "generation": (gen + 1) if isinstance(gen, int) else None}
+
+    dan = app(store=engine_store, access_verifier=verifier(), resume_session=allow_resume)
+    for idx, (sid, gen) in enumerate((("cc-p1-stop", 2), ("agy-p1-stop", 3), ("ses_p1stop0001", None)), start=1):
+        st, reply = dan.call("POST", "/api/send", {
+            "target": f"session:{sid}", "messageUuid": f"p1-stop-{idx}", "submitted": "wake up"
+        }, headers=dan_door())
+        assert st == 200 and reply["created"] is True, (sid, st, reply)
+        assert (sid, gen, True, "cloudflare_access:" + EMAIL) in resumed
+
+    st_p, r_p = dan.call("POST", "/api/send", {
+        "target": "session:cc-p1-purged", "messageUuid": "p1-purged-1", "submitted": "gone?"
+    }, headers=dan_door())
+    assert (st_p, r_p["status"]) == (409, "target_deleted")
+    assert engine_store.read('SELECT id FROM messages WHERE "to" = ?', ("cc-p1-purged",)) == []
+
+
+def test_close_press_uses_the_attested_core_act_or_its_own_name(app, engine_store, tmp_path, monkeypatch):
+    # Unattested caller refuses 403 not_attested and writes nothing (§4.1).
+    setup_attested_app(tmp_path, monkeypatch, attest=False)
+    stopped_sid = "cc-99999999-2222-3333-4444-555555555555"
+    with engine_store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done, "
+            "live_state, last_activity_at, stop_act_generation) "
+            "VALUES (?, 'claude', 'worker', 1, 0, 0, 0, 'stopped', 99.0, 1)",
+            (stopped_sid,),
         )
 
     host_calls: list[tuple[str, dict[str, Any]]] = []
@@ -328,15 +386,14 @@ def test_close_press_uses_the_attested_core_act_or_its_own_name(app, engine_stor
             }
 
     dan_unattested = app(store=engine_store, access_verifier=verifier(), host=FakeHost())
-    status, reply = dan_unattested.call("POST", "/api/session/close", {"targetRef": closed_sid}, headers=dan_door())
-    # Close spec [ap:8A9S5O] rev 14 Defect 3: no early already_closed on a set flag; oc_seat.park_session decides
-    # after attestation (a flagged row is the close_session stop retry, a process not known is refused).
+    status, reply = dan_unattested.call("POST", "/api/session/close", {"targetRef": stopped_sid}, headers=dan_door())
+    # §4.1: oc_seat.stop_session enforces attestation before acting on a stopped or running row.
     assert status == 403 and reply["status"] in ("not_attested", "act_not_listed")
-    assert stored_row(engine_store, closed_sid)["close_requested_at"] == 99.0, "a refused press wrote nothing"
+    assert stored_row(engine_store, stopped_sid)["live_state"] == "stopped", "a refused press wrote nothing"
 
     status, reply = dan_unattested.call("POST", "/api/session/close", {"targetRef": CLOSE_SID}, headers=dan_door())
     assert status == 403 and reply["status"] in ("not_attested", "act_not_listed")
-    assert stored_row(engine_store, CLOSE_SID)["close_requested_at"] is None, "a refused close wrote nothing"
+    assert stored_row(engine_store, CLOSE_SID)["live_state"] == "running", "a refused close wrote nothing"
     assert host_calls == []
 
     # Loopback refuses 403 dan_door_required.
@@ -344,14 +401,14 @@ def test_close_press_uses_the_attested_core_act_or_its_own_name(app, engine_stor
     status, reply = loopback.call("POST", "/api/session/close", {"targetRef": CLOSE_SID})
     assert (status, reply["status"]) == (403, "dan_door_required")
 
-    # Attested App with Dan door closes through oc_seat.close_session and stops the engine once.
+    # Attested App with Dan door closes through the one stop door oc_seat.stop_session (§4.1).
     setup_attested_app(tmp_path, monkeypatch, attest=True)
     dan = app(store=engine_store, access_verifier=verifier(), host=FakeHost())
     status, reply = dan.call("POST", "/api/session/close", {"targetRef": CLOSE_SID}, headers=dan_door())
-    assert (status, reply["status"]) == (200, "close_requested")
-    assert reply["session"] == CLOSE_SID and reply["changed"] is True and reply["route"] == "park"
+    assert (status, reply["status"]) == (200, "stopped")
+    assert reply["session"] == CLOSE_SID and reply["changed"] is True
     row = stored_row(engine_store, CLOSE_SID)
-    assert (row["parked_reason"], row["close_requested_at"]) == ("everyday", None)  # everyday park; flag unset
+    assert (row["live_state"], row["stop_act_generation"]) == ("stopped", 2)  # §4.1 act-stop mark
     assert host_calls == [("close_session", {"session_id": CLOSE_SID, "generation": 2})]
 
 
@@ -386,8 +443,8 @@ def test_launch_manager_route_wires_f4_launch_manager_session(app, tmp_path, mon
                     with store.write("state") as tx:
                         tx.execute(
                             "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, "
-                            "close_on_done, pid, pid_start, boot_id, started_at) "
-                            "VALUES (?, 'claude', 'manager', 1, 0, 0, 0, ?, 111, 'boot-app', 1000.0)",
+                            "close_on_done, pid, pid_start, boot_id, started_at, live_state, last_activity_at) "
+                            "VALUES (?, 'claude', 'manager', 1, 0, 0, 0, ?, 111, 'boot-app', 1000.0, 'running', 1000.0)",
                             (sid, pid),
                         )
                     return {"session": sid}
@@ -399,8 +456,8 @@ def test_launch_manager_route_wires_f4_launch_manager_session(app, tmp_path, mon
                     with store.write("state") as tx:
                         tx.execute(
                             "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, "
-                            "close_on_done, pid, pid_start, boot_id, started_at) "
-                            "VALUES (?, 'antigravity', 'manager', 1, 0, 0, 0, ?, 222, 'boot-app', 1000.0)",
+                            "close_on_done, pid, pid_start, boot_id, started_at, live_state, last_activity_at) "
+                            "VALUES (?, 'antigravity', 'manager', 1, 0, 0, 0, ?, 222, 'boot-app', 1000.0, 'running', 1000.0)",
                             (sid, pid),
                         )
                     return {"session": sid}
@@ -449,7 +506,7 @@ def test_launch_manager_route_wires_f4_launch_manager_session(app, tmp_path, mon
         assert st == 200 and r2["engine"] == "opencode" and r2["sid"] == r2["session"] == "ses_mgr_00001"
         assert r2["seat_number"] == 2
         outgoing = Room.over(store).session("cc-mgr-1", live=False)["data"]
-        assert outgoing["close_requested_at"] is None
+        assert outgoing["live_state"] == "running"  # §4.3: hand-over without handoff_close_outgoing leaves outgoing running
 
         # Close OpenCode Manager, then seat Antigravity Manager (seat_number=3).
         st, _ = srv.call("POST", "/api/session/close", {"targetRef": "ses_mgr_00001"}, headers=dan_door())
@@ -496,8 +553,8 @@ def test_launch_manager_primary_opening_inserts_single_m1_row_verbatim(app, tmp_
                     with store.write("state") as tx:
                         tx.execute(
                             "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, "
-                            "close_on_done, pid, pid_start, boot_id, started_at, label) "
-                            "VALUES (?, 'claude', 'manager', 1, 0, 0, 0, ?, 111, 'boot-app', 1000.0, ?)",
+                            "close_on_done, pid, pid_start, boot_id, started_at, label, live_state, last_activity_at) "
+                            "VALUES (?, 'claude', 'manager', 1, 0, 0, 0, ?, 111, 'boot-app', 1000.0, ?, 'running', 1000.0)",
                             (sid, pid, title),
                         )
                     return {"session": sid}
@@ -511,8 +568,8 @@ def test_launch_manager_primary_opening_inserts_single_m1_row_verbatim(app, tmp_
                     with store.write("state") as tx:
                         tx.execute(
                             "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, "
-                            "close_on_done, pid, pid_start, boot_id, started_at, label) "
-                            "VALUES (?, 'antigravity', 'manager', 1, 0, 0, 0, ?, 222, 'boot-app', 1000.0, ?)",
+                            "close_on_done, pid, pid_start, boot_id, started_at, label, live_state, last_activity_at) "
+                            "VALUES (?, 'antigravity', 'manager', 1, 0, 0, 0, ?, 222, 'boot-app', 1000.0, ?, 'running', 1000.0)",
                             (sid, pid, title),
                         )
                     return {"session": sid}
@@ -531,12 +588,12 @@ def test_launch_manager_primary_opening_inserts_single_m1_row_verbatim(app, tmp_
 
         monkeypatch.setattr(oc_client, "oc_create_session", fake_oc_create)
         monkeypatch.setattr(oc_client, "oc_interrupt", lambda _sid: (200, {}))
-        # Seed a closed prior primary seat 430 so primary launches omit `number` just like Desktop and Phone.
+        # Seed a stopped prior primary seat 430 so primary launches omit `number` just like Desktop and Phone (§2.1).
         with store.write("state") as tx:
             tx.execute(
                 "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, generation, "
-                "covered_seq, close_on_done, started_at, close_requested_at, close_requested_by) "
-                "VALUES ('cc-prev-430', 'claude', 'manager', 'role:primary', 430, 0, 1, 0, 0, 900.0, 950.0, 'app:oc-manager-app')"
+                "covered_seq, close_on_done, started_at, live_state, last_activity_at, stop_act_generation) "
+                "VALUES ('cc-prev-430', 'claude', 'manager', 'role:primary', 430, 0, 1, 0, 0, 900.0, 'stopped', 950.0, 1)"
             )
         srv = app(store=store, access_verifier=verifier(), host=FakeHost())
 
@@ -584,11 +641,12 @@ def test_launch_manager_primary_opening_inserts_single_m1_row_verbatim(app, tmp_
         store.close()
 
 
-def test_reconnect_resumes_only_gone_unclosed_claude(app, engine_store):
+def test_reconnect_resumes_only_gone_unpurged_claude_and_neon(app, engine_store):
     rows = {
         "cc-gone": session_row("cc-gone"),
+        "cc-stopped": session_row("cc-stopped", live_state="stopped", stop_act_generation=3, ended_by_act=True),
         "cc-alive": session_row("cc-alive", process="alive"),
-        "cc-closed": session_row("cc-closed", close_requested_at=12.5),
+        "cc-purged": session_row("cc-purged", live_state="stopped", stop_act_generation=3, ended_by_act=True, purge_state="purged"),
         "cc-stale": session_row("cc-stale", generation=4),
         "ses-opencode": session_row("ses-opencode", engine="opencode"),
         "agy-gone": session_row("agy-gone", engine="antigravity"),
@@ -610,16 +668,20 @@ def test_reconnect_resumes_only_gone_unclosed_claude(app, engine_store):
     assert (status, reply["status"]) == (409, "stale_generation")
     status, reply = reconnect("cc-alive", 3)
     assert (status, reply["status"]) == (409, "process_alive"), "an alive process is never resumed twice"
-    status, reply = reconnect("cc-closed", 3)
-    assert (status, reply["status"]) == (409, "close_requested")
+    # §5.1 / §6.2: only purged refuses 409 target_deleted; stopped non-purged resumes (§4.3).
+    status, reply = reconnect("cc-purged", 3)
+    assert (status, reply["status"]) == (409, "target_deleted")
     status, reply = reconnect("ses-opencode", 3)
     assert (status, reply["status"]) == (409, "wrong_engine"), "Reconnect is Claude and Antigravity only"
     status, reply = reconnect("cc-gone", 3)
+    assert status == 200 and reply["result"]["generation"] == 4
+    status, reply = reconnect("cc-stopped", 3)
     assert status == 200 and reply["result"]["generation"] == 4
     status, reply = reconnect("agy-gone", 3)
     assert status == 200 and reply["result"]["generation"] == 4
     assert resumed == [
         ("cc-gone", 3, False, True, "cloudflare_access:" + EMAIL),
+        ("cc-stopped", 3, False, True, "cloudflare_access:" + EMAIL),
         ("agy-gone", 3, False, True, "cloudflare_access:" + EMAIL),
     ]
 
@@ -627,5 +689,5 @@ def test_reconnect_resumes_only_gone_unclosed_claude(app, engine_store):
     status, reply = loopback.call("POST", "/api/claude/reconnect", {"targetRef": "cc-gone", "generation": 3})
     assert (status, reply["status"]) == (403, "dan_door_required")
     assert room.calls == [("session", sid) for sid in
-                          ("cc-stale", "cc-alive", "cc-closed", "ses-opencode", "cc-gone", "agy-gone")], \
+                          ("cc-stale", "cc-alive", "cc-purged", "ses-opencode", "cc-gone", "cc-stopped", "agy-gone")], \
         "each press read its recorded row; the loopback press was refused a Dan door before any read"

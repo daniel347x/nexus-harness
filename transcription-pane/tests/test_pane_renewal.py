@@ -148,7 +148,7 @@ def test_accounts_status_exposes_advance_renewal_warning_thresholds_for_ui(tmp_p
                 {'label': 'personal', 'signed_in_at': '2027-01-01T00:00:00Z'},
             ]}}
 
-        def open_sessions(self):
+        def running_sessions(self):  # §2.2 Room.running_sessions
             return {'ok': True, 'items': []}
 
     cfg = tmp_path / '.oc_config.json'

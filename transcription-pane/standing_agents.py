@@ -118,7 +118,7 @@ def run_child(argv, cwd):
 #   id=opc-pane@_role_reading,
 #   slice_labels=opc-pane,opc-app-surface,opc-session-lifecycle,
 #   kind=ast,
-#   comment=One held role's seat and holder facts from Room: stopped/closing when Room.session_is_closed holds (the flag or an everyday park), parked when the holder is idle-parked (logically open; Mail wakes it through session recovery), stopped when its process is gone, unknown when not known, else covering.,
+#   comment=One held role's seat and holder facts from Room (spec [ap:40QKKD] §2.2, §4.3, §5.1, P11): stopped when purged (deleted), stood down (Room.stood_down), act-stopped (wakes on a message), crashed (process gone), or live_state stopped; unknown when process is not known; else covering.,
 # ]
 def _role_reading(room, name):
     """One held role's seat and holder facts; the status word states only what the core recorded."""
@@ -144,12 +144,16 @@ def _role_reading(room, name):
         raise StandingError(503, 'unavailable', f'Room.session({holder}) answered: {message or "no reading"}')
     session = session_answer.get('data') or {}
     process = session.get('process')
-    if Room.session_is_closed(session):  # the flag, or an everyday park: closed for routing
-        status, reason = 'stopped', 'its holder is closing'
-    elif session['parked_reason'] == 'idle':  # logically open; Mail wakes it through session recovery
-        status, reason = 'parked', 'its holder is idle-parked; a message wakes it'
+    if session.get('purge_state') == 'purged':
+        status, reason = 'stopped', 'its holder has been deleted from disk'
+    elif room.stood_down(session):
+        status, reason = 'stopped', 'its holder is stood down'
+    elif session.get('ended_by_act') is True:
+        status, reason = 'stopped', 'its holder is stopped; a message wakes it'
     elif process == 'gone':
         status, reason = 'stopped', 'its holder process is gone'
+    elif session.get('live_state') == 'stopped':
+        status, reason = 'stopped', 'its holder is stopped; a message wakes it'
     elif process == 'not known':
         status, reason = 'unknown', 'its holder process could not be read'
     else:
@@ -165,7 +169,7 @@ def _role_reading(room, name):
 #   id=opc-pane@StandingAgents,
 #   slice_labels=opc-pane,opc-allocator-agent,opc-app-surface,
 #   kind=ast,
-#   comment=GET /api/standing-agents and its inbox log's owner, read fresh per request: every held role from config/standing_roles.toml (OC_STANDING_ROLES aware, never a hardcoded pair) through Room.seat + Room.session (covering while an open holder holds the seat with a live process; stopped when none, closing or gone; unknown when its process cannot be read), the engine loop through systemctl show oc-engine, and the inbox history through Room.messages for role:inbox. Zero cache, TTL, worker thread, child status read or private event log; an unreadable core or declaration answers by name.,
+#   comment=GET /api/standing-agents and its inbox log's owner, read fresh per request: every held role from config/standing_roles.toml (OC_STANDING_ROLES aware, never a hardcoded pair) through Room.seat + Room.session + Room.stood_down (covering while a running, non-stood-down holder has a live process; stopped when none, purged, stood down, stopped or gone; unknown when its process cannot be read), the engine loop through systemctl show oc-engine, and the inbox history through Room.messages for role:inbox. Zero cache, TTL, worker thread, child status read or private event log; an unreadable core or declaration answers by name.,
 # ]
 class StandingAgents:
     def __init__(self, *, room=None, roles=None, clock=None, engine=None):

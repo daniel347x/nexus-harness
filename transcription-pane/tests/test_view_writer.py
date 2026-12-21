@@ -185,7 +185,7 @@ class FakeRoom:
     def __init__(self, sessions=None, sockets=None, programs=None, seats=None):
         self.sessions, self.sockets, self.programs, self.seats = sessions or {}, sockets or {}, programs or {}, seats or {}
 
-    def open_sessions(self, *, socket):
+    def running_sessions(self, *, socket):  # §2.2 Room.running_sessions
         items = [self.sessions[sid] for sid in self.sockets.get(socket, [])]
         return {'ok': True, 'items': items}
 
@@ -375,8 +375,9 @@ def test_claude_live_candidate_uses_real_facade_live_address_and_events(tmp_path
         'generation': 2,
         'role': 'worker',
         'process': 'alive',
-        'close_requested_at': None,
-        'parked_reason': None,
+        'live_state': 'running',  # §2.2
+        'ended_by_act': False,
+        'purge_state': None,
         'engine_session_id': native_uuid,
         'transcript_path': str(transcript),
         'socket': '[ap:G47T06]',
@@ -439,8 +440,9 @@ def test_antigravity_live_candidate_uses_real_facade_live_address_and_events(tmp
         'generation': 1,
         'role': 'worker',
         'process': 'alive',
-        'close_requested_at': None,
-        'parked_reason': None,
+        'live_state': 'running',  # §2.2
+        'ended_by_act': False,
+        'purge_state': None,
         'engine_session_id': native_uuid,
         'transcript_path': str(transcript),
         'socket': '[ap:G47T06]',

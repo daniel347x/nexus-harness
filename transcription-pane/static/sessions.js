@@ -248,16 +248,9 @@
       const k = String(meta?.kind || '').toLowerCase();
       return !!meta && (meta.is_manager === true || r === 'manager' || r === 'manager_sub' || k === 'manager');
     }
-    function managerSendable(m) { return !!m && m.state !== 'ended' && m.state !== 'closed'; }
+    function managerSendable(m) { return !!m && m.purge_state !== 'purged' && m.state !== 'ended'; }
     function openCodeManagerClaim(row) {
       return !!row && !archived(row) && (row.manager === true || row.is_manager === true || String(row.role || '').toLowerCase() === 'manager' || String(row.role || '').toLowerCase() === 'manager_sub' || String(row.kind || '').toLowerCase() === 'manager');
-    }
-    // The stored park reason as a badge (spec [ap:8A9S5O] rev 14): idle is still open (sleeping, its process freed);
-    // everyday is closed for routing yet resumable while its terminal close flag is unset. Never inferred.
-    function parkBadge(reason, closeRequestedAt) {
-      if (reason === 'idle') return 'idle · parked';
-      if (reason === 'everyday') return closeRequestedAt == null ? 'closed · parked, resumable' : 'closed';
-      return null;
     }
     function openCodeManagerTarget(row) {
       return isOpenCode(row) && !row.managerIdentityChanged && row.target?.backend === 'opencode' &&
@@ -322,10 +315,11 @@
         return session;
       }
       if (eng === 'claude' || eng === 'antigravity') {
-        const closed = meta.state === 'closed' || meta.close_requested_at != null;
+        const purged = meta.purge_state === 'purged';
+        const stopped = meta.live_state === 'stopped' || meta.ended_by_act === true || meta.state === 'closed';
         const processGone = meta.process === 'gone';
-        const lifecycle = closed ? 'ended' : processGone ? 'sleeping' : meta.state === 'open' ? 'live' : null;
         const isMgr = isManagerMeta(meta);
+        const lifecycle = purged ? 'ended' : processGone ? (isMgr ? 'sleeping' : 'ended') : stopped ? 'pending' : (meta.live_state === 'running' || meta.state === 'open') ? 'live' : null;
         const canTarget = !readOnly && !isArchived && isMgr;
         return {
           backend: eng, engine: eng, source: 'host', id: sid, executionId: sid,
@@ -338,16 +332,18 @@
           title: meta.display_name || meta.title || meta.label || sid,
           sessionLabel: typeof meta.title === 'string' ? meta.title : (typeof meta.label === 'string' ? meta.label : null),
           lifecycle,
-          park: parkBadge(meta.parked_reason, meta.close_requested_at),
+          liveState: typeof meta.live_state === 'string' ? meta.live_state : null,
+          endedByAct: typeof meta.ended_by_act === 'boolean' ? meta.ended_by_act : null,
+          purgeState: typeof meta.purge_state === 'string' ? meta.purge_state : null,
           state: typeof meta.state === 'string' ? meta.state : null,
           generation: Number.isSafeInteger(meta.generation) ? meta.generation : null,
           process: meta.process ?? null, shows: meta.shows ?? null, turn: meta.turn ?? null, turn_live: meta.turn_live === true,
           archived: isArchived,
           copy: isArchived ? 'historical' : 'live',
           capabilities: {
-            nativeInput: canTarget && !closed && !processGone,
-            controls: canTarget && eng === 'claude' && !closed,
-            reconnect: canTarget && meta.close_requested_at == null && processGone,
+            nativeInput: canTarget && !purged && !stopped && !processGone,
+            controls: canTarget && eng === 'claude' && !purged && !stopped,
+            reconnect: canTarget && !purged && processGone,
           },
           scopes: [{ label: 'main', scopeRef: 'main' }],
           targetRef: canTarget ? sid : null,
@@ -703,17 +699,20 @@
     }
     function applyOpenCodeManager(session, meta, { autoTarget = false } = {}) {
       const managerRow = isManagerMeta(meta);
-      // Send to an everyday-parked OpenCode Manager resumes it through the App's Dan door (stream 2's /api/send),
-      // so Send follows the terminal flag alone; controls need a row that is not closed (Room close semantics).
-      const resumable = managerRow && meta.close_requested_at == null;
-      const open = resumable && meta.state !== 'closed';
+      // Send to a stopped unpurged OpenCode Manager resumes it through POST /api/send (spec [ap:40QKKD] §4.3);
+      // only purge_state === 'purged' refuses Send, while controls need a running row.
+      const purged = meta.purge_state === 'purged';
+      const stopped = meta.live_state === 'stopped' || meta.state === 'closed';
+      const resumable = managerRow && !purged;
+      const running = resumable && !stopped;
       session.manager = { ...meta };
-      session.park = parkBadge(meta.parked_reason, meta.close_requested_at);
+      session.liveState = typeof meta.live_state === 'string' ? meta.live_state : null;
+      session.purgeState = typeof meta.purge_state === 'string' ? meta.purge_state : null;
       session.target = resumable ? { backend: 'opencode', sessionId: session.id } : null;
       session.capabilities = {
         ...session.capabilities,
         send: resumable,
-        control: open,
+        control: running,
         context: false,
       };
       session.ocRole = managerRow ? 'manager' : session.ocRole;
@@ -867,16 +866,17 @@
     // on target change and after any press/ACK. No long-poll hold, no cursor/since parameter and no backoff loop; a
     // failed read is shown in the target status line.
     function cardStateFromRoom(meta) {
-      const closed = meta.state === 'closed' || meta.close_requested_at != null;
-      const lifecycle = closed ? 'ended' : meta.process === 'gone' ? 'sleeping' : meta.state === 'open' ? 'live' : null;
+      const purged = meta.purge_state === 'purged';
+      const stopped = meta.live_state === 'stopped' || meta.ended_by_act === true || meta.state === 'closed';
+      const isMgr = isManagerMeta(meta);
+      const lifecycle = purged ? 'ended' : meta.process === 'gone' ? (isMgr ? 'sleeping' : 'ended') : stopped ? 'pending' : (meta.live_state === 'running' || meta.state === 'open') ? 'live' : null;
       return {
         generation: Number.isSafeInteger(meta.generation) ? meta.generation : null,
         role: typeof meta.role === 'string' ? meta.role : null,
         gone: false,
         lifecycle,
-        park: parkBadge(meta.parked_reason, meta.close_requested_at),
         state: typeof meta.shows === 'string' ? meta.shows : null,
-        liveState: { process: meta.process ?? null, turn: meta.turn ?? null, shows: meta.shows ?? null, context_tokens: meta.context?.occupancy_tokens ?? null, context_window: meta.context?.window_tokens ?? null, context_at: meta.context?.measured_at ?? null },
+        liveState: { process: meta.process ?? null, turn: meta.turn ?? null, shows: meta.shows ?? null, live_state: meta.live_state ?? null, ended_by_act: meta.ended_by_act ?? null, purge_state: meta.purge_state ?? null, context_tokens: meta.context?.occupancy_tokens ?? null, context_window: meta.context?.window_tokens ?? null, context_at: meta.context?.measured_at ?? null },
       };
     }
     function deliverTargetSession(room) {

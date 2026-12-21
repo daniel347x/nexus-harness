@@ -33,7 +33,8 @@ class InertHost:
         self.record = {
             'execution_id': EX, 'id': EX, 'engine': 'claude', 'native_uuid': UUID,
             'engine_session_id': UUID, 'generation': 1, 'role': 'Manager', 'cwd': '/fixture',
-            'state': 'ready', 'owner': 'owned', 'process': 'alive', 'close_requested_at': None,
+            'state': 'ready', 'owner': 'owned', 'process': 'alive',
+            'live_state': 'running', 'ended_by_act': False, 'purge_state': None,
             'started_at': 1792000000.0,
             'native_retry_active': True, 'background_unsettled': True,
             'background_tasks': {'t': {'status': 'running'}},
@@ -60,8 +61,9 @@ class InertHost:
         row.setdefault('engine', 'claude')
         row.setdefault('engine_session_id', row.get('native_uuid', UUID))
         row.setdefault('process', 'alive')
-        row.setdefault('close_requested_at', None)
-        row.setdefault('parked_reason', None)
+        row.setdefault('live_state', 'running')
+        row.setdefault('ended_by_act', False)
+        row.setdefault('purge_state', None)
         row['transcript_path'] = str(self.transcript) if self.transcript is not None else row.get('transcript_path')
         return row
 
@@ -186,7 +188,7 @@ class _InertRoom:
     def session(self, sid):
         return host_room(self.host)(sid)
 
-    def open_sessions(self, *, engine=None, role=None, live=True):
+    def running_sessions(self, *, engine=None, role=None, live=True):  # §2.2 Room.running_sessions
         row = self.host.room_row()
         if engine is not None and row.get('engine') != engine:
             return {'ok': True, 'items': []}

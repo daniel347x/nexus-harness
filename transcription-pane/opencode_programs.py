@@ -212,9 +212,9 @@ def opencode_row(info, by_id=None, placed=None) -> dict | None:
 #   comment=Uncapped OpenCode rows through opencode_row's Room-sourced attribution and display builder, sorted by creation descending; zero native parentID walking, age filter, universe rule or cache lives here.,
 # ]
 def program_rows(sessions: list, places: dict | None = None) -> list[dict]:
-    """Build every nonparked row sorted by creation time using Room-sourced placement only.
+    """Build every running row sorted by creation time using Room-sourced placement only.
 
-    Managed attribution comes strictly from ``places`` ({id: Room open_sessions row}); native OpenCode session
+    Managed attribution comes strictly from ``places`` ({id: Room running_sessions row}); native OpenCode session
     objects supply display facts only.
     """
     by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and isinstance(s.get("id"), str)
@@ -230,7 +230,7 @@ def program_rows(sessions: list, places: dict | None = None) -> list[dict]:
 
 
 def room_places(rows) -> dict[str, dict]:
-    """Index Room.open_sessions(engine='opencode') rows by session id for OpenCodePrograms."""
+    """Index Room.running_sessions(engine='opencode') rows by session id for OpenCodePrograms."""
     return {row["id"]: row for row in (rows or ())
             if isinstance(row, dict) and isinstance(row.get("id"), str) and SESSION_ID.fullmatch(row["id"])}
 
