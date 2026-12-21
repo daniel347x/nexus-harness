@@ -4164,7 +4164,7 @@ class Room:
     #   id=engine-room@Room.messages,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Select messages by existing address, state, carry, supersession, ref and sender paths, or exact record identity. Native-id sets and record filters apply before paging/projection with unchanged pending away exclusions, complete defaults and no total-result cap.,
+    #   comment=Select messages through existing address/state, carry, ref, sender or exact record paths, including the exact recipient plus passed-to conjunction on its passed-to index. Native-id and record filters precede paging/projection; preserve away exclusions, defaults and no total-result cap.,
     # ]
     @_query
     def messages(
@@ -4192,7 +4192,7 @@ class Room:
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Mail rows selected before projection, including exact record and native-turn identities."""
+        """Mail selection before projection, including exact recipient/passed-to, record and native-turn identities."""
         if state is not None and state not in _MESSAGE_STATES:
             raise ValueError(f"state must be one of {', '.join(_MESSAGE_STATES)}")
         if kind is not None and kind not in _MESSAGE_KINDS:
@@ -4205,6 +4205,8 @@ class Room:
                 raise ValueError("messages(wake=...) requires to")
         if passed_to is not None:
             passed_to = _non_empty_str(passed_to, "passed_to")
+            if wake is not None:
+                raise ValueError("messages(wake=...) uses the to path, not the passed_to path")
         if sender is not None:
             sender = _non_empty_str(sender, "sender")
         if ref is not None:
@@ -4237,7 +4239,8 @@ class Room:
         cursor_id = self._id_cursor("messages", cursor)
         after_mid = _parse_message_id(after_id) if after_id is not None else None
 
-        primaries = sum(x is not None for x in (to, passed_to, carry_of_id, supersedes_id, ref))
+        primaries = sum(x is not None for x in (passed_to, carry_of_id, supersedes_id, ref))
+        primaries += int(to is not None and passed_to is None)
         if primaries > 1:
             raise ValueError(
                 "pass at most one of to, passed_to, carry_of, supersedes, ref "
@@ -4256,6 +4259,9 @@ class Room:
             if record is not None:
                 clauses.append("record = ?")
                 args.append(record)
+            if passed_to is not None and to is not None:
+                clauses.append('"to" = ?')
+                args.append(to)
             if include_sender and sender is not None:
                 clauses.append("sender = ?")
                 args.append(sender)
@@ -4295,7 +4301,7 @@ class Room:
             return self._answer(items=items)
 
         # Path 1: to=
-        if to is not None:
+        if to is not None and passed_to is None:
             if wake is not None:
                 if limit is None:
                     raise ValueError("messages(to=..., wake=...) requires a positive limit")
@@ -5356,15 +5362,22 @@ class Room:
             }
         )
 
+    # @beacon[
+    #   id=engine-room@Room.desk_explanations_active,
+    #   slice_labels=opc-room-api,opc-desk-rulings,
+    #   kind=ast,
+    #   comment=Select explanation-owed rulings through the existing written-time/id index and optional configured outcome-or-show-Dan selection before paging. None retains the full owed inventory; an empty selection returns no members.,
+    # ]
     @_query
     def desk_explanations_active(
         self,
         *,
+        selection: Sequence[str] | None = None,
         limit: int = 200,
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Paged rulings with report_ap IS NULL via desk_rulings_explain_owed (immutable keyset ASC)."""
+        """Explanation-owed rulings with optional outcome-or-show-Dan selection before the immutable keyset."""
         lim = self._desk_limit(limit)
         after = _uncursor("desk_explanations_active", cursor)
         if after is not None and not (
@@ -5373,6 +5386,10 @@ class Room:
             raise ValueError("invalid cursor for this question")
         clauses = ["report_ap IS NULL"]
         args: list[Any] = []
+        if selection is not None:
+            selected = list(selection)
+            clauses.append("(outcome IN (SELECT value FROM json_each(?)) OR (? AND show_dan = 1))")
+            args.extend([json.dumps(selected), int("show_dan" in selected)])
         if after is not None:
             clauses.append("(written_at_ms > ? OR (written_at_ms = ? AND ruling_id > ?))")
             args.extend((after[0], after[0], after[1]))

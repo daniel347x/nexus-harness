@@ -54,7 +54,8 @@ def test_desk_consumers_select_before_rows_are_returned(cfg, desk, runtime, caps
         args = oc_desk.build_parser().parse_args(["status", "--json"])
         assert oc_desk.cmd_status(args, cfg, desk=desk, desk_session="ses_desk") == 0
         value = json.loads(capsys.readouterr().out)
-        assert value is not None
+        assert [row["ruling_id"] for row in value["explanations_owed"]] == [target]
+        assert len(value["uncovered_items"]) == 205
     if consumer != "status_messages":
         assert received["rulings"] == [target]
         assert any("desk_rulings_explain_owed" in plan for plan in plans)
@@ -62,3 +63,9 @@ def test_desk_consumers_select_before_rows_are_returned(cfg, desk, runtime, caps
         assert received["messages"] and set(received["messages"]) == {"role:desk"}
         assert len(received["messages"]) <= 210  # 205 requested rows plus page lookahead and the ruled source
         assert any("idx_messages_passed_to_state" in plan for plan in plans)
+    room = Room.over(desk.store)
+    assert room.desk_explanations_active(selection=[])["items"] == []
+    with desk.store.write("desk") as tx:
+        tx.execute("UPDATE desk_rulings SET show_dan = 1 WHERE ruling_id = 'noise-ruling-0'")
+    selected = room.desk_explanations_active(selection=["show_dan"])
+    assert [row["ruling_id"] for row in selected["items"]] == ["noise-ruling-0"]

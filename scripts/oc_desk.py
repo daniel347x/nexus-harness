@@ -1562,7 +1562,7 @@ def _explain_brief(rid: str, ruling: Mapping[str, Any]) -> tuple[str, str]:
 #   id=opc-memory@desk_explain,
 #   slice_labels=opc-memory,opc-desk-rulings,opc-desk-delivery,
 #   kind=ast,
-#   comment=Read-only ruling lookup by default (Room.desk_history + render_ruling_record; zero caller gate, config check, writer start, or DB write; --again alone starts nothing); --write-report / --start / --owed opts in, enforcing background_seat_policy.check_launch (row='MGR_TOOL.desk_report', launcher='oc_desk.explain'), resolving bare-string/dict writer specs and composing mode='quick' (never desk.md/proxy.md) through oc_seat.prepare_launch_inputs before page capture or dispatch, exhausting Room.desk_explanations_active, capturing one page via NEXUS point.capture when report_ap IS NULL, recording report_ap via Desk.record_report_ap, and starting one role='desk-explain' worker via U2-P5 with row='MGR_TOOL.desk_report' (never writing pre_c7_report).,
+#   comment=Read stored rulings without writes by default; explicit report/start/owed acts preserve launch policy, quick prompt composition and one capture/record/dispatch route. Backlog reads pass configured outcome-or-show-Dan selection to Room before paging; exact ruling acts and retained report receipts stay unchanged.,
 # ]
 def cmd_explain(
     args: Any,
@@ -1578,7 +1578,7 @@ def cmd_explain(
     engine_store: Any = None,
     desk: Desk | None = None,
 ) -> int:
-    """Print stored rulings read-only by default, or capture/start explanation workers with --write-report/--start/--owed."""
+    """Read stored rulings by default, or start reports from exact rulings or Room-selected configured backlog."""
     ids = list(dict.fromkeys(rid.strip().upper() for rid in (getattr(args, "rulings", None) or ())))
     write_report = bool(getattr(args, "write_report", False))
     start_flag = bool(getattr(args, "start", False))
@@ -1664,13 +1664,12 @@ def cmd_explain(
                     else:
                         targets.append((rid, r_data, None))
         else:
-            owed_rows = _exhaust_room_pages(room.desk_explanations_active, limit=200)
+            owed_rows = _exhaust_room_pages(room.desk_explanations_active, selection=selection, limit=200)
             for raw_row in owed_rows:
-                if _selection_matches_ruling(raw_row, selection):
-                    rid = raw_row["ruling_id"]
-                    r_data = _room_ok(room.desk_ruling(rid))["data"]
-                    if r_data is not None:
-                        targets.append((rid, r_data, None))
+                rid = raw_row["ruling_id"]
+                r_data = _room_ok(room.desk_ruling(rid))["data"]
+                if r_data is not None:
+                    targets.append((rid, r_data, None))
 
         for rid, ruling, err_msg in targets:
             if err_msg is not None or ruling is None:
@@ -1811,7 +1810,7 @@ def cmd_status(
     engine_store: Any = None,
     desk: Desk | None = None,
 ) -> int:
-    """Read Desk v4 open runs, item states, uncovered non-ring-rooted items, released roots, and active explanations via Room only."""
+    """Read Desk status through Room, selecting configured explanations and exact addressed uncovered mail at the owner."""
     try:
         with _open_desk(cfg, read_only=True, desk=desk, engine_store=engine_store) as d:
             room = Room.over(d.store)
@@ -1852,8 +1851,7 @@ def cmd_status(
 
             reports_cfg = cfg.get("desk_reports") or {}
             selection = list(reports_cfg.get("for") or ())
-            owed_all = _exhaust_room_pages(room.desk_explanations_active, limit=200)
-            owed = [row for row in owed_all if _selection_matches_ruling(row, selection)]
+            owed = _exhaust_room_pages(room.desk_explanations_active, selection=selection, limit=200)
 
             holder = desk_session
             if holder is None:
@@ -1878,14 +1876,13 @@ def cmd_status(
                     passed_msgs = _exhaust_room_pages(
                         room.messages,
                         passed_to=holder,
+                        to="role:desk",
                         state="passed",
                         after_seq=covered_seq,
                         limit=100,
                         tx=snap,
                     )
                     for m_row in passed_msgs:
-                        if m_row.get("to") != "role:desk":
-                            continue
                         carry_of = m_row.get("carry_of")
                         r_row = (
                             _room_ok(room.message(int(carry_of), tx=snap))["data"]

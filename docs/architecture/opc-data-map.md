@@ -90,6 +90,10 @@ Program lookup passes its exact Unicode casefold substring question to the raw-r
 selection loop before projection. Null-title enumeration uses `title IS NULL` before paging
 and stops consuming at the caller's requested count. Steer following uses the existing message
 primary-key read or exact stored `record` selection, then its unchanged answer/watch owner.
+Desk explanation readers pass the configured outcome-or-show-Dan selection before paging;
+uncovered-mail status combines exact recipient and passed-to predicates through the existing
+passed-to/state index. Empty explanation selection stays empty, without changing ruling or
+report authority.
 Rev 6 changes no schema: F5 issues no further deadline rings for `ended_by_act`
 subjects, attested non-session lifecycle escalations are notices, and
 `Desk.commit_ruling(deliver='recorded')` admits stored non-session asks without
