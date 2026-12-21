@@ -78,12 +78,15 @@ class Room:
         self.calls.append(('stopped_sessions', engine, live))
         return answer(items=list(self.parked_neon) if engine == 'antigravity' else [])
 
-    def purges_active(self, *, limit=200, cursor=None):
+    def purges_active(self, *, engine=None, rowed_only=False, limit=200, cursor=None):
         self.calls.append(('purges_active', limit, cursor))
+        selected = [row for row in self.active_purges
+                    if (engine is None or row["engine"] == engine)
+                    and (not rowed_only or not row["target"].startswith("foreign:"))]
         idx = 0 if cursor is None else int(cursor)
-        page_size = 1 if len(self.active_purges) > 1 else max(1, limit)
-        chunk = self.active_purges[idx:idx + page_size]
-        more = idx + page_size < len(self.active_purges)
+        page_size = 1 if len(selected) > 1 else max(1, limit)
+        chunk = selected[idx:idx + page_size]
+        more = idx + page_size < len(selected)
         return answer(items=chunk, has_more=more, next_cursor=str(idx + page_size) if more else None)
 
     def history_capture(self, sid):

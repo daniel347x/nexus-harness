@@ -1909,7 +1909,7 @@ def open_programs(room: Any, *, include_sealed: bool = False) -> list[dict[str, 
 #   id=oc-optimizer@program_status,
 #   slice_labels=opc-optimizer-clock,opc-room-api,
 #   kind=ast,
-#   comment=Read one program's optimizer declarations and running clock, Tower and veto seats through Room.running_sessions, filtered by their exact sessions.row. Historical rows without a row name stay excluded.,
+#   comment=Ask Room.running_sessions for one program's exact clock, Tower and veto codebook rows before full projection. Partition only that used population and preserve retained releases, pass summaries and declaration facts.,
 # ]
 def program_status(
     program: str,
@@ -1918,9 +1918,9 @@ def program_status(
     room: Any,
     prog_row: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Read one program's optimizer declarations and open sessions strictly through Room."""
+    """Read optimizer declarations and the exact running codebook rows at their Room owner."""
     prog = dict(prog_row) if prog_row is not None else _read_program(room, program)
-    open_ans = room.running_sessions(program=program, live=False)
+    open_ans = room.running_sessions(program=program, rows=(ROW, TOWER_ROW, VETO_ROW), live=False)
     if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
         raise RuntimeError(_room_error(open_ans if isinstance(open_ans, Mapping) else {}, f"Running sessions are unreadable for {program}."))
     open_items = open_ans.get("items") or []

@@ -769,10 +769,10 @@ def _upsert_history_capture(
 #   id=opc-history@_neon_inventory_from_room,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Neon capture inventory is the union of Room.running_sessions, every stopped_sessions page and active purge targets via primary-key Room.session. Stopped resumable sessions stay visible, with no retired park facts; refused and non-advancing pages fail loudly.,
+#   comment=Neon capture inventory unions engine-selected running and stopped sessions with engine-selected rowed active purge targets, then exact Room.session reads. Exclude only the canonical foreign namespace before purge projection; keep all stopped resumable members and visible read/cursor errors.,
 # ]
 def _neon_inventory_from_room(reading):
-    """Neon capture inventory: running, stopped and active purges, deduplicated by id."""
+    """Neon capture inventory from engine-selected sessions and rowed active purges, deduplicated by id."""
     open_ans = reading.running_sessions(engine='antigravity', live=False)
     if not isinstance(open_ans, dict) or open_ans.get('ok') is not True or not isinstance(open_ans.get('items'), list):
         raise RuntimeError('Room.running_sessions(engine=antigravity) refused: ' + compact(open_ans))
@@ -794,15 +794,11 @@ def _neon_inventory_from_room(reading):
         cursor = next_cursor
     cursor = None
     while True:
-        page = reading.purges_active(limit=200, cursor=cursor)
+        page = reading.purges_active(engine='antigravity', rowed_only=True, limit=200, cursor=cursor)
         if not isinstance(page, dict) or page.get('ok') is not True or not isinstance(page.get('items'), list):
             raise RuntimeError('Room.purges_active refused: ' + compact(page))
         for item in page['items']:
             target = item.get('target')
-            if not isinstance(target, str) or target.startswith('foreign:'):
-                continue
-            if item.get('engine') != 'antigravity':
-                continue
             if target in by_id:
                 continue
             by_id[target] = _room_data(reading.session(target, live=False))

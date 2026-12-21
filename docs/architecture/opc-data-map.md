@@ -82,6 +82,10 @@ primary number and label-only sibling metadata in the same snapshot.
 keyset and projection. Fork discovery passes its recorded role; Manager-memory window reads
 select only their two supported engines and primary Manager role; Neon inventory selects its
 engine at the overlap owner. Complete unfiltered birth and overlap inventories stay complete.
+The Neon capture read selects recorded purge engine and rowed targets through
+`Room.purges_active` before hydration, without narrowing the genuine stopped-Neon inventory.
+Optimizer status asks `Room.running_sessions(rows=...)` for its exact stored codebook rows;
+an omitted set keeps the complete running default and an empty set selects nothing.
 Rev 6 changes no schema: F5 issues no further deadline rings for `ended_by_act`
 subjects, attested non-session lifecycle escalations are notices, and
 `Desk.commit_ruling(deliver='recorded')` admits stored non-session asks without

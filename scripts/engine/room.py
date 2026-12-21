@@ -2666,7 +2666,7 @@ class Room:
     #   id=engine-room@Room.running_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Read running session facts over the running partial indexes, with engine, role, parent, socket, program or a batched programs selection (None explicitly includes freestanding rows), prompt source, login and pool filters. Project only selected members while preserving one batched OpenCode active read; caps and inventories share this one predicate.,
+    #   comment=Read running session facts with stored engine, role, codebook rows, parent, socket, program or batched programs, prompt source, login and pool selection before projection. Preserve complete defaults, empty requested sets and one batched OpenCode active observation.,
     # ]
     @_query
     def running_sessions(
@@ -2678,17 +2678,18 @@ class Room:
         socket: str | None = None,
         program: str | None = None,
         programs: Sequence[str | None] | None = None,
+        rows: Sequence[str] | None = None,
         prompt_source: str | None = None,
         login: str | None = None,
         pool: str | None = None,
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Running rows with independent engine observations, optionally restricted to selected programs."""
+        """Running rows selected by stored membership, including exact codebook rows, before independent observations."""
         return self._unclosed_sessions(
             RUNNING_PREDICATE,
             engine=engine, role=role, parent=parent, socket=socket, program=program,
-            prompt_source=prompt_source, login=login, pool=pool, tx=tx, live=live, programs=programs,
+            prompt_source=prompt_source, login=login, pool=pool, tx=tx, live=live, programs=programs, rows=rows,
         )
 
     # @beacon[
@@ -2963,6 +2964,7 @@ class Room:
         tx: Any,
         live: bool,
         programs: Sequence[str | None] | None = None,
+        rows: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         if engine is not None and engine not in _ENGINES:
             raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
@@ -2989,6 +2991,12 @@ class Room:
         if role is not None:
             where.append("role = ?")
             args.append(role)
+        if rows is not None:
+            if isinstance(rows, (str, bytes)):
+                raise ValueError("rows must be a sequence of codebook row names")
+            names = list(dict.fromkeys(_non_empty_str(row, "row") for row in rows))
+            where.append("row IN (SELECT value FROM json_each(?))")
+            args.append(json.dumps(names))
         if parent is not None:
             where.append("parent = ?")
             args.append(parent)
@@ -7181,19 +7189,30 @@ class Room:
     #   id=engine-room@Room.purges_active,
     #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
     #   kind=ast,
-    #   comment=Keyset-paginated reader over F2 purges_active_idx (state IN pending/planned/withdrawn/plan_returned/deleting, ORDER BY state ASC, target ASC, cap 500); pairs with Room.open_sessions(engine='antigravity', live=False) as the post-C7 Neon capture inventory.,
+    #   comment=Page active purges through purges_active_idx with optional stored engine and exact foreign namespace exclusion before projection. Preserve state/target keysets, full defaults and the existing page-size rule for capture and retention readers.,
     # ]
     @_query
     def purges_active(
         self,
         *,
+        engine: str | None = None,
+        rowed_only: bool = False,
         limit: int = 200,
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Page active `purges` rows in `(state ASC, target ASC)` order over `purges_active_idx`."""
+        """Page selected active purge facts, with engine and rowed-target predicates before keyset projection."""
+        if engine is not None and engine not in _ENGINES:
+            raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
         lim = self._f2_limit(limit)
         after = _uncursor("purges_active", cursor)
+        where = ["state IN ('pending', 'planned', 'withdrawn', 'plan_returned', 'deleting')"]
+        args: list[Any] = []
+        if engine is not None:
+            where.append("engine = ?")
+            args.append(engine)
+        if rowed_only:
+            where.append("substr(target, 1, 8) != 'foreign:'")
         if after is not None:
             if not (
                 isinstance(after, list)
@@ -7204,22 +7223,12 @@ class Room:
             ):
                 raise ValueError("invalid cursor for this question")
             after_state, after_target = after[0], after[1]
-            rows = self._sql_read(
-                "SELECT * FROM purges INDEXED BY purges_active_idx "
-                "WHERE state IN ('pending', 'planned', 'withdrawn', 'plan_returned', 'deleting') "
-                "AND (state, target) > (?, ?) "
-                "ORDER BY state ASC, target ASC LIMIT ?",
-                (after_state, after_target, lim + 1),
-                tx=tx,
-            )
-        else:
-            rows = self._sql_read(
-                "SELECT * FROM purges INDEXED BY purges_active_idx "
-                "WHERE state IN ('pending', 'planned', 'withdrawn', 'plan_returned', 'deleting') "
-                "ORDER BY state ASC, target ASC LIMIT ?",
-                (lim + 1,),
-                tx=tx,
-            )
+            where.append("(state, target) > (?, ?)")
+            args.extend([after_state, after_target])
+        rows = self._sql_read(
+            "SELECT * FROM purges INDEXED BY purges_active_idx WHERE " + " AND ".join(where)
+            + " ORDER BY state ASC, target ASC LIMIT ?", (*args, lim + 1), tx=tx,
+        )
         more = len(rows) > lim
         items = [self._project_purge(r) for r in rows[:lim]]
         next_cursor = (
