@@ -4807,20 +4807,22 @@ class Room:
     #   id=engine-room@allocator_queue,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read alloc_queue directly inside one read-only snapshot ordered by sort_order then queue_key, decoding bounded JSON columns in Python; absent table fails closed with unknown_coverage.,
+    #   comment=Read alloc_queue directly inside one read-only snapshot ordered by sort_order then queue_key, with an optional exact stored queue_key predicate selected before JSON projection; preserve removed-row, program and class choices and fail closed with unknown_coverage when alloc_queue is absent.,
     # ]
     @_query
     def allocator_queue(
         self,
         *,
+        queue_key: str | None = None,
         program: str | None = None,
         class_name: str | None = None,
         include_removed: bool = False,
     ) -> dict[str, Any]:
-        """Typed allocator queue rows; an absent alloc_queue table refuses unknown_coverage."""
+        """Typed allocator queue rows; exact queue_key/program/class selection precedes JSON projection; an absent alloc_queue table refuses unknown_coverage."""
         pid = _ap_handle(program) if program is not None else None
         with self.store.read_snapshot() as snap:
             where, args = self._where((
+                ("queue_key=?", queue_key),
                 ("program=?", pid),
                 ("state!='removed'", False if not include_removed else None),
                 ("class=?", str(class_name) if class_name is not None else None),
@@ -4835,14 +4837,21 @@ class Room:
     #   id=engine-room@allocator_holds,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read alloc_holds and alloc_hold_blockers directly in one read-only snapshot, stripping retired owner_kind and projecting nullable owner_seat and created_by without synthesis; absent tables refuse unknown_coverage.,
+    #   comment=Read alloc_holds and alloc_hold_blockers directly in one read-only snapshot with an optional exact stored queue_key predicate before hold projection, stripping retired owner_kind and projecting nullable owner_seat and created_by without synthesis; absent tables refuse unknown_coverage.,
     # ]
     @_query
-    def allocator_holds(self, *, program: str | None = None, active_only: bool = True) -> dict[str, Any]:
-        """Allocator holds and blockers, stripping owner_kind and projecting nullable owner_seat/created_by."""
+    def allocator_holds(
+        self,
+        *,
+        queue_key: str | None = None,
+        program: str | None = None,
+        active_only: bool = True,
+    ) -> dict[str, Any]:
+        """Allocator holds and blockers; exact queue_key selection precedes projection, stripping owner_kind and projecting nullable owner_seat/created_by."""
         pid = _ap_handle(program) if program is not None else None
         with self.store.read_snapshot() as snap:
             where, args = self._where((
+                ("queue_key=?", queue_key),
                 ("program=?", pid),
                 ("state='active'", False if active_only else None),
             ))
@@ -4892,26 +4901,39 @@ class Room:
     #   id=engine-room@allocator_ladders,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read alloc_ladders and alloc_ladder_rungs directly in one snapshot (zero alloc_look_state or cash budget reads): strips no_chinese and excludes company_facing rungs in both raw and resolved modes, keeping resolved tiers strictly preferred/acceptable/last_resort with banned rungs skipped and zero cash_routes output.,
+    #   comment=Read alloc_ladders and alloc_ladder_rungs directly in one snapshot (zero alloc_look_state or cash budget reads) with optional stored scope_kind and exact ladder_id predicates before rung attachment or resolution: strips no_chinese and excludes company_facing rungs in both raw and resolved modes, keeping resolved tiers strictly preferred/acceptable/last_resort with banned rungs skipped and zero cash_routes output.,
     # ]
     @_query
     def allocator_ladders(
         self,
         *,
+        scope_kind: str | None = None,
+        ladder_id: str | None = None,
         program: str | None = None,
         overlay_scope: str | None = None,
         resolved: bool = False,
     ) -> dict[str, Any]:
-        """Allocator ladders and rungs without no_chinese, company_facing rungs, or retired look/cash state."""
+        """Allocator ladders and rungs; optional scope_kind/ladder_id selection precedes raw rung attachment or resolution, without no_chinese, company_facing rungs, or retired look/cash state."""
         prog = _ap_handle(program) if program is not None else None
         with self.store.read_snapshot() as snap:
+            where, args = self._where((
+                ("scope_kind=?", scope_kind),
+                ("ladder_id=?", ladder_id),
+            ))
             ladders = [
                 self._alloc_json(r)
-                for r in snap.read("SELECT * FROM alloc_ladders ORDER BY ladder_id")
+                for r in snap.read("SELECT * FROM alloc_ladders" + where + " ORDER BY ladder_id", args)
             ]
+            rung_where, rung_args = self._where((
+                ("ladder_id=?", ladder_id),
+                ("ladder_id IN (SELECT ladder_id FROM alloc_ladders WHERE scope_kind=?)", scope_kind),
+            ))
             rungs = [
                 dict(r)
-                for r in snap.read("SELECT * FROM alloc_ladder_rungs ORDER BY ladder_id, tier, ordinal")
+                for r in snap.read(
+                    "SELECT * FROM alloc_ladder_rungs" + rung_where + " ORDER BY ladder_id, tier, ordinal",
+                    rung_args,
+                )
                 if r["tier"] != "company_facing"
             ]
         for ladder in ladders:
@@ -4965,20 +4987,28 @@ class Room:
         items = list(views.values())
         return self._answer(items=items, data={"ladders": views, "roles": roles, "items": items})
 
+    # @beacon[
+    #   id=engine-room@allocator_directives,
+    #   slice_labels=opc-room-api,opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Read alloc_directives and alloc_directive_seats directly in one snapshot with program/look/disposition predicates, created_at ordering and limit; an optional exact directive_id queries the primary key before seat attachment, narrowing seats to that directive.,
+    # ]
     @_query
     def allocator_directives(
         self,
         *,
+        directive_id: str | None = None,
         program: str | None = None,
         look_id: str | None = None,
         disposition: str | None = None,
         limit: int = 20,
     ) -> dict[str, Any]:
-        """Allocator directive revisions with normalized seat rungs directly from alloc_directives*."""
+        """Allocator directive revisions with normalized seat rungs; exact directive_id selects the primary key before limit and seat attachment."""
         limit = _limit(limit)
         pid = _ap_handle(program) if program is not None else None
         with self.store.read_snapshot() as snap:
             where, args = self._where((
+                ("directive_id=?", directive_id),
                 ("program=?", pid),
                 ("look_id=?", look_id),
                 ("disposition=?", disposition),
@@ -4991,7 +5021,14 @@ class Room:
                 )
             ]
             seats: dict[str, list[dict[str, Any]]] = {}
-            for srow in snap.read("SELECT * FROM alloc_directive_seats ORDER BY directive_id, rank_order"):
+            if directive_id is not None:
+                seat_rows = snap.read(
+                    "SELECT * FROM alloc_directive_seats WHERE directive_id = ? ORDER BY directive_id, rank_order",
+                    (directive_id,),
+                )
+            else:
+                seat_rows = snap.read("SELECT * FROM alloc_directive_seats ORDER BY directive_id, rank_order")
+            for srow in seat_rows:
                 seats.setdefault(srow["directive_id"], []).append(dict(srow))
         rows = [{**row, "seats": seats.get(row["directive_id"], [])} for row in rows]
         return self._answer(items=rows)
