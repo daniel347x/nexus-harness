@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage events read the current claim; explicit take-back loads current words even before a foreign event and retains only the still-known open views. Reload itself still opens only main. A failed view callback reports through the existing notice without stopping other views or admitted effects. Reply metadata (including recorded quote/dan replySegments forwarded onto jobContext), writer destination and desktop admission keep their owners. Failure never gates words. Trace records whitelisted identities and, for each finished chunk Refine structure pass, its outcome (changed, unchanged, dropped or failed) with character counts, never words. A box's registered adapter declaring backgroundStructure: true opts that box into the core's background structure pass. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
+  //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token, recorder and surface adapter set own work. Forwards backgroundStructure and autoPlan adapter flags into core.reduce, routes plan jobs to adapter.plan, forwards plan/selectedById/submittedPayload onto jobContext, and exposes planTrigger/invalidatePlan/togglePlanPill. Cancel and lost ownership invalidate callbacks; only explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -72,7 +72,13 @@
     function jobOutcome(event, out, before) {
       if (out.refused || !['jobDone', 'jobFailed'].includes(event.type)) return null;
       const was = before.pills[event.pill], job = was?.work[0];
-      if (!job || !['chunk', 'refine', 'structure'].includes(job.kind)) return null;
+      if (!job || !['chunk', 'refine', 'structure', 'plan'].includes(job.kind)) return null;
+      if (job.kind === 'plan') {
+        const outcome = event.type === 'jobFailed' ? 'failed' : 'planned';
+        const blocks = Array.isArray(event.result?.plan?.blocks) ? event.result.plan.blocks.length
+          : Array.isArray(event.result?.blocks) ? event.result.blocks.length : null;
+        return [job.background ? 'background-plan' : 'plan', outcome, typeof job.base === 'string' ? job.base.length : null, blocks];
+      }
       const outcome = event.type === 'jobFailed' ? 'failed' : was.text !== job.base ? 'dropped'
         : (state.pills[event.pill]?.version || 0) !== (was.version || 0) ? 'changed' : 'unchanged';
       return [job.background ? 'background-structure' : job.kind, outcome, typeof job.passage === 'string' ? job.passage.length : null,
@@ -113,6 +119,9 @@
       if (!job || job.id !== effect.jobId) return null;
       return Object.freeze({ ...freeze({ pill: p.id, box: copy(box), text: p.text, job: copy(job), to: copy(p.to), sendId: p.sendId,
         ...(Array.isArray(p.meta?.replySegments) ? { replySegments: copy(p.meta.replySegments) } : {}),
+        ...(p.meta?.plan ? { plan: copy(p.meta.plan) } : {}),
+        ...(p.meta?.selectedById ? { selectedById: copy(p.meta.selectedById) } : {}),
+        ...(p.meta?.submittedPayload ? { submittedPayload: copy(p.meta.submittedPayload) } : {}),
         doubted: job.kind === 'chunk' ? copy(state.chunks[job.n]?.doubted || null) : null }), signal });
     }
     function runJob(effect) {
@@ -210,9 +219,10 @@
         state = freeze(core.reduce(state, { type: 'say', audio: true }).state);
       }
       const priorSend = admission?.();
-      // The surface that owns a box's structure adapter decides whether that box structures between chunks.
+      // The surface that owns a box's adapter decides backgroundStructure and autoPlan.
       const before = state, out = core.reduce(state, event, { sendId: uuid, sendBlocked: !!priorSend,
-        backgroundStructure: box => adapterFor(box).backgroundStructure === true });
+        backgroundStructure: box => adapterFor(box).backgroundStructure === true,
+        autoPlan: box => adapterFor(box).autoPlan === true });
       if (!out.refused) state = freeze(out.state);
       trace(event, out, before);
       if (!out.refused && state.owner) persist(); // the saved send id precedes its first adapter call
@@ -278,6 +288,9 @@
       undo: pill => dispatch({ type: 'undo', pill }),
       refine: (pill, scope = {}) => dispatch({ type: 'refine', pill, ...scope }),
       cancelRefine: pill => dispatch({ type: 'cancelRefine', pill }),
+      planTrigger: pill => dispatch({ type: 'planTrigger', pill }),
+      invalidatePlan: pill => dispatch({ type: 'invalidatePlan', pill }),
+      togglePlanPill: (pill, blockId) => dispatch({ type: 'togglePlanPill', pill, blockId }),
       send: (pill, opts = {}) => dispatch({ type: 'send', pill, ...opts, to: capture(pill, opts.to) }),
       cancelSend: pill => dispatch({ type: 'cancelSend', pill }),
       write: (pill, opts = {}) => dispatch({ type: 'write', pill, ...opts, to: capture(pill, opts.to) }),

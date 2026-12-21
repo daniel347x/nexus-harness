@@ -4,14 +4,14 @@
   const COLOR = { yellow: '#f5c518', blue: '#63a7ff', green: '#6acb80', pink: '#ee86b1',
     orange: '#efa451', violet: '#b499ed', teal: '#5fc5c4', red: '#ed7b78' };
   const label = text => text.trim().replace(/\s+/g, ' ').slice(0, 32) || 'Empty';
-  function controls(doc, { finishSend = false, finishLabel = 'Finish and send' } = {}) {
+  function controls(doc, { finishSend = false, finishLabel = 'Finish and send', idleLabel = 'Record' } = {}) {
     const node = doc.createElement('span'); node.className = 'opc-dictation-controls';
     if (finishSend) node.dataset.finishAction = 'true';
     const button = (text, cls) => {
       const b = doc.createElement('button'); b.type = 'button'; b.className = 'opc-note-button ' + cls; b.textContent = text; return b;
     };
-    const microphone = button('🎙 Record', 'opc-dictation-mic'), chunkButton = button('⏎', 'opc-dictation-chunk');
-    microphone.dataset.idleLabel = 'Record';
+    const microphone = button('🎙 ' + idleLabel, 'opc-dictation-mic'), chunkButton = button('⏎', 'opc-dictation-chunk');
+    microphone.dataset.idleLabel = idleLabel;
     const menu = doc.createElement('span'); menu.className = 'opc-dictation-menu'; menu.hidden = true;
     const send = button(finishLabel, 'opc-dictation-send'), finish = button('Finish', 'opc-dictation-finish'),
       cancel = button('Cancel', 'opc-dictation-cancel');

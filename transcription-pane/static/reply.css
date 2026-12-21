@@ -1,9 +1,7 @@
-/* The reply view (reply.js): the Edit Note window's layer and panel (note-editor.css), so it sits over the whole visible screen on
-   the phone, above the keyboard, and it covers the text box, with the message it answers in view (.opc-msg); its pills are the draft chips
-   (drafts.css). */
+/* The reply view (reply.js): shares the Edit Note window's layer, panel, message view and
+   One-Pass Two-Box pill styles (note-editor.css). */
 .opc-note-editor.opc-reply .opc-note-text { min-height: 3em; }
 .opc-reply-close, .opc-reply-help, .opc-reply-delete { flex: none; min-width: 40px; padding: 2px 8px; }
-/* 🗑 Delete in the top row: the whole reply, one tap (Restore deleted draft brings it back). */
 .opc-reply .opc-reply-delete { white-space: nowrap; border-color: #8a3a3a; color: #ffb4b4; }
 .opc-reply-destination { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px;
   padding: 4px 8px; border: 1px solid #e8a93a; border-radius: 8px; color: #ffe3a3; font-size: 13px; line-height: 1.25; }
@@ -11,69 +9,10 @@
 .opc-reply-destination-text { flex-basis: 100%; }
 .opc-reply .opc-reply-destination-switch { min-height: 34px; padding: 2px 6px; font-size: inherit; }
 .opc-reply-destination-name:empty { display: none; }
-/* A block's heading is what he chooses by: on the sheet and the card it stands clear of the text under it. */
-.opc-reply :is(.opc-note-block-text, .opc-reply-summary) > :is(h1, h2, h3, h4, h5, h6):first-child { margin: 0 0 .25em; color: #fff6e0; font-size: 1.13em; }
-.opc-reply-block { flex: 1; min-width: 0; }
-.opc-reply-block-draft { margin: 6px 0 0; padding-left: 8px; border-left: 2px solid #8a6fd1; color: var(--text-dim, #b8c2d4); font-size: 13.5px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
-.opc-reply-card[hidden] { display: none; }
-.opc-reply-pills { flex: none; }
-.opc-reply-card { flex: 0 1 auto; display: flex; flex-direction: column; gap: 4px; min-height: 0; max-height: 30%; padding: 6px 8px; border: 1px solid var(--line, #3a4352); border-radius: 8px; background: #0e1219; }
-.opc-reply-card-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--text-dim, #b8c2d4); }
-.opc-reply-tick { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; cursor: pointer; }
-.opc-reply-tick input { width: 20px; height: 20px; margin: 0; accent-color: #6f9a5c; }
-.opc-reply-drop { min-height: 30px !important; padding: 2px 10px !important; font-size: 13px !important; }
-/* RA&B alone has four choices. On a short keyboard-up screen its menu scrolls above the unchanged one-line action row. */
-.opc-reply-rab-menu { box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; max-width: min(340px, 92vw); }
-.opc-reply-rab-menu .opc-note-button { flex: none; }
-.opc-reply .opc-note-ras-choice[hidden], .opc-reply .opc-reply-rab-send[hidden] { display: none; }
-/* Each RA&B choice ends in its → Send (the same chain, then Send): one row, one tap either way, nothing remembered. */
-.opc-reply-rab-row { flex: none; display: flex; align-items: stretch; gap: 2px; }
-.opc-reply-rab-row[hidden] { display: none; }
-.opc-reply-rab-row > .opc-note-ras-choice { flex: 1 1 auto; min-width: 0; }
-.opc-note-ras-menu .opc-reply-rab-row > .opc-reply-rab-send { flex: none; width: auto; padding: 0 10px; text-align: center; white-space: nowrap; color: #9ff5bd;
-  border-left: 1px solid var(--line, #3a4352); border-radius: 0 6px 6px 0; }
-.opc-note-editor[data-layout="sheet"] .opc-reply-rab-row > .opc-note-button { min-height: 44px; min-width: 44px; }
-.opc-reply-summary { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; color: #ffe3a3; font-size: 14.5px; line-height: 1.4; }
-/* The phone reads in one place: the block's summary heads the message's scroller in its pill's colour, and the pills share one row with the tick and Drop. */
-.opc-reply-strip { flex: none; display: flex; align-items: center; gap: 6px; min-width: 0; }
-.opc-reply-strip[hidden] { display: none; }
-.opc-note-editor[data-layout="sheet"].opc-reply .opc-note-panel[data-message="large"] > .opc-reply-strip { display: none; }
-.opc-reply-strip .opc-reply-pills { flex: 1 1 0; }
-.opc-reply-strip .opc-reply-card { flex: none; max-height: none; padding: 0; border: 0; background: none; }
-.opc-reply-strip .opc-reply-tick-words { display: none; }
-.opc-note-editor[data-layout="sheet"].opc-reply .opc-reply-summary { overflow: visible; }
-.opc-msg-lead:has(.opc-reply-summary) { margin-bottom: 8px; padding: 2px 0 6px 8px; border-left: 3px solid var(--dr-box, #8a6fd1); border-bottom: 1px solid var(--line, #3a4352); }
-/* The box wears its pill's colour as a ring, pulsing while that pill refines, as the main box does with its draft. */
-.opc-reply .opc-note-text[data-ring="true"] { border-color: var(--dr-box); box-shadow: 0 0 0 2px color-mix(in srgb, var(--dr-box) 55%, transparent); }
-.opc-reply .opc-note-text[data-ring="true"][data-refining="true"] { animation: dr-box-pulse 1.1s ease-in-out infinite; }
-.dr-chip[data-mark="goes"] .dr-mark { color: #9ff5bd; }
-/* RA&B's holding box (reply.js hold): no buttons under it; the instruction above it shrinks to one disabled line, dashed, with the chain's
-   one control at its end; once the blocks are pills waiting for his tap, that line asks for it and the new pills pulse. */
-.opc-reply .opc-note-actions[hidden] { display: none; }
-.opc-reply-hold { flex: none; display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 30px; box-sizing: border-box; padding: 2px 3px 2px 10px;
-  border: 1px dashed var(--line-strong, #627083); border-radius: 8px; background: #0e1219; color: var(--text-dim, #8b93a1); font-size: 13.5px; line-height: 1.3; }
-.opc-reply-hold[hidden] { display: none; }
-.opc-reply-hold-text { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.opc-reply-hold-state { flex: none; font-style: italic; }
-.opc-reply-hold-state:empty { display: none; }
-.opc-reply .opc-reply-hold .opc-reply-hold-stop { flex: none; min-height: 28px; padding: 2px 10px; font-size: 13.5px; }
-.opc-reply-hold[data-state="pick"] { border-style: solid; border-color: #8a6fd1; color: #d9ccff; font-weight: 600; }
-.opc-reply .opc-note-text[data-holding="true"] { border-style: dashed; border-color: #8a6fd1; }
-.opc-reply-pill[data-pick="true"] { animation: opc-reply-pick 1.2s ease-in-out infinite; }
-@keyframes opc-reply-pick { 50% { box-shadow: 0 0 0 3px var(--dr), 0 0 12px var(--dr); } }
-@media (prefers-reduced-motion: reduce) { .opc-reply-pill[data-pick="true"] { animation: none; box-shadow: 0 0 0 2px var(--dr); } }
-/* With his words in the holding box the block sheet stands above that box, in flow, so it stays in sight and keeps taking them; on the phone
-   it takes the message's place meanwhile and the box keeps a few lines. */
-.opc-reply .opc-note-picker[data-holding="true"] { position: relative; inset: auto; z-index: auto; flex: 6 1 0; min-height: 7em; padding: 0; border-radius: 0; background: none; }
-.opc-note-editor[data-layout="sheet"] .opc-note-panel:has(> .opc-note-picker[data-holding="true"]) > .opc-msg { display: none; }
-.opc-note-editor[data-layout="sheet"] .opc-note-panel:has(> .opc-note-picker[data-holding="true"]) > .opc-note-entry { flex: 3 1 0; }
-/* The phone's ?: beside ✕, in a title that gives up the width, and at the left of the block sheet's buttons, so no row grows. Its sheet lies
-   over the whole panel, the box under it keeping its focus, and a tap anywhere closes it (showHelp). */
+/* The phone's ? help sheet lies over the whole panel while keeping box focus. */
 .opc-reply-help { color: var(--text-dim, #b8c2d4); }
-.opc-note-picker-actions .opc-reply-help { margin-right: auto; }
 .opc-reply-help-sheet { position: absolute; inset: 0; z-index: 4; box-sizing: border-box; padding: 12px 14px; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
   border-radius: inherit; background: var(--surface-1, #151922); font-size: 15px; line-height: 1.4; cursor: pointer; }
-/* A fade at the sheet's bottom edge while more of it is below; in flow, so at the end it sits under the last line. */
 .opc-reply-help-sheet::after { content: ''; position: sticky; bottom: -12px; display: block; height: 30px; background: linear-gradient(transparent, var(--surface-1, #151922)); pointer-events: none; }
 .opc-reply-help-close { float: right; margin: 2px 0 0 12px; font-size: 13px; color: var(--text-dim, #b8c2d4); }
 .opc-reply-help-title { margin: 0 0 4px; font-size: 17px; font-weight: 650; }
@@ -81,13 +20,7 @@
 .opc-reply-help-list { margin: 0; }
 .opc-reply-help-list dt { font-weight: 650; color: #ffe3a3; }
 .opc-reply-help-list dd { margin: 0 0 8px; }
-/* A reply left open: its ↩ chip at the end of the draft row, a pill of the draft strip with the same ✕, hold and menu as a draft's
-   (drafts.js mount's others; the plain chip on a page without the strip); it pulses with ⟳ while a chain works on it with the view closed
-   (the drafts' refining mark), and turns solid with ✎ when that chain left it waiting for him (! when it failed). */
-.opc-reply-chip:where(:not(.dr-pick)), .dr-pill:has(> .opc-reply-chip) { --dr: #8a6fd1; border-style: dashed; }
-.opc-reply-chip:where(:not(.dr-pick))[data-mark="waiting"], .dr-pill:has(> .opc-reply-chip[data-mark="waiting"]) { border-style: solid; border-color: var(--dr); }
-.opc-reply-chip:where(:not(.dr-pick))[data-mark="refining"], .dr-pill:has(> .opc-reply-chip[data-mark="refining"]) { border-style: solid; }
-/* The ↩ on a message head, and in an opened tool bar's top row beside its ☆ (sized as that ☆): lit while that turn has a reply waiting. */
+/* The ↩ on a message head, and in an opened tool bar's top row beside its ☆: lit while that turn has a reply waiting. */
 .m-reply { padding: 4px 8px; font-size: 17px; line-height: 1.25; border-color: transparent; background: transparent; color: var(--faint, #8b93a1); }
 .m-head .m-reply { margin: -5px -6px -5px 0; }
 .m-tool-top .m-reply { padding: 3px 10px; font-size: 16px; }

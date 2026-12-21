@@ -641,10 +641,545 @@
     return { text, parts: validParts, count: chosen.length, overLimit, limit };
   }
 
+  const TYPING_IDLE_MS = 1500;
+  const HOLD_MS = 450;
+  const HOLD_SLOP = 12;
+  const PILL_COLORS = ['#63a7ff', '#6acb80', '#efa451', '#b499ed', '#5fc5c4', '#ee86b1', '#f5c518', '#ed7b78'];
+
+  function wirePlanPill(chip, { onTap, onToggle, holdMs = HOLD_MS, holdSlop = HOLD_SLOP, timers = root, keepFocus = null } = {}) {
+    let press = null, swallowClick = false;
+    const clear = () => {
+      if (press?.timer) timers.clearTimeout(press.timer);
+      press = null;
+    };
+    const onDown = event => {
+      if (event.isPrimary === false || (typeof event.button === 'number' && event.button > 0)) return;
+      if (keepFocus?.(event)) event.preventDefault();
+      swallowClick = false;
+      clear();
+      const rec = { id: event.pointerId, x: event.clientX || 0, y: event.clientY || 0, held: false, moved: false, timer: null };
+      rec.timer = timers.setTimeout(() => {
+        if (press !== rec || rec.moved) return;
+        rec.held = true;
+        swallowClick = true;
+        onToggle?.();
+      }, holdMs);
+      press = rec;
+    };
+    const onMove = event => {
+      if (!press || (press.id !== undefined && event.pointerId !== undefined && event.pointerId !== press.id)) return;
+      if (Math.hypot((event.clientX || 0) - press.x, (event.clientY || 0) - press.y) > holdSlop) {
+        press.moved = true;
+        clear();
+      }
+    };
+    const onCancel = () => clear();
+    const onUp = event => {
+      const rec = press;
+      clear();
+      if (!rec || (rec.id !== undefined && event.pointerId !== undefined && event.pointerId !== rec.id)) return;
+      if (rec.held || rec.moved) return;
+      if (Math.hypot((event.clientX || 0) - rec.x, (event.clientY || 0) - rec.y) > holdSlop) return;
+      swallowClick = true;
+      onTap?.();
+    };
+    const onContext = event => {
+      event.preventDefault();
+      clear();
+      swallowClick = true;
+      onToggle?.();
+    };
+    const onClick = event => {
+      if (swallowClick && event.detail !== 0) {
+        swallowClick = false;
+        event.preventDefault();
+        return;
+      }
+      swallowClick = false;
+      onTap?.();
+    };
+    const onKey = event => {
+      if (event.key === ' ') { event.preventDefault(); onToggle?.(); }
+      else if (event.key === 'Enter') { event.preventDefault(); onTap?.(); }
+    };
+    chip.addEventListener('pointerdown', onDown);
+    chip.addEventListener('pointermove', onMove);
+    chip.addEventListener('pointercancel', onCancel);
+    chip.addEventListener('pointerup', onUp);
+    chip.addEventListener('contextmenu', onContext);
+    chip.addEventListener('click', onClick);
+    chip.addEventListener('keydown', onKey);
+    return () => {
+      clear();
+      chip.removeEventListener('pointerdown', onDown);
+      chip.removeEventListener('pointermove', onMove);
+      chip.removeEventListener('pointercancel', onCancel);
+      chip.removeEventListener('pointerup', onUp);
+      chip.removeEventListener('contextmenu', onContext);
+      chip.removeEventListener('click', onClick);
+      chip.removeEventListener('keydown', onKey);
+    };
+  }
+
+  // @beacon[
+  //   id=opc-pane@opcBlockPlanner.mountTwoBox,
+  //   slice_labels=opc-composer,opc-pane,
+  //   kind=ast,
+  //   comment=Shared desktop and phone /m Two-Box UI for Reply and Chat-Turn Note: horizontally scrollable planned-pill strip (default selected; tap views, 450 ms hold or right-click toggles, >12 px swipe cancels), read-only active-pill preview above one uncropped editable speaking box with 1.5 s typing debounce and structure violet flash, and only two bottom controls (Record and refine + Send/Save). No dummy pill, no R/A/B, no Short/Full, no After ---, no picker.,
+  // ]
+  function mountTwoBox(options) {
+    const {
+      composer: c,
+      boxId,
+      surface = 'reply',
+      sheet = false,
+      document: doc = root.document,
+      engine,
+      title = '',
+      subtitle = '',
+      placeholder = '',
+      deleteLabel = surface === 'reply' ? 'Delete reply' : 'Delete note',
+      deleteClass = surface === 'reply' ? 'opc-reply-delete' : 'opc-note-delete',
+      closeClass = surface === 'reply' ? 'opc-reply-close' : 'opc-note-close',
+      sendLabel = surface === 'reply' ? 'Send' : 'Save',
+      finishLabel = surface === 'reply' ? 'Finish and send' : 'Finish and save',
+      showDelete = () => true,
+      onDelete = null,
+      onClose = () => {},
+      onSend = () => {},
+      onRefineShortcut = null,
+      allowEmptySend = () => false,
+      messageView = null,
+      topExtra = [],
+      abovePills = null,
+      onNotice = () => {},
+      statusText = null,
+      onPaintExtra = null,
+      noteLimit = null,
+      timers = root,
+      typingIdleMs = TYPING_IDLE_MS,
+      holdMs = HOLD_MS,
+      holdSlop = HOLD_SLOP,
+    } = options;
+
+    const el = (tag, cls, text) => {
+      const n = doc.createElement(tag);
+      if (cls) n.className = cls;
+      if (text !== undefined) n.textContent = text;
+      return n;
+    };
+    const keepFocus = event => {
+      if (!sheet || engine?.keyboardUp?.(textarea)) { event?.preventDefault?.(); return true; }
+      return false;
+    };
+    const button = (label, cls, action) => {
+      const b = el('button', 'opc-note-button ' + cls, label);
+      b.type = 'button';
+      b.addEventListener('pointerdown', keepFocus);
+      if (action) b.addEventListener('click', action);
+      return b;
+    };
+
+    const layer = el('div', 'opc-note-editor opc-two-box' + (surface === 'reply' ? ' opc-reply' : ''));
+    const panel = el('div', 'opc-note-panel');
+    const work = sheet ? panel : el('div', 'opc-note-work');
+    layer.dataset.layout = sheet ? 'sheet' : 'panel';
+    layer.dataset.surface = surface;
+    layer.setAttribute('role', 'dialog');
+    layer.setAttribute('aria-modal', 'true');
+    layer.setAttribute('aria-label', surface === 'reply' ? 'Reply' : String(title || 'Note'));
+
+    const top = el('div', 'opc-note-top');
+    const titleEl = el('h2', 'opc-note-title', String(title));
+    const deleteButton = button(deleteLabel, deleteClass, () => onDelete?.());
+    const closeButton = button('✕', closeClass, () => onClose?.());
+    closeButton.title = surface === 'reply'
+      ? 'Close Reply, keeping its words and any work already running.'
+      : 'Close without saving; your words stay in the composer.';
+    top.append(titleEl);
+    for (const extra of topExtra || []) if (extra) top.append(extra);
+    top.append(deleteButton, closeButton);
+
+    const whereEl = subtitle ? el('p', 'opc-note-where', String(subtitle)) : null;
+
+    const pillStrip = el('div', 'opc-plan-pills dr-row');
+    pillStrip.setAttribute('role', 'toolbar');
+    pillStrip.setAttribute('aria-label', 'Planned topic pills');
+    pillStrip.hidden = true;
+
+    const preview = el('section', 'opc-plan-preview');
+    preview.setAttribute('aria-label', 'Selected pill preview');
+    preview.hidden = true;
+    const previewHead = el('div', 'opc-plan-preview-head');
+    const previewTitle = el('strong', 'opc-plan-preview-title');
+    const previewBadge = el('span', 'opc-plan-preview-badge');
+    const previewUpdating = el('span', 'opc-plan-preview-updating', 'Updating pills…');
+    previewUpdating.hidden = true;
+    previewHead.append(previewTitle, previewBadge, previewUpdating);
+    const previewBody = el('div', 'opc-plan-preview-body');
+    preview.append(previewHead, previewBody);
+    preview.addEventListener('pointerdown', event => {
+      if (sheet && engine?.keyboardUp?.(textarea) && !event.target.closest?.('a')) event.preventDefault();
+    });
+
+    const textarea = el('textarea', 'opc-note-text');
+    textarea.spellcheck = true;
+    textarea.setAttribute('autocapitalize', 'sentences');
+    textarea.setAttribute('aria-label', surface === 'reply' ? 'Your words' : 'Note');
+    if (placeholder) textarea.placeholder = placeholder;
+    if (Number.isInteger(noteLimit) && noteLimit > 0) textarea.maxLength = noteLimit;
+
+    const entry = engine?.textEntry ? engine.textEntry(textarea, sheet) : { node: textarea, abort() {} };
+    const status = el('div', 'opc-note-status');
+    status.setAttribute('role', 'status');
+    const local = el('small', 'opc-note-local');
+    local.setAttribute('role', 'status');
+    const workStatus = el('div', 'opc-structure-text');
+    workStatus.setAttribute('role', 'status');
+    const undo = button('Undo', 'opc-note-undo', () => {
+      const p = currentPill();
+      if (!p) return;
+      const out = c.undo(p.id);
+      if (out.refused) onNotice(out.refused, true);
+    });
+    const cancel = button('✕ Cancel ' + (surface === 'reply' ? 'send' : 'save'), 'opc-structure-cancel');
+    const structureBar = el('div', 'opc-structure-bar');
+    structureBar.append(workStatus, undo, cancel);
+    const restore = button('Restore deleted draft', 'dr-restore');
+    restore.title = 'Restore the last deleted draft from the one bin slot.';
+    const ownerStatus = el('p', 'opc-composer-owner');
+    const takeBack = button('Take back', 'opc-composer-take-back');
+
+    const actions = el('div', 'opc-note-actions');
+    const tools = el('span', 'opc-note-tools');
+    const end = el('span', 'opc-note-end');
+    const controls = root.opcComposerView.controls(doc, {
+      finishSend: true,
+      finishLabel,
+      idleLabel: 'Record and refine',
+    });
+    const go = button(sendLabel, 'opc-note-save', () => {
+      cancelTypingTimer();
+      onSend?.();
+    });
+    tools.append(controls.node);
+    end.append(go);
+    actions.append(tools, end);
+
+    if (messageView?.node) {
+      layer.dataset.message = 'true';
+      panel.dataset.message = 'small';
+    }
+    work.append(top);
+    if (whereEl) work.append(whereEl);
+    if (abovePills) work.append(abovePills);
+    if (sheet && messageView?.node) work.append(messageView.node);
+    work.append(pillStrip, preview, entry.node, structureBar, restore, ownerStatus, takeBack, local, status, actions);
+    if (!sheet) {
+      if (messageView?.node) panel.append(messageView.node);
+      panel.append(work);
+    }
+    layer.append(panel);
+
+    let typingTimer = null;
+    const cancelTypingTimer = () => {
+      if (typingTimer) { timers.clearTimeout(typingTimer); typingTimer = null; }
+    };
+    const currentPill = () => {
+      const s = c.state();
+      return s.pills[s.shown[boxId]] || null;
+    };
+    const schedulePlanAfterTyping = () => {
+      cancelTypingTimer();
+      typingTimer = timers.setTimeout(() => {
+        typingTimer = null;
+        const s = c.state(), p = s.pills[s.shown[boxId]];
+        if (!s.owner || !p || p.phase !== 'writing' || p.work.length) return;
+        if (!p.text.trim()) return;
+        if (p.text === p.meta?.plan?.snapshotText) return;
+        c.planTrigger(p.id);
+      }, typingIdleMs);
+    };
+    const onInput = () => {
+      schedulePlanAfterTyping();
+      options.onInput?.();
+    };
+    textarea.addEventListener('input', onInput);
+
+    const binding = root.opcComposerView.mount({
+      composer: c,
+      box: boxId,
+      textarea,
+      ...controls,
+      restoreButton: restore,
+      cancelSend: cancel,
+      ownerStatus,
+      takeBack,
+      status: workStatus,
+      notice: (text, error) => onNotice(text, error),
+      statusText,
+      onFinish: send => {
+        cancelTypingTimer();
+        c.finish({ send });
+      },
+    });
+
+    const chipEntries = new Map();
+    let lastPreviewKey = '';
+    let lastStructureEvent = null;
+    let flashTimer = null;
+    let undoEventSeen = null;
+    let undoFaceRedo = false;
+
+    const effectiveBlocks = p => {
+      if (!p) return { blocks: [], selectedById: {}, activeBlockId: null, isFallbackOnly: false };
+      if (p.meta?.plan && Array.isArray(p.meta.plan.blocks) && p.meta.plan.blocks.length) {
+        return {
+          blocks: p.meta.plan.blocks,
+          selectedById: p.meta.selectedById || {},
+          activeBlockId: p.meta.activeBlockId || p.meta.plan.blocks[0]?.id || null,
+          isFallbackOnly: false,
+        };
+      }
+      if (p.text.trim()) {
+        const fb = fallbackPlan(p.text);
+        return {
+          blocks: fb.blocks,
+          selectedById: { __unplaced__: true },
+          activeBlockId: fb.blocks[0]?.id || null,
+          isFallbackOnly: true,
+        };
+      }
+      return { blocks: [], selectedById: {}, activeBlockId: null, isFallbackOnly: false };
+    };
+
+    const renderPreviewBody = block => {
+      previewBody.textContent = '';
+      if (!block) return;
+      if (block.kind === 'related' && block.summary) {
+        const quote = el('div', 'opc-plan-quote');
+        quote.append(el('div', 'opc-plan-quote-caption', surface === 'reply' ? 'Summary of earlier turn:' : 'Topic summary:'));
+        const summaryEl = el('div', 'opc-plan-quote-text opc-note-md');
+        const headed = formatSummaryWithHeading(block.heading, block.summary);
+        if (engine?.drawBlock) engine.drawBlock(summaryEl, headed);
+        else summaryEl.textContent = headed;
+        quote.append(summaryEl);
+        previewBody.append(quote);
+      } else {
+        const caption = block.isFallback ? 'Unplaced lines · kept verbatim'
+          : block.isFeedback ? 'Reply agent feedback'
+          : 'New topic · your words only';
+        previewBody.append(el('div', 'opc-plan-words-caption', caption));
+      }
+      if (block.danText) {
+        previewBody.append(el('div', 'opc-plan-dan-words', block.danText));
+      }
+    };
+
+    const els = {
+      layer, panel, work, top, titleEl, deleteButton, closeButton, pillStrip, preview, previewTitle,
+      previewBadge, previewUpdating, previewBody, textarea, entry, status, local, workStatus, undo,
+      cancel, structureBar, restore, ownerStatus, takeBack, actions, controls, go,
+      microphone: controls.microphone,
+    };
+
+    function paint(s) {
+      const p = s.pills[s.shown[boxId]] || null;
+      const head = p?.work[0] || null;
+      const frozen = !!p && ['waiting', 'sending'].includes(p.phase);
+      const planning = !!p && p.work.some(j => j.kind === 'structure' || j.kind === 'plan');
+
+      // Violet flash on structure apply (observed from metadata-only composer diagnostics).
+      const lastDiag = c.diagnostics?.().at(-1);
+      if (lastDiag && lastDiag.n !== lastStructureEvent) {
+        lastStructureEvent = lastDiag.n;
+        if (lastDiag.pill === p?.id && lastDiag.event === 'jobDone' && lastDiag.outcome &&
+            (lastDiag.outcome[0] === 'structure' || lastDiag.outcome[0] === 'background-structure') &&
+            lastDiag.outcome[1] === 'changed') {
+          textarea.classList.remove('opc-structured');
+          void textarea.offsetWidth;
+          textarea.classList.add('opc-structured');
+          timers.clearTimeout(flashTimer);
+          flashTimer = timers.setTimeout(() => textarea.classList.remove('opc-structured'), 1600);
+        }
+        if (lastDiag.pill === p?.id && lastDiag.n !== undoEventSeen) {
+          undoEventSeen = lastDiag.n;
+          if (lastDiag.event === 'undo') undoFaceRedo = !undoFaceRedo;
+          else if (lastDiag.event === 'type' || lastDiag.event === 'jobDone') undoFaceRedo = false;
+        }
+      }
+
+      // Render planned pills (no dummy pill, no +, no per-pill x).
+      const { blocks, selectedById, activeBlockId, isFallbackOnly } = effectiveBlocks(p);
+      pillStrip.hidden = !blocks.length;
+      const wanted = new Set(blocks.map(b => b.id));
+      for (const [id, entryChip] of chipEntries) {
+        if (!wanted.has(id)) { entryChip.stop(); entryChip.node.remove(); chipEntries.delete(id); }
+      }
+      let nextNode = null;
+      for (let i = blocks.length - 1; i >= 0; i--) {
+        const b = blocks[i];
+        let entryChip = chipEntries.get(b.id);
+        if (!entryChip) {
+          const chip = el('button', 'opc-plan-pill dr-chip');
+          chip.type = 'button';
+          chip.dataset.blockId = b.id;
+          const mark = el('span', 'opc-plan-pill-mark');
+          mark.setAttribute('aria-hidden', 'true');
+          const label = el('span', 'opc-plan-pill-label dr-label');
+          chip.append(mark, label);
+          const blockId = b.id;
+          const stop = wirePlanPill(chip, {
+            holdMs,
+            holdSlop,
+            timers,
+            keepFocus,
+            onTap: () => {
+              const cur = currentPill();
+              if (!cur || isFallbackOnly) return;
+              c.annotate(cur.id, { activeBlockId: blockId });
+            },
+            onToggle: () => {
+              const cur = currentPill();
+              if (!cur || isFallbackOnly) return;
+              c.togglePlanPill(cur.id, blockId);
+            },
+          });
+          entryChip = { node: chip, mark, label, stop };
+          chipEntries.set(b.id, entryChip);
+        }
+        if (entryChip.node.parentNode !== pillStrip || entryChip.node.nextSibling !== nextNode) {
+          pillStrip.insertBefore(entryChip.node, nextNode);
+        }
+        nextNode = entryChip.node;
+      }
+
+      let selectedCount = 0;
+      let activeBlock = null;
+      blocks.forEach((b, idx) => {
+        const entryChip = chipEntries.get(b.id);
+        if (!entryChip) return;
+        const isSelected = selectedById[b.id] !== false;
+        const isActive = b.id === activeBlockId || (!activeBlockId && idx === 0);
+        if (isSelected && (b.danText?.trim() || (surface === 'note' && b.summary?.trim()))) selectedCount++;
+        if (isActive) activeBlock = b;
+        entryChip.node.style.setProperty('--plan-pill-color', PILL_COLORS[idx % PILL_COLORS.length]);
+        entryChip.node.dataset.kind = b.kind;
+        entryChip.node.dataset.selected = String(isSelected);
+        entryChip.node.dataset.active = String(isActive);
+        entryChip.node.dataset.fallback = String(!!b.isFallback);
+        entryChip.node.setAttribute('aria-pressed', String(isActive));
+        entryChip.mark.textContent = isSelected ? '✓' : '○';
+        entryChip.label.textContent = b.heading || ('Topic ' + (idx + 1));
+        entryChip.node.title = (isSelected ? 'Included' : 'Excluded') + ' · tap to view, hold' + (sheet ? '' : ' or right-click') + ' to ' + (isSelected ? 'exclude' : 'include');
+        entryChip.node.disabled = !s.owner || frozen;
+      });
+
+      // Read-only preview above speaking box (never blanked while updating!).
+      preview.hidden = !activeBlock;
+      previewUpdating.hidden = !planning;
+      if (activeBlock) {
+        const isSelected = selectedById[activeBlock.id] !== false;
+        previewTitle.textContent = activeBlock.heading || 'Topic';
+        previewBadge.textContent = isSelected ? 'Included' : 'Excluded (hold pill to include)';
+        previewBadge.dataset.selected = String(isSelected);
+        const key = [activeBlock.id, activeBlock.kind, activeBlock.heading, activeBlock.summary, activeBlock.danText, !!activeBlock.isFallback, !!activeBlock.isFeedback].join('\u0000');
+        if (key !== lastPreviewKey) {
+          lastPreviewKey = key;
+          renderPreviewBody(activeBlock);
+          previewBody.scrollTop = 0;
+        }
+      }
+
+      // Status / structure bar (hidden when idle).
+      const boxPills = (s.order[boxId] || []).map(id => s.pills[id]).filter(Boolean);
+      const waiting = boxPills.some(x => x.phase === 'waiting');
+      const failed = boxPills.some(x => x.phase === 'failed');
+      undo.hidden = p?.undo == null;
+      undo.disabled = !s.owner || frozen || p?.undo == null;
+      undo.textContent = undoFaceRedo ? 'Redo' : 'Undo';
+      undo.title = undoFaceRedo ? 'Put the changed text back.' : 'Undo the last Refine or structure edit.';
+      structureBar.hidden = !waiting && !failed && !p?.work.length && !p?.note && p?.undo == null;
+      local.textContent = c.storageError?.() ? 'not kept locally' : '';
+      local.hidden = !local.textContent;
+
+      // Delete button visibility and state.
+      deleteButton.hidden = !showDelete(s, p);
+      deleteButton.disabled = !s.owner || frozen;
+
+      // ElevenLabs Scribe tooltip on microphone.
+      if (controls.microphone) {
+        const micTitle = controls.microphone.title ?? '';
+        const micBase = micTitle === els.micTitled ? els.micBaseTitle : micTitle;
+        els.micBaseTitle = micBase;
+        els.micTitled = micBase + ' · ElevenLabs Scribe';
+        controls.microphone.title = els.micTitled;
+      }
+
+      // Two controls: Record and refine + Send/Save.
+      const hasText = !!p?.text.trim() || !!p?.work.some(j => j.kind === 'chunk');
+      const dirty = !!p && hasText && p.text !== p.meta?.plan?.snapshotText;
+      const canEmptySave = !hasText && allowEmptySend(s, p);
+      const canGo = !!s.owner && !frozen && (canEmptySave || (hasText && (dirty || selectedCount > 0 || !!(p?.sendId && p?.meta?.submittedPayload))));
+      go.disabled = !canGo;
+      if (canEmptySave) go.textContent = sendLabel;
+      else if (selectedCount > 0) go.textContent = sendLabel + ' · ' + selectedCount;
+      else go.textContent = sendLabel;
+
+      const refineLevel = engine?.refineSettings?.().thinking || '';
+      root.opcRefineCore?.thinkingWarning?.(refineLevel, controls.microphone);
+
+      onPaintExtra?.(s, p, els, { blocks, selectedById, activeBlock, selectedCount, planning, dirty });
+    }
+
+    const onKey = event => {
+      if (options.onKey?.(event, els) === true) return;
+      if (event.key === 'Escape') {
+        event.preventDefault(); event.stopPropagation();
+        onClose?.();
+      } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault(); event.stopPropagation();
+        if (!go.disabled) go.click();
+      } else if (engine?.refineKey?.(event)) {
+        event.preventDefault(); event.stopPropagation();
+        if (onRefineShortcut) onRefineShortcut(els);
+        else {
+          const p = currentPill();
+          if (!p) return;
+          if (['refine', 'chunk'].includes(p.work[0]?.kind)) c.cancelRefine(p.id);
+          else c.refine(p.id, { selectionStart: textarea.selectionStart, selectionEnd: textarea.selectionEnd });
+        }
+      }
+    };
+    const win = doc.defaultView || root;
+    win.addEventListener?.('keydown', onKey, true);
+
+    const stopPaint = c.subscribe(paint);
+
+    function destroy() {
+      cancelTypingTimer();
+      timers.clearTimeout(flashTimer);
+      stopPaint();
+      binding.destroy();
+      textarea.removeEventListener('input', onInput);
+      win.removeEventListener?.('keydown', onKey, true);
+      for (const entryChip of chipEntries.values()) { entryChip.stop(); entryChip.node.remove(); }
+      chipEntries.clear();
+      entry.abort?.();
+      messageView?.abort?.();
+      layer.remove();
+    }
+
+    return { ...els, paint: () => paint(c.state()), cancelTypingTimer, destroy };
+  }
+
   root.opcBlockPlanner = Object.freeze({
     MAX_GLUE_PER_BLOCK,
     MAX_GLUE_FIND_WORDS,
     MAX_GLUE_ADDED_WORDS,
+    TYPING_IDLE_MS,
+    HOLD_MS,
+    HOLD_SLOP,
     normalizeText,
     numberLines,
     compactPreviousPlan,
@@ -658,6 +1193,8 @@
     writerReasoning,
     emojiLine,
     splitCallParts,
+    wirePlanPill,
+    mountTwoBox,
   });
 
   if (typeof module === 'object' && module.exports) module.exports = root.opcBlockPlanner;

@@ -424,10 +424,11 @@
   //   id=opc-pane@noteComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Register note Refine structure writer and Save on the page composer. Cleanup and block writing share the existing Refine settings and inference owner including provider model thinking output allowance and billing; no private writer settings or route. Prompts context feedback and cancellation retain their owners. The pill keeps base Undo words retained id and explicit typed note_parts; Save forwards parts only while text still matches and runs afterSave only on acknowledgement. No new words store recorder or idle pass.,
+  //   comment=Register note Refine, structure, plan (for chat-turn context.item notes with backgroundStructure + autoPlan), legacy write (for session/view/plain notes), and Save on the page composer. Chat-turn notes plan line ranges through opcBlockPlanner and save deterministic mark_note_parts with note_limit validation; session/view/plain notes retain their exact existing path.,
   // ]
   function register(open) {
     const c = composer();
+    const isChatTurn = !!open.context?.item;
     async function provider(context, structure = false) {
       // A click waits for the catalog's own answer, then resolves the model and cap it names; an
       // unanswered catalog leaves saved selections intact and callOnce refuses a missing one visibly.
@@ -468,21 +469,83 @@
         false, core.thinkingReminder?.(settings.thinking) || '');
       return core.unmarkDoubted(String(result.text).replace(/\s+$/, ''), doubt, region.transcription);
     }
+    async function planTurnNote(context) {
+      await catalogReady();
+      if (context.signal.aborted) throw cancelled();
+      const core = globalThis.opcRefineCore, planner = globalThis.opcBlockPlanner, settings = refineSettings();
+      if (settings.provider !== 'anthropic' && !settings.apiKey) throw new Error('Refine isn’t set up on this device yet: enter your Refine key in ' + config.setup + '. Your note is unchanged.');
+      const started = Date.now(), snapshotText = typeof context.job.base === 'string' ? context.job.base : context.text;
+      let data = null, why = '';
+      say(open, 'Planning note pills… reading its conversation');
+      try { data = await noteConversation(open, settings, context.signal); } catch (error) { if (context.signal.aborted) throw error; why = error.message; }
+      if (context.signal.aborted) throw cancelled();
+      const itemText = data?.item || open.messageText || '';
+      if (!itemText.trim()) throw new Error('The planner can’t read the item this note is about' + (why ? ' (' + why + ')' : ''));
+      const kind = open.context.call ? 'call' : subjectKind(data);
+      open.lastTurnKind = kind;
+      const turn = {
+        history: data?.history || '',
+        historyBoundaries: data?.historyBoundaries || [],
+        after: data?.after || '',
+        item: itemText,
+        kind,
+      };
+      const prevPlan = context.plan?.invalidateReuse ? null : (context.plan || null);
+      const request = planner.buildRequest({ core, surface: 'note', turn, draft: snapshotText, prevPlan, wholeConversation: false });
+      open.lastPlanRequest = request;
+      const said = kind === 'call' ? callSaid(data) : contextSaid(open, data);
+      say(open, 'Planning note pills… ' + said);
+      const reply = await core.callWithRetry({
+        provider: settings.provider, model: settings.model, apiKey: settings.apiKey,
+        thinking: settings.thinking, outputTokens: settings.outputTokens,
+        system: request.system, user: request.user, anthropicUser: request.anthropicUser,
+        responseKind: 'writer', routerCache: true, signal: context.signal,
+      });
+      const paid = spent(reply);
+      if (context.signal.aborted) throw cancelled();
+      const assembled = planner.assemble(snapshotText, reply.text, prevPlan, { surface: 'note', isCall: kind === 'call' });
+      if (!assembled.ok) throw new Error('The block planner returned no usable plan (' + assembled.reason + '); your note is unchanged.');
+      const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
+      const countBlocks = assembled.plan.blocks.length;
+      const kept = assembled.plan.keptCount ? ' (' + assembled.plan.keptCount + ' kept)' : '';
+      say(open, 'Planned ' + countBlocks + (countBlocks === 1 ? ' pill' : ' pills') + ' in ' + seconds + ' s' + kept + paid + '.');
+      return { plan: assembled.plan };
+    }
     const ports = {
+      ...(isChatTurn ? { backgroundStructure: true, autoPlan: true } : {}),
       capture: () => ({ key: open.key, title: open.name }),
       refine: context => provider(context),
       structure: context => provider(context, true),
-      write: context => writeRequest(open, context),
+      ...(isChatTurn ? { plan: context => planTurnNote(context) } : { write: context => writeRequest(open, context) }),
       async send(context) {
         const p = c.state().pills[context.pill], pillMeta = p?.meta || {};
-        // Typed WriterResult parts survive only while the words are exactly the bytes they joined to; any edit after
-        // the writer (or a plain reply's cleared meta) falls back to the plain text save.
-        const parts = Array.isArray(pillMeta.parts) && pillMeta.parts.length && pillMeta.partsText === context.text ? pillMeta.parts : null;
-        const capture = { text: context.text, key: open.key, editId: context.pill, operationId: context.sendId,
+        let outText = context.text, parts = null;
+        if (isChatTurn) {
+          if (context.text.trim()) {
+            const sub = context.submittedPayload || { plan: context.plan || pillMeta.plan, selectedById: context.selectedById || pillMeta.selectedById || {} };
+            const formatted = globalThis.opcBlockPlanner.buildNoteSubmission({
+              plan: sub.plan,
+              selectedById: sub.selectedById,
+              isCall: !!open.context.call || open.lastTurnKind === 'call',
+              notePartsMeta: noteParts(),
+            });
+            if (!formatted.count) throw new Error('No pills selected to save; hold a pill to include it, then try again.');
+            if (formatted.overLimit) {
+              throw new Error('This note is over the ' + formatted.limit.toLocaleString() + '-character limit; shorten it or exclude a pill before saving.');
+            }
+            outText = formatted.text;
+            parts = formatted.parts;
+          }
+        } else {
+          // Typed WriterResult parts survive only while the words are exactly the bytes they joined to; any edit after
+          // the writer (or a plain reply's cleared meta) falls back to the plain text save.
+          parts = Array.isArray(pillMeta.parts) && pillMeta.parts.length && pillMeta.partsText === context.text ? pillMeta.parts : null;
+        }
+        const capture = { text: outText, key: open.key, editId: context.pill, operationId: context.sendId,
           retry: pillMeta.attemptedId === context.sendId, ...(typeof pillMeta.base === 'string' ? { base: pillMeta.base } : {}), ...(parts ? { parts } : {}) };
         c.annotate(context.pill, { attemptedId: context.sendId });
         let result;
-        try { result = await open.saver(context.text, capture); }
+        try { result = await open.saver(outText, capture); }
         catch (error) {
           if (!replyReceived(error)) {
             throw new Error('The reply did not arrive: ' + (error?.message || 'unknown error') + ' · your text is kept here. Save again sends the same operation.');
@@ -496,7 +559,7 @@
         return { acknowledged: true };
       },
     };
-    for (const kind of ['refine', 'structure', 'send']) {
+    for (const kind of isChatTurn ? ['refine', 'structure', 'plan', 'send'] : ['refine', 'structure', 'send']) {
       const run = ports[kind]; ports[kind] = async context => { const release = holdAwake(); try { return await run(context); } finally { release(); } };
     }
     c.register(open.boxId, ports);
@@ -764,6 +827,116 @@
     if (pill && (!pill.meta || !Object.hasOwn(pill.meta, 'base'))) {
       c.type(pill.id, saved); c.annotate(pill.id, { base: typeof base === 'string' ? base : saved });
     }
+    // Chat-turn notes (context.item) use the shared One-Pass Two-Box Block Planner UI (desktop and /m);
+    // session, saved-view, and plain notes stay untouched on the legacy Edit Note path below.
+    if (noteContext?.item && globalThis.opcBlockPlanner?.mountTwoBox) {
+      const counter = el('span', 'opc-note-count');
+      let boxRef = null;
+      const shown = messageView({
+        key: noteContext.item,
+        ref: message?.ref,
+        text: message?.text,
+        excerpt: message?.excerpt,
+        get box() { return boxRef; },
+        onText: t => { state.messageText = t; },
+      });
+      const state = {
+        key,
+        boxId,
+        noteText: saved,
+        messageText: message?.text || '',
+        name: String(title) + (subtitle ? ' (' + subtitle + ')' : ''),
+        context: noteContext,
+        saver,
+        afterSave: typeof afterSave === 'function' ? afterSave : null,
+        count: counter,
+        shown,
+        opener: activeControl(),
+        picker: null,
+        isTwoBox: true,
+        lastTurnKind: noteContext.call ? 'call' : null,
+      };
+      const twoBox = globalThis.opcBlockPlanner.mountTwoBox({
+        composer: c,
+        boxId,
+        surface: 'note',
+        sheet: config.sheet,
+        engine: globalThis.opcNoteEditor.engine,
+        title: String(title),
+        subtitle: String(subtitle || ''),
+        placeholder: 'Speak or type your note…',
+        deleteLabel: 'Delete note',
+        deleteClass: 'opc-note-delete',
+        closeClass: 'opc-note-close',
+        sendLabel: 'Save',
+        finishLabel: 'Finish and save',
+        showDelete: () => !!saved.trim(),
+        allowEmptySend: () => !!saved.trim(),
+        noteLimit: noteParts().note_limit,
+        messageView: shown,
+        topExtra: [counter],
+        onDelete: () => {
+          if (current !== state) return;
+          if (!globalThis.confirm('Delete this note?')) return;
+          const p = shownPill(state); if (!p) return;
+          flush(state);
+          if (state.afterSave) pillAfterSave.set(p.id, state.afterSave);
+          const out = c.send(p.id, { empty: true });
+          if (out.refused) say(state, out.refused, true);
+        },
+        onClose: () => close(),
+        onSend: () => {
+          const p = shownPill(state); if (!p) return;
+          flush(state);
+          if (state.afterSave) pillAfterSave.set(p.id, state.afterSave);
+          const out = p.phase === 'failed' && p.sendId && p.meta?.submittedPayload
+            ? c.send(p.id)
+            : c.send(p.id, {});
+          if (out.refused) say(state, out.refused, true);
+        },
+        onNotice: (t, err) => say(state, t, err),
+        onKey: (event, els) => {
+          if ((event.key === 'F11' && event.shiftKey) || (event.key === 'F4' && !event.ctrlKey && !event.altKey)) {
+            event.preventDefault(); event.stopPropagation();
+            if (!els.go.disabled) els.go.click();
+            return true;
+          }
+          return false;
+        },
+        onPaintExtra: (s, p, els) => {
+          if (current !== state) return;
+          if (!s.stack.includes(state.boxId) && s.owner) { close(false); return; }
+          if (!p && !s.owner) { els.textarea.value = state.noteText; els.textarea.readOnly = true; }
+          count(state);
+          if (p?.note && !p.work.length) {
+            say(state, p.note, /failed|not saved|did not arrive|no pills|limit/i.test(p.note));
+          }
+        },
+      });
+      boxRef = twoBox.textarea;
+      state.twoBox = twoBox;
+      state.box = twoBox.textarea;
+      state.layer = twoBox.layer;
+      state.work = twoBox.work;
+      state.status = twoBox.status;
+      state.local = twoBox.local;
+      state.takeBack = twoBox.takeBack;
+      current = state;
+      descriptors.set(boxId, state);
+      register(state);
+      if (statuses.get(key)?.status === 'failed') mark(key, '', null);
+      if (!subscribed) { subscribed = true; unobserve = c.subscribe(observe); }
+      try {
+        const off = globalThis.opcModelDescriptors?.subscribe?.(() => { if (current === state) twoBox.paint(); });
+        if (typeof off === 'function') state.unwatchCatalog = off;
+      } catch (_) {}
+      document.body.classList.add('opc-note-open');
+      document.body.append(twoBox.layer);
+      twoBox.paint();
+      try { twoBox.textarea.focus({ preventScroll: true }); twoBox.textarea.setSelectionRange(twoBox.textarea.value.length, twoBox.textarea.value.length); } catch (_) {}
+      twoBox.textarea.scrollTop = twoBox.textarea.scrollHeight;
+      return true;
+    }
     const layer = el('div', 'opc-note-editor'), panel = el('div', 'opc-note-panel'), work = noteContext?.item && !config.sheet ? el('div', 'opc-note-work') : panel;
     layer.dataset.layout = config.sheet ? 'sheet' : 'panel'; layer.setAttribute('role', 'dialog'); layer.setAttribute('aria-modal', 'true'); layer.setAttribute('aria-label', String(title));
     const button = (label, cls, action) => {
@@ -893,6 +1066,14 @@
   function close(closeBox = true) {
     const open = current; if (!open) return false;
     current = null;
+    if (open.isTwoBox) {
+      if (closeBox !== false) composer().closeBox(open.boxId);
+      open.unwatchCatalog?.();
+      open.twoBox?.destroy();
+      if (!document.querySelector('.opc-note-editor')) document.body.classList.remove('opc-note-open');
+      if (open.opener?.isConnected && open.opener.tagName === 'BUTTON') try { open.opener.focus({ preventScroll: true }); } catch (_) {}
+      return true;
+    }
     const through = boxPills(open.boxId).some(p => p.work.some(j => j.kind === 'write' && j.through));
     if (through) open.acceptPicker?.();
     else {
@@ -914,8 +1095,8 @@
   // not leave that observer attached to the parent composer's live publisher.
   globalThis.addEventListener?.('pagehide', () => {
     unobserve?.(); unobserve = null; subscribed = false;
-    current?.unwatch?.(); current?.mount?.destroy();
-    if (current) { current.unwatch = null; current.mount = null; }
+    if (current?.isTwoBox) { current.twoBox?.destroy(); current.twoBox = null; }
+    else { current?.unwatch?.(); current?.mount?.destroy(); if (current) { current.unwatch = null; current.mount = null; } }
   });
   globalThis.addEventListener?.('pageshow', event => {
     if (!event.persisted) return;
@@ -925,7 +1106,7 @@
       current.unwatch = composer().subscribe(paint);
     }
   });
-  globalThis.opcRefineCore?.watchThinkingWarning(() => { if (current) paint(); });
+  globalThis.opcRefineCore?.watchThinkingWarning(() => { if (current) { if (current.isTwoBox) current.twoBox.paint(); else paint(); } });
   globalThis.opcNoteEditor = Object.freeze({
     open, close, isOpen: () => !!current,
     configure({ sheet, setup, awake, notify } = {}) {
@@ -939,6 +1120,7 @@
       subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, textEntry, keyboardUp, liftTaps, refineKey, spent, retainedPills,
       writerNoteText, validNoteParts }),
     text: () => current?.box.value ?? null, request: () => current?.lastRequest ?? null,
+    planRequest: () => current?.lastPlanRequest ?? null,
     structureRequest: () => current?.lastStructureRequest ?? null, writeRequest: () => current?.lastWrite ?? null,
     blocks: parseBlocks,
     noteParts: Object.freeze({ get labels() { return noteParts().labels; }, join: writerNoteText }),
