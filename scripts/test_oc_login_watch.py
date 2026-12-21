@@ -520,7 +520,8 @@ def test_default_login_resume_uses_real_dispatch_and_only_atomic_continuation(tm
         assert store.read("SELECT * FROM messages") == []
 
 
-@pytest.mark.parametrize("reader", ["login_signins", "login_selection", "active_sessions"])
+# [ap:40QKKD] rev 5 §2.2/§2.4: Room.active_sessions deleted and replaced by Room.running_sessions.
+@pytest.mark.parametrize("reader", ["login_signins", "login_selection", "running_sessions"])
 def test_room_read_failure_is_loud(tmp_path, monkeypatch, reader):
     from engine.state import StateRefused
 

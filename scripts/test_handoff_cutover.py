@@ -117,12 +117,12 @@ def _seed_program_and_conductor(
             """INSERT INTO sessions (
                 id, engine, program, socket, parent, role,
                 model, requested_model, generation, boot_id, binding_sha256,
-                seat, seat_number, holds_seat, covered_seq, started_at,
+                seat, seat_number, holds_seat, covered_seq, started_at, live_state,
                 program_kind, run_dir, close_on_done
             ) VALUES (
                 ?, ?, ?, NULL, NULL, 'conductor',
                 NULL, 'openai/gpt-6.1-sol', ?, ?, ?,
-                ?, ?, 1, 0, 100.0,
+                ?, ?, 1, 0, 100.0, 'running',
                 'program', ?, 0
             )""",
             (
@@ -199,11 +199,11 @@ class _FakeHost:
                     """INSERT INTO sessions (
                         id, engine, program, parent, role,
                         model, requested_model, generation, pid, pid_start, boot_id, binding_sha256,
-                        seat, holds_seat, covered_seq, started_at, program_kind, run_dir, cwd, effort, close_on_done
+                        seat, holds_seat, covered_seq, started_at, live_state, program_kind, run_dir, cwd, effort, close_on_done
                     ) VALUES (
                         ?, ?, ?, ?, 'conductor',
                         ?, ?, ?, ?, ?, ?, 'sha-succ',
-                        ?, 0, 0, 200.0, 'program', '/tmp/run-succ', ?, ?, 0
+                        ?, 0, 0, 200.0, 'running', 'program', '/tmp/run-succ', ?, ?, 0
                     )""",
                     (
                         self.succ_id,
@@ -273,7 +273,10 @@ def test_stop_then_seat_with_carries_and_m1(monkeypatch):
         assert out_row["stop_kind"] == "handoff"
         assert out_row["covered_seq"] == 1
         assert out_row["holds_seat"] is False
-        assert out_row["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.3: handoff_close_outgoing records act-stop (live_state/ended_by_act); close_requested_at retired.
+        assert out_row["live_state"] == "stopped"
+        assert out_row["ended_by_act"] is True
+        assert out_row["stop_act_generation"] is None
 
         seat = room.seat("program:[ap:HND001]")["data"]
         assert seat["holder"] == "ses_succ_2"
@@ -336,7 +339,10 @@ def test_handoff_m1_body_authority_first_note_variants(monkeypatch, note_text, e
         out_row = room.session("ses_out_1", live=False)["data"]
         assert out_row["stop_kind"] == "handoff"
         assert out_row["holds_seat"] is False
-        assert out_row["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.3: handoff_close_outgoing records act-stop; close_requested_at retired.
+        assert out_row["live_state"] == "stopped"
+        assert out_row["ended_by_act"] is True
+        assert out_row["stop_act_generation"] is None
 
         seat = room.seat("program:[ap:HND001]")["data"]
         assert seat["holder"] == "ses_succ_m1"
@@ -396,8 +402,13 @@ def test_close_request_in_the_seating(monkeypatch):
             no_wait=True, store=store, room=room, catalog=_CATALOG, env=env, now=300.0,
         )
         out_row = room.session("ses_out_1", live=False)["data"]
-        assert out_row["close_requested_at"] == 300.0
-        assert out_row["close_requested_by"] == "ses_out_1"
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.3: seating's handoff_close_outgoing records act-stop (live_state/ended_by_act) and stop records last_activity_at; close_requested_* retired.
+        assert out_row["live_state"] == "stopped"
+        assert out_row["ended_by_act"] is True
+        assert out_row["stop_act_generation"] is None
+        assert out_row["last_activity_at"] == 300.0
+        assert "close_requested_at" not in out_row
+        assert "close_requested_by" not in out_row
     finally:
         store.close()
 
@@ -456,10 +467,12 @@ def test_losing_act_closes_its_successor(monkeypatch):
                 no_wait=True, store=store, room=room, catalog=_CATALOG, env=env, now=300.0,
             )
         assert exc.value.code == "holder_changed"
-        # Losing successor is closed via Core I-8 and interrupted; winner keeps seat.
+        # Losing successor is stopped via stop_session (act-stop) and interrupted; winner keeps seat.
         loser_row = room.session("ses_loser_succ", live=False)["data"]
-        assert loser_row["close_requested_at"] is not None
-        assert loser_row["close_requested_by"] == "ses_out_1"
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.1: stop_session writes live_state='stopped'/ended_by_act; close_requested_* retired.
+        assert loser_row["live_state"] == "stopped"
+        assert loser_row["ended_by_act"] is True
+        assert loser_row["stop_act_generation"] is None
         assert loser_row["holds_seat"] is False
         assert "ses_loser_succ" in interrupted
         assert room.seat("program:[ap:HND001]")["data"]["holder"] == "ses_winner"
@@ -596,7 +609,11 @@ def test_claude_protected_confirmation_names_no_model_refuses():
             )
         assert exc.value.code == "not_proved"
         assert room.seat("program:[ap:HND001]")["data"]["holder"] == "ses_out_1"
-        assert room.session("cc-nomodel", live=False)["data"]["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.1: failed Claude successor stopped via stop_session; close_requested_at retired.
+        succ = room.session("cc-nomodel", live=False)["data"]
+        assert succ["live_state"] == "stopped"
+        assert succ["stop_act_generation"] == 1
+        assert succ["ended_by_act"] is True
     finally:
         store.close()
 
@@ -613,7 +630,11 @@ def test_claude_protected_confirmed_model_excluded_refuses():
             )
         assert exc.value.code == "not_proved"
         assert room.seat("program:[ap:HND001]")["data"]["holder"] == "ses_out_1"
-        assert room.session("cc-exclm", live=False)["data"]["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.1: failed Claude successor stopped via stop_session; close_requested_at retired.
+        succ = room.session("cc-exclm", live=False)["data"]
+        assert succ["live_state"] == "stopped"
+        assert succ["stop_act_generation"] == 1
+        assert succ["ended_by_act"] is True
     finally:
         store.close()
 
@@ -630,7 +651,11 @@ def test_claude_protected_confirmation_other_route_refuses():
             )
         assert exc.value.code == "not_proved"
         assert room.seat("program:[ap:HND001]")["data"]["holder"] == "ses_out_1"
-        assert room.session("cc-badroute", live=False)["data"]["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.1: failed Claude successor stopped via stop_session; close_requested_at retired.
+        succ = room.session("cc-badroute", live=False)["data"]
+        assert succ["live_state"] == "stopped"
+        assert succ["stop_act_generation"] == 1
+        assert succ["ended_by_act"] is True
     finally:
         store.close()
 
@@ -647,7 +672,11 @@ def test_claude_protected_successor_gone_before_answer_refuses():
             )
         assert exc.value.code == "not_proved"
         assert room.seat("program:[ap:HND001]")["data"]["holder"] == "ses_out_1"
-        assert room.session("cc-gone", live=False)["data"]["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.1: failed Claude successor stopped via stop_session; close_requested_at retired.
+        succ = room.session("cc-gone", live=False)["data"]
+        assert succ["live_state"] == "stopped"
+        assert succ["stop_act_generation"] == 1
+        assert succ["ended_by_act"] is True
     finally:
         store.close()
 
@@ -677,7 +706,11 @@ def test_claude_protected_exclusion_committed_between_steps_3_and_4_refuses(monk
             )
         assert exc.value.code == "not_proved"
         assert room.seat("program:[ap:HND001]")["data"]["holder"] == "ses_out_1"
-        assert room.session("cc-tighten", live=False)["data"]["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.1: failed Claude successor stopped via stop_session; close_requested_at retired.
+        succ = room.session("cc-tighten", live=False)["data"]
+        assert succ["live_state"] == "stopped"
+        assert succ["stop_act_generation"] == 1
+        assert succ["ended_by_act"] is True
     finally:
         store.close()
 
@@ -708,7 +741,11 @@ def test_new_generation_between_steps_3_and_4_refuses(monkeypatch):
             )
         assert exc.value.code == "not_proved"
         assert room.seat("program:[ap:HND001]")["data"]["holder"] == "ses_out_1"
-        assert room.session("cc-genrace", live=False)["data"]["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.1: failed Claude successor stopped via stop_session (generation 2); close_requested_at retired.
+        succ = room.session("cc-genrace", live=False)["data"]
+        assert succ["live_state"] == "stopped"
+        assert succ["stop_act_generation"] == 2
+        assert succ["ended_by_act"] is True
     finally:
         store.close()
 
@@ -737,7 +774,11 @@ def test_model_set_null_between_steps_3_and_4_refuses(monkeypatch):
             )
         assert exc.value.code == "not_proved"
         assert room.seat("program:[ap:HND001]")["data"]["holder"] == "ses_out_1"
-        assert room.session("cc-nullrace", live=False)["data"]["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.1: failed Claude successor stopped via stop_session; close_requested_at retired.
+        succ = room.session("cc-nullrace", live=False)["data"]
+        assert succ["live_state"] == "stopped"
+        assert succ["stop_act_generation"] == 1
+        assert succ["ended_by_act"] is True
     finally:
         store.close()
 
@@ -765,7 +806,11 @@ def test_exclusions_turning_not_empty_between_steps_3_and_4_refuses():
             )
         assert exc.value.code == "not_proved"
         assert room.seat("program:[ap:HND001]")["data"]["holder"] == "ses_out_1"
-        assert room.session("cc-fliprace", live=False)["data"]["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.1: failed Claude successor stopped via stop_session; close_requested_at retired.
+        succ = room.session("cc-fliprace", live=False)["data"]
+        assert succ["live_state"] == "stopped"
+        assert succ["stop_act_generation"] == 1
+        assert succ["ended_by_act"] is True
         assert ("close_session", {"session_id": "cc-fliprace", "generation": 1}) in host.calls
     finally:
         store.close()
