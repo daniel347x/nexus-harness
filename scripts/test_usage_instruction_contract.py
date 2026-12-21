@@ -272,8 +272,8 @@ def test_usage_guide_names_migration_as_an_explicit_activation_step():
     guide = (ROOT / "docs/usage-db.md").read_text()
     assert "oc.sh usage_db migrate [--db PATH]" in guide
     paragraph = guide.split("The declared ledger schema", 1)[1].split("\n\n", 1)[0]
-    assert "`user_version` 8" in paragraph
-    assert "`usage_db_store.migrate_v8`" in paragraph
+    assert "`user_version` 9" in paragraph  # Lifecycle §2.3: the declared ledger is version 9.
+    assert "`usage_db_store.migrate_v9`" in paragraph
     assert "coordinated activation" in paragraph
     assert "do not silently migrate" in paragraph
     assert "`--db PATH`" in paragraph and "optional" in paragraph
@@ -333,7 +333,7 @@ def test_stores_diagram_current_usage_label_matches_declared_schema():
 def test_allocator_telemetry_docs_name_current_ledger_facts():
     source = (SCRIPTS / "allocator_telemetry.py").read_text()
     tree = ast.parse(source)
-    assert "schema v8" in ast.get_docstring(tree)
+    assert "schema version 9" in ast.get_docstring(tree)  # Lifecycle §2.3 and Conductor M-26605.
     for name in ("seat_rates", "role_blocks", "seat_speed", "program_daily_costs"):
         owner = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
         prefix = "\n".join(source.splitlines()[owner.lineno - 8:owner.lineno - 1])

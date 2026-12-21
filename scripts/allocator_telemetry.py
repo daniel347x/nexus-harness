@@ -1,4 +1,4 @@
-"""Read-only allocator telemetry over declared usage.sqlite ledger facts on schema v8.
+"""Read-only allocator telemetry over declared usage.sqlite ledger facts on schema version 9.
 
 Public readers take a read-only SQLite connection and an inclusive/exclusive UTC
 window. They never migrate, write, create private tables, consult ambient caches
