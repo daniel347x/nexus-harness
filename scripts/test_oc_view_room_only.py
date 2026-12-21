@@ -80,9 +80,11 @@ class _FakeRoom:
             items.append(dict(s))
         return {"ok": True, "items": items, "has_more": False}
 
-    def sessions_born(self, since: float, until: float, *, limit: int = 500, cursor=None) -> dict:
+    def sessions_born(self, since: float, until: float, *, role=None, engine=None, limit: int = 500, cursor=None) -> dict:
         del since, until, limit, cursor
-        return {"ok": True, "items": [dict(s) for s in self._sessions.values()], "has_more": False}
+        return {"ok": True, "items": [dict(s) for s in self._sessions.values()
+                                     if (role is None or s.get("role") == role)
+                                     and (engine is None or s.get("engine") == engine)], "has_more": False}
 
     def session(self, sid: str, *, live: bool = True) -> dict:
         del live

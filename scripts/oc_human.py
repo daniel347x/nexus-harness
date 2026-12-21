@@ -115,7 +115,7 @@ def _room_programs(room: Any) -> list[dict[str, Any]]:
 
 
 def _room_fork_pages(room: Any) -> list[ForkPage]:
-    """Collect Manager-fork result sockets from Room running sessions, birth windows and reports."""
+    """Collect fork result sockets from role-selected Room running/birth reads and retained reports."""
     by_handle: dict[str, ForkPage] = {}
 
     open_ans = _check_room_answer(room.running_sessions(role="manager_fork", live=False), "running_sessions")
@@ -131,9 +131,10 @@ def _room_fork_pages(room: Any) -> list[ForkPage]:
     cursor: str | None = None
     seen: set[str] = set()
     while True:
-        born_ans = _check_room_answer(room.sessions_born(0.0, time.time(), limit=200, cursor=cursor), "sessions_born")
+        born_ans = _check_room_answer(
+            room.sessions_born(0.0, time.time(), role="manager_fork", limit=200, cursor=cursor), "sessions_born")
         for row in born_ans.get("items") or []:
-            if not isinstance(row, dict) or row.get("role") != "manager_fork":
+            if not isinstance(row, dict):
                 continue
             sock = str(row.get("socket") or "").strip()
             if not sock:

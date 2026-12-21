@@ -45,10 +45,13 @@ class FakeRoom:
             return {"ok": False, "error": self._error}
         return {"ok": True, "items": list(self._open_forks)}
 
-    def sessions_born(self, since, until, *, limit=200, cursor=None):
+    def sessions_born(self, since, until, *, role=None, engine=None, limit=200, cursor=None):
         if self._error:
             return {"ok": False, "error": self._error}
-        return {"ok": True, "items": list(self._born_forks), "has_more": False, "next_cursor": None}
+        return {"ok": True, "items": [row for row in self._born_forks
+                                     if (role is None or row.get("role") == role)
+                                     and (engine is None or row.get("engine") == engine)],
+                "has_more": False, "next_cursor": None}
 
     def reports(self, *, include_briefs=False, limit=200):
         if self._error:

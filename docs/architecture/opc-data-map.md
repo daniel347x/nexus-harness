@@ -78,6 +78,10 @@ The separate `Room.manager_pills` read adds no schema or lifecycle fact: its SQL
 running Manager roles, five recent non-purged stopped primary Managers and all non-purged
 sub-sessions before projection. Existing exact seat readers and the parent index supply its
 primary number and label-only sibling metadata in the same snapshot.
+`Room.sessions_born` composes exact role and engine selection before its existing birth-time
+keyset and projection. Fork discovery passes its recorded role; Manager-memory window reads
+select only their two supported engines and primary Manager role; Neon inventory selects its
+engine at the overlap owner. Complete unfiltered birth and overlap inventories stay complete.
 Rev 6 changes no schema: F5 issues no further deadline rings for `ended_by_act`
 subjects, attested non-session lifecycle escalations are notices, and
 `Desk.commit_ruling(deliver='recorded')` admits stored non-session asks without

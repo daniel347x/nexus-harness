@@ -91,7 +91,7 @@ def classify(session: Mapping[str, Any], agent_id: str | None, agent_type: str |
 
 
 def _collect_room_claude_sessions(room: Any, since: datetime, until: datetime) -> list[dict[str, Any]]:
-    """Read Claude sessions overlapping [since, until) strictly from Room."""
+    """Read engine-selected Claude overlap or retained birth-window members strictly from Room."""
     by_id: dict[str, dict[str, Any]] = {}
 
     ans_open = room.running_sessions(engine="claude", live=False)
@@ -123,7 +123,7 @@ def _collect_room_claude_sessions(room: Any, since: datetime, until: datetime) -
         cursor = None
         seen = set()
         while True:
-            page = room.sessions_born(since_ts, until_ts, limit=200, cursor=cursor)
+            page = room.sessions_born(since_ts, until_ts, engine="claude", limit=200, cursor=cursor)
             if not isinstance(page, dict) or page.get("ok") is False or page.get("error"):
                 raise RuntimeError(f"Room.sessions_born failed: {(page or {}).get('error')}")
             for row in page.get("items") or ():

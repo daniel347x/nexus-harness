@@ -3240,7 +3240,7 @@ class Room:
     #   id=engine-room@Room.sessions_born,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Bounded inclusive time-window range seek over idx_sessions_started_at (since <= started_at <= until) with composite (started_at, id) keyset cursor; refuses invalid_argument on missing, non-finite, bool, or inverted bounds.,
+    #   comment=Inclusive birth-window range seek over idx_sessions_started_at with optional stored role and engine predicates before projection and composite started_at/id paging. Preserve complete defaults, bound values and the existing time-bound refusals.,
     # ]
     @_query
     def sessions_born(
@@ -3248,17 +3248,31 @@ class Room:
         since: float | None,
         until: float | None,
         *,
+        role: str | None = None,
+        engine: str | None = None,
         limit: int = 100,
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Sessions born in inclusive [since, until] ordered by (started_at ASC, id ASC) via idx_sessions_started_at."""
+        """Birth-window members selected by stored role and engine before started_at/id paging."""
         start_ts = _finite_number(since, "since")
         end_ts = _finite_number(until, "until")
         if start_ts > end_ts:
             raise ValueError("since must be <= until")
+        if engine is not None and engine not in _ENGINES:
+            raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
+        if role is not None:
+            role = _non_empty_str(role, "role")
         limit = _limit(limit)
         after = _uncursor("sessions_born", cursor)
+        where = ["started_at >= ?", "started_at <= ?"]
+        args: list[Any] = [start_ts, end_ts]
+        if role is not None:
+            where.append("role = ?")
+            args.append(role)
+        if engine is not None:
+            where.append("engine = ?")
+            args.append(engine)
         if after is not None:
             if not (
                 isinstance(after, list)
@@ -3270,20 +3284,12 @@ class Room:
             ):
                 raise ValueError("invalid cursor for this question")
             cursor_ts, cursor_id = float(after[0]), after[1]
-            lower_ts = max(start_ts, cursor_ts)
-            rows = self._sql_read(
-                "SELECT * FROM sessions WHERE started_at >= ? AND started_at <= ? "
-                "AND (started_at > ? OR id > ?) ORDER BY started_at ASC, id ASC LIMIT ?",
-                (lower_ts, end_ts, cursor_ts, cursor_id, limit + 1),
-                tx=tx,
-            )
-        else:
-            rows = self._sql_read(
-                "SELECT * FROM sessions WHERE started_at >= ? AND started_at <= ? "
-                "ORDER BY started_at ASC, id ASC LIMIT ?",
-                (start_ts, end_ts, limit + 1),
-                tx=tx,
-            )
+            where.extend(["started_at >= ?", "(started_at > ? OR id > ?)"])
+            args.extend([cursor_ts, cursor_ts, cursor_id])
+        rows = self._sql_read(
+            "SELECT * FROM sessions WHERE " + " AND ".join(where)
+            + " ORDER BY started_at ASC, id ASC LIMIT ?", (*args, limit + 1), tx=tx,
+        )
         more = len(rows) > limit
         items = [_project_session_core(row) for row in rows[:limit]]
         next_cursor = (

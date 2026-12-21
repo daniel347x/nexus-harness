@@ -349,11 +349,11 @@ def _agy_session_from_room(data: dict) -> dict:
 #   id=oc-view-now@agy_inventory,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Read Neon sessions through Room running and activity-overlap queries, preserving recorded waits separately from native busy and propagating owner errors.,
+#   comment=Read Neon sessions through engine-selected Room running and activity-overlap queries before projection, preserving recorded waits separately from native busy and propagating owner errors.,
 # ]
 def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool = False,
                   room=None) -> dict:
-    """Canonical Neon inventory strictly from Room."""
+    """Canonical Neon inventory selected at Room before historical projection."""
     from engine.room import Room
     owned = room is None
     opened = Room.open() if owned else room
@@ -366,10 +366,11 @@ def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool =
         if not live_only and cut_ms is not None:
             since = float(cut_ms) / 1000.0
             for row in _room_pages(
-                lambda cursor: opened.sessions_overlapping(since, time.time(), limit=ROOM_PAGE, cursor=cursor),
+                lambda cursor: opened.sessions_overlapping(
+                    since, time.time(), engine="antigravity", limit=ROOM_PAGE, cursor=cursor),
                 "Room.sessions_overlapping",
             ):
-                if row.get("id") and str(row.get("engine") or "").lower() == "antigravity":
+                if row.get("id"):
                     by_id.setdefault(row["id"], row)
         prog_set = {program_handle(p) or p for p in (programs or ()) if p}
         sessions_map: dict[str, dict] = {}

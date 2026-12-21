@@ -1502,10 +1502,10 @@ def snapshot(
 #   id=oc-subscriptions@readings,
 #   slice_labels=opc-provider-billing,opc-pane,
 #   kind=ast,
-#   comment=The one usage reply reads selected live accounts and their required active flags without building discarded engine diagnostics. Attach saved readings once for not-ok accounts and report saved errors without dropping live accounts; registry errors and provider semantics stay unchanged.,
+#   comment=Compose the usage reply without engine diagnostics at the snapshot owner, not by discarding them afterward. Read selected live accounts and required active flags, then attach saved readings once for not-ok accounts with visible saved errors; registry errors and provider semantics stay unchanged.,
 # ]
 def readings(*, provider=None, account=None, db=None) -> dict:
-    """Compose live quota and saved readings once, without unused engine diagnostics or a second matcher."""
+    """Compose live quota and saved readings once; omit diagnostics at their owner without a later discard."""
     from usage_db_quota import SavedReadingsError, default_db, saved_readings
 
     if account is not None:
@@ -1515,7 +1515,6 @@ def readings(*, provider=None, account=None, db=None) -> dict:
         result = _snapshot_from_readings(_current_registry(None), [item], time.time(), item["provider"])
     else:
         result = snapshot(provider, include_engines=False)
-    result.pop("engines", None)
     result.update(backend="usage", saved_error=None)
     ids = [item["id"] for item in result["accounts"] if item["status"] != "ok"]
     if ids:

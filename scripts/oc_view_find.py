@@ -297,10 +297,10 @@ def room_programs(*, room: Any = None) -> tuple[dict[str, dict[str, Any]], dict[
 #   id=oc-view-find@room_fork_results,
 #   slice_labels=opc-boom,opc-room-api,
 #   kind=ast,
-#   comment=Read recorded Manager-fork result sockets from Room running sessions and birth windows plus labelled History, failing visibly on either owner's read error.,
+#   comment=Read recorded Manager-fork result sockets from role-selected Room running and birth-window reads plus labelled History, without projecting other roles; fail visibly on either owner's read error.,
 # ]
 def room_fork_results(*, room: Any = None) -> dict[str, dict[str, Any]]:
-    """Return core -> fork result record from Room manager_fork sessions and History (historical)."""
+    """Return core -> fork result record from SQL-selected Room manager_fork sessions and labelled History."""
     from engine.room import Room
     import oc_history
     import oc_history_settings
@@ -321,11 +321,11 @@ def room_fork_results(*, room: Any = None) -> dict[str, dict[str, Any]]:
             now_s = time.time()
             while True:
                 page = _require_room_ok(
-                    active_room.sessions_born(0.0, now_s + 60.0, limit=500, cursor=cursor),
+                    active_room.sessions_born(0.0, now_s + 60.0, role="manager_fork", limit=500, cursor=cursor),
                     "Room.sessions_born",
                 )
                 for r in page.get("items") or ():
-                    if isinstance(r, dict) and r.get("role") == "manager_fork":
+                    if isinstance(r, dict):
                         rows.append(r)
                 if not page.get("has_more"):
                     break

@@ -94,12 +94,14 @@ class _FakeRoom:
             items.append(dict(row))
         return {"ok": True, "items": items}
 
-    def sessions_born(self, since, until, *, limit=200, cursor=None) -> dict:
+    def sessions_born(self, since, until, *, role=None, engine=None, limit=200, cursor=None) -> dict:
         del limit, cursor
         items = [
             dict(row)
             for _, row in sorted(self._sessions.items())
             if since <= (row.get("started_at") or 0) <= until
+            and (role is None or row.get("role") == role)
+            and (engine is None or row.get("engine") == engine)
         ]
         return {"ok": True, "items": items, "has_more": False, "next_cursor": None}
 

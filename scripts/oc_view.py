@@ -1294,7 +1294,7 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
 
 
 def _fork_sockets_from_room_and_history(*, room: Any = None) -> set[str]:
-    """Recorded Manager-fork sockets from Room running sessions, birth windows and labelled History."""
+    """Recorded Manager-fork sockets from role-selected Room running/birth reads and labelled History."""
     from engine.room import Room
     from oc_running import program_handle
 
@@ -1317,11 +1317,11 @@ def _fork_sockets_from_room_and_history(*, room: Any = None) -> set[str]:
             seen: set[str] = set()
             while True:
                 page = _require_room_ok(
-                    active_room.sessions_born(0.0, now_s + 60.0, limit=500, cursor=cursor),
+                    active_room.sessions_born(0.0, now_s + 60.0, role="manager_fork", limit=500, cursor=cursor),
                     "Room.sessions_born",
                 )
                 for row in page.get("items") or ():
-                    if isinstance(row, dict) and row.get("role") == "manager_fork":
+                    if isinstance(row, dict):
                         sock = program_handle(row.get("socket"))
                         if sock:
                             sockets.add(sock)

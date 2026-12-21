@@ -83,9 +83,10 @@ class Room:
                 return {"ok": True, "data": row}
         return {"ok": False, "error": {"code": "not_found", "message": "session not found"}}
 
-    def sessions_overlapping(self, since, until, *, role=None, limit=200, cursor=None):
+    def sessions_overlapping(self, since, until, *, engine=None, role=None, limit=200, cursor=None):
         self.calls.append(("sessions_overlapping", since, until, role, cursor))
-        return {"ok": True, "items": [row for row in self.sessions if row.get("role") == role],
+        return {"ok": True, "items": [row for row in self.sessions if row.get("role") == role
+                                     and (engine is None or row.get("engine") == engine)],
                 "has_more": False, "next_cursor": None}
 
     def messages(self, **params):

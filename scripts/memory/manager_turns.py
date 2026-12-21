@@ -147,7 +147,7 @@ def _discover_room_managers(
     use_born: bool = False,
     limit: int = 200,
 ) -> list[dict[str, Any]]:
-    """Query Room for Manager sessions across Claude and Antigravity without scans or swallows."""
+    """Select the two supported engines and Manager role at Room, preserving window order and errors."""
     by_id: dict[str, dict[str, Any]] = {}
     for engine in ("claude", "antigravity"):
         ans = _check_room(
@@ -161,38 +161,25 @@ def _discover_room_managers(
     if since_ms is not None and until_ms is not None:
         since_s = since_ms / 1000.0
         until_s = until_ms / 1000.0
-        cursor = None
-        while True:
-            if use_born:
+        historical = []
+        for engine in ("claude", "antigravity"):
+            cursor = None
+            while True:
+                method = room.sessions_born if use_born else room.sessions_overlapping
                 ans = _check_room(
-                    room.sessions_born(since_s, until_s, limit=limit, cursor=cursor),
-                    "sessions_born",
+                    method(since_s, until_s, engine=engine, role="manager", limit=limit, cursor=cursor),
+                    "sessions_born" if use_born else "sessions_overlapping",
                 )
-            else:
-                ans = _check_room(
-                    room.sessions_overlapping(
-                        since_s,
-                        until_s,
-                        role="manager",
-                        limit=limit,
-                        cursor=cursor,
-                    ),
-                    "sessions_overlapping",
-                )
-            for item in ans.get("items") or ():
-                if not isinstance(item, dict) or not item.get("id"):
-                    continue
-                if str(item.get("role") or "").lower() != "manager":
-                    continue
-                if item.get("engine") not in ("claude", "antigravity"):
-                    continue
-                by_id[item["id"]] = item
-            if not ans.get("has_more"):
-                break
-            nxt = ans.get("next_cursor")
-            if not nxt or nxt == cursor:
-                raise RuntimeError("room_manager_sessions_cursor_stalled")
-            cursor = nxt
+                historical.extend(item for item in ans.get("items") or ()
+                                  if isinstance(item, dict) and item.get("id"))
+                if not ans.get("has_more"):
+                    break
+                nxt = ans.get("next_cursor")
+                if not nxt or nxt == cursor:
+                    raise RuntimeError("room_manager_sessions_cursor_stalled")
+                cursor = nxt
+        for item in sorted(historical, key=lambda row: (row.get("started_at") or 0, row["id"])):
+            by_id[item["id"]] = item
     return list(by_id.values())
 
 
