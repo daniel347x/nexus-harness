@@ -19,6 +19,7 @@ import oc_room
 import oc_seat
 import workflowy_endpoint
 from engine import identity
+from engine.purge import schema as purge_schema
 from engine.refusals import (
     REFUSALS_SCHEMA,
     RETENTION_DAYS,
@@ -76,6 +77,8 @@ def _open_state_and_refusals() -> tuple[Store, Room]:
     store = Store.memory()
     ensure_state(store)
     ensure_refusals(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.session projects purge_state with one primary-key read on purges.
+    purge_schema.ensure(store)
     return store, Room.over(store)
 
 
@@ -139,10 +142,12 @@ def test_c1_field_ownership_toml_usage_db_and_refusals_rows_and_no_manager_app()
     assert "app:oc-manager-app" in actors_by_id  # landed by C0 per locked 06-s6:126
     assert actors_by_id["app:oc-manager-app"]["kind"] == "app"
     assert actors_by_id["app:oc-manager-app"]["unit"] == "oc-manager-app.service"
+    # [ap:40QKKD] rev 5 §5.6: the attested App unit files its unsettled-stop Desk item with act desk_escalate on its own row.
     assert actors_by_id["app:oc-manager-app"]["acts"] == [
         "own_failure", "mail", "close", "seal", "reopen", "pause", "pairing",
         "new_manager", "interrupt", "account_default", "account_switch",
         "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate",
+        "desk_escalate",
     ]
     for aid, unit_name in (
         ("job:usage-db-sample", "usage-db-sample.service"),
@@ -654,6 +659,8 @@ def test_c4_oc_room_main_clean_ast_and_surviving_verbs(tmp_path: Path, capsys: p
         ensure_state(store)
         relay_schema.ensure(store)
         prog_reports.ensure(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session projects purge_state with one primary-key read on purges.
+        purge_schema.ensure(store)
         with store.write("state") as tx:
             tx.execute(
                 "INSERT INTO programs (id, kind, title, lifecycle, excluded_families, started_at, started_by) "

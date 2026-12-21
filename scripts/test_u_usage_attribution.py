@@ -240,6 +240,7 @@ class Reporting(unittest.TestCase):
 
 def test_real_room_standing_seats_file_spend_under_their_declared_lanes(tmp_path, monkeypatch):
     """WO-6: program-less standing births, not synthetic lane programs, reach both spend readers."""
+    from engine.purge import schema as purge_schema
     from engine.room import Room as EngineRoom
     from engine.state import start_write_modules
     from engine.state import schema as state_schema, sessions as state_sessions
@@ -253,6 +254,8 @@ def test_real_room_standing_seats_file_spend_under_their_declared_lanes(tmp_path
     with Store.memory() as private:
         state_schema.ensure(private)
         supervision_schema.ensure(private)
+        # [ap:40QKKD] rev 5 §2.2: Room.session projects purge_state with one primary-key read on purges.
+        purge_schema.ensure(private)
         room = EngineRoom.over(private)
         db = connect(tmp_path / "usage.sqlite")
         try:

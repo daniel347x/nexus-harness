@@ -1,6 +1,7 @@
 """WO-6 focused tests: oc_session.cmd_sub reports only what the declare_label/declare_socket CAS calls wrote.
 
-Every test uses a private Store.memory() with only state_schema.ensure(store); Workflowy IO is mocked.
+Every test uses a private Store.memory() with only state_schema.ensure(store) plus the purges schema Room.session
+reads; Workflowy IO is mocked.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from typing import Any
 import pytest
 
 import oc_session
+from engine.purge import schema as purge_schema
 from engine.state import schema as state_schema
 from engine.store import Store
 
@@ -19,6 +21,8 @@ from engine.store import Store
 def _open_store() -> Store:
     store = Store.memory()
     state_schema.ensure(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.session projects purge_state with one primary-key read on purges.
+    purge_schema.ensure(store)
     return store
 
 
