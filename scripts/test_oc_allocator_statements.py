@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from engine.alloc import Allocator
+from engine.purge import schema as purge_schema
 from engine.state import StateRefused, schema as state_schema
 from engine.store import Store
 import oc_allocator_statements as statements
@@ -48,6 +49,8 @@ def finish(value):
 
 def _seed_store(store: Store) -> None:
     state_schema.ensure(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.session / Room.program projects purge_state from purges.
+    purge_schema.ensure(store)
     Allocator(store)
     with store.write("state") as tx:
         for pid in ("[ap:PROG01]", "[ap:PROG02]"):
@@ -64,8 +67,8 @@ def _seed_store(store: Store) -> None:
         ):
             tx.execute(
                 "INSERT OR IGNORE INTO sessions "
-                "(id, engine, program, role, seat, holds_seat, covered_seq, close_on_done) "
-                "VALUES (?, 'opencode', ?, ?, ?, ?, 0, 0)",
+                "(id, engine, program, role, seat, holds_seat, covered_seq, close_on_done, live_state) "
+                "VALUES (?, 'opencode', ?, ?, ?, ?, 0, 0, 'running')",
                 (sid, prog, role, seat, holds_seat),
             )
 

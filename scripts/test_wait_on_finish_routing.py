@@ -115,6 +115,7 @@ def _seed_session(
         pid_start = None
         boot_id = None
     b_sha = _sha256(binding) if binding else None
+    # [ap:40QKKD] rev 5 §2.1: live_state and last_activity_at replace retired close_requested_* columns.
     tx.execute(
         """INSERT INTO sessions (
             id, engine, program, socket, parent, role,
@@ -123,7 +124,7 @@ def _seed_session(
             spool, read_offset, seat, seat_number, holds_seat, seat_input,
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
-            started_at, started_by_job, close_requested_at, close_requested_by,
+            started_at, started_by_job, live_state, last_activity_at,
             engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
@@ -133,7 +134,7 @@ def _seed_session(
             NULL, NULL, ?, ?, ?, NULL,
             0, NULL, NULL,
             1000, 200000, 100.0,
-            100.0, NULL, NULL, NULL,
+            100.0, NULL, 'running', 100.0,
             NULL, ?, NULL, NULL, NULL, NULL, NULL,
             NULL, ?, NULL, '[]', NULL
         )""",
@@ -225,10 +226,15 @@ def test_quick_lead_done_auto_seal_preserves_program_waits_for_inbox() -> None:
         assert "[ap:QWAIT1]" in dan_waits["line"]
         assert "(at-once delivery deferred)" in dan_waits["line"]
 
-        # Auto-seal requested lead-q1's close, so a repeat stop refuses close_requested and keeps the mark.
-        with pytest.raises(StateRefused) as exc_closed:
-            sessions.stop(store, caller="lead-q1", covers=m_done, kind="done", env={}, now=211.0)
-        assert exc_closed.value.code == "close_requested"
+        # [ap:40QKKD] rev 5 §2.1/§4.3/§8.1: close_requested is retired; auto-seal marks lead-q1 stopped
+        # (ended_by_act=True, holds_seat=0), and a repeat stop on already-covered m_done is an idempotent
+        # no-op that preserves operations.program_waits.
+        lead_after = room.session("lead-q1", live=False)["data"]
+        assert lead_after["live_state"] == "stopped"
+        assert lead_after["ended_by_act"] is True
+        assert lead_after["holds_seat"] == 0
+        repeat_stop = sessions.stop(store, caller="lead-q1", covers=m_done, kind="done", env={}, now=211.0)
+        assert repeat_stop == {"covered_seq": 1, "changed": False, "closes": [], "seal": None}
         assert room.program_wait("[ap:QWAIT1]")["ok"] is True
 
         # Explicit role:primary --clear removes the mark after relay.

@@ -469,9 +469,7 @@ def test_opencode_self_fork_with_before_runs_four_step_contract(tmp_path, monkey
         def f2_x12(tx, **kw):
             events.append(("X12", kw["phase"], kw.get("outcome")))
 
-        def f2_x6(tx, **kw):
-            events.append(("X6", kw["session"], kw["closer"]))
-
+        # [ap:40QKKD] rev 5 §5.5/§8.1: F2 on_session_close / X6 deleted with the close writer.
         _install_test_ownership(
             tmp_path,
             monkeypatch,
@@ -479,11 +477,9 @@ def test_opencode_self_fork_with_before_runs_four_step_contract(tmp_path, monkey
             fillers={
                 "f1_x1": f1_x1,
                 "f2_x12": f2_x12,
-                "f2_x6": f2_x6,
                 "__entries__": [
                     ("F1", "X1", "f1_x1"),
                     ("F2", "X12", "f2_x12"),
-                    ("F2", "X6", "f2_x6"),
                 ],
             },
         )
@@ -539,9 +535,12 @@ def test_opencode_self_fork_with_before_runs_four_step_contract(tmp_path, monkey
         row1 = room.session("ses_self_fork_1", live=False)["data"]
         assert row1["role"] == "manager_fork"
         assert row1["parent"] == "ses_mgr_1"
-        assert row1["close_requested_at"] is None
+        # [ap:40QKKD] rev 5 §2.1/§2.2: live_state replaces retired close_requested_at in Room.session.
+        assert row1["live_state"] == "running"
+        assert row1["ended_by_act"] is False
+        assert "close_requested_at" not in row1
 
-        # 2) Post-create refusal on race: writes closed row + X6 + X12 outcome + best-effort oc_interrupt!
+        # 2) Post-create refusal on race: writes stopped row + X12 outcome + best-effort oc_interrupt!
         cfg.write_text(json.dumps({"fork_context_limit": 0.65, "max_live_manager_forks": 5}), encoding="utf-8")
         events.clear()
         race_close_flag["trigger"] = True
@@ -559,8 +558,11 @@ def test_opencode_self_fork_with_before_runs_four_step_contract(tmp_path, monkey
         assert exc_race.value.code == "fork_limit"
         assert interrupts == ["ses_self_fork_2"]
         row2 = room.session("ses_self_fork_2", live=False)["data"]
-        assert row2["close_requested_at"] is not None
-        assert ("X6", "ses_self_fork_2", "ses_mgr_1") in events
+        # [ap:40QKKD] rev 5 §2.1/§2.2/§5.3/§8.1: post-create refusal records live_state='stopped'
+        # (ended_by_act=True for OpenCode); close_requested_at and X6 are deleted.
+        assert row2["live_state"] == "stopped"
+        assert row2["ended_by_act"] is True
+        assert "close_requested_at" not in row2
         assert ("X12", "outcome", "refused:fork_limit") in events
 
         # 3) HTTP error during step 3 commits X12 error release with zero sessions row written
