@@ -3,7 +3,7 @@
 **Beacon tags:** `opc-mail`, `opc-away`, `opc-engine`, `opc-basic`.
 **Related diagrams:** [fork lane](opc-fork-lane.md) (`opc-fork-lane`), [Desk flow](opc-desk.md) (`opc-desk-delivery`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [program core](opc-program-core.md) (`opc-program-core`), [data map](opc-data-map.md) (`opc-data-map`).
 **Status:** Updated against `d2/followup-mail-range-2b` (completing Range 2B of `[ap:TDTYRZ]` rev 4 over `007042a4c` in `scripts/engine/msg/store.py` beside published Range 2A `2c146eac8` in `scripts/engine/msg/worker.py`, `scripts/engine/room.py`, `scripts/oc_steer.py`, `scripts/oc_ask.py`, `scripts/oc_room.py`, `scripts/oc_engage.py`), preserving `M2`/`M3`/`O1`/`O5`, Wave 30 Unit 4 Chain 1 cuts, `[ap:SDBV8V]` `38d5b2e59` next-pause delivery, and the run-on safeguard.
-**Away seam After:** H4SQYT rev 2 ([ap:H4SQYT]) replaces the curated Before at `881072e4d` with one shared passed transition and the explicit hold owner below. Built on `d2/followup-carrier-build`; this source diagram is not evidence of publication or activation. Product report production and user controls remain held.
+**Away seam Before (for `[ap:KAP9LR]`):** Ground truth at `d2/followup-carrier-integration` `d2f3e6e7c` (`[ap:H4SQYT]` rev 2 built and merged for `[ap:43KZNH]`; not yet on `main`, lands in the Floor-13 window). One shared passed transition and explicit hold owner exist below; `ManagerAway` exposes only `set_hold`, `begin_catch_up` and `insert_report` (no retry act), and `Room.manager_away` omits the current control's `revision`, `id`, `sender` and `created_at`. Product report production and user controls remain held.
 
 All message passing, worker-return wakes, timers, standing-seat check-ins, and Conductor handoffs run through **one** table (`state.messages`), **one** send/loop path (`Mail.send` + `Mail.step`, with `MailWorker.pass_one` / `settle_one` units and in-loop dead-claim settlement), **one** wake verb (`oc.sh ring`), and **one** page-blind Conductor dispatch step (`oc.sh step`). Switchboard, legacy bookkeeping, G-U10-12 automatic PAGE/COMMITMENT starts (`[ap:U2PV19]`), and Dan's Cuts 1/2/3/5/7 (`[ap:CDRNX9]`) are removed; the `fork_return` lane, Dan's 5-minute Desk intake flow, and the rebuilt run-on safeguard (`plugins/runon-safeguard.ts`, `runon_detector.py`, `oc_runon_alert.py`, `config/runon-vocabulary.json`) stay intact.
 
@@ -100,7 +100,7 @@ A recorded Neon reply may be successful or erroneous: this settlement still chec
 
 ```mermaid
 flowchart TB
-    ACT["Explicit acts: role:primary holder, or attested unit act away_control<br/>ManagerAway.set_hold · begin_catch_up · insert_report"] --> INS["state.messages._insert_message_impl (sole INSERT)<br/>reserved families away: · away-batch: · catch-up: · emergency:"]
+    ACT["Explicit acts: role:primary holder, or attested unit act away_control<br/>ManagerAway.set_hold · begin_catch_up · insert_report<br/>(no retry act; set_hold &amp; begin_catch_up are no-ops while catching_up)"] --> INS["state.messages._insert_message_impl (sole INSERT)<br/>reserved families away: · away-batch: · catch-up: · emergency:"]
     SEND["Mail.send(…, emergency=True)<br/>send_message -> emergency_key after attestation, wake now"] --> INS
     INS --> CTRL[("kind='away' control away:&lt;n&gt;<br/>supersedes chain; current = not superseded")]
     INS --> DESC[("kind='away' descriptor away-batch:&lt;op&gt;<br/>through + members[]; waiting, permanent")]
@@ -109,7 +109,7 @@ flowchart TB
     DESC --> HOLD
     HOLD --> CLAIM["check_claim_predicates<br/>kind away -> away_internal · existing gates · evaluate_wake<br/>hold -> manager_away / batch_alias_pending<br/>FIFO skips kind away; bypass candidates skip held rows"]
     HOLD --> RECOV["due_waiting_messages(exclude_away_held) &lt;- sessions.recovery_work"]
-    HOLD --> ROOM["Room.manager_away · Room.manager_away_batch"]
+    HOLD --> ROOM["Room.manager_away (mode, operation, away_since, held/batch/report counts;<br/>omits control revision, id, sender, created_at)<br/>Room.manager_away_batch"]
     REP --> CLAIM
     CLAIM --> PASS["pass_one -> _record_passed (§2)"]
     DESC --> PASS

@@ -245,6 +245,12 @@ _HEX_PREFIX_RE = re.compile(r"[0-9a-f]{8,32}")
 CLAUDE_SESSIONS_DIR: Path = Path.home() / ".claude" / "sessions"
 
 
+# @beacon[
+#   id=engine-room@_read_opencode_active,
+#   slice_labels=opc-room-api,opc-opencode-sessions,
+#   kind=ast,
+#   comment=Reads session-wide active IDs from GET /api/session/active (returns set or None when unreachable); uncorrelated with messages.native_id and blind to /api/session/<sid>/inbox.,
+# ]
 def _read_opencode_active() -> set[str] | None:
     """Live OpenCode active session IDs from GET /api/session/active, or None when unreachable."""
     try:
@@ -330,6 +336,12 @@ def _opencode_live_not_known(
     }
 
 
+# @beacon[
+#   id=engine-room@_read_opencode_live_state,
+#   slice_labels=opc-room-api,opc-opencode-sessions,
+#   kind=ast,
+#   comment=Off-snapshot live OpenCode session read behind Room.session(live=True) and Room.opencode_live_context: fetches newest 10 assistant messages, optional n=1 type=idle for session-wide unanchored last_turn_outcome, and exact session Location plus scoped model limits; never reads inbox or correlates messages.native_id.,
+# ]
 def _read_opencode_live_state(
     session_id: str,
     *,
@@ -1409,6 +1421,12 @@ class Room:
         oldest = min(candidates, key=lambda r: int(r["id"]))
         return _project_message(oldest)
 
+    # @beacon[
+    #   id=engine-room@Room._neon_turn,
+    #   slice_labels=opc-room-api,opc-neon-host,
+    #   kind=ast,
+    #   comment=Derives Neon session turn (prompt open / no prompt open / not known) and neon_reply last_turn_outcome from current-generation messages.replied_at and reply_error written by sessions.record_output.,
+    # ]
     def _neon_turn(
         self,
         row: sqlite3.Row,
@@ -1810,9 +1828,9 @@ class Room:
 
     # @beacon[
     #   id=engine-room@Room.session,
-    #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
+    #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,opc-opencode-sessions,
     #   kind=ast,
-    #   comment=Read one session by PK with 55 non-secret columns, current stop_note and last_stop.stop_note, excluding binding_sha256. Preserve three-value process, bounded owes_work and message overlays; OpenCode model/context columns remain NULL and live_context/tokens/outcome enrichment stays off-transaction and live-only, without fabricated zeros or absent-row fallback.,
+    #   comment=Read one session by PK with 55 non-secret columns, current stop_note and last_stop.stop_note, excluding binding_sha256. Preserve three-value process, bounded owes_work and message overlays; OpenCode turn uses session-wide _read_opencode_active (uncorrelated with messages.native_id), Neon uses _neon_turn, OpenCode model/context columns remain NULL, and live_context/tokens/outcome enrichment stays off-transaction and live-only, without fabricated zeros or absent-row fallback.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
@@ -3538,7 +3556,7 @@ class Room:
     #   id=engine-room@Room.manager_away,
     #   slice_labels=opc-room-api,opc-away,
     #   kind=ast,
-    #   comment=App/CLI status of the explicit hold: current control, away_since, held count, active descriptor and report by key, and counts of arrivals since release and pending aliases; no presence or deliverability inference.,
+    #   comment=App/CLI status of the explicit hold: current mode, operation, away_since, held count, active descriptor and report by key, and counts of arrivals since release and pending aliases (omits control revision, id, sender and created_at); no presence or deliverability inference.,
     # ]
     @_query
     def manager_away(self, *, tx: Any = None) -> dict[str, Any]:

@@ -26,7 +26,7 @@ def _operation(value: str) -> str:
 #   id=msg.away@ManagerAway,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=The one owner of Hold Manager Mail: kind='away' control revisions (away:<n>, current = not superseded), the immutable release descriptor (away-batch:<op>), the catch-up report insert (catch-up:<op>), and the one hold predicate; it never writes an envelope's delivery fields.,
+#   comment=The one owner of Hold Manager Mail: kind='away' control revisions (away:<n>, current = not superseded), the immutable release descriptor (away-batch:<op>), public acts set_hold/begin_catch_up/insert_report (no retry act; catching_up leaves only through _record_passed -> complete), and the one hold predicate; it never writes an envelope's delivery fields.,
 # ]
 class ManagerAway:
     """Own explicit hold acts and their message records; MailWorker alone records delivery outcomes."""
