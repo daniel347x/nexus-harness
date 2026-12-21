@@ -22,7 +22,7 @@ flowchart TB
     end
 
     subgraph STORES["Memory Stores · scripts/oc_mem.py + scripts/memory/**"]
-        IDX[("index.sqlite3 + vectors/<br/>L1 Manager turns (typed provenance)<br/>L2 session & program records (Room.programs)<br/>L4/L5 Desk rulings & maintained docs<br/>(foreground L5 ingest after oc.sh desk rule)")]
+        IDX[("index.sqlite3 + vectors/<br/>L1 Manager turns (typed provenance)<br/>L2 session & program records (Room.programs)<br/>L4 claims · L5 Desk rulings & maintained docs<br/>(foreground L5 ingest after oc.sh desk rule)")]
         CLM[("claims.sqlite3<br/>extracted claims · claim run rows<br/>(no pre-launch digest attribution;<br/>prunable on timed_out cutoff)")]
     end
 
