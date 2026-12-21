@@ -22,7 +22,7 @@ flowchart TB
     end
 
     subgraph MAIL["Core Mail Engine · engine/msg/{vocab,store,worker}.py + oc_engine.py (M3)"]
-        SEND["Mail.send (I-5 · Store.write('state'))<br/>public kinds: steer | ask | answer | ring | notice<br/>deliveries: steer | queue · existing wakes and F4/F6 gates<br/>emergency=True -> send_message -> emergency_key after attestation"]
+        SEND["Mail.send (I-5 · Store.write('state'))<br/>public kinds: steer | ask | answer | ring | notice · kind='answer' -> messages.resolve_answer_target (recorded sessions.seat when seated, else sender)<br/>deliveries: steer | queue · existing wakes and F4/F6 gates<br/>emergency=True -> send_message -> emergency_key after attestation"]
         AWAY["ManagerAway.set_hold · begin_catch_up · retry_catch_up · insert_report<br/>explicit attested acts (explicit door for app: callers) -> state.messages sole INSERT<br/>kind away controls and descriptors; notice catch-up report"]
         TBL[("engine.sqlite3 · state.messages (state v13)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
         LOOP["scripts/oc_engine.py (M3 · oc-engine.service · Type=notify WatchdogSec=3600 [ap:GFLHZS] · Range 2B)<br/>run | pass | pass-one | settle-one | stop-pass | stopped | alert | status | capture | daily<br/>Step 2: session-closed: returns &amp; snapshot-prechecked program-blocked: notices via resolve_sender_notice_target + inspect_recipient<br/>checks read_halt_lock + F8 X21 while halted -> spawns per-claim unit"]

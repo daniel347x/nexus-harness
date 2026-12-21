@@ -204,7 +204,7 @@ def _evaluate_adoption_candidate(
     if subject["id"] != session_id or int(report["head"]["deadline_id"]) != expected_deadline_id:
         return None
 
-    # Condition 1: not purged or ended by our act, not primary-exempt, and actually owes work.
+    # Condition 1: not purged or ended by our act, not automatically exempt (role:primary or displaced_from_seat), and actually owes work.
     from ..room import Room
 
     purge_ans = Room.over(tx.store).purge(session_id, tx=tx)
@@ -214,7 +214,7 @@ def _evaluate_adoption_candidate(
         return None
     if state_sessions.ended_by_act(subject):
         return None
-    if subject["seat"] == "role:primary":
+    if Deadlines._automatic_exempt(subject):
         return None
     if not state_sessions.owes_work(tx, session_id):
         return None
@@ -299,10 +299,15 @@ def _evaluate_adoption_candidate(
 #   id=engine.supervision.deadlines@Deadlines,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Single F5 owner of deadline and base-gone pointers and check-in time. Preserve recognition, routing and finite startup adoption; issue no further coverage or adoption rings for ended_by_act subjects. Read deletion through Room.purge with its coverage refusal; stopped recipients take mail, and already-armed owed-work alarms remain. No recipient-close recurrence remains.,
+#   comment=Single F5 owner of deadline and base-gone pointers and check-in time. Preserve recognition, routing and finite startup adoption; issue no automatic coverage or adoption rings for ended_by_act or displaced_from_seat subjects; explicit close retires waiting deadlines while Rule C single-shot alarms remain. Read deletion through Room.purge with its coverage refusal; stopped recipients take mail, and no recipient-close recurrence remains.,
 # ]
 class Deadlines:
     """Single-owner writer of `session_supervision` deadline & base-gone rings (`supervision` + `state`)."""
+
+    @staticmethod
+    def _automatic_exempt(row: Mapping[str, Any]) -> bool:
+        """Return True iff `row` is exempt from automatic F5 deadline issuance (`role:primary` or displaced former holder)."""
+        return row["seat"] == "role:primary" or state_sessions.displaced_from_seat(row)
 
     @staticmethod
     def _ensure_row(tx: Any, session: str, *, auto_resume_on_mail: int | None = None) -> None:
@@ -514,7 +519,7 @@ class Deadlines:
                 continue
             if state_sessions.ended_by_act(subject):
                 continue
-            if subject["seat"] == "role:primary":
+            if Deadlines._automatic_exempt(subject):
                 continue
             if not state_sessions.owes_work(tx, subject_id):
                 continue
@@ -541,7 +546,7 @@ class Deadlines:
     #   id=engine.supervision.deadlines@Deadlines.adopt_covered_reports,
     #   slice_labels=opc-session-lifecycle,opc-mail,
     #   kind=ast,
-    #   comment=Finite F5 startup adoption of handled current report sets whose subjects are not purged or ended_by_act; read each current root and its indexed carries, require actual member coverage without pending/uncertain/current uncovered work, recheck the complete set and holds in owner transactions, and issue at the original due time without changing last_checkin_at.,
+    #   comment=Finite F5 startup adoption of handled current report sets whose subjects are not purged, ended_by_act, or displaced_from_seat; read each current root and its indexed carries, require actual member coverage without pending/uncertain/current uncovered work, recheck the complete set and holds in owner transactions, and issue at the original due time without changing last_checkin_at.,
     # ]
     @staticmethod
     def adopt_covered_reports(

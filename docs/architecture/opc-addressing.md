@@ -16,7 +16,7 @@ flowchart LR
         R_PROG["program:[ap:<CORE>]<br/>uppercase bracketed AP handle<br/>via anchor_ids.parse_handle"]
         R_SESS["exact bare session_id<br/>no whitespace · no colon<br/>refuses retired 'manager' alias<br/>(manager_session_ids.py: pure syntax only, O1)"]
         PARSE["parse_recipient(recipient)<br/>pure syntax only · zero prefix engine guess"]
-        ENV["Closed envelope sets (vocab.py)<br/>kind: steer | ask | answer | ring | notice | carry<br/>delivery: steer | queue<br/>Mail.send parse_wake: None | now | at:<T> | covered:<id><br/>(core internal wake adds gone:<seat>:<holder>)"]
+        ENV["Closed envelope sets (vocab.py)<br/>kind: steer | ask | answer | ring | notice | carry<br/>kind='answer' routes via messages.resolve_answer_target to recorded sessions.seat when seated (following handoffs; sealed programs return sealed), else exact sender<br/>delivery: steer | queue<br/>Mail.send parse_wake: None | now | at:<T> | covered:<id><br/>(core internal wake adds gone:<seat>:<holder>)"]
     end
 
     subgraph ROOM["One Read Path · scripts/engine/room.py (I-4 · 135 public methods)"]

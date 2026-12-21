@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-session-lifecycle`.
 **Related diagrams:** [seat lifecycle](opc-seat-lifecycle.md), [data map](opc-data-map.md), [History](opc-trim.md), [usage](opc-usage-store.md), [Claude host](opc-claude-host-sessions.md), [Neon host](opc-neon-host.md), [OpenCode](opc-opencode-sessions.md), [Desk](opc-desk-rulings.md).
-**Contract:** [ap:40QKKD] rev 7, locked by [ap:PA86LX] (rev 6 [ap:ZRARMH]; rev 4 idle override [ap:Y832I8] / [ap:0G71TF]; `retention_days = 7` in `config/session-history.json` per [ap:RIDRPO]). State steps 14–16 and floors 16/16 follow the carrier's step 13 ([ap:YO65YU]); rev 7 appends additive `operations` step 2 (`lifecycle_dispositions`, floors 1/1). This is the joined source contract, not a publication or activation receipt.
+**Contract:** [ap:40QKKD] rev 8, locked by [ap:QU599U] (rev 7 [ap:PA86LX]; rev 6 [ap:ZRARMH]; rev 4 idle override [ap:Y832I8] / [ap:0G71TF]; `retention_days = 7` in `config/session-history.json` per [ap:RIDRPO]). State steps 14–16 and floors 16/16 follow the carrier's step 13 ([ap:YO65YU]); rev 7 appends additive `operations` step 2 (`lifecycle_dispositions`, floors 1/1); rev 8 adds no schema step. This is the joined source contract, not a publication or activation receipt.
 
 ## 1. The three session facts and one deletion owner
 
@@ -82,8 +82,14 @@ flowchart LR
 ```
 
 An act-stopped session with owed work alone does not wake, avoiding an
-eviction-and-wake cycle. Its already-armed F5 deadline still reaches its supervisor
-once, without further recurrence while act-stopped. `gone:`
+eviction-and-wake cycle. Explicit stops (`oc.sh seat close`, `room close`, App
+Close, `card --close`, `standing stop`, handoff, owner cutoffs) retire
+`deadline_id` immediately; only `job:oc-lifecycle` Rule C idle eviction when
+`owes_work` holds keeps its already-armed F5 deadline once, with no further
+recurrence while act-stopped and immediate retirement on any later explicit
+close. Seated askers receive `kind='answer'` replies (and Desk CQ-2 revisions)
+at their recorded `sessions.seat` via `messages.resolve_answer_target`, so late
+answers reach the current holder without waking a displaced predecessor. `gone:`
 and `covered:` rings fire `gone` only for a native crash, and `deleted` for a
 purged subject; an ordinary act stop does not forgive uncovered input.
 
@@ -98,25 +104,32 @@ stand-down.
 flowchart TB
     CARD["sessions.stop<br/>coverage, stop_kind, stopped_at, current stop_note<br/>lead stance and stop-done; quick auto-seal unchanged"] --> ACTIVITY["touch last_activity_at"]
     CARD -->|"closing card"| ACT["mark_stopped cause act"]
-    ACT --> X22["F5 X22: retire waiting base_gone_id as retired<br/>retire waiting deadline_id when nothing is owed; keep it while owes_work holds"]
+    ACT --> X22["F5 X22: retire waiting base_gone_id as retired<br/>retire waiting deadline_id on every explicit close and unowed stop;<br/>keep single-shot deadline_id only for job:oc-lifecycle Rule C idle eviction while owes_work holds"]
     CARD --> X5["F5 X5: preserve an armed deadline while owing work<br/>fresh issue only when not ended_by_act<br/>cancel when coverage leaves no owed work"]
     SEAL["programs._seal_attested<br/>seal lifecycle, release tenure, return member and program mail"] --> X7["F5 X7: retire each member's waiting deadline and base-gone rings as sealed"]
     X7 --> MEMBERS["mark running members stopped by act"]
     MEMBERS --> FINISH["oc_seal.finish: post-commit engine stops<br/>failed stops remain warnings; committed writes remain"]
     CAUSE["Room ended_by_act or purge state"] --> FENCE["suppress late-generation failure notices and Neon error-reply effects"]
-    CAUSE -->|"ended_by_act"| NO_REARM["no new deadline rings from report coverage, startup adoption or X5<br/>already-armed owed-work alarm may fire once; resume or claim re-arms normally"]
+    CAUSE -->|"ended_by_act"| NO_REARM["no automatic deadline rings for ended_by_act coverage/adoption/X5 or displaced_from_seat (X1 resume, X3, X5, coverage, adoption)<br/>explicit close retires deadline_id immediately (incl. repeat close after Rule C);<br/>Rule C single-shot alarm reaches supervisor once; non-displaced resume or claim re-arms normally"]
 ```
 
 A closing done lead that did not seal retires its waiting program-seat gone
-ring as `retired`; quick seal keeps `sealed`. Under rev 5 (§5.5), `x22_act_stop`
-also retires a stopped session's waiting `deadline_id` ring as `retired` when
-the session owes no work, while keeping `deadline_id` armed whenever `owes_work`
-holds (a resume issues a fresh deadline). The process-gone display is `done`
-only with the stored done card and an act-ended generation. Process truth stays
-independent. Input coverage is not whole-program completion: a held program
-lead covers an input with `oc.sh card --waiting --covers M-‹n›` while the
-program continues, and uses `--done` only when the whole program is finished
-(writing `programs.stance = 'done'` and emitting `stop-done` to `role:inbox`).
+ring as `retired`; quick seal keeps `sealed`. Under rev 8 (§11), `owes_work`
+excludes carried-away seat mail (`"to" = seat`) and relinquished `seat_input`
+for `displaced_from_seat` holders (`seat IS NOT NULL AND seat_number IS NOT NULL
+AND holds_seat = 0`); automatic F5 deadline issuance skips `displaced_from_seat`
+alongside `role:primary` through `Deadlines._automatic_exempt`; and
+`x22_act_stop` retires `deadline_id` as `retired` on every explicit close
+(`oc.sh seat close`, `room close`, App Close, `card --close`, `standing stop`,
+handoff, owner cutoffs — including an explicit close after an earlier
+`job:oc-lifecycle` stop) while preserving the single-shot O22 alarm strictly for
+`job:oc-lifecycle` Rule C idle eviction while `owes_work` holds. The
+process-gone display is `done` only with the stored done card and an act-ended
+generation. Process truth stays independent. Input coverage is not whole-program
+completion: a held program lead covers an input with
+`oc.sh card --waiting --covers M-‹n›` while the program continues, and uses
+`--done` only when the whole program is finished (writing
+`programs.stance = 'done'` and emitting `stop-done` to `role:inbox`).
 
 Failure routing keeps stopped senders and waiters on their own addresses; only
 purged subjects are rerouted. F5 no longer reissues reports after recipient

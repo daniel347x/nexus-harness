@@ -3858,3 +3858,155 @@ def test_no_reply_callers_use_notice_and_keep_genuine_questions():
     doctrine = (root / "agents/memory/desk.md").read_text(encoding="utf-8")
     assert "kind='notice'" in doctrine and "omit `--answer-found`" in doctrine
     assert "oc.sh steer --manager --asks" in oc_steer.RELAY_CLOSE
+
+
+def test_p23_answer_routes_by_recorded_seat_and_carries_across_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P23 ([ap:40QKKD] rev 8 §11): seated answers route to recorded sessions.seat, carry across handoffs with footer, honor stand-down & sealed returns."""
+    from engine.msg.worker import pass_one
+    from engine.operations.store import stand_down_standing_seat
+    from engine.state import seat_write_modules, sessions as state_sessions
+
+    store = _open_store(tmp_path)
+    try:
+        mail = Mail(store, clock=lambda: 1200.0)
+        _seed_program(store, "[ap:P23H]", lifecycle="open")
+        _seed_program(store, "[ap:P23SEAL]", lifecycle="sealed")
+        pri_env = _seed_session(store, "ses_pri", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
+        inbox_env = _seed_session(store, "ses_inb", role="inbox", seat="role:inbox", seat_number=1, holds_seat=1)
+        desk_env = _seed_session(store, "ses_dsk", role="desk", seat="role:desk", seat_number=1, holds_seat=1)
+        alloc_env = _seed_session(store, "ses_alc", role="allocator", seat="role:allocator", seat_number=1, holds_seat=1)
+        c2_env = _seed_session(store, "ses_c2", role="conductor", program="[ap:P23H]")
+        _seed_session(store, "ses_c3", role="conductor", program="[ap:P23H]")
+        with store.write(seat_write_modules()) as tx:
+            boot_c2 = state_sessions.seat(
+                tx,
+                seat="program:[ap:P23H]",
+                session="ses_c2",
+                expect_holder=None,
+                number=1,
+                first_input={"key": "p23h:c2:boot", "kind": "steer", "sender": "ses_pri", "body": "boot c2", "delivery": "steer"},
+                caller="ses_pri",
+                env=pri_env,
+                now=1195.0,
+            )
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'ses_c2', passed_seq = 1, passed_at = 1196.0 WHERE id = ?",
+                (boot_c2["seat_input"],),
+            )
+            tx.execute("UPDATE sessions SET covered_seq = 1 WHERE id = 'ses_c2'")
+        sealed_c_env = _seed_session(store, "ses_c_seal", role="conductor", program="[ap:P23SEAL]", seat="program:[ap:P23SEAL]", seat_number=1, holds_seat=1)
+        worker_env = _seed_session(store, "ses_unseated_w", role="worker")
+
+        # 1. Active Conductor ask -> answer commits with to='program:[ap:P23H]', delivers uncovered to ses_c2,
+        #    then handoff to ses_c3 carries the answer with 'Answer to ask M-<id>' footer preserved.
+        ask_h, _ = mail.send(kind="ask", body="Need ruling", key="p23h:ask", to="role:primary", env=c2_env)
+        ans_h, created_h = mail.send(kind="answer", reply_to=ask_h["id"], body="Proceed", env=pri_env)
+        assert created_h is True
+        assert ans_h["to"] == "program:[ap:P23H]"
+        assert ans_h["key"] == f"answer:{ask_h['id']}"
+
+        delivered_bodies: list[str] = []
+
+        def _capture_oc_prompt(sid: str, text: str, delivery: Any = None, *, id: Any = None) -> tuple[int, dict[str, Any]]:
+            delivered_bodies.append(f"{sid}::{text}")
+            return 200, {"id": id or f"nat-{len(delivered_bodies)}"}
+
+        p1 = pass_one(
+            store, ans_h["id"], halt_lock_path=tmp_path / "no-halt.lock", opencode_prompt=_capture_oc_prompt,
+            read_proc=lambda *_a, **_kw: "alive",
+            capture_self_witness=lambda _c: {"pid": 100, "pid_start": 1, "boot_id": "b1"},
+            catalog={"models": {}, "rules": {}}, clock=lambda: 1205.0,
+        )
+        assert p1["outcome"] == "passed", p1
+        assert Room.over(store).message(ans_h["id"])["data"]["passed_to"] == "ses_c2"
+
+        with store.write(seat_write_modules()) as tx:
+            swap = state_sessions.seat(
+                tx,
+                seat="program:[ap:P23H]",
+                session="ses_c3",
+                expect_holder="ses_c2",
+                first_input={"key": "p23h:c3:boot", "kind": "steer", "sender": "ses_pri", "body": "boot c3", "delivery": "steer"},
+                caller="ses_pri",
+                env=pri_env,
+                handoff_close_outgoing=True,
+                now=1210.0,
+            )
+        carried_answers = [c for c in swap["carries"] if c["carry_of"] == ans_h["id"]]
+        assert len(carried_answers) == 1
+        carry_row = carried_answers[0]
+        assert carry_row["to"] == "program:[ap:P23H]"
+
+        # Pass ses_c3's boot seat_input first (FIFO seat_input gate), then pass carried answer.
+        p_boot = pass_one(
+            store, swap["seat_input"], halt_lock_path=tmp_path / "no-halt.lock", opencode_prompt=_capture_oc_prompt,
+            read_proc=lambda *_a, **_kw: "alive",
+            capture_self_witness=lambda _c: {"pid": 100, "pid_start": 1, "boot_id": "b1"},
+            catalog={"models": {}, "rules": {}}, clock=lambda: 1212.0,
+        )
+        assert p_boot["outcome"] == "passed", p_boot
+        p2 = pass_one(
+            store, carry_row["id"], halt_lock_path=tmp_path / "no-halt.lock", opencode_prompt=_capture_oc_prompt,
+            read_proc=lambda *_a, **_kw: "alive",
+            capture_self_witness=lambda _c: {"pid": 100, "pid_start": 1, "boot_id": "b1"},
+            catalog={"models": {}, "rules": {}}, clock=lambda: 1215.0,
+        )
+        assert p2["outcome"] == "passed", p2
+        assert Room.over(store).message(carry_row["id"])["data"]["passed_to"] == "ses_c3"
+        assert any(
+            line.startswith("ses_c3::") and f"Answer to ask M-{ask_h['id']} (kind=answer · reply_to=M-{ask_h['id']})" in line
+            for line in delivered_bodies
+        )
+
+        # 2. Standing-seat asks route to role:inbox|desk|allocator and honor Room.stood_down.
+        for label, s_env, expected_seat in (
+            ("inbox", inbox_env, "role:inbox"),
+            ("desk", desk_env, "role:desk"),
+            ("alloc", alloc_env, "role:allocator"),
+        ):
+            q, _ = mail.send(kind="ask", body=f"q {label}", key=f"p23h:st:{label}", to="role:primary", env=s_env)
+            a, _ = mail.send(kind="answer", reply_to=q["id"], body=f"a {label}", env=pri_env)
+            assert a["to"] == expected_seat
+
+        # Stand down role:inbox -> answer addressed to role:inbox is held stood_down.
+        stand_down_standing_seat(store, seat="role:inbox", expected_holder="ses_inb", caller="ses_pri", env=pri_env, now=1220.0)
+        q_sd, _ = mail.send(kind="ask", body="q sd", key="p23h:st:sd", to="role:primary", env=inbox_env)
+        a_sd, _ = mail.send(kind="answer", reply_to=q_sd["id"], body="a sd", env=pri_env)
+        assert a_sd["to"] == "role:inbox"
+        p_sd = pass_one(
+            store, a_sd["id"], halt_lock_path=tmp_path / "no-halt.lock", opencode_prompt=_capture_oc_prompt,
+            read_proc=lambda *_a, **_kw: "alive",
+            capture_self_witness=lambda _c: {"pid": 100, "pid_start": 1, "boot_id": "b1"},
+            catalog={"models": {}, "rules": {}}, clock=lambda: 1225.0,
+        )
+        assert p_sd["outcome"] == "not_admitted" and p_sd["reason"] == "stood_down"
+
+        # 3. Primary ask routes answer to role:primary.
+        q_pri, _ = mail.send(kind="ask", body="q pri", key="p23h:pri", to="role:allocator", env=pri_env)
+        a_pri, _ = mail.send(kind="answer", reply_to=q_pri["id"], body="a pri", env=alloc_env)
+        assert a_pri["to"] == "role:primary"
+
+        # 4. Sealed-program ask returns returned_why='sealed' (never misroutes to role:primary).
+        q_seal, _ = mail.send(kind="ask", body="q seal", key="p23h:seal", to="role:primary", env=sealed_c_env)
+        a_seal, _ = mail.send(kind="answer", reply_to=q_seal["id"], body="a seal", env=pri_env)
+        assert a_seal["to"] == "program:[ap:P23SEAL]"
+        assert a_seal["state"] == "returned"
+        assert a_seal["returned_why"] == "sealed"
+
+        # 5. Unseated worker ask keeps exact to == sender; job:* ask still refuses no_reply_address.
+        q_w, _ = mail.send(kind="ask", body="q w", key="p23h:w", to="role:primary", env=worker_env)
+        a_w, _ = mail.send(kind="answer", reply_to=q_w["id"], body="a w", env=pri_env)
+        assert a_w["to"] == "ses_unseated_w"
+
+        _patch_attested_unit(monkeypatch, tmp_path, unit="oc-tripwire.service", acts=["notice"])
+        q_job, _ = mail.send(
+            kind="ask", body="q job", key="p23h:job", to="role:primary", attested_actor=True, act="notice", env={}
+        )
+        with pytest.raises(StateRefused) as err_job:
+            mail.send(kind="answer", reply_to=q_job["id"], body="a job", env=pri_env)
+        assert err_job.value.code == "no_reply_address"
+    finally:
+        store.close()

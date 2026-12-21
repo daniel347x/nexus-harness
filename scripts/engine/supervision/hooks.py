@@ -96,7 +96,7 @@ def _birth_default_auto_resume(
 #   id=engine.supervision.hooks@build_f5_fillers,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=F5 preserves its own deadline, base-gone and crash-recovery pointers and gates. X5 issues no fresh deadline for ended_by_act subjects. X22 retires base_gone_id on our act and retires deadline_id when owes_work is false, keeping an already-armed owed-work alarm; X7 retires both heads at seal. Deletion reads use Room.purge and propagate coverage failures, with no private purge reader or recipient-close reissue.,
+#   comment=F5 preserves its own deadline, base-gone and crash-recovery pointers and gates. Automatic deadline issuance skips displaced_from_seat alongside role:primary via Deadlines._automatic_exempt; X5 also skips ended_by_act subjects; X22 retires deadline_id on explicit close and unowed stops while keeping one Rule C owed-work alarm for job:oc-lifecycle; X7 retires both heads at seal. Deletion reads use Room.purge and propagate coverage failures, with no private purge reader or recipient-close reissue.,
 # ]
 def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     """Build F5's bound Core hooks, using Room deletion facts and Core's cause for fresh deadline issuance."""
@@ -145,7 +145,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             )
 
         srow = tx.execute(
-            "SELECT seat, started_by_job FROM sessions WHERE id = ?",
+            "SELECT seat, seat_number, holds_seat, started_by_job FROM sessions WHERE id = ?",
             (session,),
         ).fetchone()
         eff_seat = srow["seat"] if srow is not None else seat
@@ -242,7 +242,11 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                         now=ts,
                     )
                 return None
-            if eff_seat == "role:primary":
+            if (
+                Deadlines._automatic_exempt(srow)
+                if srow is not None
+                else eff_seat == "role:primary"
+            ):
                 return None
 
             if state_sessions.owes_work(tx, session) and not Deadlines.has_live_deadline(tx, session):
@@ -285,7 +289,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             )
 
         # Retire any waiting deadline still held by the displaced outgoing holder
-        # (no-op when X6 already returned it as 'session_closed' via handoff_close_outgoing=True).
+        # (no-op when X22 already returned it as 'retired' via handoff_close_outgoing=True).
         if previous is not None and previous != session:
             prev_sup = tx.execute(
                 "SELECT deadline_id FROM session_supervision WHERE session = ?",
@@ -348,7 +352,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     ) -> None:
         if message.get("sender") == "job:oc-base-warm" or root.get("sender") == "job:oc-base-warm":
             return None
-        if session.get("seat") == "role:primary":
+        if Deadlines._automatic_exempt(session):
             return None
         sid = session["id"]
         if Deadlines.has_live_deadline(tx, sid):
@@ -400,7 +404,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         )
 
         srow = tx.execute(
-            "SELECT engine, live_state, generation, stop_act_generation, role, seat, started_by_job "
+            "SELECT engine, live_state, generation, stop_act_generation, role, seat, seat_number, holds_seat, started_by_job "
             "FROM sessions WHERE id = ?",
             (caller,),
         ).fetchone()
@@ -415,7 +419,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         if owes_work:
             if state_sessions.ended_by_act(srow):
                 return None
-            if srow["seat"] == "role:primary":
+            if Deadlines._automatic_exempt(srow):
                 return None
             if Deadlines.has_live_deadline(tx, caller):
                 return None
@@ -483,7 +487,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     #   id=engine.supervision.hooks@x22_act_stop,
     #   slice_labels=opc-session-lifecycle,opc-mail,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Our stop act retires F5's waiting base_gone_id ring as retired, and also retires deadline_id as retired when state_sessions.owes_work is false. Keep deadline_id while uncovered work is owed, do not re-route reports, and run no retirement for reconciliation's gone mark.,
+    #   comment=Retires base_gone_id as retired and retires deadline_id as retired on every explicit close and unowed stop; keeps deadline_id only when job:oc-lifecycle idle-evicts an owing session. Runs no retirement for cause='gone'.,
     # ]
     def x22_act_stop(
         tx: Any,
@@ -492,10 +496,10 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         parker: str,
         now: float,
     ) -> None:
-        _ = parker
+        keep_deadline = parker == "job:oc-lifecycle" and state_sessions.owes_work(tx, session)
         pointers: tuple[str, ...] = (
             ("base_gone_id",)
-            if state_sessions.owes_work(tx, session)
+            if keep_deadline
             else ("base_gone_id", "deadline_id")
         )
         return _retire_heads(tx, session, pointers, "retired")

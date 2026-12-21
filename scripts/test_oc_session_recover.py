@@ -867,3 +867,202 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
         assert res_u[0]["status"] == "host_unreachable"
         assert "host_unreachable" in buf_u.getvalue()
         eng.close()
+
+
+def test_p23_late_answers_to_displaced_conductor_route_to_seat_and_never_wake_predecessor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P23 ([ap:40QKKD] rev 8 §11): late Mail + Desk answers (and CQ-2 revision) route to recorded seat and never wake displaced predecessor."""
+    import oc_ask
+    import oc_client
+    from engine.desk import Desk
+    from engine.msg.store import Mail
+    from engine.msg.worker import pass_one
+    from engine.state import VALID_EXTENSION_INTERFACES, cutover, seat_write_modules
+
+    eng = EngineStore.open(tmp_path / "p23-recover.sqlite3", create=True)
+    exts = identity.load_extension_fillers()
+    required_schemas = {"state", "desk", "purge", "supervision", "operations"}
+    for iface in VALID_EXTENSION_INTERFACES:
+        for piece, _hook in exts.hooks_for(iface):
+            required_schemas.update(exts.store_modules_for(piece, iface))
+    for schema_name, ensure_fn in cutover.KEPT_SCHEMA_ENSURERS:
+        if schema_name in required_schemas:
+            ensure_fn(eng)
+
+    fake_proc, boot_file = _setup_fake_proc(tmp_path, boot_id="boot-now", live_pids={7202: 202})
+    try:
+        with eng.write("state") as tx:
+            tx.execute("INSERT INTO programs(id, kind, title, lifecycle, excluded_families) VALUES ('[ap:P23PRG]', 'full', 'P23', 'open', '[]')")
+        _seed_session(eng, sid="ses-primary", engine="opencode", role="manager", seat="role:primary", holds_seat=1, pid=None, pid_start=None, boot_id=None)
+        _seed_session(eng, sid="ses-desk", engine="opencode", role="desk", seat="role:desk", holds_seat=1, pid=None, pid_start=None, boot_id=None)
+        _seed_session(eng, sid="cc-c1", engine="claude", role="conductor", program="[ap:P23PRG]", pid=7201, pid_start=201, boot_id="boot-now")
+        _seed_session(eng, sid="cc-c2", engine="claude", role="conductor", program="[ap:P23PRG]", pid=7202, pid_start=202, boot_id="boot-now")
+        with eng.write("state") as tx:
+            tx.execute("UPDATE sessions SET seat_number = 1 WHERE id IN ('ses-primary', 'ses-desk')")
+
+        with eng.write(seat_write_modules()) as tx:
+            r1 = session_writers.seat(
+                tx,
+                seat="program:[ap:P23PRG]",
+                session="cc-c1",
+                expect_holder=None,
+                number=1,
+                first_input={"key": "p23:c1:m1", "kind": "steer", "sender": "ses-primary", "body": "boot c1", "delivery": "steer"},
+                caller="ses-primary",
+                env={"OPENCODE_SESSION_ID": "ses-primary"},
+                now=100.0,
+            )
+        with eng.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'cc-c1', passed_seq = 1, passed_at = 101.0 WHERE id = ?",
+                (r1["seat_input"],),
+            )
+            tx.execute("UPDATE sessions SET covered_seq = 1 WHERE id = 'cc-c1'")
+
+        c1_env = {
+            "CC_CONTEXT_EXECUTION_ID": "cc-c1",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": "cc-c1",
+        }
+        mail = Mail(eng, clock=lambda: 110.0)
+        ask1, _ = mail.send(kind="ask", body="Question for Manager", key="p23:ask1", to="role:primary", env=c1_env)
+        ask2, _ = mail.send(kind="ask", body="Question for Desk", key="p23:ask2", to="role:desk", env=c1_env)
+        with eng.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'ses-desk', passed_seq = 1, passed_at = 111.0 WHERE id = ?",
+                (ask2["id"],),
+            )
+
+        # Hand off program:[ap:P23PRG] from cc-c1 to cc-c2 (cc-c1 is now stopped/displaced, cc-c2 alive).
+        with eng.write(seat_write_modules()) as tx:
+            r2 = session_writers.seat(
+                tx,
+                seat="program:[ap:P23PRG]",
+                session="cc-c2",
+                expect_holder="cc-c1",
+                first_input={"key": "p23:c2:m1", "kind": "steer", "sender": "ses-primary", "body": "boot c2", "delivery": "steer"},
+                caller="ses-primary",
+                env={"OPENCODE_SESSION_ID": "ses-primary"},
+                handoff_close_outgoing=True,
+                now=120.0,
+            )
+        with eng.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'cc-c2', passed_seq = 1, passed_at = 121.0 WHERE id = ?",
+                (r2["seat_input"],),
+            )
+
+        # Manager answers ask1 via Mail.send(kind='answer').
+        ans1, created1 = mail.send(
+            kind="answer", reply_to=ask1["id"], body="Manager answer", env={"OPENCODE_SESSION_ID": "ses-primary"}
+        )
+        assert created1 is True
+        assert ans1["to"] == "program:[ap:P23PRG]"
+        assert ans1["key"] == f"answer:{ask1['id']}"
+
+        # Desk answers ask2 via Desk.commit_ruling(..., deliver='answer') plus a CQ-2 revision.
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **_kw: {"id": "ses-desk-run-p23"})
+        desk = Desk(eng, ensure_schema=False)
+        desk.set_mode("default", bar=[1, 2], grill_mode="auto", caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"}, now_ms=100_000)
+        run_info = desk.start_run(
+            "ses-desk",
+            [ask2["id"]],
+            run_id="DK-20261221-002301",
+            engine="opencode",
+            requested_model="openai/gpt-6-sol",
+            env={"OPENCODE_SESSION_ID": "ses-desk"},
+            catalog={"models": {"openai/gpt-6-sol": {"family": "openai"}}, "rules": {}},
+            now=125.0,
+        )
+        w_sid = run_info["desk_session"]
+        ruling_doc = {
+            "item": f"M-{ask2['id']}",
+            "outcome": "decided",
+            "title": "P23 Desk ruling",
+            "question": "Question for Desk",
+            "waiting": {"what": "conductor", "critical": False},
+            "gate1": {"hard_to_reverse": False, "surprising_without_context": False, "real_tradeoff": False, "why": "routine"},
+            "undoable": True,
+            "ruling": "Initial Desk answer",
+            "program": "[ap:P23PRG]",
+            "root_message_id": ask2["id"],
+            "notes": [{"n": 1, "basis": "fact", "load_bearing": True, "q": "q", "a": "a", "pointer": "p"}],
+        }
+        ruling1, ans2, _ = desk.commit_ruling(
+            "DK-20261221-002301", ask2["id"], ruling_doc, deliver="answer", caller=w_sid, env={"OPENCODE_SESSION_ID": w_sid}, now=130.0
+        )
+        assert ans2 is not None and ans2["to"] == "program:[ap:P23PRG]"
+        assert ans2["key"] == f"answer:{ask2['id']}"
+
+        # CQ-2 revision runs through finish_run -> relay_from_primary -> new Desk run (revises=ruling1["id"]).
+        desk.finish_run("DK-20261221-002301", caller=w_sid, env={"OPENCODE_SESSION_ID": w_sid}, now=131.0)
+        rel_rev = desk.relay_from_primary(
+            [ask2["id"]],
+            key="p23-rev-relay",
+            revises=ruling1["id"],
+            caller="ses-primary",
+            env={"OPENCODE_SESSION_ID": "ses-primary"},
+            now=132.0,
+        )
+        with eng.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to='ses-desk', passed_seq=2, passed_at=132.5 WHERE id=?",
+                (rel_rev["relay_message_id"],),
+            )
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **_kw: {"id": "ses-desk-run-p23-rev"})
+        run_info2 = desk.start_run(
+            "ses-desk",
+            [rel_rev["relay_message_id"]],
+            run_id="DK-20261221-002301B",
+            engine="opencode",
+            requested_model="openai/gpt-6-sol",
+            env={"OPENCODE_SESSION_ID": "ses-desk"},
+            catalog={"models": {"openai/gpt-6-sol": {"family": "openai"}}, "rules": {}},
+            now=133.0,
+        )
+        w_sid2 = run_info2["desk_session"]
+        ruling_doc_rev = dict(ruling_doc, ruling="Revised Desk answer")
+        _ruling2, ans2_rev, _ = desk.commit_ruling(
+            "DK-20261221-002301B", ask2["id"], ruling_doc_rev, deliver="answer", revises=ruling1["id"],
+            caller=w_sid2, env={"OPENCODE_SESSION_ID": w_sid2}, now=135.0,
+        )
+        assert ans2_rev is not None and ans2_rev["to"] == "program:[ap:P23PRG]"
+        assert ans2_rev["supersedes"] == ans2["id"]
+
+        # Room.active_answer_for and oc_ask.observe_answer resolve both normally.
+        room = Room.over(eng)
+        assert room.active_answer_for(ask1["id"])["data"]["id"] == ans1["id"]
+        assert room.active_answer_for(ask2["id"])["data"]["id"] == ans2_rev["id"]
+        out_lines: list[str] = []
+        rc_obs1, obs1 = oc_ask.observe_answer(room, ask1["id"], 5.0, out=out_lines.append, sleep=lambda _s: None)
+        rc_obs2, obs2 = oc_ask.observe_answer(room, ask2["id"], 5.0, out=out_lines.append, sleep=lambda _s: None)
+        assert rc_obs1 == 0 and obs1["id"] == ans1["id"]
+        assert rc_obs2 == 0 and obs2["id"] == ans2_rev["id"]
+
+        # oc_session_recover.run_once excludes cc-c1 and emits ZERO resume RPCs for cc-c1.
+        assert "cc-c1" not in {item["id"] for item in room.wake_candidates()["items"]}
+        client = _RecordingClient()
+        rc, results = oc_session_recover.run_once(
+            store=eng, client=client, proc=fake_proc, boot_id_path=boot_file, out=io.StringIO()
+        )
+        assert rc == 0
+        assert client.calls == []
+        assert results == []
+
+        # Mail delivers ans1 and ans2_rev directly to current Conductor cc-c2.
+        for mid in (ans1["id"], ans2_rev["id"]):
+            res = pass_one(
+                eng,
+                mid,
+                halt_lock_path=tmp_path / "no-halt.lock",
+                host_send=lambda *_a, **_kw: {"status": "written"},
+                read_proc=lambda pid, start, boot: "alive" if (pid == 7202 and start == 202) else "gone",
+                capture_self_witness=lambda _c: {"pid": 777, "pid_start": 77, "boot_id": "boot-now"},
+                catalog={"models": {"anthropic/claude-opus-4-6": {"family": "claude"}}, "rules": {}},
+                clock=lambda: 140.0,
+            )
+            assert res["outcome"] == "passed", res
+            assert room.message(mid)["data"]["passed_to"] == "cc-c2"
+    finally:
+        eng.close()

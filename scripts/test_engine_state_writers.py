@@ -921,9 +921,10 @@ def test_stop_close_parks_own_session_everyday_in_the_same_transaction(tmp_path,
 
 
 def test_request_close_once(tmp_path, monkeypatch):
+    """Rev 8 ([ap:40QKKD] §11): already-act-stopped mark_stopped(cause='act') keeps changed=False with zero session writes while still running idempotent X22; purged & gone skip X22."""
     mod_name = "_test_2c_w_close_once"
-    x6_count = {"n": 0}
-    _reg_mod(monkeypatch, mod_name, {"make_f2": lambda ctx: {"X22": lambda tx, **kw: x6_count.__setitem__("n", x6_count["n"] + 1)}})
+    x22_calls: list[dict[str, Any]] = []
+    _reg_mod(monkeypatch, mod_name, {"make_f2": lambda ctx: {"X22": lambda tx, **kw: x22_calls.append(dict(kw))}})
     cfg = _write_ownership_toml(
         tmp_path,
         fillers_toml=f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_f2"\ninterfaces = ["X22"]\n',
@@ -938,11 +939,27 @@ def test_request_close_once(tmp_path, monkeypatch):
 
             r1 = sessions.mark_stopped(tx, session="ses_w1", cause="act", by="ses_mgr", env={}, now=300.0)
             assert r1["changed"] is True
-            assert x6_count["n"] == 1
+            assert len(x22_calls) == 1
 
+            changes_after_first = tx.execute("SELECT total_changes()").fetchone()[0]
             r2 = sessions.mark_stopped(tx, session="ses_w1", cause="act", by="ses_mgr", env={}, now=400.0)
-            assert r2["changed"] is False
-            assert x6_count["n"] == 1
+            assert r2 == {"session": "ses_w1", "changed": False, "status": "already_stopped"}
+            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_after_first
+            assert len(x22_calls) == 2 and x22_calls[1]["parker"] == "ses_mgr"
+
+            # cause='gone' runs zero X22 hooks.
+            r3 = sessions.mark_stopped(tx, session="ses_w1", cause="gone", actor="job:oc-lifecycle", now=410.0)
+            assert r3 == {"session": "ses_w1", "changed": False, "status": "already_stopped"}
+            assert len(x22_calls) == 2
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, state, members_json) VALUES ('ses_w1', 'opencode', 'purged', '[]')"
+            )
+        with store.write("state") as tx:
+            # purged returns already_stopped before X22.
+            r4 = sessions.mark_stopped(tx, session="ses_w1", cause="act", by="ses_mgr", env={}, now=420.0)
+            assert r4 == {"session": "ses_w1", "changed": False, "status": "already_stopped"}
+            assert len(x22_calls) == 2
     finally:
         store.close()
 
@@ -4451,5 +4468,325 @@ def test_seat_standing_roles_still_refuse_active_desk_run_and_role_desk():
                     assert exc.value.code == "no_authority"
     finally:
         store.close()
+
+
+def test_p22_displaced_holder_owes_no_carried_seat_mail_or_seat_input_and_eqp(tmp_path, monkeypatch):
+    """P22 ([ap:40QKKD] rev 8 §11): displaced_from_seat excludes carried seat mail & seat_input across Core/Room/worker/Neon stop."""
+    from engine.msg.worker import _read_deadline_claim_evidence
+    from engine.room import Room
+
+    _setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-p22")
+    store = _open_store()
+    try:
+        with store.write("state") as tx:
+            _seed_session(
+                tx,
+                "ses-primary",
+                engine="opencode",
+                role="manager",
+                seat="role:primary",
+                seat_number=2,
+                holds_seat=1,
+            )
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, excluded_families) "
+                "VALUES ('[ap:P22PRG]', 'full', 'P22 Program', 'open', '[]')"
+            )
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, excluded_families) "
+                "VALUES ('[ap:P22CR2]', 'full', 'P22 Crash', 'open', '[]')"
+            )
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, excluded_families) "
+                "VALUES ('[ap:P22NEO]', 'full', 'P22 Neon', 'open', '[]')"
+            )
+            _seed_session(tx, "unseated-w", engine="claude", role="worker", boot_id="boot-p22")
+            _seed_session(
+                tx,
+                "pre-seat-c",
+                engine="claude",
+                role="conductor",
+                program="[ap:P22PRG]",
+                seat="program:[ap:P22PRG]",
+                seat_number=None,
+                holds_seat=0,
+                boot_id="boot-p22",
+            )
+            _seed_session(
+                tx,
+                "cc-c1",
+                engine="claude",
+                role="conductor",
+                program="[ap:P22PRG]",
+                seat=None,
+                seat_number=None,
+                holds_seat=0,
+                pid=91001,
+                pid_start=11,
+                boot_id="boot-p22",
+            )
+            _seed_session(
+                tx,
+                "cc-c2",
+                engine="claude",
+                role="conductor",
+                program="[ap:P22PRG]",
+                seat=None,
+                seat_number=None,
+                holds_seat=0,
+                pid=91002,
+                pid_start=12,
+                boot_id="boot-p22",
+            )
+
+        # Seat cc-c1 on program:[ap:P22PRG], pass & cover its seat_input, then pass uncovered seat mail M_seat.
+        with store.write(seat_write_modules()) as tx:
+            r1 = sessions.seat(
+                tx,
+                seat="program:[ap:P22PRG]",
+                session="cc-c1",
+                expect_holder=None,
+                number=1,
+                first_input={
+                    "key": "p22:c1:m1",
+                    "kind": "steer",
+                    "sender": "ses-primary",
+                    "body": "boot c1",
+                    "delivery": "steer",
+                },
+                caller="ses-primary",
+                env={"OPENCODE_SESSION_ID": "ses-primary"},
+                now=100.0,
+            )
+        with store.write("state") as tx:
+            _mark_passed(tx, r1["seat_input"], passed_to="cc-c1", passed_seq=1)
+            tx.execute("UPDATE sessions SET covered_seq = 1 WHERE id = 'cc-c1'")
+            m_seat_id = int(
+                tx.execute(
+                    """INSERT INTO messages (
+                        key, kind, sender, "to", body, wake, delivery, created_at, state,
+                        passed_to, claims, passed_at, passed_seq
+                    ) VALUES (
+                        'p22:seat-mail', 'steer', 'ses-primary', 'program:[ap:P22PRG]', 'for seat',
+                        'now', 'steer', 105.0, 'passed', 'cc-c1', 1, 106.0, 2
+                    )"""
+                ).lastrowid
+            )
+            assert sessions.owes_work(tx, "cc-c1") is True
+
+        # Hand off program:[ap:P22PRG] from cc-c1 to cc-c2 -> M_seat carried to cc-c2; cc-c1 displaced.
+        with store.write(seat_write_modules()) as tx:
+            r2 = sessions.seat(
+                tx,
+                seat="program:[ap:P22PRG]",
+                session="cc-c2",
+                expect_holder="cc-c1",
+                first_input={
+                    "key": "p22:c2:m1",
+                    "kind": "steer",
+                    "sender": "ses-primary",
+                    "body": "boot c2",
+                    "delivery": "steer",
+                },
+                caller="ses-primary",
+                env={"OPENCODE_SESSION_ID": "ses-primary"},
+                handoff_close_outgoing=True,
+                now=110.0,
+            )
+            assert any(c["carry_of"] == m_seat_id for c in r2["carries"])
+
+        room = Room.over(store)
+        with store.write("state") as tx:
+            # 1. Displaced cc-c1 owes no carried-away seat mail; cc-c2 owes carried mail once passed.
+            assert sessions.owes_work(tx, "cc-c1") is False
+            carry_id = r2["carries"][0]["id"]
+            _mark_passed(tx, carry_id, passed_to="cc-c2", passed_seq=1)
+            assert sessions.owes_work(tx, "cc-c2") is True
+
+            # 2. displaced_from_seat truth table
+            assert sessions.displaced_from_seat(tx.execute("SELECT * FROM sessions WHERE id = 'unseated-w'").fetchone()) is False
+            assert sessions.displaced_from_seat(tx.execute("SELECT * FROM sessions WHERE id = 'pre-seat-c'").fetchone()) is False
+            assert sessions.displaced_from_seat(tx.execute("SELECT * FROM sessions WHERE id = 'cc-c2'").fetchone()) is False
+            assert sessions.displaced_from_seat(tx.execute("SELECT * FROM sessions WHERE id = 'cc-c1'").fetchone()) is True
+
+            # Claim evidence matches owes_work for displaced cc-c1 (empty uncovered list).
+            ev_c1 = _read_deadline_claim_evidence(
+                tx,
+                {"id": 99999, "kind": "ring"},
+                {"id": 99999, "kind": "ring", "key": "deadline:cc-c1:1", "wake": "at:200.0"},
+                claim_ts=120.0,
+            )
+            assert ev_c1 is not None and ev_c1["uncovered"] == []
+
+        assert room.session_owes_work("cc-c1")["data"]["owes_work"] is False
+        assert room.session_owes_work("cc-c2")["data"]["owes_work"] is True
+        wake_ids = {item["id"] for item in room.wake_candidates()["items"]}
+        assert "cc-c1" not in wake_ids
+
+        # 3. Crashed Conductor replaced before covering its boot seat_input (covered_seq=0) owes nothing and is not a wake candidate.
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-crash", engine="claude", role="conductor", program="[ap:P22CR2]", pid=91003, pid_start=13, boot_id="boot-p22")
+            _seed_session(tx, "cc-crash-2", engine="claude", role="conductor", program="[ap:P22CR2]", pid=91004, pid_start=14, boot_id="boot-p22")
+        with store.write(seat_write_modules()) as tx:
+            rc1 = sessions.seat(
+                tx,
+                seat="program:[ap:P22CR2]",
+                session="cc-crash",
+                expect_holder=None,
+                number=1,
+                first_input={"key": "p22:cr1", "kind": "steer", "sender": "ses-primary", "body": "boot", "delivery": "steer"},
+                caller="ses-primary",
+                env={"OPENCODE_SESSION_ID": "ses-primary"},
+                now=130.0,
+            )
+        with store.write("state") as tx:
+            _mark_passed(tx, rc1["seat_input"], passed_to="cc-crash", passed_seq=1)
+            assert sessions.owes_work(tx, "cc-crash") is True
+        with store.write(seat_write_modules()) as tx:
+            sessions.seat(
+                tx,
+                seat="program:[ap:P22CR2]",
+                session="cc-crash-2",
+                expect_holder="cc-crash",
+                first_input={"key": "p22:cr2", "kind": "steer", "sender": "ses-primary", "body": "boot2", "delivery": "steer"},
+                caller="ses-primary",
+                env={"OPENCODE_SESSION_ID": "ses-primary"},
+                handoff_close_outgoing=False,
+                now=135.0,
+            )
+        with store.write("state") as tx:
+            assert sessions.owes_work(tx, "cc-crash") is False
+            ev_cr = _read_deadline_claim_evidence(
+                tx,
+                {"id": 99998, "kind": "ring"},
+                {"id": 99998, "kind": "ring", "key": "deadline:cc-crash:1", "wake": "at:200.0"},
+                claim_ts=136.0,
+            )
+            assert ev_cr is not None and ev_cr["uncovered"] == []
+        assert room.session_owes_work("cc-crash")["data"]["owes_work"] is False
+        assert "cc-crash" not in {item["id"] for item in room.wake_candidates()["items"]}
+
+        # 4. Displaced former role:primary with a direct personal message (id != seat_input) STILL owes work.
+        with store.write("state") as tx:
+            _seed_session(
+                tx,
+                "cc-old-prim",
+                engine="claude",
+                role="manager",
+                seat="role:primary",
+                seat_number=1,
+                holds_seat=0,
+                covered_seq=1,
+                pid=91005,
+                pid_start=15,
+                boot_id="boot-p22",
+            )
+            m_direct = int(
+                tx.execute(
+                    """INSERT INTO messages (
+                        key, kind, sender, "to", body, wake, delivery, created_at, state,
+                        passed_to, claims, passed_at, passed_seq
+                    ) VALUES (
+                        'p22:direct-prim', 'steer', 'ses-primary', 'cc-old-prim', 'personal note',
+                        'now', 'steer', 140.0, 'passed', 'cc-old-prim', 1, 141.0, 2
+                    )"""
+                ).lastrowid
+            )
+            assert sessions.owes_work(tx, "cc-old-prim") is True
+            ev_prim = _read_deadline_claim_evidence(
+                tx,
+                {"id": 99997, "kind": "ring"},
+                {"id": 99997, "kind": "ring", "key": "deadline:cc-old-prim:1", "wake": "at:200.0"},
+                claim_ts=142.0,
+            )
+            assert ev_prim is not None and ev_prim["uncovered"] == [f"M-{m_direct}"]
+
+        # 5. Displaced Neon holder's sessions.stop guard excludes carried-away seat mail.
+        with store.write("state") as tx:
+            _seed_session(
+                tx,
+                "agy-c1",
+                engine="antigravity",
+                role="conductor",
+                program="[ap:P22NEO]",
+                seat="program:[ap:P22NEO]",
+                seat_number=1,
+                holds_seat=0,
+                generation=1,
+                binding_secret="sec-agy-c1",
+                covered_seq=1,
+                pid=91006,
+                pid_start=16,
+                boot_id="boot-p22",
+            )
+            m_agy_direct = int(
+                tx.execute(
+                    """INSERT INTO messages (
+                        key, kind, sender, "to", body, wake, delivery, created_at, state,
+                        passed_to, claims, passed_at, passed_seq
+                    ) VALUES (
+                        'p22:agy:direct', 'steer', 'ses-primary', 'agy-c1', 'direct',
+                        'now', 'steer', 150.0, 'passed', 'agy-c1', 1, 151.0, 2
+                    )"""
+                ).lastrowid
+            )
+            tx.execute(
+                """INSERT INTO messages (
+                    key, kind, sender, "to", body, wake, delivery, created_at, state,
+                    passed_to, claims, passed_at, passed_seq
+                ) VALUES (
+                    'p22:agy:seat', 'steer', 'ses-primary', 'program:[ap:P22NEO]', 'carried seat mail',
+                    'now', 'steer', 152.0, 'passed', 'agy-c1', 1, 153.0, 3
+                )"""
+            )
+        agy_stop = sessions.stop(
+            store,
+            caller="agy-c1",
+            covers=m_agy_direct,
+            kind="done",
+            close=True,
+            env={
+                "AGY_CONTEXT_EXECUTION_ID": "agy-c1",
+                "AGY_CONTEXT_GENERATION": "1",
+                "AGY_CONTEXT_BINDING": "sec-agy-c1",
+            },
+            now=155.0,
+        )
+        assert agy_stop["changed"] is True
+
+        # 6. EXPLAIN QUERY PLAN uses idx_messages_owes_work with zero table scan and zero temp B-tree.
+        eqp_displaced = [
+            r["detail"]
+            for r in store.read(
+                'EXPLAIN QUERY PLAN SELECT id, kind, "to", state, passed_seq FROM messages '
+                "WHERE passed_to = ? AND state = 'passed' "
+                "  AND (sender IS NULL OR sender != 'job:oc-base-warm') "
+                '  AND passed_seq > ? AND "to" != ? AND id != ? '
+                "ORDER BY passed_seq ASC LIMIT ?",
+                ("cc-c1", 1, "program:[ap:P22PRG]", r1["seat_input"], 1),
+            )
+        ]
+        eqp_wake = [
+            r["detail"]
+            for r in store.read(
+                "EXPLAIN QUERY PLAN SELECT DISTINCT s.* FROM messages AS m INDEXED BY idx_messages_owes_work "
+                "JOIN sessions AS s ON s.id = m.passed_to "
+                "WHERE m.state = 'passed' AND (m.sender IS NULL OR m.sender != 'job:oc-base-warm') "
+                "AND m.passed_seq > s.covered_seq "
+                "AND NOT (s.seat IS NOT NULL AND s.seat_number IS NOT NULL AND s.holds_seat = 0 "
+                'AND (m."to" = s.seat OR (s.seat_input IS NOT NULL AND m.id = s.seat_input)))'
+            )
+        ]
+        joined_disp = " | ".join(eqp_displaced)
+        assert "SEARCH messages USING INDEX idx_messages_owes_work" in joined_disp
+        assert "USE TEMP B-TREE" not in joined_disp
+
+        joined_wake = " | ".join(eqp_wake)
+        assert "USING INDEX idx_messages_owes_work" in joined_wake
+        assert "SEARCH s USING INDEX" in joined_wake
+        assert "SCAN s " not in joined_wake
+    finally:
+        store.close()
+
 
 

@@ -805,29 +805,29 @@ def _read_deadline_claim_evidence(
     until = state_messages._parse_wake_at(until_raw) if until_raw else None
 
     uncovered: list[str] = []
-    subj = tx.execute("SELECT covered_seq FROM sessions WHERE id = ?", (subject_sid,)).fetchone()
+    subj = tx.execute(
+        "SELECT covered_seq, seat, seat_number, holds_seat, seat_input FROM sessions WHERE id = ?",
+        (subject_sid,),
+    ).fetchone()
     if subj is not None:
-        passed_rows = tx.execute(
-            """SELECT id FROM messages
-               WHERE passed_to = ?
-                 AND state = 'passed'
-                 AND (sender IS NULL OR sender != 'job:oc-base-warm')
-                 AND passed_seq > ?
-               ORDER BY passed_seq ASC""",
-            (subject_sid, subj["covered_seq"]),
-        ).fetchall()
-        for prow in passed_rows:
-            uncovered.append(f"M-{int(prow['id'])}")
-        passing_rows = tx.execute(
-            """SELECT id FROM messages
-               WHERE passed_to = ?
-                 AND state = 'passing'
-                 AND (sender IS NULL OR sender != 'job:oc-base-warm')
-                 AND id != ?""",
-            (subject_sid, int(row["id"])),
-        ).fetchall()
-        for prow in passing_rows:
-            uncovered.append(f"M-{int(prow['id'])} (passing)")
+        exclude_to: str | None = None
+        exclude_id: int | None = None
+        if state_sessions.displaced_from_seat(subj):
+            exclude_to = str(subj["seat"])
+            exclude_id = int(subj["seat_input"]) if subj["seat_input"] is not None else None
+        owed_rows = state_sessions._owed_messages(
+            tx,
+            subject_sid,
+            after_seq=int(subj["covered_seq"]),
+            exclude_to=exclude_to,
+            exclude_id=exclude_id,
+        )
+        for prow in owed_rows:
+            if prow["state"] == "passed":
+                uncovered.append(f"M-{int(prow['id'])}")
+        for prow in owed_rows:
+            if prow["state"] == "passing" and int(prow["id"]) != int(row["id"]):
+                uncovered.append(f"M-{int(prow['id'])} (passing)")
 
     return {
         "session": subject_sid,

@@ -807,7 +807,17 @@ def test_waiting_stop_preserves_explicit_long_deadline(tmp_path: Path) -> None:
         store.close()
 
 
-def _p15_subject(store, engine, state):
+def _patch_attested_unit_f5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unit: str) -> None:
+    ns_link = tmp_path / f"ns_{unit}"
+    if not ns_link.exists() and not ns_link.is_symlink():
+        ns_link.symlink_to(identity.INIT_CGROUP_NS)
+    cg = tmp_path / f"cg_{unit}"
+    cg.write_text(f"0::/system.slice/{unit}.service\n", encoding="utf-8")
+    monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns_link)
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cg)
+
+
+def _p15_subject(store, engine, state, *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     sid = "subject-p15"
     if engine == "claude":
         # A recorded native subject, not a new subscription admission or a live login fixture.
@@ -845,12 +855,20 @@ def _p15_subject(store, engine, state):
     before = Room.over(store).deadline(sid)["data"]
     assert before["message"]["state"] == "waiting"
     if state != "running":
-        with store.write(close_write_modules()) as tx:
-            state_sessions.mark_stopped(
-                tx, session=sid, cause="act" if state == "act" else "gone",
-                by="ses-primary", env=_env_oc("ses-primary"), now=1100.0,
-            )
-        # P12a: X22 keeps the already-armed alarm while work remains owed.
+        if state == "act":
+            _patch_attested_unit_f5(tmp_path, monkeypatch, "oc-lifecycle")
+            with store.write(close_write_modules()) as tx:
+                state_sessions.mark_stopped(
+                    tx, session=sid, cause="act",
+                    actor="job:oc-lifecycle", env={}, now=1100.0,
+                )
+        else:
+            with store.write(close_write_modules()) as tx:
+                state_sessions.mark_stopped(
+                    tx, session=sid, cause="gone",
+                    actor="job:oc-lifecycle", env={}, now=1100.0,
+                )
+        # P24: Rule C (job:oc-lifecycle) and crash (cause='gone') keep the armed alarm while work remains owed.
         assert Room.over(store).deadline(sid)["data"]["deadline_id"] == before["deadline_id"]
         assert Room.over(store).message(before["deadline_id"])["data"]["state"] == "waiting"
     with store.write("purge") as tx:
@@ -864,10 +882,10 @@ def _p15_subject(store, engine, state):
 @pytest.mark.parametrize("engine,state", (
     ("opencode", "act"), ("claude", "act"), ("opencode", "running"), ("claude", "crash"),
 ))
-def test_p15_report_coverage_does_not_rearm_act_stopped_subjects(tmp_path, engine, state):
+def test_p15_report_coverage_does_not_rearm_act_stopped_subjects(tmp_path, monkeypatch, engine, state):
     with _open_full_store(tmp_path / "p15-coverage.sqlite3") as store:
         _bootstrap_primary_and_inbox(store)
-        sid, before, _inputs = _p15_subject(store, engine, state)
+        sid, before, _inputs = _p15_subject(store, engine, state, tmp_path=tmp_path, monkeypatch=monkeypatch)
         _deliver_oc(store, before["deadline_id"], now=2100.0)
         state_sessions.stop(
             store, caller="ses-primary", covers=before["deadline_id"], kind="waiting",
@@ -889,10 +907,10 @@ def test_p15_report_coverage_does_not_rearm_act_stopped_subjects(tmp_path, engin
 @pytest.mark.parametrize("engine,state", (
     ("opencode", "act"), ("claude", "act"), ("opencode", "running"), ("claude", "crash"),
 ))
-def test_p15_startup_adoption_does_not_rearm_act_stopped_subjects(tmp_path, engine, state):
+def test_p15_startup_adoption_does_not_rearm_act_stopped_subjects(tmp_path, monkeypatch, engine, state):
     with _open_full_store(tmp_path / "p15-adoption.sqlite3") as store:
         _bootstrap_primary_and_inbox(store)
-        sid, before, _inputs = _p15_subject(store, engine, state)
+        sid, before, _inputs = _p15_subject(store, engine, state, tmp_path=tmp_path, monkeypatch=monkeypatch)
         _deliver_oc(store, before["deadline_id"], now=2100.0)
         report = Room.over(store).message(before["deadline_id"])["data"]
         # Historical coverage is a stored fixture fact, without invoking current X5 recurrence.
@@ -908,10 +926,10 @@ def test_p15_startup_adoption_does_not_rearm_act_stopped_subjects(tmp_path, engi
 
 
 @pytest.mark.parametrize("state", ("act", "running"))
-def test_p15_x5_fresh_issue_obeys_the_recorded_stop_cause(tmp_path, state):
+def test_p15_x5_fresh_issue_obeys_the_recorded_stop_cause(tmp_path, monkeypatch, state):
     with _open_full_store(tmp_path / "p15-x5.sqlite3") as store:
         _bootstrap_primary_and_inbox(store)
-        sid, before, inputs = _p15_subject(store, "opencode", state)
+        sid, before, inputs = _p15_subject(store, "opencode", state, tmp_path=tmp_path, monkeypatch=monkeypatch)
         _deliver_oc(store, before["deadline_id"], now=2100.0)
         state_sessions.stop(
             store, caller=sid, covers=inputs[0], kind="waiting", close=state == "act",
@@ -1864,8 +1882,8 @@ def test_refused_and_uncertain_report_delivery_stays_honest(tmp_path: Path) -> N
         store.close()
 
 
-def test_normal_finish_stops_future_deadline_recurrence(tmp_path: Path) -> None:
-    """A15: Coverage completion stops recurrence; rev 5 §5.5 act-stop retires unowed deadlines and keeps owed ones."""
+def test_normal_finish_stops_future_deadline_recurrence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A15: Coverage completion stops recurrence; rev 8 explicit close retires deadline_id even when owed, Rule C keeps it."""
     store = _open_full_store(tmp_path / "a15.sqlite3")
     try:
         _bootstrap_primary_and_inbox(store, now=1000.0)
@@ -1885,6 +1903,11 @@ def test_normal_finish_stops_future_deadline_recurrence(tmp_path: Path) -> None:
                 caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
                 start_args={"until": 5000.0}, now=1052.0,
             )
+            state_sessions.start(
+                tx, core_row=_core_row("ses-w-rule-c", role="worker", started_at=1053.0),
+                caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                start_args={"until": 5000.0}, now=1053.0,
+            )
         wm, _ = Mail(store, clock=lambda: 1055.0).send(
             kind="steer", body="work", key="a15:w:in", to="ses-w-done", env=_env_oc("ses-primary"), now=1055.0
         )
@@ -1893,6 +1916,10 @@ def test_normal_finish_stops_future_deadline_recurrence(tmp_path: Path) -> None:
             kind="steer", body="owed work", key="a15:w-owed:in", to="ses-w-owed", env=_env_oc("ses-primary"), now=1057.0
         )
         _deliver_oc(store, int(wm_owed["id"]), now=1058.0)
+        wm_rc, _ = Mail(store, clock=lambda: 1059.0).send(
+            kind="steer", body="rule c work", key="a15:w-rc:in", to="ses-w-rule-c", env=_env_oc("ses-primary"), now=1059.0
+        )
+        _deliver_oc(store, int(wm_rc["id"]), now=1060.0)
         r_done = Room(store).deadline("ses-w-done")["data"]["deadline_id"]
         _deliver_oc(store, r_done, now=1600.0)  # historical delivered report
 
@@ -1905,16 +1932,22 @@ def test_normal_finish_stops_future_deadline_recurrence(tmp_path: Path) -> None:
         state_sessions.stop(store, caller=recipient_sid, covers=r_done, kind="waiting", env=_env_oc(recipient_sid), now=1700.0)
         assert Room(store).deadline("ses-w-done")["data"]["deadline_n"] == 1
 
-        # Rev 5 §5.5 (M-27085): an explicit act-stop retires deadline_id when nothing is owed, and keeps it while owes_work holds.
+        # Rev 8 §11 (P24): explicit close retires deadline_id even when owes_work holds; Rule C keeps single-shot alarm.
         r_cls = Room(store).deadline("ses-w-close")["data"]["deadline_id"]
         r_owed = Room(store).deadline("ses-w-owed")["data"]["deadline_id"]
+        r_rc = Room(store).deadline("ses-w-rule-c")["data"]["deadline_id"]
         with store.write(close_write_modules()) as tx:
             state_sessions.mark_stopped(tx, session="ses-w-close", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=1710.0)
             state_sessions.mark_stopped(tx, session="ses-w-owed", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=1710.0)
+        _patch_attested_unit_f5(tmp_path, monkeypatch, "oc-lifecycle")
+        with store.write(close_write_modules()) as tx:
+            state_sessions.mark_stopped(tx, session="ses-w-rule-c", cause="act", actor="job:oc-lifecycle", env={}, now=1710.0)
         assert Room(store).message(r_cls)["data"]["state"] == "returned"
         assert Room(store).message(r_cls)["data"]["returned_why"] == "retired"
-        assert Room(store).message(r_owed)["data"]["state"] == "waiting"
-        assert Room(store).message(r_owed)["data"]["returned_why"] is None
+        assert Room(store).message(r_owed)["data"]["state"] == "returned"
+        assert Room(store).message(r_owed)["data"]["returned_why"] == "retired"
+        assert Room(store).message(r_rc)["data"]["state"] == "waiting"
+        assert Room(store).message(r_rc)["data"]["returned_why"] is None
     finally:
         store.close()
 
@@ -2703,5 +2736,290 @@ def test_false_alarm_package_seat_aware_desk_helper_ttl_and_x2_retirements(tmp_p
         cold_after = Room(store).deadline("ses-mgr-cold")["data"]
         assert cold_after["message"]["state"] == "returned"
         assert cold_after["message"]["returned_why"] == "retired"
+    finally:
+        store.close()
+
+
+# ==============================================================================
+# Rev 8 ([ap:40QKKD] §11): P22 (displaced-holder F5 suppression) and P24 (X22)
+# ==============================================================================
+
+
+def test_p22_displaced_holder_gets_no_f5_deadline_rings(tmp_path: Path) -> None:
+    """P22 ([ap:40QKKD] rev 8 §11): displaced former holder gets zero automatic F5 rings across X1 resume, X3, X5, coverage, adoption."""
+    from engine.state import resume_write_modules
+
+    work_dir = tmp_path / "cwd-p22"
+    work_dir.mkdir()
+    store = _open_full_store(tmp_path / "p22-f5.sqlite3")
+    try:
+        _bootstrap_primary_and_inbox(store, now=1000.0)
+        with store.write("state") as tx:
+            _seed_open_program(tx, "[ap:P22F5]")
+
+        # Start and seat agy-c1 on program:[ap:P22F5].
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row=_core_row(
+                    "agy-c1",
+                    engine="antigravity",
+                    role="conductor",
+                    program="[ap:P22F5]",
+                    seat="program:[ap:P22F5]",
+                    cwd=str(work_dir),
+                    effort="high",
+                    binding="secret-agy-c1",
+                    started_at=1050.0,
+                ),
+                caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                now=1050.0,
+            )
+            tx.execute(
+                "UPDATE sessions SET pid = ?, pid_start = ?, boot_id = ?, drained_generation = 1 WHERE id = 'agy-c1'",
+                (_WITNESS["pid"], _WITNESS["pid_start"], _WITNESS["boot_id"]),
+            )
+        # Birth deadline armed on newly started pre-seating Conductor (seat_number is None, holds_seat == 0).
+        birth_dl = Room(store).deadline("agy-c1")["data"]
+        assert birth_dl["deadline_n"] == 1 and birth_dl["message"]["state"] == "waiting"
+
+        with store.write(seat_write_modules()) as tx:
+            rc1 = state_sessions.seat(
+                tx,
+                seat="program:[ap:P22F5]",
+                session="agy-c1",
+                expect_holder=None,
+                number=1,
+                first_input={"key": "p22f5:c1:m1", "kind": "steer", "sender": "ses-primary", "body": "boot", "delivery": "steer"},
+                caller="ses-primary",
+                env=_env_oc("ses-primary"),
+                now=1055.0,
+            )
+        _deliver_host(store, rc1["seat_input"], now=1056.0)
+        state_sessions.stop(
+            store,
+            caller="agy-c1",
+            covers=rc1["seat_input"],
+            kind="waiting",
+            env={
+                "AGY_CONTEXT_EXECUTION_ID": "agy-c1",
+                "AGY_CONTEXT_GENERATION": "1",
+                "AGY_CONTEXT_BINDING": "secret-agy-c1",
+            },
+            now=1058.0,
+        )
+
+        # Deliver uncovered seat message to agy-c1, then hand off to agy-c2.
+        m_seat, _ = Mail(store, clock=lambda: 1060.0).send(
+            kind="steer", body="seat work", key="p22f5:seat", to="program:[ap:P22F5]",
+            env=_env_oc("ses-primary"), now=1060.0,
+        )
+        _deliver_host(store, int(m_seat["id"]), now=1061.0)
+        assert Room(store).session_owes_work("agy-c1")["data"]["owes_work"] is True
+
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row=_core_row(
+                    "agy-c2",
+                    engine="antigravity",
+                    role="conductor",
+                    program="[ap:P22F5]",
+                    seat="program:[ap:P22F5]",
+                    cwd=str(work_dir),
+                    effort="high",
+                    binding="secret-agy-c2",
+                    started_at=1070.0,
+                ),
+                caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                now=1070.0,
+            )
+        with store.write(seat_write_modules()) as tx:
+            state_sessions.seat(
+                tx,
+                seat="program:[ap:P22F5]",
+                session="agy-c2",
+                expect_holder="agy-c1",
+                first_input={"key": "p22f5:c2:m1", "kind": "steer", "sender": "ses-primary", "body": "boot2", "delivery": "steer"},
+                caller="ses-primary",
+                env=_env_oc("ses-primary"),
+                handoff_close_outgoing=True,
+                now=1075.0,
+            )
+
+        assert Room(store).session_owes_work("agy-c1")["data"]["owes_work"] is False
+        assert "agy-c1" not in {r["id"] for r in Room(store).wake_candidates()["items"]}
+        n_after_handoff = Room(store).deadline("agy-c1")["data"]["deadline_n"]
+        assert Room(store).deadline("agy-c1")["data"]["message"]["returned_why"] == "retired"
+
+        # 1. X1 resume arm on displaced agy-c1 issues zero new deadline (even with carried seat mail in history).
+        with store.write(resume_write_modules()) as tx:
+            state_sessions.next_generation(
+                tx,
+                session="agy-c1",
+                expected_generation=1,
+                boot_id=_WITNESS["boot_id"],
+                binding_sha256=hashlib.sha256(b"secret-agy-c1-g2").hexdigest(),
+                requested_model="google/gemini-4-neon",
+                effort="high",
+                now=1100.0,
+            )
+            tx.execute("UPDATE sessions SET pid = 4243, pid_start = 99002 WHERE id = 'agy-c1'")
+        assert Room(store).deadline("agy-c1")["data"]["deadline_n"] == n_after_handoff
+
+        # 2. X3 claim on direct steer to displaced agy-c1 issues zero new deadline.
+        m_dir1, _ = Mail(store, clock=lambda: 1110.0).send(
+            kind="steer", body="direct 1", key="p22f5:dir1", to="agy-c1",
+            env=_env_oc("ses-primary"), now=1110.0,
+        )
+        _deliver_host(store, int(m_dir1["id"]), now=1111.0)
+        assert Room(store).deadline("agy-c1")["data"]["deadline_n"] == n_after_handoff
+
+        # 3. X5 stop (partial coverage while direct work remains owed) on displaced agy-c1 issues zero new deadline.
+        m_dir2, _ = Mail(store, clock=lambda: 1112.0).send(
+            kind="steer", body="direct 2", key="p22f5:dir2", to="agy-c1",
+            env=_env_oc("ses-primary"), now=1112.0,
+        )
+        _deliver_host(store, int(m_dir2["id"]), now=1113.0)
+        assert Room(store).session_owes_work("agy-c1")["data"]["owes_work"] is True
+        state_sessions.stop(
+            store,
+            caller="agy-c1",
+            covers=int(m_dir1["id"]),
+            kind="waiting",
+            env={
+                "AGY_CONTEXT_EXECUTION_ID": "agy-c1",
+                "AGY_CONTEXT_GENERATION": "2",
+                "AGY_CONTEXT_BINDING": "secret-agy-c1-g2",
+            },
+            now=1115.0,
+        )
+        assert Room(store).deadline("agy-c1")["data"]["deadline_n"] == n_after_handoff
+
+        # 4. Seed a prior passed deadline report for displaced agy-c1 -> neither after_report_coverage nor adopt_covered_reports re-arms!
+        ctx = identity.load_extension_fillers().context_for("F5")
+        with store.write(("state", "supervision")) as tx:
+            prior_rep = Deadlines.issue(
+                tx, "agy-c1", 1200.0, "seeded pre-displacement report",
+                ctx=ctx, sender="engine", now=1120.0,
+            )
+        n_seeded = Room(store).deadline("agy-c1")["data"]["deadline_n"]
+        assert n_seeded == n_after_handoff + 1
+        _deliver_oc(store, prior_rep["deadline_id"], now=1205.0)
+        rep_row = Room(store).message(prior_rep["deadline_id"])["data"]
+        sup_sid = rep_row["passed_to"]
+        state_sessions.stop(
+            store, caller=sup_sid, covers=prior_rep["deadline_id"], kind="waiting",
+            env=_env_oc(sup_sid), now=1210.0,
+        )
+        assert Room(store).deadline("agy-c1")["data"]["deadline_n"] == n_seeded
+
+        adopted = Deadlines.adopt_covered_reports(store, ctx=ctx, now=1220.0)
+        assert all(row["session"] != "agy-c1" for row in adopted)
+        assert Room(store).deadline("agy-c1")["data"]["deadline_n"] == n_seeded
+
+        # 5. A newly started not-yet-seated Conductor (seat='program:[ap:P22F5]', seat_number=None, holds_seat=0)
+        #    STILL receives its birth deadline from x1_start_or_resume(mode='start').
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row=_core_row(
+                    "agy-c3-preseat",
+                    engine="antigravity",
+                    role="conductor",
+                    program="[ap:P22F5]",
+                    seat="program:[ap:P22F5]",
+                    cwd=str(work_dir),
+                    effort="high",
+                    binding="secret-agy-c3",
+                    started_at=1230.0,
+                ),
+                caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                now=1230.0,
+            )
+        dl_pre = Room(store).deadline("agy-c3-preseat")["data"]
+        assert dl_pre["deadline_n"] == 1 and dl_pre["message"]["state"] == "waiting"
+    finally:
+        store.close()
+
+
+def test_p24_explicit_stop_session_and_rule_c_single_shot_no_recurrence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P24 ([ap:40QKKD] rev 8 §11): oc_seat.stop_session retires owed deadline_id; Rule C keeps single-shot then explicit close retires."""
+    import oc_seat
+
+    store = _open_full_store(tmp_path / "p24-stop-door.sqlite3")
+    try:
+        _bootstrap_primary_and_inbox(store, now=1000.0)
+        for sid, eng in (("ses-w-exp", "opencode"), ("ses-w-rc", "opencode"), ("agy-w-crash", "antigravity")):
+            with store.write(start_write_modules()) as tx:
+                state_sessions.start(
+                    tx,
+                    core_row=_core_row(sid, engine=eng, role="worker", parent="ses-primary", started_at=1050.0),
+                    caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                    start_args={"until": 2000.0},
+                    now=1050.0,
+                )
+                if eng == "antigravity":
+                    tx.execute(
+                        "UPDATE sessions SET pid = ?, pid_start = ?, boot_id = ? WHERE id = ?",
+                        (_WITNESS["pid"], _WITNESS["pid_start"], _WITNESS["boot_id"], sid),
+                    )
+            msg, _ = Mail(store, clock=lambda: 1060.0).send(
+                kind="steer", body="owed work", key=f"p24:{sid}", to=sid,
+                env=_env_oc("ses-primary"), now=1060.0,
+            )
+            (_deliver_host if eng == "antigravity" else _deliver_oc)(store, int(msg["id"]), now=1061.0)
+            assert Room(store).session_owes_work(sid)["data"]["owes_work"] is True
+
+        dl_exp = Room(store).deadline("ses-w-exp")["data"]["deadline_id"]
+        dl_rc = Room(store).deadline("ses-w-rc")["data"]["deadline_id"]
+        dl_crash = Room(store).deadline("agy-w-crash")["data"]["deadline_id"]
+
+        # 1. Explicit oc_seat.stop_session retires deadline_id despite owes_work == True.
+        monkeypatch.setattr(oc_seat.oc_client, "oc_interrupt", lambda _sid: (200, {"ok": True}))
+        stop_res = oc_seat.stop_session(
+            "ses-w-exp",
+            store=store,
+            room=Room.over(store),
+            env=_env_oc("ses-primary"),
+        )
+        assert stop_res["status"] == "stopped" and stop_res["changed"] is True
+        assert Room(store).message(dl_exp)["data"]["state"] == "returned"
+        assert Room(store).message(dl_exp)["data"]["returned_why"] == "retired"
+
+        # 2. Rule C via job:oc-lifecycle keeps single-shot deadline_id waiting while owes_work == True.
+        _patch_attested_unit_f5(tmp_path, monkeypatch, "oc-lifecycle")
+        rc_res = oc_seat.stop_session(
+            "ses-w-rc",
+            store=store,
+            room=Room.over(store),
+            env={},
+            attested_actor=True,
+        )
+        assert rc_res["status"] == "stopped" and rc_res["changed"] is True
+        assert Room(store).message(dl_rc)["data"]["state"] == "waiting"
+
+        # Subsequent explicit oc_seat.stop_session on already-stopped ses-w-rc retires waiting deadline_id.
+        rc_exp = oc_seat.stop_session(
+            "ses-w-rc",
+            store=store,
+            room=Room.over(store),
+            env=_env_oc("ses-primary"),
+        )
+        assert rc_exp["status"] == "already_stopped" and rc_exp["changed"] is False
+        assert Room(store).message(dl_rc)["data"]["state"] == "returned"
+        assert Room(store).message(dl_rc)["data"]["returned_why"] == "retired"
+
+        # 3. Crash (cause='gone') on native session leaves deadline_id waiting and preserves report-coverage recurrence.
+        with store.write("state") as tx:
+            state_sessions.mark_stopped(tx, session="agy-w-crash", cause="gone", actor="job:oc-lifecycle", now=1125.0)
+        assert Room(store).message(dl_crash)["data"]["state"] == "waiting"
+        _deliver_oc(store, dl_crash, now=2005.0)
+        state_sessions.stop(
+            store, caller="ses-primary", covers=dl_crash, kind="waiting", env=_env_oc("ses-primary"), now=2010.0
+        )
+        assert Room(store).deadline("agy-w-crash")["data"]["deadline_n"] == 2
     finally:
         store.close()

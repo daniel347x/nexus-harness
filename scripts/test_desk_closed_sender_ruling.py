@@ -1195,3 +1195,104 @@ def test_desk_store_deletes_active_answer_in_tx_and_uses_room_active_answer_for(
         assert room.active_answer_for(ask_chain_desk)["data"]["id"] == b2
     finally:
         store.close()
+
+
+def test_p23_desk_answer_and_cq2_revision_route_to_seated_asker_seat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P23 ([ap:40QKKD] rev 8 §11): Desk initial answer and CQ-2 revision route via resolve_answer_target while keeping ask_sender_deleted."""
+    store, room, desk, _cfg = _open_world(tmp_path)
+    try:
+        _patch_opencode_sessions(monkeypatch, "ses_p23_desk_run")
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions
+                   (id, engine, role, program, program_kind, seat, seat_number, holds_seat,
+                    close_on_done, covered_seq, started_at, live_state, last_activity_at)
+                   VALUES ('ses_c1_displaced', 'opencode', 'conductor', '[ap:PRGOPN]', 'program',
+                           'program:[ap:PRGOPN]', 1, 0, 0, 0, 100.0, 'stopped', 100.0)"""
+            )
+            tx.execute("UPDATE sessions SET seat_number = 2 WHERE id = 'ses_prog_open'")
+
+        ask_displaced = _insert_passed_message(
+            store,
+            key="ask:p23:displaced",
+            kind="ask",
+            sender="ses_c1_displaced",
+            to="role:desk",
+            passed_to="ses_desk",
+            passed_seq=10,
+        )
+        ask_purged = _insert_passed_message(
+            store,
+            key="ask:p23:purged",
+            kind="ask",
+            sender="ses_asker_closed",
+            to="role:desk",
+            passed_to="ses_desk",
+            passed_seq=11,
+        )
+        w_sid = _start_run(desk, "DK-20261221-002302", [ask_displaced, ask_purged], now=310.0)
+
+        # 1. Initial Desk answer routes to recorded seat 'program:[ap:PRGOPN]', never 'ses_c1_displaced'.
+        r1, m1, c1 = desk.commit_ruling(
+            "DK-20261221-002302",
+            ask_displaced,
+            _draft_payload(ruling="Initial seat-routed ruling", root_message_id=ask_displaced),
+            deliver="answer",
+            caller=w_sid,
+            env=_env(w_sid),
+            now=315.0,
+        )
+        assert c1 is True and m1 is not None
+        assert m1["kind"] == "answer"
+        assert m1["to"] == "program:[ap:PRGOPN]"
+        assert room.active_answer_for(ask_displaced)["data"]["id"] == m1["id"]
+
+        # 2. Purged seated asker still refuses ask_sender_deleted upfront (before finishing run 1).
+        with pytest.raises(StateRefused) as exc_purged:
+            desk.commit_ruling(
+                "DK-20261221-002302",
+                ask_purged,
+                _draft_payload(ruling="Should refuse", program="[ap:PRGCLS]", root_message_id=ask_purged),
+                deliver="answer",
+                caller=w_sid,
+                env=_env(w_sid),
+                now=316.0,
+            )
+        assert exc_purged.value.code == "ask_sender_deleted"
+
+        # 3. CQ-2 answer revision (via finish_run -> relay_from_primary -> run 2) also routes to recorded seat 'program:[ap:PRGOPN]', superseding m1.
+        desk.finish_run("DK-20261221-002302", escalate=[ask_purged], caller=w_sid, env=_env(w_sid), now=317.0)
+        rel_rev = desk.relay_from_primary(
+            [ask_displaced],
+            key="p23-desk-rev-relay",
+            revises=r1["id"],
+            caller="ses_primary",
+            env=_env("ses_primary"),
+            now=317.5,
+        )
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to='ses_desk', passed_seq=12, passed_at=317.8 WHERE id=?",
+                (rel_rev["relay_message_id"],),
+            )
+        w_sid2 = _start_run(desk, "DK-20261221-002302B", [rel_rev["relay_message_id"]], now=318.0)
+        r2, m2, c2 = desk.commit_ruling(
+            "DK-20261221-002302B",
+            ask_displaced,
+            _draft_payload(ruling="Revised seat-routed ruling", root_message_id=ask_displaced),
+            deliver="answer",
+            revises=r1["id"],
+            caller=w_sid2,
+            env=_env(w_sid2),
+            now=320.0,
+        )
+        assert c2 is True and m2 is not None
+        assert m2["kind"] == "steer"
+        assert m2["to"] == "program:[ap:PRGOPN]"
+        assert m2["supersedes"] == m1["id"]
+        assert room.active_answer_for(ask_displaced)["data"]["id"] == m2["id"]
+    finally:
+        store.close()

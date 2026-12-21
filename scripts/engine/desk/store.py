@@ -1178,7 +1178,7 @@ class Desk:
     #   id=engine-desk@Desk.commit_ruling,
     #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=Commits ruling and declared delivery atomically with exact retry and Room-owned answer chains. Running and stopped askers accept answers; purged askers refuse ask_sender_deleted. Recorded delivery without an active answer admits purged or non-session senders without a fake answer. Preserve X18 custody, CQ-2 revisions, recipient disposition, ruling children and the sequence witness.,
+    #   comment=Commits ruling and declared delivery atomically with exact retry and Room-owned answer chains. Running and stopped askers accept answers; purged askers refuse ask_sender_deleted. Recorded delivery without an active answer admits purged or non-session senders without a fake answer. Initial answers and CQ-2 revisions route through state_messages.resolve_answer_target while keeping ask_sender_deleted on purged senders. Preserve X18 custody, CQ-2 revisions, recipient disposition, ruling children and the sequence witness.,
     # ]
     def commit_ruling(
         self,
@@ -1490,7 +1490,7 @@ class Desk:
                         tx,
                         kind="steer",
                         key=f"desk:ruling:{rid}",
-                        to=root["sender"],
+                        to=state_messages.resolve_answer_target(tx, root["sender"]),
                         delivery="steer",
                         reply_to=root_id,
                         supersedes=int(prior_ruling["answer_message_id"]),

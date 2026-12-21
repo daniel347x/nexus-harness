@@ -258,6 +258,18 @@ def ended_by_act(row: Mapping[str, Any]) -> bool:
 
 
 # @beacon[
+#   id=engine.state.sessions@displaced_from_seat,
+#   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Sole canonical displaced-holder reader: true iff sessions.seat and sessions.seat_number are recorded and holds_seat is 0 (excludes unseated sessions and pre-seating starts).,
+# ]
+def displaced_from_seat(row: Mapping[str, Any]) -> bool:
+    """Return True iff `row` previously held a seat (`seat` and `seat_number` set) and no longer holds it."""
+    seat = row["seat"]
+    return isinstance(seat, str) and bool(seat) and row["seat_number"] is not None and int(row["holds_seat"]) == 0
+
+
+# @beacon[
 #   id=engine.state.sessions@touch_activity,
 #   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
@@ -435,6 +447,8 @@ def _owed_messages(
     *,
     after_seq: int,
     limit: int | None = None,
+    exclude_to: str | None = None,
+    exclude_id: int | None = None,
 ) -> list[Any]:
     """Single-source indexed query for non-warm `passing` or uncovered `passed` rows owed by `session_id`."""
     if limit is not None and limit <= 0:
@@ -450,18 +464,25 @@ def _owed_messages(
         "WHERE passed_to = ? AND state = 'passed' "
         "  AND (sender IS NULL OR sender != 'job:oc-base-warm') "
         "  AND passed_seq > ? "
-        "ORDER BY passed_seq ASC"
     )
+    passed_params: list[Any] = [session_id, after_seq]
+    if exclude_to is not None:
+        sql_passed += '  AND "to" != ? '
+        passed_params.append(exclude_to)
+    if exclude_id is not None:
+        sql_passed += "  AND id != ? "
+        passed_params.append(exclude_id)
+    sql_passed += "ORDER BY passed_seq ASC"
     if limit is not None:
         passing_rows = tx.execute(f"{sql_passing} LIMIT ?", (session_id, limit)).fetchall()
         rem = limit - len(passing_rows)
         if rem <= 0:
             return list(passing_rows)
-        passed_rows = tx.execute(f"{sql_passed} LIMIT ?", (session_id, after_seq, rem)).fetchall()
+        passed_rows = tx.execute(f"{sql_passed} LIMIT ?", (*passed_params, rem)).fetchall()
         return [*passing_rows, *passed_rows]
     return [
         *tx.execute(sql_passing, (session_id,)).fetchall(),
-        *tx.execute(sql_passed, (session_id, after_seq)).fetchall(),
+        *tx.execute(sql_passed, tuple(passed_params)).fetchall(),
     ]
 
 
@@ -469,14 +490,31 @@ def _owed_messages(
 #   id=engine.state.sessions@owes_work,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-source two-probe bounded owes_work predicate shared with Room.session_owes_work and Neon sessions.stop via _owed_messages(limit=1): probes the passing UNIQUE index and idx_messages_owes_work partial index excluding job:oc-base-warm while keeping null-sender carries.,
+#   comment=Single-source two-probe bounded owes_work predicate shared with Room.session_owes_work and Neon sessions.stop via _owed_messages(limit=1): probes the passing UNIQUE index and idx_messages_owes_work partial index excluding job:oc-base-warm while keeping null-sender carries. Excludes carried-away seat mail ("to" = seat) and relinquished seat_input on displaced_from_seat rows over idx_messages_owes_work.,
 # ]
 def owes_work(tx: Any, session_id: str) -> bool:
     """Return True iff `session_id` has a non-warm `passing` or uncovered `passed` message."""
-    sess = tx.execute("SELECT covered_seq FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    sess = tx.execute(
+        "SELECT covered_seq, seat, seat_number, holds_seat, seat_input FROM sessions WHERE id = ?",
+        (session_id,),
+    ).fetchone()
     if sess is None:
         raise StateRefused("no_session_row", f"session {session_id!r} has no row")
-    return bool(_owed_messages(tx, session_id, after_seq=int(sess["covered_seq"]), limit=1))
+    exclude_to: str | None = None
+    exclude_id: int | None = None
+    if displaced_from_seat(sess):
+        exclude_to = str(sess["seat"])
+        exclude_id = int(sess["seat_input"]) if sess["seat_input"] is not None else None
+    return bool(
+        _owed_messages(
+            tx,
+            session_id,
+            after_seq=int(sess["covered_seq"]),
+            limit=1,
+            exclude_to=exclude_to,
+            exclude_id=exclude_id,
+        )
+    )
 
 
 def _expand_exclusions(
@@ -1428,9 +1466,12 @@ def _mark_stopped_attested(
         return {"session": session, "changed": False, "status": "already_stopped"}
     if require_started_by_job is not None and row["started_by_job"] != require_started_by_job:
         raise StateRefused("no_authority", f"{actor} did not start session {session!r}")
-    if row["live_state"] == "stopped" and (cause == "gone" or ended_by_act(row)):
-        return {"session": session, "changed": False, "status": "already_stopped"}
     ts = time.time() if now is None else float(now)
+    if row["live_state"] == "stopped" and (cause == "gone" or ended_by_act(row)):
+        if cause == "act" and ended_by_act(row):
+            for _piece, hook in loaded_exts.hooks_for("X22"):
+                hook(tx, session=session, parker=actor, now=ts)
+        return {"session": session, "changed": False, "status": "already_stopped"}
     if cause == "act":
         tx.execute(
             "UPDATE sessions SET live_state = 'stopped', stop_act_generation = "
@@ -2062,7 +2103,22 @@ def stop(
                 is not None
             )
             if not has_not_known:
-                owed = _owed_messages(tx, caller, after_seq=int(msg["passed_seq"]))
+                exclude_to: str | None = None
+                exclude_id: int | None = None
+                if displaced_from_seat(caller_row):
+                    exclude_to = str(caller_row["seat"])
+                    exclude_id = (
+                        int(caller_row["seat_input"])
+                        if caller_row["seat_input"] is not None
+                        else None
+                    )
+                owed = _owed_messages(
+                    tx,
+                    caller,
+                    after_seq=int(msg["passed_seq"]),
+                    exclude_to=exclude_to,
+                    exclude_id=exclude_id,
+                )
                 addresses = [caller]
                 if caller_row["holds_seat"] == 1 and isinstance(caller_seat, str) and caller_seat:
                     addresses.append(caller_seat)
@@ -2206,7 +2262,7 @@ def stop(
 #   id=engine.state.sessions@mark_stopped,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Idempotent stop fact writer preserves today's I-3 check_caller admission without a primary-only restriction. Privileged seat authority applies only when expect_seat is supplied. Preserve attested App and job acts and X22 retirement; Room.purge owns deletion and coverage facts. Gone reconciliation records no stop cause.,
+#   comment=Idempotent stop fact writer preserves today's I-3 check_caller admission without a primary-only restriction. Privileged seat authority applies only when expect_seat is supplied. Preserve attested App and job acts and X22 retirement; Room.purge owns deletion and coverage facts. Gone reconciliation records no stop cause. An already-act-stopped explicit close still runs X22 so waiting deadlines left by job:oc-lifecycle idle eviction retire idempotently.,
 # ]
 def mark_stopped(
     tx: Any,

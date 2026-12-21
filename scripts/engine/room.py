@@ -2813,7 +2813,7 @@ class Room:
     #   id=engine-room@Room.wake_candidates,
     #   slice_labels=opc-room-api,opc-session-lifecycle,opc-mail,
     #   kind=ast,
-    #   comment=Mail- and owed-work-bounded Claude/Neon wake population. Exclude warm and away controls, purged sessions and stood-down seat mail, but keep direct mail; return stopped rows or I-9 gone processes without scanning session history.,
+    #   comment=Mail- and owed-work-bounded Claude/Neon wake population. Exclude warm and away controls, purged sessions and stood-down seat mail, but keep direct mail; return stopped rows or I-9 gone processes without scanning session history. Excludes carried-away seat mail and relinquished seat_input on displaced_from_seat rows over idx_messages_owes_work.,
     # ]
     @_query
     def wake_candidates(self, engines: Sequence[str] = ("claude", "antigravity"), *, tx: Any = None) -> dict[str, Any]:
@@ -2841,7 +2841,10 @@ class Room:
                 "SELECT DISTINCT s.* FROM messages AS m INDEXED BY idx_messages_owes_work "
                 "JOIN sessions AS s ON s.id = m.passed_to "
                 "WHERE m.state = 'passed' AND (m.sender IS NULL OR m.sender != 'job:oc-base-warm') "
-                "AND m.passed_seq > s.covered_seq", tx=reader,
+                "AND m.passed_seq > s.covered_seq "
+                "AND NOT (s.seat IS NOT NULL AND s.seat_number IS NOT NULL AND s.holds_seat = 0 "
+                'AND (m."to" = s.seat OR (s.seat_input IS NOT NULL AND m.id = s.seat_input)))',
+                tx=reader,
             ):
                 candidates[row["id"]] = row
             items = []

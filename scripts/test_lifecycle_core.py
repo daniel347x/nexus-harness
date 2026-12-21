@@ -234,80 +234,197 @@ def test_p11a_standing_stand_down_preserves_tenure_and_holds_only_seat_mail():
         assert room.stood_down(room.session("cc-inbox-next", live=False)["data"]) is False
 
 
-def test_p12a_act_stop_and_seal_retire_only_f5_owned_pointers():
+def test_p12a_act_stop_and_seal_retire_only_f5_owned_pointers(tmp_path, monkeypatch):
     with _store() as store:
         with store.write("state") as tx:
             _primary(tx)
             tx.execute("INSERT INTO programs(id, kind, lifecycle) VALUES ('[ap:LP001]', 'full', 'open')")
-            for sid, role in (("cc-base", "base"), ("cc-worker", "worker"), ("cc-crashed", "base"), ("cc-live", "base")):
+            for sid, role in (
+                ("cc-base", "base"),
+                ("cc-worker-explicit", "worker"),
+                ("cc-worker-rule-c", "worker"),
+                ("cc-crashed", "base"),
+                ("cc-live", "base"),
+            ):
                 _seed(tx, sid, role=role, program="[ap:LP001]")
             base = _message(tx, "base-gone:cc-base:1", "role:inbox", kind="ring", wake="gone:cc-base")
-            deadline = _message(tx, "deadline:cc-worker:1", "role:inbox", kind="ring", wake="at:9999")
+            deadline_explicit = _message(tx, "deadline:cc-worker-explicit:1", "role:inbox", kind="ring", wake="at:9999")
+            deadline_rule_c = _message(tx, "deadline:cc-worker-rule-c:1", "role:inbox", kind="ring", wake="at:9999")
             crashed = _message(tx, "base-gone:cc-crashed:1", "role:inbox", kind="ring", wake="gone:cc-crashed")
             live = _message(tx, "base-gone:cc-live:1", "role:inbox", kind="ring", wake="gone:cc-live")
-            _message(tx, "proof:worker-owed", "cc-worker", state="passed", passed_to="cc-worker",
-                     passed_seq=1, passed_at=20.0, generation=1)
+            _message(tx, "proof:worker-explicit-owed", "cc-worker-explicit", state="passed",
+                     passed_to="cc-worker-explicit", passed_seq=1, passed_at=20.0, generation=1)
+            _message(tx, "proof:worker-rule-c-owed", "cc-worker-rule-c", state="passed",
+                     passed_to="cc-worker-rule-c", passed_seq=1, passed_at=20.0, generation=1)
         with store.write("supervision") as tx:
-            for sid, head, pointer in (("cc-base", base, "base_gone_id"),
-                                       ("cc-worker", deadline, "deadline_id"),
-                                       ("cc-crashed", crashed, "base_gone_id"),
-                                       ("cc-live", live, "base_gone_id")):
+            for sid, head, pointer in (
+                ("cc-base", base, "base_gone_id"),
+                ("cc-worker-explicit", deadline_explicit, "deadline_id"),
+                ("cc-worker-rule-c", deadline_rule_c, "deadline_id"),
+                ("cc-crashed", crashed, "base_gone_id"),
+                ("cc-live", live, "base_gone_id"),
+            ):
                 tx.execute(
                     f"INSERT INTO session_supervision(session, deadline_n, {pointer}) VALUES (?, ?, ?)",
                     (sid, 1 if pointer == "deadline_id" else 0, head),
                 )
         with store.write(park_write_modules()) as tx:
             sessions.mark_stopped(tx, session="cc-base", cause="act", by="ses-primary", env={}, now=30.0)
-            sessions.mark_stopped(tx, session="cc-worker", cause="act", by="ses-primary", env={}, now=30.0)
+            sessions.mark_stopped(tx, session="cc-worker-explicit", cause="act", by="ses-primary", env={}, now=30.0)
+        _setup_cgroup(tmp_path, monkeypatch, "oc-lifecycle")
+        with store.write(park_write_modules()) as tx:
+            sessions.mark_stopped(tx, session="cc-worker-rule-c", cause="act", actor="job:oc-lifecycle", env={}, now=30.0)
         with store.write("state") as tx:
             sessions.mark_stopped(tx, session="cc-crashed", cause="gone", actor="job:oc-lifecycle", now=30.0)
         states = {row["id"]: (row["state"], row["returned_why"]) for row in store.read("SELECT * FROM messages")}
         assert states[base] == ("returned", "retired")
-        assert states[deadline] == ("waiting", None)
+        assert states[deadline_explicit] == ("returned", "retired")
+        assert states[deadline_rule_c] == ("waiting", None)
         assert states[crashed] == ("waiting", None)
         with store.write(seal_write_modules()) as tx:
             programs.seal(tx, id="[ap:LP001]", caller="ses-primary", env={}, now=40.0)
         states = {row["id"]: (row["state"], row["returned_why"]) for row in store.read("SELECT * FROM messages")}
         assert states[base] == ("returned", "retired")
-        assert states[deadline] == ("returned", "sealed")
+        assert states[deadline_explicit] == ("returned", "retired")
+        assert states[deadline_rule_c] == ("returned", "sealed")
         assert states[crashed] == ("returned", "sealed")
         assert states[live] == ("returned", "sealed")
         assert Room.over(store).session("cc-live", live=False)["data"]["live_state"] == "stopped"
 
 
-def test_p12a_act_stop_retires_deadline_when_no_work_owed_and_keeps_it_when_owed():
-    """Rev 5 §5.5 (M-27085): X22 retires deadline_id on act-stop iff owes_work is false; owed work keeps it."""
+def test_p12a_act_stop_retires_deadline_when_no_work_owed_and_keeps_it_when_owed(tmp_path, monkeypatch):
+    """Rev 8 §11 (P24): explicit close retires deadline_id even when owed; job:oc-lifecycle Rule C keeps it iff owed."""
     with _store() as store:
         with store.write("state") as tx:
             _primary(tx)
-            _seed(tx, "cc-unowed", role="worker")
-            _seed(tx, "cc-owed", role="worker")
+            _seed(tx, "cc-unowed-explicit", role="worker")
+            _seed(tx, "cc-unowed-rule-c", role="worker")
+            _seed(tx, "cc-owed-explicit", role="worker")
+            _seed(tx, "cc-owed-rule-c", role="worker")
             _seed(tx, "cc-gone-unowed", role="worker")
-            dl_unowed = _message(tx, "deadline:cc-unowed:1", "role:inbox", kind="ring", wake="at:9999")
-            dl_owed = _message(tx, "deadline:cc-owed:1", "role:inbox", kind="ring", wake="at:9999")
+            dl_unowed_exp = _message(tx, "deadline:cc-unowed-explicit:1", "role:inbox", kind="ring", wake="at:9999")
+            dl_unowed_rc = _message(tx, "deadline:cc-unowed-rule-c:1", "role:inbox", kind="ring", wake="at:9999")
+            dl_owed_exp = _message(tx, "deadline:cc-owed-explicit:1", "role:inbox", kind="ring", wake="at:9999")
+            dl_owed_rc = _message(tx, "deadline:cc-owed-rule-c:1", "role:inbox", kind="ring", wake="at:9999")
             dl_gone = _message(tx, "deadline:cc-gone-unowed:1", "role:inbox", kind="ring", wake="at:9999")
-            _message(
-                tx,
-                "proof:owed-input",
-                "cc-owed",
-                state="passed",
-                passed_to="cc-owed",
-                passed_seq=1,
-                passed_at=20.0,
-                generation=1,
-            )
+            for sid in ("cc-owed-explicit", "cc-owed-rule-c"):
+                _message(
+                    tx,
+                    f"proof:owed-input:{sid}",
+                    sid,
+                    state="passed",
+                    passed_to=sid,
+                    passed_seq=1,
+                    passed_at=20.0,
+                    generation=1,
+                )
         with store.write("supervision") as tx:
-            for sid, head in (("cc-unowed", dl_unowed), ("cc-owed", dl_owed), ("cc-gone-unowed", dl_gone)):
+            for sid, head in (
+                ("cc-unowed-explicit", dl_unowed_exp),
+                ("cc-unowed-rule-c", dl_unowed_rc),
+                ("cc-owed-explicit", dl_owed_exp),
+                ("cc-owed-rule-c", dl_owed_rc),
+                ("cc-gone-unowed", dl_gone),
+            ):
                 tx.execute(
                     "INSERT INTO session_supervision(session, deadline_n, deadline_id) VALUES (?, 1, ?)",
                     (sid, head),
                 )
         with store.write(park_write_modules()) as tx:
-            sessions.mark_stopped(tx, session="cc-unowed", cause="act", by="ses-primary", env={}, now=30.0)
-            sessions.mark_stopped(tx, session="cc-owed", cause="act", by="ses-primary", env={}, now=30.0)
+            sessions.mark_stopped(tx, session="cc-unowed-explicit", cause="act", by="ses-primary", env={}, now=30.0)
+            sessions.mark_stopped(tx, session="cc-owed-explicit", cause="act", by="ses-primary", env={}, now=30.0)
+        _setup_cgroup(tmp_path, monkeypatch, "oc-lifecycle")
+        with store.write(park_write_modules()) as tx:
+            sessions.mark_stopped(tx, session="cc-unowed-rule-c", cause="act", actor="job:oc-lifecycle", env={}, now=30.0)
+            sessions.mark_stopped(tx, session="cc-owed-rule-c", cause="act", actor="job:oc-lifecycle", env={}, now=30.0)
         with store.write("state") as tx:
             sessions.mark_stopped(tx, session="cc-gone-unowed", cause="gone", actor="job:oc-lifecycle", now=30.0)
         states = {row["id"]: (row["state"], row["returned_why"]) for row in store.read("SELECT * FROM messages")}
-        assert states[dl_unowed] == ("returned", "retired")
-        assert states[dl_owed] == ("waiting", None)
+        assert states[dl_unowed_exp] == ("returned", "retired")
+        assert states[dl_unowed_rc] == ("returned", "retired")
+        assert states[dl_owed_exp] == ("returned", "retired")
+        assert states[dl_owed_rc] == ("waiting", None)
         assert states[dl_gone] == ("waiting", None)
+
+
+def test_p24_explicit_close_retires_deadline_while_rule_c_keeps_single_shot_and_crash_intact(tmp_path, monkeypatch):
+    """P24 ([ap:40QKKD] rev 8 §11): explicit close retires deadline_id even when owes_work is true (including after Rule C)."""
+    with _store() as store:
+        with store.write("state") as tx:
+            _primary(tx)
+            for sid in ("w-explicit", "w-explicit-app", "w-rule-c", "w-crashed"):
+                _seed(tx, sid, role="worker")
+                _message(
+                    tx,
+                    f"p24:work:{sid}",
+                    sid,
+                    state="passed",
+                    passed_to=sid,
+                    passed_seq=1,
+                    passed_at=20.0,
+                    generation=1,
+                )
+            d_exp = _message(tx, "deadline:w-explicit:1", "role:inbox", kind="ring", wake="at:9999")
+            d_app = _message(tx, "deadline:w-explicit-app:1", "role:inbox", kind="ring", wake="at:9999")
+            d_rc = _message(tx, "deadline:w-rule-c:1", "role:inbox", kind="ring", wake="at:9999")
+            d_crash = _message(tx, "deadline:w-crashed:1", "role:inbox", kind="ring", wake="at:9999")
+        with store.write("supervision") as tx:
+            for sid, head in (
+                ("w-explicit", d_exp),
+                ("w-explicit-app", d_app),
+                ("w-rule-c", d_rc),
+                ("w-crashed", d_crash),
+            ):
+                tx.execute(
+                    "INSERT INTO session_supervision(session, deadline_n, deadline_id) VALUES (?, 1, ?)",
+                    (sid, head),
+                )
+
+        # 1. Explicit close by primary retires deadline_id immediately despite owes_work == True; repeat close changes 0 rows.
+        with store.write(park_write_modules()) as tx:
+            assert sessions.owes_work(tx, "w-explicit") is True
+            res1 = sessions.mark_stopped(tx, session="w-explicit", cause="act", by="ses-primary", env={}, now=30.0)
+            assert res1 == {"session": "w-explicit", "changed": True, "status": "stopped"}
+            changes_before = tx.execute("SELECT total_changes()").fetchone()[0]
+            res2 = sessions.mark_stopped(tx, session="w-explicit", cause="act", by="ses-primary", env={}, now=31.0)
+            assert res2 == {"session": "w-explicit", "changed": False, "status": "already_stopped"}
+            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_before
+
+        # 2. Explicit close via attested App Close also retires deadline_id immediately despite owes_work == True.
+        _setup_cgroup(tmp_path, monkeypatch, "oc-manager-app")
+        with store.write(park_write_modules()) as tx:
+            res_app = sessions.mark_stopped(
+                tx, session="w-explicit-app", cause="act", actor="app:oc-manager-app", door="app:close", env={}, now=30.0
+            )
+            assert res_app == {"session": "w-explicit-app", "changed": True, "status": "stopped"}
+
+        # 3. Rule C idle stop via attested job:oc-lifecycle keeps single-shot deadline_id waiting while owes_work == True.
+        _setup_cgroup(tmp_path, monkeypatch, "oc-lifecycle")
+        with store.write(park_write_modules()) as tx:
+            assert sessions.owes_work(tx, "w-rule-c") is True
+            res_rc = sessions.mark_stopped(tx, session="w-rule-c", cause="act", actor="job:oc-lifecycle", env={}, now=35.0)
+            assert res_rc == {"session": "w-rule-c", "changed": True, "status": "stopped"}
+
+        # 4. Crash reconciliation (cause='gone') keeps deadline_id waiting.
+        with store.write("state") as tx:
+            sessions.mark_stopped(tx, session="w-crashed", cause="gone", actor="job:oc-lifecycle", now=35.0)
+
+        states = {row["id"]: (row["state"], row["returned_why"]) for row in store.read("SELECT * FROM messages")}
+        assert states[d_exp] == ("returned", "retired")
+        assert states[d_app] == ("returned", "retired")
+        assert states[d_rc] == ("waiting", None)
+        assert states[d_crash] == ("waiting", None)
+
+        # 5. Later explicit close on already-Rule-C-stopped w-rule-c returns already_stopped AND retires waiting deadline_id,
+        #    and a subsequent repeat explicit close changes 0 rows.
+        with store.write(park_write_modules()) as tx:
+            res_after = sessions.mark_stopped(tx, session="w-rule-c", cause="act", by="ses-primary", env={}, now=40.0)
+            assert res_after == {"session": "w-rule-c", "changed": False, "status": "already_stopped"}
+            changes_after = tx.execute("SELECT total_changes()").fetchone()[0]
+            res_repeat = sessions.mark_stopped(tx, session="w-rule-c", cause="act", by="ses-primary", env={}, now=41.0)
+            assert res_repeat == {"session": "w-rule-c", "changed": False, "status": "already_stopped"}
+            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_after
+
+        states2 = {row["id"]: (row["state"], row["returned_why"]) for row in store.read("SELECT * FROM messages")}
+        assert states2[d_rc] == ("returned", "retired")
+        assert states2[d_crash] == ("waiting", None)

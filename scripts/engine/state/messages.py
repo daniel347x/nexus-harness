@@ -370,7 +370,7 @@ def emergency_key(sender: str, caller_key: str) -> str:
 #   id=engine.state.messages@send_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core sending seam: attests the session, listed unit act or system sender, preserves delivery, X18 and provenance, and mints declared steer/ask/notice emergencies through emergency_key after attestation with wake now. No producer is implicitly promoted to an emergency.,
+#   comment=Core sending seam: attests the session, listed unit act or system sender, preserves delivery, X18 and provenance, and mints declared steer/ask/notice emergencies through emergency_key after attestation with wake now. No producer is implicitly promoted to an emergency. kind='answer' routes through resolve_answer_target to the asker's recorded seat when seated, else exact sender.,
 # ]
 def send_message(
     tx: Any,
@@ -483,7 +483,7 @@ def send_message(
         eff_supersedes: int | None = None
         eff_body = body
 
-        eff_to = root["sender"]
+        eff_to = resolve_answer_target(tx, root["sender"])
         eff_reply_to: int | None = root["id"]
     else:
         if not isinstance(key, str) or not key.strip():
@@ -568,6 +568,20 @@ _PRIMARY_ESCALATED_ROLES: frozenset[str] = frozenset({
     "manager_fork",
     "manager",
 })
+
+
+# @beacon[
+#   id=engine.state.messages@resolve_answer_target,
+#   slice_labels=opc-mail,opc-addressing,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Sole canonical answer recipient resolver shared by send_message(kind='answer') and Desk CQ-2 revisions: routes to recorded sessions.seat when seated (preserving sealed-program returns without reading Room.purge), else exact sender.,
+# ]
+def resolve_answer_target(tx: Any, sender: str) -> str:
+    """Resolve an answer destination: recorded `sessions.seat` when seated, else `sender` verbatim."""
+    row = tx.execute("SELECT seat FROM sessions WHERE id = ?", (sender,)).fetchone()
+    if row is not None and isinstance(row["seat"], str) and row["seat"]:
+        return str(row["seat"])
+    return sender
 
 
 def resolve_sender_notice_target(
