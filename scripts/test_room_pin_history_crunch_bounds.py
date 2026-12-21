@@ -210,7 +210,8 @@ BOOM_ROWS = 41
 
 
 @pytest.mark.parametrize("enabled_boom", [True, False])
-def test_has_boom_overlay_selects_boom_overlay_scope_only(tmp_path, monkeypatch, enabled_boom):
+@pytest.mark.parametrize("question", ["presence", "resolved"])
+def test_has_boom_overlay_selects_boom_overlay_scope_only(tmp_path, monkeypatch, enabled_boom, question):
     """A26: the enabled Boom-overlay question reads only overlay_scope='boom' resolved=False."""
     with _open_store(tmp_path, alloc=True) as store:
         with store.write("state") as tx:
@@ -244,6 +245,8 @@ def test_has_boom_overlay_selects_boom_overlay_scope_only(tmp_path, monkeypatch,
                     (f"boom-{number:02d}", f"boom-ladder-{number:02d}", enabled),
                 )
         room = Room.over(store, clock=lambda: NOW)
+        from test_room_allocator_selection_bounds import RoomProbe
+        probe = RoomProbe(monkeypatch)
         seen = []
         original = room.allocator_ladders
 
@@ -256,14 +259,25 @@ def test_has_boom_overlay_selects_boom_overlay_scope_only(tmp_path, monkeypatch,
             return answer
 
         monkeypatch.setattr(room, "allocator_ladders", record)
-        assert claude_crunch._has_boom_overlay(room=room) is enabled_boom
+        if question == "presence":
+            assert claude_crunch._has_boom_overlay(room=room) is enabled_boom
+        else:
+            result = claude_crunch._boom_ladders(room=room)
+            assert (result is not None) is enabled_boom
+            if result is not None:
+                assert len(result) == 1201
         assert "sqlite_autoindex_alloc_ladders_1" in _plan_details(
             store, "SELECT * FROM alloc_ladders ORDER BY ladder_id",
         )
         assert "sqlite_autoindex_alloc_ladder_rungs_1" in _plan_details(
             store, "SELECT * FROM alloc_ladder_rungs ORDER BY ladder_id, tier, ordinal",
         )
-        assert len(seen) == 1
+        assert len(seen) == (2 if question == "resolved" and enabled_boom else 1)
         kwargs, scopes = seen[0]
         assert kwargs == {"overlay_scope": "boom", "resolved": False}
         assert scopes == [("crunch_overlay", "boom")] * BOOM_ROWS
+        wanted = {f"boom-{number:02d}" for number in range(BOOM_ROWS)}
+        if question == "resolved" and enabled_boom:
+            wanted.update(f"global-{number:04d}" for number in range(1200))
+        assert set(probe.projected_ids("ladder")) <= wanted
+        assert any("alloc_ladders" in plan for plan in probe.plans)
