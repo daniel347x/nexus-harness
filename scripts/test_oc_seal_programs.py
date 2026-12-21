@@ -867,6 +867,47 @@ def test_dry_run_reads_only_room_and_writes_nothing(tmp_path: Path) -> None:
         store.close()
 
 
+def test_seal_preview_projects_only_requested_program_stopped_members(tmp_path: Path, monkeypatch) -> None:
+    """A01: preserve the pending leg 1 proof with thousands of unrelated stopped members."""
+    with _open_store(tmp_path) as store:
+        _seed_program(store)
+        members = {}
+        with store.write("state") as tx:
+            for number in range(5000):
+                tx.execute(
+                    "INSERT INTO sessions(id, engine, role, program_kind, live_state, last_activity_at, "
+                    "started_at, holds_seat, covered_seq, close_on_done) "
+                    "VALUES (?, 'opencode', 'worker', 'freestanding', 'stopped', ?, 100.0, 0, 0, 0)",
+                    (f"unrelated-{number:05}", float(number)),
+                )
+            for number in range(203):
+                sid, stamp = f"member-{number:03}", None if number == 0 else float(number % 7)
+                members[sid] = stamp
+                tx.execute(
+                    "INSERT INTO sessions(id, engine, role, program, program_kind, live_state, last_activity_at, "
+                    "started_at, holds_seat, covered_seq, close_on_done) "
+                    "VALUES (?, 'opencode', 'worker', ?, 'program', 'stopped', ?, 100.0, 0, 0, 0)",
+                    (sid, PROG, stamp),
+                )
+        room = Room.over(store)
+        projected = []
+        original = room._project_session_view
+
+        def project(row, **kwargs):
+            projected.append(row["id"])
+            return original(row, **kwargs)
+
+        monkeypatch.setattr(room, "_project_session_view", project)
+        before = store.read("SELECT total_changes()")[0][0]
+        preview = asyncio.run(oc_seal.seal(program=PROG, dry_run=True, store=store, room=room))
+        assert len(projected) == 203
+        assert set(projected) == set(members)
+        expected = sorted(members, key=lambda sid: (members[sid] is not None, members[sid] or 0, sid))
+        assert [row["id"] for row in preview["stopped_sessions"]] == expected
+        assert preview["running_sessions"] == []
+        assert store.read("SELECT total_changes()")[0][0] == before
+
+
 # ----------------------------------------------------------------------------- named expected-reds owned by upstream units
 
 

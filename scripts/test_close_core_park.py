@@ -60,6 +60,55 @@ def test_running_and_stopped_reads_and_activity_keyset():
         }
 
 
+def test_stopped_role_and_program_filters_compose_before_keyset_projection():
+    """A01: exact equality filters retain unknown activity, ties, defaults, and keysets."""
+    with _store() as store:
+        with store.write("state") as tx:
+            for program in ("[ap:FILT01]", "[ap:FILT02]"):
+                tx.execute("INSERT INTO programs(id, kind, lifecycle) VALUES (?, 'full', 'open')", (program,))
+            for number in range(5000):
+                _seed(tx, f"unrelated-{number:05}", role="worker", program="[ap:FILT02]",
+                      engine="opencode", live_state="stopped", last_activity_at=0.0)
+            for sid, role, program, engine, stamp, live_state in (
+                ("cc-null", "manager", "[ap:FILT01]", "claude", None, "stopped"),
+                ("cc-first", "manager", "[ap:FILT01]", "claude", 10.0, "stopped"),
+                ("cc-last", "manager", "[ap:FILT01]", "claude", 10.0, "stopped"),
+                ("cc-worker", "worker", "[ap:FILT01]", "claude", 0.0, "stopped"),
+                ("cc-other", "manager", "[ap:FILT02]", "claude", 0.0, "stopped"),
+                ("ses_other", "manager", "[ap:FILT01]", "opencode", 0.0, "stopped"),
+                ("cc-running", "manager", "[ap:FILT01]", "claude", 0.0, "running"),
+            ):
+                _seed(tx, sid, role=role, program=program, engine=engine,
+                      live_state=live_state, last_activity_at=stamp)
+        room = Room.over(store)
+        ids, cursor = [], None
+        while True:
+            page = room.stopped_sessions(
+                role="manager", program="[ap:FILT01]", engine="claude",
+                limit=1, cursor=cursor, live=False,
+            )
+            assert page["ok"], page
+            ids.extend(row["id"] for row in page["items"])
+            if not page["has_more"]:
+                break
+            assert page["next_cursor"] and page["next_cursor"] != cursor
+            cursor = page["next_cursor"]
+        assert ids == ["cc-null", "cc-first", "cc-last"]
+        aged = room.stopped_sessions(
+            role="manager", program="[ap:FILT01]", engine="claude",
+            inactive_before=10.0, live=False,
+        )
+        assert [row["id"] for row in aged["items"]] == ["cc-first", "cc-last"]
+        assert {row["id"] for row in room.stopped_sessions(role="manager", live=False)["items"]} == {
+            "cc-null", "cc-first", "cc-last", "cc-other", "ses_other",
+        }
+        assert {row["id"] for row in room.stopped_sessions(program="[ap:FILT01]", live=False)["items"]} == {
+            "cc-null", "cc-first", "cc-last", "cc-worker", "ses_other",
+        }
+        assert len(room.stopped_sessions(limit=500, live=False)["items"]) == 500
+        assert room.stopped_sessions(role="not-a-recorded-role", live=False)["items"] == []
+
+
 def test_touch_activity_is_monotonic_and_stopped_opencode_resumes():
     with _store() as store:
         with store.write("state") as tx:
