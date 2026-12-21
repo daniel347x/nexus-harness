@@ -1640,10 +1640,10 @@ class _RoomViewInventory:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Room-only selector view using Window.status_ok, live exact/prefix session projections and shared phase predicates; preserve ambiguous_prefix errors, actual seat/model/effort and native message rendering.,
+#   comment=Room-owned selector view using Window.status_ok, exact/prefix session projections and shared phase predicates. Its History-map-only read performs no Room program inventory; preserve ambiguous-prefix errors, recorded seat/model/effort and native message rendering.,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="", *, room: Any = None) -> int:
-    """Project selected programs/sessions strictly from Room (zero host stores, zero prefix routing)."""
+    """Project selected Room programs/sessions and the labelled History map without an unused program inventory join."""
     from engine.room import Room
     from oc_running import brief, live_children, program_handle, render_lean_entry, short_ids
     from oc_view_now import (
