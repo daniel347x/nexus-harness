@@ -21,13 +21,13 @@ flowchart TB
 
     subgraph SUP["Supervision & Outage Reporting (oc_engine.py + engine/supervision/)"]
         STOP["ExecStopPost=/bin/bash .../oc.sh engine stopped<br/>SERVICE_RESULT/EXIT_CODE/EXIT_STATUS -> UnitNotices.stopped() / completed_run()<br/>(clean exit-0 all-clear strictly for timer_job units)"]
-        ALERT["OnFailure=oc-engine-alert.service -> oc.sh engine alert<br/>reads MONITOR_* env only (zero systemctl show)<br/>job:oc-engine-alert -> UnitNotices.final_failure() (unit-final:)"]
+        ALERT["OnFailure=oc-engine-alert.service -> oc.sh engine alert<br/>reads MONITOR_* env only (zero systemctl show)<br/>job:oc-engine-alert -> Mail.send notice to role:primary (unit-final:)<br/>launches that notice's pass unit explicitly"]
         IW["oc-infra-watch.{service,timer} (*/5 · halt_class='run')<br/>oc.sh engine infra-watch (job:oc-infra-watch)<br/>observes declared units via owner manager (never self) -> UnitNotices.observe()"]
         F5["F5 CoreExtensions (engine/supervision/hooks.py + deadlines.py)<br/>X1,X2,X3,X5,X6,X13,X19,X20 -> session_supervision · recovered_generations<br/>Deadlines.issue() / issue_base_gone() / checkin() (config/seat_roles.toml [check_in_s])"]
     end
 
     subgraph JOBS["Unit 4 & Sister Scheduled Supervision Duties"]
-        DAILY["oc-engine-daily.{service,timer} (11:30 UTC) -> oc.sh engine daily<br/>act-5 seat via oc_seat_posture.choose_seat + Room.open_sessions"]
+        DAILY["oc-engine-daily.{service,timer} (11:30 UTC) -> oc.sh engine daily<br/>act-5 seat via choose_seat + dispatch_two_tx<br/>Room.active_sessions(live=False) supplies cutoff candidates"]
         CUT["oc-seat-cutoff.{service,timer} (5m) -> oc.sh engine seat-cutoff<br/>1h no-data-loss cutoff client over standing seats & cohort"]
          WIN["scripts/engine/windows_duties.py (config/windows_watch.toml · halt_class='run')<br/>oc-access-heal (Tailscale/Serve 1-shot heal) · oc-workflowy-tab (1-attempt tab)<br/>oc-windows-watch (WSL HTTP/mounts, Tailscale, NEXUS, Task Scheduler)"]
          WSL["engine/wsl_integration.py + windows/wsl_integration_probe.ps1<br/>Parallel Windows/WSL App GETs (20 s) · Windows 4096 control<br/>Fresh and witnessed keeper C:/E: byte reads · no repair"]
