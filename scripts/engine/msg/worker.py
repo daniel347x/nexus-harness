@@ -542,11 +542,10 @@ def format_delivery_disposition(
             f"⚠️ lifecycle_not_recorded: {label} stored (waiting), NOT delivered — {target} lifecycle is not recorded; "
             "declare lifecycle before delivery",
         )
-    if disposition == "target_closed":
+    if disposition == "target_deleted":
         return _pack(
-            "target_closed",
-            f"⚠️ target_closed: direct target {target} already has close requested; "
-            f"{label} is waiting and will be returned session_closed",
+            "target_deleted",
+            f"⚠️ target_deleted: target {target} is deleted; {label} will be returned session_deleted",
         )
     if disposition == "neon_prompt_open":
         if blocking_state == "passed":
@@ -570,18 +569,6 @@ def format_delivery_disposition(
         return _pack(
             "neon_prompt_open",
             f"⚠️ neon_prompt_open: {label} to {target}{holder_clause} is waiting (blocking_state={blocking_state})",
-        )
-    if disposition == "parked_idle":
-        return _pack(
-            "parked_idle",
-            f"⚠️ parked_idle: {label} stored (waiting), NOT delivered — {target}{holder_clause} is idle-parked; "
-            "it is delivered after recovery or an explicit resume unparks it",
-        )
-    if disposition in ("holder_process_gone", "process_gone"):
-        return _pack(
-            disposition,
-            f"⚠️ {disposition}: {label} stored (waiting), NOT delivered — {target}{holder_clause} process is gone; "
-            "resume or recover required",
         )
     if disposition == "process_not_known":
         return _pack(
@@ -701,8 +688,8 @@ def check_claim_predicates(
     sess = insp["session"]
     if sess is None:
         return False, "no_target_holder", None, None, None
-    if insp["claim_reason"] == "session_closed":
-        return False, "session_closed", None, None, None
+    if insp["claim_reason"] == "session_deleted":
+        return False, "session_deleted", None, None, None
 
     # X-13: required F8 gate X21 when halt.lock holds live incident I.
     if active_halt_incident is not None:
@@ -1355,6 +1342,15 @@ def pass_one(
                 proof_ok, proof_why = bool(proof["proved"]), proof["code"] or "not_proved"
             else:
                 proof_ok, proof_why = True, None
+            if proof_ok:
+                try:
+                    state_sessions.mark_running(
+                        tx, session=target_session["id"], actor="engine", exts=loaded_exts, now=mark_ts,
+                    )
+                except StateRefused as exc:
+                    if exc.code.startswith("required_piece_missing:"):
+                        raise
+                    proof_ok, proof_why = False, exc.code
             if not proof_ok:
                 tx.execute(
                     """UPDATE messages
@@ -1371,9 +1367,6 @@ def pass_one(
                     "message_id": mid,
                     "refused_why": proof_why,
                 }
-            state_sessions.mark_running(
-                tx, session=target_session["id"], actor="engine", exts=loaded_exts, now=mark_ts,
-            )
         cur = tx.execute(
             """UPDATE messages
                   SET marked_at = ?

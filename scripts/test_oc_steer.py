@@ -121,18 +121,21 @@ def _seed_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Store,
         tx.execute(
             """INSERT INTO sessions(
                 id, engine, program, role, program_kind, model, requested_model, generation, pid, pid_start, boot_id,
-                binding_sha256, holds_seat, covered_seq, context_tokens, context_window, close_on_done, close_requested_at, started_at
+                binding_sha256, holds_seat, covered_seq, context_tokens, context_window, close_on_done, live_state, started_at
             ) VALUES (
                 'agy_already_closed', 'antigravity', '[ap:STVIS1]', 'worker', 'program',
                 'antigravity/gemini-4-neon', 'antigravity/gemini-4-neon',
-                1, 7771, 8881, ?, ?, 0, 0, 50000, 1048576, 1, 120.0, 100.0
+                1, 7771, 8881, ?, ?, 0, 0, 50000, 1048576, 1, 'stopped', 100.0
             )""",
             (boot_id, hashlib.sha256(b"tok-closed").hexdigest()),
+        )
+        tx.execute(
+            "UPDATE sessions SET live_state = 'running', last_activity_at = 100 WHERE live_state IS NULL"
         )
     return store, {"OPENCODE_SESSION_ID": "ses_cond"}
 
 
-def test_steer_reports_neon_prompt_open_on_direct_seat_and_keyed_retry_and_warns_closed(
+def test_steer_reports_queue_holds_and_stopped_targets_without_a_closed_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CLI visibility: oc_steer reports neon_prompt_open on direct/seat targets and keyed retries, warns on already-closed direct targets, and never refuses close_on_done=1."""
@@ -184,15 +187,15 @@ def test_steer_reports_neon_prompt_open_on_direct_seat_and_keyed_retry_and_warns
         assert len(out4) == 1
         assert "to=agy_idle" in out4[0]
 
-        # 5. Direct already-closed target -> commits receipt + honest already-closed warning!
+        # A stopped direct target stores the input and reports its ordinary wake.
         out5: list[str] = []
         args5 = ap.parse_args(["--sid", "agy_already_closed", "--writes", "--file", str(steer_file)])
         rc5 = oc_steer._run_impl(args5, store=store, env=caller_env, out=out5.append)
         assert rc5 == 0
         assert len(out5) == 2
         assert "to=agy_already_closed" in out5[0]
-        assert "target_closed" in out5[1]
-        assert "session_closed" in out5[1]
+        assert "stopped" in out5[1]
+        assert "wakes" in out5[1]
 
         # Default steers and asks must not claim a native turn-boundary hold.
         for kind in ("--writes", "--asks"):

@@ -228,7 +228,7 @@ def _send_resume_rpc(rpc_client: Any, engine: str, session_id: str, generation: 
 
 
 # @beacon[
-#   id=opc@oc_session_recover.run_once,
+#   id=oc-session-recover@run_once,
 #   slice_labels=opc-claude-host-sessions,opc-session-lifecycle,
 #   kind=ast,
 #   comment=Read Room.wake_candidates, wake act-stopped sessions only for due mail and crash-recover gone sessions for owed or due work. Core owns cause, generation and X20; keyed unsettled asks use the recovery job's existing Mail attestation, without a retry or wait loop.,

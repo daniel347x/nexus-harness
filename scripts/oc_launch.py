@@ -270,25 +270,17 @@ def _close_unseated_session(
     When ``row_committed=False`` (an OpenCode session whose single birth/seeded/resume transaction rolled
     back before committing any ``sessions`` row), skip DB close and still stop the live external engine.
     """
-    from engine.state import park_write_modules
-
     generation: int | None = None
     if row_committed:
         try:
-            room = Room.over(store)
-            with store.write(park_write_modules()) as tx:
-                state_sessions.mark_stopped(tx, session=session_id, cause="act", by=caller_id, env=env)
-                closed_ans = room.session(session_id, tx=tx, live=False)
-                if not closed_ans["ok"]:
-                    raise StateRefused(closed_ans["code"], closed_ans["message"])
-                generation = closed_ans["data"]["generation"]
-            state_sessions.wait_for_no_passing(store, session=session_id)
-        except (StateRefused, StoreError) as exc:
+            oc_seat.stop_session(session_id, store=store, host=host, by=caller_id, env=env)
+        except (StateRefused, StoreError, oc_backend.SeatError, RuntimeError) as exc:
             code = getattr(exc, "code", "close_failed")
             raise oc_backend.SeatError(
                 f"❌ {code}: close of unseated session {session_id} failed: {exc}",
                 oc_backend.EXIT_ERROR, code=code,
             ) from exc
+        return
     try:
         oc_seat._stop_session_engine(engine, session_id, generation, host=host)
     except Exception as exc:  # noqa: BLE001 — the durable close does not imply the engine stopped

@@ -32,7 +32,7 @@ def _setup_fake_proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, pid: in
     return boot_id
 
 
-def test_mail_answer_reports_neon_prompt_open_and_closed_warning_preserving_receipt_and_display(
+def test_mail_answer_preserves_receipts_and_reports_a_stopped_asker_wake(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """CLI visibility: oc_room._mail_answer distinguishes queued Neon boundary delivery and closed target without changing admission, record display, or JSON contract."""
@@ -88,10 +88,10 @@ def test_mail_answer_reports_neon_prompt_open_and_closed_warning_preserving_rece
             tx.execute(
                 """INSERT INTO sessions(
                     id, engine, program, role, program_kind, generation, pid, pid_start, boot_id,
-                    binding_sha256, holds_seat, covered_seq, close_on_done, close_requested_at, started_at
+                    binding_sha256, holds_seat, covered_seq, close_on_done, live_state, started_at
                 ) VALUES (
                     'agy_asker_closed', 'antigravity', '[ap:RMVIS1]', 'worker', 'program',
-                    1, 7781, 8891, ?, ?, 0, 0, 1, 120.0, 100.0
+                    1, 7781, 8891, ?, ?, 0, 0, 1, 'stopped', 100.0
                 )""",
                 (boot_id, hashlib.sha256(b"tok-a2").hexdigest()),
             )
@@ -121,6 +121,10 @@ def test_mail_answer_reports_neon_prompt_open_and_closed_warning_preserving_rece
                 tx, key="rm-ask-idle", kind="ask", sender="agy_asker_idle", to="ses_cond", body="Idle?", delivery="queue"
             )
 
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE sessions SET live_state = 'running', last_activity_at = 100 WHERE live_state IS NULL"
+            )
         appended_records: list[str] = []
 
         def fake_append(record_ap: str, msg: dict[str, Any], body: str, *, wf_factory=None) -> dict[str, Any]:
@@ -148,15 +152,15 @@ def test_mail_answer_reports_neon_prompt_open_and_closed_warning_preserving_rece
         presented = oc_room.present(ans1, "answer")
         assert f"M-{ans1['data']['id']}" in presented and "answer" in presented
 
-        # 2. Already-closed direct target: commits answer + emits honest closed warning!
+        # A stopped asker receives a stored answer that wakes it.
         ans2 = oc_room._mail_answer(
             room, {"target": f"M-{ask_closed['id']}", "file": str(ans_file)}, env=caller_env
         )
         assert ans2["ok"] is True
-        assert ans2["data"]["delivery_notice"]["code"] == "target_closed"
+        assert ans2["data"]["delivery_notice"]["code"] == "stopped"
         err2 = capsys.readouterr().err
-        assert "target_closed" in err2
-        assert "session_closed" in err2
+        assert "stopped" in err2
+        assert "wakes" in err2
 
         # 3. Idle Neon asker: zero warning, no delivery_notice key added!
         ans3 = oc_room._mail_answer(

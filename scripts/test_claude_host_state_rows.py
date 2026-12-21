@@ -580,15 +580,17 @@ def test_neon_post_drain_run_scope_clear_preserves_scope_on_close(tmp_path):
             )
             assert tx.execute("SELECT run_scope FROM sessions WHERE id = 'agy-s1'").fetchone()["run_scope"] == scope_g1
             session_writers.record_drained(tx, session="agy-s1", generation=1)
-            # A close races in before clear_run_scope_after_drain!
-            tx.execute("UPDATE sessions SET close_requested_at = 999.0, close_requested_by = 'mgr' WHERE id = 'agy-s1'")
+            # Our stop act lands before the old scope is cleared.
+            tx.execute(
+                "UPDATE sessions SET live_state = 'stopped', stop_act_generation = generation WHERE id = 'agy-s1'"
+            )
             cleared = session_writers.clear_run_scope_after_drain(tx, session="agy-s1", generation=2)
             assert cleared is False
             # g=1's run_scope is preserved so F2 same-boot purge still reads it!
             assert tx.execute("SELECT run_scope FROM sessions WHERE id = 'agy-s1'").fetchone()["run_scope"] == scope_g1
 
-            # Contrast: when close_requested_at IS NULL, clear_run_scope_after_drain succeeds.
-            tx.execute("UPDATE sessions SET close_requested_at = NULL, close_requested_by = NULL WHERE id = 'agy-s1'")
+            # A running generation without our stop act can clear its drained predecessor's scope.
+            tx.execute("UPDATE sessions SET live_state = 'running', stop_act_generation = NULL WHERE id = 'agy-s1'")
             cleared2 = session_writers.clear_run_scope_after_drain(tx, session="agy-s1", generation=2)
             assert cleared2 is True
             assert tx.execute("SELECT run_scope FROM sessions WHERE id = 'agy-s1'").fetchone()["run_scope"] is None
@@ -758,10 +760,10 @@ def test_pid_recorded_for_closed_session_ends_it(tmp_path, monkeypatch):
     exec_id = f"cc-{uid}"
 
     def racing_builder(gen_dir, **kw):
-        # Close is requested right after sessions.start() and before record_process()!
+        # Record the stop act between the start and the spawn witness.
         with eng.write("state") as tx:
             tx.execute(
-                "UPDATE sessions SET close_requested_at = 1234.5, close_requested_by = 'mgr' WHERE id = ?",
+                "UPDATE sessions SET live_state = 'stopped', stop_act_generation = generation WHERE id = ?",
                 (exec_id,),
             )
         return {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": dict(os.environ)}
@@ -781,7 +783,7 @@ def test_pid_recorded_for_closed_session_ends_it(tmp_path, monkeypatch):
             system_prompt="",
             auto_initialize=False,
         )
-        assert res["close_requested"] is True
+        assert res["stop_requested"] is True
         pid = res["pid"]
         assert isinstance(pid, int) and pid > 0
         # Reap and confirm the spawned child was immediately ended!

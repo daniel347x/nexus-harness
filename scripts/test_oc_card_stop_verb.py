@@ -67,7 +67,7 @@ def _seed_session(
     program: str | None = PROG,
     seat: str | None = None,
     holds_seat: int = 0,
-    close_requested_at: float | None = None,
+    stopped: bool = False,
     close_on_done: int = 0,
 ) -> dict[str, str]:
     with store.write("state") as tx:
@@ -79,7 +79,7 @@ def _seed_session(
                 spool, read_offset, seat, seat_number, holds_seat, seat_input,
                 covered_seq, stop_kind, stopped_at,
                 context_tokens, context_window, context_at,
-                started_at, started_by_job, close_requested_at, close_requested_by,
+                started_at, started_by_job, live_state, last_activity_at,
                 engine_session_id, program_kind, transcript_path, run_dir, run_scope,
                 drained_generation, close_on_done, label, excluded_families, prompt_source
             ) VALUES (
@@ -89,11 +89,11 @@ def _seed_session(
                 NULL, NULL, ?, 1, ?, NULL,
                 0, NULL, NULL,
                 NULL, NULL, NULL,
-                100.0, NULL, ?, NULL,
+                100.0, NULL, ?, 100.0,
                 NULL, 'program', NULL, NULL, NULL,
                 NULL, ?, NULL, NULL, NULL
             )""",
-            (sid, program, seat, holds_seat, close_requested_at, close_on_done),
+            (sid, program, seat, holds_seat, "stopped" if stopped else "running", close_on_done),
         )
     return {"OPENCODE_SESSION_ID": sid}
 
@@ -260,11 +260,11 @@ def test_no_identity_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str])
         store.close()
 
 
-def test_close_refused_writes_nothing_and_stops_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_stopped_caller_can_cover_its_input_and_stop_idempotently(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     store = _open_store(tmp_path)
     try:
         _seed_program(store, PROG)
-        env = _seed_session(store, "ses_closed", close_requested_at=100.0)
+        env = _seed_session(store, "ses_closed", stopped=True)
         mid = _seed_passed_message(store, to="ses_closed", passed_to="ses_closed", passed_seq=1)
         stopped: list[tuple[str, int | None]] = []
 
@@ -276,14 +276,13 @@ def test_close_refused_writes_nothing_and_stops_nothing(tmp_path: Path, capsys: 
                 engine_stop=lambda s, g: stopped.append((s, g)),
             )
         )
-        assert rc == 1
+        assert rc == 0
         payload = json.loads(capsys.readouterr().out)
-        assert payload["ok"] is False
-        assert payload["error"]["code"] == "close_requested"
-        assert stopped == []
+        assert payload["ok"] is True
+        assert stopped == []  # Core returned no new close effect for the already stopped row.
 
         row = store.read("SELECT covered_seq, stop_kind FROM sessions WHERE id = ?", ("ses_closed",))[0]
-        assert (row["covered_seq"], row["stop_kind"]) == (0, None)
+        assert (row["covered_seq"], row["stop_kind"]) == (1, "done")
     finally:
         store.close()
 
@@ -810,8 +809,8 @@ def test_stop_with_close_requests_close_and_stops_engine(tmp_path: Path) -> None
         assert rc == 0
         assert stopped == [("ses_w2", 1)]
         # The closing stop commits an everyday park (close flag unset) before the engine stop (spec [ap:8A9S5O] rev 14).
-        row = store.read("SELECT close_requested_at, parked_reason FROM sessions WHERE id = ?", ("ses_w2",))[0]
-        assert (row["close_requested_at"], row["parked_reason"]) == (None, "everyday")
+        row = store.read("SELECT live_state, stop_act_generation FROM sessions WHERE id = ?", ("ses_w2",))[0]
+        assert (row["live_state"], row["stop_act_generation"]) == ("stopped", None)
     finally:
         store.close()
 
