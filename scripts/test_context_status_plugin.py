@@ -24,6 +24,7 @@ WORKTREE_REPO = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from engine.purge.schema import ensure as ensure_purge  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state.schema import ensure as ensure_state  # noqa: E402
 from engine.store import Store  # noqa: E402
@@ -202,6 +203,7 @@ def test_plugin_reads_door_fields_no_1m_default(tmp_path: Path) -> None:
     """Locked T1U9-7: real TS plugin reads Room.session JSON via oc.sh door, shows not known on nulls, never 1M or profile.window."""
     store = Store.memory()
     ensure_state(store)
+    ensure_purge(store)
     room = Room.over(store)
 
     # 1. Claude worker with stored fill below & above target (65% of 1M).
@@ -586,6 +588,7 @@ def test_plugin_overrides_and_stored_context_target(tmp_path: Path) -> None:
     """Explicit args.threshold > Room context_target > exact-ids profile; args.window_override > Room context_window."""
     store = Store.memory()
     ensure_state(store)
+    ensure_purge(store)
     _insert_session(
         store,
         "cc-target-row",

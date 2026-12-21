@@ -132,20 +132,22 @@ def test_launch_manager_sub_session_route_end_to_end(
     for mod in (state_schema, alloc_schema, app_schema, sup_schema, login_schema, mark_schema, neon_gate_schema, purge_schema, refusals_schema):
         mod.ensure(store)
 
-    # Open Neon gate and seed live primary seat 220 with a different display title, plus closed primary 218.
+    # Open Neon gate and seed running primary seat 220 with a different display title, plus stopped primary 218.
     with store.write("state") as tx:
         tx.execute(
-            "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, program_kind, close_on_done, covered_seq, started_at) "
-            "VALUES ('ses_alloc', 'opencode', 'allocator', 'role:allocator', 1, 1, 'freestanding', 0, 0, 100.0)"
+            "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, program_kind, close_on_done, covered_seq, "
+            "started_at, generation, live_state, last_activity_at) "
+            "VALUES ('ses_alloc', 'opencode', 'allocator', 'role:allocator', 1, 1, 'freestanding', 0, 0, "
+            "100.0, 1, 'running', 100.0)"
         )
         tx.execute(
-            "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, program_kind, close_on_done, covered_seq, started_at) "
+            "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, program_kind, close_on_done, covered_seq, "
+            "started_at, generation, live_state, last_activity_at, stop_act_generation) "
             "VALUES "
-            "('cc-prim-220', 'claude', 'manager', 'role:primary', 220, 1, 'freestanding', 0, 0, 120.0),"
-            "('cc-prim-218', 'claude', 'manager', 'role:primary', 218, 0, 'freestanding', 0, 0, 110.0)"
-        )
-        tx.execute(
-            "UPDATE sessions SET close_requested_at = 115.0, close_requested_by = 'app:oc-manager-app' WHERE id = 'cc-prim-218'"
+            "('cc-prim-220', 'claude', 'manager', 'role:primary', 220, 1, 'freestanding', 0, 0, "
+            "120.0, 1, 'running', 120.0, NULL),"
+            "('cc-prim-218', 'claude', 'manager', 'role:primary', 218, 0, 'freestanding', 0, 0, "
+            "110.0, 1, 'stopped', 115.0, 1)"
         )
         tx.execute("UPDATE sessions SET label = ? WHERE id = 'cc-prim-220'", (primary_title,))
     neon_gate_store.set_gate(store, state="open", expected_version=0, caller="ses_alloc",
@@ -243,7 +245,7 @@ def test_launch_manager_sub_session_route_end_to_end(
         }, headers=_dan_door())
         assert st == 200 and r1_dup["deduped"] is True and r1_dup["sid"] == "cc-sub-1"
 
-        # OpenCode sub-session under closed primary 218 falls back to subSession default first message.
+        # OpenCode sub-session under stopped primary 218 falls back to subSession default first message.
         st, r2 = srv.call("POST", "/api/launch-manager", {
             "operationId": "op-sub-oc", "engine": "opencode", "subSessionOf": 218,
             "name": "Manager-Session-218-a",
