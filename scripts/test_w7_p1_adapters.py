@@ -1,4 +1,6 @@
-"""Immutable W7-P1 acceptance tests: UnitSpec [ap:9JU2FQ] rev 4, §§4.1–4.2 and §9.1.
+"""W7-P1 acceptance tests: UnitSpec [ap:9JU2FQ] rev 4, §§4.1–4.2 and §9.1.
+
+Process-field observations follow census Spec (B) [ap:AN1GGG] rev 1.
 
 Imports of new production modules happen inside tests, so the pre-implementation
 baseline is an ordinary assertion failure, never a collection error.
@@ -453,44 +455,88 @@ def test_list_processes_skips_other_uid_permission_denied_and_samples_own_user(t
     assert sample.rss == 7 * os.sysconf("SC_PAGE_SIZE")
 
 
-def test_list_processes_fails_closed_on_unreadable_own_user_entry(tmp_path):
+@pytest.mark.parametrize("field, filename", [
+    ("exe", "exe"), ("argv", "cmdline"), ("rss", "statm"), ("comm", "comm"),
+])
+@pytest.mark.parametrize("error_number", [13, 1], ids=["EACCES", "EPERM"])
+def test_list_processes_keeps_denied_own_user_field_local(
+    tmp_path, monkeypatch, field, filename, error_number
+):
+    """EACCES and EPERM preserve the other observations and the next process."""
     probes = production("adapters.os_probes")
-    census = production("oc_census")
     proc = tmp_path / "proc"
-    unreadable = proc / "2"
-    unreadable.mkdir(parents=True)
-    (unreadable / "exe").symlink_to("/usr/bin/python3")
-    _write_proc_entry(
-        proc,
-        42,
-        exe="/usr/bin/python3",
-        cmdline=(
-            b"/usr/bin/python3\0"
-            b"/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_host.py\0"
-        ),
-        statm="100 7 0 0 0 0 0\n",
-        comm="python3\n",
-    )
-    full_cfg = json.loads((SCRIPTS.parent / "config" / "census.json").read_text(encoding="utf-8"))
-    proc_lines = [line for line in full_cfg["lines"] if line.get("kind") == "process"]
-    assert len(proc_lines) == 6
-    cfg = {"revision": full_cfg["revision"], "roots": [], "lines": proc_lines}
-    unreadable.chmod(0o000)
-    try:
-        with pytest.raises(probes.OsProbeUnknown, match="not known"):
-            probes.list_processes(proc_root=proc)
-        measured = census.measure(cfg, home=tmp_path, proc=proc, sources={}, now=1_800_000_000.0)
-        judged = census.judge(cfg, measured, now=1_800_000_000.0)
-    finally:
-        unreadable.chmod(0o700)
-    assert measured["source_errors"] == {}
-    assert len(judged["lines"]) == 6
-    for line in judged["lines"]:
-        assert line["value"] is None
-        assert line["judgment"] == "unknown"
-        assert line.get("missing", "").startswith("OsProbeUnknown: not known")
-        assert line.get("missing") != "no process matched the executable path"
-        assert "pids" not in line
+    unreadable = _write_proc_entry(proc, 2)
+    _write_proc_entry(proc, 42)
+    denied = unreadable / filename
+    error = PermissionError(error_number, "fixture field denied", str(denied))
+    real_readlink, real_read_bytes, real_read_text = os.readlink, Path.read_bytes, Path.read_text
+
+    def readlink(path, *args, **kwargs):
+        if Path(path) == denied:
+            raise error
+        return real_readlink(path, *args, **kwargs)
+
+    def read_bytes(path, *args, **kwargs):
+        if path == denied:
+            raise error
+        return real_read_bytes(path, *args, **kwargs)
+
+    def read_text(path, *args, **kwargs):
+        if path == denied:
+            raise error
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", readlink)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    samples = {sample.pid: sample for sample in probes.list_processes(proc_root=proc)}
+    assert set(samples) == {2, 42}
+    expected = {"exe": "/usr/bin/python3", "argv": ("python3", "fixture.py"),
+                "rss": 7 * os.sysconf("SC_PAGE_SIZE"), "comm": "fixture worker"}
+    assert {name: getattr(samples[42], name) for name in expected} == expected
+    assert samples[42].field_errors == {}
+    expected[field] = None
+    assert {name: getattr(samples[2], name) for name in expected} == expected
+    assert set(samples[2].field_errors) == {field}
+    assert str(error) in samples[2].field_errors[field]
+
+
+def test_list_processes_missing_comm_stays_unknown_without_executable_basename(tmp_path):
+    probes = production("adapters.os_probes")
+    proc = tmp_path / "proc"
+    entry = _write_proc_entry(proc, 42)
+    (entry / "comm").unlink()
+    [sample] = probes.list_processes(proc_root=proc)
+    assert sample.pid == 42 and sample.exe == "/usr/bin/python3"
+    assert sample.argv == ("python3", "fixture.py") and sample.rss == 7 * os.sysconf("SC_PAGE_SIZE")
+    assert sample.comm is None
+    assert set(sample.field_errors) == {"comm"}
+    assert "FileNotFoundError" in sample.field_errors["comm"]
+    assert str(entry / "comm") in sample.field_errors["comm"]
+
+
+def test_list_processes_preserves_observed_empty_fields_and_zero_rss(tmp_path):
+    probes = production("adapters.os_probes")
+    proc = tmp_path / "proc"
+    _write_proc_entry(proc, 42, cmdline=b"", statm="100 0 0 0 0 0 0\n", comm="")
+    [sample] = probes.list_processes(proc_root=proc)
+    assert sample.argv == () and sample.comm == "" and sample.rss == 0
+    assert sample.field_errors == {}
+
+
+def test_list_processes_fails_closed_on_unreadable_proc_root(tmp_path, monkeypatch):
+    probes = production("adapters.os_probes")
+    proc = tmp_path / "proc"
+    real_iterdir = Path.iterdir
+
+    def iterdir(path):
+        if path == proc:
+            raise PermissionError(13, "fixture proc root denied", str(path))
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    with pytest.raises(probes.OsProbeUnknown, match="cannot list"):
+        probes.list_processes(proc_root=proc)
 
 
 def test_list_processes_fails_closed_on_malformed_own_user_statm(tmp_path, monkeypatch):

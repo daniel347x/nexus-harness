@@ -239,9 +239,19 @@ def _stat_with_other_uid(st: os.stat_result) -> os.stat_result:
     return os.stat_result(values)
 
 
+@pytest.mark.parametrize("denied_field, extra_target, unknown_line, extra_match", [
+    pytest.param("exe", None, None, None, id="unrelated-exe"),
+    pytest.param("exe", "memory:host", "memory:host", None, id="unresolved-exe"),
+    pytest.param("rss", "memory:host", "memory:host", "memory:host", id="matched-rss"),
+    pytest.param("comm", "memory:host", "memory:host", None, id="required-comm"),
+    pytest.param("comm", "memory:app", None, "memory:app", id="unused-comm"),
+])
 def test_census_process_lines_survive_unrelated_root_permission_denied_and_measure_all_six(
-    census, tmp_path, monkeypatch
+    census, tmp_path, monkeypatch, denied_field, extra_target, unknown_line, extra_match
 ):
+    """A denied own-UID field affects only totals whose existing predicates need it."""
+    from adapters import os_probes
+
     config = _census_process_config()
     proc = tmp_path / "proc"
     other = proc / "1"
@@ -269,6 +279,40 @@ def test_census_process_lines_survive_unrelated_root_permission_denied_and_measu
         (folder / "statm").write_text(f"{pages * 2} {pages} 0 0 0 0 0\n", encoding="utf-8")
         (folder / "comm").write_text(f"{comm}\n", encoding="utf-8")
 
+    if extra_target:
+        _, _, exe, comm, argv, _ = next(f for f in fixtures if f[0] == extra_target)
+    else:
+        exe, comm, argv = "/usr/lib/systemd/systemd", "(sd-pam)", ["(sd-pam)"]
+    extra = proc / "107"
+    extra.mkdir()
+    (extra / "exe").symlink_to(exe)
+    (extra / "cmdline").write_bytes(b"\0".join(arg.encode("utf-8") for arg in argv) + b"\0")
+    (extra / "statm").write_text("46 23 0 0 0 0 0\n", encoding="utf-8")
+    (extra / "comm").write_text(f"{comm}\n", encoding="utf-8")
+    denied_path = extra / {"exe": "exe", "rss": "statm", "comm": "comm"}[denied_field]
+    denial = PermissionError(13, "fixture census field denied", str(denied_path))
+    real_readlink, real_read_bytes, real_read_text = os.readlink, Path.read_bytes, Path.read_text
+    field_reads = []
+
+    def readlink(path, *args, **kwargs):
+        field_reads.append(Path(path))
+        if Path(path) == denied_path:
+            raise denial
+        return real_readlink(path, *args, **kwargs)
+
+    def read_bytes(path, *args, **kwargs):
+        field_reads.append(path)
+        return real_read_bytes(path, *args, **kwargs)
+
+    def read_text(path, *args, **kwargs):
+        field_reads.append(path)
+        if path == denied_path:
+            raise denial
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", readlink)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "read_text", read_text)
     real_lstat = os.lstat
 
     def fake_lstat(path, *args, **kwargs):
@@ -290,11 +334,28 @@ def test_census_process_lines_survive_unrelated_root_permission_denied_and_measu
         by_id = {entry["id"]: entry for entry in report["lines"]}
         for line_id, pid, _exe, _comm, _argv, pages in fixtures:
             entry = by_id[line_id]
-            assert entry["value"] == pages * page_size
-            assert entry["pids"] == [pid]
-            assert entry["judgment"] == "clear"
-            assert "missing" not in entry
+            assert entry["pids"] == [pid] + ([107] if line_id == extra_match else [])
+            if line_id == unknown_line:
+                assert entry["value"] is None
+                assert entry["judgment"] == "unknown"
+                assert "107" in entry["missing"] and denied_field in entry["missing"]
+                assert str(denial) in entry["missing"]
+            else:
+                assert entry["value"] == (pages + (23 if line_id == extra_match else 0)) * page_size
+                assert entry["judgment"] == "clear"
+                assert "missing" not in entry
         assert report["items"] == []
+        assert all(field_reads.count(extra / name) == 1 for name in ("exe", "cmdline", "statm", "comm"))
+
+        # The adapter retains observed fields and the denied field's OS error, without a stand-in value.
+        samples = {sample.pid: sample for sample in os_probes.list_processes(proc_root=proc)}
+        assert set(samples) == {101, 102, 103, 104, 105, 106, 107}
+        extra_sample = samples[107]
+        expected = {"exe": exe, "argv": tuple(argv), "rss": 23 * page_size, "comm": comm}
+        expected[denied_field] = None
+        assert {name: getattr(extra_sample, name) for name in expected} == expected
+        assert set(extra_sample.field_errors) == {denied_field}
+        assert str(denial) in extra_sample.field_errors[denied_field]
 
         over_pages = (2_147_483_648 // page_size) + 1
         (proc / "101" / "statm").write_text(f"{over_pages * 2} {over_pages} 0 0 0 0 0\n", encoding="utf-8")
@@ -303,10 +364,39 @@ def test_census_process_lines_survive_unrelated_root_permission_denied_and_measu
     finally:
         other.chmod(0o700)
     crossed_by_id = {entry["id"]: entry for entry in crossed_report["lines"]}
-    assert crossed_by_id["memory:host"]["judgment"] == "crossed"
-    assert reasons(crossed_report) == {"over_line"}
-    assert all(crossed_by_id[line_id]["judgment"] == "clear"
+    assert crossed_by_id["memory:host"]["judgment"] == (
+        "unknown" if unknown_line == "memory:host" else "crossed")
+    assert reasons(crossed_report) == (set() if unknown_line == "memory:host" else {"over_line"})
+    assert all(crossed_by_id[line_id]["judgment"] == ("unknown" if line_id == unknown_line else "clear")
                for line_id, *_ in fixtures if line_id != "memory:host")
+
+
+@pytest.mark.parametrize("known_field, known_value", [
+    ("exe", "/usr/bin/sleep"),
+    ("comm", "sleep"),
+    ("argv", ("/usr/bin/python3", "/other/script.py")),
+])
+def test_process_reading_known_mismatch_outweighs_other_unknown_fields(census, tmp_path, known_field, known_value):
+    """Any observed mismatch excludes the row, regardless of predicate evaluation order."""
+    source = {"executable_paths": ["/usr/bin/python3"], "comm_patterns": ["python*"],
+              "script_paths": ["/target/script.py"], "args": ["run"]}
+    observed = {"pid": 10, "exe": "/usr/bin/python3", "comm": "python3",
+                "argv": ("/usr/bin/python3", "/target/script.py", "run"), "rss": 123}
+    hidden = {"pid": 11, "exe": None, "comm": None, "argv": None, "rss": None,
+              "field_errors": {name: "PermissionError: fixture denied" for name in ("exe", "comm", "argv", "rss")}}
+    hidden[known_field] = known_value
+    assert census._process_reading(source, [observed, hidden], tmp_path) == {"value": 123, "pids": [10]}
+
+
+def test_process_reading_observed_empty_values_and_zero_are_not_unknown(census, tmp_path):
+    from adapters.os_probes import ProcessSample
+
+    sample = ProcessSample(pid=10, exe="/usr/bin/python3", argv=(), rss=0, comm="")
+    source = {"executable_paths": ["/usr/bin/python3"], "comm_patterns": ["*"]}
+    assert census._process_reading(source, [sample], tmp_path) == {"value": 0, "pids": [10]}
+    source["args"] = ["run"]
+    assert census._process_reading(source, [sample], tmp_path) == {
+        "value": None, "pids": [], "missing": "no process matched the executable path"}
 
 
 def test_census_completed_own_user_scan_with_no_match_remains_unknown_not_zero(
