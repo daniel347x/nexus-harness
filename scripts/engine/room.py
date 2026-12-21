@@ -2692,6 +2692,78 @@ class Room:
         )
 
     # @beacon[
+    #   id=engine-room@Room.manager_pills,
+    #   slice_labels=opc-room-api,opc-data-map,opc-manager,
+    #   kind=ast,
+    #   comment=One snapshot selects running Manager roles, five newest non-purged stopped primary Managers and every non-purged sub-session before full projection, with one OpenCode active observation. Exact seat readers supply primary identity/number and the parent index supplies label-only sibling metadata; no inferred close or creation-time recency.,
+    # ]
+    @_query
+    def manager_pills(
+        self, *, roles: Sequence[str], tx: Any = None, live: bool = True,
+    ) -> dict[str, Any]:
+        """R union T union U; until the explicit-close fact exists, U retains every non-purged sub-session."""
+        if isinstance(roles, (str, bytes)):
+            raise ValueError("roles must be a sequence of role names")
+        selected_roles = list(dict.fromkeys(_non_empty_str(role, "role") for role in roles))
+        live_enabled = bool(live and tx is None)
+
+        def run(reader: Any) -> dict[str, Any]:
+            seat = self.seat("role:primary", tx=reader)
+            if not seat["ok"]:
+                return seat
+            primary = seat["data"]["holder"]
+            number = seat["data"].get("seat_number")
+            label_parent = primary
+            if seat["data"]["status"] == "no_holder":
+                latest = self.seat_latest_number("role:primary", tx=reader)
+                if not latest["ok"]:
+                    return latest
+                number = latest["data"]["seat_number"]
+                if number is not None:
+                    previous = self.seat_by_number("role:primary", number, tx=reader)
+                    if not previous["ok"]:
+                        return previous
+                    label_parent = previous["data"]["id"]
+            labels = []
+            if label_parent is not None:
+                labels = [row["label"] for row in self._sql_read(
+                    "SELECT label FROM sessions INDEXED BY idx_sessions_parent_id "
+                    "WHERE parent = ? AND parent IS NOT NULL AND role = 'manager_sub' "
+                    "AND label IS NOT NULL ORDER BY id", (label_parent,), tx=reader,
+                )]
+            rows = self._sql_read(
+                "WITH recent_primary AS ("
+                "SELECT id FROM sessions INDEXED BY idx_sessions_stopped_activity "
+                "WHERE live_state = 'stopped' AND role = 'manager' "
+                "AND NOT EXISTS (SELECT 1 FROM purges WHERE target = sessions.id AND state = 'purged') "
+                "ORDER BY last_activity_at DESC, id DESC LIMIT 5"
+                "), selected AS ("
+                "SELECT id FROM sessions INDEXED BY idx_sessions_open_engine_role "
+                "WHERE live_state = 'running' AND engine IN ('claude', 'opencode', 'antigravity') "
+                "AND role IN (SELECT value FROM json_each(?)) "
+                "UNION SELECT id FROM recent_primary "
+                "UNION SELECT id FROM sessions WHERE role = 'manager_sub' "
+                "AND NOT EXISTS (SELECT 1 FROM purges WHERE target = sessions.id AND state = 'purged')"
+                ") SELECT s.* FROM selected JOIN sessions AS s ON s.id = selected.id "
+                "ORDER BY (s.id = ?) DESC, s.last_activity_at DESC, s.id DESC",
+                (json.dumps(selected_roles), primary), tx=reader,
+            )
+            oc_loaded = live_enabled and any(row["engine"] == "opencode" for row in rows)
+            oc_active = _read_opencode_active() if oc_loaded else None
+            items = [self._project_session_view(
+                row, reader=reader, live_enabled=live_enabled, include_opencode_messages=False,
+                opencode_active_loaded=oc_loaded, opencode_active=oc_active,
+            ) for row in rows]
+            return self._answer(items=items, data={
+                "primary_id": primary, "primary_seat_number": number, "sub_session_labels": labels,
+            })
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    # @beacon[
     #   id=engine-room@Room.stopped_sessions,
     #   slice_labels=opc-room-api,opc-data-map,opc-session-lifecycle,
     #   kind=ast,

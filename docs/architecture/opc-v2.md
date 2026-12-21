@@ -44,6 +44,16 @@ ordinary turns polling read session marks without an unused turn-mark map. Conve
 select their exact turn-subject prefix for marks and notes, while All retains every real item.
 Session names are read only for resulting turn items.
 
+Manager pills use one `Room.manager_pills` snapshot: every running Manager role, the five most
+recently active non-purged stopped primary Managers, and every non-purged `manager_sub`.
+Until the separate explicit-close fact is implemented, no sub-session close is inferred.
+Room orders the union by held primary first, then recorded activity and id descending, with
+unknown activity last. `recency` is that activity, not creation time. The same read returns
+the held-or-latest `primary_seat_number` and label-only `sub_session_labels` from the primary's
+recorded children, including siblings omitted from pills. Both sub-session forms use those
+labels for display-letter suggestions. The phone preserves Room's list without a week cutoff,
+name sort or selected-id insertion; an unlisted selection still uses its exact-session read.
+
 The existing engine decoder supplies the native ids for the returned user turns before the Mail
 sender join. A positioned empty slice performs no historical sender query; full/reset reads retain
 all required senders, authored metadata, and task-notification fallbacks. Exact subject/native-id

@@ -125,8 +125,7 @@ def test_manager_pills_snapshot_null_order_and_primary_metadata(held, monkeypatc
             room = room_module.Room.over(store)
             answer = room.manager_pills(roles=seat_roles.manager_conversation_roles(), tx=tx)
             assert answer["ok"], answer
-            assert [row["id"] for row in answer["items"]] == (["b", "a", "c", "z", "y", "child"] if held
-                                                              else ["b", "a", "c", "z", "y", "child"])
+            assert [row["id"] for row in answer["items"]] == ["b", "a", "c", "z", "y", "child"]
             assert answer["data"]["primary_id"] == ("b" if held else None)
             assert answer["data"]["primary_seat_number"] == 801
             assert answer["data"]["sub_session_labels"] == ["801-d"]

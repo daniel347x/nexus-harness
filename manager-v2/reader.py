@@ -1326,22 +1326,16 @@ def reports_payload(room: Room, *, home_program: str | None, program: str | None
 #   id=opc-v2@managers_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-manager,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Read configured Manager roles through SQL-selected running and stopped Room reads and select marks only for those returned identities. Preserve stopped purge exclusion, state/cause/seat facts and exact primary identity/number; display names never select membership or parent identity.,
+#   comment=Read Room.manager_pills once for running Managers, five recent stopped primaries and all non-purged sub-sessions, exact primary metadata and sibling labels. Select marks only for returned ids and retain Room activity order and recorded recency without creation-time or browser membership guesses.,
 # ]
 def managers_payload(room: Room) -> dict[str, Any]:
-    """SQL-selected running and non-purged stopped Manager roles with Room's exact primary seat number."""
-    seat = answer_data(room.seat("role:primary"), "Room.seat")
-    primary = seat.get("holder")
-    primary_seat_number = seat.get("seat_number") if seat.get("status") == "held" else None
-    if seat.get("status") == "no_holder":
-        latest = answer_data(room.seat_latest_number("role:primary"), "Room.seat_latest_number")
-        primary_seat_number = latest["seat_number"]
-    manager_roles = seat_roles.manager_conversation_roles()
-    sessions = [row for role in manager_roles
-                for row in answer_items(room.running_sessions(role=role), "Room.running_sessions")]
-    sessions.extend(row for role in manager_roles
-                    for row in drain(room, "stopped_sessions", role=role)
-                    if row["purge_state"] != "purged")
+    """Room's selected pills population, seat facts and naming metadata; no App history scan."""
+    population = room.manager_pills(roles=seat_roles.manager_conversation_roles())
+    sessions = answer_items(population, "Room.manager_pills")
+    metadata = answer_data(population, "Room.manager_pills")
+    primary = metadata["primary_id"]
+    primary_seat_number = metadata["primary_seat_number"]
+    sub_session_labels = metadata["sub_session_labels"]
     names = marks_bridge.read_global_marks(
         marks_bridge.USE_DEFAULT_ENGINE_DB, room=room,
         program_ids=[], session_ids=[row["id"] for row in sessions],
@@ -1372,15 +1366,16 @@ def managers_payload(room: Room) -> dict[str, Any]:
             "tenure_number": entry["seat_number"],
             "tenure_title": entry["label"],
             "title": entry["title"],
-            "recency": row.get("started_at"),
+            "recency": row.get("last_activity_at"),
             "started_at": row.get("started_at"),
             "ended_at": None,
             "display_name": entry["display_name"],
         })
-    managers.sort(key=lambda item: (not item["is_primary"], -(float(item.get("recency") or 0)), item["id"]))
     return {"ok": True, "available": True,
-            "rev": _fingerprint({"managers": managers, "primary_seat_number": primary_seat_number}),
-            "managers": managers, "primary_seat_number": primary_seat_number}
+            "rev": _fingerprint({"managers": managers, "primary_seat_number": primary_seat_number,
+                                 "sub_session_labels": sub_session_labels}),
+            "managers": managers, "primary_seat_number": primary_seat_number,
+            "sub_session_labels": sub_session_labels}
 
 
 def _turn_preview(text: str) -> tuple[str, str]:

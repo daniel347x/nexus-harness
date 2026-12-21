@@ -2217,7 +2217,9 @@ current behavior only.
    and reopening a sub-session keeps text already in its opening box.
 * **↳ Sub-session** (beside ＋ New Manager; on the phone ⋯ → ↳ New sub-session, under ＋) uses Room's
   `primary_seat_number`: the held primary's recorded number, or the latest recorded primary when none is held.
-  `static/manager-order.js` `nextSub` only suggests the next display letter; titles never choose the parent.
+  The same read returns `sub_session_labels` for that primary's recorded children, including
+  siblings omitted from pills. `static/manager-order.js` `nextSub` uses those labels only to
+  suggest the next display letter; the bounded pills list and titles never choose the parent.
   A missing Room number is shown visibly, never guessed. It opens a box with the sub-session default
   filled in (`sub-session 219-b of Manager-Session-219`, the [ap:M8T0EO] instruction and the
   `oc.sh session sub --parent 219 --letter b` line), ending `Reason for this sub-session:`, still
@@ -5446,14 +5448,15 @@ Optionally choose Safari **Share → Add to Home Screen**. Enter/import Refine s
 you will actually use it: a Home Screen app or another browser may have separate storage and
 need its own import. Do not clear site data to troubleshoot a Send.
 
-The page lists **Claude Code host-registered Managers**, live or sleeping, and genuine root
-**OpenCode Managers** in the desktop Manager Sessions' order (by Manager-Session
-number, highest first, each primary followed by its sub-sessions, so the newest primary is always the leftmost chip; *History page
-and API* above), and keeps refreshing. Other sessions (Conductors,
+The page lists Room's **running Manager conversations**, the **five most recently active
+non-purged stopped primary Managers**, and **every non-purged sub-session**, across the
+recorded engines, and keeps refreshing. Until an explicit sub-session close fact exists,
+all those sub-sessions remain listed. The held primary comes first, then recorded activity
+and id descending, with unknown activity last. Other sessions (Conductors,
 seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
 *Reading other sessions* below). It is one screen: **Chat · Programs · Running · ★ · Context · View** at
 the top (on a phone the six use two rows, with no squeezed labels or sideways navigation; wider, each keeps a thumb-sized
-minimum width and the row may slide sideways) with the **☀** outdoor glare switch, then **?** (❓ Help, as on the desktop), at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its weekly limit: the top half fades in crimson from 65% used to full at 95%; Claude Code chips use their actual generation's login reading, OpenCode `openai/*` chips use the ChatGPT plan's, any other model none.
+minimum width and the row may slide sideways) with the **☀** outdoor glare switch, then **?** (❓ Help, as on the desktop), at the row's end, a one-line strip of Manager chips in Room's returned order, with no browser age filter or extra selected pill. An older unlisted selection retains its exact-session lookup and draft-safe target. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its weekly limit: the top half fades in crimson from 65% used to full at 95%; Claude Code chips use their actual generation's login reading, OpenCode `openai/*` chips use the ChatGPT plan's, any other model none.
 The strip and Context share the browser-held result of `phoneReadUsage`: Chat requests it on its
 90 s cadence (`STRIP_USAGE_MS`), and Context uses 15 s, while the page is visible. This is
 not a server cache or a promise of no provider calls. The production route returns a raw CLI object;

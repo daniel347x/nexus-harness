@@ -261,7 +261,7 @@ test('B: manager-order firstMessageParts and desktop launchNewManager split temp
     }
     if (url.startsWith('/api/v2/sessions/')) return resp({ schemaVersion: 1, session: { id: 'cc-new-443' } });
     if (url === '/api/v2/managers') {
-      return resp({ schemaVersion: 1, primary_seat_number: 443, managers: [{ manager_session: '443', title: 'Manager-Session-443' }] });
+      return resp({ schemaVersion: 1, primary_seat_number: 443, sub_session_labels: [], managers: [{ manager_session: '443', title: 'Manager-Session-443' }] });
     }
     throw new Error('unexpected fetch ' + url);
   };
@@ -358,7 +358,7 @@ test('ECRB13 F1: firstMessageParts deletes defaultOpening prefix reconstruction;
     }
     if (url.startsWith('/api/v2/sessions/')) return resp({ schemaVersion: 1, session: { id: 'cc-sub-443a' } });
     if (url === '/api/v2/managers') {
-      return resp({ schemaVersion: 1, primary_seat_number: 443, managers: [{ manager_session: '443', title: 'Manager-Session-443' }] });
+      return resp({ schemaVersion: 1, primary_seat_number: 443, sub_session_labels: [], managers: [{ manager_session: '443', title: 'Manager-Session-443' }] });
     }
     throw new Error('unexpected fetch ' + url);
   };

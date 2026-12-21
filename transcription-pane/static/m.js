@@ -58,33 +58,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function createdMs(row) {
     return row ? epochMs(row.createdAt ?? row.created_at ?? row.startedAt ?? row.started_at ?? row.recency ?? null) : 0;
   }
-  // The names a Manager row is known by, as the desktop reads them (manager-order.js). They order the chips and name
-  // the older-Manager banner.
+  // Display names used by the older-Manager banner and name formatting, never pills membership.
   function managerNames(row) { return [row?.sessionLabel || null, row?.title || row?.displayName || null]; }
-  // The chip strip's order, the desktop Manager Sessions' own (manager-order.js): by Manager-Session number, highest
-  // first, each primary followed by its sub-sessions (so the newest primary is always the leftmost chip); liveness
-  // never moves a chip. A page without manager-order.js keeps newest created first.
+  // Display-name comparator exposed to existing name-formatting consumers; the pills do not sort with it.
   function managerOrder(a,b) {
     const compare=globalThis.opcManagerOrder?.compare;
     if (!compare) return createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b)));
     const key=row=>({names:managerNames(row), created:createdMs(row), id:mid(row)});
     return compare(key(a),key(b));
   }
-  // A Manager's last activity in seconds, from what the live Room list carries: its recency or start time.
-  function lastActive(row) {
-    if (!row) return null;
-    const stamps=[row.lastActivityAt,row.updatedAt,row.updated_at,row.recency,row.startedAt,row.started_at,row.createdAt]
-      .map(epochMs).filter(n=>n > 0);
-    return stamps.length ? Math.max(...stamps)/1000 : null;
-  }
   // Open: a Room manager session whose recorded state is open (no close requested).
   function openManager(row) { return row?.state === 'open'; }
-  // The chips shown (manager-order.js recent): active within STRIP_DAYS, open, the newest Manager-Session number
-  // (primary and sub-sessions) and the selected one; state.managers itself stays whole for selection.
+  // Room owns the pills population and order. Exact-id selection outside it never inserts another chip.
   function stripRows() {
-    const recent=globalThis.opcManagerOrder?.recent; if (!recent) return state.managers;
-    return recent(state.managers.map(row=>({row,names:managerNames(row),lastActive:lastActive(row),open:openManager(row),
-      keep:mid(row) === state.selected})),Date.now()/1000).map(item=>item.row);
+    return state.managers;
   }
   const state = {managers:[], target:null, selected:null, selectedLookup:null, selectionRevision:0, selectionEpoch:0, selectionMarker:null, draftRevision:0, page:crypto.randomUUID(),
     listBusy:false, pollBusy:false, managersError:null, roomSession:null, roomSessionError:null,
@@ -614,14 +601,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (node.textContent !== line) node.textContent=line;
     node.hidden=!line;
   }
-  // One line of chips in managerOrder (by Manager-Session number, each primary before its sub-sessions), cut to the
-  // last week (stripRows): a context gauge for open/closed, the full name on hover. The selection key is the row's
-  // own recorded Room session id.
+  // One line of chips in Room's selected order, with context gauges and full names on hover.
   // @beacon[
   //   id=opc-pane@phoneRenderList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Draws the /m chip strip in managerOrder from stripRows (one-week cutoff, open/newest/selected kept), reusing chips by recorded Room session id; gauges and halt flags stay local. Shares the selected Manager and existing full Manager summaries with Programs so its whole family stays at the top, without targeting or draft changes.,
+  //   comment=Draws exactly Room's selected pills in returned order, reusing chips by recorded session id with local gauges and halt flags. No age filter, name sort or extra selected pill; Programs shares the returned summaries without targeting or draft changes.,
   // ]
   function renderList() {
     const container=$('managers'), old=new Map([...container.children].filter(n=>n.dataset.executionId).map(n=>[n.dataset.executionId,n]));
@@ -1010,7 +995,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
   //   kind=ast,
-  //   comment=Loads #m-managers exclusively from GET /api/v2/managers (cache no-store), mapping each row via managerRow (with Room seat, holds_seat, and is_primary) and binding the selected Manager to its listed row or, when unlisted, one fresh GET /api/v2/sessions/<sid> read; when merging with older state.roomSession, fresh /api/v2/managers isPrimary, holdsSeat, seat, and state win unconditionally. Failures surface visibly; no other route is polled.,
+  //   comment=Loads Room's selected pills in returned order through GET /api/v2/managers, preserving seat facts and exact-id lookup of an unlisted selection without inserting it as a pill. Fresh listed facts win over older roomSession data; errors are visible and drafts stay untouched.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
@@ -1027,7 +1012,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       state.managersError=null;
       const rows=[];
       for (const raw of data.managers) { const mapped=managerRow(raw); if (mapped) rows.push(mapped); }
-      state.managers=rows.sort(managerOrder);
+      state.managers=rows;
       renderList();
       if (state.selected) {
         const row=state.managers.find(r=>mid(r) === state.selected);
@@ -2025,7 +2010,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneOpenNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone ↳ New sub-session reads GET /api/v2/managers and binds the form to Room's exact primary_seat_number, including the closed latest primary, without title parsing. manager-order.js only suggests a display letter. The saved default, shared runtime/model/thinking controls and reason composer remain the same; missing Room metadata is visible.,
+  //   comment=Phone sub-session naming uses Room's primary_seat_number and label-only sub_session_labels, including siblings omitted from pills. manager-order.js only suggests a display letter; the saved opening, runtime controls and reason composer stay unchanged.,
   // ]
   async function phoneOpenNewSub() {
     setMoreMenu(false); setChatMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
@@ -2041,7 +2026,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       text($('sub-title'),'New sub-session');
       return subStatus('Room reports no primary seat number: nothing to start a sub-session of.',true);
     }
-    const names=data.managers.map(row=>[row.manager_session,row.title,row.display_name]);
+    const names=data.sub_session_labels.map(label=>['Manager-Session-'+label]);
     const suggestion=order?.nextSub?.([...names,['Manager-Session-'+subSessionOf]]);
     if (!suggestion) return subStatus('No suggested sub-session letter is available; check manager-order.js and the listed names.',true);
     const number=String(subSessionOf).padStart(3,'0'), id=number+'-'+suggestion.letter;

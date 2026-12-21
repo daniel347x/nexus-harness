@@ -162,7 +162,7 @@ function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Sessio
 
   const nowSec = Math.floor(Date.now() / 1000);
   const managersPayload = {
-    ok: true, available: true, primary_seat_number:primarySeatNumber, sub_session_labels:closed ? [] : ['318-a'],
+    ok: true, available: true, primary_seat_number:primarySeatNumber, sub_session_labels:closed ? [] : [primarySeatNumber+'-a'],
     managers: [
       { id: CC_1, runtime: 'claude', state: 'open', phase: 'idle', turn_live: false, generation: 2,
         manager_session: primaryTitle, display_name: primaryTitle, display: { actual_model: 'claude-opus-5-5', actual_effort: 'xhigh' },

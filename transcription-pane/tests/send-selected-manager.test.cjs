@@ -155,7 +155,7 @@ function desktopHarness({ sessions = new Map(), managers = [], storage, refineGa
       return jsonReply({ schemaVersion: 1, message: { id: 'msg-' + posts.length, key: body.messageUuid }, created: true });
     }
     if (u === '/api/v2/managers') {
-      return jsonReply({ ok: true, available: true, rev: 'mgr-rev', managers: managersList, primary_seat_number: 445 });
+      return jsonReply({ ok: true, available: true, rev: 'mgr-rev', managers: managersList, primary_seat_number: 445, sub_session_labels: [] });
     }
     if (u.startsWith('/api/v2/sessions/')) {
       const sid = decodeURIComponent(u.slice('/api/v2/sessions/'.length).split('?')[0]);
@@ -344,7 +344,7 @@ function phoneHarness({ sessions = new Map(), managers = [], launchResponse = nu
         return jsonReply({ schemaVersion: 1, message: { id: 'pmsg-' + posts.length, key: body.messageUuid }, created: true });
       }
       if (u === '/api/v2/managers') {
-        return jsonReply({ ok: true, available: true, rev: 'mgr-rev', managers: managersList, primary_seat_number: 445 });
+        return jsonReply({ ok: true, available: true, rev: 'mgr-rev', managers: managersList, primary_seat_number: 445, sub_session_labels: [] });
       }
       if (u.startsWith('/api/v2/sessions/')) {
         const sid = decodeURIComponent(u.slice('/api/v2/sessions/'.length).split('?')[0]);

@@ -56,6 +56,10 @@ flowchart TB
 ```
 
 Lifecycle migration uses the carrier's existing rebuild owner, in one `Store.schema` transaction.
+The separate `Room.manager_pills` read adds no schema or lifecycle fact: its SQL union selects
+running Manager roles, five recent non-purged stopped primary Managers and all non-purged
+sub-sessions before projection. Existing exact seat readers and the parent index supply its
+primary number and label-only sibling metadata in the same snapshot.
 Rev 6 changes no schema: F5 issues no further deadline rings for `ended_by_act`
 subjects, attested non-session lifecycle escalations are notices, and
 `Desk.commit_ruling(deliver='recorded')` admits stored non-session asks without

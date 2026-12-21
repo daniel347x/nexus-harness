@@ -2615,7 +2615,7 @@ function firstOpeningParts(text, added, sub = false) {
 //   id=opc-pane@openNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=↳ Sub-session reads GET /api/v2/managers and binds its form to primary_seat_number from Room, including a closed latest primary; manager-order.js nextSub only suggests a display letter. Missing Room metadata is visible with no title fallback. The saved first message and reason retain typed edits and focus across late reads; the shared runtime/model/thinking controls and crisis OpenCode path stay available.,
+//   comment=Sub-session naming reads Room's primary_seat_number and explicit sub_session_labels, including siblings omitted from pills; nextSub only suggests a display letter. Missing metadata is visible without a title fallback. Saved opening edits, focus, runtime controls and the crisis OpenCode path stay available.,
 // ]
 async function openNewSub(here = false) {
   const form = nm('claude-new-sub-form'); if (!form || state.backend !== 'claude') return;
@@ -2634,7 +2634,7 @@ async function openNewSub(here = false) {
     nm('claude-new-sub-title').textContent = 'New sub-session';
     return newManagerStatus('Room reports no primary seat number: nothing to start a sub-session of.', true);
   }
-  const names = data.managers.map(row => [row.manager_session, row.title, row.display_name]);
+  const names = data.sub_session_labels.map(label => ['Manager-Session-'+label]);
   const suggestion = managerOrder()?.nextSub?.([...names, ['Manager-Session-'+subSessionOf]]);
   if (!suggestion) return newManagerStatus('No suggested sub-session letter is available; check manager-order.js and the listed names.', true);
   const number = String(subSessionOf).padStart(3, '0'), id = number+'-'+suggestion.letter;

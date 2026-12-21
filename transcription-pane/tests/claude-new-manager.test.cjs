@@ -162,7 +162,7 @@ test('with its checkbox off New Manager sends no opening; without manager-order.
 });
 
 test('↳ Sub-session names the newest primary next letter, fills its saved default and sends the opening plus the reason', async () => {
-  const {f, server} = setup({managerNames: [['Manager-Session-219', 'x'], ['Manager-Session-219-a'], ['Manager-Session-219-c'], [null, 'Manager-Session-218-f']]});
+  const {f, server} = setup({siblingLabels:['219-a', '219-c'], managerNames: [['Manager-Session-219', 'x'], ['Manager-Session-219-a'], ['Manager-Session-219-c'], [null, 'Manager-Session-218-f']]});
   await f.api.openNewSub();
   assert.equal(f.el('claude-new-sub-form').hidden, false);
   assert.equal(f.el('claude-new-sub-title').textContent, 'Sub-session 219-d of Manager-Session-219');
