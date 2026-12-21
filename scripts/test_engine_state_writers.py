@@ -943,13 +943,15 @@ def test_request_close_once(tmp_path, monkeypatch):
 
             changes_after_first = tx.execute("SELECT total_changes()").fetchone()[0]
             r2 = sessions.mark_stopped(tx, session="ses_w1", cause="act", by="ses_mgr", env={}, now=400.0)
-            assert r2 == {"session": "ses_w1", "changed": False, "status": "already_stopped"}
+            assert r2 == {"session": "ses_w1", "changed": False, "status": "already_stopped",
+                          "explicit_closed": None, "explicit_close_recorded": False}
             assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_after_first
             assert len(x22_calls) == 2 and x22_calls[1]["parker"] == "ses_mgr"
 
             # cause='gone' runs zero X22 hooks.
             r3 = sessions.mark_stopped(tx, session="ses_w1", cause="gone", actor="job:oc-lifecycle", now=410.0)
-            assert r3 == {"session": "ses_w1", "changed": False, "status": "already_stopped"}
+            assert r3 == {"session": "ses_w1", "changed": False, "status": "already_stopped",
+                          "explicit_closed": None, "explicit_close_recorded": False}
             assert len(x22_calls) == 2
         with store.write("purge") as tx:
             tx.execute(
@@ -958,7 +960,8 @@ def test_request_close_once(tmp_path, monkeypatch):
         with store.write("state") as tx:
             # purged returns already_stopped before X22.
             r4 = sessions.mark_stopped(tx, session="ses_w1", cause="act", by="ses_mgr", env={}, now=420.0)
-            assert r4 == {"session": "ses_w1", "changed": False, "status": "already_stopped"}
+            assert r4 == {"session": "ses_w1", "changed": False, "status": "already_stopped",
+                          "explicit_closed": None, "explicit_close_recorded": False}
             assert len(x22_calls) == 2
     finally:
         store.close()

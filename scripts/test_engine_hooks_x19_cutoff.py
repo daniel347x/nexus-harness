@@ -392,7 +392,8 @@ def test_request_close_seat_cutoff_cohort_b_desk_run_without_x19(
             res = sessions.mark_stopped(
                 tx, session="ses_deskrun", cause="act", actor="job:oc-lifecycle", attested_actor=True, env={}, now=4600.0
             )
-            assert res == {"session": "ses_deskrun", "changed": True, "status": "stopped"}
+            assert res == {"session": "ses_deskrun", "changed": True, "status": "stopped",
+                           "explicit_closed": None, "explicit_close_recorded": False}
             row_dr = tx.execute(
                 "SELECT live_state, stop_act_generation FROM sessions WHERE id = 'ses_deskrun'"
             ).fetchone()
