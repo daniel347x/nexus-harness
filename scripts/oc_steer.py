@@ -6,8 +6,10 @@ attested strictly through I-3, target chosen strictly by argument (zero classifi
 fallback, zero self-send refusal), asks and steers sharing delivery='steer' by default, --queue accepted on
 every engine, zero shell-command reply strings, --record filed under --socket or the one locked
 home per target kind (Room.program(P).notes_ap / target socket / caller socket) and frozen loudly
-at the act via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure, skipped on Window C
-created=False), and a bounded read-only state observer for --wait / --deliver-wait.
+at the act via node.freeze only for non-ask sends (steer, notice; EXIT_FREEZE_FAILED=6 on
+refusal/failure, skipped on Window C created=False; --asks --record stays unfrozen so
+oc_room._mail_answer can append answers cleanly), and a bounded read-only state observer for
+--wait / --deliver-wait.
 """
 from __future__ import annotations
 
@@ -1198,15 +1200,16 @@ def _run_impl(
                 out(f"{_format_receipt(row)} · deduplicated; orphan record {record_ap} not frozen")
                 oc_ask.emit_delivery_and_context_notes(room, row, out=out)
                 return _observe_if_requested(args, room, int(row["id"]), clock=clock, sleep=sleep, out=out)
-            basis_ref = f"M-{row['id']}"
-            try:
-                if freeze is not None:
-                    freeze(record_ap, basis_ref, caller_id)
-                else:
-                    _freeze_workflowy_steer(record_ap, basis_ref, caller_id)
-            except (RuntimeError, OSError) as exc:
-                _err(f"FREEZE_FAILED: M-{row['id']} committed, record {record_ap} NOT frozen: {exc}")
-                return EXIT_FREEZE_FAILED
+            if kind != "ask":
+                basis_ref = f"M-{row['id']}"
+                try:
+                    if freeze is not None:
+                        freeze(record_ap, basis_ref, caller_id)
+                    else:
+                        _freeze_workflowy_steer(record_ap, basis_ref, caller_id)
+                except (RuntimeError, OSError) as exc:
+                    _err(f"FREEZE_FAILED: M-{row['id']} committed, record {record_ap} NOT frozen: {exc}")
+                    return EXIT_FREEZE_FAILED
 
         out(_format_receipt(row))
         oc_ask.emit_delivery_and_context_notes(room, row, out=out)
@@ -1220,7 +1223,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single oc.sh steer path: resolve I-3 caller and explicit Room target, enforce speaker/Manager admission and direct-session G7, deduplicate before optional capture, and commit one correlated ask, one-way notice or steer through Mail.send with steer delivery unless --queue is explicit. Reports delivery-aware Room.recipient_disposition and advisory program-holder context (never refusing program steers) on commit and keyed retry; preserves --about, delegated rulings, recorded follow-ups, frozen record acknowledgements, F6 scheduled wakes, and --resend via Room mail-resolution; the record handle is oc_common.captured_ap's detail.ap_id, and only that page is frozen.,
+#   comment=Single oc.sh steer path: resolve I-3 caller and explicit Room target, enforce speaker/Manager admission and direct-session G7, deduplicate before optional capture, and commit one correlated ask, one-way notice or steer through Mail.send with steer delivery unless --queue is explicit. Reports delivery-aware Room.recipient_disposition and advisory program-holder context (never refusing program steers) on commit and keyed retry; preserves --about, delegated rulings, recorded follow-ups, frozen record acknowledgements, F6 scheduled wakes, and --resend via Room mail-resolution; the record handle is oc_common.captured_ap's detail.ap_id, and --record pages freeze loudly at send time only for non-ask sends (steer, notice), leaving --asks --record unfrozen so oc_room._mail_answer can append answers cleanly.,
 # ]
 def run(
     args: argparse.Namespace,

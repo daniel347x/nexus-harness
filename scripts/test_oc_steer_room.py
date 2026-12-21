@@ -1728,7 +1728,8 @@ def test_record_home_never_falls_through_to_another(
             ) == 0
 
         assert [p for p, _ in captures] == ["[ap:EX0001]", "[ap:EX0001]", "[ap:EX0001]"]
-        assert len(freezes) == 3
+        assert len(freezes) == 2
+        assert [ap for ap, _ref, _by in freezes] == ["[ap:EXR001]", "[ap:EXR002]"]
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 3
     finally:
         store.close()
