@@ -1159,7 +1159,7 @@ def test_check_in_job_sends_one_keyed_notice_per_invocation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """job:oc-check-in sends ONE keyed notice check-in:<INVOCATION_ID> to role:inbox; idempotent repeat; missing INVOCATION_ID or unattested refuses."""
+    """Scheduled jobs send keyed context and handover reminders while preserving duties, attestation and idempotency."""
     store = _make_store()
     room = Room(store)
 
@@ -1195,6 +1195,8 @@ def test_check_in_job_sends_one_keyed_notice_per_invocation(
     assert msg["sender"] == "job:oc-check-in"
     assert "oc.sh view" in msg["body"]
     assert "oc.sh usage" in msg["body"]
+    assert "call `context_status` with no arguments" in msg["body"]
+    assert "oc.sh standing hand-over inbox --carry FILE" in msg["body"]
 
     # Repeat in the same invocation returns the existing row unchanged.
     second = oc_standing.check_in(store=store, env={"INVOCATION_ID": inv_id}, now=_NOW + 2.0)
@@ -1225,6 +1227,8 @@ def test_check_in_job_sends_one_keyed_notice_per_invocation(
     assert alloc_msg["kind"] == "notice"
     assert alloc_msg["sender"] == "job:oc-allocator-check-in"
     assert "[ap:51IP7G]" in alloc_msg["body"]
+    assert "call `context_status` with no arguments" in alloc_msg["body"]
+    assert "oc.sh standing hand-over allocator --carry FILE" in alloc_msg["body"]
 
     # Idempotent repeat in the same invocation returns the same row.
     alloc_second = oc_standing.check_in(role="allocator", store=store, env={"INVOCATION_ID": alloc_inv}, now=_NOW + 14.0)
@@ -1781,7 +1785,7 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
 
 
 def test_standing_launch_instructions_pair_planned_wait_with_explicit_checkin() -> None:
-    """Real load_standing_roles matches Items 1 & 2 (idle stops clear deadlines; Inbox & Allocator use 50m systemd timers) while keeping primary & non-instruction fields unchanged."""
+    """Composed standing inputs carry context and handover duties, preserving deadlines, timers, primary and launch metadata."""
     roles = oc_standing.load_standing_roles()
 
     inbox_instr = roles["inbox"].instructions
@@ -1801,6 +1805,14 @@ def test_standing_launch_instructions_pair_planned_wait_with_explicit_checkin() 
     assert "Start every pass with `oc.sh checkin` before any work." in desk_instr
     assert "oc.sh checkin --until T" in desk_instr
     assert "when no input remains owed, your stop clears the deadline until the next arrival." in desk_instr
+
+    for role in ("inbox", "desk", "allocator"):
+        first_input = oc_standing._compose_seat_instructions(
+            roles[role], seat_number=1, predecessor=None, carry=None,
+        )
+        assert "call `context_status` with no arguments" in first_input
+        assert "between batches during a long pass" in first_input
+        assert f"oc.sh standing hand-over {role} --carry FILE" in first_input
 
     # role.primary remains unchanged (no oc.sh checkin) and every non-instruction scalar is preserved.
     assert "oc.sh checkin" not in roles["primary"].instructions
