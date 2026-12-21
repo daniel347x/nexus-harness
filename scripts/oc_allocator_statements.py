@@ -307,7 +307,7 @@ async def _mirror_queue(wf) -> dict | None:
 
 
 async def _mirror_ladders(wf) -> dict | None:
-    """Publish the committed ladders page strictly through Room after the commit; name any mirror failure in output."""
+    """Publish the committed ladders page strictly through Room, selecting raw global ladders at Room; name any mirror failure in output."""
     if wf is None:
         return None
     from engine.alloc.render import MIRROR_HANDLES, _ladder_generation, _push_note, render_ladders_mirror
@@ -316,11 +316,10 @@ async def _mirror_ladders(wf) -> dict | None:
     room = None
     try:
         room = Room.open()
-        raw = _items(room.allocator_ladders(resolved=False))
+        raw = _items(room.allocator_ladders(scope_kind="global", resolved=False))
         global_ladders = [
             {**row, "roles_json": json.dumps(list(row.get("roles") or ()), ensure_ascii=False)}
             for row in raw
-            if row.get("scope_kind") == "global"
         ]
         rungs = [rung for row in global_ladders for rung in (row.get("rungs") or ())]
         snapshot = {"ladders": global_ladders, "rungs": rungs}
@@ -388,7 +387,7 @@ def _parse_enabled_flag(raw) -> int:
 #   id=oc-allocator-statements@pin,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Pins one program's ladder through one I-3 fenced Allocator.set_ladder or create_ladder act (requiring explicit enabled when creating a new row and writing zero source/no_chinese/default actor), then publishes the one-way Room ladders mirror after commit.,
+#   comment=Pins one program's ladder through one I-3 fenced Allocator.set_ladder or create_ladder act (requiring explicit enabled when creating a new row and writing zero source/no_chinese/default actor), selecting one stored raw ladder by exact ladder_id at Room, then publishes the one-way Room ladders mirror after commit.,
 # ]
 async def pin(wf, program, ladder, *, off=False, enabled=None, roles=(), caller=None, env=None):
     from engine.alloc import Allocator, canonical_program
@@ -402,7 +401,7 @@ async def pin(wf, program, ladder, *, off=False, enabled=None, roles=(), caller=
         writer = Allocator(store)
         room = Room.over(store)
         found = next(
-            (row for row in _items(room.allocator_ladders(program=prog, resolved=False))
+            (row for row in _items(room.allocator_ladders(ladder_id=ladder_id, program=prog, resolved=False))
              if row.get("ladder_id") == ladder_id),
             None,
         )
@@ -506,7 +505,7 @@ def _named_seat(rung: dict, targets: set[str], catalog) -> bool:
 #   id=oc-allocator-statements@never,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Removes a named seat from the typed global ladders naming target through I-3 fenced Allocator.set_ladder_rungs acts (admitting role:primary) and publishes the one-way Room ladders mirror after commit.,
+#   comment=Removes a named seat from the typed global ladders naming target through I-3 fenced Allocator.set_ladder_rungs acts (admitting role:primary), selecting raw global ladders at Room, and publishes the one-way Room ladders mirror after commit.,
 # ]
 async def never(wf, seat, target, configured=None, *, agents_dir=None, caller=None, env=None):
     from engine.alloc import Allocator
@@ -519,9 +518,7 @@ async def never(wf, seat, target, configured=None, *, agents_dir=None, caller=No
     try:
         writer = Allocator(store)
         room = Room.over(store)
-        for row in _items(room.allocator_ladders(resolved=False)):
-            if row.get("scope_kind") != "global":
-                continue
+        for row in _items(room.allocator_ladders(scope_kind="global", resolved=False)):
             named = [str(row.get("ladder_name") or row.get("ladder_id"))]
             named += [str(role) for role in row.get("roles") or ()]
             if target not in named:

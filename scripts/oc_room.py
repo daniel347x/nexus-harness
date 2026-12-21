@@ -1951,7 +1951,7 @@ def _export_mirrors(room: Room, args: dict, *, wf_factory=None) -> dict:
 #   id=oc-room@allocator_sub,
 #   slice_labels=opc-allocator,opc-room-api,opc-mail,
 #   kind=ast,
-#   comment=Route surviving allocator subcommands (queue, holds, spikes, ladders, directive, export-mirrors) over Room.allocator*, I-3 fenced Allocator, allocator_actuation.send_steer (zero second admission check), and engine.alloc.render mirrors (reporting per-page failures loudly); zero table-existence probes, actor defaults, or retired subcommands.,
+#   comment=Route surviving allocator subcommands (queue, holds, spikes, ladders, directive, export-mirrors) over Room.allocator*, I-3 fenced Allocator, allocator_actuation.send_steer (zero second admission check), and engine.alloc.render mirrors (reporting per-page failures loudly), using exact stored ladder/directive selectors where one identity is requested; zero table-existence probes, actor defaults, or retired subcommands.,
 # ]
 def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=None) -> dict:
     """Thin adapter for surviving allocator reads, I-3 fenced acts, and one-way mirror export."""
@@ -2131,6 +2131,7 @@ def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=
                 raise ValueError("allocator ladders set needs a ladder name")
             ladder_id = f"{scope_kind}:{scope_key}:{name}"
             existing = room.allocator_ladders(
+                ladder_id=ladder_id,
                 program=canonical_program(scope_key) if scope_kind == "program" else None,
                 overlay_scope=scope_key if scope_kind == "crunch_overlay" else None,
                 resolved=False,
@@ -2209,14 +2210,15 @@ def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=
             return room.allocator_ladders(program=canonical_program(scope_key) if scope_kind == "program" else None)
         if action == "remove":
             if args.get("dry_run"):
-                existing = room.allocator_ladders(
-                    program=canonical_program(scope_key) if scope_kind == "program" else None,
-                    overlay_scope=scope_key if scope_kind == "crunch_overlay" else None,
-                    resolved=False,
-                )
-                if not existing.get("ok"):
-                    return existing
                 if bool(args.get("all")):
+                    existing = room.allocator_ladders(
+                        scope_kind=scope_kind,
+                        program=canonical_program(scope_key) if scope_kind == "program" else None,
+                        overlay_scope=scope_key if scope_kind == "crunch_overlay" else None,
+                        resolved=False,
+                    )
+                    if not existing.get("ok"):
+                        return existing
                     targets = [
                         row["ladder_id"]
                         for row in (existing.get("items") or ())
@@ -2231,6 +2233,14 @@ def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=
                 if not name:
                     raise ValueError("allocator ladders remove needs a ladder name or --all")
                 ladder_id = f"{scope_kind}:{scope_key}:{name}"
+                existing = room.allocator_ladders(
+                    ladder_id=ladder_id,
+                    program=canonical_program(scope_key) if scope_kind == "program" else None,
+                    overlay_scope=scope_key if scope_kind == "crunch_overlay" else None,
+                    resolved=False,
+                )
+                if not existing.get("ok"):
+                    return existing
                 row = next(
                     (row for row in (existing.get("items") or ()) if row.get("ladder_id") == ladder_id), None
                 )
@@ -2245,6 +2255,7 @@ def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=
             allocator = Allocator(room.store)
             if bool(args.get("all")):
                 existing = room.allocator_ladders(
+                    scope_kind=scope_kind,
                     program=canonical_program(scope_key) if scope_kind == "program" else None,
                     overlay_scope=scope_key if scope_kind == "crunch_overlay" else None,
                     resolved=False,
@@ -2279,7 +2290,7 @@ def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=
         if action == "get":
             if not entity:
                 raise ValueError("allocator directive get needs a directive id")
-            answer = room.allocator_directives(limit=100)
+            answer = room.allocator_directives(directive_id=entity)
             if answer.get("error") or not answer.get("ok"):
                 return answer
             found = [row for row in answer.get("items") or () if row.get("directive_id") == entity]

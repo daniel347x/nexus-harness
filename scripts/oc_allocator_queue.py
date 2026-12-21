@@ -115,14 +115,16 @@ def _program_key(program) -> tuple[str | None, str]:
 def _entry_and_hold(room, program) -> tuple[dict | None, dict | None]:
     """The committed queue row for one program or key, and its one active hold."""
     prog, key_id = _program_key(program)
-    rows = _items(room.allocator_queue(program=prog, include_removed=True) if prog
-                  else room.allocator_queue(include_removed=True))
-    entry = next((row for row in rows
-                  if (row.get("queue_key") == key_id if prog is None else row.get("program") == prog)), None)
-    holds = _items(room.allocator_holds(program=prog, active_only=True) if prog
-                   else room.allocator_holds(active_only=True))
-    hold = next((row for row in holds
-                 if (row.get("queue_key") == key_id if prog is None else row.get("program") == prog)), None)
+    if prog is None:
+        rows = _items(room.allocator_queue(queue_key=key_id, include_removed=True))
+        holds = _items(room.allocator_holds(queue_key=key_id, active_only=True))
+        entry = next((row for row in rows if row.get("queue_key") == key_id), None)
+        hold = next((row for row in holds if row.get("queue_key") == key_id), None)
+        return entry, hold
+    rows = _items(room.allocator_queue(program=prog, include_removed=True))
+    holds = _items(room.allocator_holds(program=prog, active_only=True))
+    entry = next((row for row in rows if row.get("program") == prog), None)
+    hold = next((row for row in holds if row.get("program") == prog), None)
     return entry, hold
 
 

@@ -103,11 +103,11 @@ def queue_snapshot(room: Room) -> dict:
 
 
 def ladders_snapshot(room: Room) -> dict:
-    """The committed global ladder generation a mirror renders, read strictly through a Room."""
+    """The committed global ladder generation a mirror renders, selected at Room and read strictly through a Room."""
     with _snapshot_scope(room):
-        raw = _room_items(room.allocator_ladders(resolved=False), query="Room.allocator_ladders")
+        raw = _room_items(room.allocator_ladders(scope_kind="global", resolved=False), query="Room.allocator_ladders")
     ladders = sorted(
-        (row for row in raw if row.get("scope_kind") == "global"),
+        raw,
         key=lambda row: (str(row.get("ladder_name") or ""), str(row.get("ladder_id") or "")),
     )
     rungs = [dict(rung) for row in ladders for rung in (row.get("rungs") or ())]
