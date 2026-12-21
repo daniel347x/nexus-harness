@@ -325,3 +325,205 @@ def test_control_routes_reject_non_contract_body_shapes_without_a_control(app, t
         assert Room.over(store).manager_away()["data"]["revision"] is None
     finally:
         store.close()
+
+
+def _joined_real_away_fixture(tmp_path, monkeypatch):
+    """Real App HTTP, real field_ownership.toml, real oc_away and real Room over an isolated store."""
+    from pathlib import Path
+    import oc_away
+
+    store, proc = _open_full_store(tmp_path, monkeypatch)
+    repo_root = Path(__file__).resolve().parents[2]
+    identity.DEFAULT_OWNERSHIP_CONFIG.write_text(
+        (repo_root / "config" / "field_ownership.toml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    _insert_session(store, proc, PRIMARY_M444, seat="role:primary", seat_number=444, holds_seat=1, pid=4804)
+    real_open = app_room_hub.open_room
+
+    @contextmanager
+    def scoped_room():
+        with real_open(store.path) as room:
+            yield room
+
+    monkeypatch.setattr(app_room_hub, "open_room", scoped_room)
+    monkeypatch.setattr(oc_away, "_unit_read", lambda: {
+        "ok": True, "unit": oc_away.UNIT, "load_state": "loaded",
+        "active_state": "inactive", "sub_state": "dead",
+    })
+    return store, proc, oc_away
+
+
+@pytest.mark.parametrize(
+    "raw_operation,expected_operation,door",
+    [
+        pytest.param(OPERATION, OPERATION, "loopback", id="hyphenated-loopback"),
+        pytest.param(OPERATION.replace("-", ""), OPERATION, "loopback", id="compact_32_hex-loopback"),
+        pytest.param("{" + OPERATION + "}", OPERATION, "loopback", id="braced-loopback"),
+        pytest.param(f"urn:uuid:{OPERATION}", OPERATION, "loopback", id="urn_uuid-loopback"),
+        pytest.param("ABCDEF1234564789ABCDEF0123456789", "abcdef12-3456-4789-abcd-ef0123456789", "loopback", id="uppercase_hex-loopback"),
+        pytest.param(OPERATION.replace("-", ""), OPERATION, "cloudflare", id="compact_32_hex-cloudflare"),
+        pytest.param("{" + OPERATION + "}", OPERATION, "paired", id="braced-paired"),
+    ],
+)
+def test_app_away_set_canonicalizes_uuid_forms_through_real_adapter_and_catch_up(
+    app, tmp_path, monkeypatch, raw_operation, expected_operation, door,
+):
+    import json
+
+    store, proc, oc_away = _joined_real_away_fixture(tmp_path, monkeypatch)
+    try:
+        headers = door_headers(store, door)
+        expected_door = (
+            "loopback" if door == "loopback" else
+            "paired:cred-away" if door == "paired" else
+            "cloudflare_access:dan@example.test"
+        )
+        srv = app(store=store, access_verifier=verifier())
+        hold_code, held = srv.call("POST", "/api/away/set", {"hold": True, "requestId": raw_operation}, headers=headers)
+        assert hold_code == 200, held
+
+        original, _ = Mail(store).send(
+            kind="notice", to="role:primary", key="app-uuid-form-held",
+            body="Held routine message for App UUID canonicalization proof.",
+            attested_actor=True, act="mail", door=expected_door,
+        )
+
+        release_code, released = srv.call(
+            "POST", "/api/away/set", {"hold": False, "requestId": raw_operation}, headers=headers,
+        )
+        assert release_code == 200, released
+
+        stored_op = released["control"]["operation"]
+        release_rev = released["control"]["revision"]
+        starts: list[str] = []
+        captures: list[str] = []
+        status_during_http: dict[str, object] = {}
+
+        real_attested = identity.attested_unit
+
+        def attested(*, environ=None, **kwargs):
+            if environ and environ.get("TEST_CATCH_UP"):
+                return ("job", "oc-catch-up")
+            return real_attested(environ=environ, **kwargs)
+
+        monkeypatch.setattr(identity, "attested_unit", attested)
+
+        def start(store_arg, _room_arg, *, key, body, env):
+            starts.append(key)
+            _insert_session(store_arg, proc, "agy-app-uuid-writer", engine="antigravity",
+                            role="catch-up", pid=4899, alive=True)
+            row, _ = Mail(store_arg).send(
+                kind="steer", to="agy-app-uuid-writer", key=key, body=body,
+                attested_actor=True, act="scheduled_start", env=env,
+            )
+            with store_arg.write("state") as tx:
+                tx.execute(
+                    "UPDATE messages SET state='passed', passed_to='agy-app-uuid-writer', "
+                    "passed_seq=2, native_id='uuid-app-native', generation=1 WHERE id=?",
+                    (row["id"],),
+                )
+                tx.execute(
+                    "UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='agy-app-uuid-writer'"
+                )
+            digest_path = tmp_path / "transport" / stored_op / str(release_rev) / "0" / "digest.md"
+            tmp_digest = digest_path.with_suffix(".md.tmp-publish")
+            tmp_digest.write_text(f"Complete digest for M-{original['id']}.\n", encoding="utf-8")
+            tmp_digest.replace(digest_path)
+            status_code, status_payload = srv.call("GET", "/api/away/status", headers=headers)
+            status_during_http["code"] = status_code
+            status_during_http["payload"] = status_payload
+
+        def capture(text, operation):
+            captures.append(operation)
+            assert original["body"] in text
+            return "[ap:REPORT]"
+
+        result = oc_away.run(
+            store, env={"TEST_CATCH_UP": "1"}, scratch_root=tmp_path / "transport",
+            start_writer=start, live_input=lambda *a: {}, capture_report=capture,
+        )
+        status_after_code, status_after = srv.call("GET", "/api/away/status", headers=headers)
+        room = Room.over(store)
+        held_msg = room.message(held["control"]["id"])["data"]
+        released_msg = room.message(released["control"]["id"])["data"]
+        descriptor_row = room.message_by_key(f"away-batch:{expected_operation}")
+        report_row = room.message_by_key(f"catch-up:{expected_operation}")
+        original_after = room.message(original["id"])["data"]
+        parsed = [oc_away.parse_writer_key(key) for key in starts]
+
+        print(json.dumps({
+            "door": expected_door,
+            "raw_operation": raw_operation,
+            "expected_operation": expected_operation,
+            "held_operation": held["control"]["operation"],
+            "released_operation": released["control"]["operation"],
+            "writer_keys": starts,
+            "parsed": parsed,
+            "http_status_writers": len(
+                status_during_http.get("payload", {}).get("data", {}).get("writers", {}).get("data", [])
+            ),
+            "result": result,
+            "captures": captures,
+        }, ensure_ascii=False, default=str))
+
+        assert held["control"]["operation"] == expected_operation
+        assert held["control"]["mode"] == "holding"
+        assert held["control"]["sender"] == "app:oc-manager-app"
+        assert held["control"]["door"] == expected_door
+        assert held["status"]["data"]["operation"] == expected_operation
+        assert held_msg["author_kind"] == "app_notice"
+        assert held_msg["original_text"] is None and held_msg["reply_segments_json"] is None
+        assert released["control"]["mode"] == "catching_up"
+        assert released["control"]["operation"] == expected_operation
+        assert released["control"]["door"] == expected_door
+        assert released_msg["author_kind"] == "app_notice"
+        assert descriptor_row["ok"] is True
+        assert starts == [f"hold-manager-writer:{expected_operation}:{release_rev}:0:m1"]
+        assert parsed == [{
+            "operation": expected_operation, "revision": release_rev, "chunk": 0,
+            "phase": "m1", "covered_seq": None,
+        }]
+        assert status_during_http["code"] == 200
+        writers_during = status_during_http["payload"]["data"]["writers"]["data"]
+        assert len(writers_during) == 1
+        assert writers_during[0]["operation"] == expected_operation
+        assert writers_during[0]["revision"] == release_rev
+        assert writers_during[0]["chunk"] == 0
+        assert writers_during[0]["m1"]["key"] == starts[0]
+        assert result["ok"] is True and result["code"] == 0 and result["created"] is True
+        assert captures == [expected_operation]
+        assert report_row["ok"] is True and report_row["data"]["ref"] == "[ap:REPORT]"
+        assert report_row["data"]["state"] == "waiting"
+        assert status_after_code == 200 and len(status_after["data"]["writers"]["data"]) == 1
+        assert status_after["data"]["report_message"]["data"]["key"] == f"catch-up:{expected_operation}"
+        assert original_after["state"] == "waiting"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "bad_request_id",
+    ["not-a-uuid", "00000000-0000-4000-8000-00000000000z", f" {OPERATION} "],
+    ids=["plain_text", "bad_hex", "whitespace"],
+)
+@pytest.mark.parametrize("door", ["loopback", "cloudflare"])
+def test_app_away_set_rejects_invalid_request_id_without_writing(
+    app, tmp_path, monkeypatch, bad_request_id, door,
+):
+    store, _proc, _oc_away = _joined_real_away_fixture(tmp_path, monkeypatch)
+    try:
+        headers = door_headers(store, door)
+        srv = app(store=store, access_verifier=verifier())
+        code, answer = srv.call("POST", "/api/away/set", {"hold": True, "requestId": bad_request_id}, headers=headers)
+        assert code == 400, answer
+        assert answer["ok"] is False and answer["status"] == "invalid_argument", answer
+        assert "operation must be UUID text" in answer["error"]
+        assert Room.over(store).manager_away()["data"]["revision"] is None
+        assert store.read("SELECT id FROM messages WHERE kind='away'") == []
+        # Ordinary release when already not_holding remains untouched.
+        rel_code, rel = srv.call("POST", "/api/away/set", {"hold": False, "requestId": bad_request_id}, headers=headers)
+        assert rel_code == 200 and rel["ok"] is True and rel["control"] is None, rel
+        assert rel["status"]["data"]["mode"] == "not_holding"
+    finally:
+        store.close()

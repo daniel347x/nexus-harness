@@ -421,3 +421,176 @@ def test_prompt_and_unit_declare_no_extra_retry_owner(product):
                  "TimeoutStartSec=3600", "ExecStopPost=/bin/bash @OC_SH@ engine stopped"):
         assert line in text
     assert not (product.REPO / "scripts/systemd/oc-catch-up.timer").exists()
+
+
+def _clear_session_env(monkeypatch):
+    for name in (*identity.SESSION_ENV_VARS,
+                 "CC_CONTEXT_GENERATION", "CC_CONTEXT_BINDING",
+                 "AGY_CONTEXT_GENERATION", "AGY_CONTEXT_BINDING"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize(
+    "raw_operation,expected_operation",
+    [
+        pytest.param(OP, OP, id="hyphenated"),
+        pytest.param(OP.replace("-", ""), OP, id="compact_32_hex"),
+        pytest.param("{" + OP + "}", OP, id="braced"),
+        pytest.param(f"urn:uuid:{OP}", OP, id="urn_uuid"),
+        pytest.param("ABCDEF1234564789ABCDEF0123456789", "abcdef12-3456-4789-abcd-ef0123456789", id="uppercase_hex"),
+        pytest.param("ABCDEF12-3456-4789-ABCD-EF0123456789", "abcdef12-3456-4789-abcd-ef0123456789", id="uppercase_hyphenated"),
+    ],
+)
+def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
+    tmp_path, monkeypatch, capsys, product, raw_operation, expected_operation,
+):
+    db_path = tmp_path / "engine.sqlite3"
+    with Store.open(db_path, create=True) as db:
+        for _, ensure in cutover.KEPT_SCHEMA_ENSURERS:
+            ensure(db)
+        _session(db, "ses-primary", primary=True)
+        _session(db, "ses-sender")
+
+    inert_unit = lambda: {"ok": True, "unit": product.UNIT, "load_state": "loaded",
+                          "active_state": "inactive", "sub_state": "dead"}
+    _clear_session_env(monkeypatch)
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses-primary")
+    monkeypatch.setattr(product, "_unit_read", inert_unit)
+
+    hold_code = product.main(["hold", "--operation", raw_operation])
+    held = json.loads(capsys.readouterr().out)
+    assert hold_code == 0 and held["ok"] is True
+
+    with Store.open(db_path) as db:
+        original = _insert(db, "cli-uuid-form-held")
+
+    release_code = product.main(["release"])
+    released = json.loads(capsys.readouterr().out)
+    assert release_code == 0 and released["ok"] is True
+
+    stored_op = released["control"]["operation"]
+    release_rev = released["control"]["revision"]
+    starts: list[str] = []
+    captures: list[str] = []
+    status_during_run: dict[str, object] = {}
+
+    with Store.open(db_path) as db:
+        room = Room.over(db)
+        monkeypatch.setattr(identity, "attested_unit", lambda **k: ("job", "oc-catch-up"))
+
+        def start(store_arg, room_arg, *, key, body, env):
+            starts.append(key)
+            _session(store_arg, "agy-uuid-writer", engine="antigravity")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET role='catch-up' WHERE id='agy-uuid-writer'")
+            row, _ = product.Mail(store_arg).send(
+                kind="steer", to="agy-uuid-writer", key=key, body=body,
+                attested_actor=True, act="scheduled_start", env=env,
+            )
+            with store_arg.write("state") as tx:
+                tx.execute(
+                    "UPDATE messages SET state='passed', passed_to='agy-uuid-writer', "
+                    "passed_seq=2, native_id='uuid-cli-native', generation=1 WHERE id=?",
+                    (row["id"],),
+                )
+                tx.execute(
+                    "UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='agy-uuid-writer'"
+                )
+            digest_path = tmp_path / "transport" / stored_op / str(release_rev) / "0" / "digest.md"
+            tmp_digest = digest_path.with_suffix(".md.tmp-publish")
+            tmp_digest.write_text(f"Complete digest for M-{original['id']}.\n", encoding="utf-8")
+            tmp_digest.replace(digest_path)
+            status_during_run.update(product.status(room_arg, unit_reader=inert_unit))
+
+        def capture(text, operation):
+            captures.append(operation)
+            assert original["body"] in text
+            return "[ap:REPORT]"
+
+        result = product.run(
+            db, env={}, scratch_root=tmp_path / "transport", start_writer=start,
+            live_input=lambda *a: {}, capture_report=capture,
+        )
+        status_after_run = product.status(room, unit_reader=inert_unit)
+        report_row = room.message_by_key(f"catch-up:{expected_operation}")
+        descriptor_row = room.message_by_key(f"away-batch:{expected_operation}")
+        original_after = _row(db, original["id"])
+
+    parsed = [product.parse_writer_key(key) for key in starts]
+    print(json.dumps({
+        "door": "cli",
+        "raw_operation": raw_operation,
+        "expected_operation": expected_operation,
+        "held_operation": held["control"]["operation"],
+        "released_operation": released["control"]["operation"],
+        "writer_keys": starts,
+        "parsed": parsed,
+        "status_during_writers": len(status_during_run.get("data", {}).get("writers", {}).get("data", [])),
+        "result": result,
+        "captures": captures,
+    }, ensure_ascii=False, default=str))
+
+    assert held["control"]["operation"] == expected_operation
+    assert held["control"]["sender"] == "ses-primary"
+    assert held["control"]["door"] is None
+    assert held["status"]["data"]["operation"] == expected_operation
+    assert released["control"]["mode"] == "catching_up"
+    assert released["control"]["operation"] == expected_operation
+    assert descriptor_row["ok"] is True
+    assert starts == [f"hold-manager-writer:{expected_operation}:{release_rev}:0:m1"]
+    assert parsed == [{
+        "operation": expected_operation, "revision": release_rev, "chunk": 0,
+        "phase": "m1", "covered_seq": None,
+    }]
+    assert status_during_run["ok"] is True
+    writers_during = status_during_run["data"]["writers"]["data"]
+    assert len(writers_during) == 1
+    assert writers_during[0]["operation"] == expected_operation
+    assert writers_during[0]["revision"] == release_rev
+    assert writers_during[0]["chunk"] == 0
+    assert writers_during[0]["m1"]["key"] == starts[0]
+    assert result["ok"] is True and result["code"] == 0 and result["created"] is True
+    assert captures == [expected_operation]
+    assert report_row["ok"] is True and report_row["data"]["ref"] == "[ap:REPORT]"
+    assert report_row["data"]["state"] == "waiting"
+    assert status_after_run["ok"] is True and len(status_after_run["data"]["writers"]["data"]) == 1
+    assert status_after_run["data"]["report_message"]["data"]["key"] == f"catch-up:{expected_operation}"
+    assert original_after["state"] == "waiting"
+
+
+@pytest.mark.parametrize(
+    "bad_operation",
+    ["not-a-uuid", "", "11111111-1111-4111-8111-11111111111z", f" {OP} "],
+    ids=["plain_text", "empty", "bad_hex", "whitespace"],
+)
+def test_cli_hold_rejects_invalid_operation_and_preserves_authority(
+    tmp_path, monkeypatch, capsys, product, bad_operation,
+):
+    db_path = tmp_path / "engine.sqlite3"
+    with Store.open(db_path, create=True) as db:
+        for _, ensure in cutover.KEPT_SCHEMA_ENSURERS:
+            ensure(db)
+        _session(db, "ses-primary", primary=True)
+        _session(db, "ses-sender")
+
+    _clear_session_env(monkeypatch)
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses-primary")
+
+    code = product.main(["hold", "--operation", bad_operation])
+    answer = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert answer == {"ok": False, "code": "invalid_argument", "message": "operation must be UUID text"}
+    with Store.open(db_path) as db:
+        assert Room.over(db).manager_away()["data"]["revision"] is None
+        assert db.read("SELECT id FROM messages WHERE kind='away'") == []
+
+    # Non-primary caller with a valid compact UUID still refuses no_authority and writes nothing.
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses-sender")
+    unauth_code = product.main(["hold", "--operation", OP.replace("-", "")])
+    unauth = json.loads(capsys.readouterr().out)
+    assert unauth_code == 1 and unauth["code"] == "no_authority"
+    with Store.open(db_path) as db:
+        assert Room.over(db).manager_away()["data"]["revision"] is None
+        assert db.read("SELECT id FROM messages WHERE kind='away'") == []

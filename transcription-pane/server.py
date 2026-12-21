@@ -2741,9 +2741,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._away_set_route,
     #   slice_labels=opc-away,opc-app-surface,
     #   kind=ast,
-    #   comment=CLASS_A Hold/Release forwards the existing verified request door to the sole ManagerAway acts. Read the current operation fresh through request-scoped Room on release; preserve a committed control separately from any failed later status read. No unit start or App state writer.,
+    #   comment=CLASS_A Hold/Release canonicalizes hold requestId to lowercase hyphenated 36-char UUID text before ManagerAway.set_hold (refusing invalid_argument without writing) and forwards the existing verified request door to the sole ManagerAway acts. Read the current operation fresh through request-scoped Room on release; preserve a committed control separately from any failed later status read. No unit start or App state writer.,
     # ]
     def _away_set_route(self, query):
+        """CLASS_A Hold/Release: canonicalize hold requestId to lowercase hyphenated 36-char UUID text before ManagerAway.set_hold."""
         door = self._admit_write("/api/away/set")
         args = self._json_args(query)
         if (set(args) != {"hold", "requestId"} or not isinstance(args["hold"], bool)
@@ -2752,8 +2753,12 @@ class Handler(BaseHTTPRequestHandler):
         from engine.msg.away import ManagerAway
         control = None
         if args["hold"]:
+            try:
+                operation = str(uuid.UUID(args["requestId"]))
+            except (ValueError, TypeError, AttributeError):
+                raise StateRefused("invalid_argument", "operation must be UUID text") from None
             with request_store(self) as store:
-                control = ManagerAway(store).set_hold(args["requestId"], attested_actor=True, door=door,
+                control = ManagerAway(store).set_hold(operation, attested_actor=True, door=door,
                     env=getattr(self.server, "attestation_env", None))
         else:
             import app_room_hub

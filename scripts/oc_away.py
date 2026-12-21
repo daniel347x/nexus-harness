@@ -569,7 +569,22 @@ def run(
         return {"ok": False, "code": 1, "reason": str(exc), "error_type": type(exc).__name__}
 
 
+def _canonical_operation(value: str) -> str:
+    """Canonicalize admitted UUID text to lowercase hyphenated 36-character form."""
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        raise StateRefused("invalid_argument", "operation must be UUID text") from None
+
+
+# @beacon[
+#   id=oc-away@main,
+#   slice_labels=opc-away,opc-mail,
+#   kind=ast,
+#   comment=CLI entry point for oc.sh away (status, hold, release, retry, run). Canonicalizes hold --operation to lowercase hyphenated 36-char UUID text before ManagerAway.set_hold (refusing invalid_argument without writing); leaves the sole writer-key grammar and shared ManagerAway owner unchanged.,
+# ]
 def main(argv: list[str] | None = None) -> int:
+    """Run one oc.sh away CLI verb against Store, canonicalizing hold --operation before ManagerAway.set_hold."""
     parser = argparse.ArgumentParser(description=__doc__)
     verbs = parser.add_subparsers(dest="verb", required=True)
     for name in ("status", "hold", "release", "retry", "run"):
@@ -591,7 +606,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.verb == "retry":
                 result = retry(store, operation=args.operation, expected_revision=args.expected_revision)
             elif args.verb == "hold":
-                control = ManagerAway(store).set_hold(args.operation)
+                control = ManagerAway(store).set_hold(_canonical_operation(args.operation))
                 result = {"ok": True, "control": control, "status": status(room)}
             else:
                 current = _data(room.manager_away())
