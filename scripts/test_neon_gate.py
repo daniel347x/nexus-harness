@@ -105,16 +105,18 @@ def _seed_session(
     holds_seat: int = 0,
     generation: int | None = 1,
     binding_token: str | None = None,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
 ) -> dict[str, str]:
     binding_sha = _sha256_hex(binding_token) if binding_token is not None else None
     with store.write("state") as tx:
         tx.execute(
+            # [ap:40QKKD] rev 5 §§2.1, 4.1: an act-stop records state and its native generation.
             """INSERT INTO sessions (
                    id, engine, role, generation, binding_sha256,
-                   seat, holds_seat, covered_seq, close_requested_at, close_on_done
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0)""",
-            (sid, engine, role, generation, binding_sha, seat, holds_seat, close_requested_at),
+                   seat, holds_seat, covered_seq, live_state, stop_act_generation, close_on_done
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0)""",
+            (sid, engine, role, generation, binding_sha, seat, holds_seat, live_state,
+             generation if live_state == "stopped" and engine != "opencode" else None),
         )
     if engine == "claude":
         env = {"CC_CONTEXT_EXECUTION_ID": sid}
@@ -419,9 +421,9 @@ def test_set_gate_attestation_roles_and_strict_cas() -> None:
             store, "cc-desk", engine="claude", role="desk", seat="role:desk", holds_seat=1,
             generation=1, binding_token="tok-desk",
         )
-        closed_env = _seed_session(
+        stopped_env = _seed_session(
             store, "cc-closed-primary", engine="claude", role="manager", generation=1,
-            binding_token="tok-closed", close_requested_at=100.0,
+            binding_token="tok-closed", live_state="stopped",
         )
 
         # Invalid arguments refuse before write.
@@ -442,7 +444,6 @@ def test_set_gate_attestation_roles_and_strict_cas() -> None:
             (None, {"CC_CONTEXT_EXECUTION_ID": "cc-primary", "OPENCODE_SESSION_ID": "ses_x"}, "several_identities"),
             ("cc-other", primary_cc_env, "identity_mismatch"),
             ("cc-unknown", {"CC_CONTEXT_EXECUTION_ID": "cc-unknown", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "x"}, "no_session_row"),
-            ("cc-closed-primary", closed_env, "close_requested"),
             ("cc-primary", {**primary_cc_env, "CC_CONTEXT_GENERATION": "1"}, "stale_generation"),
             ("cc-primary", {**primary_cc_env, "CC_CONTEXT_BINDING": "wrong-token"}, "binding_mismatch"),
             ("agy-alloc", {**alloc_agy_env, "AGY_CONTEXT_GENERATION": "9"}, "stale_generation"),
@@ -454,7 +455,8 @@ def test_set_gate_attestation_roles_and_strict_cas() -> None:
             assert exc.value.code == expected_code, f"expected {expected_code}, got {exc.value.code}"
 
         # Non-authorized roles refuse no_authority.
-        for bad_env in (worker_env, cond_env, inbox_env, desk_env):
+        # [ap:40QKKD] rev 5 §§2.1, 4.1, 5.1: stopped callers authenticate; this one holds no seat.
+        for bad_env in (worker_env, cond_env, inbox_env, desk_env, stopped_env):
             with pytest.raises(StateRefused) as exc:
                 set_gate(store, state="open", expected_version=0, env=bad_env)
             assert exc.value.code == "no_authority"

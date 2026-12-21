@@ -80,8 +80,8 @@ def test_dead_owner_publishing_recovers_and_converges(world, monkeypatch):
     assert dict(world.store.read("SELECT * FROM prog_boom_accounts")[0]) == before
 
 
-def test_retry_only_after_gone_or_close() -> None:
-    """Stage completion requires I-9 process gone or an OpenCode closed row (flag or everyday park)."""
+def test_retry_only_after_gone_or_stop() -> None:
+    """Stage completion requires I-9 process gone or an OpenCode stopped row."""
     assert research._seat_terminal_end({"id": "cc-1", "engine": "claude", "process": "alive"}) is None
     assert research._seat_terminal_end({"id": "cc-2", "engine": "claude", "process": "not known"}) is None
     assert research._seat_terminal_end({"id": "cc-3", "engine": "claude", "process": "gone"}) == {
@@ -91,18 +91,13 @@ def test_retry_only_after_gone_or_close() -> None:
     assert research._seat_terminal_end({"id": "agy-2", "engine": "antigravity", "process": "gone"}) == {
         "phase": "gone", "category": "process_gone",
     }
+    # [ap:40QKKD] rev 5 §§2.1, 2.2, 4.1: OpenCode has running and stopped states, not park kinds.
     assert research._seat_terminal_end({
-        "id": "ses_1", "engine": "opencode", "close_requested_at": None, "parked_reason": None,
+        "id": "ses_1", "engine": "opencode", "live_state": "running",
     }) is None
     assert research._seat_terminal_end({
-        "id": "ses_1i", "engine": "opencode", "close_requested_at": None, "parked_reason": "idle",
-    }) is None
-    assert research._seat_terminal_end({
-        "id": "ses_2", "engine": "opencode", "close_requested_at": 1_700_000_500.0, "parked_reason": None,
-    }) == {"phase": "gone", "category": "close_requested"}
-    assert research._seat_terminal_end({
-        "id": "ses_3", "engine": "opencode", "close_requested_at": None, "parked_reason": "everyday",
-    }) == {"phase": "gone", "category": "parked_everyday"}
+        "id": "ses_2", "engine": "opencode", "live_state": "stopped",
+    }) == {"phase": "stopped", "category": "stopped"}
 
 
 def test_working_states_only_check_accepts_terminal_null_owner_cohorts(world):
