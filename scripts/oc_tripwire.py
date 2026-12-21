@@ -231,15 +231,9 @@ def resolve_registry_path(registry_path: str | Path | None = None) -> Path:
 
 # @beacon[
 #   id=oc-tripwire@load_unit_registry,
-#   slice_labels=opc-tripwire,
-#   kind=ast,
-#   comment=Fail-closed parser of the ONE declared Engine Room [[units]] registry (config/field_ownership.toml, X-12): validates non-empty [[units]], unique unit/timer names, manager in {system,user}, valid class, and required halt_class in {pause,run} on every timer-bearing row.,
-# ]
-# @beacon[
-#   id=oc-tripwire@load_unit_registry,
 #   slice_labels=opc-tripwire,opc-engine-check,opc-away,
 #   kind=ast,
-#   comment=Validate the one unit registry. on_demand_job requires halt_class without requiring or synthesizing a timer; timer_job retains strict timer validation.,
+#   comment=Fail-closed parser of the ONE declared Engine Room [[units]] registry (config/field_ownership.toml, X-12): validates non-empty [[units]], unique unit/timer names, manager in {system,user}, valid class, and required halt_class in {pause,run} on every timer-bearing row. | Validate the one unit registry. on_demand_job requires halt_class without requiring or synthesizing a timer; timer_job retains strict timer validation.,
 # ]
 def load_unit_registry(registry_path: str | Path | None = None) -> list[dict[str, Any]]:
     """Read and validate the ONE Engine Room [[units]] registry fail-closed."""
