@@ -71,8 +71,9 @@ class Room:
     def __init__(self, sessions=(), messages=()):
         self.sessions, self.message_rows, self.calls = list(sessions), list(messages), []
 
-    def open_sessions(self, *, engine=None, role=None, live=True):
-        self.calls.append(("open_sessions", engine, role, live))
+    # [ap:40QKKD] rev 5 §2.2: Room.open_sessions deleted and replaced by Room.running_sessions.
+    def running_sessions(self, *, engine=None, role=None, live=True):
+        self.calls.append(("running_sessions", engine, role, live))
         return {"ok": True, "items": [row for row in self.sessions if row["engine"] == engine], "has_more": False, "next_cursor": None}
 
     def session(self, sid, *, live=True):
@@ -155,7 +156,8 @@ def test_live_neon_conversations_are_discovered_by_room_and_read_from_the_record
     found = mt.entries(conv, reduced)
     assert [e.who for e in found] == ["other", "manager", "other"]       # Neon carries no native id of ours
     assert found[0].senders == {"not recorded": 1} and found[1].text == "The Neon Manager replies here."
-    assert ("open_sessions", "antigravity", "manager", False) in room.calls
+    # [ap:40QKKD] rev 5 §2.2: Room.open_sessions replaced by Room.running_sessions.
+    assert ("running_sessions", "antigravity", "manager", False) in room.calls
 
 
 def test_live_neon_l1_words_are_promoted_and_their_conversation_link_is_not_known(tmp_path):

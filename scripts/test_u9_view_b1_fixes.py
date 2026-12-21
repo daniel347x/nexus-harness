@@ -92,7 +92,8 @@ class _MinimalRoom:
         del program, home_program, limit, cursor
         return {"ok": True, "items": [], "has_more": False}
 
-    def open_sessions(self, *, engine=None, role=None, program=None, socket=None) -> dict:
+    # [ap:40QKKD] rev 5 §2.2: Room.open_sessions deleted and replaced by Room.running_sessions.
+    def running_sessions(self, *, engine=None, role=None, program=None, socket=None) -> dict:
         del engine, role, program, socket
         return {"ok": True, "items": [], "has_more": False}
 

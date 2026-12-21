@@ -44,7 +44,7 @@ def _seed_session(
     holds_seat: int = 0,
     generation: int | None = None,
     binding_secret: str | None = None,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
 ) -> None:
     binding_sha = hashlib.sha256(binding_secret.encode("utf-8")).hexdigest() if binding_secret else None
     tx.execute(
@@ -55,7 +55,7 @@ def _seed_session(
             spool, read_offset, seat, seat_number, holds_seat, seat_input,
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
-            started_at, started_by_job, close_requested_at, close_requested_by,
+            started_at, started_by_job, live_state,
             engine_session_id, program_kind, transcript_path, run_dir, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
@@ -65,7 +65,7 @@ def _seed_session(
             NULL, NULL, ?, ?, ?, NULL,
             0, NULL, NULL,
             NULL, NULL, NULL,
-            100.0, NULL, ?, NULL,
+            100.0, NULL, ?,
             NULL, ?, NULL, ?, NULL,
             NULL, 0, NULL, NULL, NULL
         )""",
@@ -80,7 +80,7 @@ def _seed_session(
             seat,
             1 if seat is not None else None,
             holds_seat,
-            close_requested_at,
+            live_state,
             "program" if program is not None else "freestanding",
             "/tmp/run" if engine != "opencode" else None,
         ),
@@ -201,12 +201,13 @@ def test_declare_only_from_null_by_primary(tmp_path):
                 holds_seat=1,
             )
             _seed_session(tx, "ses_free", engine="opencode", role="worker")
+            # [ap:40QKKD] rev 5 §1.1 B/§2.1: close_requested_at retired; stopped row uses live_state='stopped'.
             _seed_session(
                 tx,
-                "ses_closed_mgr",
+                "ses_stopped_mgr",
                 engine="opencode",
                 role="manager",
-                close_requested_at=150.0,
+                live_state="stopped",
             )
             _seed_null_kind_program(tx, "[ap:PRG101]")
             _seed_null_kind_program(tx, "[ap:PRG102]")
@@ -251,15 +252,28 @@ def test_declare_only_from_null_by_primary(tmp_path):
                 )
             assert exc.value.code == "binding_mismatch"
 
+            # [ap:40QKKD] rev 5 §1.1 B/§2.1/§4.1: check_caller retired close_requested/caller_parked;
+            # absent caller refuses no_session_row, while an unseated stopped manager passes check_caller
+            # and refuses no_authority on the role:primary hold check.
             with pytest.raises(StateRefused) as exc:
                 programs.declare_kind(
                     tx,
                     id="[ap:PRG101]",
                     kind="quick",
-                    caller="ses_closed_mgr",
+                    caller="ses_missing",
                     env={},
                 )
-            assert exc.value.code == "close_requested"
+            assert exc.value.code == "no_session_row"
+
+            with pytest.raises(StateRefused) as exc:
+                programs.declare_kind(
+                    tx,
+                    id="[ap:PRG101]",
+                    kind="quick",
+                    caller="ses_stopped_mgr",
+                    env={},
+                )
+            assert exc.value.code == "no_authority"
 
             # Refusal 2: non-primary caller refused with seat named (program lead and unseated worker).
             with pytest.raises(StateRefused) as exc:

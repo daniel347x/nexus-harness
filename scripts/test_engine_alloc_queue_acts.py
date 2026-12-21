@@ -21,6 +21,9 @@ import oc_allocator_queue as queue  # noqa: E402
 def _setup_store() -> Store:
     store = Store.memory()
     state_schema.ensure(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.session/Room.program reads purges by PK.
+    from engine.purge import schema as purge_schema
+    purge_schema.ensure(store)
     Allocator(store)
     with store.write("state") as tx:
         for pid in ("[ap:QACT01]", "[ap:QACT02]"):

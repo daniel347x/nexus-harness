@@ -13,6 +13,7 @@ from pathlib import Path
 
 import claude_records
 import oc_telemetry as T
+from engine.purge.schema import ensure as ensure_purge
 from engine.room import Room
 from engine.state.schema import ensure as ensure_state
 from engine.store import Store
@@ -44,6 +45,8 @@ def _room_inventory(tmp_path: Path) -> tuple[T.Inventory, Store, Path]:
     transcript = _transcript(tmp_path / "claude.jsonl")
     store = Store.memory()
     ensure_state(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.session reads purges by PK.
+    ensure_purge(store)
     with store.write("state") as tx:
         tx.execute(
             "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, "
