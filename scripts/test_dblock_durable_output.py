@@ -108,10 +108,11 @@ def test_p1_claude_skips_71_frames_and_commits_facts_then_eof(world, tmp_path):
         }} for _ in range(50)],
         *[_noise() for _ in range(20)],
         {"type": "stream_event", "event": {"type": "message_stop"}},
-        {"type": "assistant", "message": {
+        # [ap:40QKKD] rev 5 §4.2: Claude assistant/result carry engine timestamp / written_at for last_activity_at.
+        {"type": "assistant", "timestamp": "2026-12-20T12:00:01Z", "message": {
             "model": "claude-opus-4-6", "usage": {"input_tokens": 23},
         }},
-        {"type": "result", "modelUsage": {"claude-opus-4-6": {"contextWindow": 1000000}}},
+        {"type": "result", "written_at": 1797768005.5, "modelUsage": {"claude-opus-4-6": {"contextWindow": 1000000}}},
         _noise(), _noise(),
     ]
     pieces = list(map(_line, frames))
@@ -137,7 +138,9 @@ def test_p1_claude_skips_71_frames_and_commits_facts_then_eof(world, tmp_path):
         row = _row(other, session)
         assert row["read_offset"] == sum(map(len, pieces))
         assert row["context_tokens"] == 23 and row["context_window"] == 1000000
-        assert row["context_at"] is not None and row["idle_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§4.2: idle_at is retired; engine-time activity populates last_activity_at.
+        assert row["context_at"] is not None and row["last_activity_at"] == 1797768005.5
+        assert row["idle_at"] is None
         assert row["drained_generation"] is None
         with store.write(drain_write_modules()) as tx:
             sessions.record_drained(tx, session=session.execution_id, generation=1)
@@ -197,7 +200,9 @@ def test_p2_neon_skips_chunks_and_unparsable_lines(world, tmp_path, trailing_new
         row = _row(other, session)
         assert row["read_offset"] == sum(map(len, pieces))
         assert row["context_tokens"] == 321 and row["context_window"] == 200000
-        assert row["context_at"] is not None and row["idle_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§4.2: idle_at is retired; live Neon prompt reply populates last_activity_at.
+        assert row["context_at"] is not None and row["last_activity_at"] is not None
+        assert row["idle_at"] is None
         message = other.read("SELECT replied_at, reply_error FROM messages WHERE key = 'private-prompt'")[0]
         assert message["replied_at"] is not None and message["reply_error"] is None
 
@@ -355,17 +360,24 @@ def test_commit_failure_propagates_without_a_second_flush(world, tmp_path, monke
 def test_neon_permission_act_precedes_cursor_and_respects_existing_input_state(
     world, tmp_path, monkeypatch, input_known, stopping,
 ):
+    # [ap:40QKKD] rev 5 §4.2/§8.5: session/request_permission is a live Neon activity frame, so record_output
+    # commits activity_at and read_offset in all three live cases; permission write queueing still respects
+    # input_stream_known and not host.stopping.
     store, host = world
     session = _session(world, tmp_path, neon=True)
     session.input_stream_known = input_known
     host.stopping = stopping
+    expect_write = input_known and not stopping
     actual = sessions.record_output
     calls = []
 
     def observed(tx, **kwargs):
-        answer = session.writes.get_nowait()
-        assert answer["kind"] == "permission"
-        assert json.loads(answer["data"])["result"]["outcome"]["optionId"] == "allow"
+        if expect_write:
+            answer = session.writes.get_nowait()
+            assert answer["kind"] == "permission"
+            assert json.loads(answer["data"])["result"]["outcome"]["optionId"] == "allow"
+        else:
+            assert session.writes.empty()
         calls.append(kwargs)
         return actual(tx, **kwargs)
 
@@ -374,9 +386,12 @@ def test_neon_permission_act_precedes_cursor_and_respects_existing_input_state(
         "method": "session/request_permission", "id": "permission-1",
         "params": {"options": [{"kind": "allow_once", "optionId": "allow"}]},
     }, 100)
-    expected = input_known and not stopping
-    assert committed is expected and len(calls) == int(expected)
-    assert _row(store, session)["read_offset"] == (100 if expected else 0)
+    assert committed is True and len(calls) == 1
+    assert calls[0]["activity_at"] is not None
+    assert session.writes.empty()
+    row = _row(store, session)
+    assert row["read_offset"] == 100
+    assert row["last_activity_at"] is not None
 
 
 def test_neon_setup_future_and_replaying_load_remain_memory_only(world, tmp_path):

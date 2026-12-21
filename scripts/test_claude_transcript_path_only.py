@@ -72,13 +72,14 @@ class _FakeRoom:
             }
         return {"ok": True, "data": dict(hits[0])}
 
-    def open_sessions(
+    # [ap:40QKKD] rev 5 §2.1/§2.2: Room.open_sessions deleted; Room.running_sessions filters live_state == 'running'.
+    def running_sessions(
         self, *, engine=None, role=None, parent=None, socket=None, program=None, live: bool = True
     ) -> dict:
         del live
         items = []
         for sid, row in sorted(self._sessions.items()):
-            if row.get("close_requested_at") is not None:
+            if row.get("live_state") != "running":
                 continue
             if engine and row.get("engine") != engine:
                 continue
@@ -241,7 +242,7 @@ def test_oc_claude_view_uses_room_transcript_path_no_scan(tmp_path: Path) -> Non
                 "engine": "claude",
                 "role": "worker",
                 "transcript_path": str(tp),
-                "close_requested_at": None,
+                "live_state": "running",  # [ap:40QKKD] rev 5 §2.1/§2.2
             }
         }
     )
@@ -279,7 +280,7 @@ def _assert_cli_missing_transcript_path() -> None:
                 "engine": "claude",
                 "role": "worker",
                 "transcript_path": None,
-                "close_requested_at": None,
+                "live_state": "running",  # [ap:40QKKD] rev 5 §2.1/§2.2
             }
         }
     )
@@ -314,7 +315,8 @@ def _assert_cli_closed_precutover_session(tmp_path: Path) -> None:
                     "engine": "claude",
                     "role": "manager",
                     "transcript_path": None,
-                    "close_requested_at": 1700000005.0,
+                    # [ap:40QKKD] rev 5 §2.1/§2.2: _is_historical_room_row checks live_state=='stopped', not retired close_requested_at.
+                    "live_state": "stopped",
                 }
             }
         )
@@ -327,9 +329,10 @@ def _assert_cli_closed_precutover_session(tmp_path: Path) -> None:
 
 
 def _assert_app_closed_precutover_session(tmp_path: Path) -> None:
-    decision = history_archive.select_copy(KEY, {"transcript_path": None, "close_requested_at": 100.0})
+    # [ap:40QKKD] rev 5 §2.1/§2.2: select_copy checks live_state=='stopped' instead of retired close_requested_at.
+    decision = history_archive.select_copy(KEY, {"transcript_path": None, "live_state": "stopped"})
     assert decision["copy"] == "historical"
-    assert "close requested" in decision["reason"]
+    assert "stopped" in decision["reason"]
     # Every History answer is the closed, labelled copy field; no live-shaped page carries it.
     assert history_archive._answer("complete")["copy"] == "historical"
     live = claude_reader.ClaudeReader().events(_app_facts(_write_app_transcript(tmp_path, _app_rows())))
@@ -358,7 +361,7 @@ def _assert_cli_live_read_error(tmp_path: Path) -> None:
                     "engine": "claude",
                     "role": "worker",
                     "transcript_path": str(corrupt),
-                    "close_requested_at": None,
+                    "live_state": "running",  # [ap:40QKKD] rev 5 §2.1/§2.2
                 }
             }
         )
@@ -376,8 +379,8 @@ def _assert_app_live_read_error(tmp_path: Path) -> None:
         claude_reader.ClaudeReader().events(_app_facts(broken))
     assert exc.value.code == "read_failed"
     assert str(broken) in str(exc.value) and exc.value.line == 2
-    # The recorded facts still say live: the failure was not allowed to change the source.
-    assert history_archive.select_copy(KEY, {"transcript_path": str(broken), "close_requested_at": None})["copy"] == "live"
+    # The recorded facts still say live: the failure was not allowed to change the source ([ap:40QKKD] rev 5 §2.1/§2.2).
+    assert history_archive.select_copy(KEY, {"transcript_path": str(broken), "live_state": "running"})["copy"] == "live"
 
 
 def test_live_read_error_fails_by_name_not_history(tmp_path: Path) -> None:
@@ -525,7 +528,7 @@ def test_running_accounts_starred_peek_and_session_display() -> None:
                 "login": "acct-a",
                 "model": "anthropic/claude-opus-5-5",
                 "label": "Conductor -001",
-                "close_requested_at": None,
+                "live_state": "running",  # [ap:40QKKD] rev 5 §2.1/§2.2
             },
             "agy-bbbb": {
                 "id": "agy-bbbb",
@@ -538,7 +541,7 @@ def test_running_accounts_starred_peek_and_session_display() -> None:
                 "login": None,
                 "model": "antigravity/gemini-4-neon",
                 "label": "Worker B",
-                "close_requested_at": None,
+                "live_state": "running",  # [ap:40QKKD] rev 5 §2.1/§2.2
             },
         },
         programs={

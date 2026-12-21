@@ -86,7 +86,8 @@ def test_missing_context_is_not_known_and_never_zeroed(context_world, tmp_path, 
 
 
 @pytest.mark.parametrize("engine", ["claude", "antigravity"])
-@pytest.mark.parametrize("failure", ["stale_generation", "binding_mismatch", "no_session_row", "close_requested"])
+# [ap:40QKKD] rev 5 §2.1/§4.3/§5.1: close_requested retired; check_caller no longer refuses stopped rows.
+@pytest.mark.parametrize("failure", ["stale_generation", "binding_mismatch", "no_session_row"])
 def test_i3_refusals_are_structured_tool_errors(context_world, tmp_path, engine, failure):
     env = _bound(context_world, tmp_path, engine)
     prefix = "CC" if engine == "claude" else "AGY"
@@ -97,15 +98,33 @@ def test_i3_refusals_are_structured_tool_errors(context_world, tmp_path, engine,
         env[f"{prefix}_CONTEXT_BINDING"] = "another-private-context-binding-for-tests"
     else:
         with context_world.write("state") as tx:
-            if failure == "no_session_row":
-                tx.execute("DELETE FROM sessions WHERE id = ?", (sid,))
-            else:
-                tx.execute("UPDATE sessions SET close_requested_at = 9 WHERE id = ?", (sid,))
+            tx.execute("DELETE FROM sessions WHERE id = ?", (sid,))
     handle = adapter.handle_message if engine == "claude" else neon.handle
     result = handle(CALL, env, room=Room(context_world))["result"]
     assert result["isError"] is True
     assert result["structuredContent"]["ok"] is False
     assert result["structuredContent"]["code"] == failure
+    assert TOKEN not in json.dumps(result)
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+def test_stopped_session_stays_valid_for_i3_context_reads(context_world, tmp_path, engine):
+    # [ap:40QKKD] rev 5 §2.1/§4.3/§5.1: act-stopped session remains valid for I-3 context_status reads.
+    env = _bound(context_world, tmp_path, engine)
+    prefix = "CC" if engine == "claude" else "AGY"
+    sid = env[f"{prefix}_CONTEXT_EXECUTION_ID"]
+    with context_world.write("state") as tx:
+        tx.execute(
+            "UPDATE sessions SET live_state = 'stopped', stop_act_generation = 1 WHERE id = ?",
+            (sid,),
+        )
+    handle = adapter.handle_message if engine == "claude" else neon.handle
+    result = handle(CALL, env, room=Room(context_world))["result"]
+    assert result["isError"] is False
+    report = result["structuredContent"]
+    assert report["ok"] is True
+    assert report["state"] == "ok"
+    assert report["context_tokens"] == 18337
     assert TOKEN not in json.dumps(result)
 
 

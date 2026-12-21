@@ -40,49 +40,50 @@ def _seed_store(tmp_path: Path, name: str = "u2c1.sqlite3") -> Path:
                 "INSERT INTO programs (id, kind, title, lifecycle, excluded_families, started_at, started_by) "
                 "VALUES ('[ap:PRG200]', NULL, 'Tree Program', 'open', '[]', 100.0, 'engine')"
             )
+            # [ap:40QKKD] rev 5 §2.1/§2.2: seed live_state='running'/'stopped' instead of retired close_requested_at/by.
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
-                    program, seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                    program, seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at, live_state
                 ) VALUES (
                     'ses_mgr', 'opencode', 'manager', 'openai/gpt-6-sol', 1, 'b', NULL,
-                    NULL, NULL, NULL, NULL, 'role:primary', 1, 1, 0, 'freestanding', 0, 100.0
+                    NULL, NULL, NULL, NULL, 'role:primary', 1, 1, 0, 'freestanding', 0, 100.0, 'running'
                 )"""
             )
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
-                    program, parent, seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                    program, parent, seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at, live_state
                 ) VALUES (
                     'ses_cond', 'opencode', 'conductor', 'openai/gpt-6-sol', 1, 'b', NULL,
-                    NULL, NULL, NULL, '[ap:PRG200]', 'ses_mgr', 'program:[ap:PRG200]', 1, 1, 0, 'program', 0, 101.0
+                    NULL, NULL, NULL, '[ap:PRG200]', 'ses_mgr', 'program:[ap:PRG200]', 1, 1, 0, 'program', 0, 101.0, 'running'
                 )"""
             )
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
-                    program, parent, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                    program, parent, holds_seat, covered_seq, program_kind, close_on_done, started_at, live_state
                 ) VALUES (
                     'ses_lead', 'opencode', 'worker', 'openai/gpt-6-sol', 1, 'b', NULL,
-                    NULL, NULL, NULL, '[ap:PRG200]', 'ses_cond', 0, 0, 'program', 1, 102.0
+                    NULL, NULL, NULL, '[ap:PRG200]', 'ses_cond', 0, 0, 'program', 1, 102.0, 'running'
                 )"""
             )
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
-                    program, parent, holds_seat, covered_seq, program_kind, close_on_done, started_at, close_requested_at, close_requested_by
+                    program, parent, holds_seat, covered_seq, program_kind, close_on_done, started_at, live_state
                 ) VALUES (
                     'ses_helper_closed', 'opencode', 'helper', 'openai/gpt-6-sol', 1, 'b', NULL,
-                    NULL, NULL, NULL, '[ap:PRG200]', 'ses_lead', 0, 0, 'program', 1, 103.0, 110.0, 'ses_lead'
+                    NULL, NULL, NULL, '[ap:PRG200]', 'ses_lead', 0, 0, 'program', 1, 103.0, 'stopped'
                 )"""
             )
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
-                    program, parent, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                    program, parent, holds_seat, covered_seq, program_kind, close_on_done, started_at, live_state
                 ) VALUES (
                     'ses_helper_open', 'opencode', 'helper', 'openai/gpt-6-sol', 1, 'b', NULL,
-                    NULL, NULL, NULL, '[ap:PRG200]', 'ses_lead', 0, 0, 'program', 1, 104.0
+                    NULL, NULL, NULL, '[ap:PRG200]', 'ses_lead', 0, 0, 'program', 1, 104.0, 'running'
                 )"""
             )
     return db_path
@@ -152,19 +153,19 @@ def test_seat_bind_expect_holder_and_default_notice(tmp_path: Path, capsys):
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
-                    program, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                    program, holds_seat, covered_seq, program_kind, close_on_done, started_at, live_state
                 ) VALUES (
                     'ses_inbox_1', 'opencode', 'standing', 'openai/gpt-6-sol', 1, 'b', NULL,
-                    NULL, NULL, NULL, NULL, 0, 0, 'freestanding', 0, 105.0
+                    NULL, NULL, NULL, NULL, 0, 0, 'freestanding', 0, 105.0, 'running'
                 )"""
             )
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
-                    program, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                    program, holds_seat, covered_seq, program_kind, close_on_done, started_at, live_state
                 ) VALUES (
                     'ses_inbox_2', 'opencode', 'standing', 'openai/gpt-6-sol', 1, 'b', NULL,
-                    NULL, NULL, NULL, NULL, 0, 0, 'freestanding', 0, 106.0
+                    NULL, NULL, NULL, NULL, 0, 0, 'freestanding', 0, 106.0, 'running'
                 )"""
             )
 
@@ -527,22 +528,24 @@ def test_oc_seat_main_receipt_session_non_null(monkeypatch, capsys):
 
 
 def test_oc_seat_stop_session_engine_opencode_failure_and_unknown_engine(tmp_path: Path, monkeypatch, capsys):
-    # 1a. OpenCode interrupt returning non-2xx raises RuntimeError matching oc_seal wording,
-    # keeping close_requested_at durable, and cmd_close exits non-zero reporting it loudly.
+    # [ap:40QKKD] rev 5 §2.1/§4.1: oc_seat.close_session deleted -> oc_seat.stop_session;
+    # OpenCode interrupt returning non-2xx raises RuntimeError matching oc_seal wording,
+    # keeping live_state='stopped' (ended_by_act=True) durable, and cmd_close exits non-zero reporting it loudly.
     db_path = _seed_store(tmp_path, name="stop_err.sqlite3")
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (503, {"error": "down"}))
 
     with Store.open(db_path, create=False) as store:
         room = Room.over(store)
         with pytest.raises(RuntimeError, match=r"OpenCode engine stop failed for ses_helper_open \(HTTP 503\)"):
-            oc_seat.close_session(
+            oc_seat.stop_session(
                 "ses_helper_open",
                 store=store,
                 room=room,
                 env={"OPENCODE_SESSION_ID": "ses_mgr"},
             )
-        # close_requested_at stayed durable despite engine stop failure.
-        assert room.session("ses_helper_open", live=False)["data"]["close_requested_at"] is not None
+        # live_state='stopped' / ended_by_act=True stayed durable despite engine stop failure.
+        helper_row = room.session("ses_helper_open", live=False)["data"]
+        assert (helper_row["live_state"], helper_row["ended_by_act"]) == ("stopped", True)
 
         # cmd_close reports the stop failure to stderr and exits non-zero.
         rc = oc_seat.cmd_close(
@@ -554,8 +557,9 @@ def test_oc_seat_stop_session_engine_opencode_failure_and_unknown_engine(tmp_pat
         captured = capsys.readouterr()
         assert rc != 0
         assert "OpenCode engine stop failed for ses_lead (HTTP 503)" in captured.err
-        assert "closed ses_lead" not in captured.out
-        assert room.session("ses_lead", live=False)["data"]["parked_reason"] == "everyday"
+        assert "stopped ses_lead" not in captured.out
+        lead_row = room.session("ses_lead", live=False)["data"]
+        assert (lead_row["live_state"], lead_row["ended_by_act"]) == ("stopped", True)
 
     # 1b. OpenCode interrupt raising an exception also raises RuntimeError (never swallowed).
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (_ for _ in ()).throw(OSError("conn refused")))
@@ -608,9 +612,10 @@ def test_oc_room_seat_bind_program_from_active_desk_run(tmp_path: Path, capsys):
                 ("ses_cond_next", "conductor", "[ap:PRG200]"),
                 ("ses_inbox_cand", "inbox", None),
             ):
+                # [ap:40QKKD] rev 5 §2.1/§2.2: sessions.active_desk_run requires live_state='running'.
                 tx.execute(
-                    "INSERT INTO sessions (id, engine, program, role, holds_seat, covered_seq, program_kind, close_on_done, started_at) "
-                    "VALUES (?, 'opencode', ?, ?, 0, 0, ?, 0, 105.0)",
+                    "INSERT INTO sessions (id, engine, program, role, holds_seat, covered_seq, program_kind, close_on_done, started_at, live_state) "
+                    "VALUES (?, 'opencode', ?, ?, 0, 0, ?, 0, 105.0, 'running')",
                     (sid, prog, role, "program" if prog else "freestanding"),
                 )
         with store.write("desk") as dtx:

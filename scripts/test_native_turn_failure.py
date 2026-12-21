@@ -83,16 +83,18 @@ def _seed_session(
     pid: int | None = None,
     pid_start: int | None = None,
     boot_id: str | None = None,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
     covered_seq: int = 0,
     seat_input: int | None = None,
 ) -> dict[str, Any]:
+    # [ap:40QKKD] rev 5 §2.1: seed live_state and stop_act_generation instead of retired close_requested_at.
     tx.execute(
         """INSERT INTO sessions (
             id, engine, program, parent, role, requested_model, generation, pid, pid_start, boot_id,
             spool, read_offset, seat, holds_seat, seat_input, covered_seq,
-            started_at, close_requested_at, close_on_done
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 100.0, ?, 0)""",
+            started_at, live_state, stop_act_generation, close_on_done
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 100.0, ?, ?, 0)""",
         (
             sid,
             engine,
@@ -109,10 +111,19 @@ def _seed_session(
             holds_seat,
             seat_input,
             covered_seq,
-            close_requested_at,
+            live_state,
+            stop_act_generation,
         ),
     )
     return dict(tx.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone())
+
+
+def _seed_purged(tx: Any, sid: str, *, engine: str = "opencode") -> None:
+    tx.execute(
+        "INSERT INTO purges (target, engine, state, plan_count, members_json) "
+        "VALUES (?, ?, 'purged', 0, '[]')",
+        (sid, engine),
+    )
 
 
 def _mark_passed(
@@ -142,25 +153,31 @@ def test_worktree_imports_resolve_from_this_checkout() -> None:
 
 
 def test_resolve_sender_notice_target_complete_matrix(tmp_path: Path) -> None:
-    """Shared resolve_sender_notice_target handles seats, open/closed sessions, programs, non-sessions, and exclusions."""
+    """Shared resolve_sender_notice_target handles seats, running/stopped/purged sessions, programs, non-sessions, and exclusions ([ap:40QKKD] rev 5 §5.1/§5.3)."""
     store = _open_store(tmp_path)
     try:
-        with store.write("state") as tx:
+        with store.write(("purge", "state")) as tx:
             _seed_program(tx, "[ap:POPEN1]", lifecycle="open")
             _seed_program(tx, "[ap:PSEAL1]", lifecycle="sealed")
             _seed_session(tx, "ses_cond_open", role="conductor", program="[ap:POPEN1]", seat="program:[ap:POPEN1]", holds_seat=1)
             _seed_session(tx, "ses_cond_sealed", role="conductor", program="[ap:PSEAL1]", seat="program:[ap:PSEAL1]", holds_seat=1)
             _seed_session(tx, "ses_desk_seat", role="standing", seat="role:desk", holds_seat=1)
             _seed_session(tx, "ses_w_open", role="worker", program="[ap:POPEN1]")
-            _seed_session(tx, "ses_w_closed_openp", role="worker", program="[ap:POPEN1]", close_requested_at=150.0)
-            _seed_session(tx, "ses_w_closed_sealp", role="worker", program="[ap:PSEAL1]", close_requested_at=150.0)
-            _seed_session(tx, "ses_w_closed_nop", role="worker", close_requested_at=150.0)
+            # [ap:40QKKD] rev 5 §5.3: a stopped (unpurged) sender keeps its own address and wakes on mail; only purged reroutes.
+            _seed_session(tx, "ses_w_stopped_openp", role="worker", program="[ap:POPEN1]", live_state="stopped")
+            _seed_session(tx, "ses_w_closed_openp", role="worker", program="[ap:POPEN1]", live_state="stopped")
+            _seed_purged(tx, "ses_w_closed_openp")
+            _seed_session(tx, "ses_w_closed_sealp", role="worker", program="[ap:PSEAL1]", live_state="stopped")
+            _seed_purged(tx, "ses_w_closed_sealp")
+            _seed_session(tx, "ses_w_closed_nop", role="worker", live_state="stopped")
+            _seed_purged(tx, "ses_w_closed_nop")
 
             fn = state_messages.resolve_sender_notice_target
             assert fn(tx, "ses_cond_open") == "program:[ap:POPEN1]"
             assert fn(tx, "ses_cond_sealed") == "role:primary"
             assert fn(tx, "ses_desk_seat") == "role:desk"
             assert fn(tx, "ses_w_open") == "ses_w_open"
+            assert fn(tx, "ses_w_stopped_openp") == "ses_w_stopped_openp"
             assert fn(tx, "ses_w_closed_openp") == "program:[ap:POPEN1]"
             assert fn(tx, "ses_w_closed_sealp") == "role:primary"
             assert fn(tx, "ses_w_closed_nop") == "role:primary"
@@ -215,8 +232,8 @@ def test_conductor_and_desk_run_route_unconditionally_even_when_seat_closed_or_u
     try:
         with store.write("state") as tx:
             _seed_program(tx, "[ap:X36V6H]", lifecycle="open")
-            # Deliberately seed closed role:inbox holder and leave role:desk completely unheld.
-            _seed_session(tx, "ses_inbox_closed", engine="opencode", role="standing", seat="role:inbox", holds_seat=1, close_requested_at=999.0)
+            # Deliberately seed stopped role:inbox holder and leave role:desk completely unheld ([ap:40QKKD] rev 5 §2.1).
+            _seed_session(tx, "ses_inbox_closed", engine="opencode", role="standing", seat="role:inbox", holds_seat=1, live_state="stopped")
             _seed_session(tx, "ses_cond_010", engine="opencode", role="conductor", program="[ap:X36V6H]", seat="program:[ap:X36V6H]", holds_seat=1)
             _seed_session(tx, "ses_desk_run_1", engine="opencode", role="desk-run")
             _seed_session(tx, "ses_desk_explain_1", engine="opencode", role="desk-explain")
@@ -292,10 +309,10 @@ def test_opencode_failure_preserves_admission_coverage_and_open_state(tmp_path: 
             )
             assert len(emitted) == 1 and emitted[0]["to"] == "role:primary"
 
-            # Verify zero auto-close, zero covered_seq mutation, zero messages.state mutation.
-            s_after = tx.execute("SELECT covered_seq, close_requested_at FROM sessions WHERE id = 'ses_oc_w1'").fetchone()
+            # Verify zero auto-close, zero covered_seq mutation, zero messages.state mutation ([ap:40QKKD] rev 5 §2.1).
+            s_after = tx.execute("SELECT covered_seq, live_state FROM sessions WHERE id = 'ses_oc_w1'").fetchone()
             assert s_after["covered_seq"] == 0
-            assert s_after["close_requested_at"] is None
+            assert s_after["live_state"] == "running"
             m_after = tx.execute("SELECT state FROM messages WHERE id = ?", (m_prev["id"],)).fetchone()
             assert m_after["state"] == "passed"
 
@@ -318,7 +335,7 @@ def test_worker_helper_uncoupled_vs_neon_carry_ring_and_primary_exempt(tmp_path:
     """Workers resolve parent/program without scanning messages; Neon walks carry_of rings and escalates closed waiters; role:primary -> []."""
     store = _open_store(tmp_path)
     try:
-        with store.write("state") as tx:
+        with store.write(("purge", "state")) as tx:
             _seed_program(tx, "[ap:PWORK1]", lifecycle="open")
             _seed_session(tx, "ses_primary", engine="opencode", role="manager", seat="role:primary", holds_seat=1)
             _seed_session(tx, "ses_cond", engine="opencode", role="conductor", program="[ap:PWORK1]", seat="program:[ap:PWORK1]", holds_seat=1)
@@ -348,8 +365,16 @@ def test_worker_helper_uncoupled_vs_neon_carry_ring_and_primary_exempt(tmp_path:
             )
             assert len(h_res) == 1 and h_res[0]["to"] == "ses_lead_w"
 
-            # Close ses_lead_w -> helper's failure escalates via resolve_sender_notice_target to open program:[ap:PWORK1].
-            tx.execute("UPDATE sessions SET close_requested_at = 204.0 WHERE id = 'ses_lead_w'")
+            # [ap:40QKKD] rev 5 §5.1/§5.3: stopping ses_lead_w keeps its own address (wakes on mail);
+            # purging ses_lead_w escalates via resolve_sender_notice_target to open program:[ap:PWORK1].
+            tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = 'ses_lead_w'")
+            h_res_stopped = state_sessions.report_native_turn_failure(
+                tx, session_id="ses_helper", event_id="evt_help_stopped", body="helper fail stopped parent",
+                env={"OPENCODE_SESSION_ID": "ses_helper"}, now=204.0,
+            )
+            assert len(h_res_stopped) == 1 and h_res_stopped[0]["to"] == "ses_lead_w"
+
+            _seed_purged(tx, "ses_lead_w")
             h_res2 = state_sessions.report_native_turn_failure(
                 tx, session_id="ses_helper", event_id="evt_help_2", body="helper fail 2",
                 env={"OPENCODE_SESSION_ID": "ses_helper"}, now=205.0,
@@ -369,9 +394,10 @@ def test_worker_helper_uncoupled_vs_neon_carry_ring_and_primary_exempt(tmp_path:
             )
             assert len(st_res) == 1 and st_res[0]["to"] == "role:primary"
 
-            # Coupled Neon carry_of ring waiters: root M1 -> carry M2; ring 1 (open waiter), ring 2 (closed waiter in open prog), ring 3 (superseded).
+            # Coupled Neon carry_of ring waiters: root M1 -> carry M2; ring 1 (open waiter), ring 2 (purged waiter in open prog -> escalates per §5.3), ring 3 (superseded).
             _seed_session(tx, "ses_waiter_open", engine="opencode", role="worker", program="[ap:PWORK1]")
-            _seed_session(tx, "ses_waiter_closed", engine="opencode", role="worker", program="[ap:PWORK1]", close_requested_at=208.0)
+            _seed_session(tx, "ses_waiter_closed", engine="opencode", role="worker", program="[ap:PWORK1]", live_state="stopped")
+            _seed_purged(tx, "ses_waiter_closed")
             _seed_session(
                 tx, "agy_neon_w", engine="antigravity", role="worker", program="[ap:PWORK1]", parent="ses_cond",
                 generation=2, spool="/tmp/neon.bin", pid=4321, pid_start=11, boot_id="boot-1",
@@ -494,7 +520,8 @@ def test_oc_room_report_turn_failure_cli_open_closed_foreign_and_malformed(
     try:
         with store.write("state") as tx:
             _seed_session(tx, "ses_open_1", engine="opencode", role="standing", seat="role:inbox", holds_seat=1)
-            _seed_session(tx, "ses_closed_1", engine="opencode", role="standing", seat="role:desk", holds_seat=1, close_requested_at=500.0)
+            # [ap:40QKKD] rev 5 §2.1/§5.3: OpenCode ended_by_act is live_state='stopped'.
+            _seed_session(tx, "ses_closed_1", engine="opencode", role="standing", seat="role:desk", holds_seat=1, live_state="stopped")
     finally:
         store.close()
 
@@ -548,13 +575,13 @@ def test_oc_room_report_turn_failure_cli_open_closed_foreign_and_malformed(
     assert ans_dup["data"]["emitted"] is False
     assert ans_dup["data"]["notices"][0]["created"] is False
 
-    # 3. Closed session -> skipped="close_requested", zero notice inserted, zero live-context HTTP calls.
+    # 3. Act-stopped session -> skipped="session_stopped", zero notice inserted, zero live-context HTTP calls ([ap:40QKKD] rev 5 §5.3).
     transport_calls.clear()
     closed_payload = {**payload, "session_id": "ses_closed_1", "event_id": "evt_cli_closed"}
     rc_cl, ans_cl = _run_cli(json.dumps(closed_payload), {"OPENCODE_SESSION_ID": "ses_closed_1"})
     assert rc_cl == 0 and ans_cl["ok"] is True
     assert ans_cl["data"]["emitted"] is False
-    assert ans_cl["data"]["skipped"] == "close_requested"
+    assert ans_cl["data"]["skipped"] == "session_stopped"
     assert transport_calls == []
 
     # 4. Foreign / unrowed OpenCode session -> skipped="no_session_row", zero notice inserted, zero live-context HTTP calls.
@@ -875,7 +902,8 @@ def test_f1_x13_single_emitter_routing_close_fence_and_replay(tmp_path: Path) ->
             _seed_session(tx, "cc_cond", engine="claude", role="conductor", program="[ap:PX13A]", seat="program:[ap:PX13A]", holds_seat=1, generation=1, spool="/tmp/c.bin", pid=12, pid_start=1)
             _seed_session(tx, "cc_worker_p", engine="claude", role="worker", program="[ap:PX13A]", parent="cc_cond", generation=1, spool="/tmp/wp.bin", pid=13, pid_start=1)
             _seed_session(tx, "cc_worker_u", engine="claude", role="worker", generation=1, spool="/tmp/wu.bin", pid=14, pid_start=1)
-            _seed_session(tx, "cc_closed", engine="claude", role="conductor", program="[ap:PX13A]", seat="program:[ap:PX13A]", holds_seat=0, generation=1, spool="/tmp/cl.bin", pid=15, pid_start=1, close_requested_at=555.0)
+            # [ap:40QKKD] rev 5 §2.1/§5.3: Claude ended_by_act is stop_act_generation == generation.
+            _seed_session(tx, "cc_closed", engine="claude", role="conductor", program="[ap:PX13A]", seat="program:[ap:PX13A]", holds_seat=0, generation=1, spool="/tmp/cl.bin", pid=15, pid_start=1, live_state="stopped", stop_act_generation=1)
 
             now = 1700000100.0
             expected_tick = f"at:{(int(now) // 300 + 1) * 300}"

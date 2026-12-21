@@ -456,6 +456,10 @@ def test_rows_from_predecessor_records(tmp_path: Path) -> None:
         assert c1["effort"] == "high"
         assert c1["row"] == "RESEARCH.explain"
         assert c1["started_at"] == 1700000001.5
+        # [ap:40QKKD] rev 5 §2.1: live transferred rows record live_state='running', last_activity_at, stop_act_generation=None.
+        assert c1["live_state"] == "running"
+        assert c1["last_activity_at"] == 1700000001.5
+        assert c1["stop_act_generation"] is None
         assert c1["close_requested_at"] is None
         assert c1["close_requested_by"] is None
 
@@ -487,6 +491,10 @@ def test_rows_from_predecessor_records(tmp_path: Path) -> None:
         assert n1["row"] == "BUILD.impl"
         assert n1["program"] == "[ap:T9Z3NQ]"
         assert n1["program_kind"] == "program"
+        # [ap:40QKKD] rev 5 §2.1: live Neon row writes live_state='running', last_activity_at, stop_act_generation=None.
+        assert n1["live_state"] == "running"
+        assert n1["last_activity_at"] == 1700000010.25
+        assert n1["stop_act_generation"] is None
         assert n1["close_requested_at"] is None
 
         # Live unverified Neon
@@ -505,7 +513,11 @@ def test_rows_from_predecessor_records(tmp_path: Path) -> None:
         assert nc1["effort"] == "medium"
         assert nc1["model"] is None  # non-running Neon enters model=None (Desk D-556 pt 3)
         assert nc1["binding_sha256"] is None
-        assert nc1["close_requested_at"] == 1700000099.5
+        # [ap:40QKKD] rev 5 §2.1/§6.1: closed transferred Neon rows write live_state='stopped', stop_act_generation, last_activity_at.
+        assert nc1["live_state"] == "stopped"
+        assert nc1["stop_act_generation"] == 4
+        assert nc1["last_activity_at"] == 1700000099.5
+        assert nc1["close_requested_at"] is None
         assert nc1["close_requested_by"] is None
         assert (nc1["pid"], nc1["pid_start"], nc1["boot_id"], nc1["spool"], nc1["read_offset"]) == (
             None,
@@ -518,7 +530,11 @@ def test_rows_from_predecessor_records(tmp_path: Path) -> None:
         # Closed Neon 2 (ended)
         nc2 = sessions["agy-dddd4444-4444-4444-8444-444444444444"]
         assert nc2["engine_session_id"] == "conv-closed-ended"
-        assert nc2["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.1/§6.1: closed transferred Neon rows write live_state='stopped', stop_act_generation, last_activity_at.
+        assert nc2["live_state"] == "stopped"
+        assert nc2["stop_act_generation"] == 1
+        assert nc2["last_activity_at"] is not None
+        assert nc2["close_requested_at"] is None
         assert nc2["close_requested_by"] is None
         assert nc2["cwd"] is None
         assert nc2["effort"] is None
@@ -548,17 +564,8 @@ def test_rows_from_predecessor_records(tmp_path: Path) -> None:
             assert row["covered_seq"] == 0
             assert row["close_on_done"] == 0
 
-        # Atomic F2 X6 purges.pending rows written ONLY for the two closed Neon rows.
-        purges = _read_purges_map(eng)
-        assert set(purges.keys()) == {
-            "agy-cccc3333-3333-4333-8333-333333333333",
-            "agy-dddd4444-4444-4444-8444-444444444444",
-        }
-        assert purges["agy-cccc3333-3333-4333-8333-333333333333"]["state"] == "pending"
-        assert purges["agy-cccc3333-3333-4333-8333-333333333333"]["engine"] == "antigravity"
-        assert purges["agy-cccc3333-3333-4333-8333-333333333333"]["engine_session_id"] == "conv-closed-forgotten"
-        assert purges["agy-dddd4444-4444-4444-8444-444444444444"]["state"] == "pending"
-        assert purges["agy-dddd4444-4444-4444-8444-444444444444"]["engine_session_id"] == "conv-closed-ended"
+        # [ap:40QKKD] rev 5 §6.1/§8.1: F2 X6 on_session_close is deleted; transfer enqueues no pending purge rows.
+        assert _read_purges_map(eng) == {}
 
         # Closed Neon rows cleanly skipped by adoption.takeover (never pollute host.warm["uncertain"]).
         assert "agy-cccc3333-3333-4333-8333-333333333333" not in h.warm["uncertain"]
@@ -637,8 +644,13 @@ def test_rerun_after_partial_rows_keeps_rows(tmp_path: Path) -> None:
         assert added["generation"] == 1
         assert added["effort"] == "medium"
 
-        purges = _read_purges_map(eng)
-        assert purges["agy-33333333-cccc-4333-8333-333333333333"]["state"] == "pending"
+        # [ap:40QKKD] rev 5 §2.1/§6.1: closed Neon lands stopped with last_activity_at and no X6 pending purge row.
+        closed_neon = sessions["agy-33333333-cccc-4333-8333-333333333333"]
+        assert closed_neon["live_state"] == "stopped"
+        assert closed_neon["stop_act_generation"] == 1
+        assert closed_neon["last_activity_at"] == 1700000100.0
+        assert closed_neon["close_requested_at"] is None
+        assert _read_purges_map(eng) == {}
     finally:
         h.close_stores()
         eng.close()
