@@ -43,7 +43,7 @@ def session_world(tmp_path, monkeypatch):
                        "VALUES (?, ?, ?, ?, 'stopped', 1, 1, 0, 0, 0)", (sid, engine, role, socket))
     import history_archive
     import oc_history_settings
-    monkeypatch.setattr(history_archive, "DEFAULT_DB", tmp_path / "absent-history.sqlite3")
+    monkeypatch.setattr(history_archive, "DEFAULT_DB", tmp_path / "absent-history.sqlite3", raising=False)
     monkeypatch.setattr(oc_history_settings, "load",
                         lambda: SimpleNamespace(archive_path=tmp_path / "absent-history.sqlite3"))
     yield room_module.Room.over(store), populations
