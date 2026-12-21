@@ -231,12 +231,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const sid=mid(to);
     return sid ? 'session:'+sid : null;
   }
+  // @beacon[
+  //   id=opc-pane@sendBodyFor,
+  //   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
+  //   kind=ast,
+  //   comment=Build one phone Mail Send with its retained id, explicit target, original/submitted words and captured native delivery plus emergency choice; no hold, count or lifecycle inference.,
+  // ]
   function sendBodyFor(context) {
     const target=deliveryTargetOf(context.to);
     if (!target) throw new Error('Choose a Send target first; words stay.');
     if (typeof context.sendId !== 'string' || !context.sendId) throw new Error('A Send needs its retained send id; words stay.');
     if (typeof context.text !== 'string') throw new Error('A Send needs the text it carries; words stay.');
-    return {
+    const body = {
       target,
       messageUuid:context.sendId,
       original:context.text,
@@ -244,24 +250,30 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       reply_segments:Array.isArray(context.replySegments) ? context.replySegments : null,
       delivery:typeof context.delivery === 'string' && context.delivery ? context.delivery : 'steer',
     };
+    const emergency = typeof context.emergency === 'boolean' ? context.emergency : context.to?.emergency;
+    if (typeof emergency === 'boolean') body.emergency = emergency;
+    return body;
   }
   // @beacon[
   //   id=opc-pane@phoneSendDelivery,
-  //   slice_labels=opc-pane,opc-composer,
+  //   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
   //   kind=ast,
-  //   comment=One phone Send is one POST /api/send with the explicit target from sendBodyFor (role:primary, role:inbox, role:desk, or exact session:<id>), the pill's retained id as messageUuid, original and submitted words, recorded reply_segments, and explicit delivery (context.delivery when set, else default 'steer'; zero turnLive inference), then one live Room read for session: targets. A 200 with the message row is durable Mail acceptance; refusals or transport errors throw visibly and words stay. No retry, receipt loop, journal, or engine id guess.,
+  //   comment=One phone POST /api/send keeps the captured target, retained id, full words, provenance segments, native delivery and explicit emergency choice. A committed reply forwards its real release receipt/error to the shared away display without undoing Mail acceptance; refusals keep words. No retry, journal or guessed engine.,
   // ]
   async function phoneSendDelivery(context) {
     const body=sendBodyFor(context);
     const reply=await apiJson('/api/send', body, {signal:context.signal});
     if (reply.schemaVersion !== 1 || !reply.message || typeof reply.message !== 'object')
       throw new Error('Send reply schema mismatch; words stay.');
+    globalThis.OCAwayMode?.receivedSend(document, reply);
+    const releaseNote=globalThis.OCAwayMode?.sendSummary(reply);
+    if (releaseNote) notice(releaseNote);
     if (body.target.startsWith('session:')) await refreshRoomState(body.target.slice('session:'.length));
     return {acknowledged:true, sendId:context.sendId, reply};
   }
   // The main box captures the explicit Send target and the selected Manager (for Refine context).
   function capturedSendTarget() {
-    return {target:sendTargetValue(), manager:capturedManager()};
+    return {target:sendTargetValue(), manager:capturedManager(), emergency:globalThis.OCAwayMode?.captureEmergency(document)};
   }
 
   // @beacon[
@@ -300,9 +312,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // @beacon[
   //   id=opc-pane@registerPhoneComposers,
-  //   slice_labels=opc-pane,opc-composer,
+  //   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
   //   kind=ast,
-  //   comment=Bind the real phone context provider delivery and launch adapters once independently of DOM mounts. Main Sends carry the explicit chosen target; the New Manager and ↳ New sub-session boxes capture their runtime, model, thinking and opening text at the tap and launch through POST /api/launch-manager. Only the main box opts into the core's background structure pass between chunks. Views never own an adapter queue or another word store.,
+  //   comment=Bind the phone context, delivery and launch adapters once. Main Send capture keeps the explicit target and emergency checkbox with its pill before queued work; launch boxes keep their runtime, model, thinking and opening text. Existing core structure and retained-id ownership remain unchanged; no second queue or word store.,
   // ]
   function registerPhoneComposers() {
     const ports=phoneComposerPorts();
