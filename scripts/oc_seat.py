@@ -2157,11 +2157,11 @@ def _validate_native_stop_result(engine: str, sid: str, res: Any) -> None:
 
 
 def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host: Any = None) -> None:
-    """Stop one session's engine after the caller's durable park or terminal close; never swallow failures."""
+    """Stop one session through its engine owner; callers own park / terminal-close writes and failures stay visible."""
     if engine == "opencode":
         try:
             res = oc_client.oc_interrupt(sid)
-        except Exception as exc:  # noqa: BLE001 — the caller's park or terminal close stays durable; surface failure loudly
+        except Exception as exc:  # noqa: BLE001 — report stop failure without changing the caller's lifecycle facts
             raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP error): {exc}") from exc
         if not (isinstance(res, tuple) and len(res) == 2):
             raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP invalid): {res!r}")

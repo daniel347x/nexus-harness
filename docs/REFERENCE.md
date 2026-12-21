@@ -388,11 +388,14 @@ changes need no service restart; installed plugin/config changes still use the e
   Read `oc.sh room session SID --json` for current facts. Missing model, context, timestamp or target stays
   not known. The worker's own `context_status` and reported capacity also inform continuation.
   A message naming a new job note does not update the stored socket.
-- **Generation resume:** `oc.sh seat resume SID [--model MODEL] [--variant LEVEL] [--follow-up] [--json]`
-  starts the next open Claude or Neon generation with NO input. OpenCode has no generation resume.
+- **Resume without an assignment:** `oc.sh seat resume SID [--model MODEL] [--variant LEVEL] [--follow-up] [--json]`
+  starts the next admitted Claude or Neon generation with NO input. Parked OpenCode sessions instead unpark
+  without a generation; unparked OpenCode sessions have no generation-resume act. Neither route changes the socket.
   `--follow-up` declares admission mode; it does not send a prompt or return a first-input M number.
   Model and effort choices go through the actual resume owner; no default is inferred from an old example.
-  A live in-generation `apply_effort` does not rewrite `sessions.effort` (core amendment D-3).
+  After a successful native Claude `apply_effort` reply, `Host.dispatch` records requested `sessions.effort`
+  through `record_requested_effort`; a generation / row mismatch returns `requested_effort_refusal` alongside
+  native success. This records requested choice, not proof of execution or historical call effort.
 - **First-input idempotency & live model preflight (OpenCode):** ordinary `quick` dispatch creates the session
   and commits its first Mail input in separate transactions through `oc_seat.dispatch_two_tx`.
   Its pre-start `Room.message_by_key` read returns an already committed M1 for the same key without another start.
