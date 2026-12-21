@@ -280,16 +280,19 @@ def test_reports_mutators_check_caller_in_transaction(world, monkeypatch):
     assert calls == [S, S, S]
     assert reports.get_report(store, R)["landed_by"] == S
     before = reports.get_report(store, R)
-    with store.write("state") as tx:
-        tx.execute("UPDATE sessions SET close_requested_at = 42 WHERE id = ?", (S,))
+    # [ap:40QKKD] rev 5 §2.1/§4.1/§8.1: close_requested_at and check_caller's close refusal are retired;
+    # prove every mutator enforces check_caller inside its transaction via an unrecorded caller (no_session_row).
+    missing_caller = "ses_missing_report_writer"
     for act in (
-        lambda: reports.open_report("[ap:OTHER1]", caller=S, title="No"),
-        lambda: reports.add_link(R, "[ap:OTHER1]", caller=S, link_kind="human_page"),
-        lambda: reports.land_report(R, caller=S, artifact_path="changed.html", html_sha256="b" * 64),
+        lambda: reports.open_report("[ap:OTHER1]", caller=missing_caller, title="No"),
+        lambda: reports.add_link(R, "[ap:OTHER1]", caller=missing_caller, link_kind="human_page"),
+        lambda: reports.land_report(R, caller=missing_caller, artifact_path="changed.html", html_sha256="b" * 64),
     ):
-        with pytest.raises(StateRefused, match="close_requested"):
+        with pytest.raises(StateRefused, match="no_session_row"):
             act()
+    assert calls == [S, S, S, missing_caller, missing_caller, missing_caller]
     assert reports.get_report(store, R) == before
+    assert reports.get_report(store, "[ap:OTHER1]") is None
 
 
 def test_reports_schema_has_no_report_kind(world):

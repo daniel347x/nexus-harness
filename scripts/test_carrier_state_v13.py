@@ -96,17 +96,24 @@ def test_v13_preserves_all_messages_columns_indexes_rows_ids_and_four_child_keys
         _seed_v12(store)
         before_columns = [tuple(row) for row in store.read("PRAGMA table_xinfo(messages)")]
         before_rows = [tuple(row) for row in store.read("SELECT * FROM messages ORDER BY id")]
-        before_inventory = _inventory(store, except_messages=True)
+        # [ap:40QKKD] rev 5 §2.1: lifecycle steps 14-16 run in the same Store.schema transaction after
+        # carrier step 13, adding three sessions columns and replacing sessions partial indexes while
+        # preserving all messages columns, messages indexes, rows, ids, and four inbound child FKs.
+        before_non_session_inventory = [
+            row for row in _inventory(store, except_messages=True) if row[2] != "sessions"
+        ]
         children = {
             table: [tuple(row) for row in store.read(f"SELECT * FROM {table}")]
             for table in ("session_supervision", "unit_notices", "backup_deadlines")
         }
-        assert state_schema.ensure(store) == 13
-        assert store_module.SCHEMA_CODE_VERSIONS["state"] == (13, "kept")
-        assert _row(store) == (13, 13, 13)
+        assert state_schema.ensure(store) == 16
+        assert store_module.SCHEMA_CODE_VERSIONS["state"] == (16, "kept")
+        assert _row(store) == (16, 16, 16)
         assert [tuple(row) for row in store.read("PRAGMA table_xinfo(messages)")] == before_columns
         assert [tuple(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == before_rows
-        assert _inventory(store, except_messages=True) == before_inventory
+        assert [
+            row for row in _inventory(store, except_messages=True) if row[2] != "sessions"
+        ] == before_non_session_inventory
         assert len(before_columns) == 36
         assert len(store.read("PRAGMA index_list(messages)")) == 12
         assert sum(
@@ -120,7 +127,7 @@ def test_v13_preserves_all_messages_columns_indexes_rows_ids_and_four_child_keys
         assert store.read("PRAGMA foreign_keys")[0][0] == 1
         trace = []
         store.db.set_trace_callback(trace.append)
-        assert state_schema.ensure(store) == 13
+        assert state_schema.ensure(store) == 16
         store.db.set_trace_callback(None)
         assert trace == []
 
@@ -128,7 +135,8 @@ def test_v13_preserves_all_messages_columns_indexes_rows_ids_and_four_child_keys
 def test_fresh_store_accepts_internal_away_but_mail_sendable_kinds_do_not_change():
     assert "away" in messages.VALID_MESSAGE_KINDS
     with Store.memory() as store:
-        assert state_schema.ensure(store) == 13
+        # [ap:40QKKD] rev 5 §2.1: state schema includes lifecycle steps 14-16 (version 16).
+        assert state_schema.ensure(store) == 16
         with store.write("state") as tx:
             row, inserted = messages.insert_message(
                 tx, key="carrier-kind-test", kind="away", sender="engine", to="role:primary",
@@ -146,11 +154,12 @@ def test_fresh_store_accepts_internal_away_but_mail_sendable_kinds_do_not_change
     assert "away" in entry["moment"] and "internal" in entry["moment"] and "ManagerAway" in entry["moment"]
 
 
-@pytest.mark.parametrize("old_version", [9, 10, 11, 12])
+# [ap:40QKKD] rev 5 §2.1: state floors are 16/16, fencing every pre-16 reader and writer.
+@pytest.mark.parametrize("old_version", [9, 10, 11, 12, 13, 14, 15])
 def test_v13_fences_every_pre13_reader_and_writer(tmp_path, monkeypatch, old_version):
     path = tmp_path / "private.sqlite3"
     with Store.open(path, create=True) as store:
-        assert state_schema.ensure(store) == 13
+        assert state_schema.ensure(store) == 16
     monkeypatch.setitem(store_module.SCHEMA_CODE_VERSIONS, "state", (old_version, "kept"))
     with pytest.raises(StaleBuildError):
         Store.reader(path, raise_on_stale=True)

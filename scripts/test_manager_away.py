@@ -195,9 +195,14 @@ def test_emergency_mint_is_attributed_idempotent_and_bypasses_only_away(store, k
     assert emergency["key"] == "emergency:ses-sender:declared" and emergency["wake"] == "now"
     assert _claim(store, ordinary["id"])[1] == "manager_away"
     assert _claim(store, emergency["id"])[0]
-    with store.write("state") as tx:
-        tx.execute("UPDATE sessions SET close_requested_at=1900 WHERE id='ses-primary'")
-    assert _claim(store, emergency["id"])[1] == "session_closed"
+    # [ap:40QKKD] rev 5 §2.1/§4.1/§5.1: close_requested_at is retired (stopped OpenCode wakes);
+    # only a purged recipient refuses claim with session_deleted, which emergency still respects.
+    with store.write("purge") as tx:
+        tx.execute(
+            "INSERT INTO purges(target, engine, state, members_json) "
+            "VALUES ('ses-primary', 'opencode', 'purged', '[]')"
+        )
+    assert _claim(store, emergency["id"])[1] == "session_deleted"
 
 
 @pytest.mark.parametrize("kind,wake", [("answer", None), ("ring", "at:2500"), ("notice", "at:2500")])

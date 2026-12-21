@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from engine.msg.store import Mail
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import schema as state_schema
 from engine.store import Store
@@ -99,13 +100,15 @@ def test_oc_agy_library_only_zero_seat_turn_and_room_reads() -> None:
     store = Store.memory()
     try:
         state_schema.ensure(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session reads purges for purge_state; running_sessions reads live_state='running'.
+        purge_schema.ensure(store)
         eid = "agy-11111111-1111-1111-1111-111111111111"
         with store.write("state") as tx:
             tx.execute(
                 "INSERT INTO sessions (id, engine, role, socket, model, generation, holds_seat, covered_seq, "
-                "close_on_done, context_tokens, context_window, context_at, context_target) "
+                "close_on_done, live_state, context_tokens, context_window, context_at, context_target) "
                 "VALUES (?, 'antigravity', 'worker', '[ap:SOCK01]', 'antigravity/gemini-4-neon', 1, 0, 0, 0, "
-                "120000, 1048576, 1700000000.0, 0.90)",
+                "'running', 120000, 1048576, 1700000000.0, 0.90)",
                 (eid,),
             )
         room = Room(store)
@@ -148,6 +151,8 @@ def test_oc_claude_g7_context_guard_strict_exact_ids_and_follow_up(tmp_path: Pat
     store = Store.memory()
     try:
         state_schema.ensure(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session reads purges for purge_state; running sessions carry live_state='running'.
+        purge_schema.ensure(store)
         caller_id = "cc-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
         worker_full = "cc-11111111-1111-1111-1111-111111111111"
         worker_unknown = "cc-22222222-2222-2222-2222-222222222222"
@@ -158,28 +163,28 @@ def test_oc_claude_g7_context_guard_strict_exact_ids_and_follow_up(tmp_path: Pat
         caller_binding_sha = hashlib.sha256(caller_binding.encode("utf-8")).hexdigest()
         with store.write("state") as tx:
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, model, generation, binding_sha256, holds_seat, covered_seq, close_on_done) "
-                "VALUES (?, 'claude', 'conductor', 'anthropic/claude-opus-5-5', 1, ?, 0, 0, 0)",
+                "INSERT INTO sessions (id, engine, role, model, generation, binding_sha256, holds_seat, covered_seq, close_on_done, live_state) "
+                "VALUES (?, 'claude', 'conductor', 'anthropic/claude-opus-5-5', 1, ?, 0, 0, 0, 'running')",
                 (caller_id, caller_binding_sha),
             )
             # Worker at 70% (>= 65% land_by) with exact profile ID.
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, model, generation, holds_seat, covered_seq, close_on_done, "
+                "INSERT INTO sessions (id, engine, role, model, generation, holds_seat, covered_seq, close_on_done, live_state, "
                 "context_tokens, context_window, context_at) "
-                "VALUES (?, 'claude', 'worker', 'anthropic/claude-opus-5-5', 1, 0, 0, 0, 700000, 1000000, 1700000000.0)",
+                "VALUES (?, 'claude', 'worker', 'anthropic/claude-opus-5-5', 1, 0, 0, 0, 'running', 700000, 1000000, 1700000000.0)",
                 (worker_full,),
             )
             # Worker with null context -> not known -> never refuses.
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, model, generation, holds_seat, covered_seq, close_on_done) "
-                "VALUES (?, 'claude', 'worker', 'anthropic/claude-opus-5-5', 1, 0, 0, 0)",
+                "INSERT INTO sessions (id, engine, role, model, generation, holds_seat, covered_seq, close_on_done, live_state) "
+                "VALUES (?, 'claude', 'worker', 'anthropic/claude-opus-5-5', 1, 0, 0, 0, 'running')",
                 (worker_unknown,),
             )
             # Conductor at 68%: below conductor's 70% line even though above worker's 65% land_by!
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, model, generation, holds_seat, covered_seq, close_on_done, "
+                "INSERT INTO sessions (id, engine, role, model, generation, holds_seat, covered_seq, close_on_done, live_state, "
                 "context_tokens, context_window, context_at) "
-                "VALUES (?, 'claude', 'conductor', 'anthropic/claude-opus-5-5', 1, 0, 0, 0, 680000, 1000000, 1700000000.0)",
+                "VALUES (?, 'claude', 'conductor', 'anthropic/claude-opus-5-5', 1, 0, 0, 0, 'running', 680000, 1000000, 1700000000.0)",
                 (conductor_ok,),
             )
 
