@@ -377,15 +377,15 @@ bash scripts/oc.sh claude_accounts use <LABEL> [--expected-version N] [--json]
   and `--session-id` / `--resume` / `--resume BASE --fork-session --session-id NEW`.
 - **Role tool policy (`config/claude-headless-roles.json`):** every declared fresh-launch role
   (`manager`, `manager_sub`, `conductor`, `worker`, `helper`, `base`, `seat`, `standing`,
-  `desk-run`, `desk-explain`, `desk-grill`, `relay-leg`, `relay-auditor`) carries the exact same
-  nine built-in tools
+  `desk-run`, `desk-explain`, `desk-grill`, `relay-leg`, `relay-auditor`, `catch-up`) carries the
+  exact same nine built-in tools
   `[Bash, Read, Edit, Write, Grep, Glob, WebFetch, WebSearch, TaskStop]` and
   `disable_skills: true` (excluding native `Agent` and native messaging tools). `manager`,
   `manager_sub`, and `conductor` replace the coding prompt (`system_prompt_mode: "replace"`);
   `worker`, `helper`, `base`, `seat`, `standing`, `desk-run`, `desk-explain`, `desk-grill`,
-  `relay-leg`, and `relay-auditor` append (`"append"`). Undeclared fresh-launch roles fail closed
-  with `ValueError` in `launch.role_policy` (and pre-effect in `Host.launch`) with zero `"default"`
-  fallback; resumes and forks read `source/launch.json["role_policy"]` verbatim.
+  `relay-leg`, `relay-auditor`, and `catch-up` append (`"append"`). Undeclared fresh-launch roles
+  fail closed with `ValueError` in `launch.role_policy` (and pre-effect in `Host.launch`) with
+  zero `"default"` fallback; resumes and forks read `source/launch.json["role_policy"]` verbatim.
   Native Manager quick-worker delegation is retired at C7
   (`[ap:U2PV19]`): fresh Manager launches never generate a native agent-definition file
   (carried pre-C7 snapshots keep their stored files byte-identical on resume/fork solely for

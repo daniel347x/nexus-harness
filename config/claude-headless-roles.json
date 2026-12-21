@@ -63,5 +63,10 @@
     "system_prompt_mode": "append",
     "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
     "disable_skills": true
+  },
+  "catch-up": {
+    "system_prompt_mode": "append",
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
+    "disable_skills": true
   }
 }
