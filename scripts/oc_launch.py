@@ -3,9 +3,10 @@
 
 Three exact launch acts:
   1. Birth (default / --birth, requiring --full or --quick, --exclusions, --model, --variant):
-     writes `programs.birth` + Conductor `sessions.seat(case 3, seat_number=1, first_input=M1)` in ONE
-     `Store.write("state")` (or `("alloc", "state")` when a queue act is passed) transaction, then
-     confirms M1 delivery via `oc_seat.await_first_input_delivery` (Desk D-648 point 2, zero timer/poll).
+     commits `programs.birth` in its own `Store.write("state")` before any Conductor start, then
+     `_seat_first_conductor` starts natively and commits `sessions.seat(case 3, seat_number=1, first_input=M1)`
+     with the OpenCode-only `sessions.start` and optional queue act. The caller then confirms M1 delivery via
+     `oc_seat.await_first_input_delivery` (Desk D-648 point 2, zero timer/poll).
   2. Seeded launch (--seeded, requiring --full or --quick, --model, --variant):
      writes NO kind; admits ONLY when `Room.program(P)` exists (`lifecycle='open'`, `excluded_families`
      recorded) and `Room.program_kind(P)` equals the launch's `--quick`/`--full`, then seats via I-6 case 3
@@ -553,10 +554,152 @@ def seed_program_birth(
 
 
 # @beacon[
+#   id=oc-launch@_seat_first_conductor,
+#   slice_labels=opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Seat the first Conductor of a program whose row exists: native start without input (a Claude or Neon host commits its own row), the X11 protected proof, then one transaction of the OpenCode-only sessions.start and sessions.seat case 3 with the caller's M1 key; closes an unseated session on any refusal and raises only before the seat commits; shared by birth_program and launch_seeded.,
+# ]
+def _seat_first_conductor(
+    *,
+    program: str,
+    engine: str,
+    choice: Mapping[str, Any],
+    canonical_model: str,
+    variant_str: str,
+    session_title: str,
+    ignition: str,
+    m1_key: Callable[[str], str],
+    caller_id: str,
+    target: float | None,
+    excluded_families: list[str],
+    queue_act: Callable[[Any], Any] | None,
+    store: Store,
+    room: Room,
+    host: Any,
+    catalog: Mapping[str, Any],
+    env: Mapping[str, Any] | None,
+    now: float | None,
+) -> dict[str, Any]:
+    """Start, prove and seat on an existing program; raise only before the seat commits.
+
+    The caller's M1 key function receives the newly created native session id. Delivery watching belongs
+    to the caller after this helper returns the committed session, seat number and seat input.
+    """
+    sid, host_reply = _start_conductor_no_input(
+        engine=engine,
+        choice=choice,
+        canonical_model=canonical_model,
+        variant=variant_str,
+        program=program,
+        title=session_title,
+        parent=caller_id,
+        target=target,
+        excluded_families=excluded_families,
+        host=host,
+    )
+
+    try:
+        protected_proof = (
+            _build_protected_proof(
+                engine=engine,
+                session_id=sid,
+                canonical_model=canonical_model,
+                excluded_families=excluded_families,
+                host_reply=host_reply,
+                room=room,
+                catalog=catalog,
+            )
+            if engine != "opencode"
+            else ({"requested_model": canonical_model} if excluded_families else None)
+        )
+        write_scope = birth_write_modules(queue=queue_act is not None)
+        with store.write(write_scope) as tx:
+            if engine == "opencode":
+                core_row: dict[str, Any] = {
+                    "id": sid,
+                    "engine": "opencode",
+                    "program": program,
+                    "program_kind": "program",
+                    "parent": caller_id,
+                    "role": CONDUCTOR_AGENT,
+                    "requested_model": canonical_model,
+                    "effort": variant_str,
+                    "seat": f"program:{program}",
+                    "close_on_done": 0,
+                }
+                start_res = state_sessions.start(
+                    tx,
+                    core_row=core_row,
+                    caller_check={"caller": caller_id, "env": env},
+                    start_args={
+                        "role": CONDUCTOR_AGENT,
+                        "row": "CONDUCTOR",
+                        "program": program,
+                        "seat": f"program:{program}",
+                        "parent": caller_id,
+                        "requested_model": canonical_model,
+                        "variant": variant_str,
+                        "auto_resume_on_mail": 0,
+                        "context_target": target,
+                    },
+                    catalog=catalog,
+                    env=env,
+                    now=now,
+                )
+                if start_res.get("refused"):
+                    raise StateRefused(start_res["code"], start_res["message"])
+            seat_res = state_sessions.seat(
+                tx,
+                seat=f"program:{program}",
+                session=sid,
+                expect_holder=None,
+                first_input={
+                    "key": m1_key(sid),
+                    "kind": "steer",
+                    "sender": caller_id,
+                    "body": ignition,
+                    "delivery": "steer",
+                },
+                caller=caller_id,
+                env=env,
+                birth_program=program,
+                protected_proof=protected_proof,
+                catalog=catalog,
+                now=now,
+            )
+            if queue_act is not None:
+                queue_act(tx)
+    except StateRefused as exc:
+        _close_unseated_session(
+            store,
+            session_id=sid,
+            engine=engine,
+            caller_id=caller_id,
+            env=env,
+            host=host,
+            row_committed=(engine != "opencode"),
+        )
+        raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+    except Exception:
+        _close_unseated_session(
+            store,
+            session_id=sid,
+            engine=engine,
+            caller_id=caller_id,
+            env=env,
+            host=host,
+            row_committed=(engine != "opencode"),
+        )
+        raise
+
+    return {"session": sid, "seat_number": seat_res["seat_number"], "seat_input": seat_res["seat_input"]}
+
+
+# @beacon[
 #   id=oc-launch@birth_program,
 #   slice_labels=opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Program birth for oc.sh quick and oc.sh launch --birth: X11 pre-admission and a Room duplicate pre-read, then the native Conductor start (_start_conductor_no_input), then one transaction of programs.birth, the OpenCode-only sessions.start and sessions.seat case 3 with M1 birth:P:S, then the M1 delivery watch. Claude and Neon hosts commit sessions.start in their own transaction during the native start and it reads the program row this transaction writes later, so a Claude or Neon Conductor birth refuses no_program before any row is born; OpenCode births complete.,
+#   comment=Program birth for oc.sh quick and oc.sh launch --birth: X11 pre-admission, programs.birth committed in its own transaction before any native start, then _seat_first_conductor with M1 birth:P:S. A SeatError before the seat commits gains the fact that this launch birthed the program and seated no Conductor, preserving code, exit status, lost and backend; the current holder stays a Room read. Then the caller's M1 delivery watch.,
 # ]
 def birth_program(
     *,
@@ -585,11 +728,10 @@ def birth_program(
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Start the first Conductor natively, then birth `programs` + seat it (I-6 case 3, seat_number=1, first_input=M1) in one transaction.
+    """Commit `programs.birth` before any Conductor start, then seat it through `_seat_first_conductor`.
 
-    The native start comes first: a Claude or Neon host commits `sessions.start` there, which reads the program
-    row this function writes only later, so those engines refuse `no_program`; OpenCode writes no row until the
-    transaction below.
+    Only this launch's pre-seat-commit SeatErrors gain the birth diagnostic. Raw exceptions, pre-birth
+    errors and post-commit delivery-watch errors propagate unchanged; the born program remains durable.
     """
     prog_id = canonical_program(program)
     if kind not in ("quick", "full"):
@@ -627,14 +769,20 @@ def birth_program(
 
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
-        # Refuse duplicate program before any native side effect.
-        existing_prog = target_room.program(prog_id, live=False)
-        if isinstance(existing_prog, dict) and existing_prog.get("ok") is True:
-            raise oc_backend.SeatError(
-                f"❌ already_exists: program {prog_id} already exists",
-                oc_backend.EXIT_ERROR,
-                code="already_exists",
-            )
+        prog_row = seed_program_birth(
+            prog_id,
+            kind=kind,
+            excluded_families=excluded_families,
+            title=title,
+            started_by=caller_id,
+            notes_ap=notes_ap,
+            skyview=skyview,
+            brief=brief_ap or (briefs[0] if briefs else None),
+            project_map=project_map,
+            store=target_store,
+            env=env,
+            now=now,
+        )
 
         short = title or prog_id
         session_title = f"{prog_id}-001 · {short}"
@@ -643,127 +791,46 @@ def birth_program(
         else:
             ignition = compose_ignition(prog_id, False, 1, human_present, briefs)
 
-        sid, host_reply = _start_conductor_no_input(
-            engine=engine,
-            choice=choice,
-            canonical_model=canonical_model,
-            variant=variant_str,
-            program=prog_id,
-            title=session_title,
-            parent=caller_id,
-            target=target,
-            excluded_families=excluded_families,
-            host=host,
-        )
-
         try:
-            protected_proof = (
-                _build_protected_proof(
-                    engine=engine,
-                    session_id=sid,
-                    canonical_model=canonical_model,
-                    excluded_families=excluded_families,
-                    host_reply=host_reply,
-                    room=target_room,
-                    catalog=eff_catalog,
-                )
-                if engine != "opencode"
-                else ({"requested_model": canonical_model} if excluded_families else None)
-            )
-            write_scope = birth_write_modules(queue=queue_act is not None)
-            with target_store.write(write_scope) as tx:
-                prog_row = seed_program_birth(
-                    prog_id,
-                    kind=kind,
-                    excluded_families=excluded_families,
-                    title=title,
-                    started_by=caller_id,
-                    notes_ap=notes_ap,
-                    skyview=skyview,
-                    brief=brief_ap or (briefs[0] if briefs else None),
-                    project_map=project_map,
-                    tx=tx,
-                    env=env,
-                    now=now,
-                )
-                if engine == "opencode":
-                    core_row: dict[str, Any] = {
-                        "id": sid,
-                        "engine": "opencode",
-                        "program": prog_id,
-                        "program_kind": "program",
-                        "parent": caller_id,
-                        "role": CONDUCTOR_AGENT,
-                        "requested_model": canonical_model,
-                        "effort": variant_str,
-                        "seat": f"program:{prog_id}",
-                        "close_on_done": 0,
-                    }
-                    start_res = state_sessions.start(
-                        tx,
-                        core_row=core_row,
-                        caller_check={"caller": caller_id, "env": env},
-                        start_args={
-                            "role": CONDUCTOR_AGENT,
-                            "row": "CONDUCTOR",
-                            "program": prog_id,
-                            "seat": f"program:{prog_id}",
-                            "parent": caller_id,
-                            "requested_model": canonical_model,
-                            "variant": variant_str,
-                            "auto_resume_on_mail": 0,
-                            "context_target": target,
-                        },
-                        catalog=eff_catalog,
-                        env=env,
-                        now=now,
-                    )
-                    if start_res.get("refused"):
-                        raise StateRefused(start_res["code"], start_res["message"])
-                seat_res = state_sessions.seat(
-                    tx,
-                    seat=f"program:{prog_id}",
-                    session=sid,
-                    expect_holder=None,
-                    first_input={
-                        "key": f"birth:{prog_id}:{sid}",
-                        "kind": "steer",
-                        "sender": caller_id,
-                        "body": ignition,
-                        "delivery": "steer",
-                    },
-                    caller=caller_id,
-                    env=env,
-                    birth_program=prog_id,
-                    protected_proof=protected_proof,
-                    catalog=eff_catalog,
-                    now=now,
-                )
-                if queue_act is not None:
-                    queue_act(tx)
-        except StateRefused as exc:
-            _close_unseated_session(
-                target_store,
-                session_id=sid,
+            seat_res = _seat_first_conductor(
+                program=prog_id,
                 engine=engine,
+                choice=choice,
+                canonical_model=canonical_model,
+                variant_str=variant_str,
+                session_title=session_title,
+                ignition=ignition,
+                m1_key=lambda sid: f"birth:{prog_id}:{sid}",
                 caller_id=caller_id,
-                env=env,
+                target=target,
+                excluded_families=excluded_families,
+                queue_act=queue_act,
+                store=target_store,
+                room=target_room,
                 host=host,
-                row_committed=(engine != "opencode"),
-            )
-            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
-        except Exception:
-            _close_unseated_session(
-                target_store,
-                session_id=sid,
-                engine=engine,
-                caller_id=caller_id,
+                catalog=eff_catalog,
                 env=env,
-                host=host,
-                row_committed=(engine != "opencode"),
+                now=now,
             )
-            raise
+        except oc_backend.SeatError as exc:
+            job_arg = f' --job "{job}"' if job else ""
+            message = (
+                f"{exc} · program {prog_id} was born by this launch, which seated no Conductor; "
+                f'its seat holder is Room\'s to say (oc.sh room program "{prog_id}"); with none, '
+                f'oc.sh launch "{prog_id}" --seeded --{prog_row["kind"]}{job_arg} '
+                f"--model {canonical_model} --variant {variant_str} seats one, "
+                f'and oc.sh room seal "{prog_id}" ends it'
+            )
+            raise oc_backend.SeatError(
+                message,
+                exc.exit_code,
+                code=exc.code,
+                error={**exc.error, "message": message} if exc.error is not None else None,
+                lost=exc.lost,
+                backend=exc.backend,
+            ) from exc
 
+        sid = seat_res["session"]
         delivery_res = (
             None
             if no_wait
@@ -791,7 +858,7 @@ def birth_program(
 #   id=oc-launch@launch_seeded,
 #   slice_labels=opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Seat the first Conductor of a program whose row already exists (oc.sh launch --seeded): admits only when Room.program_kind equals the requested kind, the lifecycle is open and exclusions are recorded (X11 checked), then the native Conductor start, then one transaction of the OpenCode-only sessions.start and sessions.seat case 3 with M1 seeded:P:S, then the M1 delivery watch. Writes no programs row; Claude and Neon starts succeed here because the row is present.,
+#   comment=Seat the first Conductor of a program whose row already exists (oc.sh launch --seeded): admits only when Room.program_kind equals the requested kind, the lifecycle is open and exclusions are recorded (X11 checked), then _seat_first_conductor with M1 seeded:P:S, then the caller's M1 delivery watch. Writes no programs row and leaves errors unchanged.,
 # ]
 def launch_seeded(
     *,
@@ -897,112 +964,27 @@ def launch_seeded(
         else:
             ignition = compose_ignition(prog_id, False, 1, human_present, briefs)
 
-        sid, host_reply = _start_conductor_no_input(
+        seat_res = _seat_first_conductor(
+            program=prog_id,
             engine=engine,
             choice=choice,
             canonical_model=canonical_model,
-            variant=variant_str,
-            program=prog_id,
-            title=session_title,
-            parent=caller_id,
+            variant_str=variant_str,
+            session_title=session_title,
+            ignition=ignition,
+            m1_key=lambda sid: f"seeded:{prog_id}:{sid}",
+            caller_id=caller_id,
             target=target,
             excluded_families=excluded_families,
+            queue_act=queue_act,
+            store=target_store,
+            room=target_room,
             host=host,
+            catalog=eff_catalog,
+            env=env,
+            now=now,
         )
-
-        try:
-            protected_proof = (
-                _build_protected_proof(
-                    engine=engine,
-                    session_id=sid,
-                    canonical_model=canonical_model,
-                    excluded_families=excluded_families,
-                    host_reply=host_reply,
-                    room=target_room,
-                    catalog=eff_catalog,
-                )
-                if engine != "opencode"
-                else ({"requested_model": canonical_model} if excluded_families else None)
-            )
-            write_scope = birth_write_modules(queue=queue_act is not None)
-            with target_store.write(write_scope) as tx:
-                if engine == "opencode":
-                    core_row: dict[str, Any] = {
-                        "id": sid,
-                        "engine": "opencode",
-                        "program": prog_id,
-                        "program_kind": "program",
-                        "parent": caller_id,
-                        "role": CONDUCTOR_AGENT,
-                        "requested_model": canonical_model,
-                        "effort": variant_str,
-                        "seat": f"program:{prog_id}",
-                        "close_on_done": 0,
-                    }
-                    start_res = state_sessions.start(
-                        tx,
-                        core_row=core_row,
-                        caller_check={"caller": caller_id, "env": env},
-                        start_args={
-                            "role": CONDUCTOR_AGENT,
-                            "row": "CONDUCTOR",
-                            "program": prog_id,
-                            "seat": f"program:{prog_id}",
-                            "parent": caller_id,
-                            "requested_model": canonical_model,
-                            "variant": variant_str,
-                            "auto_resume_on_mail": 0,
-                            "context_target": target,
-                        },
-                        catalog=eff_catalog,
-                        env=env,
-                        now=now,
-                    )
-                    if start_res.get("refused"):
-                        raise StateRefused(start_res["code"], start_res["message"])
-                seat_res = state_sessions.seat(
-                    tx,
-                    seat=f"program:{prog_id}",
-                    session=sid,
-                    expect_holder=None,
-                    first_input={
-                        "key": f"seeded:{prog_id}:{sid}",
-                        "kind": "steer",
-                        "sender": caller_id,
-                        "body": ignition,
-                        "delivery": "steer",
-                    },
-                    caller=caller_id,
-                    env=env,
-                    birth_program=prog_id,
-                    protected_proof=protected_proof,
-                    catalog=eff_catalog,
-                    now=now,
-                )
-                if queue_act is not None:
-                    queue_act(tx)
-        except StateRefused as exc:
-            _close_unseated_session(
-                target_store,
-                session_id=sid,
-                engine=engine,
-                caller_id=caller_id,
-                env=env,
-                host=host,
-                row_committed=(engine != "opencode"),
-            )
-            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
-        except Exception:
-            _close_unseated_session(
-                target_store,
-                session_id=sid,
-                engine=engine,
-                caller_id=caller_id,
-                env=env,
-                host=host,
-                row_committed=(engine != "opencode"),
-            )
-            raise
+        sid = seat_res["session"]
 
         delivery_res = (
             None
@@ -1321,7 +1303,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("program", help="program root handle, e.g. [ap:Y3DWY2]")
     mode = ap.add_mutually_exclusive_group(required=False)
-    mode.add_argument("--birth", action="store_true", help="write programs.birth + seat first Conductor in one tx")
+    mode.add_argument("--birth", action="store_true", help="write programs.birth, then seat the first Conductor")
     mode.add_argument("--seeded", action="store_true", help="seat a pre-born program (writes no kind; requires matching --quick or --full)")
     mode.add_argument("--resume", action="store_true", help="resume an open program via I-6 case 2")
 
@@ -1352,7 +1334,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=oc-launch@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 program birth (birth_program: native Conductor start, then programs.birth + sessions.seat case 3 in one transaction; a Claude or Neon Conductor birth refuses no_program at the host start), --seeded launch (strict Room.program_kind equality, writes no kind), and --resume (required --model and --variant, I-6 case 2 seating, Desk D-648 point 2 M1 delivery watch); every Conductor birth records row='CONDUCTOR' and OpenCode canonical effort=variant with zero legacy handover or swallowed failures.,
+#   comment=CLI entry point for Destination 2 program birth (programs.birth committed before the Conductor start, then shared case 3 seating), --seeded launch (strict Room.program_kind equality, writes no kind), and --resume (required --model and --variant, I-6 case 2 seating, Desk D-648 point 2 M1 delivery watch); every Conductor birth records row='CONDUCTOR' and OpenCode canonical effort=variant with zero legacy handover or swallowed failures.,
 # ]
 def main(
     argv: list[str] | None = None,
