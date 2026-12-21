@@ -1563,10 +1563,10 @@ class NativeSession:
     #   id=opc@NativeSession.exited,
     #   slice_labels=opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Await verified pidfd exit and both output readers, report reader failures without advancing drained_generation or releasing X12 holds, fail pending controls and one_shot_future, and commit record_drained only after successful EOF; always release the writer, completion event and resident entry without clobbering a replacement generation.,
+    #   comment=Await verified exit and successful output readers, then retry record_drained on host-db for typed SQLite locks until clear or host stopping, with no numeric cap and no mark_stopped write. Keep the resident and drain event pending during retries; fatal failures withhold drain and always release writer, event and the matching resident entry.,
     # ]
     async def exited(self) -> None:
-        """Record proved drain only after both readers succeed; finish cleanup even on reader failure."""
+        """Retain exit ownership through off-loop lock retry; never write stopped state."""
         from engine import state as engine_state
 
         await self.process.wait()
@@ -1601,8 +1601,19 @@ class NativeSession:
             )
         try:
             if readers_ok and self.host.engine_store is not None:
-                with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
-                    session_writers.record_drained(tx, session=self.execution_id, generation=self.generation)
+                def record_drain() -> bool:
+                    with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
+                        return session_writers.record_drained(
+                            tx, session=self.execution_id, generation=self.generation,
+                        )
+
+                await _run_db_step_with_lock_retry(
+                    self.host, record_drain,
+                    label=f"Claude drain {self.execution_id} generation {self.generation}",
+                )
+        except Exception:
+            logger.exception("Claude drain failed for %s generation %s", self.execution_id, self.generation)
+            raise
         finally:
             self.drain_queued_as_not_written()
             self.writes.put_nowait(None)

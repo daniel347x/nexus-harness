@@ -1322,6 +1322,27 @@ def _pgrp_empty(pid: int | None) -> bool:
     return False
 
 
+def _prove_neon_drain(
+    pid: int | None,
+    run_scope: str | None,
+    boot_id: str | None,
+    *,
+    boot_id_path: Path,
+    cgroup_root: Path,
+) -> tuple[bool, str | None]:
+    """Own the shared process-group and recorded-scope proof for Neon drain."""
+    if not _pgrp_empty(pid):
+        return False, "pgrp_not_empty"
+    if run_scope is not None:
+        scope_state = census.scope_emptied(
+            run_scope, recorded_boot_id=boot_id,
+            boot_id_path=boot_id_path, cgroup_root=cgroup_root,
+        )
+        if scope_state != "emptied":
+            return False, f"scope_{scope_state}"
+    return True, None
+
+
 # @beacon[
 #   id=opc-neon-host@agy_attach_blockers,
 #   slice_labels=opc-neon-host,opc-session-lifecycle,
@@ -1452,27 +1473,48 @@ def agy_attach_blockers(
     }
 
 
+# @beacon[
+#   id=opc-neon-host@_drain_spool_file_to_eof,
+#   slice_labels=opc-neon-host,
+#   kind=ast,
+#   comment=Replay unread Neon spool frames with Native process=None for existing non-resident live replacement. Require a present non-short spool, project exact prompt replies and context facts without activity or permission acts, and commit an uncommitted final end after trailing-line projection.,
+# ]
 def _drain_spool_file_to_eof(
-    engine_store: Any,
+    runtime: "Runtime",
     execution_id: str,
     generation: int,
     spool_path: str,
     start_offset: int,
 ) -> int:
+    """Replay every unread line through Native's shared projector before proving drain."""
     path = Path(spool_path)
     if not path.is_file():
-        return start_offset
-    size = path.stat().st_size
-    if size > start_offset:
-        with engine_store.write("state") as tx:
-            session_writers.record_output(
-                tx,
-                session=execution_id,
-                spool_generation=generation,
-                spool_path=spool_path,
-                read_offset=size,
-            )
-    return max(size, start_offset)
+        raise FileNotFoundError(spool_path)
+    session = Native(
+        runtime, sid=_session_key(execution_id), execution_id=execution_id,
+        generation=generation, process=None, spool_path=spool_path,
+        run_dir=str(path.parent), input_stream_known=False,
+    )
+    offset = start_offset
+    uncommitted = False
+    with path.open("rb") as source:
+        if source.seek(0, os.SEEK_END) < start_offset:
+            raise channels.ShortFile("native spool is shorter than its committed read_offset")
+        source.seek(start_offset)
+        for raw in source:
+            end_offset = offset + len(raw)
+            try:
+                frame = json.loads(raw.decode("utf-8"))
+            except (UnicodeError, ValueError):
+                frame = None
+            if isinstance(frame, dict):
+                uncommitted = not session._project_frame(frame, end_offset)
+            else:
+                uncommitted = True
+            offset = end_offset
+    if uncommitted:
+        session._record_output_commit(offset)
+    return offset
 
 
 # @beacon[
@@ -2257,11 +2299,12 @@ class Native:
     #   id=opc-neon-host@Native.exited,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Await verified pidfd exit, close stdin, inspect stdout/stderr readers and report any failure without advancing drained_generation or releasing X12 holds, fail pending RPCs, verify pgrp ESRCH and census.scope_emptied (never cgroup.procs), and commit sessions.record_drained monotonically under drain_write_modules() only when readers succeeded; always release writer, completion event, and resident entry without clobbering a replacement generation.,
+    #   comment=Await verified exit and successful readers, then use the sole _prove_neon_drain pgrp and scope proof before record_drained on host-db. Retry typed SQLite locks until clear or host stopping with no cap or mark_stopped write; retain resident and drain event while retrying, and always release the matching generation in cleanup.,
     # ]
     async def exited(self) -> None:
-        """Record proved drain only after both readers succeed, pgrp ESRCH, and scope emptied; finish cleanup even on reader failure."""
+        """Retain exit ownership through the shared Neon proof and off-loop drain retry."""
         from engine import state as engine_state
+        from .host import _run_db_step_with_lock_retry
 
         await self.process.wait()
         self.process.stdin.close()
@@ -2297,19 +2340,27 @@ class Native:
         self.control_rpcs.clear()
 
         try:
-            can_mark_drained = readers_ok and _pgrp_empty(self.process.pid)
-            if can_mark_drained and self.run_scope is not None:
-                scope_state = census.scope_emptied(
-                    self.run_scope,
-                    recorded_boot_id=self.boot_id,
-                    boot_id_path=self.boot_id_path,
-                    cgroup_root=self.cgroup_root,
+            can_mark_drained = readers_ok
+            if readers_ok:
+                can_mark_drained, _ = _prove_neon_drain(
+                    self.process.pid, self.run_scope, self.boot_id,
+                    boot_id_path=self.boot_id_path, cgroup_root=self.cgroup_root,
                 )
-                can_mark_drained = scope_state == "emptied"
 
             if can_mark_drained and self.host.engine_store is not None:
-                with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
-                    session_writers.record_drained(tx, session=self.execution_id, generation=self.generation)
+                def record_drain() -> bool:
+                    with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
+                        return session_writers.record_drained(
+                            tx, session=self.execution_id, generation=self.generation,
+                        )
+
+                await _run_db_step_with_lock_retry(
+                    self.host, record_drain,
+                    label=f"Neon drain {self.execution_id} generation {self.generation}",
+                )
+        except Exception:
+            logger.exception("Neon drain failed for %s generation %s", self.execution_id, self.generation)
+            raise
         finally:
             self.writes.put_nowait(None)
             self.drained_event.set()
@@ -2856,7 +2907,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._attach,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Resume or load Neon through the recorded generation, birth snapshot and native drain proof. Read deletion through Room, keep CH-R and F3 admission, then advance and clear the drained scope before spawn. A failed scope-clear CAS reports stale generation, never an inferred stop cause. Preserve private hooks and synchronous ACP setup.,
+    #   comment=Resume or load Neon through recorded generation, birth snapshot and native drain proof. Existing non-resident live replacement replays all unread frames with process=None and uses the shared _prove_neon_drain pgrp and scope predicate before record_drained. Preserve Room deletion, CH-R and F3 admission, post-drain scope-clear CAS, private hooks and ACP setup.,
     # ]
     async def _attach(
         self,
@@ -3030,19 +3081,16 @@ class Runtime:
                     await old_session.drained_event.wait()
                 else:
                     if isinstance(g_spool, str) and g_spool:
-                        _drain_spool_file_to_eof(self.host.engine_store, exec_id, g, g_spool, g_offset)
-                    if g_scope is not None:
-                        scope_state = census.scope_emptied(
-                            g_scope,
-                            recorded_boot_id=g_boot_id,
-                            boot_id_path=self.boot_id_path,
-                            cgroup_root=self.cgroup_root,
+                        _drain_spool_file_to_eof(self, exec_id, g, g_spool, g_offset)
+                    proved, reason = _prove_neon_drain(
+                        g_witness["pid"] if g_witness is not None else None, g_scope, g_boot_id,
+                        boot_id_path=self.boot_id_path, cgroup_root=self.cgroup_root,
+                    )
+                    if not proved:
+                        raise SendBusy(
+                            "generation_end_not_known" if reason == "pgrp_not_empty" else "scope_not_emptied",
+                            f"Neon generation {g} drain not proved: {reason}",
                         )
-                        if scope_state != "emptied":
-                            raise SendBusy(
-                                "scope_not_emptied",
-                                f"Neon generation {g} scope {g_scope!r} state is {scope_state!r}",
-                            )
                     with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
                         session_writers.record_drained(tx, session=exec_id, generation=g)
 
