@@ -98,6 +98,17 @@ def test_report_readback_requires_exact_complete_text(product, monkeypatch):
         product._capture_report(text, OP)
 
 
+def test_single_oversized_message_stays_whole_and_is_not_truncated(product):
+    huge = {"id": 1, "body": "漢" * product.CHUNK_BYTES}
+    small = {"id": 2, "body": "A second complete message."}
+    packet = {"v": 1, "operation": OP, "through": 2, "members": [huge, small]}
+    chunks = product.partition_packet(packet)
+    assert len(chunks) == 2 and chunks[0]["members"] == [huge]
+    assert len(product.canonical(chunks[0])) > product.CHUNK_BYTES
+    assert chunks[1]["members"] == [small]
+    assert [member for chunk in chunks for member in chunk["members"]] == packet["members"]
+
+
 @pytest.mark.parametrize("terminal", ["returned", "purged"])
 def test_terminal_writer_keeps_actual_reason_and_never_continues(world, product, monkeypatch, tmp_path, terminal):
     store, room, _ = world

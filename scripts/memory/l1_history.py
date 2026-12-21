@@ -150,7 +150,11 @@ def classify_message(msg: dict[str, Any]) -> MessageProvenance:
         return MessageProvenance(False, "author_not_recorded", "author_not_recorded")
     # Explicit operational controls are never Dan prose, even on a verified Dan door.
     if msg.get("kind") == "away":
-        return MessageProvenance(False, "away_control", "app_notice")
+        recorded_author = msg.get("author_kind")
+        return MessageProvenance(
+            False, "away_control",
+            recorded_author if isinstance(recorded_author, str) and recorded_author else "author_not_recorded",
+        )
     if msg.get("carry_of") is not None:
         ak = msg.get("author_kind")
         return MessageProvenance(

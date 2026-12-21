@@ -80,6 +80,15 @@ def test_away_app_provenance_is_operational_on_actual_door(store, door):
     }).promote
 
 
+def test_non_app_away_exclusion_preserves_recorded_author_kind(store):
+    control = _hold(store)
+    actual = Room.over(store).message(control["id"])["data"]
+    assert actual["author_kind"] == "agent"
+    classified = classify_message(actual)
+    assert not classified.promote and classified.status == "away_control"
+    assert classified.author_kind == actual["author_kind"]
+
+
 def test_generic_final_failure_cohort_stays_ordinary_held(store):
     _hold(store)
     for unit in ("oc-one.service", "oc-two.service", "oc-three.service"):
