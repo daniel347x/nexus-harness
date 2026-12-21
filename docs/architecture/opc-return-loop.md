@@ -57,7 +57,17 @@ flowchart TB
     TBL --> ROOM
 ```
 
-`oc.sh steer --record`, a recorded `oc.sh ask` and `inbox_agent log --publish` take the captured page's handle only from the acknowledged reply's `detail.ap_id` through `oc_common.captured_ap`; `messages.record` is that handle, steer freezes only that page, and a reply without `success: true` and `detail.ap_id` refuses before `Mail.send`.
+`oc.sh steer --record`, a recorded `oc.sh ask` and `inbox_agent log --publish` take the captured page's handle only from the acknowledged reply's `detail.ap_id` through `oc_common.captured_ap`; `messages.record` is that handle, a reply without `success: true` and `detail.ap_id` refuses before `Mail.send`, and `oc.sh steer --record` freezes that page at send time only for non-ask sends (`steer`, `notice`) while leaving `--asks --record` unfrozen (matching `oc.sh ask`) so `oc_room._mail_answer` → `_append_answer_display` appends initial and revised/superseding answers cleanly (`[ap:MTAN2E]` rev 2, lock `[ap:30EQI7]`).
+
+```mermaid
+flowchart LR
+    STEER["oc_steer._run_impl(--record)"] --> SEND["Mail.send(kind=steer|notice|ask, record=record_ap)"]
+    SEND --> DEDUP{"created?"}
+    DEDUP -->|"false"| ORPH["log deduplicated orphan; never freeze"]
+    DEDUP -->|"true & kind != 'ask'"| FRZ["loud node.freeze(basis='steer', basis_ref='M-<id>')<br/>EXIT_FREEZE_FAILED=6 on refusal"]
+    DEDUP -->|"true & kind == 'ask'"| OPEN["leave record_ap unfrozen (same as oc.sh ask)"]
+    OPEN --> ANS["oc_room._mail_answer -> _append_answer_display<br/>node.append_note '## Answer (M-<id>)' (initial & revised/superseding)<br/>zero target_frozen / zero answer-time freeze"]
+```
 
 ## 2. Dead-claim outcomes through one passed transition
 

@@ -1728,7 +1728,8 @@ def test_record_home_never_falls_through_to_another(
             ) == 0
 
         assert [p for p, _ in captures] == ["[ap:EX0001]", "[ap:EX0001]", "[ap:EX0001]"]
-        assert len(freezes) == 3
+        assert len(freezes) == 2
+        assert [ap for ap, _ref, _by in freezes] == ["[ap:EXR001]", "[ap:EXR002]"]
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 3
     finally:
         store.close()
@@ -4008,5 +4009,124 @@ def test_p23_answer_routes_by_recorded_seat_and_carries_across_handoff(
         with pytest.raises(StateRefused) as err_job:
             mail.send(kind="answer", reply_to=q_job["id"], body="a job", env=pri_env)
         assert err_job.value.code == "no_reply_address"
+    finally:
+        store.close()
+
+
+def test_steer_asks_record_stays_unfrozen_and_room_answer_appends_uncontested(
+    tmp_path: Path,
+) -> None:
+    """Defect B ([ap:MTAN2E] rev 2): steer --asks --record never freezes at send; room answer appends uncontested."""
+    import oc_room
+
+    store = _open_store(tmp_path)
+    try:
+        mgr_env = _seed_session(
+            store,
+            "ses_mgr_askrec",
+            engine="opencode",
+            role="manager",
+            seat="role:primary",
+            seat_number=468,
+            holds_seat=1,
+            socket="[ap:MGRSCK]",
+        )
+        caller_env = _seed_session(store, "ses_worker_askrec", engine="opencode", role="worker", socket="[ap:WRKSCK]")
+        ask_file = _write_text(tmp_path, "ask.md", "Can we proceed with step 19?")
+        write_file = _write_text(tmp_path, "write.md", "Status update for inbox.")
+        notice_file = _write_text(tmp_path, "notice.md", "Heads-up notice to primary.")
+        ans1_file = _write_text(tmp_path, "ans1.md", "Yes, proceed with step 19.")
+        ans2_file = _write_text(tmp_path, "ans2.md", "Confirmed again after revision.")
+
+        captures: list[tuple[str, str, str]] = []
+        frozen_handles: set[str] = set()
+        freeze_calls: list[tuple[str, str, str]] = []
+        appends: list[tuple[str, str]] = []
+        handles = iter(["[ap:RECASK]", "[ap:RECWRT]", "[ap:RECNTC]"])
+
+        def fake_capture(parent: str, title: str, body: str) -> str:
+            ap = next(handles)
+            captures.append((ap, parent, title))
+            return ap
+
+        def fake_freeze(record_ap: str, basis_ref: str, by: str) -> None:
+            frozen_handles.add(record_ap)
+            freeze_calls.append((record_ap, basis_ref, by))
+
+        class _FakeWF:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def call(self, family: str, verb: str, params: dict) -> dict:
+                assert (family, verb) == ("node", "append_note")
+                handle = params["node_handle"]
+                if handle in frozen_handles:
+                    return {"success": False, "error": "target_frozen"}
+                appends.append((handle, params["text"]))
+                return {"success": True}
+
+        # 1. --asks --record must NOT freeze; --writes --record and --notice --record MUST freeze.
+        rc_ask = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "primary", "--asks", "--record", "--socket", "[ap:EX0001]", "--key", "ask-rec-1", "--file", str(ask_file)]
+            ),
+            store=store,
+            env=caller_env,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        )
+        rc_write = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "inbox", "--writes", "--record", "--socket", "[ap:EX0001]", "--key", "wrt-rec-1", "--file", str(write_file)]
+            ),
+            store=store,
+            env=caller_env,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        )
+        rc_notice = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "primary", "--notice", "--record", "--socket", "[ap:EX0001]", "--key", "ntc-rec-1", "--file", str(notice_file)]
+            ),
+            store=store,
+            env=caller_env,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        )
+        assert (rc_ask, rc_write, rc_notice) == (0, 0, 0)
+
+        room = Room.over(store)
+        ask_row = room.message_by_key("steer:ses_worker_askrec:ask-rec-1")["data"]
+        wrt_row = room.message_by_key("steer:ses_worker_askrec:wrt-rec-1")["data"]
+        ntc_row = room.message_by_key("steer:ses_worker_askrec:ntc-rec-1")["data"]
+        assert ask_row["kind"] == "ask" and ask_row["record"] == "[ap:RECASK]"
+        assert wrt_row["kind"] == "steer" and wrt_row["record"] == "[ap:RECWRT]"
+        assert ntc_row["kind"] == "notice" and ntc_row["record"] == "[ap:RECNTC]"
+
+        assert "[ap:RECASK]" not in frozen_handles
+        assert freeze_calls == [
+            ("[ap:RECWRT]", f"M-{wrt_row['id']}", "ses_worker_askrec"),
+            ("[ap:RECNTC]", f"M-{ntc_row['id']}", "ses_worker_askrec"),
+        ]
+
+        # 2. oc_room._mail_answer appends initial and follow-up answers cleanly with zero target_frozen refusal.
+        ans1 = oc_room._mail_answer(
+            room, {"target": f"M-{ask_row['id']}", "file": str(ans1_file)}, env=mgr_env, wf_factory=_FakeWF
+        )
+        assert ans1["ok"] is True
+        assert ans1["data"]["display"] == {"record": "[ap:RECASK]", "appended": True}
+        assert "[ap:RECASK]" not in frozen_handles
+
+        ans2 = oc_room._mail_answer(
+            room, {"target": f"M-{ask_row['id']}", "file": str(ans2_file)}, env=mgr_env, wf_factory=_FakeWF
+        )
+        assert ans2["ok"] is True
+        assert ans2["data"]["display"] == {"record": "[ap:RECASK]", "appended": True}
+        assert len(appends) == 2
+        assert appends[0][0] == "[ap:RECASK]" and f"## Answer (M-{ans1['data']['id']})" in appends[0][1]
+        assert appends[1][0] == "[ap:RECASK]" and f"## Answer (M-{ans2['data']['id']})" in appends[1][1]
     finally:
         store.close()

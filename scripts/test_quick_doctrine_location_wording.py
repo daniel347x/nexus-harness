@@ -23,7 +23,7 @@ def test_shared_quick_doctrine_uses_numeric_completion_wake():
     )
     assert "wake='covered:‹helper input number›'" in text
     assert "wake='covered:M-" not in text
-    assert "external/ask wakes or idempotent checks" in text
+    assert "external assignment inputs or idempotent checks" in text
     assert "card --waiting --covers M-‹your input›" in text
 
 

@@ -22,12 +22,12 @@ interrupted native history is retained, not silently replaced or replayed).
 Use `oc.sh ring` (`oc.sh ring --on M-‹n›` / `oc.sh ring --at ‹TIME›`) as the sole wake for helpers
 or timers. An ordinary session-launched helper already has its canonical `covered:<n>` ring on
 the actual first input: reuse it, with no duplicate ring or custom `--key`. Bare
-`oc.sh ring --on M-‹n›` remains for external/ask wakes or idempotent checks; timers use
+`oc.sh ring --on M-‹n›` remains for actual external assignment inputs or idempotent checks, not asks; timers use
 `oc.sh ring --at ‹TIME›`. Record `oc.sh card --waiting --covers M-‹your input›` and end your turn
 (call no more tools). Read managed state solely through `oc.sh room`, answer delivered asks with
 `oc.sh room answer M-‹n› --file F`, refresh your O22 check-in deadline with `oc.sh checkin [--until T]`,
 and close finished work with `oc.sh card --done --covers M-‹n› --close`. For genuinely long local
-commands (`oc.sh view --wait`, `oc.sh ask --wait`/`--wait-on`, `oc_map_refresh.sh`, long test runs),
+commands (`oc.sh view --wait`, `oc_map_refresh.sh`, long test runs),
 call `run_command` with `WaitMsBeforeAsync: 500` and `IsDaemon: false` (never `IsDaemon: true`, `&`,
 `nohup`, or `setsid`), then keep working on independent steps or end your turn without polling
 `manage_task` `Action: "status"` in a loop (`manage_task` `Action: "list"` once before ending a turn

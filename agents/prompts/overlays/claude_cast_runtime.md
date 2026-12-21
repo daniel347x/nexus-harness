@@ -37,13 +37,13 @@ about your role, Workflowy and the work applies unchanged; this section adapts t
 - **Rings and long commands:** `oc.sh ring` (`oc.sh ring --on M-‹n›` / `oc.sh ring --at ‹TIME›`)
   is the sole wake for helpers or timers. An ordinary session-launched helper already has its
   canonical `covered:<n>` ring on the actual first input: reuse it, with no duplicate ring or
-  custom `--key`. Bare `oc.sh ring --on M-‹n›` remains for external/ask wakes or idempotent checks;
+  custom `--key`. Bare `oc.sh ring --on M-‹n›` remains for actual external assignment inputs or idempotent checks, not asks;
   timers use `oc.sh ring --at ‹TIME›`. Keep working or record
   `oc.sh card --waiting --covers M-‹your input›` and end your
   turn; when the ring wakes you, read the helper's socket `## Result`. Use `oc.sh room` for managed
   state, `oc.sh room answer M-‹n› --file F` to answer delivered asks, `oc.sh checkin [--until T]` to
   refresh your O22 check-in deadline, and `oc.sh card --done --covers M-‹n› --close` when done. For
-  genuinely long local commands (long test runs, `oc.sh view … --wait`, `oc.sh ask … --wait`), use
+  genuinely long local commands (long test runs, `oc.sh view … --wait`), use
   Bash `run_in_background: true` with an explicit `timeout` (up to `3600000`). **Never `cmd &`,
   `nohup`, `setsid` or any other detached process:** the host cannot see it, and your session may be
   closed while it runs.

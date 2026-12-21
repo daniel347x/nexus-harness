@@ -33,11 +33,11 @@
 - **Rings and waiting:** `oc.sh ring` (`oc.sh ring --on M-‹n›` / `oc.sh ring --at ‹TIME›`) is the
   sole wake. Ordinary session-launched quick, dispatch and base-fork workers already have their
   canonical `covered:<n>` rings on the actual first inputs: reuse them, with no duplicate ring or
-  custom `--key`. Bare `oc.sh ring --on M-‹n›` remains for external/ask wakes or idempotent checks;
+  custom `--key`. Bare `oc.sh ring --on M-‹n›` remains for actual external assignment inputs or idempotent checks, not asks;
   timers use `oc.sh ring --at ‹TIME›`. Record your covering stop
   `oc.sh card --waiting --covers M-‹your input›`, and **end your turn (call no more tools)** so
   `Room`/Mail wakes you and steers arrive freely. Only genuinely long local commands (`oc.sh view …
-  --wait`/`--wait-on`, `oc.sh ask … --wait`/`--wait-on`, `oc.sh steer --queue`, `oc_map_refresh.sh`,
+  --wait`/`--wait-on`, `oc.sh steer --queue`, `oc_map_refresh.sh`,
   long test runs) use `run_command` with **`WaitMsBeforeAsync: 500` and `IsDaemon: false`** (never
   `IsDaemon: true`, `&`, `nohup`, `setsid`, or sleep loops; never poll `manage_task`
   `Action: "status"` in a loop; `manage_task` `Action: "kill"` cancels only your command, never a
