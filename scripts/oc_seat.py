@@ -5442,7 +5442,7 @@ def cmd_resume(
 #   id=oc-seat@escalate_unsettled,
 #   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Send one keyed lifecycle-unsettled item through the acting caller's existing Mail attestation: notice for attested non-session actors, answerable ask for I-3 session callers. Record the exact subject, witness and failure without waiting, retrying or creating a second sending path.,
+#   comment=Send one keyed lifecycle-unsettled item through the acting caller's existing Mail attestation: notice for attested non-session actors, answerable ask for I-3 session callers. Record the exact subject, witness, failure and available handler actions (naming oc.sh seat close first, then oc.sh lifecycle handle --settle or --keep) without waiting, retrying or creating a second sending path.,
 # ]
 def escalate_unsettled(
     sid: str,
@@ -5468,7 +5468,10 @@ def escalate_unsettled(
             f"Session {sid}, generation {row.get('generation')}: {reason}.\n"
             f"Recorded facts: {json.dumps(facts, sort_keys=True)}\n"
             f"Exact failure: {detail!r}\n"
-            "Available actions: retry the stop, resume by hand, purge, or replace the holder."
+            "Available actions: inspect physically; stop any live stray first "
+            "(oc.sh seat close <S>), then settle if stopped and gone "
+            "(oc.sh lifecycle handle <S> --settle --reason-file F) or keep if unsafe to close "
+            "(oc.sh lifecycle handle <S> --keep --reason-file F); or resume by hand, purge, or replace the holder."
         ),
         attested_actor=attested_actor, act="desk_escalate" if attested_actor else None,
         env=env, door=door,

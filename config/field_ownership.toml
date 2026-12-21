@@ -4049,6 +4049,60 @@ column = "granted_at"
 owner_script = "engine.operations.store.record_halt_recovery_session"
 moment = "epoch timestamp recorded inside sessions.start F8 X1(phase='record')"
 
+[[fields]]
+block = "engine.operations.lifecycle_dispositions"
+field = "session"
+plane = "managed"
+table = "lifecycle_dispositions"
+column = "session"
+owner_script = "engine.operations.store.record_lifecycle_disposition"
+moment = "Claude/Neon session id upserted inside Store.write('operations') by attested role:primary or active open desk-run via oc.sh lifecycle handle (--settle | --keep) and deleted strictly by clear_lifecycle_disposition"
+
+[[fields]]
+block = "engine.operations.lifecycle_dispositions"
+field = "generation"
+plane = "managed"
+table = "lifecycle_dispositions"
+column = "generation"
+owner_script = "engine.operations.store.record_lifecycle_disposition"
+moment = "positive session generation (>= 1) recorded at disposition commit; disposition stays active strictly while d.generation = sessions.generation"
+
+[[fields]]
+block = "engine.operations.lifecycle_dispositions"
+field = "disposition"
+plane = "managed"
+table = "lifecycle_dispositions"
+column = "disposition"
+owner_script = "engine.operations.store.record_lifecycle_disposition"
+moment = "'settled' (after stopped + physical live-absence check) or 'kept' recorded inside Store.write('operations'); read solely by oc_lifecycle.run_pass and Room inspection"
+
+[[fields]]
+block = "engine.operations.lifecycle_dispositions"
+field = "reason"
+plane = "managed"
+table = "lifecycle_dispositions"
+column = "reason"
+owner_script = "engine.operations.store.record_lifecycle_disposition"
+moment = "non-empty trimmed operator reason explaining the physical inspection behind 'settled' or 'kept'"
+
+[[fields]]
+block = "engine.operations.lifecycle_dispositions"
+field = "decided_by"
+plane = "managed"
+table = "lifecycle_dispositions"
+column = "decided_by"
+owner_script = "engine.operations.store.record_lifecycle_disposition"
+moment = "attested role:primary or active open desk-run session id recorded when lifecycle_dispositions is written"
+
+[[fields]]
+block = "engine.operations.lifecycle_dispositions"
+field = "decided_at"
+plane = "managed"
+table = "lifecycle_dispositions"
+column = "decided_at"
+owner_script = "engine.operations.store.record_lifecycle_disposition"
+moment = "epoch timestamp recorded inside Store.write('operations') when lifecycle_dispositions is written"
+
 # --- F3 neon_gate single-owner table (Design §3.11, Store.write("neon_gate")) ---
 
 [[fields]]

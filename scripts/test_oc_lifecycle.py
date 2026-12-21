@@ -1,4 +1,4 @@
-"""LOCKED lifecycle rev 6: P3, P8, P10b, P13, P14 and P16.
+"""LOCKED lifecycle rev 7: P3, P8, P10b, P13, P14, P16 and P17–P21.
 
 These proofs use private production schemas, Room reads, Core writers and Mail.
 Only engine HTTP, the cross-lane stop door and standing-seat launch are
@@ -820,7 +820,12 @@ def _assert_oc_seat_body_shape(
     for key, value in expected_facts.items():
         assert facts[key] == value
     assert lines[2].startswith("Exact failure: ")
-    assert lines[3] == "Available actions: retry the stop, resume by hand, purge, or replace the holder."
+    assert lines[3] == (
+        "Available actions: inspect physically; stop any live stray first "
+        "(oc.sh seat close <S>), then settle if stopped and gone "
+        "(oc.sh lifecycle handle <S> --settle --reason-file F) or keep if unsafe to close "
+        "(oc.sh lifecycle handle <S> --keep --reason-file F); or resume by hand, purge, or replace the holder."
+    )
 
 
 def test_j4_01_loop_uses_oc_seat_escalate_unsettled_with_no_second_helper(
@@ -1191,6 +1196,7 @@ def test_p16_attested_escalation_is_a_notice_recordable_by_the_real_desk(
     _attest(tmp_path, monkeypatch, unit)
     store, room, desk, _cfg = _open_world(tmp_path)
     try:
+        warm_schema.ensure(store)
         _patch_opencode_sessions(monkeypatch)
         row = room.session("ses_asker_open", live=False)["data"]
         key = oc_seat.escalate_unsettled(
@@ -1232,6 +1238,7 @@ def test_p16_session_escalation_remains_an_answerable_ask(tmp_path, monkeypatch)
 
     store, room, desk, _cfg = _open_world(tmp_path)
     try:
+        warm_schema.ensure(store)
         _patch_opencode_sessions(monkeypatch)
         row = room.session("ses_asker_open", live=False)["data"]
         key = oc_seat.escalate_unsettled(
@@ -1291,3 +1298,598 @@ def test_p16_historical_non_session_ask_records_but_unanswered_session_ask_does_
             assert retry["id"] == ruling["id"]
     finally:
         store.close()
+
+
+# ------------------------------------------------------------------ rev 7 (P17–P21)
+
+
+def _setup_fake_os_world(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    boot_id: str = "boot-rev7-cur",
+) -> SimpleNamespace:
+    from claude_headless import census
+
+    fake_proc = tmp_path / "fake_proc"
+    fake_proc.mkdir(exist_ok=True)
+    fake_boot = tmp_path / "fake_boot_id"
+    fake_boot.write_text(f"{boot_id}\n", encoding="utf-8")
+    fake_cg = tmp_path / "fake_cgroup"
+    fake_cg.mkdir(exist_ok=True)
+    monkeypatch.setattr(process_state, "PROC", fake_proc)
+    monkeypatch.setattr(process_state, "BOOT_ID_PATH", fake_boot)
+    monkeypatch.setattr(census, "_CGROUP_ROOT", fake_cg)
+    return SimpleNamespace(proc=fake_proc, boot_file=fake_boot, cgroup=fake_cg, boot_id=boot_id)
+
+
+def _write_fake_proc_entry(
+    proc_root: Path,
+    pid: int,
+    *,
+    state: str = "S",
+    start_ticks: int = 5000,
+    environ: dict[str, str] | None = None,
+) -> None:
+    pdir = proc_root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    stat_line = f"{pid} (agent) {state} " + "0 " * 18 + f"{start_ticks}\n"
+    (pdir / "stat").write_text(stat_line, encoding="utf-8")
+    raw = b"\0".join(f"{k}={v}".encode("utf-8") for k, v in (environ or {}).items())
+    if raw:
+        raw += b"\0"
+    (pdir / "environ").write_bytes(raw)
+
+
+def _seed_rev7_session(
+    store: Store,
+    sid: str,
+    *,
+    engine: str = "claude",
+    role: str = "worker",
+    generation: int | None = 3,
+    live_state: str = "stopped",
+    act_stopped: bool = True,
+    drained_generation: int | None = None,
+    pid: int | None = None,
+    pid_start: int | None = None,
+    boot_id: str | None = None,
+    run_scope: str | None = None,
+    activity: float = NOW - 11_000,
+    started: float = NOW - 12_000,
+    seat: str | None = None,
+    holds_seat: int = 0,
+    seat_number: int | None = None,
+    purge_state: str | None = None,
+) -> None:
+    with store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, role, generation, pid, pid_start, boot_id, run_scope,
+                holds_seat, seat, seat_number, covered_seq, close_on_done,
+                started_at, program_kind,
+                live_state, last_activity_at, stop_act_generation, drained_generation
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 'freestanding', ?, ?, ?, ?)""",
+            (
+                sid,
+                engine,
+                role,
+                generation if engine != "opencode" else None,
+                pid,
+                pid_start,
+                boot_id,
+                run_scope,
+                holds_seat,
+                seat,
+                seat_number,
+                started,
+                live_state,
+                activity,
+                generation if (engine != "opencode" and act_stopped) else None,
+                drained_generation,
+            ),
+        )
+    if purge_state is not None:
+        _p14_purge_state(store, sid, engine, purge_state)
+
+
+def _seed_v1_operations_db(db_path: Path) -> None:
+    """Create a file-backed store with operations schema strictly at step 1 (no lifecycle_dispositions)."""
+    from engine.desk import schema as desk_schema
+    from engine.neon_gate import schema as neon_gate_schema
+
+    with Store.open(db_path, create=True) as st:
+        for schema in (
+            state_schema, alloc_schema, login_schema, desk_schema, neon_gate_schema,
+            purge_schema, supervision_schema, warm_schema,
+        ):
+            schema.ensure(st)
+        st.schema(
+            "operations",
+            (operations_schema.OPERATIONS_SCHEMA[0],),
+            min_writer_version=1,
+            min_reader_version=1,
+        )
+
+
+def test_p17_schema_room_contract_and_ensure_on_open_activation(
+    lifecycle, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P17 (rev 7): operations step 2 DDL/CHECKs, Room fail-closed, ensure-on-open, EQP, and resume auto-expiry."""
+    import io
+
+    from engine.operations import clear_lifecycle_disposition
+    from engine.store import SCHEMA_CODE_VERSIONS
+
+    _attest(tmp_path, monkeypatch)
+    _role_config(tmp_path, monkeypatch, ROLE_LIMITS)
+    _setup_fake_os_world(tmp_path, monkeypatch)
+
+    # 1. Step 2 schema, floors 1/1, FK pragma, and CHECK refusals.
+    with Store.memory() as st:
+        state_schema.ensure(st)
+        ver = operations_schema.ensure(st)
+        assert ver == len(operations_schema.OPERATIONS_SCHEMA) == SCHEMA_CODE_VERSIONS["operations"][0]
+        assert ver >= 2
+        row = st.read(
+            "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'operations'"
+        )[0]
+        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (ver, 1, 1)
+        assert st.read("PRAGMA foreign_keys")[0][0] == 1
+
+        _seed_rev7_session(st, "mgr-p17", engine="opencode", role="manager", seat="role:primary", holds_seat=1, live_state="running", act_stopped=False)
+        _seed_rev7_session(st, "cc-p17", engine="claude", generation=2, live_state="stopped", act_stopped=True)
+        for bad_sql, params in (
+            ("INSERT INTO lifecycle_dispositions VALUES ('cc-p17', NULL, 'settled', 'gone', 'mgr-p17', 1.0)", ()),
+            ("INSERT INTO lifecycle_dispositions VALUES ('cc-p17', 0, 'settled', 'gone', 'mgr-p17', 1.0)", ()),
+            ("INSERT INTO lifecycle_dispositions VALUES ('cc-p17', 2, 'bogus', 'gone', 'mgr-p17', 1.0)", ()),
+            ("INSERT INTO lifecycle_dispositions VALUES ('cc-p17', 2, 'kept', '   ', 'mgr-p17', 1.0)", ()),
+        ):
+            with pytest.raises(sqlite3.IntegrityError):
+                with st.write("operations") as tx:
+                    tx.execute(bad_sql, params)
+
+    # 2. Unmigrated v1-only store fails closed on Room.lifecycle_disposition(s) and run_pass(v1_store),
+    # while unchanged Room.stopped_undrained_sessions still succeeds on v1.
+    db_v1 = tmp_path / "v1_run" / "engine.sqlite3"
+    db_v1.parent.mkdir()
+    _seed_v1_operations_db(db_v1)
+    with Store.open(db_v1) as st:
+        _seed_rev7_session(st, "cc-v1", engine="claude", generation=1, live_state="stopped", act_stopped=True)
+        room_v1 = Room.over(st)
+        assert room_v1.lifecycle_disposition("cc-v1")["code"] == "unknown_coverage"
+        assert room_v1.lifecycle_dispositions()["code"] == "unknown_coverage"
+        assert room_v1.stopped_undrained_sessions("claude")["ok"] is True
+        with pytest.raises(StateRefused) as exc_run:
+            lifecycle.run_pass(st, env={}, now=NOW)
+        assert exc_run.value.code == "store_read_error"
+
+    # 3. Ensure-on-open activation in cmd_run upgrades the owned v1 store cleanly with zero failed pass.
+    monkeypatch.setenv("OC_ENGINE_DIR", str(db_v1.parent))
+    monkeypatch.setattr(oc_client, "oc_get", lambda path, *a, **kw: {})
+    out = io.StringIO()
+    rc = lifecycle.cmd_run(lifecycle.build_parser().parse_args(["run", "--json"]), out=out)
+    assert rc == 0, out.getvalue()
+    with Store.reader(db_v1, raise_on_stale=True) as reader:
+        erow = reader.read(
+            "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'operations'"
+        )[0]
+        assert (erow["version"], erow["min_writer_version"], erow["min_reader_version"]) == (
+            SCHEMA_CODE_VERSIONS["operations"][0], 1, 1,
+        )
+
+    # 4. Ensure-on-open activation in cmd_handle upgrades a fresh owned v1 store cleanly.
+    db_v1_h = tmp_path / "v1_handle" / "engine.sqlite3"
+    db_v1_h.parent.mkdir()
+    _seed_v1_operations_db(db_v1_h)
+    with Store.open(db_v1_h) as st:
+        _seed_rev7_session(st, "mgr-h", engine="opencode", role="manager", seat="role:primary", holds_seat=1, live_state="running", act_stopped=False)
+        _seed_rev7_session(st, "agy-h", engine="antigravity", generation=1, live_state="stopped", act_stopped=True)
+    monkeypatch.setenv("OC_ENGINE_DIR", str(db_v1_h.parent))
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "mgr-h")
+    out_h = io.StringIO()
+    rc_h = lifecycle.cmd_handle(
+        lifecycle.build_parser().parse_args(["handle", "agy-h", "--keep", "--reason", "Investigating", "--json"]),
+        out=out_h,
+    )
+    assert rc_h == 0, out_h.getvalue()
+    payload_h = json.loads(out_h.getvalue())
+    assert payload_h["disposition"] == "kept" and payload_h["generation"] == 1
+
+    # 5. EXPLAIN QUERY PLAN (zero SCAN, zero TEMP B-TREE) & auto-expiry on next_generation (g -> g+1).
+    with Store.open(db_v1_h) as st:
+        room = Room.over(st)
+        traced: list[str] = []
+        st.db.set_trace_callback(traced.append)
+        try:
+            listed = room.lifecycle_dispositions(active_only=True)
+            assert listed["ok"] is True and [r["session"] for r in listed["items"]] == ["agy-h"]
+        finally:
+            st.db.set_trace_callback(None)
+        disp_sql = [s for s in traced if "lifecycle_dispositions" in s and s.lstrip().upper().startswith("SELECT")]
+        assert disp_sql
+        plans = [r[3] for r in st.read("EXPLAIN QUERY PLAN " + disp_sql[-1])]
+        assert all("SCAN " not in p and "TEMP B-TREE" not in p and "SEARCH " in p for p in plans), plans
+
+        with st.write("neon_gate") as tx:
+            tx.execute(
+                "INSERT OR REPLACE INTO neon_gate(id, state, set_at, set_by, version) VALUES (1, 'open', '2026-12-21T00:00:00Z', 'mgr-h', 1)"
+            )
+        with st.write(("purge", "state")) as tx:
+            sessions.record_drained(tx, session="agy-h", generation=1, now=NOW)
+            tx.execute(
+                "UPDATE sessions SET boot_id = 'boot-rev7-cur', cwd = '/tmp', model = 'google/gemini-4-neon', effort = 'high' WHERE id = 'agy-h'"
+            )
+        with st.write(("alloc", "operations", "state", "supervision")) as tx:
+            sessions.next_generation(
+                tx,
+                session="agy-h",
+                expected_generation=1,
+                boot_id="boot-rev7-cur",
+                binding_sha256="a" * 64,
+                now=NOW + 10,
+            )
+        assert room.lifecycle_dispositions(active_only=True)["items"] == []
+        assert room.lifecycle_disposition("agy-h", active_only=True)["code"] == "not_found"
+        all_rows = room.lifecycle_dispositions(active_only=False)
+        assert len(all_rows["items"]) == 1 and all_rows["items"][0]["active"] is False
+        cleared = clear_lifecycle_disposition(st, session="agy-h", caller="mgr-h", env={"OPENCODE_SESSION_ID": "mgr-h"})
+        assert cleared["cleared"] is True
+
+
+def test_p18_settle_authority_preconditions_liveness_and_transient_reconcile(
+    lifecycle, store, external, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P18 (rev 7): --settle authority, session_not_stopped, liveness refusals, CAS, and transient-alive reconcile + Rule C."""
+    from engine.desk import schema as desk_schema
+
+    desk_schema.ensure(store)
+    os_world = _setup_fake_os_world(tmp_path, monkeypatch, boot_id="boot-rev7-cur")
+    _role_config(tmp_path, monkeypatch, ROLE_LIMITS)
+
+    with store.write("state") as tx:
+        tx.execute("INSERT INTO cutover(id, boot_id, recorded_at) VALUES (1, 'boot-old-c7', ?)", (NOW - 5000,))
+
+    _seed_rev7_session(store, "mgr-pri", engine="opencode", role="manager", seat="role:primary", holds_seat=1, live_state="running", act_stopped=False, activity=NOW - 10)
+    _seed_rev7_session(store, "ses-desk-standing", engine="opencode", role="standing", seat="role:desk", holds_seat=1, live_state="running", act_stopped=False, activity=NOW - 10)
+    _seed_rev7_session(store, "ses-worker", engine="opencode", role="worker", live_state="running", act_stopped=False, activity=NOW - 10)
+    _seed_rev7_session(store, "ses-cond", engine="opencode", role="conductor", live_state="running", act_stopped=False, activity=NOW - 10)
+    _seed_rev7_session(store, "ses-desk-open", engine="opencode", role="desk-run", live_state="running", act_stopped=False, started=NOW - 100, activity=NOW - 10)
+    _seed_rev7_session(store, "ses-desk-closed", engine="opencode", role="desk-run", live_state="stopped", act_stopped=True, started=NOW - 200, activity=NOW - 10)
+    m1_open = _passed(store, "ses-desk-open", at=NOW - 100)
+    m1_closed = _passed(store, "ses-desk-closed", at=NOW - 200)
+    with store.write("desk") as tx:
+        tx.execute(
+            "INSERT INTO desk_runs (run_id, desk_session, dispatcher, m1_message_id, started_at, state, legacy_imported) "
+            "VALUES ('DK-REV7-OPEN', 'ses-desk-open', 'ses-desk-standing', ?, ?, 'open', 0)",
+            (m1_open, NOW - 100),
+        )
+        tx.execute(
+            "INSERT INTO desk_runs (run_id, desk_session, dispatcher, m1_message_id, started_at, finished_at, state, legacy_imported) "
+            "VALUES ('DK-REV7-DONE', 'ses-desk-closed', 'ses-desk-standing', ?, ?, ?, 'finished', 0)",
+            (m1_closed, NOW - 200, NOW - 150),
+        )
+
+    _seed_rev7_session(store, "agy-pre-c7", engine="antigravity", generation=1, live_state="stopped", act_stopped=True, boot_id=None, purge_state="pending")
+    _seed_rev7_session(store, "cc-same-unk", engine="claude", generation=3, live_state="stopped", act_stopped=True, pid=None, pid_start=None, boot_id=os_world.boot_id)
+    _seed_rev7_session(store, "cc-running", engine="claude", generation=3, live_state="running", act_stopped=False, boot_id=os_world.boot_id)
+    _write_fake_proc_entry(os_world.proc, 41001, state="S", start_ticks=77001)
+    _seed_rev7_session(store, "cc-alive", engine="claude", generation=3, live_state="stopped", act_stopped=True, pid=41001, pid_start=77001, boot_id=os_world.boot_id)
+    scope_dir = os_world.cgroup / "engine-room.slice" / "oc-neon-p18.scope"
+    scope_dir.mkdir(parents=True)
+    (scope_dir / "cgroup.events").write_text("populated 1\n", encoding="utf-8")
+    _seed_rev7_session(store, "agy-scope", engine="antigravity", generation=2, live_state="stopped", act_stopped=True, boot_id=os_world.boot_id, run_scope="/engine-room.slice/oc-neon-p18.scope")
+    _write_fake_proc_entry(os_world.proc, 41002, state="S", start_ticks=77002, environ={"CC_CONTEXT_EXECUTION_ID": "cc-bind", "CC_CONTEXT_GENERATION": "3"})
+    _seed_rev7_session(store, "cc-bind", engine="claude", generation=3, live_state="stopped", act_stopped=True, boot_id=os_world.boot_id)
+    _write_fake_proc_entry(os_world.proc, 41003, state="S", start_ticks=77003, environ={"AGY_CONTEXT_EXECUTION_ID": "agy-bind", "AGY_CONTEXT_GENERATION": "2"})
+    _seed_rev7_session(store, "agy-bind", engine="antigravity", generation=2, live_state="stopped", act_stopped=True, boot_id=os_world.boot_id)
+    _seed_rev7_session(store, "oc-row", engine="opencode", generation=None, live_state="stopped", act_stopped=False)
+    _seed_rev7_session(store, "agy-purged", engine="antigravity", generation=1, live_state="stopped", act_stopped=True, purge_state="purged")
+
+    pri_env = {"OPENCODE_SESSION_ID": "mgr-pri"}
+    desk_env = {"OPENCODE_SESSION_ID": "ses-desk-open"}
+
+    for bad_caller in ("ses-worker", "ses-cond", "ses-desk-closed", "ses-desk-standing"):
+        with pytest.raises(StateRefused) as exc_auth:
+            lifecycle.handle_unsettled(
+                store, session="agy-pre-c7", action="settle", reason="checked",
+                caller=bad_caller, env={"OPENCODE_SESSION_ID": bad_caller}, now=NOW,
+            )
+        assert exc_auth.value.code == "no_authority", bad_caller
+
+    with pytest.raises(StateRefused) as exc_run:
+        lifecycle.handle_unsettled(store, session="cc-running", action="settle", reason="checked", caller="mgr-pri", env=pri_env, now=NOW)
+    assert exc_run.value.code == "session_not_stopped"
+    assert "oc.sh seat close" in exc_run.value.message
+
+    with pytest.raises(StateRefused) as exc_alive:
+        lifecycle.handle_unsettled(store, session="cc-alive", action="settle", reason="checked", caller="mgr-pri", env=pri_env, now=NOW)
+    assert exc_alive.value.code == "process_still_alive"
+
+    with pytest.raises(StateRefused) as exc_scope:
+        lifecycle.handle_unsettled(store, session="agy-scope", action="settle", reason="checked", caller="mgr-pri", env=pri_env, now=NOW)
+    assert exc_scope.value.code == "run_scope_populated"
+
+    for bind_sid in ("cc-bind", "agy-bind"):
+        with pytest.raises(StateRefused) as exc_bind:
+            lifecycle.handle_unsettled(store, session=bind_sid, action="settle", reason="checked", caller="mgr-pri", env=pri_env, now=NOW)
+        assert exc_bind.value.code == "binding_process_alive", bind_sid
+
+    with pytest.raises(StateRefused) as exc_oc:
+        lifecycle.handle_unsettled(store, session="oc-row", action="settle", reason="checked", caller="mgr-pri", env=pri_env, now=NOW)
+    assert exc_oc.value.code == "invalid_argument"
+
+    with pytest.raises(StateRefused) as exc_purged:
+        lifecycle.handle_unsettled(store, session="agy-purged", action="settle", reason="checked", caller="mgr-pri", env=pri_env, now=NOW)
+    assert exc_purged.value.code == "session_deleted"
+
+    with pytest.raises(StateRefused) as exc_gen:
+        lifecycle.handle_unsettled(store, session="cc-same-unk", action="settle", reason="checked", expected_generation=99, caller="mgr-pri", env=pri_env, now=NOW)
+    assert exc_gen.value.code == "stale_generation"
+
+    res_a = lifecycle.handle_unsettled(store, session="agy-pre-c7", action="settle", reason="Rebooted since C7", caller="mgr-pri", env=pri_env, now=NOW)
+    assert res_a["status"] == "settled" and res_a["changed"] is True and res_a["probe"]["ended_on_later_boot"] is True
+
+    res_b = lifecycle.handle_unsettled(store, session="cc-same-unk", action="settle", reason="Verified gone in /proc", expected_generation=3, caller="ses-desk-open", env=desk_env, now=NOW)
+    assert res_b["status"] == "settled" and res_b["changed"] is True and res_b["probe"]["process"] == "not known"
+
+    row_a = _row(store, "agy-pre-c7")
+    assert row_a["drained_generation"] is None and row_a["live_state"] == "stopped" and row_a["purge_state"] == "pending"
+    row_b = _row(store, "cc-same-unk")
+    assert row_b["drained_generation"] is None and row_b["live_state"] == "stopped"
+    assert "agy-pre-c7" in {r["id"] for r in Room.over(store).stopped_undrained_sessions("antigravity")["items"]}
+    assert "cc-same-unk" in {r["id"] for r in Room.over(store).stopped_undrained_sessions("claude")["items"]}
+
+    res_b2 = lifecycle.handle_unsettled(store, session="cc-same-unk", action="settle", reason="Repeat check", caller="mgr-pri", env=pri_env, now=NOW + 1)
+    assert res_b2["status"] == "already_settled" and res_b2["changed"] is False
+
+    with store.write("state") as tx:
+        tx.execute("DELETE FROM sessions WHERE id IN ('cc-running', 'cc-alive', 'agy-scope', 'cc-bind', 'agy-bind')")
+    ledger1 = _pass(lifecycle, store, now=NOW)
+    assert ledger1["desk"] == []
+    assert {item["session"] for item in ledger1["suppressed"]} >= {"agy-pre-c7", "cc-same-unk"}
+
+    _write_fake_proc_entry(os_world.proc, 41099, state="S", start_ticks=77099)
+    _claude_status(SimpleNamespace(pid=41099, pid_start=77099), "idle")
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET pid = 41099, pid_start = 77099 WHERE id = 'cc-same-unk'")
+    ledger2 = _pass(lifecycle, store, now=NOW + 10)
+    assert "cc-same-unk" in ledger2["reconciled"]
+    assert "cc-same-unk" in external.stops
+    assert external.before_stop[-1]["live_state"] == "running"
+    assert _row(store, "cc-same-unk")["live_state"] == "stopped"
+
+
+def test_p19_keep_and_clear_reconcile_rules_a_b_skip_rule_c_and_resume_expiry(
+    lifecycle, store, external, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P19 (rev 7): --keep/--clear reconcile alive & gone, run Rules A & B, skip Rule C, and auto-expire on resume."""
+    import io
+
+    from engine.desk import schema as desk_schema
+    from engine.neon_gate import schema as neon_gate_schema
+
+    desk_schema.ensure(store)
+    neon_gate_schema.ensure(store)
+    os_world = _setup_fake_os_world(tmp_path, monkeypatch, boot_id="boot-rev7-keep")
+    _role_config(tmp_path, monkeypatch, ROLE_LIMITS)
+
+    _seed_rev7_session(store, "mgr-pri", engine="opencode", role="manager", seat="role:primary", holds_seat=1, live_state="running", act_stopped=False, activity=NOW - 10)
+    _seed_rev7_session(store, "ses-desk-standing", engine="opencode", role="standing", seat="role:desk", holds_seat=1, live_state="running", act_stopped=False, activity=NOW - 10)
+    _seed_rev7_session(store, "ses-desk-open", engine="opencode", role="desk-run", live_state="running", act_stopped=False, started=NOW - 50, activity=NOW - 10)
+    m1_keep = _passed(store, "ses-desk-open", at=NOW - 50)
+    with store.write("desk") as tx:
+        tx.execute(
+            "INSERT INTO desk_runs (run_id, desk_session, dispatcher, m1_message_id, started_at, state, legacy_imported) "
+            "VALUES ('DK-REV7-KEEP', 'ses-desk-open', 'ses-desk-standing', ?, ?, 'open', 0)",
+            (m1_keep, NOW - 50),
+        )
+
+    _seed_rev7_session(store, "cc-keep-stuck", engine="claude", generation=3, live_state="stopped", act_stopped=True, boot_id=os_world.boot_id, activity=NOW - 11_000)
+    _write_fake_proc_entry(os_world.proc, 42001, state="S", start_ticks=88001)
+    _claude_status(SimpleNamespace(pid=42001, pid_start=88001), "unrecognized")
+    _seed_rev7_session(store, "cc-keep-turn", engine="claude", generation=3, live_state="running", act_stopped=False, pid=42001, pid_start=88001, boot_id=os_world.boot_id, activity=NOW - 11_000)
+    _seed_rev7_session(store, "cc-keep-proc", engine="antigravity", generation=3, live_state="running", act_stopped=False, boot_id=os_world.boot_id, activity=NOW - 11_000)
+    _write_fake_proc_entry(os_world.proc, 42002, state="S", start_ticks=88002)
+    _claude_status(SimpleNamespace(pid=42002, pid_start=88002), "idle")
+    _seed_rev7_session(store, "cc-keep-rule-a", engine="claude", role="standing", generation=3, live_state="running", act_stopped=False, pid=42002, pid_start=88002, boot_id=os_world.boot_id, seat="role:inbox", holds_seat=1, seat_number=1, activity=NOW - 100)
+    _passed(store, "cc-keep-rule-a", to="role:inbox", at=NOW - 4000)
+    _write_fake_proc_entry(os_world.proc, 42003, state="S", start_ticks=88003)
+    _claude_status(SimpleNamespace(pid=42003, pid_start=88003), "idle")
+    _seed_rev7_session(store, "cc-keep-rule-b", engine="claude", role="desk-run", generation=3, live_state="running", act_stopped=False, pid=42003, pid_start=88003, boot_id=os_world.boot_id, started=NOW - 4000, activity=NOW - 100)
+    _seed_rev7_session(store, "oc-keep-refuse", engine="opencode", generation=None, live_state="running", act_stopped=False)
+    _seed_rev7_session(store, "agy-keep-purged", engine="antigravity", generation=1, live_state="stopped", act_stopped=True, purge_state="purged")
+
+    pri_env = {"OPENCODE_SESSION_ID": "mgr-pri"}
+    desk_env = {"OPENCODE_SESSION_ID": "ses-desk-open"}
+
+    with pytest.raises(StateRefused) as exc_blank:
+        lifecycle.handle_unsettled(store, session="cc-keep-stuck", action="keep", reason="   ", caller="mgr-pri", env=pri_env, now=NOW)
+    assert exc_blank.value.code == "invalid_argument"
+    with pytest.raises(StateRefused) as exc_oc:
+        lifecycle.handle_unsettled(store, session="oc-keep-refuse", action="keep", reason="hold", caller="mgr-pri", env=pri_env, now=NOW)
+    assert exc_oc.value.code == "invalid_argument"
+    with pytest.raises(StateRefused) as exc_purged:
+        lifecycle.handle_unsettled(store, session="agy-keep-purged", action="keep", reason="hold", caller="mgr-pri", env=pri_env, now=NOW)
+    assert exc_purged.value.code == "session_deleted"
+
+    for idx, sid in enumerate(("cc-keep-stuck", "cc-keep-turn", "cc-keep-proc", "cc-keep-rule-a", "cc-keep-rule-b")):
+        caller, env = ("ses-desk-open", desk_env) if idx % 2 == 0 else ("mgr-pri", pri_env)
+        res = lifecycle.handle_unsettled(store, session=sid, action="keep", reason=f"Holding {sid}", caller=caller, env=env, now=NOW)
+        assert res["disposition"] == "kept" and res["generation"] == 3
+
+    room = Room.over(store)
+    assert room.lifecycle_disposition("cc-keep-stuck")["data"]["disposition"] == "kept"
+    assert len(room.lifecycle_dispositions(active_only=True)["items"]) == 5
+    assert "cc-keep-stuck" in {r["id"] for r in room.stopped_undrained_sessions("claude")["items"]}
+    assert "cc-keep-turn" in {r["id"] for r in room.running_sessions(engine="claude", live=False)["items"]}
+
+    holds_out = io.StringIO()
+    assert lifecycle.cmd_holds(lifecycle.build_parser().parse_args(["holds", "--disposition", "kept", "--json"]), store=store, out=holds_out) == 0
+    assert len(json.loads(holds_out.getvalue())["items"]) == 5
+
+    ledger1 = _pass(lifecycle, store, now=NOW)
+    assert ledger1["desk"] == []
+    assert "cc-keep-turn" in ledger1["kept"]
+    assert ("inbox", "cc-keep-rule-a", lifecycle.ACTOR) in external.replacements
+    assert "cc-keep-rule-b" in external.stops
+    assert "cc-keep-turn" not in external.stops and "cc-keep-stuck" not in external.stops
+
+    for sid in ("cc-keep-rule-a", "cc-keep-rule-b"):
+        lifecycle.handle_unsettled(store, session=sid, action="clear", caller="mgr-pri", env=pri_env, now=NOW + 1)
+    with store.write("state") as tx:
+        tx.execute("DELETE FROM sessions WHERE id IN ('cc-keep-rule-a', 'cc-keep-rule-b')")
+
+    _write_fake_proc_entry(os_world.proc, 42010, state="S", start_ticks=88010)
+    _claude_status(SimpleNamespace(pid=42010, pid_start=88010), "idle")
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET pid = 42010, pid_start = 88010 WHERE id = 'cc-keep-stuck'")
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET pid = 42099, pid_start = 88099 WHERE id = 'cc-keep-proc'")
+
+    external.stops.clear()
+    ledger2 = _pass(lifecycle, store, now=NOW + 5)
+    assert "cc-keep-stuck" in ledger2["reconciled"]
+    assert _row(store, "cc-keep-stuck")["live_state"] == "running"
+    assert "cc-keep-stuck" in ledger2["kept"]
+    assert external.stops == []
+    assert "cc-keep-proc" in ledger2["reconciled"]
+    assert _row(store, "cc-keep-proc")["live_state"] == "stopped"
+    assert _row(store, "cc-keep-proc")["ended_by_act"] is False
+
+    clr = lifecycle.handle_unsettled(store, session="cc-keep-turn", action="clear", caller="mgr-pri", env=pri_env, now=NOW + 10)
+    assert clr["status"] == "cleared" and clr["cleared"] is True
+    ledger3 = _pass(lifecycle, store, now=NOW + 15)
+    assert "lifecycle-unsettled:cc-keep-turn:3:turn_not_known" in ledger3["desk"]
+
+    with store.write("neon_gate") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO neon_gate(id, state, set_at, set_by, version) VALUES (1, 'open', '2026-12-21T00:00:00Z', 'mgr-pri', 1)"
+        )
+    with store.write(("purge", "state")) as tx:
+        sessions.record_drained(tx, session="cc-keep-proc", generation=3, now=NOW + 15)
+        tx.execute("UPDATE sessions SET cwd = '/tmp', model = 'google/gemini-4-neon', effort = 'high' WHERE id = 'cc-keep-proc'")
+    with store.write(("alloc", "operations", "state", "supervision")) as tx:
+        sessions.next_generation(
+            tx, session="cc-keep-proc", expected_generation=3, boot_id=os_world.boot_id,
+            binding_sha256="b" * 64, now=NOW + 20,
+        )
+    assert room.lifecycle_disposition("cc-keep-proc", active_only=True)["code"] == "not_found"
+    assert "cc-keep-proc" not in {r["session"] for r in room.lifecycle_dispositions(active_only=True)["items"]}
+
+
+def test_p20_escalation_text_desk_instruction_and_end_to_end_desk_handling(
+    lifecycle, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P20 (rev 7): escalation line 4, agents/memory/desk.md paragraph, and end-to-end Desk handling."""
+    from test_desk_closed_sender_ruling import (
+        _draft_payload, _open_world, _patch_opencode_sessions, _start_run,
+    )
+
+    _attest(tmp_path, monkeypatch, "oc-lifecycle")
+    _role_config(tmp_path, monkeypatch, ROLE_LIMITS)
+    os_world = _setup_fake_os_world(tmp_path, monkeypatch, boot_id="boot-rev7-desk")
+    monkeypatch.setattr(oc_client, "oc_get", lambda path, *a, **kw: {})
+    monkeypatch.setattr(oc_client, "oc_recent_messages", lambda sid, n=20, **kw: [])
+
+    desk_md = (ROOT / "agents" / "memory" / "desk.md").read_text(encoding="utf-8")
+    assert "oc.sh seat close" in desk_md
+    assert "oc.sh lifecycle handle" in desk_md
+    assert "stopped and drained" not in desk_md
+
+    store, room, desk, _cfg = _open_world(tmp_path)
+    try:
+        warm_schema.ensure(store)
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET role = 'standing' WHERE role IN ('inbox', 'desk')")
+            tx.execute("UPDATE sessions SET last_activity_at = ?, started_at = ? WHERE engine = 'opencode'", (NOW - 10, NOW - 100))
+        _patch_opencode_sessions(monkeypatch)
+        _seed_rev7_session(store, "cc-desk-unk", engine="claude", generation=2, live_state="stopped", act_stopped=True, boot_id=os_world.boot_id)
+        ledger1 = lifecycle.run_pass(store, env={}, now=NOW)
+        key = "lifecycle-unsettled:cc-desk-unk:2:process_not_known"
+        assert key in ledger1["desk"]
+        msg = dict(store.read("SELECT * FROM messages WHERE key = ?", (key,))[0])
+        assert msg["kind"] == "notice"
+        assert "oc.sh seat close <S>" in msg["body"]
+        assert "oc.sh lifecycle handle <S> --settle --reason-file F" in msg["body"]
+        assert "oc.sh lifecycle handle <S> --keep --reason-file F" in msg["body"]
+        assert msg["body"].index("oc.sh seat close <S>") < msg["body"].index("oc.sh lifecycle handle <S> --settle")
+
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to='ses_desk', passed_seq=1, claims=1 WHERE id=?",
+                (msg["id"],),
+            )
+        run_id = "DK-20261221-000020"
+        worker = _start_run(desk, run_id, [msg["id"]])
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET started_at = ?, last_activity_at = ? WHERE id = ?", (NOW, NOW, worker))
+
+        settled = lifecycle.handle_unsettled(
+            store, session="cc-desk-unk", action="settle", reason="Confirmed absent in /proc",
+            expected_generation=2, caller=worker, env={"OPENCODE_SESSION_ID": worker}, now=NOW + 5,
+        )
+        assert settled["status"] == "settled"
+        ruling, sent, created = desk.commit_ruling(
+            run_id, msg["id"], _draft_payload(root_message_id=msg["id"], program=None),
+            deliver="recorded", caller=worker, env={"OPENCODE_SESSION_ID": worker}, now=NOW + 6,
+        )
+        assert created and sent is None and ruling["id"]
+
+        probes: list[tuple[Any, ...]] = []
+        real_read = lifecycle.read_process
+
+        def spy_read(*args, **kwargs):
+            probes.append(args)
+            return real_read(*args, **kwargs)
+
+        monkeypatch.setattr(lifecycle, "read_process", spy_read)
+        ledger2 = lifecycle.run_pass(store, env={}, now=NOW + 300)
+        assert ledger2["desk"] == []
+        assert len(probes) >= 1
+    finally:
+        store.close()
+
+
+def test_p21_seven_row_pending_legacy_neon_cohort_via_single_session_settle(
+    lifecycle, store, external, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P21 (rev 7): 7-row pending legacy Neon cohort settled via single-session --settle + carried_boot."""
+    import io
+
+    _setup_fake_os_world(tmp_path, monkeypatch, boot_id="boot-rev7-cur")
+    _role_config(tmp_path, monkeypatch, ROLE_LIMITS)
+
+    with store.write("state") as tx:
+        tx.execute("INSERT INTO cutover(id, boot_id, recorded_at) VALUES (1, 'boot-pre-c7', ?)", (NOW - 5000,))
+
+    _seed_rev7_session(store, "mgr-pri", engine="opencode", role="manager", seat="role:primary", holds_seat=1, live_state="running", act_stopped=False)
+    _seed_rev7_session(
+        store, "agy-695c90f0", engine="antigravity", role="worker", generation=1,
+        live_state="stopped", act_stopped=True, drained_generation=None,
+        pid=None, pid_start=None, boot_id=None, purge_state="pending",
+    )
+
+    reason_file = tmp_path / "reason.txt"
+    reason_file.write_text("Pre-C7 legacy Neon row proved gone by kernel boot change ([ap:YQC9XH]).\n", encoding="utf-8")
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "mgr-pri")
+
+    out = io.StringIO()
+    rc = lifecycle.cmd_handle(
+        lifecycle.build_parser().parse_args([
+            "handle", "agy-695c90f0", "--settle", "--reason-file", str(reason_file), "--json",
+        ]),
+        store=store,
+        out=out,
+    )
+    assert rc == 0, out.getvalue()
+    receipt = json.loads(out.getvalue())
+    assert receipt["status"] == "settled"
+    assert receipt["probe"]["ended_on_later_boot"] is True
+    assert _row(store, "agy-695c90f0")["drained_generation"] is None
+    assert _row(store, "agy-695c90f0")["purge_state"] == "pending"
+    assert Room.over(store).lifecycle_disposition("agy-695c90f0")["data"]["disposition"] == "settled"
+
+    ledger = _pass(lifecycle, store, now=NOW)
+    assert ledger["desk"] == []
+    assert any(item["session"] == "agy-695c90f0" for item in ledger["suppressed"])

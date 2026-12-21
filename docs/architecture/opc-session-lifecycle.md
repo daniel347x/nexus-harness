@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-session-lifecycle`.
 **Related diagrams:** [seat lifecycle](opc-seat-lifecycle.md), [data map](opc-data-map.md), [History](opc-trim.md), [usage](opc-usage-store.md), [Claude host](opc-claude-host-sessions.md), [Neon host](opc-neon-host.md), [OpenCode](opc-opencode-sessions.md), [Desk](opc-desk-rulings.md).
-**Contract:** [ap:40QKKD] rev 6, locked by [ap:ZRARMH] (rev 4 idle override [ap:Y832I8] / [ap:0G71TF]; `retention_days = 7` in `config/session-history.json` per [ap:RIDRPO]). State steps 14–16 and floors 16/16 follow the carrier's step 13 ([ap:YO65YU]). This is the joined source contract, not a publication or activation receipt.
+**Contract:** [ap:40QKKD] rev 7, locked by [ap:PA86LX] (rev 6 [ap:ZRARMH]; rev 4 idle override [ap:Y832I8] / [ap:0G71TF]; `retention_days = 7` in `config/session-history.json` per [ap:RIDRPO]). State steps 14–16 and floors 16/16 follow the carrier's step 13 ([ap:YO65YU]); rev 7 appends additive `operations` step 2 (`lifecycle_dispositions`, floors 1/1). This is the joined source contract, not a publication or activation receipt.
 
 ## 1. The three session facts and one deletion owner
 
@@ -14,15 +14,21 @@ flowchart TB
         CAUSE["stop_act_generation<br/>our native-generation stop writes the generation<br/>only sessions.ended_by_act interprets it"]
     end
     PURGE[("purges.state<br/>pending, planned, deleting, purged and existing recovery states")]
-    LOOP["job:oc-lifecycle · every five minutes<br/>one loop for all three engines"]
-    RECON["Phase 1: running rows, native act-stopped undrained rows excluding purged,<br/>and OpenCode active ids<br/>observed alive corrects stopped; observed gone corrects running<br/>reconcile admits no new process and preserves the stop cause"]
-    RULES["Phase 2 on running rows, in order<br/>A: replace a stuck standing holder through oc_standing<br/>B: stop an overdue unseated desk-run<br/>C: stop idle sessions past their idle limit (Claude 3 h override; else role limit), unless mid-turn or retained warm bases"]
-    STOP["oc_seat.stop_session<br/>mark_stopped cause act; wait for passing writes; always stop engine<br/>Claude and Neon: stop_generation · OpenCode: oc_interrupt<br/>already stopped remains stopped"]
-    DESK["one keyed item to role:desk<br/>lifecycle-unsettled:S:g:reason<br/>attested non-session caller: notice; session caller: ask<br/>existing sender attestation; no guessed substitute fact"]
+    DISP[("operations.lifecycle_dispositions (operations step 2; floors 1/1)<br/>Claude and Neon only · (session, generation >= 1): settled or kept + reason<br/>sole owner: engine.operations.store via Store.write('operations')<br/>drained_generation stays host-only")]
+    LOOP["job:oc-lifecycle · every five minutes<br/>one loop for all three engines · reads Room.lifecycle_dispositions(active_only=True) once"]
+    RECON["Phase 1: running rows, native act-stopped undrained rows excluding purged,<br/>and OpenCode active ids<br/>always probes read_process and reconciles alive/gone (settled and kept included)<br/>active disposition (settled or kept) suppresses only process_not_known escalation<br/>reconcile admits no new process and preserves the stop cause"]
+    RULES["Phase 2 on running rows, in order<br/>A: replace a stuck standing holder through oc_standing (runs even if kept)<br/>B: stop an overdue unseated desk-run (runs even if kept)<br/>C: stop idle sessions past their idle limit (Claude 3 h override; else role limit),<br/>unless mid-turn, retained warm bases, or active kept disposition (settled does NOT skip Rule C)"]
+    STOP["oc_seat.stop_session (sole stop door)<br/>mark_stopped cause act; wait for passing writes; always stop engine<br/>Claude and Neon: stop_generation · OpenCode: oc_interrupt<br/>already stopped remains stopped"]
+    DESK["one keyed item to role:desk<br/>lifecycle-unsettled:S:g:reason<br/>attested non-session caller: notice; session caller: ask<br/>names oc.sh seat close first, then oc.sh lifecycle handle --settle | --keep"]
+    HANDLE["oc.sh lifecycle handle S (--settle | --keep | --clear)<br/>active desk-run or role:primary · Claude and Neon only · Store.write('operations') only<br/>--settle requires stopped (else refuse session_not_stopped -> oc.sh seat close)<br/>+ real OS/scope/binding live-absence checks; --keep and --clear need authority only"]
     LOOP --> RECON --> RULES --> STOP
+    DISP --> RECON & RULES
     RECON --> LS
     STOP --> LS & CAUSE
     RECON & RULES & STOP -. "unsettled" .-> DESK
+    DESK -. "physical look: live stray" .-> STOP
+    DESK -. "physical look: stopped gone / unsafe to close" .-> HANDLE
+    HANDLE --> DISP
     LS -->|"stopped and activity older than retention_days (7)"| PURGE
     LA --> RULES
 ```
@@ -35,9 +41,18 @@ existing daily keyed Desk item.
 
 `Room.stopped_undrained_sessions` excludes only recorded `purges.state = 'purged'`
 through the stopped-undrained index and a purge primary-key join, projecting
-`purge_state`; missing purge coverage fails as `unknown_coverage`. Pending and
-unpurged unknown-process rows retain their per-session escalation. No process
-witness is reinterpreted, and no new cohort writer or throttle is introduced.
+`purge_state`; missing purge coverage fails as `unknown_coverage`. Under rev 7,
+`Room.stopped_undrained_sessions` and host-owned `sessions.drained_generation`
+stay unchanged. `oc_lifecycle.run_pass` reads `Room.lifecycle_dispositions(active_only=True)`
+once at pass start, always probes `read_process` and reconciles `alive`/`gone`
+for both `settled` and `kept` rows, suppresses only `process_not_known` escalation
+when a matching `(session, generation)` disposition is active, and skips Rule C
+only for active `kept` rows (Rules A and B run untouched; reconciled-alive `settled`
+rows still evict under Rule C). `oc.sh lifecycle handle S --settle | --keep | --clear`
+(attested `role:primary` or active open non-legacy `desk-run`; Claude/Neon only;
+`--settle` requires `stopped` plus physical live-absence checks) writes solely
+through `engine.operations.store` inside `Store.write("operations")`. No process
+witness is reinterpreted, and no second stop door or drain writer is introduced.
 
 In `config/seat_roles.toml`, `[lifecycle.idle_s]` sets 900 seconds for workers
 and equivalent short roles and 10,800 seconds for Conductors, Managers and

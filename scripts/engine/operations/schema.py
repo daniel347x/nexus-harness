@@ -1,6 +1,6 @@
-"""Kept `operations` Store module DDL (F8, Unit 8 O0, Design §5.1 & §11.5).
+"""Kept `operations` Store module DDL (F8, Unit 8 O0, Design §5.1 & §11.5; lifecycle rev 7 [ap:PA86LX]).
 
-Owns strictly the nine tables registered in `engine.store._EXACT_MODULE_TABLES["operations"]`
+Owns strictly the ten tables registered in `engine.store._EXACT_MODULE_TABLES["operations"]`
 and two declared secondary indexes:
 - `opencode_restart_runs` (+ `opencode_restart_runs_state`)
 - `opencode_restart_requests` (+ `opencode_restart_requests_state_id`)
@@ -11,6 +11,7 @@ and two declared secondary indexes:
 - `archive_targets`
 - `program_archives`
 - `halt_recovery_sessions`
+- `lifecycle_dispositions` (additive step 2, floors 1/1)
 
 Zero SQL defaults, zero triggers, zero WITHOUT ROWID tables.
 """
@@ -24,7 +25,7 @@ SCHEMA_NAME: str = "operations"
 #   id=engine.operations.schema@OPERATIONS_SCHEMA,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Kept operations v1 DDL (F8, Design §5.1 & §11.5): creates strictly the 9 locked tables (opencode_restart_runs, opencode_restart_requests, standing_stand_downs, program_waits, delete_guard_mode, backup_deadlines, archive_targets, program_archives, halt_recovery_sessions) and 2 secondary indexes (opencode_restart_runs_state, opencode_restart_requests_state_id) with zero SQL defaults and zero triggers.,
+#   comment=Kept operations v2 DDL (F8, Design §5.1 & §11.5; lifecycle rev 7 [ap:PA86LX]): step 1 creates the 9 locked tables and 2 secondary indexes; additive step 2 adds lifecycle_dispositions(session PK, generation NOT NULL >= 1, disposition settled|kept, reason non-blank, decided_by, decided_at) while preserving floors 1/1 with zero SQL defaults and zero triggers.,
 # ]
 OPERATIONS_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -95,6 +96,16 @@ OPERATIONS_SCHEMA: tuple[tuple[str, ...], ...] = (
             PRIMARY KEY (incident_id, session_id)
         )""",
     ),
+    (
+        """CREATE TABLE IF NOT EXISTS lifecycle_dispositions (
+            session TEXT PRIMARY KEY REFERENCES sessions(id),
+            generation INTEGER NOT NULL CHECK (generation >= 1),
+            disposition TEXT NOT NULL CHECK (disposition IN ('settled', 'kept')),
+            reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+            decided_by TEXT NOT NULL REFERENCES sessions(id),
+            decided_at REAL NOT NULL
+        )""",
+    ),
 )
 
 
@@ -102,7 +113,7 @@ OPERATIONS_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.operations.schema@ensure,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Applies the kept operations v1 schema (SCHEMA_NAME='operations', OPERATIONS_SCHEMA) with min_writer_version=1 and min_reader_version=1 under Store.write('operations'); idempotent and a no-op when already current.,
+#   comment=Applies the kept operations v2 schema (SCHEMA_NAME='operations', OPERATIONS_SCHEMA) with min_writer_version=1 and min_reader_version=1 under Store.write('operations'); idempotent and a no-op when already current.,
 # ]
 def ensure(store: Store) -> int:
     """Apply `OPERATIONS_SCHEMA` to `store` under module `'operations'` with floors 1/1."""

@@ -31,6 +31,14 @@ VALID_DELETE_GUARD_MODES: frozenset[str] = frozenset({
     "shadow",
     "off",
 })
+VALID_LIFECYCLE_DISPOSITIONS: frozenset[str] = frozenset({
+    "settled",
+    "kept",
+})
+_DISPOSITION_ENGINES: frozenset[str] = frozenset({
+    "claude",
+    "antigravity",
+})
 _TERMINAL_RESTART_RUN_STATES: frozenset[str] = frozenset({
     "completed",
     "refused",
@@ -100,6 +108,20 @@ def _attest_primary(tx: Any, caller: str | None, env: Mapping[str, Any] | None) 
     if not sessions.holds(tx, caller_id, "role:primary"):
         raise StateRefused("no_authority", f"caller {caller_id!r} does not hold role:primary")
     return caller_id
+
+
+def _attest_desk_or_primary(tx: Any, caller: str | None, env: Mapping[str, Any] | None) -> str:
+    caller_row = sessions.check_caller(tx, caller, env)
+    caller_id = str(caller_row["id"])
+    if (
+        sessions.holds(tx, caller_id, "role:primary")
+        or sessions.active_desk_run(tx, caller_row) is not None
+    ):
+        return caller_id
+    raise StateRefused(
+        "no_authority",
+        f"caller {caller_id!r} holds neither role:primary nor an active open desk-run",
+    )
 
 
 def _attest_unit_with_act(env: Mapping[str, Any] | None, *, act: str) -> str:
@@ -1007,3 +1029,180 @@ def record_halt_recovery_session(
         (iid, sid),
     ).fetchone()
     return dict(row)
+
+
+# ------------------------------------------------------------------ Lifecycle dispositions (rev 7 [ap:PA86LX])
+
+
+# @beacon[
+#   id=engine.operations.store@record_lifecycle_disposition,
+#   slice_labels=opc-engine,opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Sole writer for operations.lifecycle_dispositions inside Store.write('operations'): attests role:primary or an active open non-legacy desk-run, enforces Claude/Neon positive generation, purge absence, optional generation CAS, and live_state=='stopped' for 'settled' (never touching sessions.drained_generation or live_state), and upserts (session, generation, disposition, reason, decided_by, decided_at).,
+# ]
+def record_lifecycle_disposition(
+    store: Store,
+    *,
+    session: str,
+    disposition: str,
+    reason: str,
+    expected_generation: int | None = None,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Record a `'settled'` or `'kept'` disposition for one Claude/Neon session generation in `operations`."""
+    sid = _require_non_empty_str(session, "session")
+    if not isinstance(disposition, str) or disposition not in VALID_LIFECYCLE_DISPOSITIONS:
+        raise StateRefused(
+            "invalid_argument",
+            f"disposition must be one of {sorted(VALID_LIFECYCLE_DISPOSITIONS)}, got {disposition!r}",
+        )
+    why = _require_non_empty_str(reason, "reason")
+    exp_gen = (
+        _require_pos_int(expected_generation, "expected_generation")
+        if expected_generation is not None
+        else None
+    )
+    ts = _require_finite_ts(now)
+
+    with store.write("operations") as tx:
+        caller_id = _attest_desk_or_primary(tx, caller, env)
+        if disposition == "settled" and sid == caller_id:
+            raise StateRefused(
+                "cannot_settle_self",
+                f"caller {caller_id!r} cannot settle its own session",
+            )
+        ans = Room.over(store).session(sid, tx=tx, live=False)
+        if not ans["ok"]:
+            code = "no_session_row" if ans["code"] in ("not_found", "no_session_row") else str(ans["code"])
+            raise StateRefused(code, str(ans["message"]))
+        srow = ans["data"]
+        engine = str(srow["engine"])
+        if engine not in _DISPOSITION_ENGINES:
+            raise StateRefused(
+                "invalid_argument",
+                f"session {sid!r} has engine {engine!r}; lifecycle dispositions apply only to "
+                f"Claude and Neon sessions (use `oc.sh seat close {sid}` for OpenCode)",
+            )
+        gen = srow.get("generation")
+        if type(gen) is not int or gen < 1:
+            raise StateRefused(
+                "generation_not_recorded",
+                f"session {sid!r} has no recorded positive generation (got {gen!r})",
+            )
+        if exp_gen is not None and gen != exp_gen:
+            raise StateRefused(
+                "stale_generation",
+                f"session {sid!r} is on generation {gen}, expected {exp_gen}",
+            )
+        if srow.get("purge_state") == "purged":
+            raise StateRefused("session_deleted", f"session {sid!r} is already purged")
+
+        if disposition == "settled":
+            if srow.get("live_state") != "stopped":
+                raise StateRefused(
+                    "session_not_stopped",
+                    f"session {sid!r} is {srow.get('live_state')!r}, not 'stopped'; "
+                    f"run `oc.sh seat close {sid}` first",
+                )
+            drained_gen = srow.get("drained_generation")
+            if isinstance(drained_gen, int) and not isinstance(drained_gen, bool) and drained_gen >= gen:
+                return {
+                    "session": sid,
+                    "engine": engine,
+                    "generation": gen,
+                    "disposition": "settled",
+                    "status": "already_settled",
+                    "changed": False,
+                    "reason": why,
+                    "decided_by": caller_id,
+                    "decided_at": ts,
+                }
+            existing = tx.execute(
+                "SELECT session, generation, disposition, reason, decided_by, decided_at "
+                "FROM lifecycle_dispositions WHERE session = ?",
+                (sid,),
+            ).fetchone()
+            if (
+                existing is not None
+                and int(existing["generation"]) == gen
+                and existing["disposition"] == "settled"
+            ):
+                return {
+                    "session": sid,
+                    "engine": engine,
+                    "generation": gen,
+                    "disposition": "settled",
+                    "status": "already_settled",
+                    "changed": False,
+                    "reason": existing["reason"],
+                    "decided_by": existing["decided_by"],
+                    "decided_at": existing["decided_at"],
+                }
+
+        saved = tx.execute(
+            """INSERT INTO lifecycle_dispositions (
+                session, generation, disposition, reason, decided_by, decided_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session) DO UPDATE SET
+                generation = excluded.generation,
+                disposition = excluded.disposition,
+                reason = excluded.reason,
+                decided_by = excluded.decided_by,
+                decided_at = excluded.decided_at
+            RETURNING session, generation, disposition, reason, decided_by, decided_at""",
+            (sid, gen, disposition, why, caller_id, ts),
+        ).fetchone()
+        return {
+            **dict(saved),
+            "engine": engine,
+            "status": disposition,
+            "changed": True,
+        }
+
+
+# @beacon[
+#   id=engine.operations.store@clear_lifecycle_disposition,
+#   slice_labels=opc-engine,opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Sole clearer for operations.lifecycle_dispositions inside Store.write('operations'): attests role:primary or an active open non-legacy desk-run, enforces optional generation CAS, and deletes the session's disposition row.,
+# ]
+def clear_lifecycle_disposition(
+    store: Store,
+    *,
+    session: str,
+    expected_generation: int | None = None,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Clear any recorded `lifecycle_dispositions` row for `session` as Desk or Manager."""
+    sid = _require_non_empty_str(session, "session")
+    exp_gen = (
+        _require_pos_int(expected_generation, "expected_generation")
+        if expected_generation is not None
+        else None
+    )
+    if now is not None:
+        _require_finite_ts(now)
+    with store.write("operations") as tx:
+        _attest_desk_or_primary(tx, caller, env)
+        if exp_gen is not None:
+            ans = Room.over(store).session(sid, tx=tx, live=False)
+            if not ans["ok"]:
+                code = "no_session_row" if ans["code"] in ("not_found", "no_session_row") else str(ans["code"])
+                raise StateRefused(code, str(ans["message"]))
+            actual_gen = ans["data"].get("generation")
+            if actual_gen != exp_gen:
+                raise StateRefused(
+                    "stale_generation",
+                    f"session {sid!r} is on generation {actual_gen!r}, expected {exp_gen}",
+                )
+        cur = tx.execute("DELETE FROM lifecycle_dispositions WHERE session = ?", (sid,))
+        cleared = cur.rowcount > 0
+        return {
+            "session": sid,
+            "status": "cleared" if cleared else "not_held",
+            "cleared": cleared,
+        }

@@ -142,6 +142,14 @@ _EXPECTED_TABLES: dict[str, list[str]] = {
         "granted_by",
         "granted_at",
     ],
+    "lifecycle_dispositions": [
+        "session",
+        "generation",
+        "disposition",
+        "reason",
+        "decided_by",
+        "decided_at",
+    ],
 }
 
 _CATALOG: dict[str, Any] = {
@@ -314,16 +322,16 @@ def _setup_attested_unit(
 
 def test_schema_exact_nine_tables_indexes_constraints_and_exact_ownership(tmp_path: Path) -> None:
     assert SCHEMA_NAME == "operations"
-    assert len(OPERATIONS_SCHEMA) == 1
+    assert len(OPERATIONS_SCHEMA) == 2
     assert store_mod._EXACT_MODULE_TABLES["operations"] == frozenset(_EXPECTED_TABLES.keys())
-    assert store_mod.SCHEMA_CODE_VERSIONS["operations"] == (1, "kept")
+    assert store_mod.SCHEMA_CODE_VERSIONS["operations"] == (2, "kept")
 
     store = Store.memory()
     try:
         state_schema.ensure(store)
         v1 = operations_ensure(store)
         v2 = operations_ensure(store)
-        assert v1 == 1 and v2 == 1
+        assert v1 == 2 and v2 == 2
 
         # Exact 9 tables, exact 45 columns, zero SQL defaults.
         for tbl, want_cols in _EXPECTED_TABLES.items():
@@ -394,12 +402,12 @@ def test_schema_exact_nine_tables_indexes_constraints_and_exact_ownership(tmp_pa
     finally:
         store.close()
 
-    # cutover.apply_7a installs operations v1 idempotently on a file store.
+    # cutover.apply_7a installs operations v2 idempotently on a file store.
     db_path = tmp_path / "cutover_7a.sqlite3"
     r1 = cutover.apply_7a(db_path)
     r2 = cutover.apply_7a(db_path)
-    assert "operations" in r1["kept_schemas"] and r1["versions"]["operations"] == 1
-    assert "operations" in r2["kept_schemas"] and r2["versions"]["operations"] == 1
+    assert "operations" in r1["kept_schemas"] and r1["versions"]["operations"] == 2
+    assert "operations" in r2["kept_schemas"] and r2["versions"]["operations"] == 2
     s = Store.open(db_path)
     try:
         for tbl in _EXPECTED_TABLES:
@@ -1169,7 +1177,7 @@ def test_production_toml_f8_filler_and_45_fields_one_to_one() -> None:
 
     raw = tomllib.loads(identity.DEFAULT_OWNERSHIP_CONFIG.read_text(encoding="utf-8"))
     ops_fields = [r for r in raw["fields"] if r["block"].startswith("engine.operations.")]
-    assert len(ops_fields) == 45
+    assert len(ops_fields) == 51
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen_pairs: list[tuple[str, str]] = []
@@ -1218,6 +1226,8 @@ def test_all_twelve_operations_room_readers_use_index_never_table_scan_and_fail_
             broom.archive_target("[ap:IDX001]"),
             broom.program_archive("[ap:IDX001]"),
             broom.halt_recovery_session("inc-1", "ses-1"),
+            broom.lifecycle_disposition("ses-1"),
+            broom.lifecycle_dispositions(),
         ]
         for ans in absent_calls:
             assert ans["ok"] is False and ans["code"] == "unknown_coverage", ans
@@ -1231,6 +1241,8 @@ def test_all_twelve_operations_room_readers_use_index_never_table_scan_and_fail_
             _seed_program(tx, "[ap:IDX001]", lifecycle="sealed")
             _seed_program(tx, "[ap:IDX002]", lifecycle="open")
             _seed_session(tx, "mgr-1", role="manager", seat="role:primary", holds_seat=1)
+            _seed_session(tx, "cc-ld-1", engine="claude", role="worker", generation=1)
+            _seed_session(tx, "cc-ld-2", engine="claude", role="worker", generation=1)
             mid = tx.execute(
                 "INSERT INTO messages (key, kind, sender, \"to\", body, wake, delivery, created_at, state, claims) "
                 "VALUES ('backup-due:15m:1', 'ring', 'mgr-1', 'role:primary', 'due', 'at:999', 'steer', 100.0, 'waiting', 0)"
@@ -1261,6 +1273,11 @@ def test_all_twelve_operations_room_readers_use_index_never_table_scan_and_fail_
                 ("c" * 64,),
             )
             record_halt_recovery_session(tx, incident_id="inc-1", session_id="mgr-1", granted_by="mgr-1", now=70.0)
+            tx.execute(
+                "INSERT INTO lifecycle_dispositions VALUES "
+                "('cc-ld-1', 1, 'settled', 'gone', 'mgr-1', 80.0), "
+                "('cc-ld-2', 1, 'kept', 'investigating', 'mgr-1', 81.0)"
+            )
 
         room = Room.over(store)
         traced: list[str] = []
@@ -1294,6 +1311,12 @@ def test_all_twelve_operations_room_readers_use_index_never_table_scan_and_fail_
             assert room.archive_target("[ap:IDX001]")["ok"] is True
             assert room.program_archive("[ap:IDX001]")["ok"] is True
             assert room.halt_recovery_session("inc-1", "mgr-1")["ok"] is True
+            assert room.lifecycle_disposition("cc-ld-1")["ok"] is True
+            ld_1 = room.lifecycle_dispositions(limit=1)
+            assert ld_1["ok"] is True and ld_1["has_more"] is True
+            assert room.lifecycle_dispositions(limit=1, cursor=ld_1["next_cursor"])["ok"] is True
+            assert room.lifecycle_dispositions(disposition="kept")["ok"] is True
+            assert room.lifecycle_dispositions(active_only=False)["ok"] is True
         finally:
             store.db.set_trace_callback(None)
 

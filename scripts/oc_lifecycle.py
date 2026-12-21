@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc.sh lifecycle run — reconcile engine facts, then apply the role inactivity rules."""
+"""oc.sh lifecycle — reconcile engine facts, apply role inactivity rules, and handle unknown sessions."""
 from __future__ import annotations
 
 import argparse
@@ -7,20 +7,28 @@ from datetime import datetime, timezone
 import json
 import math
 import os
+from pathlib import Path
 import sqlite3
 import sys
 import time
 from typing import Any, Mapping, TextIO
 
+from claude_headless import census
 from engine import identity
 from engine.identity import IdentityRefused
 from engine.msg.store import Mail
+from engine.operations import (
+    clear_lifecycle_disposition,
+    record_lifecycle_disposition,
+    schema as operations_schema,
+)
 from engine.room import _ENGINES, Room, _read_claude_turn
-from engine.state import StateRefused, close_write_modules, sessions
+from engine.state import StateRefused, close_write_modules, process as process_state, sessions
 from engine.state.process import read_process
-from engine.store import Store, StoreError
+from engine.store import Store, StoreError, default_path
 import oc_backend
 import oc_client
+import oc_common
 import seat_roles
 
 ACTOR = "job:oc-lifecycle"
@@ -114,7 +122,7 @@ def _recent_activity(message: Mapping[str, Any]) -> float | None:
 #   id=oc-lifecycle@run_pass,
 #   slice_labels=opc-session-lifecycle,opc-optimizer-clock,opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=The one five-minute lifecycle look for all three engines: validate role and per-engine idle configuration and actor, reconcile running plus act-stopped undrained host rows and one OpenCode active roster, then apply stuck-holder replacement, desk-run cutoff and engine-override/role inactivity in order. Read only stored host activity and engine turn reports, call the shared stop door with per-row failure isolation (filing stop_not_known on stop-door raises while leaving store/config failures fatal), and hand all unsettled facts to the Desk through oc_seat.escalate_unsettled as job:oc-lifecycle.,
+#   comment=The one five-minute lifecycle look for all three engines: validate role and per-engine idle configuration and actor, read active Room.lifecycle_dispositions once, always probe read_process and reconcile running plus act-stopped undrained host rows (suppressing only process_not_known escalation for active settled/kept dispositions) and one OpenCode active roster, then apply stuck-holder replacement (Rule A), desk-run cutoff (Rule B) and engine-override/role inactivity (Rule C, skipping active kept dispositions beside warm bases while still evicting reconciled-alive settled rows). Read only stored host activity and engine turn reports, call the shared stop door with per-row failure isolation, and hand all remaining unsettled facts to the Desk through oc_seat.escalate_unsettled as job:oc-lifecycle.,
 # ]
 def run_pass(
     store: Store, *, env: Mapping[str, Any] | None = None,
@@ -129,7 +137,25 @@ def run_pass(
     _require_actor(env)
     ts = time.time() if now is None else float(now)
     room = Room(store, clock=lambda: ts)
-    ledger: dict[str, Any] = {"code": 0, "reconciled": [], "stopped": [], "replaced": [], "desk": []}
+    dispositions: dict[str, dict[str, Any]] = {}
+    cursor: str | None = None
+    while True:
+        disp_ans = room.lifecycle_dispositions(active_only=True, limit=200, cursor=cursor)
+        for item in _items(disp_ans):
+            dispositions[item["session"]] = item
+        if not disp_ans.get("has_more"):
+            break
+        cursor = disp_ans.get("next_cursor")
+
+    ledger: dict[str, Any] = {
+        "code": 0,
+        "reconciled": [],
+        "stopped": [],
+        "replaced": [],
+        "desk": [],
+        "suppressed": [],
+        "kept": [],
+    }
 
     def escalate(row: Mapping[str, Any], reason: str, detail: Any = None) -> None:
         key = oc_seat.escalate_unsettled(
@@ -152,7 +178,11 @@ def run_pass(
             proc = read_process(row["pid"], row["pid_start"], row["boot_id"])
             row["process"] = proc
             if proc == "not known":
-                escalate(row, "process_not_known", {"process": proc})
+                disp = dispositions.get(sid)
+                if disp is not None and disp["generation"] == row["generation"]:
+                    ledger["suppressed"].append({"session": sid, "disposition": disp["disposition"]})
+                else:
+                    escalate(row, "process_not_known", {"process": proc})
             elif proc == "alive" and row["live_state"] == "stopped":
                 with store.write("state") as tx:
                     sessions.mark_running(tx, session=sid, actor=ACTOR, reconcile=True, now=ts)
@@ -226,6 +256,10 @@ def run_pass(
         if not desk_cutoff:
             if sid in warm:
                 continue
+            disp = dispositions.get(sid)
+            if disp is not None and disp["disposition"] == "kept" and disp["generation"] == row["generation"]:
+                ledger["kept"].append(sid)
+                continue
             if row["engine"] == "opencode":
                 if sid in active:
                     continue
@@ -291,10 +325,211 @@ def _cutoff_notice(store, row, result, *, env, now):
     )
 
 
+# @beacon[
+#   id=oc-lifecycle@handle_unsettled,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=One Desk/Manager handler act for unknown Claude/Neon sessions (rev 7 [ap:PA86LX]): --settle enforces stopped state (else refuses session_not_stopped pointing to oc.sh seat close), cross-boot carried_boot proof or same-boot live-absence probes (read_process, census.scope_emptied, census.by_binding for CC_CONTEXT/AGY_CONTEXT) before committing disposition='settled' via engine.operations.store.record_lifecycle_disposition; --keep and --clear delegate directly on authority alone.,
+# ]
+def handle_unsettled(
+    store: Store,
+    *,
+    session: str,
+    action: str,
+    reason: str | None = None,
+    expected_generation: int | None = None,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+    proc: Path | None = None,
+    boot_id_path: Path | None = None,
+    cgroup_root: Path | None = None,
+) -> dict[str, Any]:
+    """Execute `--settle`, `--keep`, or `--clear` on one session through `engine.operations.store`."""
+    if action == "clear":
+        return clear_lifecycle_disposition(
+            store,
+            session=session,
+            expected_generation=expected_generation,
+            caller=caller,
+            env=env,
+            now=now,
+        )
+    if action == "keep":
+        return record_lifecycle_disposition(
+            store,
+            session=session,
+            disposition="kept",
+            reason="" if reason is None else reason,
+            expected_generation=expected_generation,
+            caller=caller,
+            env=env,
+            now=now,
+        )
+    if action != "settle":
+        raise StateRefused("invalid_argument", f"action must be 'settle', 'keep', or 'clear', got {action!r}")
+
+    if not isinstance(reason, str) or not reason.strip():
+        raise StateRefused("invalid_argument", "reason must be a non-empty string")
+    if expected_generation is not None and (type(expected_generation) is not int or expected_generation < 1):
+        raise StateRefused(
+            "invalid_argument",
+            f"expected_generation must be an integer >= 1, got {expected_generation!r}",
+        )
+
+    room = Room.over(store)
+    sess_ans = room.session(session, live=False)
+    if not sess_ans.get("ok"):
+        code = "no_session_row" if sess_ans.get("code") in ("not_found", "no_session_row") else str(sess_ans.get("code"))
+        raise StateRefused(code, str(sess_ans.get("message")))
+    row = sess_ans["data"]
+    engine = str(row["engine"])
+    if engine not in HOST_ENGINES:
+        raise StateRefused(
+            "invalid_argument",
+            f"session {session!r} has engine {engine!r}; lifecycle dispositions apply only to "
+            f"Claude and Neon sessions (use `oc.sh seat close {session}` for OpenCode)",
+        )
+    gen = row.get("generation")
+    if type(gen) is not int or gen < 1:
+        raise StateRefused("generation_not_recorded", f"session {session!r} has no recorded positive generation")
+    if expected_generation is not None and gen != expected_generation:
+        raise StateRefused(
+            "stale_generation",
+            f"session {session!r} is on generation {gen}, expected {expected_generation}",
+        )
+    if row.get("purge_state") == "purged":
+        raise StateRefused("session_deleted", f"session {session!r} is already purged")
+    if row.get("live_state") != "stopped":
+        raise StateRefused(
+            "session_not_stopped",
+            f"session {session!r} is {row.get('live_state')!r}, not 'stopped'; "
+            f"run `oc.sh seat close {session}` first",
+        )
+
+    drained_gen = row.get("drained_generation")
+    if isinstance(drained_gen, int) and not isinstance(drained_gen, bool) and drained_gen >= gen:
+        receipt = record_lifecycle_disposition(
+            store,
+            session=session,
+            disposition="settled",
+            reason=reason,
+            expected_generation=gen,
+            caller=caller,
+            env=env,
+            now=now,
+        )
+        return {
+            **receipt,
+            "probe": {
+                "ended_on_later_boot": False,
+                "process": "gone",
+                "run_scope": None,
+                "binding_pids": [],
+                "binding_unknown_count": 0,
+            },
+        }
+
+    eff_proc = process_state.PROC if proc is None else Path(proc)
+    eff_boot_path = process_state.BOOT_ID_PATH if boot_id_path is None else Path(boot_id_path)
+    eff_cg_root = census._CGROUP_ROOT if cgroup_root is None else Path(cgroup_root)
+
+    current_boot = process_state._read_boot_id(eff_boot_path)
+    cutover_ans = room.cutover()
+    cutover_boot: str | None = None
+    if cutover_ans.get("ok") and isinstance(cutover_ans.get("data"), Mapping):
+        raw_cb = cutover_ans["data"].get("boot_id")
+        if isinstance(raw_cb, str) and raw_cb.strip():
+            cutover_boot = raw_cb.strip()
+    elif not cutover_ans.get("ok") and cutover_ans.get("code") != "not_found":
+        raise StateRefused("store_read_error", str(cutover_ans.get("message")))
+
+    row_boot = row.get("boot_id")
+    ended_on_later_boot = False
+    if current_boot:
+        if isinstance(row_boot, str) and row_boot.strip():
+            ended_on_later_boot = current_boot != row_boot.strip()
+        elif row_boot is None and cutover_boot is not None:
+            ended_on_later_boot = current_boot != cutover_boot
+
+    if ended_on_later_boot:
+        probe: dict[str, Any] = {
+            "ended_on_later_boot": True,
+            "process": "gone" if (isinstance(row_boot, str) and row_boot.strip()) else "not known",
+            "run_scope": "emptied" if (isinstance(row.get("run_scope"), str) and row["run_scope"].strip()) else None,
+            "binding_pids": [],
+            "binding_unknown_count": 0,
+        }
+    else:
+        proc_state = read_process(
+            row.get("pid"),
+            row.get("pid_start"),
+            row_boot,
+            proc=eff_proc,
+            boot_id_path=eff_boot_path,
+        )
+        if proc_state == "alive":
+            raise StateRefused(
+                "process_still_alive",
+                f"session {session!r} generation {gen} witness pid {row.get('pid')} is still alive",
+            )
+        run_scope = row.get("run_scope")
+        scope_state: str | None = None
+        if isinstance(run_scope, str) and run_scope.strip():
+            scope_state = census.scope_emptied(
+                run_scope,
+                recorded_boot_id=row_boot,
+                boot_id_path=eff_boot_path,
+                cgroup_root=eff_cg_root,
+            )
+            if scope_state == "populated":
+                raise StateRefused(
+                    "run_scope_populated",
+                    f"session {session!r} generation {gen} run_scope {run_scope!r} is still populated",
+                )
+        env_prefix = "CC_CONTEXT" if engine == "claude" else "AGY_CONTEXT"
+        binding = census.by_binding(
+            session,
+            gen,
+            proc=eff_proc,
+            pid_start=row.get("pid_start"),
+            boot_id=row_boot,
+            boot_id_path=eff_boot_path,
+            env_prefix=env_prefix,
+        )
+        binding_pids = [int(p["pid"]) for p in binding["processes"]]
+        if binding_pids:
+            raise StateRefused(
+                "binding_process_alive",
+                f"live {env_prefix} process(es) found for {session!r} generation {gen}: {binding_pids}",
+            )
+        probe = {
+            "ended_on_later_boot": False,
+            "process": proc_state,
+            "run_scope": scope_state,
+            "binding_pids": binding_pids,
+            "binding_unknown_count": len(binding["unknown_proc_entries"]),
+        }
+
+    receipt = record_lifecycle_disposition(
+        store,
+        session=session,
+        disposition="settled",
+        reason=reason,
+        expected_generation=gen,
+        caller=caller,
+        env=env,
+        now=now,
+    )
+    return {**receipt, "probe": probe}
+
+
 def cmd_run(args: argparse.Namespace, *, store: Store | None = None, out: TextIO = sys.stdout) -> int:
     owned = store is None
     current = Store.open() if owned else store
     try:
+        if owned:
+            operations_schema.ensure(current)
         result = run_pass(current, env=os.environ)
         if args.json:
             print(json.dumps(result, default=str, sort_keys=True), file=out)
@@ -313,12 +548,108 @@ def cmd_run(args: argparse.Namespace, *, store: Store | None = None, out: TextIO
             current.close()
 
 
-def main(argv: list[str] | None = None) -> int:
+def cmd_handle(args: argparse.Namespace, *, store: Store | None = None, out: TextIO = sys.stdout) -> int:
+    owned = store is None
+    current = Store.open() if owned else store
+    try:
+        if owned:
+            operations_schema.ensure(current)
+        action = "settle" if args.settle else ("keep" if args.keep else "clear")
+        result = handle_unsettled(
+            current,
+            session=args.session,
+            action=action,
+            reason=getattr(args, "reason", None),
+            expected_generation=args.generation,
+            env=os.environ,
+        )
+        if args.json:
+            print(json.dumps(result, default=str, sort_keys=True), file=out)
+        else:
+            print(
+                f"{result['session']}: {result['status']}"
+                + (f" (g{result['generation']})" if result.get("generation") is not None else ""),
+                file=out,
+            )
+        return 0
+    except (StoreError, sqlite3.Error, StateRefused) as exc:
+        print(f"Lifecycle handle failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if owned:
+            current.close()
+
+
+def cmd_holds(args: argparse.Namespace, *, store: Store | None = None, out: TextIO = sys.stdout) -> int:
+    owned = store is None
+    current = Store.reader(default_path(), raise_on_stale=True) if owned else store
+    try:
+        room = Room.over(current)
+        items: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            ans = room.lifecycle_dispositions(
+                active_only=True,
+                disposition=args.disposition,
+                limit=200,
+                cursor=cursor,
+            )
+            items.extend(_items(ans))
+            if not ans.get("has_more"):
+                break
+            cursor = ans.get("next_cursor")
+        payload = {"ok": True, "count": len(items), "items": items}
+        if args.json:
+            print(json.dumps(payload, default=str, sort_keys=True), file=out)
+        else:
+            if not items:
+                print("No active lifecycle dispositions.", file=out)
+            else:
+                for item in items:
+                    print(
+                        f"{item['session']} g{item['generation']} [{item['disposition']}] "
+                        f"by={item['decided_by']} — {item['reason']}",
+                        file=out,
+                    )
+        return 0
+    except (StoreError, sqlite3.Error, StateRefused, ValueError) as exc:
+        print(f"Lifecycle holds failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if owned:
+            current.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="oc.sh lifecycle", description=__doc__)
     verbs = parser.add_subparsers(dest="verb", required=True)
+
     run = verbs.add_parser("run", help="Run one periodic lifecycle pass.")
     run.add_argument("--json", action="store_true")
-    return cmd_run(parser.parse_args(argv))
+
+    handle = verbs.add_parser("handle", help="Settle, keep, or clear an unsettled Claude/Neon session.")
+    handle.add_argument("session", help="Session id to handle.")
+    mode = handle.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--settle", action="store_true", help="Record a stopped, physically verified absent session as settled.")
+    mode.add_argument("--keep", action="store_true", help="Record an unsafe-to-close session as kept with a reason.")
+    mode.add_argument("--clear", action="store_true", help="Clear a recorded lifecycle disposition.")
+    oc_common.prose_flag(handle, "--reason", required=False, help="Reason for settling or keeping the session.")
+    handle.add_argument("--generation", type=int, default=None, help="Expected recorded generation (CAS).")
+    handle.add_argument("--json", action="store_true")
+
+    holds = verbs.add_parser("holds", help="List active lifecycle dispositions (settled and kept).")
+    holds.add_argument("--disposition", choices=("kept", "settled"), default=None)
+    holds.add_argument("--json", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.verb == "run":
+        return cmd_run(args)
+    if args.verb == "handle":
+        return cmd_handle(args)
+    return cmd_holds(args)
 
 
 if __name__ == "__main__":

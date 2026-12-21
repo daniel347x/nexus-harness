@@ -117,6 +117,7 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
         "archive_targets",
         "program_archives",
         "halt_recovery_sessions",
+        "lifecycle_dispositions",
     }),
     "dev_roots": frozenset({"dev_roots"}),
     "snapshots": frozenset({"snapshots"}),
@@ -152,7 +153,7 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     "login": (1, "kept"),
     "app": (1, "kept"),
     "refusals": (1, "kept"),
-    "operations": (1, "kept"),
+    "operations": (2, "kept"),
     "neon_gate": (1, "kept"),
     "proxy": (1, "kept"),
     # Retired schemas admitted at pin versions until cutover step 7c (23 literal entries; includes w4e fixtures)

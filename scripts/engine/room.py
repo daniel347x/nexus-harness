@@ -8024,3 +8024,106 @@ class Room:
                 "seat_number": int(rows[0]["seat_number"]) if rows else None,
             }
         )
+
+    # @beacon[
+    #   id=engine-room@Room.lifecycle_disposition,
+    #   slice_labels=opc-room-api,opc-data-map,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=PK lookup on operations.lifecycle_dispositions joined to sessions on d.session = s.id (active iff d.generation = s.generation); returns not_found when absent or inactive under active_only=True, and fails closed unknown_coverage when lifecycle_dispositions is absent.,
+    # ]
+    @_query
+    def lifecycle_disposition(
+        self,
+        session_id: str,
+        *,
+        active_only: bool = True,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Single PK lookup of a Claude/Neon session's recorded lifecycle disposition."""
+        sid = _non_empty_str(session_id, "session_id")
+        if not isinstance(active_only, bool):
+            raise ValueError("active_only must be bool")
+        rows = self._sql_read(
+            "SELECT d.session, d.generation, d.disposition, d.reason, d.decided_by, d.decided_at, "
+            "s.generation AS session_generation "
+            "FROM lifecycle_dispositions AS d "
+            "JOIN sessions AS s ON s.id = d.session "
+            "WHERE d.session = ?",
+            (sid,),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"lifecycle disposition not found: {sid}"))
+        row = rows[0]
+        active = row["generation"] == row["session_generation"]
+        if active_only and not active:
+            return self._answer(error=("not_found", f"lifecycle disposition not active: {sid}"))
+        return self._answer(
+            data={
+                "session": row["session"],
+                "generation": int(row["generation"]),
+                "disposition": row["disposition"],
+                "reason": row["reason"],
+                "decided_by": row["decided_by"],
+                "decided_at": row["decided_at"],
+                "active": active,
+            }
+        )
+
+    # @beacon[
+    #   id=engine-room@Room.lifecycle_dispositions,
+    #   slice_labels=opc-room-api,opc-data-map,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Bounded keyset-paged PK scan over operations.lifecycle_dispositions joined to sessions (ORDER BY d.session ASC, cap 500, zero scan or temp B-tree); defaults to active_only=True (d.generation = s.generation) with optional disposition filter ('settled'|'kept') and fails closed unknown_coverage when absent.,
+    # ]
+    @_query
+    def lifecycle_dispositions(
+        self,
+        *,
+        active_only: bool = True,
+        disposition: str | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Keyset-paged listing of recorded `lifecycle_dispositions` rows in `d.session ASC` order."""
+        if not isinstance(active_only, bool):
+            raise ValueError("active_only must be bool")
+        if disposition is not None and (
+            not isinstance(disposition, str) or disposition not in ("settled", "kept")
+        ):
+            raise ValueError("disposition must be 'settled' or 'kept'")
+        lim = self._f8_limit(limit)
+        after_sid = self._text_cursor("lifecycle_dispositions", cursor)
+        where = ["d.session >= ''" if after_sid is None else "d.session > ?"]
+        params: list[Any] = [] if after_sid is None else [after_sid]
+        if active_only:
+            where.append("d.generation = s.generation")
+        if disposition is not None:
+            where.append("d.disposition = ?")
+            params.append(disposition)
+        params.append(lim + 1)
+        sql = (
+            "SELECT d.session, d.generation, d.disposition, d.reason, d.decided_by, d.decided_at, "
+            "s.generation AS session_generation "
+            "FROM lifecycle_dispositions AS d "
+            "JOIN sessions AS s ON s.id = d.session "
+            f"WHERE {' AND '.join(where)} "
+            "ORDER BY d.session ASC LIMIT ?"
+        )
+        rows = self._sql_read(sql, tuple(params), tx=tx)
+        more = len(rows) > lim
+        items = [
+            {
+                "session": r["session"],
+                "generation": int(r["generation"]),
+                "disposition": r["disposition"],
+                "reason": r["reason"],
+                "decided_by": r["decided_by"],
+                "decided_at": r["decided_at"],
+                "active": r["generation"] == r["session_generation"],
+            }
+            for r in rows[:lim]
+        ]
+        next_cursor = _cursor("lifecycle_dispositions", items[-1]["session"]) if (more and items) else None
+        return self._answer(items=items, more=more, cursor=next_cursor)

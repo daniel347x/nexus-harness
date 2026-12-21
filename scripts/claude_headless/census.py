@@ -45,10 +45,17 @@ def _parse_stat_with_ppid(text: str) -> tuple[str, int, int] | None:
     return fields[0], ppid, start_ticks
 
 
-def _environ_matches_generation(raw: bytes, session_bytes: bytes, gen_bytes: bytes) -> bool:
-    """True iff NUL-separated environ carries exact CC_CONTEXT_EXECUTION_ID and CC_CONTEXT_GENERATION."""
-    sid_prefix = b"CC_CONTEXT_EXECUTION_ID="
-    gen_prefix = b"CC_CONTEXT_GENERATION="
+def _environ_matches_generation(
+    raw: bytes,
+    session_bytes: bytes,
+    gen_bytes: bytes,
+    *,
+    env_prefix: str = "CC_CONTEXT",
+) -> bool:
+    """True iff NUL-separated environ carries exact <env_prefix>_EXECUTION_ID and <env_prefix>_GENERATION."""
+    prefix = env_prefix.encode("ascii")
+    sid_prefix = prefix + b"_EXECUTION_ID="
+    gen_prefix = prefix + b"_GENERATION="
     sid_values: list[bytes] = []
     gen_values: list[bytes] = []
     for part in raw.split(b"\0"):
@@ -61,9 +68,9 @@ def _environ_matches_generation(raw: bytes, session_bytes: bytes, gen_bytes: byt
 
 # @beacon[
 #   id=opc@by_binding,
-#   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
+#   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=Own-UID /proc scan for the exact CC_CONTEXT_EXECUTION_ID and CC_CONTEXT_GENERATION pair; parsed start_ticks strictly older than the passed same-boot integer pid_start are not candidates or unknown entries, before any environ read. No cgroup test; unreadable remaining stat or environ stays unknown_proc_entries.,
+#   comment=Own-UID /proc scan for the exact <env_prefix>_EXECUTION_ID and <env_prefix>_GENERATION pair (default CC_CONTEXT; AGY_CONTEXT for Neon); parsed start_ticks strictly older than the passed same-boot integer pid_start are not candidates or unknown entries, before any environ read. No cgroup test; unreadable remaining stat or environ stays unknown_proc_entries.,
 # ]
 def by_binding(
     session_id: str,
@@ -75,8 +82,9 @@ def by_binding(
     pid_start: int | None = None,
     boot_id: str | None = None,
     boot_id_path: Path = BOOT_ID_PATH,
+    env_prefix: str = "CC_CONTEXT",
 ) -> dict:
-    """Discover own-UID live processes matching exact ``CC_CONTEXT_EXECUTION_ID`` + ``CC_CONTEXT_GENERATION``.
+    """Discover own-UID live processes matching exact ``<env_prefix>_EXECUTION_ID`` + ``<env_prefix>_GENERATION``.
 
     Returns ``{"processes": [{"pid": int, "pid_start": int}, ...], "unknown_proc_entries": [...]}``.
     Vanished entries (``FileNotFoundError`` / ``ProcessLookupError``) are skipped; every other
@@ -88,6 +96,8 @@ def by_binding(
         raise ValueError("session_id must be a non-empty string")
     if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
         raise ValueError("generation must be a positive integer")
+    if not isinstance(env_prefix, str) or not env_prefix or not env_prefix.isascii():
+        raise ValueError("env_prefix must be a non-empty ASCII string")
 
     floor = (
         pid_start
@@ -155,7 +165,7 @@ def by_binding(
         except OSError as exc:
             unknown.append({"pid": pid, "step": "environ", "error": f"{type(exc).__name__}: {exc}"})
             continue
-        if not _environ_matches_generation(raw_env, session_bytes, gen_bytes):
+        if not _environ_matches_generation(raw_env, session_bytes, gen_bytes, env_prefix=env_prefix):
             continue
 
         try:
