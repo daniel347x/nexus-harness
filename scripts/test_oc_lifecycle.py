@@ -1,18 +1,19 @@
-"""LOCKED lifecycle rev 3, lane L2: P3, P8 and P10b.
+"""LOCKED lifecycle rev 4, lane L2: P3, P8, P10b and P13.
 
-These proofs are prepared before WO-1 lands. They use private production schemas,
-Room reads, Core writers and Mail. Only engine HTTP, the cross-lane stop door and
-standing-seat launch are substituted. The stop-door double calls the real Core
-mark_stopped writer; no Core SQL or Room predicate is mocked.
+These proofs use private production schemas, Room reads, Core writers and Mail.
+Only engine HTTP, the cross-lane stop door and standing-seat launch are
+substituted. The stop-door double calls the real Core mark_stopped writer; no
+Core SQL or Room predicate is mocked.
 
-Phase 2 must first run this file on the named WO-1 commit without L2 production
-code, record that red result, and then implement the loop and owner adapters.
+Phase 2 runs this file red-first on the named base commit before the production
+change, records that red result, and then implements the loop and config change.
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import importlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -51,6 +52,7 @@ ROLE_LIMITS = {
     "manager": 10800, "manager_sub": 10800, "manager_fork": 10800,
     "standing": 10800,
 }
+ENGINE_LIMITS = {"claude": 10800}
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -72,13 +74,39 @@ def _attest(tmp_path: Path, monkeypatch, unit: str = "oc-lifecycle") -> None:
         monkeypatch.delenv(var, raising=False)
 
 
-def _role_config(tmp_path: Path, monkeypatch, limits: dict[str, Any]) -> None:
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "nan"
+        if math.isinf(value):
+            return "inf" if value > 0 else "-inf"
+    return str(value)
+
+
+def _role_config(
+    tmp_path: Path, monkeypatch, limits: dict[str, Any],
+    engine_limits: dict[str, Any] | None = ENGINE_LIMITS,
+    *, raw_engine_block: str | None = None,
+) -> None:
     text = (ROOT / "config" / "seat_roles.toml").read_text(encoding="utf-8")
     section = "[lifecycle.idle_s]\n" + "".join(
-        f"{role} = {value}\n" for role, value in limits.items()
+        f"{role} = {_toml_value(value)}\n" for role, value in limits.items()
     )
     pattern = r"(?ms)^\[lifecycle\.idle_s\][^\n]*\n.*?(?=^\[|\Z)"
     text = re.sub(pattern, section + "\n", text) if re.search(pattern, text) else text + "\n" + section
+    engine_pattern = r"(?ms)^\[lifecycle\.idle_s_engine\][^\n]*\n.*?(?=^\[|\Z)"
+    text = re.sub(engine_pattern, "", text)
+    if raw_engine_block is not None:
+        text = text.rstrip() + "\n\n" + raw_engine_block.rstrip() + "\n"
+    elif engine_limits is not None:
+        engine_section = "[lifecycle.idle_s_engine]\n" + "".join(
+            f"{engine} = {_toml_value(value)}\n" for engine, value in engine_limits.items()
+        )
+        text = text.rstrip() + "\n\n" + engine_section
     path = tmp_path / "seat_roles.toml"
     path.write_text(text, encoding="utf-8")
     monkeypatch.setattr(seat_roles, "SEAT_ROLES_PATH", path)
@@ -87,7 +115,6 @@ def _role_config(tmp_path: Path, monkeypatch, limits: dict[str, Any]) -> None:
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     _attest(tmp_path, monkeypatch)
-    _role_config(tmp_path, monkeypatch, ROLE_LIMITS)
     turns = tmp_path / "turns"
     turns.mkdir()
     monkeypatch.setattr(room_module, "CLAUDE_SESSIONS_DIR", turns)
@@ -100,9 +127,7 @@ def store(tmp_path, monkeypatch):
         yield result
 
 
-@pytest.fixture
-def child():
-    """A real child supplies the I-9 witness; it is never the agent process."""
+def _spawn_child() -> SimpleNamespace:
     proc = subprocess.Popen(["/bin/sleep", "300"])
     parsed = process_state._parse_stat(
         (Path("/proc") / str(proc.pid) / "stat").read_text(encoding="utf-8")
@@ -110,12 +135,19 @@ def child():
     assert parsed is not None
     boot = process_state._read_boot_id(process_state.BOOT_ID_PATH)
     assert boot is not None
+    return SimpleNamespace(process=proc, pid=proc.pid, pid_start=parsed[1], boot_id=boot)
+
+
+@pytest.fixture
+def child():
+    """A real child supplies the I-9 witness; it is never the agent process."""
+    handle = _spawn_child()
     try:
-        yield SimpleNamespace(process=proc, pid=proc.pid, pid_start=parsed[1], boot_id=boot)
+        yield handle
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-        proc.wait(timeout=5)
+        if handle.process.poll() is None:
+            handle.process.terminate()
+        handle.process.wait(timeout=5)
 
 
 def _seed(
@@ -257,7 +289,10 @@ def _desk_items(store, key: str):
 def test_p3_wrong_stopped_mark_is_corrected_before_the_same_pass_stops_it_again(
     lifecycle, store, external, child,
 ):
-    _seed(store, "cc-retry", child=child, live_state="stopped", act_stopped=True)
+    _seed(
+        store, "cc-retry", child=child, live_state="stopped", act_stopped=True,
+        activity=NOW - 10_801,
+    )
     _pass(lifecycle, store)
     assert external.stops == ["cc-retry"]
     assert external.before_stop[0]["live_state"] == "running"
@@ -299,13 +334,74 @@ def test_phase_one_does_not_scan_drained_or_gone_stopped_history(
     assert _row(store, "cc-old-gone")["live_state"] == "stopped"
 
 
-@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("engine", ("antigravity", "opencode"))
 def test_p8_idle_worker_is_stopped_after_900_seconds(lifecycle, store, external, child, engine):
     sid = f"proof-idle-{engine}"
     _seed(store, sid, engine=engine, child=child, activity=NOW - 900)
     _pass(lifecycle, store)
     assert external.stops == [sid]
     assert _row(store, sid)["live_state"] == "stopped"
+
+
+def test_p13_claude_worker_stays_running_at_16_minutes_and_stops_past_three_hours_while_neon_stops_at_16_minutes(
+    lifecycle, store, external, child,
+):
+    """P13 (rev 4): production config/seat_roles.toml gives Claude workers 3 h and Neon workers 15 min."""
+    neon_child = _spawn_child()
+    try:
+        _seed(store, "cc-worker-16m", engine="claude", role="worker", child=child, activity=NOW - 960)
+        _seed(
+            store, "agy-worker-16m", engine="antigravity", role="worker",
+            child=neon_child, activity=NOW - 960,
+        )
+        _pass(lifecycle, store, now=NOW)
+        assert external.stops == ["agy-worker-16m"]
+        assert _row(store, "agy-worker-16m")["live_state"] == "stopped"
+        assert _row(store, "cc-worker-16m")["live_state"] == "running"
+
+        neon_child.process.terminate()
+        neon_child.process.wait(timeout=5)
+        _pass(lifecycle, store, now=NOW + 9_841)
+        assert external.stops == ["agy-worker-16m", "cc-worker-16m"]
+        assert _row(store, "cc-worker-16m")["live_state"] == "stopped"
+    finally:
+        if neon_child.process.poll() is None:
+            neon_child.process.terminate()
+        neon_child.process.wait(timeout=5)
+
+
+def test_p13_rule_c_uses_recorded_engine_fact_and_step_3_respects_engine_limit(
+    lifecycle, store, external, child,
+):
+    """P13 (rev 4): engine override keys strictly on recorded sessions.engine and applies to Rule C step 3."""
+    neon_child = _spawn_child()
+    try:
+        _seed(
+            store, "ses_recorded_claude", engine="claude", role="worker",
+            child=child, activity=NOW - 960,
+        )
+        _claude_status(child, "unrecognized")
+        _seed(
+            store, "cc-recorded-neon", engine="antigravity", role="worker",
+            child=neon_child, activity=NOW - 960,
+        )
+        _pass(lifecycle, store, now=NOW)
+        assert external.stops == ["cc-recorded-neon"]
+        assert _row(store, "cc-recorded-neon")["live_state"] == "stopped"
+        assert _row(store, "ses_recorded_claude")["live_state"] == "running"
+        assert _desk_items(store, "lifecycle-unsettled:ses_recorded_claude:3:turn_not_known") == []
+
+        neon_child.process.terminate()
+        neon_child.process.wait(timeout=5)
+        _pass(lifecycle, store, now=NOW + 9_840)
+        assert external.stops == ["cc-recorded-neon"]
+        assert _row(store, "ses_recorded_claude")["live_state"] == "running"
+        rows = _desk_items(store, "lifecycle-unsettled:ses_recorded_claude:3:turn_not_known")
+        assert len(rows) == 1
+    finally:
+        if neon_child.process.poll() is None:
+            neon_child.process.terminate()
+        neon_child.process.wait(timeout=5)
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -327,7 +423,7 @@ def test_p8_engine_mid_turn_report_prevents_idle_stop(
     lifecycle, store, external, child, engine, turn,
 ):
     sid = f"proof-busy-{engine}"
-    _seed(store, sid, engine=engine, child=child, activity=NOW - 5000)
+    _seed(store, sid, engine=engine, child=child, activity=NOW - 11_000)
     if engine == "claude":
         _claude_status(child, turn)
     elif engine == "antigravity":
@@ -342,7 +438,7 @@ def test_p8_engine_mid_turn_report_prevents_idle_stop(
 def test_p8_unknown_turn_stays_running_and_files_one_keyed_desk_item(
     lifecycle, store, external, child,
 ):
-    _seed(store, "cc-unknown-turn", child=child)
+    _seed(store, "cc-unknown-turn", child=child, activity=NOW - 10_800)
     _claude_status(child, "unrecognized")
     for _ in range(2):
         _pass(lifecycle, store)
@@ -401,7 +497,7 @@ def test_open_code_unreachable_skips_both_phases_but_not_the_other_engines(
 ):
     external.unreachable = True
     _seed(store, "ses_unreachable", engine="opencode")
-    _seed(store, "cc-still-evaluated", child=child)
+    _seed(store, "cc-still-evaluated", child=child, activity=NOW - 10_801)
     for _ in range(2):
         _pass(lifecycle, store)
     assert external.recent_calls == []
@@ -427,7 +523,7 @@ def test_open_code_404_marks_gone_without_calling_the_stop_door(
 def test_unsettled_stop_is_keyed_once_and_the_pass_continues(
     lifecycle, store, external, child, status,
 ):
-    _seed(store, "cc-unsettled-stop", child=child)
+    _seed(store, "cc-unsettled-stop", child=child, activity=NOW - 10_801)
     _seed(store, "ses_next_row", engine="opencode")
     external.stop_status = status
     for _ in range(2):
@@ -479,6 +575,55 @@ def test_bad_role_configuration_refuses_the_whole_pass_before_any_engine_read(
         lifecycle.run_pass(store, env={}, now=NOW)
     assert external.active_calls == [] and external.stops == []
     assert _row(store, "ses_bad_config")["live_state"] == "running"
+
+
+def test_p13_empty_engine_override_table_falls_back_to_role_limit(
+    lifecycle, store, external, child, tmp_path, monkeypatch,
+):
+    """P13 (rev 4): an empty [lifecycle.idle_s_engine] table is valid and falls back to [lifecycle.idle_s]."""
+    _role_config(tmp_path, monkeypatch, ROLE_LIMITS, engine_limits={})
+    _seed(store, "cc-empty-override", engine="claude", role="worker", child=child, activity=NOW - 960)
+    _pass(lifecycle, store)
+    assert external.stops == ["cc-empty-override"]
+
+
+def test_p13_small_engine_override_has_no_3600_second_floor(
+    lifecycle, store, external, child, tmp_path, monkeypatch,
+):
+    """P13 (rev 4): positive values in [lifecycle.idle_s_engine] below 3600 s are honored."""
+    _role_config(tmp_path, monkeypatch, ROLE_LIMITS, engine_limits={"claude": 1})
+    _seed(store, "cc-small-override", engine="claude", role="conductor", child=child, activity=NOW - 1)
+    _pass(lifecycle, store)
+    assert external.stops == ["cc-small-override"]
+
+
+@pytest.mark.parametrize(
+    ("case", "engine_limits", "raw_engine_block"),
+    [
+        ("missing_table", None, None),
+        ("non_table", None, "[lifecycle]\nidle_s_engine = 10800\n"),
+        ("unknown_engine", {"neon": 10800}, None),
+        ("zero", {"claude": 0}, None),
+        ("negative", {"claude": -1}, None),
+        ("bool", {"claude": True}, None),
+        ("string", {"claude": "10800"}, None),
+        ("inf", {"claude": float("inf")}, None),
+        ("nan", {"claude": float("nan")}, None),
+    ],
+)
+def test_p13_bad_engine_override_configuration_refuses_the_whole_pass_before_any_engine_read(
+    lifecycle, store, external, tmp_path, monkeypatch, case, engine_limits, raw_engine_block,
+):
+    """P13 (rev 4): [lifecycle.idle_s_engine] is read fail-closed beside [lifecycle.idle_s]."""
+    _role_config(
+        tmp_path, monkeypatch, ROLE_LIMITS,
+        engine_limits=engine_limits, raw_engine_block=raw_engine_block,
+    )
+    _seed(store, "ses_bad_engine_config", engine="opencode")
+    with pytest.raises(seat_roles.InvalidSeatRolesConfig):
+        lifecycle.run_pass(store, env={}, now=NOW)
+    assert external.active_calls == [] and external.stops == []
+    assert _row(store, "ses_bad_engine_config")["live_state"] == "running"
 
 
 def test_p8_cohort_a_replaces_through_the_standing_owner_and_sends_notice(
