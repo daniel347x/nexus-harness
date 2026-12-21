@@ -97,8 +97,8 @@ def test_v2_routes_answer_from_the_one_handler(app, tmp_path):
     transcript = _transcript(tmp_path / "claude.jsonl")
     _write("INSERT INTO programs (id, title, lifecycle) VALUES (?, 'Alpha', 'open')", (PROGRAM,))
     _write("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, program, "
-           "transcript_path, engine_session_id, started_at) "
-           "VALUES (?, 'claude', 'manager', 0, 0, 0, ?, ?, ?, 1800000000.0)",
+           "transcript_path, engine_session_id, started_at, live_state, last_activity_at) "
+           "VALUES (?, 'claude', 'manager', 0, 0, 0, ?, ?, ?, 1800000000.0, 'running', 1800000000.0)",
            (CLAUDE_SID, PROGRAM, str(transcript), CLAUDE_SID[3:]))
     httpd, base = app
 
