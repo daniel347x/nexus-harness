@@ -3182,6 +3182,12 @@ def record_transcript_path(
         return False
 
 
+# @beacon[
+#   id=engine.state.sessions@record_drained,
+#   slice_labels=opc-data-map,opc-neon-host,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Monotonically advances sessions.drained_generation after verified exit, reader EOF and scope-empty proof and releases bound X12 holds; never cleared by next_generation and closes record_output's generation CAS fence.,
+# ]
 def record_drained(
     tx: Any,
     *,
