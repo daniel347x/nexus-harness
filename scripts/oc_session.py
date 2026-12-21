@@ -763,11 +763,12 @@ async def cmd_checkpoint(ctx: Ctx, a: argparse.Namespace) -> int:
 
 # @beacon[
 #   id=oc-session@cmd_close,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-manager,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Close the curated sub-session page and attempt to remove its kind tag (#mgr-watch), reporting removal failure and Room role:watch status directly. Page closure does not stop the native session or transfer watch coverage.,
+#   comment=Close the curated page and report badge/watch projection before native self-stop. Resolve its exact recorded NNN-x label through Room.session_by_label and declare explicit close through oc_seat.stop_session. Missing managed rows and Core/native failures remain separate partial engine results; no page emoji proves engine closure or transfers watch tenure.,
 # ]
 async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
+    """Project page closure first, then separately commit administrative close through the shared door."""
     inbox = ""
     carried: list[str] = []
     async with _open_wf() as wf:
@@ -785,19 +786,43 @@ async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
             marks = " ".join(f"#{t}" for t in carried)
             try:
                 await jcall(wf, "tag", "remove", {"node_handle": p["uuid"], "tags": carried})
-                inbox = f" {marks} removed: " + "; ".join({WATCH_TAG: "the watch badge is cleared from this page"}[t] for t in carried) + ". This does not stop the native session or transfer watch coverage."
+                inbox = f" {marks} removed: " + "; ".join({WATCH_TAG: "the watch badge is cleared from this page"}[t] for t in carried) + ". Badge removal does not stop the native session or transfer watch coverage."
             except SystemExit as e:
                 inbox = (
                     f" ⚠️ {marks} NOT removed ({str(e.code)[:200]}); the page is closed but its watch badge remains. Take "
-                    "the tag off by hand (tag.remove on the page). This does not stop the native session or transfer watch coverage."
+                    "the tag off by hand (tag.remove on the page). Badge projection does not stop the native session or transfer watch coverage."
                 )
     print(
         f"✅ {p['id']} closed (🟢 → 🔚).{inbox} The primary folds it at its next curation: merge the page's Residue "
-        f"and Board sections, then `oc.sh session fold {p['id']} --merged`."
+        f"and Board sections, then `oc.sh session fold {p['id']} --merged`.",
+        flush=True,
     )
     if WATCH_TAG in carried:
-        print(f"   Watch    : {await watch_tenure('close', p['id'], p['uuid'])}")
-    return 0
+        print(f"   Watch    : {await watch_tenure('close', p['id'], p['uuid'])}", flush=True)
+
+    from engine.room import Room
+    import oc_backend
+    import oc_seat
+
+    active = Room.open()
+    try:
+        answer = active.session_by_label(p["id"])
+    finally:
+        active.store.close()
+    if not answer.get("ok"):
+        error = answer.get("error") or answer
+        code = error.get("code") or answer.get("code")
+        detail = error.get("message") or answer.get("message")
+        print(f"⚠️ Engine close not recorded for {p['id']}: {code}: {detail}", file=sys.stderr)
+        return 1
+    try:
+        receipt = oc_seat.stop_session(answer["data"]["id"], explicit_close=True)
+    except (oc_backend.SeatError, RuntimeError) as error:
+        print(f"⚠️ Engine close failed after page projection for {p['id']}: {error}", file=sys.stderr)
+        return 1
+    print("Engine close: " + json.dumps(receipt, ensure_ascii=False), flush=True)
+    native = receipt.get("stop_result") or {}
+    return 1 if receipt.get("desk_item") or native.get("status") in ("not_known", "close_stuck", "scope_stop_failed") else 0
 
 
 async def cmd_fold(ctx: Ctx, a: argparse.Namespace) -> int:

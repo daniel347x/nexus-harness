@@ -256,7 +256,7 @@ def _pick_recorded(candidates: list[tuple[str, Any]], *, pick: str = "max") -> t
 #   id=opc-v2@session_meta,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Project one Room session dict for /api/v2 endpoints (spec [ap:40QKKD] §2.2): carries id, runtime, parent/parent_id, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), live_state, last_activity_at, stop_act_generation, ended_by_act, purge_state, state ('closed' when live_state == 'stopped' else 'open'), process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name; context comes from session_context through format_context_status with window_tokens as effective_window, recorded_window_tokens as the recorded size, supported_window_source, and no planning_reference.,
+#   comment=Project one Room session dict for /api/v2 endpoints (spec [ap:40QKKD] §2.2): carries id, runtime, parent/parent_id, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), live_state, last_activity_at, stop_act_generation, independent raw explicit_closed (no close inference or browser population filter), ended_by_act, purge_state, state ('closed' when live_state == 'stopped' else 'open'), process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name; context comes from session_context through format_context_status with window_tokens as effective_window, recorded_window_tokens as the recorded size, supported_window_source, and no planning_reference.,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
     """Project recorded Room facts for the App, with context projected through the one formatter."""
@@ -302,6 +302,7 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
         "live_state": live_state,
         "last_activity_at": last_activity_at,
         "stop_act_generation": stop_act_generation,
+        "explicit_closed": row.get("explicit_closed"),
         "ended_by_act": ended_by_act,
         "purge_state": purge_state,
         "state": "closed" if live_state == "stopped" else "open",
@@ -903,7 +904,7 @@ def _record_text(record: dict[str, Any], name: str) -> str | None:
 
 
 def history_meta(sid: str, record: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
-    """One archived session's recorded metadata; an absent fact stays null or not known, never invented."""
+    """Archived metadata has no managed close fact; absent facts stay null, never inferred from native state."""
     role = _record_text(record, "role")
     state = _record_text(record, "state") or _record_text(record, "status")
     title = _record_text(record, "title")
@@ -945,6 +946,7 @@ def history_meta(sid: str, record: dict[str, Any], marks: dict[str, Any] | None 
         "live_state": None,
         "last_activity_at": None,
         "stop_act_generation": None,
+        "explicit_closed": None,
         "ended_by_act": None,
         "purge_state": None,
         "last_recorded_at": None,

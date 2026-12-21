@@ -5472,7 +5472,7 @@ def escalate_unsettled(
 #   id=oc-seat@stop_session,
 #   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=The one idempotent stop door: preserve close authority and the App Dan door, commit Core mark_stopped cause act with X22 and read Room.session(sid, tx=tx, live=False) in the same transaction so the committed generation is stopped after wait_for_no_passing. Structured unsettled outcomes file one keyed Desk item and return without retrying or refusing an unknown process.,
+#   comment=The one idempotent stop door preserves authority and the App Dan door. Forward explicit_close (default false) to Core mark_stopped, read committed close and generation facts in the same transaction, then settle passing Mail and stop the native engine. Return independent close recording and structured unsettled Desk receipts without manufacturing coverage or process exit.,
 # ]
 def stop_session(
     sid: str,
@@ -5484,8 +5484,9 @@ def stop_session(
     attested_actor: bool = False,
     door: str | None = None,
     by: str | None = None,
+    explicit_close: bool = False,
 ) -> dict[str, Any]:
-    """Commit one act-stop mark, then always call the engine's stop actuator."""
+    """Commit the admitted act and optional administrative close, then always actuate native stop."""
     from engine.app.pairings import is_dan_door
 
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
@@ -5506,6 +5507,7 @@ def stop_session(
                 stopped = state_sessions.mark_stopped(
                     tx, session=sid, cause="act", by=by, env=env,
                     attested_actor=attested_actor, door=door,
+                    explicit_close=explicit_close,
                 )
                 stopped_ans = target_room.session(sid, tx=tx, live=False)
                 if (
@@ -5567,6 +5569,8 @@ def stop_session(
             "engine": engine,
             "generation": generation,
             "changed": stopped["changed"],
+            "explicit_closed": sess["explicit_closed"],
+            "explicit_close_recorded": stopped["explicit_close_recorded"],
             "status": status,
             "stop_result": stop_result,
             **({"desk_item": desk_item} if desk_item is not None else {}),
@@ -5579,7 +5583,7 @@ def stop_session(
 #   id=oc-seat@cmd_close,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=CLI close spelling delegates to the one stop_session door; an idempotent or Desk-filed unsettled stop reports its status, receipt fields and Desk key while exiting zero, and authority or transport failures remain visible.,
+#   comment=CLI close declares explicit administrative intent at the shared stop_session door. Preserve idempotent status and Desk-filed unsettled native receipts, zero exit for those receipts, and visible authority or transport failures; coverage remains independent.,
 # ]
 def cmd_close(
     a: argparse.Namespace,
@@ -5591,7 +5595,7 @@ def cmd_close(
     attested_actor: bool = False,
     door: str | None = None,
 ) -> int:
-    """Stop session S through the one stop door."""
+    """Explicitly close session S through the one stop door without authoring coverage."""
     try:
         res = stop_session(
             a.sid,
@@ -5601,6 +5605,7 @@ def cmd_close(
             env=env,
             attested_actor=attested_actor,
             door=door,
+            explicit_close=True,
         )
     except RuntimeError as exc:
         print(f"❌ engine_stop_failed: {exc}", file=sys.stderr)
@@ -5698,7 +5703,7 @@ def cmd_state(
 #   id=oc-seat@cmd_info,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Project declared Room.session fields including current stop_note, row, live_context and last_turn_outcome for exact PK S, refusing a missing row without prefix resolution; optional tail remains live display only and is never stored.,
+#   comment=Project declared Room.session fields including independent explicit_closed, unchanged covering kind/time/note, row, live_context and last_turn_outcome for exact PK S. Refuse missing rows without prefix resolution; optional tail is live display only.,
 # ]
 def cmd_info(
     a: argparse.Namespace,
@@ -5708,7 +5713,7 @@ def cmd_info(
     host: Any = None,
     live: bool = True,
 ) -> int:
-    """Display declared Room.session(S) fields (incl. live_context and last_turn_outcome) and optional --tail N engine reply."""
+    """Display independent close and covering facts from Room.session(S), plus optional live tail."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
         sess = _require_room_session(target_room, a.sid, live=live)
@@ -5736,6 +5741,7 @@ def cmd_info(
             "stopped_at": sess.get("stopped_at"),
             "stop_note": sess.get("stop_note"),
             "covered_seq": sess.get("covered_seq"),
+            "explicit_closed": sess.get("explicit_closed"),
         }
         tail_n = int(getattr(a, "tail", 0) or 0)
         tail_text = None

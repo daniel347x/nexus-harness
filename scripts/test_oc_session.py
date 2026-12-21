@@ -95,7 +95,7 @@ def test_watch_badge_guidance_does_not_claim_managed_coverage(field):
 
 
 @pytest.mark.parametrize("remove_succeeds", [True, False])
-def test_close_watch_page_reports_badge_not_engine_or_coverage_stop(monkeypatch, capsys, remove_succeeds):
+def test_close_watch_page_reports_badge_and_missing_engine_separately(monkeypatch, capsys, remove_succeeds):
     from types import SimpleNamespace
 
     calls = []
@@ -128,7 +128,12 @@ def test_close_watch_page_reports_badge_not_engine_or_coverage_stop(monkeypatch,
     monkeypatch.setattr(sess, "_open_wf", Workflowy)
     monkeypatch.setattr(sess, "_tail_text", tail)
     monkeypatch.setattr(sess, "watch_tenure", watch)
-    assert asyncio.run(sess.cmd_close(SimpleNamespace(page=page), SimpleNamespace(id="408-a", force=False))) == 0
+    from engine.room import Room
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(
+        session_by_label=lambda label: {"ok": False, "code": "not_found", "message": "No managed label row."},
+        store=SimpleNamespace(close=lambda: None),
+    )))
+    assert asyncio.run(sess.cmd_close(SimpleNamespace(page=page), SimpleNamespace(id="408-a", force=False))) == 1
     text = capsys.readouterr().out
     assert "badge" in text
     assert "does not stop the native session or transfer watch coverage" in text

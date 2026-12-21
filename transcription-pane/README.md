@@ -5357,9 +5357,11 @@ you will actually use it: a Home Screen app or another browser may have separate
 need its own import. Do not clear site data to troubleshoot a Send.
 
 The page lists Room's **running Manager conversations**, the **five most recently active
-non-purged stopped primary Managers**, and **every non-purged sub-session**, across the
-recorded engines, and keeps refreshing. Until an explicit sub-session close fact exists,
-all those sub-sessions remain listed. The held primary comes first, then recorded activity
+non-purged stopped primary Managers**, and **every non-purged sub-session not explicitly
+administratively closed**, across the recorded engines, and keeps refreshing.
+Room excludes a sub-session with `explicit_closed=1` from the whole population,
+even after resume; the browser does not guess from emojis or process state.
+The held primary comes first, then recorded activity
 and id descending, with unknown activity last. Other sessions (Conductors,
 seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
 *Reading other sessions* below). It is one screen: **Chat · Programs · Running · ★ · Context · View** at
@@ -5376,6 +5378,15 @@ conversation's title, and the line under it says *Live · idle*, *Working* or *S
 conversation filling the middle, and the text box with its five buttons at the bottom, under every view
 (*The text box under every view* below). One scroll below, **Refine setup** and **Last original** share one
 row of toggles; each opens its panel below the row.
+
+**Close** records that independent fact through the admitted Core stop door,
+then stops the committed native generation. The reply keeps separate first-close
+and native-stop receipts; an unsettled native stop does not erase the authored
+close. The last genuine covering outcome and note remain unchanged. Exact-id
+reading, Mail, History and resume stay available; resume does not reopen the
+pill. Sibling naming still includes omitted closed labels. This source change
+requires Manager-owned state 17 application and resident loading under the
+two-landing procedure before normal work and desktop/phone verification.
 
 **Header warnings** take just one amber **⚠️ N warnings ▾** strip, including a single warning.
 Tap it for the full original cards, newest arrival first, in a viewport-bounded scrollable overlay

@@ -66,6 +66,7 @@ _CORE_SESSION_COLUMNS: frozenset[str] = frozenset({
     "live_state",
     "last_activity_at",
     "stop_act_generation",
+    "explicit_closed",
     "engine_session_id",
     "program_kind",
     "transcript_path",
@@ -815,7 +816,7 @@ _DAILY_COUNTED_SESSIONS_SQL: str = (
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core birth writer preserves identity, cwd/effort, X11, caps and X1/X12 admission. Listed jobs may start through scheduled_start, standing_recover or seat_cutoff_replace on either existing attestation route. Successful birth records running and activity; failed OpenCode admission records stopped, with no close flag or X6.,
+#   comment=Core birth writer preserves identity, cwd/effort, X11, caps and X1/X12 admission. Listed jobs retain their existing attestation routes. Birth requires explicit_closed NULL and never authors administrative closure; successful birth records running/activity and failed OpenCode admission records stopped with no X6.,
 # ]
 def start(
     tx: Any,
@@ -834,7 +835,7 @@ def start(
     attested_peer: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Insert a new core `sessions` row inside `tx`.
+    """Insert a new core `sessions` row inside `tx`, requiring a NULL explicit close fact.
 
     Accepted limit (Dan [ap:JN7YK8], 2026-12-14 16:07:02 EST): on OpenCode and Neon,
     requested_model (plus Neon's immutable setup receipt) is our recorded primary-session
@@ -899,6 +900,7 @@ def start(
         "live_state",
         "last_activity_at",
         "stop_act_generation",
+        "explicit_closed",
         "engine_session_id",
         "transcript_path",
         "run_scope",
@@ -1441,17 +1443,38 @@ def complete_opencode_model_switch(
     return {"updated": cur.rowcount == 1}
 
 
+# @beacon[
+#   id=engine.state.sessions@_record_stop,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-data-map,
+#   kind=ast,
+#   comment=Record the independent nullable administrative close fact once inside admitted mark_stopped. Idempotent NULL-to-1 SQL touches activity only on first recording and never writes coverage or its kind, time or note.,
+# ]
+def _record_stop(tx: Any, session: str, now: float) -> bool:
+    """Sole active writer of explicit_closed; no covering record is changed."""
+    changed = tx.execute(
+        "UPDATE sessions SET explicit_closed = 1 WHERE id = ? AND explicit_closed IS NULL",
+        (session,),
+    ).rowcount == 1
+    if changed:
+        touch_activity(tx, session, now)
+    return changed
+
+
 def _mark_stopped_attested(
     tx: Any,
     *,
     session: str,
     actor: str,
     cause: str = "act",
+    explicit_close: bool = False,
     door: str | None = None,
     now: float | None = None,
     exts: CoreExtensions | None = None,
     require_started_by_job: str | None = None,
 ) -> dict[str, Any]:
+    """Preserve purge and X22; record first explicit close before the stopped no-op arm."""
+    if explicit_close and cause != "act":
+        raise StateRefused("invalid_argument", "explicit_close requires cause='act'")
     loaded_exts = identity.load_extension_fillers() if exts is None else exts
     if cause == "act":
         check_tx_modules(tx, loaded_exts, ("X22",))
@@ -1465,15 +1488,21 @@ def _mark_stopped_attested(
     if not purge_ans["ok"] and purge_ans["code"] != "not_found":
         raise StateRefused(purge_ans["code"], purge_ans["message"])
     if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
-        return {"session": session, "changed": False, "status": "already_stopped"}
+        return {"session": session, "changed": False, "status": "already_stopped",
+                "explicit_closed": row["explicit_closed"], "explicit_close_recorded": False}
     if require_started_by_job is not None and row["started_by_job"] != require_started_by_job:
         raise StateRefused("no_authority", f"{actor} did not start session {session!r}")
     ts = time.time() if now is None else float(now)
+    recorded = _record_stop(tx, session, ts) if explicit_close else False
+    close_receipt = {
+        "explicit_closed": 1 if recorded else row["explicit_closed"],
+        "explicit_close_recorded": recorded,
+    }
     if row["live_state"] == "stopped" and (cause == "gone" or ended_by_act(row)):
         if cause == "act" and ended_by_act(row):
             for _piece, hook in loaded_exts.hooks_for("X22"):
                 hook(tx, session=session, parker=actor, now=ts)
-        return {"session": session, "changed": False, "status": "already_stopped"}
+        return {"session": session, "changed": False, "status": "already_stopped", **close_receipt}
     if cause == "act":
         tx.execute(
             "UPDATE sessions SET live_state = 'stopped', stop_act_generation = "
@@ -1484,7 +1513,7 @@ def _mark_stopped_attested(
             hook(tx, session=session, parker=actor, now=ts)
     else:
         tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = ?", (session,))
-    return {"session": session, "changed": True, "status": "stopped"}
+    return {"session": session, "changed": True, "status": "stopped", **close_receipt}
 
 
 # @beacon[
@@ -2265,13 +2294,14 @@ def stop(
 #   id=engine.state.sessions@mark_stopped,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Idempotent stop fact writer preserves today's I-3 check_caller admission without a primary-only restriction. Privileged seat authority applies only when expect_seat is supplied. Preserve attested App and job acts and X22 retirement; Room.purge owns deletion and coverage facts. Gone reconciliation records no stop cause. An already-act-stopped explicit close still runs X22 so waiting deadlines left by job:oc-lifecycle idle eviction retire idempotently.,
+#   comment=Admitted stop fact writer preserves I-3, optional expect_seat authority, attested App and job scope, purge and X22. Only explicit_close=True with cause act records the independent close fact through _record_stop before the already-stopped return; repeated X22 retirement remains. Gone and ordinary native stops never author close or coverage.,
 # ]
 def mark_stopped(
     tx: Any,
     *,
     session: str,
     cause: str,
+    explicit_close: bool = False,
     actor: str | None = None,
     by: str | None = None,
     expect_seat: str | None = None,
@@ -2281,9 +2311,11 @@ def mark_stopped(
     attested_actor: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Record the stop with unchanged I-3 admission; expect_seat alone adds the existing holder checks."""
+    """Keep stop admission and X22; first explicit close precedes the already-stopped return."""
     if cause not in ("act", "gone"):
         raise StateRefused("invalid_argument", f"unknown stop cause {cause!r}")
+    if explicit_close and cause != "act":
+        raise StateRefused("invalid_argument", "explicit_close requires cause='act'")
     if cause == "gone":
         return _mark_stopped_attested(tx, session=session, actor=actor or "job:oc-lifecycle", cause=cause, now=now)
     if actor is not None:
@@ -2359,6 +2391,7 @@ def mark_stopped(
         session=session,
         actor=actor,
         door=actor_door,
+        explicit_close=explicit_close,
         now=now,
         require_started_by_job=require_started_by_job,
     )

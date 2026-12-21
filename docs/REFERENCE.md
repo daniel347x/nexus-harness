@@ -441,6 +441,19 @@ through `oc.sh room` (`Room` / `I-4`). The old Workflowy root session registry a
 retired. `oc.sh seat close ‹S›` and `oc.sh room close ‹S›` close sessions explicitly; `oc.sh seal "[ap:P]"` records
 program lifecycle and closes its exact cohort returned by the seal transaction.
 
+Dedicated administrative close (`seat close`, `room close`, App Close, Claude
+cancel, Neon close, and curated `session close NNN-x`) records the independent
+nullable `sessions.explicit_closed` fact through the existing Core stop act.
+It never replaces the last covering outcome, time, note or sequence.
+Closing cards (`card --done|--partial|--handoff --close`), `close_on_done`,
+handoff, seal and idle/cleanup stops do not set that marker. A closed sub-session
+leaves Manager pills permanently for its identity, but exact-id browsing, Mail,
+resume and History remain available. Page closure/badge reporting precedes any
+native self-stop; a legacy page without its exact recorded label row reports
+engine close **not recorded** and exits nonzero.
+State 17 / floors 17/17 activation follows the two-landing Manager procedure
+in [the data map](architecture/opc-data-map.md), not a worker branch push.
+
 ## Steering: `oc.sh steer`
 
 > Operational `oc.sh steer` / `oc.sh ask` client edges (`M2`) reconcile in `10d`. Dan's cut `[ap:U2PV19]` permanently removed `steer --offer` (`oc.sh ask` offers and Desk `oc.sh desk run --offer-token` stay).

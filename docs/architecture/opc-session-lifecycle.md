@@ -4,21 +4,25 @@
 **Related diagrams:** [seat lifecycle](opc-seat-lifecycle.md), [data map](opc-data-map.md), [History](opc-trim.md), [usage](opc-usage-store.md), [Claude host](opc-claude-host-sessions.md), [Neon host](opc-neon-host.md), [OpenCode](opc-opencode-sessions.md), [Desk](opc-desk-rulings.md).
 **Contract:** [ap:40QKKD] rev 8, locked by [ap:QU599U] (rev 7 [ap:PA86LX]; rev 6 [ap:ZRARMH]; rev 4 idle override [ap:Y832I8] / [ap:0G71TF]; `retention_days = 7` in `config/session-history.json` per [ap:RIDRPO]). State steps 14–16 and floors 16/16 follow the carrier's step 13 ([ap:YO65YU]); rev 7 appends additive `operations` step 2 (`lifecycle_dispositions`, floors 1/1); rev 8 adds no schema step. This is the joined source contract, not a publication or activation receipt.
 
-## 1. The three session facts and one deletion owner
+## 1. Independent session facts and one deletion owner
 
 ```mermaid
 flowchart TB
-    subgraph FACTS["engine.sqlite3 · sessions · state version 16"]
+    subgraph FACTS["engine.sqlite3 · sessions · state version 17 · floors 17/17"]
         LS["live_state: running or stopped<br/>start, next_generation, mark_running, mark_stopped"]
         LA["last_activity_at: newest chat turn, tool call or our act<br/>monotonic; host record_output plus Core acts<br/>OpenCode: the loop's engine API read"]
         CAUSE["stop_act_generation<br/>our native-generation stop writes the generation<br/>only sessions.ended_by_act interprets it"]
+        CLOSED["explicit_closed: NULL or integer 1<br/>only _record_stop at admitted administrative close<br/>no coverage, process-exit or purge meaning"]
     end
     PURGE[("purges.state<br/>pending, planned, deleting, purged and existing recovery states")]
     DISP[("operations.lifecycle_dispositions (operations step 2; floors 1/1)<br/>Claude and Neon only · (session, generation >= 1): settled or kept + reason<br/>sole owner: engine.operations.store via Store.write('operations')<br/>drained_generation stays host-only")]
     LOOP["job:oc-lifecycle · every five minutes<br/>one loop for all three engines · reads Room.lifecycle_dispositions(active_only=True) once"]
     RECON["Phase 1: running rows, native act-stopped undrained rows excluding purged,<br/>and OpenCode active ids<br/>always probes read_process and reconciles alive/gone (settled and kept included)<br/>active disposition (settled or kept) suppresses only process_not_known escalation<br/>reconcile admits no new process and preserves the stop cause"]
     RULES["Phase 2 on running rows, in order<br/>A: replace a stuck standing holder through oc_standing (runs even if kept)<br/>B: stop an overdue unseated desk-run (runs even if kept)<br/>C: stop idle sessions past their idle limit (Claude 3 h override; else role limit),<br/>unless mid-turn, retained warm bases, or active kept disposition (settled does NOT skip Rule C)"]
-    STOP["oc_seat.stop_session (sole stop door)<br/>mark_stopped cause act; wait for passing writes; always stop engine<br/>Claude and Neon: stop_generation · OpenCode: oc_interrupt<br/>already stopped remains stopped"]
+    STOP["oc_seat.stop_session (sole stop door)<br/>explicit_close defaults false for lifecycle and automatic callers<br/>mark_stopped cause act; wait for passing writes; always stop engine<br/>Claude and Neon: stop_generation · OpenCode: oc_interrupt"]
+    EXPLICIT["seat / Room / App / dedicated close APIs / curated page<br/>explicit_close=True"] --> STOP
+    STOP -->|"admitted explicit act only"| CLOSED
+    CLOSED --> PILLS["Room.manager_pills excludes closed manager_sub globally<br/>exact-id browsing, Mail, resume and History stay independent"]
     DESK["one keyed item to role:desk<br/>lifecycle-unsettled:S:g:reason<br/>attested non-session caller: notice; session caller: ask<br/>names oc.sh seat close first, then oc.sh lifecycle handle --settle | --keep"]
     HANDLE["oc.sh lifecycle handle S (--settle | --keep | --clear)<br/>active desk-run or role:primary · Claude and Neon only · Store.write('operations') only<br/>--settle requires stopped (else refuse session_not_stopped -> oc.sh seat close)<br/>+ real OS/scope/binding live-absence checks; --keep and --clear need authority only"]
     LOOP --> RECON --> RULES --> STOP
@@ -103,6 +107,12 @@ stand-down.
 ```mermaid
 flowchart TB
     CARD["sessions.stop<br/>coverage, stop_kind, stopped_at, current stop_note<br/>lead stance and stop-done; quick auto-seal unchanged"] --> ACTIVITY["touch last_activity_at"]
+    CARD --> COVER["evaluate_wake / delivered text keep covered:kind and current note"]
+    EXPLICIT["administrative close adapter: explicit_close=True"] --> CORE["mark_stopped: existing authority, scope and purge checks"]
+    CORE --> RECORD["_record_stop: NULL to 1 once, first activity touch<br/>before already-stopped return, same transaction as X22"]
+    RECORD --> FACT[("explicit_closed: independent of covering record")]
+    FACT --> PILLS["Room.manager_pills: exclude closed manager_sub before projection"]
+    CORE --> ACT
     CARD -->|"closing card"| ACT["mark_stopped cause act"]
     ACT --> X22["F5 X22: retire waiting base_gone_id as retired<br/>retire waiting deadline_id on every explicit close and unowed stop;<br/>keep single-shot deadline_id only for job:oc-lifecycle Rule C idle eviction while owes_work holds"]
     CARD --> X5["F5 X5: preserve an armed deadline while owing work<br/>fresh issue only when not ended_by_act<br/>cancel when coverage leaves no owed work"]
@@ -112,6 +122,17 @@ flowchart TB
     CAUSE["Room ended_by_act or purge state"] --> FENCE["suppress late-generation failure notices and Neon error-reply effects"]
     CAUSE -->|"ended_by_act"| NO_REARM["no automatic deadline rings for ended_by_act coverage/adoption/X5 or displaced_from_seat (X1 resume, X3, X5, coverage, adoption)<br/>explicit close retires deadline_id immediately (incl. repeat close after Rule C);<br/>Rule C single-shot alarm reaches supervisor once; non-displaced resume or claim re-arms normally"]
 ```
+
+Part C ([ap:9GJKVO], lock [ap:31O55P]) never replaces a genuine covering
+outcome. Closing cards, `close_on_done`, handoff, seal, idle/gone reconciliation
+and cleanup keep `explicit_close=False`. Administrative close records no
+coverage, stance or done notice; an identical retry does not refresh activity.
+A first close of an already act-stopped row can return `changed=False` and
+`explicit_close_recorded=True`, while repeated X22 retirement still runs.
+Native-stop failure after commit retains the fact and its real unsettled receipt.
+The marker never clears on resume or later coverage; a resumed closed sub-session
+stays out of pills, not out of Mail or exact-id access. Existing rows start NULL;
+page emojis and legacy process states are not migration inputs.
 
 A closing done lead that did not seal retires its waiting program-seat gone
 ring as `retired`; quick seal keeps `sealed`. Under rev 8 (§11), `owes_work`

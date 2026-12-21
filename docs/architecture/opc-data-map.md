@@ -74,10 +74,16 @@ and verify affected residents, restart timers and admit ordinary work.
 Before that boundary the existing snapshot recovery rules apply; afterwards
 fix forward on v17. Branch tests are not live activation evidence.
 
-The separate `Room.manager_pills` read adds no schema or lifecycle fact: its SQL union selects
-running Manager roles, five recent non-purged stopped primary Managers and all non-purged
-sub-sessions before projection. Existing exact seat readers and the parent index supply its
-primary number and label-only sibling metadata in the same snapshot.
+`sessions._record_stop` alone actively writes `explicit_closed` inside admitted
+`mark_stopped(explicit_close=True)`. Birth requires NULL; a first close touches
+activity but never the covering kind/time/note/sequence. Room projects the raw
+fact separately. The existing `Room.manager_pills` selected-read SQL door selects
+running Manager roles, five recent non-purged stopped primary Managers and
+non-purged sub-sessions with `explicit_closed IS NULL`, then excludes closed
+sub-sessions from the entire union before projection. Existing exact seat readers
+and the parent index supply primary number and label-only sibling metadata,
+including closed siblings, in the same snapshot. Exact-id browsing, the stopped
+census, History, Mail and resume remain independent.
 `Room.sessions_born` composes exact role and engine selection before its existing birth-time
 keyset and projection. Fork discovery passes its recorded role; Manager-memory window reads
 select only their two supported engines and primary Manager role; Neon inventory selects its
@@ -127,6 +133,9 @@ flowchart TB
     ADD --> REBUILD["step 15: Store-owned RebuildTable messages<br/>returned_why admits session_deleted; rang_on admits deleted<br/>same ids, allocation, 12 indexes and four inbound foreign keys"]
     REBUILD --> BACKFILL["step 16: deterministic backfills; clear retired six columns<br/>rebuild running indexes; add stopped and program indexes; floors 16/16"]
     BACKFILL --> ACTS["start / next_generation / mark_running / mark_stopped<br/>touch_activity and record_output activity_at"]
+    BACKFILL --> CLOSE_SCHEMA["landing 1: additive step 17, explicit_closed NULL or integer 1<br/>same 59 original columns and 17 explicit indexes; floors 17/17"]
+    CLOSE_SCHEMA --> APPLY["Manager: quiet users, verified S, exclusive schema act<br/>durable v17 / 17 / 17 with foreign keys enabled"]
+    APPLY --> FEATURE["landing 2: explicit adapters -> mark_stopped -> _record_stop<br/>independent Room projection and pills predicate; Manager loads residents"]
     ACTS --> X22["act stop: F5 X22 retires base_gone_id and retires deadline_id on explicit close or unowed stop<br/>Rule C idle eviction keeps one owed-work alarm; displaced_from_seat drops carried seat mail/seat_input from owes_work and skips automatic F5 rings<br/>seal: F5 X7 retires member deadline_id and base_gone_id"]
     ACTS --> CAPS["F1 / F3 count running; admitting resume runs X1<br/>observed reconcile runs no new cap admission"]
     BACKFILL --> TIMER["job:oc-lifecycle replaces the park and seat-cutoff jobs"]

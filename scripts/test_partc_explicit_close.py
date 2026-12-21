@@ -222,7 +222,7 @@ def test_c05_birth_null_is_in_core_vocabulary_but_one_is_refused(world):
         with store.write("state") as tx:
             sessions.start(tx, core_row={"id": "ses-born", "engine": "opencode", "role": "worker",
                                         "program_kind": "freestanding", "close_on_done": 0,
-                                        "explicit_closed": 1}, caller="ses-primary", env={})
+                                        "explicit_closed": 1}, env={})
 
 
 def test_c05_gone_cannot_declare_explicit_close(world):

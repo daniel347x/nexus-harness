@@ -897,10 +897,10 @@ def _is_paused(paused_until: Any, now: float) -> bool:
 #   id=engine-room@_project_session_core,
 #   slice_labels=opc-room-api,opc-data-map,
 #   kind=ast,
-#   comment=Project non-secret current session facts, including live state, activity and the single cause helper. Omit the six retired columns and binding secret; preserve immutable birth facts and the current last-stop note without reconstructing missing data.,
+#   comment=Project current non-secret session facts and the independent raw nullable explicit_closed marker. Keep covering kind/time/note/sequence verbatim and the single cause helper; omit six retired columns and the binding secret without reconstructing missing facts.,
 # ]
 def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
-    """Project all 55 non-secret session columns, including app_act, stop_note and the park columns; omit binding_sha256."""
+    """Project 53 current non-secret stored columns and ended_by_act; omit six retired columns and the binding secret."""
     return {
         "id": row["id"],
         "engine": row["engine"],
@@ -934,6 +934,7 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
         "live_state": row["live_state"],
         "last_activity_at": row["last_activity_at"],
         "stop_act_generation": row["stop_act_generation"],
+        "explicit_closed": row["explicit_closed"],
         "ended_by_act": state_sessions.ended_by_act(row),
         "engine_session_id": row["engine_session_id"],
         "program_kind": row["program_kind"],
@@ -2765,13 +2766,13 @@ class Room:
     #   id=engine-room@Room.manager_pills,
     #   slice_labels=opc-room-api,opc-data-map,opc-manager,
     #   kind=ast,
-    #   comment=One snapshot selects running Manager roles, five newest non-purged stopped primary Managers and every non-purged sub-session before full projection, with one OpenCode active observation. Exact seat readers supply primary identity/number and the parent index supplies label-only sibling metadata; no inferred close or creation-time recency.,
+    #   comment=One snapshot selects R union T union U before full projection: running Manager roles, five recent non-purged stopped primary Managers and non-purged manager_sub rows with explicit_closed NULL. Exclude closed subs globally even if resumed. Preserve one OpenCode active read, exact primary facts and label-only siblings including closed rows; no inferred close or creation-time recency.,
     # ]
     @_query
     def manager_pills(
         self, *, roles: Sequence[str], tx: Any = None, live: bool = True,
     ) -> dict[str, Any]:
-        """R union T union U; until the explicit-close fact exists, U retains every non-purged sub-session."""
+        """R union T union U, excluding explicitly closed sub-sessions globally before projection."""
         if isinstance(roles, (str, bytes)):
             raise ValueError("roles must be a sequence of role names")
         selected_roles = list(dict.fromkeys(_non_empty_str(role, "role") for role in roles))
@@ -2812,9 +2813,10 @@ class Room:
                 "WHERE live_state = 'running' AND engine IN ('claude', 'opencode', 'antigravity') "
                 "AND role IN (SELECT value FROM json_each(?)) "
                 "UNION SELECT id FROM recent_primary "
-                "UNION SELECT id FROM sessions WHERE role = 'manager_sub' "
+                "UNION SELECT id FROM sessions WHERE role = 'manager_sub' AND explicit_closed IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM purges WHERE target = sessions.id AND state = 'purged')"
                 ") SELECT s.* FROM selected JOIN sessions AS s ON s.id = selected.id "
+                "WHERE (s.role IS NOT 'manager_sub' OR s.explicit_closed IS NULL) "
                 "ORDER BY (s.id = ?) DESC, s.last_activity_at DESC, s.id DESC",
                 (json.dumps(selected_roles), primary), tx=reader,
             )
