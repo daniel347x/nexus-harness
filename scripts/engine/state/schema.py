@@ -459,6 +459,10 @@ STATE_SCHEMA += (
 )
 
 
+MIN_WRITER_VERSION = len(STATE_SCHEMA)
+MIN_READER_VERSION = 17
+
+
 # @beacon[
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
@@ -470,6 +474,6 @@ def ensure(store: Store) -> int:
     return store.schema(
         SCHEMA_NAME,
         STATE_SCHEMA,
-        min_writer_version=len(STATE_SCHEMA),
-        min_reader_version=17,
+        min_writer_version=MIN_WRITER_VERSION,
+        min_reader_version=MIN_READER_VERSION,
     )

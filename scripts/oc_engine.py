@@ -1657,10 +1657,10 @@ def windows_watch(
 #   id=oc-engine@cmd_schema_apply,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Floor activation act oc.sh engine schema-apply state: opens the live store under the exclusive maintenance hold, runs state.schema.ensure, and judges the durable engine_schema readback against SCHEMA_CODE_VERSIONS['state'] (v<target>, unchanged when matching the pre-apply row, or not_known) as the verdict.,
+#   comment=Floor activation act oc.sh engine schema-apply state: opens the live store under the exclusive maintenance hold, runs state.schema.ensure, and judges the durable readback against the Store code version and the same declared state floors used by ensure. Preserve v<target>, unchanged, store_in_use and not_known verdicts.,
 # ]
 def cmd_schema_apply(*, as_json: bool = False) -> int:
-    """Apply state under the maintenance hold; report fresh durable floors and restored foreign keys, then close."""
+    """Apply state under the maintenance hold; verify its declared version and floors from durable readback."""
     from engine.state import schema as state_schema
     from engine.store import SCHEMA_CODE_VERSIONS, Store, StoreError, default_path
 
@@ -1675,7 +1675,9 @@ def cmd_schema_apply(*, as_json: bool = False) -> int:
     ):
         raise StoreError(f"SCHEMA_CODE_VERSIONS['state'] is not a kept integer version: {state_spec!r}")
     target_version = state_spec[0]
-    expected_row = [target_version, target_version, target_version]
+    expected_row = [
+        target_version, state_schema.MIN_WRITER_VERSION, state_schema.MIN_READER_VERSION,
+    ]
     target_outcome = f"v{target_version}"
 
     receipt: dict[str, Any] = {
