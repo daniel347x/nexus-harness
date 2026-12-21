@@ -1,0 +1,138 @@
+<!doctype html><meta charset="utf-8"><title>Emergency Send: actual desktop and phone markup and body adapters</title>
+<style>iframe{border:0;height:844px;display:block}pre{white-space:pre-wrap}</style>
+<iframe id="pane" title="Actual App markup with inert Send transport"></iframe><pre id="results">running…</pre>
+<script>
+(async () => {
+  const checks=[], frame=document.getElementById('pane'), base=new URL('../static/',location.href);
+  const check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
+  const functionSource=(text,name,indent='')=>{
+    const start=text.indexOf('function '+name+'(');
+    if(start<0)throw Error('Missing actual function '+name);
+    return text.slice(start,text.indexOf('\n'+indent+'}',start)+indent.length+2);
+  };
+  const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const until=async predicate=>{for(let n=0;n<200;n++){if(predicate())return;await pause(5);}throw Error('Away status fixture did not settle');};
+  try {
+    for(const [kind,width] of [['desktop',1200],['phone',390],['phone',320]]) {
+      const html=await(await fetch(new URL(kind==='phone'?'m.html':'index.html',base))).text();
+      const page=await(await fetch(new URL(kind==='phone'?'m.js':'app.js',base))).text();
+      const fx=window.awayFixture={reads:0,ticks:[],posts:[],revision:0,reading:{ok:true,data:{mode:'not_holding',revision:null,report:null,
+        unit:{ok:true,active_state:'inactive'},writers:{ok:true,data:[]},report_message:null}}};
+      const mock=`<script>
+        const fx=parent.awayFixture;
+        window.fetch=async(url,options={})=>{
+          let body=fx.reading,status=fx.reading.ok?200:503;
+          if(options.method==='POST'){
+            const payload=JSON.parse(options.body);fx.posts.push({url,payload});
+            if(fx.rejectNext){fx.rejectNext=false;body={ok:false,status:'away_moved',error:'Fixture stale revision'};status=409;}
+            else {
+              fx.revision++;
+              const data={...fx.reading.data,mode:payload.hold===true?'holding':'catching_up',
+                operation:payload.hold===true?payload.requestId:fx.reading.data.operation,revision:fx.revision,report:null,held_count:7};
+              fx.reading={ok:true,data};
+              body={ok:true,control:{revision:fx.revision,mode:data.mode},
+                status:fx.statusFailure?{ok:false,error:{code:'later_read_failed',message:'Fixture later status unavailable'}}:fx.reading};status=200;
+            }
+          } else fx.reads++;
+          return new Response(JSON.stringify(body),{status,headers:{"Content-Type":"application/json"}});
+        };
+        window.setInterval=(fn,ms)=>{if(ms===60000)fx.ticks.push(fn);return 1;};
+      <\/script>`;
+      const loaded=new Promise(resolve=>{frame.onload=resolve;});
+      frame.style.width=width+'px';
+      frame.srcdoc=html.replace('<head>','<head><base href="'+base.href+'">')
+        .replace(/href="\/(?!\/)/g,'href="'+base.href)
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'')
+        .replace('</body>',mock+'<script src="'+new URL('titlebar-item.js',base)+'"><\/script><script src="'+new URL('away-mode.js',base)+'"><\/script></body>');
+      await loaded;
+      const w=frame.contentWindow,d=w.document,choice=d.querySelector('[data-away-emergency]');
+      check(kind+' '+width+': actual unchecked emergency choice and shared module',choice&&!choice.checked&&!!w.OCAwayMode);
+      await until(()=>d.querySelector('[data-away-reading]')?.textContent.includes('Not holding'));
+      const controller=w.OCAwayMode.mountAwayMode(d);
+      check(kind+' '+width+': one mount reader and one 60-second cadence',fx.reads===1&&fx.ticks.length===1);
+      fx.reading={ok:true,data:{mode:'holding',revision:1,held_count:7,unit:{ok:false,error:'Fixture unit unavailable'},writers:{ok:false,error:{code:'writer_scan_failed',message:'Fixture writer unavailable'}},report_message:null}};
+      await fx.ticks[0]();
+      check(kind+' '+width+': shared mount displays exact Room count and separate diagnostic failures',
+        d.querySelector('[data-away-reading]').textContent.includes('Holding · 7')&&d.querySelector('[data-away-reading]').textContent.includes('writer_scan_failed'));
+      if(kind==='phone')check(kind+' '+width+': away status is outside the unchanged warning stack',
+        !d.querySelector('[data-phone-warning-list]').contains(controller.box));
+      fx.reading={ok:true,data:{mode:'catching_up',revision:2,report:null,operation:'00000000-0000-4000-8000-000000000008',member_count:11,through:38,arrived_since_release:3,pending_batch_aliases:2,
+        unit:{ok:true,active_state:'failed',exec_main_code:'1',exec_main_status:'2'},writers:{ok:true,data:[{revision:2,chunk:0,
+          input_turn:{ok:true,data:{state:'turn_ended',source:'generation_drained',outcome:'ended_without_reply',error:null,reason:null}}}]},report_message:null}};
+      await controller.poll();
+      const reading=d.querySelector('[data-away-reading]').textContent;
+      check(kind+' '+width+': batch and later arrivals stay separate and terminal PARTIAL retains its source',
+        reading.includes('Active batch: 11 messages through M-38')&&reading.includes('Arrivals since release: 3')&&reading.includes('terminal PARTIAL')&&reading.includes('generation_drained'));
+      fx.reading={ok:false,error:{code:'core_read_failed',message:'Fixture Room unavailable'}};
+      await controller.poll();
+      check(kind+' '+width+': failed reading is unavailable rather than stale Holding or an invented mode',
+        d.querySelector('[data-away-reading]').textContent.includes('Away status unavailable')&&d.querySelector('[data-away-reading]').textContent.includes('core_read_failed')&&!d.querySelector('[data-away-reading]').textContent.includes('Holding · 7'));
+      const hiddenReads=fx.reads;
+      Object.defineProperty(d,'hidden',{configurable:true,value:true});
+      await fx.ticks[0]();
+      check(kind+' '+width+': hidden-page cadence makes no request',fx.reads===hiddenReads);
+      Object.defineProperty(d,'hidden',{configurable:true,value:false});
+      d.dispatchEvent(new w.Event('visibilitychange'));
+      await until(()=>fx.reads===hiddenReads+1);
+      check(kind+' '+width+': becoming visible makes one fresh status request',fx.reads===hiddenReads+1);
+      fx.reading={ok:true,data:{mode:'not_holding',revision:null,report:null,unit:{ok:true,active_state:'inactive'},writers:{ok:true,data:[]}}};
+      await controller.poll();
+      if(controller.trigger&&controller.trigger.getAttribute('aria-expanded')!=='true')controller.trigger.click();
+      const holdButton=d.querySelector('[data-away-action="hold"]');
+      holdButton.scrollIntoView({block:'center'});
+      const holdRect=holdButton.getBoundingClientRect();
+      check(kind+' '+width+': the actual Hold control is visible, contained and hit-test reachable',
+        holdRect.width>0&&holdRect.left>=0&&holdRect.right<=width+1&&
+        d.elementFromPoint(holdRect.left+holdRect.width/2,holdRect.top+holdRect.height/2)===holdButton);
+      holdButton.click();
+      await until(()=>fx.posts.length===1&&d.querySelector('[data-away-action="release"]'));
+      check(kind+' '+width+': Hold sends the exact shared route body with a request UUID',
+        fx.posts[0].url==='/api/away/set'&&fx.posts[0].payload.hold===true&&typeof fx.posts[0].payload.requestId==='string');
+      d.querySelector('[data-away-action="release"]').click();
+      await until(()=>fx.posts.length===2&&d.querySelector('[data-away-action="retry"]'));
+      check(kind+' '+width+': Release follows the same control route and genuine Retry becomes available',
+        fx.posts[1].payload.hold===false&&fx.reading.data.mode==='catching_up');
+      const shownRevision=fx.reading.data.revision,operation=fx.reading.data.operation;
+      fx.statusFailure=true;
+      await controller.act('retry');
+      check(kind+' '+width+': Retry sends the shown operation and revision rather than a no-op alias',
+        fx.posts[2].url==='/api/away/retry'&&fx.posts[2].payload.operation===operation&&fx.posts[2].payload.expectedRevision===shownRevision);
+      check(kind+' '+width+': accepted retry receipt is separate from later status failure and report completion',
+        d.querySelector('[data-away-action-result]').textContent.includes('Accepted control revision')&&
+        d.querySelector('[data-away-action-result]').textContent.includes('not report completion')&&
+        d.querySelector('[data-away-action-result]').textContent.includes('later_read_failed'));
+      fx.rejectNext=true;
+      await controller.act('retry');
+      check(kind+' '+width+': stale revision refusal is visible with one POST and no automatic Retry',
+        fx.posts.length===4&&d.querySelector('[data-away-action-result]').textContent.includes('away_moved'));
+      fx.reading={ok:true,data:{...fx.reading.data,report:{id:99,state:'waiting'}}};
+      await controller.poll();
+      check(kind+' '+width+': a present report removes Retry without disabling the independent emergency choice',
+        !d.querySelector('[data-away-action="retry"]')&&!choice.disabled);
+      choice.scrollIntoView({block:'center'});
+      const rect=choice.getBoundingClientRect();
+      check(kind+' '+width+': checkbox is contained and hit-test reachable',rect.width>0&&rect.left>=0&&rect.right<=width+1&&d.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)===choice);
+      const reads=fx.reads;
+      choice.click();
+      check(kind+' '+width+': checkbox click enables emergency without another status request',w.OCAwayMode.captureEmergency(d)===true&&fx.reads===reads);
+      let body;
+      if(kind==='desktop') {
+        const post=w.eval('(async '+functionSource(page,'postSendBody')+')');
+        w.apiJson=async(_url,payload)=>payload;
+        body=await post({target:'role:primary',messageUuid:'retained-browser-id',submitted:'Full words 🌱',emergency:w.OCAwayMode.captureEmergency(d)});
+      } else {
+        w.sendTargetValue=()=>'role:primary';w.capturedManager=()=>({id:'fixture-manager'});
+        const capture=w.eval('('+functionSource(page,'capturedSendTarget','  ')+')'),to=capture();
+        choice.click();
+        w.deliveryTargetOf=to=>to.target;
+        const build=w.eval('('+functionSource(page,'sendBodyFor','  ')+')');
+        body=build({to,sendId:'retained-browser-id',text:' Full words 🌱 '});
+      }
+      check(kind+' '+width+': actual body adapter carries captured emergency, target, words and retained id',
+        body.emergency===true&&body.target==='role:primary'&&body.messageUuid==='retained-browser-id'&&body.submitted==='Full words 🌱');
+    }
+  } catch(error) {checks.push({name:String(error.stack||error),passed:false});}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks});
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>

@@ -1432,7 +1432,7 @@ def test_observe_answer_reports_dropped_or_null_answer_body_honestly(tmp_path: P
 def test_ask_passes_wake_none_so_f6_x14_schedules_inbox_and_desk(tmp_path: Path) -> None:
     """WO 13 / F11: oc_ask passes wake=None so F6 X14 schedules role:inbox/role:desk on 5m ticks and others get 'now'."""
     src = Path(oc_ask.__file__).read_text(encoding="utf-8")
-    assert 'wake="now"' not in src
+    assert 'wake="now" if emergency else None' in src
     assert "wake='now'" not in src
 
     store = _open_store(tmp_path)

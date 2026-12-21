@@ -35,8 +35,8 @@ def test_at_t3_06_seat_roles_bare_python3_I_stdlib_and_api():
             sys.executable, "-I", "-c",
             f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); "
             "import seat_roles; "
-            "assert seat_roles.SEAT_ROLES == ('worker', 'helper', 'base', 'desk-run', 'desk-explain', 'desk-grill', 'relay-leg', 'relay-auditor', 'manager_fork'); "
-            "assert seat_roles.LAUNCH_ROLES == ('conductor', 'worker', 'helper', 'base', 'desk-run', 'desk-explain', 'desk-grill', 'relay-leg', 'relay-auditor'); "
+            "assert seat_roles.SEAT_ROLES == ('worker', 'helper', 'base', 'desk-run', 'desk-explain', 'desk-grill', 'relay-leg', 'relay-auditor', 'manager_fork', 'catch-up'); "
+            "assert seat_roles.LAUNCH_ROLES == ('conductor', 'worker', 'helper', 'base', 'desk-run', 'desk-explain', 'desk-grill', 'relay-leg', 'relay-auditor', 'catch-up'); "
             "assert not any(m == 'engine' or m.startswith('engine.') for m in sys.modules); "
             "assert seat_roles.default_fork_doorbell() == 'auto'; "
             "assert set(seat_roles.fork_doorbells()) == {'auto', 'launch', 'program'}; "
@@ -50,9 +50,9 @@ def test_at_t3_06_seat_roles_bare_python3_I_stdlib_and_api():
     assert proc.returncode == 0, f"Bare python3 -I seat_roles check failed: {proc.stderr}"
 
     seat_roles = importlib.import_module("seat_roles")
-    assert seat_roles.all_seat_roles() == ("manager", "manager_sub", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork")
-    assert seat_roles.concurrency_capped_roles() == ("worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork")
-    assert seat_roles.launchable_roles() == ("conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor")
+    assert seat_roles.all_seat_roles() == ("manager", "manager_sub", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork", "catch-up")
+    assert seat_roles.concurrency_capped_roles() == ("worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork", "catch-up")
+    assert seat_roles.launchable_roles() == ("conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "catch-up")
     assert "manager_fork" not in seat_roles.launchable_roles()
     assert "fork_exclusions" not in seat_roles.load_seat_roles()
     assert not hasattr(seat_roles, "excluded_from_cap_fork_sources")

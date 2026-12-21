@@ -77,7 +77,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "job", "oc-boom",
     )
 
-    # 2. Production config lists all 41 landed non-session actors (40 jobs + app:oc-manager-app):
+    # 2. Production config lists all 43 non-session actors (42 jobs + app:oc-manager-app):
     #    9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch
     #    + Unit 7 7i-a's 4 F2 jobs + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch
     #    + Unit 3 3k's session-recover + Unit 2 F4's mem-ingest & mem-claims notice act
@@ -85,10 +85,11 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
     #    + Unit 7 chunk 2's oc-archive-daily archive_target act + G1's archive_program act
     #    + Unit 8 O1's oc-standing-recover & oc-check-in
     #    + Unit 4 M3's oc-seat-cutoff, oc-access-heal, oc-workflowy-tab & oc-windows-watch
-    #    + C0's app:oc-manager-app (16 acts per locked 06-s6:126 + [ap:KI4V4A] note_writer)
+    #    + C0's app:oc-manager-app with its existing acts and revision 8 away_control
     #    + Unit 3 H4's job:oc-opencode-restart
     #    + Unit 8 O7's 6 wsl-backup-{15m,1h,6h,daily,library,weekly} jobs (backup_deadline act)
     #    + K1's 4 Unit 9 system jobs (oc-census, oc-export, oc-vitals, oc-wfsize).
+    #    + lifecycle's replacement job and [ap:BIVE2U] rev 8's on-demand catch-up job.
     raw_prod = tomllib.load(DEFAULT_OWNERSHIP_CONFIG.open("rb"))
     expected_actors = {
         "oc-boom": ("job", ["own_failure", "notice", "scheduled_start", "close"]),
@@ -127,6 +128,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
                 "new_manager", "interrupt", "account_default", "account_switch",
                 "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate",
                 "desk_escalate",  # [ap:40QKKD] rev 5 §3.1/§5.6
+                "away_control",
             ],
         ),
         "oc-opencode-restart": ("job", ["own_failure", "notice", "opencode_restart"]),
@@ -142,9 +144,10 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "oc-wfsize": ("job", ["own_failure", "notice"]),
         # [ap:40QKKD] rev 5 §3.1/§8.2: oc-lifecycle replaces retired oc-park and oc-seat-cutoff.
         "oc-lifecycle": ("job", ["own_failure", "notice", "lifecycle_reconcile", "lifecycle_stop", "seat_cutoff_replace", "desk_escalate"]),
+        "oc-catch-up": ("job", ["own_failure", "scheduled_start", "mail", "away_control"]),
     }
     actors = load_non_session_actors()
-    assert len(raw_prod["non_session_actors"]) == 42  # [ap:40QKKD] rev 5 §3.1/§8.2
+    assert len(raw_prod["non_session_actors"]) == 43  # [ap:BIVE2U] rev 8 §5.5
     assert set(actors.keys()) == {f"{u}.service" for u in expected_actors}
     for bare, (kind, acts) in expected_actors.items():
         cg = _make_cgroup(tmp_path, f"0::/system.slice/{bare}.service\n", name=f"cg_{bare}")

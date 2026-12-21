@@ -160,7 +160,7 @@ def test_notify_admits_only_declared_writers_i3_session_and_attested_job(
         assert row_s["sender"] == "cc-worker-42"
         assert row_s["to"] == "role:primary"
         assert row_s["kind"] == "notice"
-        assert row_s["key"] == "runon:cc-worker-42:k-sess"
+        assert row_s["key"] == "emergency:cc-worker-42:runon:cc-worker-42:k-sess"
 
         # 2. Attested job:oc-upgrade-watch admitted (verified against real config/field_ownership.toml)
         _patch_attested_unit(monkeypatch, tmp_path, unit="oc-upgrade-watch.service")
@@ -169,7 +169,7 @@ def test_notify_admits_only_declared_writers_i3_session_and_attested_job(
         assert row_j["sender"] == "job:oc-upgrade-watch"
         assert row_j["to"] == "role:primary"
         assert row_j["kind"] == "notice"
-        assert row_j["key"] == "runon:job:oc-upgrade-watch:k-job"
+        assert row_j["key"] == "emergency:job:oc-upgrade-watch:runon:job:oc-upgrade-watch:k-job"
 
         # 3. Any other attested unit (e.g. job:oc-tripwire or opencode.service) is REFUSED
         _patch_attested_unit(monkeypatch, tmp_path, unit="oc-tripwire.service")
@@ -296,7 +296,7 @@ def test_repair_status_recorded_verbatim_never_claims_repaired_on_failed(
         if status_val != "repaired":
             assert "Repair status: repaired" not in captured_texts[0]
 
-        row = Room.over(store).message_by_key(f"runon:cc-worker-rs:rs-{status_val}")["data"]
+        row = Room.over(store).message_by_key(f"emergency:cc-worker-rs:runon:cc-worker-rs:rs-{status_val}")["data"]
         assert f"Repair status: {status_val}" in (row["body"] or "")
         if status_val != "repaired":
             assert "Repair status: repaired" not in (row["body"] or "")
@@ -524,7 +524,7 @@ def test_o21_opencode_session_env_admitted_and_conflicting_identities_refused(
         )
         assert captures == ["detection"]
         assert isinstance(res["message_id"], int)
-        row = Room.over(store).message_by_key("runon:ses_oc_hook_1:call_oc_1")["data"]
+        row = Room.over(store).message_by_key("emergency:ses_oc_hook_1:runon:ses_oc_hook_1:call_oc_1")["data"]
         assert row["sender"] == "ses_oc_hook_1"
         assert row["to"] == "role:primary"
         assert row["kind"] == "notice"

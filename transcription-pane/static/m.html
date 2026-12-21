@@ -48,6 +48,7 @@
             <!-- ❓ Help (help.js; content in help-content.js): the row's last button, a modal with tabs. -->
             <button id="m-help" type="button" data-opc-help aria-haspopup="dialog" aria-expanded="false" aria-label="Help" title="Help: every way to ask an agent, and where its answer comes back">?</button>
           </div>
+          <div data-away-status-slot></div>
           <section class="phone-warning-stack" data-phone-warning-stack aria-label="Warnings" hidden>
             <button class="phone-warning-toggle" data-phone-warning-toggle type="button" aria-controls="m-warning-list" aria-expanded="false" hidden></button>
             <div id="m-warning-list" class="phone-warning-list" data-phone-warning-list role="region" aria-label="Active warnings and Claude renewal">
@@ -264,6 +265,7 @@
                   <option value="role:desk">role:desk</option>
                 </select>
               </div>
+              <label style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;" title="Bypass only the away hold for this Send. Do not release the hold."><input type="checkbox" data-away-emergency> Emergency Send</label>
               <div class="m-actions-row">
                 <div id="m-actions">
                   <button id="m-refine-menu" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-refine-choices" aria-label="Refine…: Refine, After --- or the structure pass, each with or without Send" title="Refine… · After --- · Structure pass, each with or without Send">Refine…</button>
@@ -422,6 +424,7 @@
   <script src="/phone-composer.js"></script>
   <script src="/composer-delivery.js"></script>
   <script src="/titlebar-item.js"></script>
+  <script src="/away-mode.js"></script>
   <script src="/page-source.js"></script>
   <script src="/v2/markdown.js"></script>
   <script src="/v2/v2-marks-client.js"></script>

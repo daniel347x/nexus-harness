@@ -81,7 +81,7 @@ ENGINE_ROOM_SYSTEM_UNITS: tuple[str, ...] = (
     'oc-tripwire.service',
 )
 VALID_MANAGERS = frozenset({'system', 'user'})
-VALID_UNIT_CLASSES = frozenset({'timer_job', 'watchdog_daemon', 'continuous_service', 'timer'})
+VALID_UNIT_CLASSES = frozenset({'timer_job', 'on_demand_job', 'watchdog_daemon', 'continuous_service', 'timer'})
 VALID_HALT_CLASSES = frozenset({'pause', 'run'})
 _ORDINARY_PASS_UNIT_RE = re.compile(r'^oc-pass-[0-9].*\.service$')
 _UNIT_NAME_RE = re.compile(r'^[^/\s]+\.(?:service|timer)$')
@@ -235,6 +235,12 @@ def resolve_registry_path(registry_path: str | Path | None = None) -> Path:
 #   kind=ast,
 #   comment=Fail-closed parser of the ONE declared Engine Room [[units]] registry (config/field_ownership.toml, X-12): validates non-empty [[units]], unique unit/timer names, manager in {system,user}, valid class, and required halt_class in {pause,run} on every timer-bearing row.,
 # ]
+# @beacon[
+#   id=oc-tripwire@load_unit_registry,
+#   slice_labels=opc-tripwire,opc-engine-check,opc-away,
+#   kind=ast,
+#   comment=Validate the one unit registry. on_demand_job requires halt_class without requiring or synthesizing a timer; timer_job retains strict timer validation.,
+# ]
 def load_unit_registry(registry_path: str | Path | None = None) -> list[dict[str, Any]]:
     """Read and validate the ONE Engine Room [[units]] registry fail-closed."""
     path = resolve_registry_path(registry_path)
@@ -300,6 +306,8 @@ def load_unit_registry(registry_path: str | Path | None = None) -> list[dict[str
                 )
         elif halt_class is not None and (not isinstance(halt_class, str) or halt_class not in VALID_HALT_CLASSES):
             raise ValueError(f'{path}: units[{idx}] ({unit}) invalid halt_class {halt_class!r}')
+        if unit_class == 'on_demand_job' and halt_class not in VALID_HALT_CLASSES:
+            raise ValueError(f'{path}: units[{idx}] ({unit}) on_demand_job requires halt_class')
 
         rows.append({
             'unit': unit,
@@ -2067,6 +2075,12 @@ def peers_json(cfg: Config, *, store: Any = None, store_path: str | Path | None 
             target_store.close()
 
 
+# @beacon[
+#   id=oc-tripwire@notify_incident,
+#   slice_labels=opc-tripwire,opc-mail,opc-away,
+#   kind=ast,
+#   comment=Declare the existing trip, resume-intent and resume-outcome notices as explicit emergencies through the shared Mail mint, retaining incident keys and returning the actual stored key.,
+# ]
 def notify_incident(
     cfg: Config,
     incident_id: str,
@@ -2104,13 +2118,15 @@ def notify_incident(
             kind='notice',
             to='role:primary',
             delivery='steer',
+            emergency=True,
+            wake='now',
             key=key,
             body=body,
             attested_actor=True,
             act='notice',
             env=env,
         )
-        return {'id': row['id'], 'key': key, 'created': bool(created)}
+        return {'id': row['id'], 'key': row['key'], 'created': bool(created)}
     finally:
         if owned:
             target_store.close()

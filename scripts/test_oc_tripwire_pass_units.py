@@ -1568,7 +1568,8 @@ def test_resume_request_carried_out_by_watcher_notices_as_job(tmp_path: Path, mo
         with store.read_snapshot() as snap:
             rows = snap.read("SELECT key, sender, \"to\", kind, delivery, body FROM messages ORDER BY id")
         by_key = {r["key"]: dict(r) for r in rows}
-        assert set(by_key) == {"tripwire-resume:INC-JOB", "tripwire-resume-outcome:INC-JOB"}
+        assert set(by_key) == {"emergency:job:oc-tripwire:tripwire-resume:INC-JOB",
+                               "emergency:job:oc-tripwire:tripwire-resume-outcome:INC-JOB"}
         for key, row in by_key.items():
             assert row["sender"] == "job:oc-tripwire"
             assert row["to"] == "role:primary"
@@ -2129,8 +2130,8 @@ def test_post_group_n_restore_engine_start_and_resume_work_without_caller_row(
             assert snap.read("SELECT id FROM sessions WHERE id = 'cc-recovery-post-snap'") == []
             msgs = snap.read("SELECT key, sender, \"to\" FROM messages ORDER BY id")
         assert [(m["key"], m["sender"], m["to"]) for m in msgs] == [
-            ("tripwire-resume:INC-POSTN", "job:oc-tripwire", "role:primary"),
-            ("tripwire-resume-outcome:INC-POSTN", "job:oc-tripwire", "role:primary"),
+            ("emergency:job:oc-tripwire:tripwire-resume:INC-POSTN", "job:oc-tripwire", "role:primary"),
+            ("emergency:job:oc-tripwire:tripwire-resume-outcome:INC-POSTN", "job:oc-tripwire", "role:primary"),
         ]
     finally:
         restored_store.close()

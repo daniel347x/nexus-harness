@@ -216,6 +216,12 @@ async def capture(
     return handle.strip()
 
 
+# @beacon[
+#   id=opc-runon@notify_manager,
+#   slice_labels=opc-mail,opc-away,
+#   kind=ast,
+#   comment=Send the required primary run-on alert as an explicit emergency through the actual declared writer and shared emergency mint, retaining the ordinary run-on caller key.,
+# ]
 def notify_manager(
     text: str,
     *,
@@ -251,6 +257,7 @@ def notify_manager(
             delivery="steer",
             record=norm_record,
             wake="now",
+            emergency=True,
             env=env,
             attested_actor=attested_actor,
             act=act,
@@ -288,7 +295,7 @@ def _check_subject_open(
 #   id=opc-runon@publish_alert,
 #   slice_labels=opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Publish a run-on alert through the declared writer and existing keyed Mail route. Check Room's deletion and ended_by_act facts before capture and send, preserving repair-status validation, key deduplication, Workflowy capture and diagnostic receipts without a retired close fence.,
+#   comment=Publish required run-on alerts as emergencies, prechecking the shared emergency_key with the actual writer before capture. Preserve no_notify, short-join suppression, Room deletion/cause fences and diagnostic receipts; add no lifecycle or text inference.,
 # ]
 async def publish_alert(
     payload: Mapping[str, Any],
@@ -354,7 +361,8 @@ async def publish_alert(
         # (4) Window B pre-check on --key K BEFORE capturing.
         if key is not None and caller_id is not None:
             full_key = vocab.namespace_key("runon", caller_id, key)
-            hit = Room.over(cur_store).message_by_key(full_key)
+            from engine.state.messages import emergency_key
+            hit = Room.over(cur_store).message_by_key(emergency_key(caller_id, full_key))
             if hit["ok"]:
                 existing = hit["data"]
                 return {
@@ -423,6 +431,7 @@ async def publish_alert(
                     delivery="steer",
                     record=norm_record,
                     wake="now",
+                    emergency=True,
                     env=env,
                     attested_actor=attested_actor,
                     act=act,

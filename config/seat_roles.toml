@@ -1,9 +1,9 @@
 schema_version = 1
 
 [roles]
-all = ["manager", "manager_sub", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork"]
-launchable_by_script = ["conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor"]
-concurrency_capped = ["worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork"]
+all = ["manager", "manager_sub", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork", "catch-up"]
+launchable_by_script = ["conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "catch-up"]
+concurrency_capped = ["worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork", "catch-up"]
 manager_only = ["manager"]
 # The roles whose sessions are Manager conversations (the App lists, targets and labels them as Managers).
 manager_conversations = ["manager", "manager_sub"]
@@ -14,6 +14,7 @@ cutoff_s = 3600
 [lifecycle.idle_s]
 worker = 900
 helper = 900
+catch-up = 900
 relay-leg = 900
 relay-auditor = 900
 desk-run = 900
@@ -54,4 +55,5 @@ desk-grill = 3600
 desk-explain = 3600
 relay-leg = 3600
 relay-auditor = 3600
+catch-up = 3600
 "oc_usage_grok.refresh" = 300

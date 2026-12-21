@@ -2287,6 +2287,12 @@ class Desk:
                 "created": True,
             }
 
+    # @beacon[
+    #   id=engine.desk.store@Desk.record_inbox_relay,
+    #   slice_labels=opc-desk-delivery,opc-mail,opc-away,
+    #   kind=ast,
+    #   comment=Relay Inbox roots and preserve X18 custody in one desk/state transaction. Explicit emergencies precheck emergency_key with the actual Inbox holder and use the shared send_message mint with wake now; ring roots remain refused.,
+    # ]
     def record_inbox_relay(
         self,
         to_seat: str,
@@ -2294,6 +2300,7 @@ class Desk:
         *,
         key: str,
         body: str | None = None,
+        emergency: bool = False,
         caller: str | None = None,
         env: Mapping[str, Any] | None = None,
         now: float | None = None,
@@ -2349,7 +2356,8 @@ class Desk:
             )
 
             # Key-first idempotence check.
-            existing_res = room.message_by_key(full_key, tx=tx)
+            lookup_key = state_messages.emergency_key(caller_id, full_key) if emergency else full_key
+            existing_res = room.message_by_key(lookup_key, tx=tx)
             if existing_res["ok"]:
                 existing_msg = existing_res["data"]
                 ex_relays = _exhaust_relays_for_message(room, int(existing_msg["id"]), tx=tx)
@@ -2392,7 +2400,8 @@ class Desk:
                 kind="steer",
                 key=full_key,
                 to=to_seat,
-                wake=None,
+                wake="now" if emergency else None,
+                emergency=emergency,
                 body=eff_body,
                 sender=caller_id,
                 env=env,

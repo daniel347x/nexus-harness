@@ -1235,6 +1235,11 @@ window.opcHelpContent = {
           'To get an answer, it has to be a question instead (see Questions or looks). And an agent that needs you or the Manager sends a message back the same way, up to the Manager.',
         ],
         cards: [
+          {cat: 'steer', title: 'Emergency Send in the main composer', lines: [
+            'The unchecked Emergency Send choice beside the desktop or phone main Send explicitly bypasses only the away hold. It does not release the hold, change the chosen native delivery or bypass the target and lifecycle rules. The checkbox needs no successful away-status read. Mail acceptance is not proof that the Manager handled it.',
+            'The Mail hold status shows Not holding, Holding with the Room count, or Catching up. Its source details keep the active batch separate from later arrivals and show the actual unit, writer and report readings. Away status unavailable is a read failure, not a change of mode.',
+            'Hold stops routine Mail to the current primary. Release starts the lossless catch-up; ordinary main Send to the current primary also releases after its Mail row commits. Retry is a real new control revision only while that catch-up has no report. A stale Retry refuses, and an accepted revision is not report completion. A committed Send with a release error keeps its M number and says exactly what failed.',
+          ]},
           {cat: 'steer', title: '📨 A steer: you tell an agent', lines: [
             'Into a program\'s Conductor, one of its workers, or a fork still at work. Labelled with its true sender: `Dan rules: …` only when it is your ruling, relayed. When the Manager adds its own reading, that follows your words in a block labelled `Manager-Session-NNN adds (its reading, not Dan\'s):`, and the conversation view shows the block inside the steer\'s body.',
           ]},

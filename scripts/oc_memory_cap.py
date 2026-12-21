@@ -393,9 +393,9 @@ def notice_text(key: str, at: float, record: Mapping[str, Any], attribution: Map
 
 # @beacon[
 #   id=oc-memory-cap@send_oom_notice,
-#   slice_labels=opc-basic,opc-runtime-code,opc-stores,
+#   slice_labels=opc-basic,opc-runtime-code,opc-stores,opc-away,
 #   kind=ast,
-#   comment=Commits one idempotent act-2 Mail.send notice to role:primary keyed memory-cap:<scope> as attested job:oc-memory-cap-watch (reading optional program/socket metadata via Room.session(..., live=False) without dropping notices on missing session rows); propagates every Mail.send error loudly so the watcher exits non-zero.,
+#   comment=Declare the actual OOM incident as an emergency through attested Mail.send, retaining memory-cap:<scope> as its caller key. Optional Room attribution never drops the notice; commit errors remain loud.,
 # ]
 def send_oom_notice(
     config: cap.Profile,
@@ -439,6 +439,7 @@ def send_oom_notice(
             delivery="steer",
             wake="now",
             key=mail_key,
+            emergency=True,
             body=body,
             attested_actor=True,
             act="notice",
@@ -987,7 +988,10 @@ def test_notice(scratch: Path, *, store: Any = None) -> int:
                 worker.wait()
 
             scope_unit = sent_scopes[-1]
-            mail_key = f"memory-cap:{scope_unit}"
+            from engine import identity
+            from engine.state.messages import emergency_key
+            kind, unit = identity.attested_unit()
+            mail_key = emergency_key(f"{kind}:{unit}", f"memory-cap:{scope_unit}")
             owned_store = Store.open() if store is None else None
             active_store = owned_store if owned_store is not None else store
             try:

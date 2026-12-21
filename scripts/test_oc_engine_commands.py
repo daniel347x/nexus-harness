@@ -189,6 +189,7 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
         "oc-cgroup-ns-pin.service",
         "oc-claude-host@.service",
         "oc-opencode.service",
+        "oc-catch-up.service",
     )
     cmds = oc_engine.install_commands(unit_dir=tmp_path)
     joined = [" ".join(c) for c in cmds]
@@ -389,7 +390,7 @@ def test_engine_alert_keys_by_monitor_invocation_id_from_its_environment(
         )
         assert res["ok"] is True
         assert res["code"] == 0
-        assert res["key"] == "unit-final:system:oc-engine.service:abc123def456"
+        assert res["key"] == "emergency:job:oc-engine-alert:unit-final:system:oc-engine.service:abc123def456"
         row = store.read("SELECT sender, \"to\", kind, body FROM messages WHERE id = ?", (res["message_id"],))[0]
         assert row["sender"] == "job:oc-engine-alert"
         assert row["to"] == "role:primary"
@@ -443,7 +444,7 @@ def test_engine_alert_without_monitor_vars_says_failed_run_not_known(
             halt_lock_path=tmp_path / "no-halt.lock",
         )
         assert res["ok"] is True
-        assert res["key"] == "unit-final-unknown:alert-self-inv-1"
+        assert res["key"] == "emergency:job:oc-engine-alert:unit-final-unknown:alert-self-inv-1"
         assert "not known" in res["body"]
         assert "alert-self-inv-1" not in res["body"]
     finally:

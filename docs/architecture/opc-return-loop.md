@@ -119,6 +119,14 @@ flowchart TB
     REP --> CLAIM
     CLAIM --> PASS["pass_one -> _record_passed (§2)"]
     DESC --> PASS
+    CTRL --> KEEP["Keeper.run_pass after Mail, outside SQLite<br/>current operation + report key + actual unit<br/>failed unit: exact current-revision chunk-0 M1 only"]
+    KEEP -->|"loaded inactive; or stable failed with exact M1 not_found"| UNIT["oc-catch-up.service · on_demand_job · no timer<br/>systemd transient retry: exit 1 / 300 s<br/>terminal PARTIAL: exit 2 / explicit revision Retry"]
+    UNIT --> PACK["oc_away.run: Room descriptor + stable original rows<br/>canonical JSON + SHA-256 · whole-message 96 KiB chunks<br/>mutable outcomes and bypasses in separate manifests"]
+    PACK --> WR["Quick light writer per chunk<br/>hold-manager-writer:operation:revision:chunk:m1<br/>atomic digest + covering done stop"]
+    WR --> INPUT["Armed Room watch, then off-snapshot public per-input read<br/>OpenCode: Room.opencode_input_turn<br/>Neon: Room.neon_input_turn<br/>turn_open / in_inbox wait · not_known exits 1 with exact reason<br/>M1 ended: one ordinary continuation<br/>continuation ended incomplete: terminal PARTIAL"]
+    INPUT --> WR
+    WR -->|"all chunks verified; stable packet rebuilt twice"| CAP["Immutable report AP under RJHG2Y<br/>complete manifest + verbatim packet + live inputs<br/>exact NEXUS note readback and hash"]
+    CAP -->|"ManagerAway.insert_report only"| REP
 ```
 
 The release fences `MAX(messages.id)` and records only due, non-superseded, away-held rows in one immutable descriptor. Future wakes remain intact; arrivals after release wait until the report outcome, then use ordinary Mail with no next batch. Member aliases use the existing deterministic `carry:<id>` chain and wait for the report carry. Exact former-primary addresses are never rewritten.
@@ -129,7 +137,11 @@ Every `kind='away'` body is durable control or membership state, not delivered c
 
 `retry_catch_up` admits the existing primary or attested `away_control` actor, then checks mode, operation, descriptor, report absence and expected revision in one state transaction. It appends `away:<rev+1>` in `catching_up` without changing the release population. Once the report exists, Mail owns delivery and uncertainty resolution; `_record_passed` completes the latest retry revision. All four public `ManagerAway` acts accept explicit keyword-only `door` for attested `app:` callers (`None` for non-App callers and engine-internal `complete`) and pass it to `state.messages.insert_message`, leaving F4 X14 (`x14_record_door_and_provenance`) as the sole door validator and writer (`[ap:E76DXE]`).
 
-No presence, browser-local state, new delivery loop or raw-backlog fallback is introduced. Report production, packet verification, emergency producer choices and App/CLI controls remain product work; controls stay unexposed until H4SQYT's activation order is satisfied.
+`oc_away.status` is the shared App/CLI adapter: shared away facts remain unchanged, while unit, writer Mail/session/public-input-turn and report diagnostics remain separately labelled. `oc_away.retry` invokes the existing expected-revision CAS act, preserving its accepted control separately from the later status read. Keeper does not call this rich adapter or scan writer history.
+
+Explicit CLI and Inbox emergency choices use the canonical sender-key mint before capture or custody insertion. Tripwire trip/recovery, the engine alert, actual OOM incidents and required run-on alerts declare emergencies. Generic `UnitNotices.final_failure` remains ordinary held Mail. Every existing purge, generation, native and halt gate remains.
+
+No presence, browser-local state, second delivery owner or raw-backlog fallback is introduced. The published actual-door carrier from [ap:E76DXE] is consumed explicitly by `oc_away.retry(door=...)` and the existing ManagerAway acts. App route integration and activation remain separate. The existing Mail outcome alone settles the originals and completes the control.
 
 ## 3b. Keeper flood guard (`[ap:0PMKJE]` rev 2 · `operations.flood_holds` v3, floors 1/1)
 

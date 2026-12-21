@@ -691,7 +691,7 @@ def test_final_failure_never_mutates_unit_notices_and_deduplicates_with_alert(
         assert r_alert["ok"] is True
 
         with store.write(("state", "supervision")) as tx:
-            # Same invocation_id deduplicates (published=False, created=False) and does NOT reopen unit_notices!
+            # Generic unit-final traffic remains ordinary; the explicit engine alert is a separate emergency.
             r_ff = UnitNotices.final_failure(
                 tx,
                 {
@@ -703,8 +703,8 @@ def test_final_failure_never_mutates_unit_notices_and_deduplicates_with_alert(
                     "observed_at": 1110.0,
                 },
             )
-            assert r_ff["published"] is False and r_ff["created"] is False
-            assert r_ff["message_id"] == r_alert["message_id"]
+            assert r_ff["published"] is True and r_ff["created"] is True
+            assert r_ff["message_id"] != r_alert["message_id"]
 
             # Absent invocation_id falls back to fault_message_id.
             r_no_inv = UnitNotices.final_failure(

@@ -104,6 +104,7 @@ FIXTURE_ALIASES['phone-draft-storage-mirror-busy'] = 'phone-draft-storage.html?c
 SUITES += ('phone-draft-storage-mirror-busy',)
 SUITES += ('view-frame-back',)
 SUITES += ('phone-warning-stack',)
+SUITES += ('away-mode',)
 # ⚖️ The Desk's decisions (desk-history.js): alone, and in View's actual sheet on the phone and the desktop.
 SUITES += ('desk-history',)
 SUITES += ('desk-explain',)
@@ -144,6 +145,7 @@ CDP_SUITES += ('phone-glare',)
 CDP_SUITES += ('item-stars',)
 CDP_SUITES += ('view-frame-back',)
 CDP_SUITES += ('phone-warning-stack',)
+CDP_SUITES += ('away-mode',)
 # The Starred hide witness needs real frames: a folded note body's geometry is real layout, and hide/show and
 # leave/return must settle across actual frames before the next action.
 CDP_SUITES += ('starred-hide-witness', 'starred-hide-witness-no-anchor')

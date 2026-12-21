@@ -49,13 +49,22 @@ NOW = 100_000.0
 ENGINES = ("claude", "antigravity", "opencode")
 ROLE_LIMITS = {
     "worker": 900, "helper": 900, "relay-leg": 900, "relay-auditor": 900,
-    "desk-run": 900, "desk-explain": 900, "desk-grill": 900, "base": 900,
+    "desk-run": 900, "desk-explain": 900, "desk-grill": 900, "base": 900, "catch-up": 900,
     "seat": 900, "conductor": 10800, "conductor_fork": 10800,
     "manager": 10800, "manager_sub": 10800, "manager_fork": 10800,
     "standing": 10800,
 }
 ENGINE_LIMITS = {"claude": 10800}
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_production_idle_config_covers_every_seat_role():
+    """A declared role must not break ordinary lifecycle loading before any engine read."""
+    lifecycle = importlib.import_module("oc_lifecycle")
+    role_limits, engine_limits = lifecycle._limits()
+    assert set(role_limits) == set(seat_roles.all_seat_roles()) | {"seat", "conductor_fork"}
+    assert all(math.isfinite(value) and value > 0 for value in role_limits.values())
+    assert engine_limits == ENGINE_LIMITS
 
 
 @pytest.fixture
@@ -349,6 +358,21 @@ def test_p8_idle_worker_is_stopped_after_900_seconds(lifecycle, store, external,
     assert _row(store, sid)["live_state"] == "stopped"
 
 
+@pytest.mark.parametrize("engine, idle_limit", (("claude", 10800), ("antigravity", 900), ("opencode", 900)))
+def test_catch_up_uses_worker_idle_policy_and_existing_engine_override(
+    lifecycle, store, external, child, engine, idle_limit,
+):
+    """Catch-up follows the approved worker policy without changing Claude's override."""
+    sid = f"proof-catch-up-{engine}"
+    _seed(store, sid, engine=engine, role="catch-up", child=child, activity=NOW - idle_limit + 1)
+    _pass(lifecycle, store)
+    assert external.stops == []
+    assert _row(store, sid)["live_state"] == "running"
+    _pass(lifecycle, store, now=NOW + 1)
+    assert external.stops == [sid]
+    assert _row(store, sid)["live_state"] == "stopped"
+
+
 def test_p13_claude_worker_stays_running_at_16_minutes_and_stops_past_three_hours_while_neon_stops_at_16_minutes(
     lifecycle, store, external, child,
 ):
@@ -555,7 +579,7 @@ def test_warm_base_inside_retention_is_not_evicted(lifecycle, store, external):
     assert _row(store, "ses_warm")["live_state"] == "running"
 
 
-@pytest.mark.parametrize("role", ("worker", "helper", "seat", "standing"))
+@pytest.mark.parametrize("role", ("worker", "helper", "seat", "standing", "catch-up"))
 def test_positive_idle_limit_below_3600_is_honored(
     lifecycle, store, external, tmp_path, monkeypatch, role,
 ):
@@ -567,17 +591,18 @@ def test_positive_idle_limit_below_3600_is_honored(
 
 
 @pytest.mark.parametrize("broken", ("missing", "zero", "negative"))
+@pytest.mark.parametrize("role", ("helper", "catch-up"))
 def test_bad_role_configuration_refuses_the_whole_pass_before_any_engine_read(
-    lifecycle, store, external, tmp_path, monkeypatch, broken,
+    lifecycle, store, external, tmp_path, monkeypatch, broken, role,
 ):
     limits = dict(ROLE_LIMITS)
     if broken == "missing":
-        del limits["helper"]
+        del limits[role]
     else:
-        limits["helper"] = 0 if broken == "zero" else -1
+        limits[role] = 0 if broken == "zero" else -1
     _role_config(tmp_path, monkeypatch, limits)
     _seed(store, "ses_bad_config", engine="opencode")
-    with pytest.raises(seat_roles.InvalidSeatRolesConfig):
+    with pytest.raises(seat_roles.InvalidSeatRolesConfig, match=rf"\[lifecycle\.idle_s\]\.{re.escape(role)} "):
         lifecycle.run_pass(store, env={}, now=NOW)
     assert external.active_calls == [] and external.stops == []
     assert _row(store, "ses_bad_config")["live_state"] == "running"
