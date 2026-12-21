@@ -45,7 +45,7 @@ def test_first_output_is_the_first_item_start(tmp_path):
         with db:
             _apply_opencode_delta(db, "ses_test", {"calls": [call(
                 "msg_reasoning", T0, first_token=T0 + 12_100, streamed=T0 + 31_000, completed=T0 + 32_500)]},
-                is_purged=False, r11_rows=[])
+                is_purged=False)
         assert clocks(db)["msg_reasoning"] == (12_100, 31_000, 32_500)
     finally:
         db.close()
@@ -57,7 +57,7 @@ def test_a_call_without_a_first_token_keeps_a_null_first_output(tmp_path):
         with db:
             _apply_opencode_delta(db, "ses_test", {"calls": [call(
                 "msg_text", T0 + 60_000, streamed=T0 + 64_000, completed=T0 + 64_100)]},
-                is_purged=False, r11_rows=[])
+                is_purged=False)
         assert clocks(db)["msg_text"] == (None, 4_000, 4_100)
     finally:
         db.close()
@@ -69,7 +69,7 @@ def test_an_unsettled_call_records_its_first_output(tmp_path):
         with db:
             _apply_opencode_delta(db, "ses_test", {"calls": [call(
                 "msg_open", T0 + 120_000, first_token=T0 + 121_500, final=False, order_closed=False)]},
-                is_purged=False, r11_rows=[])
+                is_purged=False)
         row = db.execute(
             "SELECT first_output_ms, streamed_duration_ms, duration_ms, is_final, order_closed "
             "FROM calls WHERE id='opencode:msg_open'").fetchone()
@@ -84,11 +84,11 @@ def test_a_completion_later_fills_the_same_row(tmp_path):
         with db:
             _apply_opencode_delta(db, "ses_test", {"calls": [call(
                 "msg_open", T0 + 120_000, first_token=T0 + 121_500, final=False, order_closed=False)]},
-                is_purged=False, r11_rows=[])
+                is_purged=False)
         with db:
             _apply_opencode_delta(db, "ses_test", {"calls": [call(
                 "msg_open", T0 + 120_000, first_token=T0 + 121_500, streamed=T0 + 130_000,
-                completed=T0 + 140_000)]}, is_purged=False, r11_rows=[])
+                completed=T0 + 140_000)]}, is_purged=False)
         assert clocks(db)["msg_open"] == (1_500, 10_000, 20_000)
         assert db.execute("SELECT count(*) FROM calls WHERE id='opencode:msg_open'").fetchone()[0] == 1
     finally:
@@ -101,7 +101,7 @@ def test_a_clock_running_backwards_stays_null(tmp_path):
         with db:
             _apply_opencode_delta(db, "ses_test", {"calls": [call(
                 "msg_backwards", T0 + 10_000, first_token=T0 + 9_000, streamed=T0 + 8_000, completed=T0 + 7_000)]},
-                is_purged=False, r11_rows=[])
+                is_purged=False)
         assert clocks(db)["msg_backwards"] == (None, None, None)
     finally:
         db.close()

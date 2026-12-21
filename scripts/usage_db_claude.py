@@ -203,8 +203,6 @@ def _ingest_claude_file(
     file_path: Path,
     is_subagent: bool,
     file_agent_id: str | None,
-    session_login: str | None,
-    r11_account: str | None,
     warnings: list[dict[str, Any]],
 ) -> Counter:
     counts = Counter()
@@ -303,12 +301,6 @@ def _ingest_claude_file(
                     prev_tools = existing["tool_count"] or 0 if existing is not None else 0
                     prev_names = json.loads(existing["tool_names"]) if (existing is not None and existing["tool_names"]) else []
                     merged_names = prev_names + tool_names
-                    billing_account = r11_account or session_login
-                    billing_evidence = (
-                        "R11 proxy_exchanges"
-                        if r11_account
-                        else ("Room session.login" if session_login else "not recorded")
-                    )
                     call_row = {
                         "id": call_pk,
                         "session_id": sid,
@@ -326,8 +318,6 @@ def _ingest_claude_file(
                         "tool_names": json.dumps(merged_names) if merged_names else None,
                         "source": "claude",
                         "response_id": mid,
-                        "billing_account": billing_account,
-                        "billing_evidence": billing_evidence,
                         "finish": stop_reason,
                         "usage_known": usage_known,
                         "file_path": path_str,
@@ -490,36 +480,14 @@ def _ingest_claude_file(
     return counts
 
 
-def _r11_claude_account(room, sid: str) -> str | None:
-    if room is None or not hasattr(room, "proxy_exchanges"):
-        return None
-    resp = room.proxy_exchanges(sid)
-    if not isinstance(resp, dict):
-        raise RuntimeError(f"Room.proxy_exchanges({sid}): unexpected reply {resp!r}")
-    if not resp.get("ok"):
-        err = resp.get("error") or {}
-        if isinstance(err, dict) and err.get("code") in ("not_found", "unknown_coverage"):
-            return None
-        raise RuntimeError(f"Room.proxy_exchanges({sid}): {err or resp}")
-    items = resp["items"]
-    if not isinstance(items, list):
-        raise RuntimeError(f"Room.proxy_exchanges({sid}): malformed items {type(items).__name__}")
-    accounts = {
-        r["wire_account_id"]
-        for r in items
-        if r.get("wire_account_id")
-    }
-    return next(iter(accounts)) if len(accounts) == 1 else None
-
-
 # @beacon[
 #   id=usage-db-claude@ingest_claude,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Ingests unsettled Claude sessions strictly via Room transcript_path plus sibling subagents/agent-*.jsonl files under per-file ingest_files read marks, maintaining three distinct native populations (calls, record text, tool rows) without folder scans or side-channel stores; a session whose current generation equals its parked_settled_generation mark is skipped (parked_skipped) until generation g+1.,
+#   comment=Ingests unsettled Claude transcripts and sibling subagents under per-file read marks for calls, record text and tools; supplies no billing keys, preserving recorded payers on repeated message ids. Skips a parked-settled generation until the generation advances.,
 # ]
 def ingest_claude(db, room) -> dict:
-    """Ingest all unsettled Claude sessions in ingest_sessions from their Room-recorded transcript_path."""
+    """Ingest native Claude files without supplying billing keys or attributing calls to session logins."""
     rows = db.execute(
         """SELECT session_id, transcript_path, parked_settled_generation FROM ingest_sessions
            WHERE engine='claude' AND settled_at IS NULL
@@ -546,8 +514,6 @@ def ingest_claude(db, room) -> dict:
             unavailable.append(sid)
             continue
         tp = Path(transcript_path)
-        session_login = data.get("login")
-        r11_account = _r11_claude_account(room, sid)
 
         files_to_read: list[tuple[Path, bool, str | None]] = [(tp, False, None)]
         for sub in claude_records.list_subagents(tp):
@@ -572,8 +538,6 @@ def ingest_claude(db, room) -> dict:
                     file_path=file_path,
                     is_subagent=is_subagent,
                     file_agent_id=file_agent_id,
-                    session_login=session_login,
-                    r11_account=r11_account,
                     warnings=warnings,
                 )
                 totals.update(file_counts)

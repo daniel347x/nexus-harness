@@ -1,10 +1,7 @@
-"""Billing attribution in v7 usage ledger (rebuilt after [ap:HAOAN5] deleted billing-identity hook).
+"""Payer retirement preserves recorded billing history and leaves new call billing columns null.
 
 Proves:
-- OpenCode ChatGPT OAuth calls carry billing_account strictly from R11 Room.proxy_exchanges
-  (`wire_account_kind == 'chatgpt_account_id'`) when unambiguous.
-- Non-ChatGPT OpenCode calls (and ChatGPT calls with zero or ambiguous R11 rows) stay
-  `billing_account = None`, `billing_evidence = 'not recorded'`.
+- OpenCode calls supply no billing keys, even when a session has one proxy account.
 - Deleted `ingest_billing` / `billing-identity` hook text stays absent from `usage_db_sources`
   and `usage_db_report`.
 - Report `account_terms` and `where_clause` still filter cleanly by recorded account.
@@ -98,8 +95,8 @@ def _assistant_msg(mid: str, offset_ms: int, provider: str, model_id: str) -> di
     }
 
 
-def test_r11_chatgpt_attribution_and_non_chatgpt_not_recorded(tmp_path: Path) -> None:
-    """ChatGPT OAuth calls take wire_account_id from R11 proxy_exchanges; other routes record 'not recorded'."""
+def test_ingested_calls_have_no_payer_whatever_proxy_login(tmp_path: Path) -> None:
+    """New calls have null billing columns, irrespective of proxy login or provider."""
     db = store_mod.connect(tmp_path / "usage.sqlite")
     try:
         with db:
@@ -157,16 +154,14 @@ def test_r11_chatgpt_attribution_and_non_chatgpt_not_recorded(tmp_path: Path) ->
         sources_mod.ingest_opencode(db, room, request=_transport_for(sessions))
 
         rows = {
-            r["message_id"]: (r["billing_account"], r["billing_evidence"])
-            for r in db.execute("SELECT message_id, billing_account, billing_evidence FROM calls").fetchall()
+            r["message_id"]: tuple(r)[1:]
+            for r in db.execute(
+                "SELECT message_id,billing_account,billing_evidence,billing_provider,"
+                "billing_account_label,billing_account_kind FROM calls"
+            ).fetchall()
         }
-        assert rows["m-openai"] == ("acct-personal", "R11 proxy_exchanges chatgpt_account_id")
-        # Non-ChatGPT OpenCode calls stay None / NOT_PERSISTED ('Historical account is not recorded').
-        assert rows["m-xai"] == (None, sources_mod.NOT_PERSISTED)
-        assert rows["m-or"] == (None, sources_mod.NOT_PERSISTED)
-        # Ambiguous or absent R11 rows stay None / NOT_PERSISTED (never guessed).
-        assert rows["m-ambig"] == (None, sources_mod.NOT_PERSISTED)
-        assert rows["m-no-r11"] == (None, sources_mod.NOT_PERSISTED)
+        assert set(rows) == {"m-openai", "m-xai", "m-or", "m-ambig", "m-no-r11"}
+        assert all(row == (None,) * 5 for row in rows.values())
     finally:
         db.close()
 
