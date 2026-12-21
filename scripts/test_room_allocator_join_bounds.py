@@ -21,8 +21,8 @@ def test_allocator_auxiliary_rows_follow_the_selected_parent_population(allocato
                 for number in range(5201):
                     sid = f"spike-{number:05}"
                     tx.execute("INSERT INTO alloc_spikes(spike_id, label, starts_at, release_by, pace, "
-                               "state, updated_at, updated_by) VALUES (?, 'Fixture spike', 1, 2, 0.5, "
-                               "'pending', 1, 'fixture')", (sid,))
+                               "state, note, version, updated_at, updated_by) VALUES (?, 'Fixture spike', 1, 2, 0.5, "
+                               "'pending', '', 1, 1, 'fixture')", (sid,))
                     if number != 5200:
                         tx.execute("INSERT INTO alloc_spike_families VALUES (?, ?)",
                                    (sid, "openai" if number >= 5000 else "other"))
