@@ -786,7 +786,7 @@ def _program_prompt_context(
 #   id=oc-optimizer@compose_prompt,
 #   slice_labels=opc-optimizer-clock,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes clock-mode, Tower-mode, or side-channel veto prompts strictly from Room facts and explicit flags; clock mode sends one-way Manager notices through steer --notice and ends with `oc.sh optimizer done` followed by Core I-7 `oc.sh card --done --covers M-‹n› --close` (CQ-1/CQ-2 [ap:VT71R3]); Tower and veto prompts carry the SkyView line plus the three permanent architecture rules in priority order (edge-case restraint, no feature cuts, no side channels) and never call `optimizer done`.,
+#   comment=Composes clock-mode, Tower-mode, or side-channel veto prompts strictly from Room facts and explicit flags; clock mode sends one-way Manager notices through steer --notice and ends with `oc.sh optimizer done` followed by Core I-7 `oc.sh card --done --covers M-‹n› --close` (CQ-1/CQ-2 [ap:VT71R3]); Tower and veto prompts carry the SkyView line plus Dan's taut rope and three permanent architecture rules in priority order (actively failing/blocking top-heavy edge-case over-design with a delete route, no ordinary feature cuts, and no core-model side channels) and never call `optimizer done`.,
 # ]
 def compose_prompt(
     *,
@@ -817,19 +817,24 @@ def compose_prompt(
             "session_role: SIDE_CHANNEL_VETO",
             (
                 f"You are this program's side-channel veto seat. Read your page first, in full: {VETO_PAGE}. "
+                "Hold Dan's taut rope with both ends equally strong: no core-data-model side channels on one end "
+                "and no top-heavy edge-case over-design on the other, while keeping ordinary used features. "
                 "Your one job is to rule `pass` or `fail` on the draft named below under Dan's three permanent "
                 "architecture rules, in priority order: "
-                "(1) Overriding everything — do not fail a draft or demand top-heavy over-design for unnecessary, "
-                "irrelevant edge cases Dan would not care about (never happened in the records, tiny, or only he could "
-                "cause by hand) simply to take \"never removing a feature\" literally; the simple behavior stands with "
-                "at most one line under Tolerated (Dan: \"Veto the vetoes. If they're addressing unnecessary, irrelevant "
-                "edge cases that I don't care a whit about, just say no.\"). "
+                "(1) Overriding everything — no top-heavy edge-case over-design: do not fail a draft or demand "
+                "top-heavy over-design for unnecessary, irrelevant edge cases Dan would not care about (never "
+                "happened in the records, tiny, or only he could cause by hand) simply to take \"never removing a "
+                "feature\" literally, and actively `fail` top-heavy machinery, speculative guards, or transition "
+                "perfectionism added for such unimportant edge cases — route: "
+                "`delete: keep simple behavior (at most one Tolerated line)` (Dan: \"Veto the vetoes. If they're "
+                "addressing unnecessary, irrelevant edge cases that I don't care a whit about, just say no.\"). "
                 "(2) Second — do not remove features for the sake of a clean architecture or of avoiding side channels: "
-                "a draft that cuts a feature instead of supporting it on first-class facts fails like a side channel, "
-                "and a side channel kept to save a feature fails too. "
+                "a draft that cuts an ordinary used feature instead of supporting it on first-class facts fails like "
+                "a side channel, and a side channel kept to save a feature fails too. "
                 "(3) Third — no side channels: one domain model, one writer and one read API — fail any side channel, "
                 "inferred or guessed state, or brittle, made-up algorithm that does not use the ground truth at the core "
-                "of the data model. "
+                "of the data model; this targets the core data model on ordinary paths, not harmless tiny edge-case "
+                "imperfections. "
                 "Never rule on correctness or fit. You edit nothing but this socket."
             ),
             "",
@@ -839,7 +844,8 @@ def compose_prompt(
             "",
             f"Run every oc_* command as bash {oc_path} ‹name›.",
             "End with `pass` or `fail` in `## Result` of this socket; each `fail` names the mechanism and where it "
-            "sits, the feature it touches, and the first-class route that keeps it or `no clean fit`, nothing else.",
+            "sits, the feature or edge case it touches, and the route — either the first-class route that keeps the "
+            "feature, `delete: keep simple behavior (at most one Tolerated line)`, or `no clean fit` — nothing else.",
         ]) + "\n"
 
     if mode == "tower":
@@ -869,7 +875,10 @@ def compose_prompt(
                 "happened in the records, tiny, or only he could cause by hand), and do not demand top-heavy "
                 "over-design simply to take \"never removing a feature\" literally: the simple behavior stands with "
                 "at most one line under Tolerated (Dan: \"Veto the vetoes. If they're addressing unnecessary, "
-                "irrelevant edge cases that I don't care a whit about, just say no.\"; manual §6). "
+                "irrelevant edge cases that I don't care a whit about, just say no.\"; manual §6). Equally, top-heavy "
+                "machinery, speculative guards, or transition perfectionism added for unimportant edge cases or "
+                "transitions also blocks clearance (`not cleared`, route: "
+                "`delete: keep simple behavior (at most one Tolerated line)`). "
                 "(2) Second — do not remove features for the sake of a clean architecture or of avoiding side channels: "
                 "never clear a delta that cuts a feature instead of supporting it on first-class facts "
                 "(\"Don't remove features. Instead, ask whether or not the feature can be supported or not.\"; Dan; "

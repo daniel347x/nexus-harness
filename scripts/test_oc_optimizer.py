@@ -412,6 +412,46 @@ def test_clock_tower_and_veto_prompt_wording():
     assert "oc.sh optimizer done" not in veto_prompt
 
 
+def test_veto_and_tower_taut_rope_prompt_contracts():
+    rec = {
+        "name": "[ap:ROOTAA] PROGRAM · Taut rope",
+        "quick": False,
+        "kind": "full",
+        "plan": "[ap:BRF001]",
+        "maps": ["[ap:K8FSEV]"],
+        "skyview": "[ap:SKYVW1]",
+        "skyview_known": True,
+        "notes_ap": NOTES_AP,
+    }
+    veto_prompt = O.compose_prompt(program=P, records=rec, closed=set(), note="draft [ap:SPEC01] rev 1", mode="veto")
+    assert "taut rope" in veto_prompt
+    assert "no core-data-model side channels on one end and no top-heavy edge-case over-design on the other" in veto_prompt
+    assert veto_prompt.index("taut rope") < veto_prompt.index("(1) Overriding everything")
+    assert (
+        "actively `fail` top-heavy machinery, speculative guards, or transition perfectionism added for such unimportant edge cases"
+        in veto_prompt
+    )
+    assert "`delete: keep simple behavior (at most one Tolerated line)`" in veto_prompt
+    assert "this targets the core data model on ordinary paths, not harmless tiny edge-case imperfections" in veto_prompt
+    closing = veto_prompt.splitlines()[-1]
+    assert "first-class route that keeps the feature" in closing
+    assert "`delete: keep simple behavior (at most one Tolerated line)`" in closing
+    assert "`no clean fit`" in closing
+
+    tower_prompt = O.compose_prompt(program=P, records=rec, closed=set(), note="grill rev 1", mode="tower")
+    r1_overdesign = (
+        "Equally, top-heavy machinery, speculative guards, or transition perfectionism added for unimportant "
+        "edge cases or transitions also blocks clearance (`not cleared`, route: "
+        "`delete: keep simple behavior (at most one Tolerated line)`)."
+    )
+    assert r1_overdesign in tower_prompt
+    assert (
+        tower_prompt.index("(1) Overriding everything")
+        < tower_prompt.index(r1_overdesign)
+        < tower_prompt.index("(2) Second — do not remove features")
+    )
+
+
 def test_tower_and_veto_starts_leave_optimizer_passes_untouched(tmp_path: Path, monkeypatch, capsys):
     seen: dict = {}
     monkeypatch.setattr(O, "write_socket", lambda parent, name, content, tags=("prog-recon",): seen.update(parent=parent, name=name, content=content) or "[ap:SOCK99]")
