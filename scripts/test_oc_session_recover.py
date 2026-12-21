@@ -1054,7 +1054,7 @@ def test_p23_late_answers_to_displaced_conductor_route_to_seat_and_never_wake_pr
             store=eng, client=client, proc=fake_proc, boot_id_path=boot_file, out=io.StringIO()
         )
         assert rc == 0
-        assert client.calls == []
+        assert client.calls == [("health", {})]
         assert results == []
 
         # Mail delivers ans1 and ans2_rev directly to current Conductor cc-c2.

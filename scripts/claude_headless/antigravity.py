@@ -3611,7 +3611,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._handle_hook,
     #   slice_labels=opc-neon-host,opc-delete-guard,opc-host-core,
     #   kind=ast,
-    #   comment=Validate Neon hook identity and track the whole coroutine for warm drain. Serialize committed transcript-path memo and CAS on host-db so concurrent duplicates do zero extra writes; use typed lock retry and keep PreToolUse delete-guard there too. Reserve neon-hook for local DeliveryQueue work; preserve conflict-stop actuation and replies.,
+    #   comment=Validate Neon hook identity and track the whole coroutine for warm drain. Serialize committed transcript-path memo and CAS on host-db so concurrent duplicates do zero extra writes; an aborted path step still reaches the PreToolUse delete-guard. Reserve neon-hook for local DeliveryQueue work; preserve typed lock retry, conflict-stop actuation and replies.,
     # ]
     async def _handle_hook(
         self,
@@ -3621,7 +3621,7 @@ class Runtime:
         binding: str,
         raw: str,
     ) -> dict[str, Any]:
-        """Serialize hook DB work and committed path memo on host-db; keep delivery local."""
+        """Serialize DB and path memo on host-db; stopping skips the memo, not delete checks."""
         from .host import SendBusy, _run_db_step_with_lock_retry
 
         if not isinstance(execution_id, str) or not execution_id.strip():
@@ -3743,9 +3743,7 @@ class Runtime:
                         self.host, record_path,
                         label=f"Neon transcript path {sess.execution_id} generation {sess.generation}",
                     )
-                    if not completed:
-                        return ({"response_text": "{}"}, None)
-                    ok, conflict_msg, conflict_info = recorded
+                    ok, conflict_msg, conflict_info = recorded if completed else (False, None, None)
                     if conflict_info is not None and conflict_msg is not None:
                         if event_name == "PreInvocation":
                             reply_obj: dict[str, Any] = {

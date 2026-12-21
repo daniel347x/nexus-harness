@@ -402,7 +402,7 @@ def run_once(
                         addresses.append(drow["seat"])
                     due = state_messages.due_waiting_messages(
                         tx, addresses, now=time.time(), exclude_warm=True,
-                        exclude_away_held=True, limit=1,
+                        exclude_away_held=True, exclude_flood_held=True, limit=1,
                     )
                 if not due:
                     continue
