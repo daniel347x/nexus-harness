@@ -2488,10 +2488,11 @@ class Room:
     #   id=engine-room@Room.stood_down,
     #   slice_labels=opc-room-api,opc-session-lifecycle,opc-claude-host-sessions,opc-neon-host,
     #   kind=ast,
-    #   comment=Read the existing standing-seat stand-down fact for this holder's exact seat_number. Seat-addressed mail holds on this fact; direct mail still wakes the session, and a later tenure is not stood down.,
+    #   comment=Check reader schema floors at entry, then read the existing standing-seat stand-down fact for this holder's exact seat_number. Seat-addressed mail holds on this fact; direct mail still wakes the session, and a later tenure is not stood down.,
     # ]
     def stood_down(self, row: Mapping[str, Any], tx: Any = None) -> bool:
         """True exactly for the holder's recorded stood-down standing tenure."""
+        self.store.check_reader_floors()
         seat = row["seat"]
         if row["holds_seat"] != 1 or seat not in self._F8_STANDING_SEATS:
             return False
