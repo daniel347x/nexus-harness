@@ -1802,7 +1802,8 @@ def test_stop_already_covered_input_is_total_noop(tmp_path, monkeypatch):
             env={},
             now=250.0,
         )
-        assert res_old == {"covered_seq": 2, "changed": False, "closes": [], "seal": None, "stop_receipts": []}
+        assert res_old == {"covered_seq": 2, "changed": False, "closes": [], "seal": None}
+        assert Room.over(store).stop_receipts("ses_qlead")["items"] == []
         assert hook_hits == {"X5": 1, "X6": 0, "X7": 0}
 
         sess = store.read(
@@ -3129,7 +3130,7 @@ def test_host_output_commit_two_case_fence_and_post_drain_run_scope_clear(tmp_pa
                 tx, session="agy_h1", spool_generation=1, spool_path="/tmp/spool-g1.jsonl", read_offset=512,
                 neon_replies=[("rpc-1", 999.0, "late-should-not-write")], now=320.0,
             )
-            assert ro_late == {"updated": False, "neon_replies_updated": 0}
+            assert ro_late == {"updated": False, "neon_replies_updated": 0, "ready_stops": []}
             assert len(x13_calls) == x13_before
             assert tx.execute("SELECT read_offset FROM sessions WHERE id = 'agy_h1'").fetchone()["read_offset"] == 256
             assert tx.execute("SELECT reply_error FROM messages WHERE id = ?", (m1["id"],)).fetchone()["reply_error"] == "quota_exceeded"
@@ -3302,7 +3303,15 @@ def test_record_output_closed_passed_error_suppressed_while_progress_advances(tm
                 neon_replies=late_replies,
                 now=303.0,
             )
-            assert ro == {"updated": True, "neon_replies_updated": 0, "owes_work": False, "ready_stops": []}
+            receipt = Room.over(store).stop_receipt(stop_res["stop_receipts"][0]["stop_id"], tx=tx)["data"]
+            assert receipt["completion"] == {
+                "state": "ended", "replies": {
+                    "rpc-cp": {"at": 301.0, "error": late_replies[0][2]},
+                },
+            }
+            assert ro == {
+                "updated": True, "neon_replies_updated": 0, "owes_work": False, "ready_stops": [receipt],
+            }
 
             srow = dict(tx.execute("SELECT * FROM sessions WHERE id = 'agy_cp'").fetchone())
             assert srow["close_requested_at"] is None
@@ -3349,7 +3358,7 @@ def test_record_output_closed_passed_error_suppressed_while_progress_advances(tm
                 tx, session="agy_cp", spool_generation=1, spool_path="/tmp/wrong.jsonl",
                 read_offset=512, neon_replies=[("rpc-cp", 304.0, "stale")], now=305.0,
             )
-            assert ro_wrong_spool == {"updated": False, "neon_replies_updated": 0}
+            assert ro_wrong_spool == {"updated": False, "neon_replies_updated": 0, "ready_stops": []}
             assert len(x13_calls) == 1
 
             assert sessions.record_drained(tx, session="agy_cp", generation=1) is True
@@ -3357,7 +3366,7 @@ def test_record_output_closed_passed_error_suppressed_while_progress_advances(tm
                 tx, session="agy_cp", spool_generation=1, spool_path="/tmp/s-cp-g1.jsonl",
                 read_offset=640, neon_replies=[("rpc-cp", 306.0, "stale")], now=307.0,
             )
-            assert ro_post_drain == {"updated": False, "neon_replies_updated": 0}
+            assert ro_post_drain == {"updated": False, "neon_replies_updated": 0, "ready_stops": []}
             assert tx.execute("SELECT read_offset FROM sessions WHERE id = 'agy_cp'").fetchone()["read_offset"] == 256
             assert len(x13_calls) == 1
 
@@ -4039,7 +4048,8 @@ def test_neon_stop_guard_controls_exclusions_not_known_and_non_neon_engines(tmp_
             store, caller="agy_wait_ctrl", covers=m_wc1["id"], kind="done", close=True,
             env=_b2_caller_env("agy_wait_ctrl"), now=210.0,
         )
-        assert res_noop == {"covered_seq": 1, "changed": False, "closes": [], "seal": None, "stop_receipts": []}
+        assert res_noop == {"covered_seq": 1, "changed": False, "closes": [], "seal": None}
+        assert Room.over(store).stop_receipts("agy_wait_ctrl")["items"] == []
 
         # Current-gen not known -> self-close allowed; older-gen not known -> still guarded!
         res_nkc = sessions.stop(

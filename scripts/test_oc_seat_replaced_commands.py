@@ -348,6 +348,7 @@ def test_info_shows_declared_fields_only(tmp_path, capsys):
             "parent",
             "model",
             "requested_model",
+            "row",
             "generation",
             "process",
             "turn",

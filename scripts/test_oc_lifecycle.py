@@ -255,7 +255,10 @@ def external(store, monkeypatch):
     def stop(sid: str, *, store=None, room=None, host=None, env=None, attested_actor=False, entry_point):
         assert store is not None and store._tx is None
         assert attested_actor is True
-        assert entry_point in ("oc_lifecycle.rule_b", "oc_lifecycle.rule_c")
+        assert entry_point in (
+            "oc_lifecycle.rule_b", "oc_lifecycle.rule_c", "oc_engine.daily",
+            "oc_optimizer.cmd_once_over", "claims._close_claims_session",
+        )
         if sid in state.stop_raises:
             raise state.stop_raises[sid]
         state.before_stop.append(_row(store, sid))

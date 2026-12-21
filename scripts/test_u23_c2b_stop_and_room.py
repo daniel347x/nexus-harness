@@ -160,9 +160,15 @@ def test_wo1_stop_session_engine_accepts_already_absent_and_orphans_ended(
         assert data["ended_by_act"] is True
         assert data["stop_act_generation"] == 3
         if engine == "claude":
-            assert calls == [("close_session", {"session_id": sid, "generation": 3})]
+            assert calls == [("close_session", {
+                "session_id": sid, "generation": 3,
+                "stop_id": room.stop_receipts(sid)["items"][0]["stop_id"],
+            })]
         else:
-            assert calls == [("antigravity", {"operation": "close", "session_id": sid, "generation": 3})]
+            assert calls == [("antigravity", {
+                "operation": "close", "session_id": sid, "generation": 3,
+                "stop_id": room.stop_receipts(sid)["items"][0]["stop_id"],
+            })]
     finally:
         store.close()
 
