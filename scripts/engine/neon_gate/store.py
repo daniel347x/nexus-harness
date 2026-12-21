@@ -4,8 +4,9 @@
   attestation (`sessions.check_caller`) and role-hold verification (`role:primary` or `role:allocator`)
   atomically inside the write transaction and advancing `version` strictly by compare-and-set
   (`expected_version = 0` for the first row; `gate_version_mismatch` on mismatch). The App open
-  path attests its unit and Dan door, observes one fresh status admission before the write,
-  then repeats authority and reads Room.open_sessions inside the write before the same CAS.
+  path attests its unit and Dan door, returns an already-open Room.neon_gate row without
+  reading either fact or writing, otherwise observes one fresh status admission before the
+  write, then repeats authority and reads Room.running_sessions before the same CAS.
 - `require_open`: sole deciding Neon start/attach gate predicate, reading strictly via
   `Room.neon_gate(tx=tx)` and failing closed (`unknown_coverage` if table absent,
   `no_neon_gate_recorded` on empty table, `neon_gate_closed` on `'closed'`).
@@ -62,7 +63,7 @@ def _attested_app_open(env: Mapping[str, Any] | None, door: Any) -> str:
 #   id=engine.neon_gate@set_gate,
 #   slice_labels=opc-host-store,opc-neon-host,
 #   kind=ast,
-#   comment=Sole Neon gate CAS writer preserves I-3 and primary-or-allocator authority. The App admits its unit and Dan door with a fresh off-transaction status read, then repeats attestation and reads Room.running_sessions before the CAS. Stopped sessions hold no live slot; status is never read inside the writer transaction.,
+#   comment=Sole Neon gate CAS writer preserves I-3 and primary-or-allocator authority. After unit and Dan door attestation, the App returns an open Room.neon_gate row unchanged before either fact or any write; otherwise fresh status admission precedes Store.write, repeated attestation and Room.running_sessions before CAS. Stopped sessions hold no live slot; status is never read inside the writer transaction.,
 # ]
 def set_gate(
     store: Store,
@@ -77,9 +78,9 @@ def set_gate(
 ) -> dict[str, Any]:
     """CAS the singleton gate via session authority or the ordered App open act.
 
-    App login admission is fresh and call-local, observed and used before the write;
-    repeated App authority and the logical-open session fact are checked inside it.
-    Session callers never read subscriptions or the open-session inventory.
+    An attested App press returns an already-open recorded gate before either fact.
+    Otherwise fresh login admission precedes the write; repeated App authority and
+    the running-session fact are checked inside it. Session callers read neither fact.
     """
     if not isinstance(state, str) or state not in _VALID_STATES:
         raise StateRefused("invalid_argument", f"state must be 'open' or 'closed', got {state!r}")
@@ -97,6 +98,17 @@ def set_gate(
         if state != "open":
             raise StateRefused("app_open_only", "the App act only opens the Neon gate")
         _attested_app_open(env, door)
+
+        answer = Room.over(store).neon_gate()
+        if not answer.get("ok"):
+            error = answer.get("error") or {}
+            raise StateRefused(
+                answer.get("code") or error.get("code") or "unknown_coverage",
+                answer.get("message") or error.get("message") or "Room.neon_gate failed",
+            )
+        row = answer.get("data")
+        if row is not None and row["state"] == "open":
+            return {**row, "already_open": True}
 
         import oc_subscriptions
 
