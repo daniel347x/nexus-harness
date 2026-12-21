@@ -250,7 +250,10 @@ def _stat_with_other_uid(st: os.stat_result) -> os.stat_result:
 def test_census_process_lines_survive_unrelated_root_permission_denied_and_measure_all_six(
     census, tmp_path, monkeypatch, denied_field, extra_target, unknown_line, extra_match
 ):
-    """A denied own-UID field affects only totals whose existing predicates need it."""
+    """A denied own-UID field affects only totals whose existing predicates need it.
+
+    Procfs iteration order is not a matching or reporting contract.
+    """
     from adapters import os_probes
 
     config = _census_process_config()
@@ -337,7 +340,7 @@ def test_census_process_lines_survive_unrelated_root_permission_denied_and_measu
         by_id = {entry["id"]: entry for entry in report["lines"]}
         for line_id, pid, _exe, _comm, _argv, pages in fixtures:
             entry = by_id[line_id]
-            assert entry["pids"] == [pid] + ([107] if line_id == extra_match else [])
+            assert sorted(entry["pids"]) == [pid] + ([107] if line_id == extra_match else [])
             if line_id == unknown_line:
                 assert entry["value"] is None
                 assert entry["judgment"] == "unknown"
