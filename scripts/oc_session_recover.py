@@ -231,7 +231,7 @@ def _send_resume_rpc(rpc_client: Any, engine: str, session_id: str, generation: 
 #   id=oc-session-recover@run_once,
 #   slice_labels=opc-claude-host-sessions,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Read Room.wake_candidates, wake act-stopped sessions only for due mail and crash-recover gone sessions for owed or due work. Core owns cause, generation and X20; keyed unsettled asks use the recovery job's existing Mail attestation, without a retry or wait loop.,
+#   comment=Read Room.wake_candidates, wake act-stopped sessions only for due non-away/non-flood-held mail (exclude_away_held=True, exclude_flood_held=True) and crash-recover gone sessions for owed or due work. Core owns cause, generation and X20; keyed unsettled asks use the recovery job's existing Mail attestation, without a retry or wait loop.,
 # ]
 def run_once(
     *,
@@ -305,7 +305,7 @@ def run_once(
                         addresses.append(row["seat"])
                     due = state_messages.due_waiting_messages(
                         tx, addresses, now=time.time(), exclude_warm=True,
-                        exclude_away_held=True, limit=1,
+                        exclude_away_held=True, exclude_flood_held=True, limit=1,
                     )
                 if not due:
                     continue

@@ -3532,7 +3532,7 @@ class Room:
     #   id=engine-room@Room.recipient_disposition,
     #   slice_labels=opc-room-api,opc-mail,opc-data-questions,
     #   kind=ast,
-    #   comment=Sole delivery-aware Room disposition reader delegating strictly to engine.msg.worker.inspect_recipient: validates recipient and delivery ('steer'|'queue'), returns typed not_found on missing program/session, projects holder_state via _project_session_view, reads fail-closed scheduled_period_s only for scheduled seats, and reports orthogonal last_turn_failed advisories without blocking deliverability.,
+    #   comment=Sole delivery-aware Room disposition reader delegating structural eligibility to engine.msg.worker.inspect_recipient and projecting active operations.flood_holds via FloodGuard.active_hold_summary (including empty piles): overrides non-terminal disposition to flood_held/flood_global_stop (deliverable_now=False, action_needed='release_flood_hold', preserving underlying blocking_state), validates recipient and delivery, projects holder_state and scheduled_period_s, and reports orthogonal last_turn_failed advisories.,
     # ]
     @_query
     def recipient_disposition(
@@ -3543,9 +3543,10 @@ class Room:
         live: bool = True,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Evaluate delivery-aware recipient disposition via single core evaluator inspect_recipient."""
+        """Evaluate delivery-aware recipient disposition via inspect_recipient plus FloodGuard.active_hold_summary."""
         from .desk.fillers import ALLOWED_SCHEDULED_SEATS, _load_scheduled_seats
         from .msg import vocab, worker
+        from .msg.flood import FloodGuard
 
         try:
             canonical_target = vocab.parse_recipient(target)
@@ -3561,6 +3562,20 @@ class Room:
             disposition = insp["disposition"]
             if disposition in ("no_program", "no_session_row"):
                 return self._answer(error=("not_found", f"{disposition}: {canonical_target}"))
+
+            flood_hold = FloodGuard.active_hold_summary(work_reader, canonical_target)
+            deliverable_now = insp["deliverable_now"]
+            blocking_state = insp["blocking_state"]
+            action_needed = insp["action_needed"]
+            if flood_hold is not None and disposition not in (
+                "program_sealed",
+                "lifecycle_not_recorded",
+                "target_deleted",
+            ):
+                blocking_state = disposition if disposition != "deliverable" else None
+                disposition = "flood_global_stop" if flood_hold["scope"] == "global" else "flood_held"
+                deliverable_now = False
+                action_needed = "release_flood_hold"
 
             holder_row = insp["holder_row"]
             holder_state = (
@@ -3606,15 +3621,16 @@ class Room:
                     "target_kind": insp["target_kind"],
                     "delivery": insp["delivery"],
                     "disposition": disposition,
-                    "blocking_state": insp["blocking_state"],
-                    "deliverable_now": insp["deliverable_now"],
-                    "action_needed": insp["action_needed"],
+                    "blocking_state": blocking_state,
+                    "deliverable_now": deliverable_now,
+                    "action_needed": action_needed,
                     "program": insp["program"],
                     "program_lifecycle": insp["program_lifecycle"],
                     "holder": insp["holder"],
                     "holder_state": holder_state,
                     "scheduled_period_s": scheduled_period_s,
                     "advisories": advisories,
+                    "flood_hold": flood_hold,
                 }
             )
 
@@ -3622,6 +3638,109 @@ class Room:
             return run(tx, tx)
         with self.store.read_snapshot() as snap:
             return run(snap, _SnapshotTx(snap))
+
+    # @beacon[
+    #   id=engine-room@Room.flood_status,
+    #   slice_labels=opc-room-api,opc-mail,
+    #   kind=ast,
+    #   comment=Single read-only snapshot projection of operations.flood_holds (global_hold, held_recipients with live waiting breakdowns, top_waiting_recipients when global_hold is held, thresholds); absent flood_holds table fails closed with unknown_coverage via @_query.,
+    # ]
+    @_query
+    def flood_status(self, *, tx: Any = None) -> dict[str, Any]:
+        """Read-only snapshot of Keeper flood holds (`operations.flood_holds`) and live pile breakdowns."""
+        from .msg.flood import GLOBAL_RECIPIENTS_LIMIT, GLOBAL_TARGET, PER_RECIPIENT_LIMIT
+
+        def run(reader: Any) -> dict[str, Any]:
+            g_rows = self._sql_read(
+                "SELECT * FROM flood_holds WHERE target = ?",
+                (GLOBAL_TARGET,),
+                tx=reader,
+            )
+            global_hold = dict(g_rows[0]) if g_rows else None
+            held_rows = self._sql_read(
+                "SELECT * FROM flood_holds WHERE state = 'held' ORDER BY target ASC",
+                (),
+                tx=reader,
+            )
+            held_recipients: list[dict[str, Any]] = []
+            for hrow in held_rows:
+                tgt = str(hrow["target"])
+                if tgt == GLOBAL_TARGET:
+                    continue
+                agg = self._sql_read(
+                    'SELECT COUNT(*) AS cnt, MIN(id) AS min_id, MAX(id) AS max_id '
+                    'FROM messages INDEXED BY idx_messages_to_state_id '
+                    'WHERE "to" = ? AND state = \'waiting\' AND kind != \'away\'',
+                    (tgt,),
+                    tx=reader,
+                )[0]
+                sk_rows = self._sql_read(
+                    'SELECT sender, kind, COUNT(*) AS cnt '
+                    'FROM messages INDEXED BY idx_messages_to_state_id '
+                    'WHERE "to" = ? AND state = \'waiting\' AND kind != \'away\' '
+                    "GROUP BY sender, kind ORDER BY cnt DESC, sender ASC, kind ASC LIMIT 10",
+                    (tgt,),
+                    tx=reader,
+                )
+                held_recipients.append(
+                    {
+                        **dict(hrow),
+                        "remaining_waiting": int(agg["cnt"]),
+                        "min_message_id": int(agg["min_id"]) if agg["min_id"] is not None else None,
+                        "max_message_id": int(agg["max_id"]) if agg["max_id"] is not None else None,
+                        "top_senders": [
+                            {"sender": r["sender"], "kind": r["kind"], "count": int(r["cnt"])}
+                            for r in sk_rows
+                        ],
+                    }
+                )
+
+            top_waiting_recipients: list[dict[str, Any]] = []
+            total_waiting: int | None = None
+            if global_hold is not None and global_hold["state"] == "held":
+                total_waiting = int(
+                    self._sql_read(
+                        "SELECT COUNT(*) AS cnt FROM messages INDEXED BY idx_messages_state "
+                        "WHERE state = 'waiting' AND kind != 'away'",
+                        (),
+                        tx=reader,
+                    )[0]["cnt"]
+                )
+                top_rows = self._sql_read(
+                    'SELECT "to", COUNT(*) AS cnt, MIN(id) AS min_id, MAX(id) AS max_id '
+                    "FROM messages INDEXED BY idx_messages_state "
+                    "WHERE state = 'waiting' AND kind != 'away' "
+                    'GROUP BY "to" ORDER BY cnt DESC, "to" ASC LIMIT 10',
+                    (),
+                    tx=reader,
+                )
+                for tr in top_rows:
+                    top_waiting_recipients.append(
+                        {
+                            "target": str(tr["to"]),
+                            "waiting_count": int(tr["cnt"]),
+                            "min_message_id": int(tr["min_id"]) if tr["min_id"] is not None else None,
+                            "max_message_id": int(tr["max_id"]) if tr["max_id"] is not None else None,
+                        }
+                    )
+
+            return self._answer(
+                data={
+                    "thresholds": {
+                        "per_recipient_limit": PER_RECIPIENT_LIMIT,
+                        "global_recipients_limit": GLOBAL_RECIPIENTS_LIMIT,
+                    },
+                    "global_hold": global_hold,
+                    "held_recipients": held_recipients,
+                    "top_waiting_recipients": top_waiting_recipients,
+                    "total_waiting": total_waiting,
+                }
+            )
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
 
     # @beacon[
     #   id=engine-room@Room.ask_obligation,

@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-mail`, `opc-away`, `opc-engine`, `opc-basic`.
 **Related diagrams:** [fork lane](opc-fork-lane.md) (`opc-fork-lane`), [Desk flow](opc-desk.md) (`opc-desk-delivery`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [program core](opc-program-core.md) (`opc-program-core`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** Updated against `d2/followup-mail-range-2b` (completing Range 2B of `[ap:TDTYRZ]` rev 4 over `007042a4c` in `scripts/engine/msg/store.py` beside published Range 2A `2c146eac8` in `scripts/engine/msg/worker.py`, `scripts/engine/room.py`, `scripts/oc_steer.py`, `scripts/oc_ask.py`, `scripts/oc_room.py`, `scripts/oc_engage.py`), preserving `M2`/`M3`/`O1`/`O5`, Wave 30 Unit 4 Chain 1 cuts, `[ap:SDBV8V]` `38d5b2e59` next-pause delivery, and the run-on safeguard.
+**Status:** Updated with Keeper flood guard (`[ap:0PMKJE]` rev 2, Dan M-30413, `operations.flood_holds` step 3 / v3, floors 1/1) over `origin/main` `7aa379de2`, preserving Range 2A/2B (`[ap:TDTYRZ]` rev 4), `M2`/`M3`/`O1`/`O5`, Wave 30 Unit 4 Chain 1 cuts, `[ap:SDBV8V]` `38d5b2e59` next-pause delivery, and the run-on safeguard.
 **Away seam After (`[ap:KAP9LR]` rev 1):** Built over Before `978a31df3` and carrier integration `d2f3e6e7c` (`[ap:H4SQYT]` rev 2). `ManagerAway.retry_catch_up(operation, expected_revision)` appends an attested retry revision on the existing carrier while the report is absent; `Room.manager_away` projects `revision`, `control_id`, `control_sender` and `control_created_at`. The immutable descriptor and shared passed transition are unchanged. Product report production and user controls remain separate work; publication follows the Floor-13 carrier.
 
 All message passing, worker-return wakes, timers, standing-seat check-ins, and Conductor handoffs run through **one** table (`state.messages`), **one** send/loop path (`Mail.send` + `Mail.step`, with `MailWorker.pass_one` / `settle_one` units and in-loop dead-claim settlement), **one** wake verb (`oc.sh ring`), and **one** page-blind Conductor dispatch step (`oc.sh step`). Switchboard, legacy bookkeeping, G-U10-12 automatic PAGE/COMMITMENT starts (`[ap:U2PV19]`), and Dan's Cuts 1/2/3/5/7 (`[ap:CDRNX9]`) are removed; the `fork_return` lane, Dan's 5-minute Desk intake flow, and the rebuilt run-on safeguard (`plugins/runon-safeguard.ts`, `runon_detector.py`, `oc_runon_alert.py`, `config/runon-vocabulary.json`) stay intact.
@@ -21,19 +21,20 @@ flowchart TB
         STOP["Worker Stop & Return (Unit 5 oc_card.py)<br/>oc.sh card --done|--partial|--failed|--halted|--waiting|--handoff --covers M1<br/>triggers covered:M1 ring -> waiting Conductor / fork_return lane"]
     end
 
-    subgraph MAIL["Core Mail Engine · engine/msg/{vocab,store,worker}.py + oc_engine.py (M3)"]
+    subgraph MAIL["Core Mail Engine · engine/msg/{vocab,store,worker,away,flood}.py + oc_engine.py (M3)"]
         SEND["Mail.send (I-5 · Store.write('state'))<br/>public kinds: steer | ask | answer | ring | notice · kind='answer' -> messages.resolve_answer_target (recorded sessions.seat when seated, else sender)<br/>deliveries: steer | queue · existing wakes and F4/F6 gates<br/>emergency=True -> send_message -> emergency_key after attestation"]
         AWAY["ManagerAway.set_hold · begin_catch_up · retry_catch_up · insert_report<br/>explicit attested acts (explicit door for app: callers) -> state.messages sole INSERT<br/>kind away controls and descriptors; notice catch-up report"]
-        TBL[("engine.sqlite3 · state.messages (state v13)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
-        LOOP["scripts/oc_engine.py (M3 · oc-engine.service · Type=notify WatchdogSec=3600 [ap:GFLHZS] · Range 2B)<br/>run | pass | pass-one | settle-one | stop-pass | stopped | alert | status | capture | daily<br/>Step 2: session-closed: returns &amp; snapshot-prechecked program-blocked: notices via resolve_sender_notice_target + inspect_recipient<br/>checks read_halt_lock + F8 X21 while halted -> spawns per-claim unit"]
+        FLOOD_N["FloodGuard (scripts/engine/msg/flood.py · §3b)<br/>operations.flood_holds (v3, floors 1/1) · reconcile · O(1) delivery_hold<br/>is_flood_exempt + co-located waiting_exempt_rows · active_hold_summary · release"]
+        TBL[("engine.sqlite3 · state.messages (state v16)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
+        LOOP["scripts/oc_engine.py (M3 · oc-engine.service · Type=notify WatchdogSec=3600 [ap:GFLHZS] · Range 2B)<br/>run | pass | pass-one | settle-one | stop-pass | stopped | alert | status | capture | daily<br/>Step 2a: superseded &amp; purged session_deleted returns · Step 2b: fail-closed FloodGuard.reconcile<br/>Step 2c: program-blocked: notices (skipping flood-held targets) · Step 3: waiting_exempt_rows when held<br/>checks read_halt_lock + F8 X21 while halted -> spawns per-claim unit"]
         DUTIES["M3 Scheduled Units & Windows Duties (engine/windows_duties.py + config/windows_watch.toml)<br/>oc-seat-cutoff (pause, X19 1 h [ap:MGS0KW]) · oc-infra-watch (run, [[units]] registry)<br/>oc-access-heal (run, Tailscale fail-closed empty_serve_status_output) ·<br/>oc-workflowy-tab (run) · oc-windows-watch (run) · oc-standing-recover & oc-check-in (O1)"]
-        WORK["MailWorker (scripts/engine/msg/worker.py)<br/>claim: away_internal first · existing recipient/native gates · wake · delivery_hold · FIFO<br/>inspect_recipient + format_delivery_disposition remain the recipient owner<br/>pass_one · settle_one · shared _record_passed (§2)"]
+        WORK["MailWorker (scripts/engine/msg/worker.py)<br/>claim: away_internal first · existing recipient/native gates · wake · ManagerAway · FloodGuard.delivery_hold · FIFO<br/>inspect_recipient + format_delivery_disposition (incl. flood_held / flood_global_stop) remain the recipient owner<br/>pass_one · settle_one · shared _record_passed (§2)"]
     end
 
     subgraph CONS["Recipients & Kept Lanes"]
         COND["program:[ap:P] Conductor & Kept fork_return Lane<br/>receives covered:M1 / gone: rings & steers<br/>(G-U10-12 auto PAGE/COMMITMENT starts cut [ap:U2PV19])"]
         DESK["5-Minute Desk Intake (config/seat_roles.toml period_s=300)<br/>role:inbox -> role:desk (dispatcher -> fresh desk-run) -> role:primary<br/>(opc-desk.md)"]
-        ROOM["Room (I-4 · 132 public methods · Range 2A)<br/>Room.recipient_disposition · Room.ask_obligation (Priority 1-7) · _resolve_answer_chain<br/>Room.message · Room.messages · Room.active_answer_for · Room.answers_for · Room.rings · open_state_watch<br/>oc.sh room mail obligation M-<n> · mail asks --unanswered · _format_mail_row stored reply_to"]
+        ROOM["Room (I-4 · 134 public methods · Range 2A + Flood Guard)<br/>Room.recipient_disposition (+ flood_hold) · Room.flood_status · Room.ask_obligation (Priority 1-7) · _resolve_answer_chain<br/>Room.message · Room.messages · Room.active_answer_for · Room.answers_for · Room.rings · open_state_watch<br/>oc.sh room flood status|drop|release · mail obligation M-<n> · mail asks --unanswered · _format_mail_row stored reply_to"]
     end
 
     STEER --> SEND
@@ -46,6 +47,9 @@ flowchart TB
     DUTIES --> SEND
     SEND --> TBL --> LOOP
     AWAY --> TBL
+    FLOOD_N --> LOOP
+    FLOOD_N --> WORK
+    FLOOD_N --> ROOM
     LOOP -->|"claim or OpenCode settle unit"| WORK
     LOOP -->|"in-loop dead-claim outcome (§2)"| TBL
     WORK --> COND
@@ -126,6 +130,36 @@ Every `kind='away'` body is durable control or membership state, not delivered c
 `retry_catch_up` admits the existing primary or attested `away_control` actor, then checks mode, operation, descriptor, report absence and expected revision in one state transaction. It appends `away:<rev+1>` in `catching_up` without changing the release population. Once the report exists, Mail owns delivery and uncertainty resolution; `_record_passed` completes the latest retry revision. All four public `ManagerAway` acts accept explicit keyword-only `door` for attested `app:` callers (`None` for non-App callers and engine-internal `complete`) and pass it to `state.messages.insert_message`, leaving F4 X14 (`x14_record_door_and_provenance`) as the sole door validator and writer (`[ap:E76DXE]`).
 
 No presence, browser-local state, new delivery loop or raw-backlog fallback is introduced. Report production, packet verification, emergency producer choices and App/CLI controls remain product work; controls stay unexposed until H4SQYT's activation order is satisfied.
+
+## 3b. Keeper flood guard (`[ap:0PMKJE]` rev 2 · `operations.flood_holds` v3, floors 1/1)
+
+```mermaid
+flowchart TB
+    subgraph FLOOD["Keeper Flood Guard · scripts/engine/msg/flood.py + operations.flood_holds (v3, floors 1/1)"]
+        REC["Mail.step Step 2b: FloodGuard.reconcile(store, now)<br/>if global:* held -> O(1) return · else precheck: GROUP BY to HAVING COUNT(*) >= 50<br/>(healthy pass: 0 rows -> 0 Python checks, 0 writes · zero evaluate_wake)<br/>count: waiting & kind!='away' & id>eff_rel & !is_flood_exempt & (primary: !ManagerAway)<br/>fail-closed on error (errors -> withhold WATCHDOG, pick 0)"]
+        L2{"distinct flooded recipients >= 5?<br/>(checked BEFORE Level 1)"}
+        L1{"any unheld recipient >= 50<br/>eligible waiting rows?"}
+        TX2["Store.write(('operations','state')) revalidate + commit:<br/>flood_holds('global:*', state='held', episode+=1)<br/>+ ONE emergency:engine:flood-stop:<E> (_FLOOD_STOP_MINT) to role:primary<br/>0 Level 1 notices · 0 program-blocked notices"]
+        TX1["Store.write(('operations','state')) revalidate + commit:<br/>flood_holds(target, state='held', episode+=1)<br/>+ ONE flood-hold:<target>:<E> (_FLOOD_HOLD_MINT) to role:primary"]
+        FH[("operations.flood_holds (step 3, v3, floors 1/1)<br/>PK target ('global:*' | canonical to) · idx_flood_holds_state_target(state, target)<br/>state (held|clear) · episode · held_at · trigger_count · notice_message_id<br/>released_through · released_at · released_by (durable until release)")]
+        HOLD["FloodGuard.delivery_hold(tx, row) — O(1) sole hold reader<br/>1. global:* held -> none if is_flood_exempt(global_only=True) else flood_global_stop<br/>2. target held -> none if is_flood_exempt(global_only=False) else flood_recipient_held<br/>3. else -> none (zero messages scan, zero pre-latch fence)"]
+        EXEMPT["FloodGuard.waiting_exempt_rows(tx, to?, before_id?, global_only)<br/>co-located beside is_flood_exempt · existing B-tree indexes only<br/>post-filtered through is_flood_exempt (zero exemption SQL in store/worker)"]
+        ACTS["role:primary I-3 acts (oc.sh room flood status|drop|release · no --release on drop)<br/>drop -> state.messages.withdraw_waiting_bulk -> _mark_waiting_dropped (sole drop writer)<br/>release -> FloodGuard.release -> _clear_hold_row (sole clear & released_through writer)"]
+    end
+
+    MSG[("state.messages (v16, unchanged)<br/>idx_messages_{state,to_state_id,key,sender_id,carry_of}")] --> REC
+    REC --> L2
+    L2 -->|"yes"| TX2 --> FH
+    L2 -->|"no"| L1
+    L1 -->|"yes (1..4)"| TX1 --> FH
+    TX2 & TX1 --> MSG
+    FH --> HOLD
+    EXEMPT --> CLAIM["Mail.step Step 3 + check_claim_predicates (step 11 O(1) hold + step 12 exempt FIFO)"]
+    HOLD --> CLAIM
+    HOLD --> DUE["due_waiting_messages(exclude_flood_held=True)<br/>-> sessions.recovery_work · oc_session_recover · Neon stop guard"]
+    FH --> ROOM["Room.flood_status + Room.recipient_disposition / format_delivery_disposition<br/>(surfaces active holds incl. empty pile across steer/ask/room/desk/engage)"]
+    ACTS --> FH & MSG
+```
 
 ## 4. Removals, kept features, and remaining final check (`2a578068a`)
 

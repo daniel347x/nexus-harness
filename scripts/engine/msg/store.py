@@ -427,7 +427,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Single-job Mail loop with no engine/host calls: preserves I-9 dead-claim handling, unmarked reset, keyed uncertainty notices and halt-aware OpenCode settlement launches. Reply-backed Neon settlement, including error replies, uses the one msg.worker._record_passed transition and catch-up batch outcome. Step 2 returns superseded and purged session_deleted rows with one keyed sender notice, keeps stopped/running rows waiting to wake, and emits §5.1 program-blocked notices while preserving X11/X21 gates and launch-failure watchdog handling.,
+    #   comment=Single-job Mail loop with no engine/host calls: Step 1 I-9 dead-claim settlement (unmarked reset, keyed uncertainty notices, halt-aware OpenCode settlers, reply-backed Neon settlement via _record_passed); Step 2a final-fact superseded/session_deleted returns; Step 2b fail-closed FloodGuard.reconcile (picking 0 on error); Step 2c §5.1 program-blocked notices (skipped when global or target flood-held); Step 3 candidate selection via FloodGuard.waiting_exempt_rows when held (zero exemption SQL here) + X11/X21 gates and launch-failure watchdog handling.,
     # ]
     def step(
         self,
@@ -665,10 +665,8 @@ class Mail:
                         traceback.print_exc(file=sys.stderr)
                         errors.append(f"launch-settle:M-{mid}: {type(exc).__name__}: {exc}")
 
-        # Step 2: final-fact returns on waiting rows (superseded or purged direct target).
-        # and post-acceptance program-blocked notices (leaving program waiting rows strictly waiting).
+        # Step 2a: final-fact returns on waiting rows (superseded or purged direct target).
         return_candidates: list[int] = []
-        blocked_candidates: list[int] = []
         with self.store.read_snapshot() as snap:
             view = _ReadOnlyTxView(snap)
             for raw in snap.read(
@@ -684,19 +682,6 @@ class Mail:
                 if not _is_seat_address(row["to"]):
                     if session_deleted(view, row["to"]):
                         return_candidates.append(mid)
-                    continue
-                blocked = _evaluate_program_blocked_notice(
-                    view,
-                    row,
-                    now=ts,
-                    read_proc=read_proc,
-                    boot_id_path=boot_id_path,
-                )
-                if blocked is not None and not snap.read(
-                    "SELECT 1 FROM messages WHERE key = ?",
-                    (blocked["notice_key"],),
-                ):
-                    blocked_candidates.append(mid)
 
         for mid in return_candidates:
             def _return_one(cur_tx: Tx, *, _mid: int = mid) -> dict[str, Any] | None:
@@ -732,40 +717,88 @@ class Mail:
             if res is not None:
                 returned.append(res)
 
-        for mid in blocked_candidates:
-            def _notify_program_blocked(cur_tx: Tx, *, _mid: int = mid) -> dict[str, Any] | None:
-                fresh = cur_tx.execute(
-                    'SELECT id, "to", kind, sender, delivery, wake, carry_of, created_at, state '
-                    "FROM messages WHERE id = ?",
-                    (_mid,),
-                ).fetchone()
-                if fresh is None:
-                    return None
-                blocked = _evaluate_program_blocked_notice(
-                    cur_tx,
-                    dict(fresh),
-                    now=ts,
-                    read_proc=read_proc,
-                    boot_id_path=boot_id_path,
-                )
-                if blocked is None:
-                    return None
-                notice_row, created = state_messages.notice(
-                    cur_tx,
-                    key=blocked["notice_key"],
-                    sender="engine",
-                    to=blocked["target"],
-                    body=blocked["body"],
-                    now=ts,
-                )
-                if not created:
-                    return None
-                return {"id": int(notice_row["id"]), "key": blocked["notice_key"], "to": blocked["target"]}
+        # Step 2b: Keeper flood guard reconciliation (fail-closed on any non-StaleBuildError error).
+        from .flood import FloodGuard
 
-            _run_tx(f"program-blocked:M-{mid}", _notify_program_blocked)
+        flood_summary: dict[str, Any] = {
+            "global_held": False,
+            "held_targets": set(),
+            "latched_global": False,
+            "latched_targets": [],
+            "notices": [],
+        }
+        flood_failed = False
+        try:
+            flood_summary = FloodGuard.reconcile(self.store, now=ts)
+        except StaleBuildError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — fail closed: withhold WATCHDOG=1, skip Step 2c & Step 3
+            traceback.print_exc(file=sys.stderr)
+            errors.append(f"flood-reconcile: {type(exc).__name__}: {exc}")
+            flood_failed = True
+
+        # Step 2c: post-acceptance program-blocked notices (skipped when global or target flood-held).
+        if not flood_failed and not flood_summary["global_held"]:
+            held_targets = flood_summary["held_targets"]
+            blocked_candidates: list[int] = []
+            with self.store.read_snapshot() as snap:
+                view = _ReadOnlyTxView(snap)
+                for raw in snap.read(
+                    'SELECT id, "to", kind, sender, delivery, wake, carry_of, created_at, state '
+                    "FROM messages WHERE state = 'waiting' ORDER BY id ASC"
+                ):
+                    row = dict(raw)
+                    if not _is_seat_address(row["to"]) or row["to"] in held_targets:
+                        continue
+                    blocked = _evaluate_program_blocked_notice(
+                        view,
+                        row,
+                        now=ts,
+                        read_proc=read_proc,
+                        boot_id_path=boot_id_path,
+                    )
+                    if blocked is not None and not snap.read(
+                        "SELECT 1 FROM messages WHERE key = ?",
+                        (blocked["notice_key"],),
+                    ):
+                        blocked_candidates.append(int(row["id"]))
+
+            for mid in blocked_candidates:
+                def _notify_program_blocked(cur_tx: Tx, *, _mid: int = mid) -> dict[str, Any] | None:
+                    fresh = cur_tx.execute(
+                        'SELECT id, "to", kind, sender, delivery, wake, carry_of, created_at, state '
+                        "FROM messages WHERE id = ?",
+                        (_mid,),
+                    ).fetchone()
+                    if fresh is None or fresh["to"] in held_targets:
+                        return None
+                    blocked = _evaluate_program_blocked_notice(
+                        cur_tx,
+                        dict(fresh),
+                        now=ts,
+                        read_proc=read_proc,
+                        boot_id_path=boot_id_path,
+                    )
+                    if blocked is None:
+                        return None
+                    notice_row, created = state_messages.notice(
+                        cur_tx,
+                        key=blocked["notice_key"],
+                        sender="engine",
+                        to=blocked["target"],
+                        body=blocked["body"],
+                        now=ts,
+                    )
+                    if not created:
+                        return None
+                    return {"id": int(notice_row["id"]), "key": blocked["notice_key"], "to": blocked["target"]}
+
+                _run_tx(f"program-blocked:M-{mid}", _notify_program_blocked)
 
         # Step 3 & 4: Pick oldest due waiting per target session (zero engine calls) and launch transient units.
-        if lock_state == "unreadable":
+        if flood_failed:
+            pass
+        elif lock_state == "unreadable":
             msg = f"halt_lock_unreadable: {halt_lock_path} unreadable or malformed; failed closed picking 0 rows"
             print(msg, file=sys.stderr, flush=True)
             errors.append(msg)
@@ -786,9 +819,30 @@ class Mail:
                 try:
                     with self.store.read_snapshot() as snap:
                         view = _ReadOnlyTxView(snap)
-                        wrows = snap.read("SELECT * FROM messages WHERE state = 'waiting' ORDER BY id ASC")
-                        for raw in wrows:
-                            row = dict(raw)
+                        if flood_summary["global_held"]:
+                            wrows = FloodGuard.waiting_exempt_rows(view, global_only=True)
+                        elif flood_summary["held_targets"]:
+                            held_sorted = sorted(flood_summary["held_targets"])
+                            placeholders = ", ".join("?" for _ in held_sorted)
+                            unheld = [
+                                dict(r)
+                                for r in snap.read(
+                                    f'SELECT * FROM messages WHERE state = \'waiting\' AND "to" NOT IN ({placeholders}) '
+                                    "ORDER BY id ASC",
+                                    tuple(held_sorted),
+                                )
+                            ]
+                            exempt_by_id: dict[int, dict[str, Any]] = {}
+                            for held_tgt in held_sorted:
+                                for er in FloodGuard.waiting_exempt_rows(view, to=held_tgt, global_only=False):
+                                    exempt_by_id[int(er["id"])] = er
+                            wrows = sorted([*unheld, *exempt_by_id.values()], key=lambda r: int(r["id"]))
+                        else:
+                            wrows = [
+                                dict(r)
+                                for r in snap.read("SELECT * FROM messages WHERE state = 'waiting' ORDER BY id ASC")
+                            ]
+                        for row in wrows:
                             admitted, _why, sess, rang_on, gone_detail = check_claim_predicates(
                                 view,
                                 row,

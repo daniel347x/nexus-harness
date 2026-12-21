@@ -2130,6 +2130,7 @@ def stop(
                     now=ts,
                     kinds=("steer", "ask", "answer", "carry"),
                     exclude_warm=True,
+                    exclude_flood_held=True,
                 )
                 if owed or pending:
                     combined = [*owed, *pending]
@@ -2551,7 +2552,7 @@ def wait_for_no_passing(
 #   id=engine.state.sessions@recovery_work,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single recovery-work evaluator: checks owes_work first, then due_waiting_messages with exclude_away_held=True and limit=1, so routine held Mail and pending batch aliases do not drive due-Mail resume. Existing seat addressing, warm exclusion and idle-standing recovery semantics are unchanged; emergencies and reports remain due-work candidates.,
+#   comment=Single recovery-work evaluator: checks owes_work first, then due_waiting_messages with exclude_away_held=True, exclude_flood_held=True and limit=1, so routine held Mail, pending batch aliases, and flood-held rows do not drive due-Mail resume. Existing seat addressing, warm exclusion and idle-standing recovery semantics are unchanged; emergencies and exempt notices remain due-work candidates.,
 # ]
 def recovery_work(
     tx: Any,
@@ -2560,7 +2561,7 @@ def recovery_work(
     now: float | None = None,
     due_only: bool = False,
 ) -> dict[str, Any]:
-    """Read owed work first, then due work excluding the explicit away hold; never infer or clear away mode."""
+    """Read owed work first, then due work excluding explicit away and flood holds."""
     from . import messages
 
     row = tx.execute("SELECT id, seat, seat_number, holds_seat FROM sessions WHERE id = ?", (session_id,)).fetchone()
@@ -2576,7 +2577,7 @@ def recovery_work(
         addresses.append(seat_val)
     ts = time.time() if now is None else float(now)
     due = messages.due_waiting_messages(
-        tx, addresses, now=ts, exclude_warm=True, exclude_away_held=True, limit=1,
+        tx, addresses, now=ts, exclude_warm=True, exclude_away_held=True, exclude_flood_held=True, limit=1,
     )
     if due:
         return {"status": "due", "message_id": int(due[0]["id"])}

@@ -1375,6 +1375,18 @@ Under Destination 2 (Database Design [ap:CQBBJZ]), all managed state lives in on
   answer M-‹n› --file F` writes the answer to an ask; `oc.sh room session-meta set ‹S› --socket [ap:X]` declares a
   session's Workflowy socket once (`WHERE socket IS NULL`, by self or `role:primary`, delegated to
   `engine.state.sessions.declare_socket`); `oc.sh seat close ‹S›` and `oc.sh room close ‹S›` close sessions.
+- **Keeper flood guard (`oc.sh room flood`, `[ap:0PMKJE]` rev 2):** `FloodGuard` (`scripts/engine/msg/flood.py`) owns
+  `operations.flood_holds` (additive step 3, v3, floors `1/1`). At `>= 50` eligible un-released non-exempt
+  non-away-held waiting rows on one recipient, Level 1 holds delivery to that target and sends one
+  `flood-hold:<target>:<E>` notice to `role:primary`; at `>= 5` flooded recipients, Level 2 latches `global:*`,
+  halts all non-exempt deliveries, and sends one urgent `emergency:engine:flood-stop:<E>` notice to `role:primary`
+  (Dan's direct/carried `dan_app` messages and `role:primary`'s `seat_input` stay exempt). Holds remain durable
+  until explicit `role:primary` release and surface through `Room.recipient_disposition` / `format_delivery_disposition`
+  even on an empty pile. `oc.sh room flood status` reads active holds and pile breakdowns; `oc.sh room flood drop
+  <target> [--sender S] [--kind K] [--through M-<id>]` and `oc.sh room flood drop --global --through M-<id>
+  [--sender S] [--kind K]` transition matching junk rows to `returned/dropped` (no `--release` flag; exempt and
+  `dan_app` rows are skipped); `oc.sh room flood release <target> | --global [--deliver-waiting --through M-<id>]`
+  clears the hold (advancing `released_through` when releasing an inspected burst).
 - **State schema activation:** `oc.sh engine schema-apply state [--json]` opens the store under its exclusive
   maintenance hold, applies the kept state schema, reads back the durable version and both floors plus foreign-key
   enforcement, and closes. Exit 0 means `v<target>`: the durable version and both floors match the kept

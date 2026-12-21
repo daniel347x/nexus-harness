@@ -200,6 +200,22 @@ def parser():
     p_answer.add_argument("target")
     p_answer.add_argument("--file", required=True)
 
+    # Keeper flood guard verbs ([ap:0PMKJE] rev 2; no --release flag on drop)
+    p_flood = verbs.add_parser("flood", parents=[common])
+    flood_sub = p_flood.add_subparsers(dest="flood_verb", required=True, parser_class=_Parser)
+    flood_sub.add_parser("status", parents=[common])
+    fl_drop = flood_sub.add_parser("drop", parents=[common])
+    fl_drop.add_argument("target", nargs="?")
+    fl_drop.add_argument("--global", dest="all_targets", action="store_true")
+    fl_drop.add_argument("--sender")
+    fl_drop.add_argument("--kind")
+    fl_drop.add_argument("--through")
+    fl_rel = flood_sub.add_parser("release", parents=[common])
+    fl_rel.add_argument("target", nargs="?")
+    fl_rel.add_argument("--global", dest="all_targets", action="store_true")
+    fl_rel.add_argument("--deliver-waiting", action="store_true")
+    fl_rel.add_argument("--through")
+
     # Retained subsystem verbs: allocator
     p_alloc = verbs.add_parser("allocator", parents=[common])
     p_alloc.add_argument("target", nargs="?")
@@ -486,6 +502,8 @@ def _command_verb(args) -> bool:
     verb = getattr(args, "verb", None)
     if verb == "mail":
         return getattr(args, "sub", None) == "resolve"
+    if verb == "flood":
+        return getattr(args, "flood_verb", None) in ("drop", "release")
     if verb in (
         "program-meta", "session-meta", "close", "report-turn-failure",
         "pause", "unpause", "seal", "reopen", "send", "withdraw", "answer",
@@ -1287,6 +1305,83 @@ def _mail_withdraw(room: Room, a: dict, *, env=None) -> dict:
     with room.store.write("state") as tx:
         changed = state_messages.withdraw_waiting(tx, id=mid, env=env)
     return room._answer(data={"id": mid, "mail_id": f"M-{mid}", "withdrawn": changed})
+
+
+def _flood_cli(room: Room, a: dict, *, env=None) -> dict:
+    """Dispatch `oc.sh room flood status|drop|release` through Room, state.messages, and FloodGuard."""
+    from engine.msg.flood import FloodGuard, GLOBAL_TARGET
+    from engine.room import _SnapshotTx
+    from engine.state import messages as state_messages
+
+    sub = a.get("flood_verb")
+    if sub == "status":
+        return room.flood_status()
+    if sub == "drop":
+        through = _parse_mail_id(a["through"]) if a.get("through") is not None else None
+        with room.store.write("state") as tx:
+            res = state_messages.withdraw_waiting_bulk(
+                tx,
+                target=a.get("target"),
+                all_targets=bool(a.get("all_targets")),
+                sender=a.get("sender"),
+                kind=a.get("kind"),
+                through=through,
+                env=env,
+            )
+        with room.store.read_snapshot() as snap:
+            view = _SnapshotTx(snap)
+            summary = FloodGuard.active_hold_summary(view, res["target"])
+            if summary is not None:
+                hold_state = summary["state"]
+                episode = summary["episode"]
+                remaining_waiting = summary["remaining_waiting"]
+                release_command = summary["release_command"]
+            else:
+                hold_state = "clear"
+                episode = None
+                if res["scope"] == "global":
+                    remaining_waiting = int(
+                        snap.read(
+                            "SELECT COUNT(*) AS c FROM messages INDEXED BY idx_messages_state "
+                            "WHERE state = 'waiting' AND kind != 'away'"
+                        )[0]["c"]
+                    )
+                else:
+                    remaining_waiting = int(
+                        snap.read(
+                            'SELECT COUNT(*) AS c FROM messages INDEXED BY idx_messages_to_state_id '
+                            'WHERE "to" = ? AND state = \'waiting\' AND kind != \'away\'',
+                            (res["target"],),
+                        )[0]["c"]
+                    )
+                release_command = None
+        return room._answer(
+            data={
+                **res,
+                "hold_state": hold_state,
+                "episode": episode,
+                "remaining_waiting": remaining_waiting,
+                "release_command": release_command,
+            }
+        )
+    if sub == "release":
+        all_targets = bool(a.get("all_targets"))
+        raw_target = a.get("target")
+        if all_targets and raw_target is not None:
+            raise ValueError("cannot pass both target and --global")
+        if not all_targets and not raw_target:
+            raise ValueError("expected <target> or --global")
+        target = GLOBAL_TARGET if all_targets else raw_target
+        through = _parse_mail_id(a["through"]) if a.get("through") is not None else None
+        res = FloodGuard.release(
+            room.store,
+            target=target,
+            deliver_waiting=bool(a.get("deliver_waiting")),
+            through=through,
+            env=env,
+        )
+        return room._answer(data=res)
+    raise ValueError(f"unknown flood subcommand: {sub!r}")
 
 
 # @beacon[
@@ -2396,6 +2491,8 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
         return _mail_withdraw(room, a, env=env)
     if verb == "answer":
         return _mail_answer(room, a, env=env, wf_factory=wf_factory)
+    if verb == "flood":
+        return _flood_cli(room, a, env=env)
     if verb == "allocator":
         from engine.alloc import ConductorRetiredError, CoverageError
 
@@ -2876,6 +2973,44 @@ def present(answer: dict, verb: str) -> str:
             lines.append(_format_mail_row(data))
             if data.get("body"):
                 lines.append(str(data["body"]))
+    elif verb == "flood" and answer.get("ok") and data:
+        if "dropped_count" in data:
+            ep_txt = f" · episode {data['episode']}" if data.get("episode") is not None else ""
+            rel_txt = f" · next: {data['release_command']}" if data.get("release_command") else ""
+            lines.append(
+                f"flood drop {data['target']} · dropped={data['dropped_count']} "
+                f"· skipped_exempt={data.get('skipped_exempt', 0)} "
+                f"· hold_state={data.get('hold_state')}{ep_txt} "
+                f"· remaining_waiting={data.get('remaining_waiting')}{rel_txt} · as of {at}"
+            )
+        elif "released_by" in data and data.get("state") == "clear":
+            extra = ""
+            if data.get("cleared_recipients"):
+                extra += f" · cleared={len(data['cleared_recipients'])}"
+            if data.get("still_held_recipients"):
+                extra += f" · still_held={', '.join(data['still_held_recipients'])}"
+            lines.append(
+                f"flood release {data['target']} · state=clear · episode {data.get('episode')} "
+                f"· released_through=M-{data.get('released_through', 0)}{extra} · as of {at}"
+            )
+        else:
+            gh = data.get("global_hold")
+            gh_state = gh["state"] if isinstance(gh, dict) else "none"
+            gh_ep = f" (episode {gh['episode']})" if isinstance(gh, dict) else ""
+            held_recs = data.get("held_recipients") or []
+            lines.append(
+                f"flood status · global={gh_state}{gh_ep} · held_recipients={len(held_recs)} · as of {at}"
+            )
+            for rec in held_recs:
+                lines.append(
+                    f"  held {rec['target']} · episode {rec['episode']} · remaining_waiting={rec['remaining_waiting']} "
+                    f"· release: oc.sh room flood release {rec['target']}"
+                )
+            for tr in data.get("top_waiting_recipients") or []:
+                lines.append(
+                    f"  waiting {tr['target']} · count={tr['waiting_count']} "
+                    f"· M-{tr.get('min_message_id')}..M-{tr.get('max_message_id')}"
+                )
     elif verb == "allocator":
         if answer.get("error") or not answer.get("ok"):
             error = answer.get("error") or {}
@@ -3024,6 +3159,7 @@ def exit_code(answer: dict, verb=None) -> int:
         "conflict", "holder_changed", "seat_occupied", "already_exists",
         "number_required", "number_refused", "ladder_role_taken",
         "all_blockers_already_sealed", "lines_fixed",
+        "not_held", "pile_still_waiting", "flood_still_active",
     ):
         if verb in (
             *_T3_VERBS, "cards", "seal", "reopen", "prog", "boom", "boom-run",
@@ -3056,7 +3192,7 @@ def _format_cutover(answer: dict) -> str:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Room CLI keeps strict read-only queries, including Room.purge, and I-3 attested writes through their owners. Close delegates to oc_seat.stop_session; metadata, native-failure reporting, Mail resolution, seal and pause retain their typed error and ownership boundaries.,
+#   comment=Room CLI keeps strict read-only queries, including Room.purge and Room.flood_status (flood status), and I-3 attested writes through their owners (including role:primary flood drop reporting hold state/remaining count with no --release flag and flood release). Close delegates to oc_seat.stop_session; metadata, native-failure reporting, Mail resolution, seal and pause retain their typed error and ownership boundaries.,
 # ]
 def main(argv=None, *, env=None, wf_factory=None) -> int:
     """Dispatch once through Room or an existing writable Store, using current domain errors and typed JSON/text."""

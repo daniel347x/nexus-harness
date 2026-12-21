@@ -286,7 +286,7 @@ def read_program(room: Any, handle: str) -> dict[str, Any]:
 #   id=oc-engage@conductor_card,
 #   slice_labels=opc-engage,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Project the Conductor from Room.recipient_disposition and evaluate_context_guard: check deleted, stopped, absent, sealed, gone or unknown holders before live reads; context past comes from the evaluator's refuse state and closes context-full ask/offer choices, not from another threshold comparison.,
+#   comment=Project the Conductor from Room.recipient_disposition and evaluate_context_guard: check deleted, active flood_held/flood_global_stop (never printing 'stopped (wakes on mail)' when flood-held), stopped, absent, sealed, gone or unknown holders before live reads; context past comes from the evaluator's refuse state and closes context-full ask/offer choices, not from another threshold comparison.,
 # ]
 def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
     prog = look.get("program") or {}
@@ -326,6 +326,18 @@ def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
     shows = lead_state.get("shows") if lead_state else None
     if disposition == "target_deleted":
         status, is_live, why = "deleted", False, "Conductor session is deleted"
+    elif disposition in ("flood_held", "flood_global_stop"):
+        stopped_underlying = (
+            (disp is not None and disp.get("blocking_state") == "stopped")
+            or bool(lead_state and lead_state.get("live_state") == "stopped")
+        )
+        if disposition == "flood_global_stop":
+            status = "stopped (global flood stop)" if stopped_underlying else "global flood stop"
+            why = "Keeper global flood stop is active (release with oc.sh room flood release --global)"
+        else:
+            status = "stopped (flood-held)" if stopped_underlying else "flood-held"
+            why = "Keeper flood hold is active on Conductor (release with oc.sh room flood release)"
+        is_live = False
     elif disposition == "stopped" or (lead_state and lead_state.get("live_state") == "stopped"):
         status, is_live, why = "stopped (wakes on mail)", False, "the Conductor wakes on mail"
     elif disposition == "process_not_known":

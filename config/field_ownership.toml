@@ -1337,7 +1337,7 @@ plane = "managed"
 table = "messages"
 column = "key"
 owner_script = "state.messages._insert_message_impl (producer keys from Mail.send, ManagerAway, and carry/notice owners)"
-moment = "at the sole insert from the producer's idempotent key; away: and away-batch: are minted only by ManagerAway, catch-up: only by ManagerAway.insert_report, and emergency: by send_message or the engine uncertainty notice through state.messages.emergency_key"
+moment = "at the sole insert from the producer's idempotent key; away: and away-batch: are minted only by ManagerAway, catch-up: only by ManagerAway.insert_report, flood-hold: and emergency:engine:flood-stop: only by FloodGuard.reconcile, and emergency: by send_message or the engine uncertainty notice through state.messages.emergency_key"
 
 [[fields]]
 block = "engine.state.messages"

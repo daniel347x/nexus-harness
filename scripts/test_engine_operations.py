@@ -1268,6 +1268,7 @@ def test_all_twelve_operations_room_readers_use_index_never_table_scan_and_fail_
             broom.halt_recovery_session("inc-1", "ses-1"),
             broom.lifecycle_disposition("ses-1"),
             broom.lifecycle_dispositions(),
+            broom.flood_status(),
         ]
         for ans in absent_calls:
             assert ans["ok"] is False and ans["code"] == "unknown_coverage", ans
@@ -1318,6 +1319,11 @@ def test_all_twelve_operations_room_readers_use_index_never_table_scan_and_fail_
                 "('cc-ld-1', 1, 'settled', 'gone', 'mgr-1', 80.0), "
                 "('cc-ld-2', 1, 'kept', 'investigating', 'mgr-1', 81.0)"
             )
+            tx.execute(
+                "INSERT INTO flood_holds VALUES "
+                "('role:desk', 'held', 1, 82.0, 50, ?, 0, NULL, NULL)",
+                (mid,),
+            )
 
         room = Room.over(store)
         traced: list[str] = []
@@ -1357,6 +1363,8 @@ def test_all_twelve_operations_room_readers_use_index_never_table_scan_and_fail_
             assert room.lifecycle_dispositions(limit=1, cursor=ld_1["next_cursor"])["ok"] is True
             assert room.lifecycle_dispositions(disposition="kept")["ok"] is True
             assert room.lifecycle_dispositions(active_only=False)["ok"] is True
+            assert room.flood_status()["ok"] is True
+            assert room.recipient_disposition("role:primary", live=False)["ok"] is True
         finally:
             store.db.set_trace_callback(None)
 
@@ -1371,7 +1379,11 @@ def test_all_twelve_operations_room_readers_use_index_never_table_scan_and_fail_
         for sql in ops_selects:
             # Strip INDEXED BY hints to verify SQLite natively chooses SEARCH over PK/declared index.
             unhinted = sql
-            for idx_name in ("opencode_restart_requests_state_id", "opencode_restart_runs_state"):
+            for idx_name in (
+                "opencode_restart_requests_state_id",
+                "opencode_restart_runs_state",
+                "idx_flood_holds_state_target",
+            ):
                 unhinted = unhinted.replace(f" INDEXED BY {idx_name}", "")
             plans = [r[3] for r in store.read("EXPLAIN QUERY PLAN " + unhinted)]
             assert plans, f"no query plan for: {unhinted}"

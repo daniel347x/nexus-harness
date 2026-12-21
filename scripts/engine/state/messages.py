@@ -33,7 +33,13 @@ VALID_MESSAGE_KINDS: frozenset[str] = frozenset({
 VALID_DELIVERIES: frozenset[str] = frozenset({"steer", "queue"})
 _VALID_STOP_KINDS: frozenset[str] = frozenset({"done", "partial", "failed", "halted", "waiting", "handoff"})
 _SYSTEM_SENDERS: frozenset[str] = frozenset({"engine", "claude-host"})
-_AWAY_MINT, _CATCH_UP_MINT, _EMERGENCY_MINT = object(), object(), object()
+_AWAY_MINT, _CATCH_UP_MINT, _EMERGENCY_MINT, _FLOOD_HOLD_MINT, _FLOOD_STOP_MINT = (
+    object(),
+    object(),
+    object(),
+    object(),
+    object(),
+)
 
 
 def _app_kept() -> bool:
@@ -119,10 +125,14 @@ def _insert_message_impl(
         ("away:", _AWAY_MINT, ("away",)),
         ("away-batch:", _AWAY_MINT, ("away",)),
         ("catch-up:", _CATCH_UP_MINT, ("notice",)),
+        ("flood-hold:", _FLOOD_HOLD_MINT, ("notice",)),
+        ("emergency:engine:flood-stop:", _FLOOD_STOP_MINT, ("notice",)),
         ("emergency:", _EMERGENCY_MINT, ("steer", "ask", "notice")),
     ):
-        if key.startswith(prefix) and (_mint is not mint or kind not in kinds):
-            raise StateRefused("reserved_key_family", f"{prefix} is reserved to its message owner")
+        if key.startswith(prefix):
+            if _mint is not mint or kind not in kinds:
+                raise StateRefused("reserved_key_family", f"{prefix} is reserved to its message owner")
+            break
     if kind == "away" and _mint is not _AWAY_MINT:
         raise StateRefused("reserved_key_family", "kind away is reserved to ManagerAway")
     norm_ref: str | None = None
@@ -307,7 +317,7 @@ def _insert_message_impl(
 #   id=engine.state.messages@insert_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Sole SQL INSERT into messages: enforces the private mints for away:, away-batch:, catch-up: and emergency: and for kind away before key idempotency; preserves explicit delivery, ref, program existence, ring X12, X14 wake/provenance hooks and sealed-program return semantics.,
+#   comment=Sole SQL INSERT into messages: enforces the private mints for away:, away-batch:, catch-up:, flood-hold:, emergency:engine:flood-stop: and emergency: and for kind away before key idempotency; preserves explicit delivery, ref, program existence, ring X12, X14 wake/provenance hooks and sealed-program return semantics.,
 # ]
 def insert_message(
     tx: Any,
@@ -1316,7 +1326,7 @@ def _wake_is_due(
 #   id=engine.state.messages@due_waiting_messages,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=ONE due-waiting scanner for recovery and the unchanged Neon stop guard: always excludes kind away, optionally excludes ManagerAway delivery holds for recovery, preserves address/kind/warm filters and open-program and supersession checks, and delegates due-ness to the shared wake authority.,
+#   comment=ONE due-waiting scanner for recovery and the Neon stop guard: always excludes kind away, optionally excludes ManagerAway delivery holds and O(1) FloodGuard.delivery_hold rows, preserves address/kind/warm filters and open-program and supersession checks, and delegates due-ness to the shared wake authority.,
 # ]
 def due_waiting_messages(
     tx: Any,
@@ -1326,11 +1336,12 @@ def due_waiting_messages(
     kinds: Sequence[str] | None = None,
     exclude_warm: bool = True,
     exclude_away_held: bool = False,
+    exclude_flood_held: bool = False,
     limit: int | None = None,
     read_proc: Callable[..., str] | None = None,
     boot_id_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Return due non-internal rows; recovery may additionally exclude explicit away holds and pending aliases."""
+    """Return due non-internal rows; recovery/stop-guard may exclude explicit away and flood holds."""
     if limit is not None and limit <= 0:
         return []
     allowed_kinds: frozenset[str] | None = None
@@ -1352,7 +1363,7 @@ def due_waiting_messages(
     for addr in unique_addrs:
         if exclude_warm:
             rows = tx.execute(
-                """SELECT id, key, kind, "to", wake, carry_of FROM messages
+                """SELECT id, key, kind, sender, "to", wake, carry_of, author_kind FROM messages
                    WHERE "to" = ? AND state = 'waiting' AND kind != 'away'
                      AND (sender IS NULL OR sender != 'job:oc-base-warm')
                    ORDER BY id ASC""",
@@ -1360,7 +1371,7 @@ def due_waiting_messages(
             ).fetchall()
         else:
             rows = tx.execute(
-                """SELECT id, key, kind, "to", wake, carry_of FROM messages
+                """SELECT id, key, kind, sender, "to", wake, carry_of, author_kind FROM messages
                    WHERE "to" = ? AND state = 'waiting' AND kind != 'away'
                    ORDER BY id ASC""",
                 (addr,),
@@ -1393,6 +1404,10 @@ def due_waiting_messages(
         if exclude_away_held:
             from ..msg.away import ManagerAway
             if ManagerAway.delivery_hold(tx, row) != "none":
+                continue
+        if exclude_flood_held:
+            from ..msg.flood import FloodGuard
+            if FloodGuard.delivery_hold(tx, row) != "none":
                 continue
         if _wake_is_due(tx, row["wake"], ts, read_proc=read_proc, boot_id_path=boot_id_path):
             due.append(
@@ -1487,6 +1502,19 @@ def drop_body(
     return cur.rowcount == 1
 
 
+def _mark_waiting_dropped(tx: Any, ids: Sequence[int]) -> int:
+    """Sole writer of the `waiting -> returned/dropped` transition in `messages`."""
+    dropped = 0
+    for mid in ids:
+        cur = tx.execute(
+            "UPDATE messages SET state = 'returned', returned_why = 'dropped' "
+            "WHERE id = ? AND state = 'waiting'",
+            (int(mid),),
+        )
+        dropped += cur.rowcount
+    return dropped
+
+
 def withdraw_waiting(
     tx: Any,
     *,
@@ -1503,11 +1531,104 @@ def withdraw_waiting(
         raise StateRefused("not_found", f"message M-{id} not found")
     if caller_row["id"] != row["sender"] and not sessions.holds(tx, caller_row["id"], "role:primary"):
         raise StateRefused("no_authority", f"caller {caller_row['id']} may not withdraw M-{id}")
-    cur = tx.execute(
-        "UPDATE messages SET state = 'returned', returned_why = 'dropped' WHERE id = ? AND state = 'waiting'",
-        (id,),
-    )
-    return cur.rowcount == 1
+    return _mark_waiting_dropped(tx, (id,)) == 1
+
+
+# @beacon[
+#   id=engine.state.messages@withdraw_waiting_bulk,
+#   slice_labels=opc-mail,opc-data-map,
+#   kind=ast,
+#   comment=Attested role:primary bulk waiting -> returned/dropped writer sharing internal _mark_waiting_dropped with withdraw_waiting, excluding away, is_flood_exempt, and dan_app roots.,
+# ]
+def withdraw_waiting_bulk(
+    tx: Any,
+    *,
+    target: str | None = None,
+    all_targets: bool = False,
+    sender: str | None = None,
+    kind: str | None = None,
+    through: int | None = None,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attested `role:primary` bulk drop (`waiting -> returned/dropped`) via `_mark_waiting_dropped`."""
+    from ..msg import vocab
+    from ..msg.flood import FloodGuard, GLOBAL_TARGET
+    from . import sessions
+
+    caller_row = sessions.check_caller(tx, caller, env)
+    if not sessions.holds(tx, caller_row["id"], "role:primary"):
+        raise StateRefused("no_authority", f"only role:primary may bulk-drop waiting mail, got {caller_row['id']}")
+
+    if all_targets and target is not None:
+        raise StateRefused("invalid_argument", "cannot pass both target and --global")
+    if not all_targets and (not isinstance(target, str) or not target.strip()):
+        raise StateRefused("invalid_argument", "expected target or --global")
+    if all_targets:
+        if through is None or isinstance(through, bool) or not isinstance(through, int) or through < 1:
+            raise StateRefused("invalid_argument", "--global drop requires explicit --through M-<id> (>= 1)")
+        canonical_target = GLOBAL_TARGET
+    else:
+        try:
+            canonical_target = vocab.parse_recipient(target)  # type: ignore[arg-type]
+        except vocab.InvalidRecipient as err:
+            raise StateRefused("invalid_argument", str(err)) from None
+        if through is not None and (isinstance(through, bool) or not isinstance(through, int) or through < 1):
+            raise StateRefused("invalid_argument", f"through must be a positive int, got {through!r}")
+
+    if sender is not None and (not isinstance(sender, str) or not sender.strip()):
+        raise StateRefused("invalid_argument", f"sender must be a non-empty string, got {sender!r}")
+    if kind is not None and (not isinstance(kind, str) or kind not in VALID_MESSAGE_KINDS):
+        raise StateRefused("invalid_argument", f"invalid message kind: {kind!r}")
+
+    if all_targets:
+        rows = tx.execute(
+            "SELECT * FROM messages INDEXED BY idx_messages_state "
+            "WHERE state = 'waiting' AND kind != 'away' AND id <= ? ORDER BY id ASC",
+            (through,),
+        ).fetchall()
+    elif through is not None:
+        rows = tx.execute(
+            'SELECT * FROM messages INDEXED BY idx_messages_to_state_id '
+            'WHERE "to" = ? AND state = \'waiting\' AND id <= ? AND kind != \'away\' ORDER BY id ASC',
+            (canonical_target, through),
+        ).fetchall()
+    else:
+        rows = tx.execute(
+            'SELECT * FROM messages INDEXED BY idx_messages_to_state_id '
+            'WHERE "to" = ? AND state = \'waiting\' AND kind != \'away\' ORDER BY id ASC',
+            (canonical_target,),
+        ).fetchall()
+
+    to_drop: list[int] = []
+    skipped_exempt = 0
+    for row in rows:
+        if sender is not None and row["sender"] != sender:
+            continue
+        if kind is not None and row["kind"] != kind:
+            continue
+        if row["kind"] == "away":
+            skipped_exempt += 1
+            continue
+        if FloodGuard.is_flood_exempt(tx, row, global_only=False):
+            skipped_exempt += 1
+            continue
+        root = root_of(tx, row)
+        if root["author_kind"] == "dan_app":
+            skipped_exempt += 1
+            continue
+        to_drop.append(int(row["id"]))
+
+    dropped_count = _mark_waiting_dropped(tx, to_drop)
+    return {
+        "scope": "global" if all_targets else "recipient",
+        "target": canonical_target,
+        "dropped_count": dropped_count,
+        "skipped_exempt": skipped_exempt,
+        "through": through,
+        "sender": sender,
+        "kind": kind,
+    }
 
 
 # @beacon[

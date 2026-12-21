@@ -279,7 +279,9 @@ def _open_real_engage_store(tmp_path: Path, name: str = "engine.sqlite3"):
     store = Store.open(tmp_path / name, create=True)
     state_schema.ensure(store)
     from engine.purge import schema as purge_schema
+    from engine.operations import schema as operations_schema
     purge_schema.ensure(store)
+    operations_schema.ensure(store)
     CardsStore(store)
     prog_reports.ensure(store)
     Boom.ensure(store)

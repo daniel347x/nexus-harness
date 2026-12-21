@@ -435,7 +435,7 @@ def inspect_recipient(
 #   id=msg@format_delivery_disposition,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=Single disposition formatter for CLI Mail callers: preserve uncertainty, queue, in-flight, sealed and advisory wording; stopped sessions wake on mail, deleted targets cannot resume and stood-down seat mail remains held.,
+#   comment=Single disposition formatter for CLI Mail callers: preserve uncertainty, queue, in-flight, sealed, active flood_held/flood_global_stop (including empty piles with episode, remaining count, underlying state, and release command) and advisory wording; stopped unheld sessions wake on mail, deleted targets cannot resume and stood-down seat mail remains held.,
 # ]
 def format_delivery_disposition(
     disp: Mapping[str, Any],
@@ -508,6 +508,31 @@ def format_delivery_disposition(
             adv,
             f"⚠️ {adv}: {label} to {target}{holder_clause} is deliverable, but holder's last turn failed; inspect holder",
             action="inspect",
+        )
+
+    if disposition in ("flood_global_stop", "flood_held"):
+        fh = disp.get("flood_hold") if isinstance(disp.get("flood_hold"), Mapping) else {}
+        ep = fh.get("episode")
+        ep_txt = f"episode {ep}" if ep is not None else "active"
+        rem = fh.get("remaining_waiting")
+        rem_txt = f"{rem} waiting" if isinstance(rem, int) else "waiting pile held"
+        release_cmd = fh.get("release_command") or (
+            "oc.sh room flood release --global"
+            if disposition == "flood_global_stop"
+            else f"oc.sh room flood release {target}"
+        )
+        underlying = f"; underlying state: {blocking_state}" if blocking_state else ""
+        if disposition == "flood_global_stop":
+            return _pack(
+                "flood_global_stop",
+                f"⚠️ flood_global_stop: {label} stored (waiting), NOT delivered — Keeper global flood stop active "
+                f"({ep_txt}, {rem_txt} on {target}{holder_clause}{underlying}); inspect with `oc.sh room flood status` "
+                f"and release with `{release_cmd}`",
+            )
+        return _pack(
+            "flood_held",
+            f"⚠️ flood_held: {label} stored (waiting), NOT delivered — Keeper flood hold active on {target}{holder_clause} "
+            f"({ep_txt}, {rem_txt}{underlying}); inspect with `oc.sh room flood status` and release with `{release_cmd}`",
         )
 
     prog_ap = disp.get("program") or (target[len("program:") :] if target.startswith("program:") else target)
@@ -643,7 +668,7 @@ evaluate_wake = state_messages.evaluate_wake
 #   id=msg@check_claim_predicates,
 #   slice_labels=opc-mail,opc-away,
 #   kind=ast,
-#   comment=Every claim predicate in its existing order: away_internal first, supersession, recipient close/idle/first-input/native gates, X21 and one passing row, X11, evaluate_wake, then ManagerAway.delivery_hold and FIFO per literal address. Internal rows never block FIFO; bypass candidates skip held rows.,
+#   comment=Every claim predicate in its existing order: away_internal first, supersession, recipient close/idle/first-input/native gates, X21 and one passing row, X11, evaluate_wake, ManagerAway.delivery_hold, step 11 O(1) FloodGuard.delivery_hold, and step 12 FIFO per literal address delegating held-target bypass to FloodGuard.waiting_exempt_rows (zero exemption SQL here).,
 # ]
 def check_claim_predicates(
     tx: Any,
@@ -656,13 +681,14 @@ def check_claim_predicates(
     boot_id_path: Path = state_process.BOOT_ID_PATH,
     catalog: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str | None, dict[str, Any] | None, str | None, str | None]:
-    """Evaluate existing claim gates plus the internal-row exclusion, away hold and bypass-aware FIFO.
+    """Evaluate existing claim gates plus the internal-row exclusion, away hold, flood hold and bypass-aware FIFO.
 
     Returns ``(admitted, reason_code, target_session, rang_on, gone_detail)``.
     Raises ``StateRefused('required_piece_missing:F8', ...)`` when ``active_halt_incident`` is
     set and F8's X21 filler is absent.
     """
     from .away import ManagerAway
+    from .flood import FloodGuard
 
     if row["kind"] == "away":
         return False, "away_internal", None, None, None
@@ -743,15 +769,38 @@ def check_claim_predicates(
     hold = ManagerAway.delivery_hold(tx, row)
     if hold != "none":
         return False, "manager_away" if hold == "away_held" else hold, None, None, None
+
+    # Step 11: O(1) Keeper flood guard hold (operations.flood_holds + is_flood_exempt).
+    flood_hold = FloodGuard.delivery_hold(tx, row)
+    if flood_hold != "none":
+        return False, flood_hold, None, None, None
+
     bypass = root["key"].startswith(("emergency:", "catch-up:"))
 
-    # FIFO per address and delivery class on Neon: a held queue must not strand a steer.
+    # Step 12: FIFO per address and delivery class on Neon: a held queue must not strand a steer.
     # The holder's own seat_input still leads all other messages.
+    # Under an active flood hold, exempt rows check only earlier exempt rows via FloodGuard.waiting_exempt_rows.
     if sess["seat_input"] is None or int(row["id"]) != int(sess["seat_input"]):
-        earlier_rows = tx.execute(
-            'SELECT * FROM messages WHERE "to" = ? AND state = \'waiting\' AND id < ? ORDER BY id ASC',
-            (row["to"], int(row["id"])),
-        ).fetchall()
+        hold_scope = FloodGuard.hold_scope(tx, str(row["to"]))
+        if hold_scope is not None:
+            global_is_held = hold_scope == "global"
+            if FloodGuard.is_flood_exempt(tx, row, global_only=global_is_held):
+                earlier_rows = FloodGuard.waiting_exempt_rows(
+                    tx,
+                    to=str(row["to"]),
+                    before_id=int(row["id"]),
+                    global_only=global_is_held,
+                )
+            else:
+                earlier_rows = tx.execute(
+                    'SELECT * FROM messages WHERE "to" = ? AND state = \'waiting\' AND id < ? ORDER BY id ASC',
+                    (row["to"], int(row["id"])),
+                ).fetchall()
+        else:
+            earlier_rows = tx.execute(
+                'SELECT * FROM messages WHERE "to" = ? AND state = \'waiting\' AND id < ? ORDER BY id ASC',
+                (row["to"], int(row["id"])),
+            ).fetchall()
         for erow in earlier_rows:
             if erow["kind"] == "away":
                 continue
