@@ -48,7 +48,7 @@ RUNNING_PREDICATE: str = "live_state = 'running'"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=State DDL retains carrier steps 1-13. Lifecycle steps 14-16 add live_state, monotonic last_activity_at and stop_act_generation, widen messages returned_why and rang_on through the existing RebuildTable owner, backfill stored facts, clear six retired columns and replace the partial indexes. One Store.schema call commits every pending step and floors 16/16 atomically.,
+#   comment=State DDL preserves steps 1-16 and appends the nullable explicit_closed integer fact with its inline NULL-or-1 CHECK in additive step 17. No sessions rebuild or index change occurs. One Store.schema transaction commits pending steps and floors 17/17; the carrier alone exposes no close writer or reader.,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...] | RebuildTable, ...] = (
     (
@@ -418,14 +418,23 @@ STATE_SCHEMA += (
 )
 
 
+STATE_SCHEMA += (
+    (
+        "ALTER TABLE sessions ADD COLUMN explicit_closed INTEGER "
+        "CHECK (explicit_closed IS NULL OR "
+        "(typeof(explicit_closed) = 'integer' AND explicit_closed = 1))",
+    ),
+)
+
+
 # @beacon[
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Apply the carrier and lifecycle steps in one Store.schema transaction with both floors equal to the final step count, 16. The messages rebuild keeps the carrier's away kind, columns, indexes, ids and inbound foreign keys; lifecycle backfill and retired-column clearing are atomic with it.,
+#   comment=Apply the preserved lifecycle history and additive explicit_closed carrier in one Store.schema transaction with floors 17/17. Version 16 close writers omit the independent fact and its pill reader includes closed subs; the maintenance-only carrier is not a mixed-version feature release.,
 # ]
 def ensure(store: Store) -> int:
-    """Install the lifecycle schema and floors 16/16 in one Store-owned transaction."""
+    """Install state 17 and floors 17/17 atomically; existing rows gain only a NULL close fact."""
     return store.schema(
         SCHEMA_NAME,
         STATE_SCHEMA,

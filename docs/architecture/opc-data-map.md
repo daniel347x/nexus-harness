@@ -18,8 +18,8 @@ flowchart TB
         FILL["Registered fillers in config/field_ownership.toml<br/>F1 login · F2 purge X12 only · F3 allocation · F4 App<br/>F5 supervision: act-stop X22 and seal X7; no X6 routing close<br/>F6 Desk · F8 operations"]
     end
 
-    subgraph CORE["Core state module · version 16 · four tables"]
-        T_ST[("programs · sessions · messages · cutover<br/>sessions: live_state, last_activity_at, stop_act_generation; six retired columns remain NULL<br/>running partial indexes; stopped activity and undrained indexes; program live-state index<br/>messages keep 36 columns, away, all ids and 12 indexes; floors 16/16")]
+    subgraph CORE["Core state module · version 17 · four tables"]
+        T_ST[("programs · sessions · messages · cutover<br/>sessions: live_state, last_activity_at, stop_act_generation; appended explicit_closed (NULL or integer 1)<br/>six retired columns remain NULL; all 17 explicit sessions indexes unchanged<br/>messages keep 36 columns, away, all ids and 12 indexes; floors 17/17")]
     end
 
     subgraph FEAT["Feature Modules in engine.sqlite3 (19 kept feature write modules / 22 kept schemas)"]
@@ -55,7 +55,25 @@ flowchart TB
     T_EDGE --> ROOM
 ```
 
-Lifecycle migration uses the carrier's existing rebuild owner, in one `Store.schema` transaction.
+Lifecycle steps 14–16 use the carrier's existing rebuild owner. Part C
+([ap:9GJKVO], locked [ap:31O55P]) appends ordinary state step 17: one
+`ALTER TABLE sessions ADD COLUMN explicit_closed INTEGER` with an inline
+NULL-or-integer-1 CHECK, no default, backfill, index or sessions rebuild.
+The original 59 columns and six-value covering CHECK remain unchanged.
+`state.schema.ensure` commits version and floors 17/17 together. Writer floor
+17 excludes old close adapters that omit the fact; reader floor 17 excludes
+the old pills population that includes every sub-session.
+
+The schema-only carrier is maintenance preparation, not a runtime feature
+release. The Conductor publishes it first. The Manager quiets actual store
+users, takes and verifies snapshot S, then runs `oc.sh engine schema-apply state
+--json` through the real launcher under the exclusive Store hold. Required
+readback is `outcome='v17'`, row `[17, 17, 17]`, foreign keys enabled.
+Only then may the Conductor publish the feature landing and the Manager load
+and verify affected residents, restart timers and admit ordinary work.
+Before that boundary the existing snapshot recovery rules apply; afterwards
+fix forward on v17. Branch tests are not live activation evidence.
+
 The separate `Room.manager_pills` read adds no schema or lifecycle fact: its SQL union selects
 running Manager roles, five recent non-purged stopped primary Managers and all non-purged
 sub-sessions before projection. Existing exact seat readers and the parent index supply its
@@ -100,7 +118,7 @@ SQLite cannot change a `CHECK` in place, and foreign keys must be switched outsi
 | Write module (`MODULES`) | Kept schema key(s) & version | Owned tables (`_EXACT_MODULE_TABLES` or `<module>_*`) |
 |---|---|---|
 | `engine` | `engine` (11) | `engine_schema` (step 10 dropped `engine_once`, `engine_heartbeat`, `engine_events`, `engine_restore_receipts`) |
-| `state` | `state` (16) | `programs`, `sessions`, `messages`, `cutover`; lifecycle steps 14–16 add three facts, clear six retired columns, widen message checks through the carrier rebuild owner, and set floors 16/16. Purge scheduling belongs to History retention, never a stop hook. |
+| `state` | `state` (17) | `programs`, `sessions`, `messages`, `cutover`; lifecycle steps 14–16 remain unchanged; additive step 17 appends `explicit_closed` (NULL or integer 1) with floors 17/17. Purge scheduling belongs to History retention, never a stop hook. |
 | `operations` | `operations` (3) | `opencode_restart_runs`, `opencode_restart_requests`, `standing_stand_downs`, `program_waits`, `delete_guard_mode`, `backup_deadlines`, `archive_targets`, `program_archives`, `halt_recovery_sessions`, `lifecycle_dispositions` (rev 7 additive step 2, floors 1/1), `flood_holds` (+ `idx_flood_holds_state_target`, flood guard rev 2 additive step 3, floors 1/1) |
 | `desk` | `desk` (4) | `desk_runs`, `desk_run_items`, `desk_rulings`, `desk_ruling_{bodies,notes,evidence,fates}`, `desk_modes`, `desk_relays`, `desk_counters`, `desk_seq_log` |
 | `alloc` | `alloc` (4) | `alloc_program_policy`, `alloc_queue`, `alloc_holds`, `alloc_hold_blockers`, `alloc_spikes`, `alloc_spike_{programs,families}`, `alloc_ladders`, `alloc_ladder_rungs`, `alloc_directives`, `alloc_directive_seats` |

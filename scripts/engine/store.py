@@ -130,12 +130,12 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One literal schema code-version table, including state 16 for the carrier followed by atomic lifecycle SQL/rebuild/SQL steps and operations 3 (additive step 3 flood_holds, floors 1/1); keeps existing kept/retired membership and rejects unlisted schemas or exceeded writer/reader floors at Store.open, transactions and Room reads, without lazy imports or guessed versions.,
+#   comment=One literal schema code-version table, including state 17 for the additive explicit_closed carrier with floors 17/17 and operations 3 (flood_holds, floors 1/1). Preserve kept/retired membership and reject unlisted schemas or exceeded writer/reader floors at Store.open, transactions and Room reads without lazy imports or guessed versions.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     # Kept schemas (23 literal entries; unbuilt feature schemas land with their owning units)
     "engine": (11, "kept"),
-    "state": (16, "kept"),
+    "state": (17, "kept"),
     "seats.forks": (1, "kept"),
     "desk": (4, "kept"),
     "alloc": (4, "kept"),
