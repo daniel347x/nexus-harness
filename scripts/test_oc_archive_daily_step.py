@@ -368,6 +368,209 @@ def test_receipt_names_each_held_root_with_its_open_session_and_judges_nothing(t
         store.close()
 
 
+def _daily_program_seat_case(
+    tmp_path: Path,
+    sessions: list[dict[str, Any]],
+    *,
+    roots: tuple[str, ...] = ("u-frozen-a",),
+    socket_chains: dict[str, list[str]] | None = None,
+    cut_fn=None,
+) -> tuple[dict[str, Any], list[list[str]], FakeWF, list[dict[str, Any]]]:
+    """Exercise the daily consumer with real Room facts and the pre-deployment status shape."""
+    program = "[ap:P]"
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, program, title="Running program")
+        for sess in sessions:
+            _seed_open_session(
+                store, sess["id"], engine="opencode", program=program, socket=sess.get("socket"),
+            )
+            with store.write("state") as tx:
+                tx.execute(
+                    'UPDATE sessions SET seat = ?, holds_seat = ?, role = ?, row = ? WHERE id = ?',
+                    (sess.get("seat"), int(sess.get("holds_seat", False)),
+                     sess.get("role", "worker"), sess.get("row"), sess["id"]),
+                )
+        with store.write("operations") as tx:
+            tx.execute(
+                "INSERT INTO archive_targets (program, dock, set_by, set_at) VALUES (?, ?, ?, ?)",
+                (program, "u-archive", "job:oc-archive-daily", 100.0),
+            )
+        room = Room.over(store)
+        open_items = room.open_sessions(program=program, live=False)["items"]
+        chains = {rid: ["u-root", "u-program", rid] for rid in roots}
+        chains.update(socket_chains or {})
+
+        def freeze_status(params):
+            handle = params["handle"]
+            return {
+                "success": True,
+                "register": {"readable": True},
+                # Live NEXUS before lane A includes a standalone frozen root itself.
+                "enclosing_frozen_roots": [handle] if handle in roots else [],
+                "pins": [],
+                "registered_without_mark": [],
+                "frozen_roots": [{"root": rid} for rid in roots if handle in (program, rid)],
+            }
+
+        wf = FakeWF({
+            ("system", "cache.refresh"): {"success": True, "deduplicated": False},
+            ("node", "freeze.status"): freeze_status,
+            ("node", "freeze.verify"): lambda p: {
+                "success": True,
+                "results": [{"root": rid, "answer": "equal"} for rid in p["handles"]],
+            },
+            ("node", "ancestors"): lambda p: {
+                "success": True, "rows": [{"id": uid} for uid in chains[p["node_handle"]]],
+            },
+            ("node", "scry"): {
+                "success": True,
+                "root": {"id": "u-archive", "name": "Earlier record", "note": "", "parent_id": "u-root"},
+            },
+        })
+        cut_calls: list[list[str]] = []
+
+        async def recording_cut(wf_, prog, pages, **kwargs):
+            assert prog == program
+            assert kwargs["target"] == "u-archive"
+            cut_calls.append(list(pages))
+            # This proves admission to the cut, not freeze validation or any live move.
+            return {"dock": "u-archive", "moved": []}
+
+        report = run(D.run_daily(
+            wf, apply=True, room=room, store=store, mail=FakeMail(),
+            ledger=tmp_path / "cuts.jsonl", daily_dir=tmp_path / "daily",
+            now_fn=lambda: 1_800_000_100.0, cut_fn=cut_fn or recording_cut,
+            attested_actor="job:oc-archive-daily",
+        ))
+        return report, cut_calls, wf, open_items
+    finally:
+        store.close()
+
+
+def _program_seat_holder(**changes) -> dict[str, Any]:
+    return {
+        "id": "ses_a_conductor", "seat": "program:[ap:P]", "holds_seat": True,
+        "socket": None, "role": "conductor", "row": "CONDUCTOR", **changes,
+    }
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{}, {"socket": ""}, {"socket": " \t"}, {"role": "worker", "row": "WORKER"}],
+)
+def test_daily_program_seat_holder_without_socket_does_not_hold_p4(tmp_path: Path, changes) -> None:
+    report, calls, wf, items = _daily_program_seat_case(tmp_path, [_program_seat_holder(**changes)])
+    assert items[0]["seat"] == "program:[ap:P]" and items[0]["holds_seat"] is True
+    assert items[0]["role"] == changes.get("role", "conductor")
+    assert items[0]["row"] == changes.get("row", "CONDUCTOR")
+    row = report["cuts"][0]
+    assert row["eligible_roots"] == ["u-frozen-a"]
+    assert row["held_roots"] == []
+    assert calls == [["u-frozen-a"]]
+    assert not any(verb == "move" for _, verb, _ in wf.calls)
+
+
+@pytest.mark.parametrize("socket_above_root", [False, True])
+def test_daily_writer_overlap_still_holds_after_program_seat_exemption_p5(
+    tmp_path: Path, socket_above_root: bool,
+) -> None:
+    socket = "u-program" if socket_above_root else "u-writer-socket"
+    chain = ["u-root", "u-program"] if socket_above_root else [
+        "u-root", "u-program", "u-frozen-a", socket,
+    ]
+    report, calls, _, _ = _daily_program_seat_case(
+        tmp_path,
+        [_program_seat_holder(), {"id": "ses_z_writer", "socket": socket}],
+        socket_chains={socket: chain},
+    )
+    row = report["cuts"][0]
+    assert row["eligible_roots"] == [] and calls == []
+    assert row["held_roots"] == [{
+        "root": "u-frozen-a", "reason": "open_session",
+        "session_id": "ses_z_writer", "socket": socket, "process": "not known",
+    }]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"holds_seat": False}, {"seat": None}, {"seat": "program:[ap:OTHER]"}],
+)
+def test_daily_other_socketless_session_holds_every_outer_root_p6(tmp_path: Path, changes) -> None:
+    report, calls, _, _ = _daily_program_seat_case(
+        tmp_path, [_program_seat_holder(**changes)], roots=("u-frozen-a", "u-frozen-b"),
+    )
+    row = report["cuts"][0]
+    assert row["eligible_roots"] == [] and calls == []
+    assert [item["root"] for item in row["held_roots"]] == ["u-frozen-a", "u-frozen-b"]
+    assert all(
+        item["reason"] == "open_session"
+        and item["detail"] == "open session has no recorded socket"
+        for item in row["held_roots"]
+    )
+
+
+def test_daily_nonoverlapping_unknown_process_writer_does_not_hold_p7(tmp_path: Path) -> None:
+    report, calls, _, items = _daily_program_seat_case(
+        tmp_path,
+        [_program_seat_holder(), {"id": "ses_z_writer", "socket": "u-other-socket"}],
+        socket_chains={"u-other-socket": ["u-root", "u-program", "u-other-socket"]},
+    )
+    assert next(item for item in items if item["id"] == "ses_z_writer")["process"] == "not known"
+    row = report["cuts"][0]
+    assert row["eligible_roots"] == ["u-frozen-a"] and row["held_roots"] == []
+    assert calls == [["u-frozen-a"]]
+
+
+def test_daily_program_seat_holder_recorded_socket_with_unreadable_ancestry_still_holds(tmp_path: Path) -> None:
+    report, calls, _, _ = _daily_program_seat_case(
+        tmp_path, [_program_seat_holder(socket="u-unreadable")],
+    )
+    row = report["cuts"][0]
+    assert calls == [] and row["eligible_roots"] == []
+    held = row["held_roots"][0]
+    assert held["reason"] == "open_session"
+    assert held["session_id"] == "ses_a_conductor" and held["socket"] == "u-unreadable"
+    assert "u-unreadable" in held["detail"]
+
+
+def test_daily_refusal_receipt_distinguishes_refused_and_validated_unmoved_roots(tmp_path: Path) -> None:
+    message = "handle u-frozen-a lies inside an enclosing frozen root"
+
+    async def refusing_cut(wf, program, pages, **kwargs):
+        assert pages == ["u-frozen-a", "u-frozen-b"]
+        error = C.CutRefused("enclosed_by_frozen_root", message)
+        # The stub tests only the consumer; production collection is proved separately.
+        error.refusals = [{"uuid": "u-frozen-a", "code": error.code, "message": message}]
+        raise error
+
+    report, _, wf, _ = _daily_program_seat_case(
+        tmp_path, [], roots=("u-frozen-a", "u-frozen-b"), cut_fn=refusing_cut,
+    )
+    row = report["cuts"][0]
+    assert row["moved_roots"] == [] and row["outcome"] == "held"
+    first, second = row["held_roots"]
+    assert first == {"root": "u-frozen-a", "reason": "enclosed_by_frozen_root", "detail": message}
+    assert second["root"] == "u-frozen-b" and second["reason"] == "cut_stopped"
+    assert "enclosed_by_frozen_root" in second["detail"]
+    assert message not in second["detail"] and "u-frozen-a" not in second["detail"]
+    assert message in report["receipt_body"] and second["detail"] in report["receipt_body"]
+    assert not any(verb == "move" for _, verb, _ in wf.calls)
+
+
+def test_daily_batch_refusal_without_per_handle_judgments_is_cut_stopped(tmp_path: Path) -> None:
+    async def refusing_cut(wf, program, pages, **kwargs):
+        raise C.CutRefused("overlapping_cut_handles", "cut handles overlap")
+
+    report, _, _, _ = _daily_program_seat_case(
+        tmp_path, [], roots=("u-frozen-a", "u-frozen-b"), cut_fn=refusing_cut,
+    )
+    assert report["cuts"][0]["held_roots"] == [
+        {"root": rid, "reason": "cut_stopped", "detail": "overlapping_cut_handles: cut handles overlap"}
+        for rid in ("u-frozen-a", "u-frozen-b")
+    ]
+
+
 def test_status_prints_systemd_facts_only() -> None:
     sample = (
         "Id=oc-archive-daily.timer\n"
