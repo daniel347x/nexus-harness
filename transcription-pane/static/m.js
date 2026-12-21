@@ -738,30 +738,32 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneQuotaShade,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Display-only weekly quota shading for the actual generation login or typed openai provider (row.model.providerID or row.providerID), matching the account-wide weekly window by typed kind/scope. Native annual evidence expires on its own clock and must match the viewed label and revision. No per-chip read or change to measured context.,
+  //   comment=Display-only weekly quota shading reads the generation Claude registry id or active ChatGPT registry id from the default usage reply. Weekly identity uses saved typed columns or the live window description; percent_used stays visible after reset. No account-controller cache or per-chip read.,
   // ]
   function quotaShade(row) {
     const provider=row?.model && typeof row.model === 'object' ? row.model.providerID : row?.providerID;
     const engine=engineOf(row);
-    const family=engine === 'opencode' ? (provider === 'openai' ? 'chatgpt' : null) : engine === 'claude' || engine === 'antigravity' ? 'claude' : null;
+    const family=engine === 'opencode' ? (provider === 'openai' ? 'chatgpt' : null) : engine === 'claude' ? 'claude' : null;
     if (!family) return null;
     const label=row?.account?.label;
-    const accounts=family === 'claude' ? window.OCAccounts?.get($('account'))?.state : null;
-    const cached=family === 'claude' && label ? accounts?.quotas.get(label) : null;
-    const data=family === 'claude' ? (cached?.claude?.account?.label === label && label ? cached :
-      label && state.usage?.claude?.account?.label === label ? state.usage : null) : state.usage;
-    const reading=family ? data?.[family] : null;
-    if (!reading || (!reading.ok && !reading.stale)) return null;
-    const now=Date.now()/1000;
-    const windows=Array.isArray(reading.windows) ? reading.windows : [];
+    const id=family === 'claude' ? (label ? 'claude:'+label : null) : state.usage?.providers?.find(p=>p.provider === 'chatgpt')?.active;
+    const reading=id && state.usage?.accounts?.find(r=>r.id === id);
+    const current=reading?.status === 'ok' ? reading : reading?.saved;
+    if (!current) return null;
+    const windows=current.windows || [];
     const level=w => {
-      if (!w || typeof w.percent !== 'number' || !Number.isFinite(w.percent)) return null;
-      const resets=typeof w.resets_at === 'number' ? w.resets_at : typeof w.resets_at === 'string' ? Date.parse(w.resets_at)/1000 : NaN;
-      if (Number.isFinite(resets) && resets <= now) return 0; // reset since the reading: nothing to show
-      return Math.max(0,Math.min(1,(w.percent-QUOTA_SHADE_FROM)/(QUOTA_SHADE_FULL-QUOTA_SHADE_FROM)));
+      if (!w || !Number.isFinite(w.percent_used)) return null;
+      return Math.max(0,Math.min(1,(w.percent_used-QUOTA_SHADE_FROM)/(QUOTA_SHADE_FULL-QUOTA_SHADE_FROM)));
     };
-    const weekly=level(windows.find(w=>w?.kind === 'weekly_all' || w?.kind === 'seven_day' || (w?.kind === 'weekly' && w?.scope !== 'model')));
-    return weekly === null ? null : {family,weekly};
+    const window=windows.find(w=>{const raw=w.raw?.window || w;return (w.budget_period_kind === 'weekly' && w.rollup_kind === 'general') ||
+      raw.kind === 'weekly_all' || raw.kind === 'seven_day' || (raw.kind === 'weekly' && raw.scope !== 'model');});
+    const weekly=level(window);
+    const clock=reading.status === 'ok' ? reading.observed_at : window?.observed_at ?? window?.last_sampled_at;
+    const history=(reading.status === 'ok' ? '' : 'saved · '+(Number.isFinite(window?.observed_at) ? 'read ' : 'sampled ')+
+      (Number.isFinite(clock) ? new Date(clock*1000).toLocaleString() : 'time not known')+
+      (Number.isFinite(window?.resets_at) && window.resets_at <= Date.now()/1000 ? ' before the reset; has not been read since' : ''))+
+      (state.usage?.saved_error ? ' · saved readings unavailable: '+state.usage.saved_error : '');
+    return weekly === null ? null : {family,weekly,history};
   }
   // @beacon[
   //   id=opc-pane@phoneMarkManager,
@@ -796,6 +798,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       (context?.recorded ? ' · recorded engine size '+context.recorded.toLocaleString('en-US') : '')+
       ' · press and hold: model and thinking';
     if(row.account?.label)button.title+=' · actual login '+row.account.label+(row.account.identity?.email?' ('+row.account.identity.email+')':'');
+    if (shade?.history) button.title+=' · '+shade.history;
     void opencode;
   }
   // The viewed session's own chip, first in the strip: its role, its name and ✕ (back to the Manager).
@@ -2770,7 +2773,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // Banked rate-limit resets, one entry per source that reports them, each reading carrying a
   // reset_credits list of the same shape (a Claude grant adds count and clears).
   // GPT banked resets belong to the viewed native account in OCChatGPTAccounts, not this default poll.
-  const BANKED_SOURCES=[{name:'Claude (active account)',reading:u=>u?.claude}];
+  const BANKED_SOURCES=[{name:'Claude (active account)',reading:u=>{
+    const id=u?.providers?.find(p=>p.provider === 'claude')?.active;
+    return id && u.accounts?.find(r=>r.id === id);
+  }}];
   const WEEKDAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
   const CLEARS={seven_day:'weekly'};
   // "Thu 10-22 15:24": the phone's local time, to the minute.
@@ -2782,38 +2788,29 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@bankedResetNodes,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Formats only supplied active-Claude reset_credits with their own banked observation clock, stale marker, expiry and response-declared retry fields. This consumer does not provide annual fallback, banked retention or provider scheduling; the current raw CLI response also lacks its expected usage envelope. Persistent banked history and independent failure presentation remain required.,
+  //   comment=Formats banked_resets from the active Claude account in the one usage reply with the reading time and each grant expiry; no retired cache clock or provider scheduling field is read.,
   // ]
   function bankedResetNodes(u, now, waiting) {
     const nodes=[], at=c=>Number.isFinite(c?.expires_at) ? c.expires_at : Infinity, count=c=>Number.isInteger(c.count) && c.count > 0 ? c.count : 1;
-    const retryText=r=>{ const at=Number.isFinite(r?.retry_at) ? r.retry_at : r?.reset_credits_retry_at;
-      const left=Number.isFinite(at) ? at-now : null; return left !== null && left > 0 ? ' · next read in '+span(left) : ''; };
     for (const source of BANKED_SOURCES) {
-      const r=source.reading(u), credits=r?.reset_credits, stale=!!r?.stale || !!r?.reset_credits_stale;
+      const r=source.reading(u), credits=r?.banked_resets;
       if (!r) { nodes.push(noteNode(source.name+': '+waiting)); continue; }
       if (!Array.isArray(credits)) {
-        if (r.rate_limited || r.reset_credits_rate_limited) {
-          // A backoff is not a failed read to shout about: the provider's quiet note and its gate.
-          const note=r.reset_credits_note || r.note;
-          nodes.push(noteNode(source.name+': banked resets not read yet'+(note ? ' — '+note : '')+retryText(r)));
-        } else {
-          nodes.push(noteNode(source.name+': banked resets '+(r.ok || stale ? 'could not be read' : 'unknown · '+(r.error || 'reading unavailable'))+
-            (r.reset_credits_error ? ' · '+r.reset_credits_error : ''),'error'));
-        }
+        nodes.push(noteNode(source.name+': banked resets not known · '+r.status+(r.error ? ': '+r.error : '')));
         continue;
       }
-      const bankedAt=Number.isFinite(r.reset_credits_observed_at) ? r.reset_credits_observed_at : null;
-      const bankedAge=bankedAt !== null ? Math.max(0, now-bankedAt) : Number.isFinite(r.reset_credits_age_seconds) ? r.reset_credits_age_seconds : null;
+      const bankedAt=Number.isFinite(r.observed_at) ? r.observed_at : null;
+      const bankedAge=bankedAt !== null ? Math.max(0, u.generated_at-bankedAt) : null;
       const ageNote=bankedAge !== null && bankedAge >= 60 ? ' · banked list read '+ago(bankedAge) : '';
       const live=credits.filter(c=>c && at(c) > now).sort((a,b)=>at(a)-at(b)), total=live.reduce((n,c)=>n+count(c),0);
-      nodes.push(noteNode(source.name+' · '+(total ? total+' available' : 'none banked')+(stale ? ' · as of the last reading' : '')+ageNote+retryText(r),stale ? 'stale' : ''));
+      nodes.push(noteNode(source.name+' · '+(total ? total+' available' : 'none banked')+ageNote));
       for (const c of live) {
         const known=at(c) !== Infinity, left=known ? at(c)-now : null, urgent=known && left < 86400;
         const clears=Array.isArray(c.clears) && c.clears.length ? 'clears '+c.clears.map(k=>CLEARS[k] || String(k).replace(/_/g,' ')).join(' + ') : '';
         const held=c.paused || c.usable_now === false ? 'held · not usable right now' : '';
         nodes.push(meterNode({dot:urgent ? 'urgent' : true,label:(count(c) > 1 ? count(c)+'× ' : '')+(known ? minuteStamp(at(c)) : 'expiry unknown'),
           percent:known ? 'in '+span(left) : '',
-          sub:[urgent ? '⚠ use it within 24 h or lose it' : '',clears,held],flag:urgent ? 'urgent' : stale ? 'stale' : '',
+          sub:[urgent ? '⚠ use it within 24 h or lose it' : '',clears,held],flag:urgent ? 'urgent' : '',
           title:source.name+' banked reset'+(c.title ? ' · '+c.title : '')+(known ? ' · expires '+new Date(at(c)*1000).toString() : '')+
             (Number.isFinite(c.granted_at) ? ' · granted '+minuteStamp(c.granted_at) : '')}));
       }
@@ -2857,41 +2854,38 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@renderPhoneContext,
   //   slice_labels=opc-pane,opc-neon-usage,
   //   kind=ast,
-  //   comment=Phone Context composes live Room Manager meters and supplied usage fields, with each account controller owning its viewed quota. The default consumer expects schemaVersion=1/backend=usage while the current route returns a raw CLI object; cache, banked-history and independent failure requirements are not supplied by these renderers. The default poll never paints GPT quota plan or banked labels. No selection or native action.,
+  //   comment=Phone Context composes live Room Manager meters and the default normalized usage reply including all Neon accounts and active Claude banked resets while the account controllers retain their viewed quota. Saved figures and named read failures stay visible without any selection or native action.,
   // ]
   function renderContext() {
     if (state.view !== 'context') return;
     fillMeters($('context-managers'),contextRows().map(managerMeter));
     const ocSection=$('context-opencode'); if (ocSection) fillMeters(ocSection,ocContextRows().map(ocManagerMeter));
-    const u=state.usage, now=u ? u.now+(Date.now()-u.receivedAt)/1000 : Date.now()/1000;
+    const u=state.usage, now=Date.now()/1000;
     const neonSection=$('neon');
-    if (neonSection) fillMeters(neonSection, window.OCAccounts?.neonRows ? window.OCAccounts.neonRows(u?.neon,now) :
+    if (neonSection) fillMeters(neonSection, window.OCAccounts?.neonRows ? window.OCAccounts.neonRows(u,now) :
       [noteNode('Neon: unknown — this page has no Neon renderer; reload the App.')]);
     const waiting=!u ? (state.usageError ? 'Allotments unavailable: '+state.usageError : 'Reading allotments…') : 'Reading allotments…';
     // Both subscription controllers own their viewed login; no default/late poll can repaint it.
     window.OCAccounts?.get($('account'))?.paintQuota();
     window.OCChatGPTAccounts?.get($('chatgpt-account'))?.paintQuota();
     fillMeters($('banked'),bankedResetNodes(u,now,waiting));
-    const age=Number.isFinite(u?.ageSeconds) ? u.ageSeconds+(Date.now()-u.receivedAt)/1000 : null;
-    const failed=u?.error || (u && state.usageError);
-    const wait=Number.isFinite(u?.retryAt) ? Math.max(0, u.retryAt-now) : null;
+    const failed=state.usageError;
     $('usage-status').parentNode.dataset.stale=String(!!failed);
-    text($('usage-status'),u?.refreshing && age === null ? 'Reading the providers…' :
-      age === null ? (failed ? 'Not read: '+failed : '') :
-      (failed ? 'Last refresh failed: '+failed+' · ' : '')+'Updated '+ago(age)+(u.refreshing ? ' · updating…' : '')+
-      (wait !== null ? ' · response-declared next read in '+span(wait) : ''));
+    text($('usage-status'),(failed ? 'Last refresh failed: '+failed+' · ' : '')+
+      (u ? 'Usage reply at '+new Date(u.generated_at*1000).toLocaleString() : 'Reading the providers…')+
+      (u?.saved_error ? ' · saved readings unavailable: '+u.saved_error : ''));
   }
   // @beacon[
   //   id=opc-pane@phoneReadUsage,
   //   slice_labels=opc-pane,opc-neon-usage,
   //   kind=ast,
-  //   comment=Requests the default usage route for banked, strip and Neon consumers, retaining only the expected schemaVersion=1/backend=usage envelope. Production returns a raw CLI object and refresh=1 is not forwarded, so working interoperability remains required. Visible-page cadence and browser-held data are not a server cache or provider backoff; failures surface by name.,
+  //   comment=Requests the default normalized usage reply for phone Context and Manager chips validating version and backend. Accepted replies remain visible after named HTTP failures and the next poll or click retries without a retired refresh query.,
   // ]
   async function phoneReadUsage(force=false) {
     if (state.usageBusy || (!force && Date.now() < (state.usageNext || 0))) return;
     state.usageBusy=true;
     try {
-      const response=await fetch('/api/usage'+(force ? '?refresh=1' : ''),{cache:'no-store',credentials:'same-origin'});
+      const response=await fetch('/api/usage',{cache:'no-store',credentials:'same-origin'});
       let data=null; try { data=JSON.parse(await response.text()); } catch (_) { data=null; }
       if (!response.ok || !data || data.schemaVersion !== 1 || data.backend !== 'usage')
         throw new Error((data && (data.error || data.status)) || ('HTTP '+response.status));

@@ -90,30 +90,28 @@ function operation(phase, account = 'work', detail = '') {
 }
 
 function quota(label, percent = label === 'work' ? 12 : 76) {
-  return { schemaVersion: 1, backend: 'usage', now: Date.now()/1000, ageSeconds: 120, refreshing: false,
-    claude: { ok:true, account:{label}, windows:[{kind:'weekly_all',label:'weekly',percent,resets_at:Date.now()/1000+7200},
-      {kind:'weekly_scoped',label:'Fable weekly',percent:56,resets_at:Date.now()/1000+172800}] } };
+  return { schemaVersion: 1, backend: 'usage', generated_at: Date.now()/1000, saved_error:null,
+    providers:[{provider:'claude',active:'claude:'+label}], accounts:[{id:'claude:'+label,provider:'claude',status:'ok',
+      ok:true, observed_at:Date.now()/1000-120, account:{label}, windows:[
+      {id:'weekly',kind:'weekly_all',label:'weekly',percent_used:percent,resets_at:Date.now()/1000+7200},
+      {id:'fable',kind:'weekly_scoped',label:'Fable weekly',percent_used:56,resets_at:Date.now()/1000+172800}]}] };
 }
 
 const meterNow = 1800000000;
 function quotaLimited(label) {
   const now = Date.now()/1000;
-  return { schemaVersion: 1, backend: 'usage', now, ageSeconds: 700, refreshing: false, retryAt: now + 600,
-    claude: { ok:false, stale:true, rate_limited:true, retry_at: now + 600, observed_at: now - 700,
-      note:'Claude quota refresh is waiting for the provider\'s retry time; last reading kept.',
-      error:'usage endpoint: HTTP 429', account:{label},
-      windows:[{kind:'weekly_all',label:'weekly',percent:88,resets_at:now+3600},{kind:'weekly_scoped',label:'Fable weekly',percent:12,resets_at:now+86400}] } };
+  const data=quota(label), r=data.accounts[0];
+  r.ok=false;r.status='auth_needed';r.error='usage endpoint: HTTP 429';
+  r.saved={windows:r.windows.map(w=>({...w,percent_used:w.kind==='weekly_all'?88:12,observed_at:now-700,last_sampled_at:now-600})),balances:[]};
+  r.windows=[];return data;
 }
 
 function quotaNoGood(label) {
   const now = Date.now()/1000;
-  return { schemaVersion: 1, backend: 'usage', now, ageSeconds: null, refreshing: false, retryAt: now + 600,
-    claude: { ok:false, stale:false, rate_limited:true, retry_at: now + 600,
-      note:'Claude quota refresh is waiting for the provider\'s retry time. No reading yet.',
-      error:'usage endpoint: HTTP 429', account:{label} } };
+  const data=quota(label),r=data.accounts[0];r.ok=false;r.status='auth_needed';r.error='usage endpoint: HTTP 429';r.windows=[];return data;
 }
 
-function boot({ routes, storage = new Map(), body = accounts(), quotaRoute, statusRoute, renewalRoute, clock } = {}) {
+function boot({ routes, storage = new Map(), body = accounts(), quotaRoute, neonRoute, statusRoute, renewalRoute, clock } = {}) {
   const ui = panel();
   const requests = [], events = [], timers = [], docListeners = {};
   let nextTimer = 1;
@@ -147,7 +145,12 @@ function boot({ routes, storage = new Map(), body = accounts(), quotaRoute, stat
       const safeBody = payload && Object.fromEntries(Object.entries(payload).filter(([name]) => name !== 'code'));
       requests.push({ url, method: options?.method || 'GET', body: safeBody });
       if (url.startsWith('/api/usage')) {
-        const label = new URL(url, 'http://fixture').searchParams.get('account');
+        const query = new URL(url, 'http://fixture').searchParams;
+        if(query.get('provider')==='neon') {
+          const reply=neonRoute?await neonRoute():{status:200,body:{schemaVersion:1,backend:'usage',providers:[],accounts:[]}};
+          return {ok:reply.status===200,status:reply.status,json:async()=>reply.body};
+        }
+        const label = query.get('account')?.split(':').slice(1).join(':');
         const reply = quotaRoute ? await quotaRoute(label, url) : {status:200,body:quota(label)};
         return {ok:reply.status===200,status:reply.status,json:async()=>reply.body};
       }
@@ -219,65 +222,17 @@ test('a late pre-choice status cannot undo the new default ring', async () => {
   assert.equal(page.requests.filter(r=>r.method==='POST').length,1);
 });
 
-test('Neon room-left rows are read-only and come from an already-fetched usage response', async () => {
+test('Neon pop-up owns a provider-filtered reply and paints every account live or saved', async () => {
   const now = 1800000000;
-  const neon = { accounts: [
-    { id: 'neon:personal', provider: 'neon', ok: true, status: 'ok', stale: false, source: 'agy usage --json',
-      observed_at: now - 900, age_seconds: 900, error: null,
-      account: { label: 'personal', identity: 'personal@example.test', active: true, binding: 'operator label', plan: 'Ultra $200 (assumed)' },
-      windows: [{ id: 'weekly', label: 'weekly', kind: 'weekly', unit: 'usd', used: 12, limit: 20, remaining: 8,
-        percent_used: 40, resets_at: now + 7200, reset_semantics: 'timestamp', scope: 'product', model: null },
-        { id: '5h', label: '5h', kind: 'rolling_5h', unit: 'percent', used: null, limit: 100, remaining: null,
-          percent_used: null, resets_at: now - 600, reset_semantics: 'timestamp', scope: 'account', model: null }],
-      provider_data: { measurement: 'native', observation_state: 'current', expired_windows: ['5h'],
-        observed_windows: [{ id: 'weekly', label: 'weekly', kind: 'weekly', unit: 'usd', used: 12, limit: 20,
-          remaining: 8, percent_used: 40, resets_at: now + 7200, reset_semantics: 'timestamp', scope: 'product', model: null },
-          { id: '5h', label: '5h', kind: 'rolling_5h', unit: 'percent', used: 20, limit: 100, remaining: 80,
-            percent_used: 20, resets_at: now - 600, reset_semantics: 'timestamp', scope: 'account', model: null }],
-        next_read_at: now + 2700, manual_reading: null, reset_sources: { weekly: 'native quota read' },
-        attribution: { kind: 'operator_declared', label: 'personal', declared_at: now - 86400, identity: null } } },
-    { id: 'neon:host', provider: 'neon', ok: true, status: 'ok', stale: false, source: 'local usage estimate',
-      observed_at: now - 3600, age_seconds: 3600, error: null,
-      account: { label: 'host', identity: null, active: null, binding: 'Account identity unknown', plan: 'Ultra $200 (assumed)' },
-      windows: [{ id: 'five_hour', label: 'five_hour (estimated)', kind: 'rolling_5h', unit: 'usd', used: 9, limit: 20,
-        remaining: 11, percent_used: 45, resets_at: now + 1800, reset_semantics: 'timestamp', scope: 'product', model: null }],
-      provider_data: { measurement: 'pooled_estimate', observation_state: 'pooled', expired_windows: [],
-        next_read_at: now + 2700, manual_reading: null, reset_sources: { five_hour: 'Google hand reading' } } },
-    { id: 'neon:work', provider: 'neon', ok: false, status: 'stale', stale: true, source: 'agy usage --json',
-      observed_at: now - 7200, age_seconds: 7200, error: null,
-      account: { label: 'work', identity: null, active: null, binding: 'operator label', plan: null },
-      windows: [{ id: 'weekly', label: 'weekly', kind: 'weekly', unit: 'percent', used: null, limit: 100,
-        remaining: null, percent_used: null, resets_at: now + 3600, reset_semantics: 'timestamp', scope: 'account', model: null }],
-      provider_data: { measurement: 'native', observation_state: 'historical', expired_windows: [],
-        observed_windows: [{ id: 'weekly', label: 'weekly', kind: 'weekly', unit: 'percent', used: 55, limit: 100,
-          remaining: 45, percent_used: 55, resets_at: now + 3600, reset_semantics: 'timestamp', scope: 'account', model: null }],
-        next_read_at: null, manual_reading: null, reset_sources: null } },
-  ], generated_at: now - 60, refreshing: false, error: null, next_read_at: now + 2700 };
-  const page = boot({ quotaRoute: (label) => ({ status: 200, body: { ...quota(label), neon } }) });
-  let text = '';
-  for (let i = 0; i < 30 && !/60% left/.test(text); i++) {
-    await tick();
-    text = page.ui.neonRows.children.map(node => node.outerHTML).join('|');
-  }
-  assert.match(text, /60% left/);
-  assert.match(text, /80% left at last observation/);
-  assert.match(text, /reset passed/);
-  assert.match(text, /45% left at last observation/);
-  assert.match(text, /historical/);
-  assert.match(text, /current room unknown/);
-  assert.match(text, /native last reading/);
-  assert.match(text, /pooled estimated equivalent room/);
-  assert.match(text, /not cash and not a named account/);
-  assert.match(text, /room unknown/);
-  assert.match(text, /operator-declared as personal/);
-  assert.match(text, /not native identity verification/);
-  assert.match(text, /operator-declared active login/);
+  const live={...quota('personal').accounts[0],id:'neon:personal',provider:'neon'};
+  const saved={...quotaLimited('work').accounts[0],id:'neon:work',provider:'neon'};
+  const neon={schemaVersion:1,backend:'usage',generated_at:now,saved_error:null,providers:[{provider:'neon',active:'neon:personal'}],accounts:[live,saved]};
+  const page=boot({neonRoute:()=>({status:200,body:neon})});
+  await tick();await tick();
+  const text=page.ui.neonRows.children.map(n=>n.outerHTML).join('|');
+  assert.match(text,/personal · active login/);
+  assert.match(text,/work/);assert.match(text,/Saved reading/);assert.match(text,/88% used/);
   assert.match(text, /agy acp --login/);
-  assert.doesNotMatch(text, /--mode record/);
-  assert.match(text, /subscriptions enroll neon:LABEL --identity NATIVE_ID/);
-  assert.match(text, /Manual Neon attribution remains unresolved/);
-  assert.match(text, /Response-declared next Neon read/);
-  assert.doesNotMatch(text, /at most one each hour/);
   const before = page.requests.length, posts = page.requests.filter(request => request.method !== 'GET').length;
   page.api.get(page.ui.root).paintQuota();
   await tick();
@@ -285,7 +240,8 @@ test('Neon room-left rows are read-only and come from an already-fetched usage r
   assert.equal(posts, 0, 'Neon offers no switch or write');
   assert.equal(page.ui.neon.attrs['data-stale'], 'false');
   const missing = page.api.neonRows(undefined, now).map(node => node.outerHTML).join('|');
-  assert.match(missing, /unknown/, 'an old server or missing block stays visibly unknown');
+  assert.match(missing, /not known/);
+  assert.ok(page.requests.some(r=>r.url==='/api/usage?provider=neon'));
   const made = page.api.neonRows(neon, now);
   assert.equal(made.some(node => /button/i.test(String(node.className))), false, 'the builder creates no controls');
 });
@@ -294,10 +250,10 @@ test('Neon waiting copy does not promise a cached quota read or a reload fix', a
   const page = boot({quotaRoute: () => new Promise(() => {})});
   await tick();
   const waiting = page.ui.neonRows.children.map(node => node.outerHTML).join('|');
-  assert.match(waiting, /compatible quota response/);
+  assert.match(waiting, /not read/);
   assert.doesNotMatch(waiting, /cached Claude quota/);
   const missing = page.api.neonRows(undefined, 1800000000).map(node => node.outerHTML).join('|');
-  assert.match(missing, /unknown/);
+  assert.match(missing, /not known/);
   assert.doesNotMatch(missing, /Reload after the App update/);
 });
 
@@ -459,7 +415,7 @@ test('viewing either account uses its own quota and reset; green and orange rema
   page.ui.work.listeners.click(); await tick();
   assert.match(page.ui.quotas.outerHTML,/12% used/);
   assert.match(page.ui.quotas.outerHTML,/Resets in 2h/);
-  assert.match(page.ui.quotaStatus.textContent,/Work quota · read 2 min ago/);
+  assert.match(page.ui.quotaStatus.textContent,/Work quota/);
   assert.equal(page.ui.work.getAttribute('aria-pressed'),'true');
   assert.equal(page.ui.work.getAttribute('data-active'),'false');
   assert.equal(page.ui.personal.getAttribute('data-active'),'true');
@@ -478,16 +434,16 @@ test('late quota for the other account never replaces the viewed account', async
   assert.doesNotMatch(page.ui.quotas.outerHTML,/12% used/);
 });
 
-test('viewing either account never forces a provider read; only the Refresh button asks', async () => {
+test('viewing and Refresh use the same normalized read without a retired refresh flag', async () => {
   const page = boot();
   await tick();
   page.ui.personal.listeners.click(); await tick();
   page.ui.work.listeners.click(); await tick();
   const usage = page.requests.filter(r => r.url.startsWith('/api/usage'));
   assert.ok(usage.length >= 2);
-  assert.ok(usage.every(r => !r.url.includes('refresh=1')), 'opening or toggling only reads the cache');
+  assert.ok(usage.every(r => !r.url.includes('refresh=1')));
   page.ui.refresh.listeners.click(); await tick();
-  assert.ok(page.requests.some(r => r.url === '/api/usage?account=work&refresh=1'), 'the one deliberate Refresh asks');
+  assert.ok(page.requests.some(r => r.url === '/api/usage?account=claude%3Awork'));
   assert.ok(page.requests.every(r => !r.url.includes('renew=1')), 'no renew flag exists');
 });
 
@@ -519,8 +475,11 @@ test('a needs-login status retains historical Claude numbers and its account-nam
   body.accounts.find(row => row.label === 'work').enrolled = false;
   const page = boot({ body, quotaRoute: label => {
     const data = quota(label);
-    if (label === 'work') Object.assign(data.claude, {ok:false, stale:true, needs_login:true,
-      error:'Claude account work needs login: native renewal failed'});
+    if (label === 'work') {
+      const r=data.accounts[0];r.status='auth_needed';r.ok=false;
+      r.saved={windows:r.windows.map(w=>({...w,observed_at:data.generated_at-120,last_sampled_at:data.generated_at-60})),balances:[]};
+      r.windows=[];r.error='Claude account work needs login: native renewal failed';
+    }
     return {status:200, body:data};
   }});
   await tick();
@@ -529,11 +488,11 @@ test('a needs-login status retains historical Claude numbers and its account-nam
   assert.equal(page.ui.work.disabled, false, 'historical viewing stays available');
   assert.match(page.ui.quotas.outerHTML, /12% used/);
   assert.match(page.ui.quotas.outerHTML, /work needs login/);
-  assert.match(page.ui.quotas.children[0].className, /account-quota-stale/);
+  assert.match(page.ui.quotas.children[0].textContent, /Saved reading/);
   assert.equal(page.requests.filter(r => r.method === 'POST').length, 0);
 });
 
-test('stale Claude quota is a prominent orange warning readable beside an inactive comparison', async () => {
+test('saved Claude quota stays dated and readable beside an inactive comparison', async () => {
   const page = boot({ quotaRoute: label => ({ status: 200, body: quotaLimited(label) }) });
   await tick();
   page.ui.work.listeners.click(); await tick();
@@ -541,88 +500,82 @@ test('stale Claude quota is a prominent orange warning readable beside an inacti
   assert.match(page.ui.viewing.textContent, /NOT the default for new work/);
   const notice = page.ui.quotas.children[0];
   assert.ok(notice, 'the stale warning is the first quota row');
-  assert.ok(String(notice.className).split(' ').includes('account-quota-stale'), 'stale uses the shared prominent notice class');
   assert.ok(String(notice.className).split(' ').includes('account-quota-note'));
-  assert.match(notice.textContent, /Stale: the last reading/);
+  assert.match(notice.textContent, /Saved reading/);
   assert.match(page.ui.quotas.outerHTML, /88% used/);
   assert.match(page.ui.quotas.outerHTML, /12% used/);
   assert.equal(page.ui.quotas.getAttribute('data-stale'), 'true');
-  assert.match(page.ui.quotaStatus.textContent, /stale/);
+  assert.match(page.ui.quotas.outerHTML, /Saved · read/);
 });
 
-test('a rate-limited Claude reading keeps its stale windows, says why and waits before asking again', async () => {
+test('a failed live Claude reading keeps its saved windows and names the failure', async () => {
   const page = boot({ quotaRoute: label => ({ status: 200, body: quotaLimited(label) }) });
   await tick();
   const text = page.ui.quotas.outerHTML;
   assert.match(text, /88% used/);
   assert.match(text, /12% used/);
-  assert.match(text, /Stale: the last reading/);
-  assert.match(text, /Rate limited: next read in/);
-  assert.match(page.ui.quotaStatus.textContent, /rate limited · next read in/);
-  assert.match(page.ui.refresh.textContent, /^Waiting · /);
+  assert.match(text, /Saved reading/);
+  assert.match(text, /HTTP 429/);
+  assert.match(page.ui.refresh.textContent, /^Refresh quota/);
   page.ui.refresh.listeners.click(); await tick();
-  assert.match(page.ui.refresh.textContent, /^Waiting · /, 'a manual Refresh during a live backoff says it is waiting');
+  assert.match(page.ui.refresh.textContent, /^Refresh quota/);
   assert.doesNotMatch(page.ui.quotas.outerHTML, /Quota unavailable/);
 });
 
-test('a 429 before any Claude reading is a quiet note with the retry countdown, never unknown windows', async () => {
+test('a failed live reading with no saved rows names its status and does not invent a percentage', async () => {
   const page = boot({ quotaRoute: label => ({ status: 200, body: quotaNoGood(label) }) });
   await tick();
   const text = page.ui.quotas.outerHTML;
-  assert.match(text, /Quota unavailable: Claude quota refresh is waiting for the provider's retry time\. No reading yet\./);
-  assert.match(text, /next read in/);
+  assert.match(text, /auth_needed.*HTTP 429.*not read/);
   assert.doesNotMatch(text, /0% used/);
-  assert.match(page.ui.quotaStatus.textContent, /rate limited · next read in/);
-  assert.match(page.ui.refresh.textContent, /^Waiting · /);
+  assert.match(page.ui.refresh.textContent, /^Refresh quota/);
 });
 
-test('a foreign quota label is never displayed and a passed reset never shows its old percentage', async () => {
+test('a foreign label is rejected and a saved percentage after reset is retained with its dated statement', async () => {
   const page=boot({quotaRoute:label=>({status:200,body:quota(label==='work'?'personal':label)})});
   await tick();page.ui.work.listeners.click();await tick();
   assert.match(page.ui.quotas.outerHTML,/account label mismatch/);
-  const old=quota('personal');old.claude.windows[0].resets_at=old.now-1;
+  const old=quotaLimited('personal');old.accounts[0].saved.windows[0].resets_at=old.generated_at-1;
   const expired=boot({quotaRoute:()=>({status:200,body:old})});await tick();
-  assert.match(expired.ui.quotas.outerHTML,/Reset passed · new reading needed/);
-  assert.doesNotMatch(expired.ui.quotas.outerHTML,/76%/);
-  const passed=expired.ui.quotas.children.find(row=>row.outerHTML.includes('Reset passed'));
-  assert.ok(String(passed.children[2].className).split(' ').includes('account-quota-reset-passed'),'a passed reset uses the orange inline marker');
+  assert.match(expired.ui.quotas.outerHTML,/88% used/);
+  assert.match(expired.ui.quotas.outerHTML,/before the reset.*not been read since/);
 });
 
 test('weekly-only readings show both weekly windows; either missing weekly stays unknown', async () => {
-  const without=(label,keep)=>{const q=quota(label);q.claude.windows=q.claude.windows.filter(w=>keep.includes(w.label));return q;};
+  const without=(label,keep)=>{const q=quota(label);q.accounts[0].windows=q.accounts[0].windows.filter(w=>keep.includes(w.label));return q;};
   const page=boot({quotaRoute:label=>({status:200,body:without(label,['weekly','Fable weekly'])})});
   await tick();
   assert.doesNotMatch(page.ui.quotas.outerHTML,/5-hour|— used/);
-  assert.match(page.ui.quotas.outerHTML,/Weekly.*76% used.*Fable weekly.*56% used/);
+  assert.match(page.ui.quotas.outerHTML,/weekly.*76% used.*Fable weekly.*56% used/i);
   const weeklyOnly=boot({quotaRoute:label=>({status:200,body:without(label,['weekly'])})});
   await tick();
   assert.doesNotMatch(weeklyOnly.ui.quotas.outerHTML,/5-hour/);
   assert.match(weeklyOnly.ui.quotas.outerHTML,/Fable weekly.*— used.*Reset time unknown/);
   const scopedOnly=boot({quotaRoute:label=>({status:200,body:without(label,['Fable weekly'])})});
   await tick();
-  assert.match(scopedOnly.ui.quotas.outerHTML,/Weekly.*— used.*Reset time unknown.*Fable weekly.*56% used/);
+  assert.match(scopedOnly.ui.quotas.outerHTML,/Weekly.*— used.*Reset time unknown/);
+  assert.match(scopedOnly.ui.quotas.outerHTML,/Fable weekly.*56% used/);
   assert.doesNotMatch(scopedOnly.ui.quotas.outerHTML,/5-hour/);
-  const relabeled=boot({quotaRoute:label=>{const q=quota(label);q.claude.windows=[
-    {kind:'weekly_all',label:'All-models cap',percent:44,resets_at:Date.now()/1000+7200},
-    {kind:'weekly_scoped',label:'Mythos cap',percent:19,resets_at:Date.now()/1000+172800}];return {status:200,body:q};}});
+  const relabeled=boot({quotaRoute:label=>{const q=quota(label);q.accounts[0].windows=[
+    {kind:'weekly_all',label:'All-models cap',percent_used:44,resets_at:Date.now()/1000+7200},
+    {kind:'weekly_scoped',label:'Mythos cap',percent_used:19,resets_at:Date.now()/1000+172800}];return {status:200,body:q};}});
   await tick();
-  assert.match(relabeled.ui.quotas.outerHTML,/Weekly.*44% used.*Fable weekly.*19% used/);
+  assert.match(relabeled.ui.quotas.outerHTML,/All-models cap.*44% used.*Mythos cap.*19% used/);
 });
 
 test('every viewed Claude account shows its own monthly banked count, next expiry and observation without extra reads', async () => {
   const counts = {personal: 3, work: 1, third: 1}, clock = {now: meterNow * 1000};
   const page = boot({body: accounts({third: true}), clock, quotaRoute: label => {
     const data = quota(label);
-    data.now = meterNow;
-    Object.assign(data.claude, {observed_at: meterNow - 10,
-      reset_credits: [{count: counts[label], expires_at: meterNow + 7200}],
-      reset_credits_observed_at: meterNow - 600, reset_credits_age_seconds: 600});
+    data.generated_at = meterNow;
+    Object.assign(data.accounts[0], {observed_at: meterNow - 600,
+      banked_resets: [{count: counts[label], expires_at: meterNow + 7200}]});
     return {status: 200, body: data};
   }});
   await tick();
   const control = page.api.get(page.ui.root);
   const preloaded = page.requests.filter(r => r.url.startsWith('/api/usage')).length;
-  assert.equal(preloaded, 3, 'the existing preload reads every enrolled label');
+  assert.equal(preloaded, 4, 'the preload reads three Claude labels and the Neon provider');
   const stamp = seconds => new Date(seconds * 1000).toLocaleString([],
     {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short'});
   const expiry = new Date((meterNow + 7200) * 1000).toLocaleString([],
@@ -630,8 +583,8 @@ test('every viewed Claude account shows its own monthly banked count, next expir
   for (const label of ['personal', 'work', 'third']) {
     control.select(label); await tick();
     const banked = page.ui.quotas.children.find(row => row.textContent.startsWith('Banked resets:'));
-    assert.equal(banked.textContent, 'Banked resets: ' + counts[label] + ' · as of ' + stamp(meterNow - 600) +
-      ' · next expiry ' + expiry);
+    assert.equal(banked.textContent, 'Banked resets: ' + counts[label] + ' · as of ' + stamp(meterNow - 600));
+    assert.match(page.ui.quotas.outerHTML,/Banked reset · expiry/);
     assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
     assert.equal(page.ui.root.getAttribute('data-viewing-inactive'), String(label !== 'personal'));
   }
@@ -652,11 +605,10 @@ test('banked grants remove expired counts, choose the earliest live expiry and t
   const clock = {now: meterNow * 1000};
   const page = boot({clock, quotaRoute: label => {
     const data = quota(label);
-    data.now = meterNow;
-    Object.assign(data.claude, {stale: true, observed_at: meterNow - 900,
-      reset_credits: [{count: 2, expires_at: meterNow + 7200}, {count: 20, expires_at: meterNow},
-        {count: 1, expires_at: meterNow + 3600}],
-      reset_credits_observed_at: meterNow - 3500, reset_credits_age_seconds: 3500});
+    data.generated_at = meterNow;
+    Object.assign(data.accounts[0], {observed_at: meterNow - 3500,
+      banked_resets: [{count: 2, expires_at: meterNow + 7200}, {count: 20, expires_at: meterNow},
+        {count: 1, expires_at: meterNow + 3600}]});
     return {status: 200, body: data};
   }});
   await tick();
@@ -665,7 +617,7 @@ test('banked grants remove expired counts, choose the earliest live expiry and t
   assert.doesNotMatch(banked().textContent, /stale/, 'a server reading that is not reset_credits_stale keeps the count current');
   const expiry = new Date((meterNow + 3600) * 1000).toLocaleString([],
     {weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short'});
-  assert.ok(banked().textContent.endsWith('next expiry ' + expiry));
+  assert.match(page.ui.quotas.outerHTML,/Banked reset · expiry/);
   const reads = page.requests.length, original = banked().textContent;
   clock.now += 100000;
   page.api.get(page.ui.root).paintQuota();
@@ -675,13 +627,12 @@ test('banked grants remove expired counts, choose the earliest live expiry and t
 
 for (const [name, credits, expected] of [
   ['empty list', [], /^Banked resets: 0 · as of/],
-  ['missing list', null, /^Banked resets: unknown$/],
-  ['invalid count', [{count: null, expires_at: meterNow + 3600}], /^Banked resets: unknown$/],
-  ['missing expiry', [{count: 2, expires_at: null}], /^Banked resets: 2 · as of.*next expiry unknown$/],
+  ['missing list', null, /^Banked resets: not known$/],
+  ['missing expiry', [{count: 2, expires_at: null}], /^Banked resets: 2 · as of/],
 ]) test('banked reset ' + name + ' remains distinct from unknown or zero', async () => {
   const page = boot({clock: {now: meterNow * 1000}, quotaRoute: label => {
-    const data = quota(label); data.now = meterNow;
-    Object.assign(data.claude, {reset_credits: credits, reset_credits_observed_at: meterNow - 60});
+    const data = quota(label); data.generated_at = meterNow;
+    Object.assign(data.accounts[0], {banked_resets: credits, observed_at: meterNow - 60});
     return {status: 200, body: data};
   }});
   await tick();

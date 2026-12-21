@@ -47,10 +47,12 @@ shows View, and View's Show in conversation shows a hidden conversation again. E
 nothing else uses) over a thin rule across the pane, all seven in one line (`.pane-title`, the same in `style.css` and
 `sessions.css`; the sessions frame starts at its top for it; Rounds and ★ Starred's lists keep their own headings off there).
 **agy acp --login (WSL)**, under the desktop header's title and always visible, copies the Neon sign-in command
-in one click; paste it in a WSL terminal. Reading the existing cached Neon account batch (no extra poll), it turns
+in one click; paste it in a WSL terminal. Reading the same `?provider=neon` usage reply as the Neon pop-up, it turns
 orange on a gradient—growing slightly larger and glowing brighter, and pulsing at ≥90% used with ≥50% shortfall—when
 the active Neon account's weekly use is ≥60% and its week-average pace would run out before the deterministic weekly
-reset; safe pace, brief spikes, unknown, stale and erroring readings stay quiet, and the hover text reports room left,
+reset. The active login comes from the subscription owner's engine read. Live or saved windows supply the glow;
+saved figures carry their reading or sample time. A saved figure before a passed reset stays visible on hover,
+with no invented figure after it. Safe pace, brief spikes and unavailable figures stay quiet, and hover reports room left,
 reset, pace run-out, the 5h window, or why no warning is shown (browser-only; activate with a guarded pane-server restart, then a desktop page reload). The separate
 **#** button immediately to its left reads open Neon and Claude sessions together, with independent results and
 reading times together above collapsed session details in one popover. Neither reads until clicked; each press reads again without a cache or timeout,
@@ -2286,15 +2288,13 @@ current behavior only.
   the share **used** with the time until that window resets in brackets (`(4h 50m)` under a day,
   `(5d 3h)` beyond; nothing once passed or unknown), turning green → orange → red (`--quota-*` thresholds in the `sessions.css`
   theme block); hover gives left/used, reset time, freshness (Fable's weekly share, ChatGPT model
-  availability). No reading, a failed provider without a last-good reading, a missing figure or a window that reset after the
-  reading is a grey `?`, never zero; a reading over 5 minutes old stays visible, dimmed, and Claude's or
-  ChatGPT's own stale last-good snapshot stays visible too, marked stale with its provider age; a Claude
-  response-declared retry time can be displayed in the tooltip. The browser requests `GET /api/usage`
-  every 60 s while visible, including after failure; a click adds `refresh=1`, which is not forwarded
-  by the production route. The consumer requires `schemaVersion: 1`, `backend: "usage"` and its
-  provider/age fields, while that route returns the raw CLI object described under Claude accounts.
-  This is an integration gap, not a working server-cache or backoff guarantee. The browser can retain
-  an earlier compatible snapshot; that is not proof a new provider reading succeeded.
+  availability). The active Claude and GPT registry ids come from `providers[].active`; a missing id
+  reads “active login not known”. An `ok` account displays its live windows; any other status uses
+  `saved` when available, labelled with `observed_at`, or “sampled” with `last_sampled_at`.
+  A saved percentage remains visible after its reset, explicitly read before that reset and not read since.
+  Missing figures are a grey `?`, never zero. The browser requests `GET /api/usage` every 60 s
+  while visible and on click, without a refresh query. It accepts `schemaVersion: 1`, `backend: "usage"`.
+  HTTP failures retain the last accepted reply with the named error; `saved_error` is displayed beside readings.
   Narrow lists shorten the brackets to `(4h)`/`(5d)`, then drop them, then the
   provider words, then the window names (container widths 490/405/320/255 px, measured).
 * **Re-check settings** asks Claude Code for the applied model/thinking (one read-only
@@ -2774,12 +2774,10 @@ enrolled labels, login health and open-session counts; it is not a passthrough o
 - **Desktop header:** the same active label/email and read-only account buttons, behind the header's **Usage**
   (collapsed by default). Tapping an account opens **Quota & switching**, with that account's readings and the
   separate action buttons. The same Usage group carries a read-only **Neon** block, painted from the same
-  response it has received. The current default CLI response supplies `neon_accounts` and `providers.neon`,
-  not an additive `neon.accounts` batch on every named-Claude response. The live signed-in login alone gets
-  a live quota read; other enrolled Neon logins report `not_known`, without an hourly cache, manual reading
-  or pooled estimate. Use the native sign-in flow when that login needs authentication; this route has
-  no manual attribution writer. The browser integration remains unresolved where it expects the old
-  shared batch, manual attribution, pooled or historical fields. Missing data is not another login's quota.
+  provider-filtered `GET /api/usage?provider=neon` reply. Every enrolled Neon login appears and the active
+  one is marked from `providers[].active`. Its live windows or dated `saved` windows follow the same
+  presentation rule as Claude and GPT. The header login chip consumes this very reply, not a named-Claude
+  response. Use the native sign-in flow when authentication is needed; there is no manual attribution writer.
 - **Move everything now (restart) · ‹label›** is the separate full-restart action, including when that
   label is already the default but older processes still use another login. No
   confirmation dialog. The label is the button's wording, not proof that the fleet moved: the App calls
@@ -2806,20 +2804,18 @@ no login-folder path or secret ever reaches a browser. All Claude account write 
 `account-switch`, `account-renewal`) require a verified Dan door, and switch updates dispatch an
 `oc-account-switch` document event for pages that refresh their Claude rows.
 
-`GET /api/usage?account=‹label›` delegates to `oc.sh usage --json --account LABEL`, a direct named-Claude
-read with `chatgpt: null`. The production route forwards only `account`; browser `refresh=1` and `renew=1`
-are not forwarded and start no renewal. Without an account, the current CLI reads every enrolled Claude
-and ChatGPT account and active registered provider directly, returning `observed_at`, `claude_accounts`,
-`chatgpt`, `chatgpt_accounts`, `neon_accounts` and `providers`. It does not wrap that result in the old
-per-provider background-cache envelope. Read failures follow the CLI exit/route error path, not a
-guaranteed successful last-good response.
-
-There is no App-side per-login quota cache, retry schedule, banked-reset reader, detached zero-turn renewal
-or shared hourly Neon batch on this route. Claude's bound profile/usage reader retains its separate 60 s
-memo per exact token; that does not supply those removed App mechanisms. The browser integration remains
-unresolved where it expects their old shapes or semantics. Banked-reset, historical/manual/pool displays,
-independent failure presentation and intended renewal controls remain requirements, not working features
-established by a response from this CLI. There is no pooled estimate or automatic refill inferred from missing data.
+`GET /api/usage` accepts no query, `provider=P`, or `account=P:LABEL`, and runs the published
+`oc.sh usage --json` with that matching filter. Other queries, including an old page's `refresh=1`, are 400.
+The CLI renders `oc_subscriptions.readings`: `schemaVersion: 1`, `backend: "usage"`, `generated_at`,
+`registry`, `providers`, `accounts` and `saved_error`. Normalized account readings carry `account.plan`,
+`banked_resets`, `balances`, `models` and allowlisted `provider_data`. Non-`ok` accounts get `saved`
+from the existing usage ledger when available. `saved_readings` is the one saved-row selector, by last sample,
+with both observation and sample clocks; an unreadable ledger is named in `saved_error` without dropping live readings.
+Built replies exit 0 and return HTTP 200, even with failed live accounts or `saved_error`. Registry errors
+exit 1 and return HTTP 503 with the child's object. Unparsed failed output is `request_failed`.
+Browsers keep their last accepted reply visible on 503 and retry on the next poll or click.
+`GET /api/chatgpt/usage` is retired (404); GPT quota uses `account=chatgpt:LABEL`, joined by the account inventory.
+There is no App-side quota cache, second quota assembler, manual attribution or invented post-reset figure.
 Registry paths, transcripts, credentials and provider tokens are not browser fields.
 
 The usage endpoint delegates to `oc.sh usage --json`, optionally focused with `--account LABEL`.
@@ -5267,14 +5263,14 @@ OpenAI connections using their actual native labels, not assumed Personal/Work i
 name to **view only**. When the status includes an email for that row, its button, viewed heading
 and Switch show it beside the label. A native label that is already the email is shown once;
 a generic label with no email stays usable. Quota windows, model availability, reset times, age/provenance and banked
-resets must belong to that viewed login; the current quota response/display integration gap is described below.
+resets belong to that viewed login, through its enrolled label and the one usage reply.
 The green ring and **GPT · active** come from OpenCode's current
 public integration list. Viewing another account gives its button an **orange outline** and a large
 orange **NOT the active account** heading above its quota. When the active login changes (from the app,
 CLI or Manager), the view follows it on the next status read; ordinary polls preserve a deliberate
-comparison. A reload starts at the active login. When supplied in the expected browser envelope,
-unknown or stale quota is labelled and a passed reset becomes **?**. These renderers do not establish
-that the current route supplies the envelope. A missing quota binding has no default-home fallback.
+comparison. A reload starts at the active login. Failed live readings display dated `saved` windows when
+available, keeping a stored percentage after reset and stating that it has not been read since.
+A missing quota binding has no default-home fallback.
 **Refresh quota / active** is a deliberate read; it never selects. A missing or broken optional quota
 mapping does **not** disable a valid saved-native Switch.
 
@@ -6454,6 +6450,14 @@ Live iPhone, Tailscale and paid-provider acceptance remain Dan's post-activation
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
 
 ## Checks
+
+Quota checks use `node --test transcription-pane/tests/sessions-quota.test.cjs
+transcription-pane/tests/account-switch.test.cjs transcription-pane/tests/chatgpt-accounts.test.cjs
+transcription-pane/tests/usage-truth.test.cjs transcription-pane/tests/tokens-core.test.cjs`.
+They exercise the production renderers with the one normalized usage reply, saved readings after reset,
+active registry ids, viewed labels, phone shading and Neon header risk. Python route and Tokens checks
+are `tests/test_usage_truth_surfaces_wo2.py`, `tests/test_f1_usage_route.py` and `tests/test_pane_tokens.py`,
+run through the repository's targeted test runner. These are offline fixtures, not live-account acceptance.
 
 `block-writer-refine-routing.test.cjs` exercises the real resolver, inference transport and Reply / note composer ports
 with inert HTTP answers on desktop and phone. It checks OpenRouter, DeepInfra and selected Claude, global thinking

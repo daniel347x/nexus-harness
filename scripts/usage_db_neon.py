@@ -111,10 +111,10 @@ def _extract_neon_call(
 #   id=usage-db-neon@ingest_neon,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Ingests unsettled Antigravity/Neon sessions strictly via Room transcript_path and direct agy_records.read_transcript_delta calls (skipping a session whose current generation equals its parked_settled_generation mark), extracting PLANNER_RESPONSE/MODEL (validated against model_catalog.neon_transcript_models()) and CHECKPOINT/SYSTEM (null model) rows and publishing stable call IDs and the four ingest_sessions read-mark columns atomically per session.,
+#   comment=Ingests unsettled Neon transcript deltas with native per-call model and effort, stable ids and atomic read marks; supplies no billing keys and no session provider or model, leaving classify_sessions the sole ledger requested-choice writer. Skips a parked-settled generation until it advances.,
 # ]
 def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> dict:
-    """Ingest all unsettled Antigravity sessions in ingest_sessions from their Room-recorded transcript_path."""
+    """Ingest native Neon call facts without writing session provider/model or call billing keys."""
     models = model_catalog.neon_transcript_models() if allowed_models is None else allowed_models
     model_map = _neon_transcript_map()
     rows = db.execute(
@@ -175,11 +175,9 @@ def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> di
                     {
                         "id": sid,
                         "backend": "antigravity",
-                        "provider": "antigravity",
                         "program_root": data.get("program"),
                         "seat_role": data.get("role") or "not recorded",
                         "native_id": native,
-                        "model": data.get("model") or data.get("requested_model"),
                     },
                 )
                 for call in extracted:
@@ -207,8 +205,6 @@ def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> di
                             "response_id": f"{call['native']}:{call['step']}",
                             "finish": "checkpoint" if checkpoint else ("error" if errored else "stop"),
                             "error_code": "native_error" if errored else None,
-                            "billing_account": None,
-                            "billing_evidence": "Native account identity was not recorded",
                             "file_path": str(tp),
                             "call_kind": "checkpoint" if checkpoint else "planner",
                             "is_final": 1,

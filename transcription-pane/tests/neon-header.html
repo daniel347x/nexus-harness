@@ -42,15 +42,12 @@
     {id: 'weekly', label: 'Weekly window', kind: 'weekly', unit: 'percent', used: weekly,
       limit: 100, percent_used: weekly, resets_at: now + 172800},
   ];
-  const neon = {accounts: [
-    {id: 'neon:host', ok: true, source: 'local usage estimate', observed_at: now - 120,
-      account: {label: 'host'}, windows: windows(32, 24),
-      provider_data: {measurement: 'pooled_estimate', observation_state: 'pooled',
-        manual_reading: {taken_at: now - 86400, taken_by: 'operator'}}},
-    {id: 'neon:unattributed', ok: true, source: 'agy usage --json', observed_at: now - 900,
-      account: {label: 'Unattributed', binding: 'Account identity unknown'}, windows: windows(41, 18),
-      provider_data: {measurement: 'native', observation_state: 'current'}},
-  ], next_read_at: now + 2700};
+  const neon = {schemaVersion:1,backend:'usage',generated_at:now,saved_error:null,
+    providers:[{provider:'neon',active:'neon:third'}],accounts:[
+      {id:'neon:personal',provider:'neon',ok:true,status:'ok',observed_at:now-120,
+        account:{label:'personal',active:false},windows:windows(32,24),provider_data:{}},
+      {id:'neon:third',provider:'neon',ok:true,status:'ok',observed_at:now-900,
+        account:{label:'third',active:true},windows:windows(41,18),provider_data:{}}]};
   const labels = ['personal', 'work', 'third'];
   window.headerFixture = {requests: [], neon};
   window.headerFixture.transport = async (url, options) => {
@@ -61,10 +58,12 @@
       accounts: labels.map(label => ({label, enrolled: true, identity: {email: label + '@example.test'}})),
       running_accounts: [], running_accounts_available: true,
     };
-    else if (url.startsWith('/api/usage?account=')) data = {
-      schemaVersion: 1, backend: 'usage', now, neon: headerFixture.neon,
-      claude: {ok: true, account: {label: new URL(url, 'http://fixture').searchParams.get('account')}, windows: []},
-    };
+    else if (url==='/api/usage?provider=neon') data=headerFixture.neon;
+    else if (url.startsWith('/api/usage?account=')) {
+      const id=new URL(url,'http://fixture').searchParams.get('account');
+      data={schemaVersion:1,backend:'usage',generated_at:now,saved_error:null,providers:[],
+        accounts:[{id,provider:'claude',status:'ok',ok:true,observed_at:now,account:{label:id.split(':')[1]},windows:[]}]};
+    }
     else throw Error('No live route allowed: ' + url);
     return new Response(JSON.stringify(data));
   };
@@ -91,7 +90,7 @@
     for (const width of [3440, 2560, 1440]) {
       const d = await load(desktop, [mock, defaults, refineSettings, appWithoutMain, controller, 'window.syncNeonLogin = wireNeonLoginChip();'], width), w = frame.contentWindow;
       lastDoc = d; lastWin = w;
-      await until(() => d.querySelectorAll('[data-neon-rows] .account-quota').length === 6);
+      await until(() => d.querySelectorAll('[data-neon-rows] .account-quota').length === 4);
       await until(() => d.getElementById('neon-login-copy')?.dataset.neonReason === 'ok');
       const header = d.querySelector('header'), rows = d.querySelector('[data-neon-rows]');
       const rect = node => node.getBoundingClientRect();
@@ -151,9 +150,10 @@
         login.dataset.neonGlow === 'false' && login.dataset.neonPulse === 'false' &&
         w.getComputedStyle(login).boxShadow === 'none' &&
         /59% left/.test(login.title) && /reaches reset/.test(login.title) && /5h window: 82% left/.test(login.title));
-      const makeBatch = (accounts, extra = {}) => ({accounts, next_read_at: now + 2700, ...extra});
+      const makeBatch = (accounts, extra = {}) => ({schemaVersion:1,backend:'usage',generated_at:now,saved_error:null,
+        accounts,providers:[{provider:'neon',active:accounts.find(a=>a.account.active===true)?.id||null}],...extra});
       const acct = (label, active, weeklyUsed, weeklyH, shortUsed = 18, extra = {}) => ({
-        id: 'neon:' + label, ok: true, status: 'ok', stale: false, source: 'native agy usage · cached account observation',
+        id: 'neon:' + label, provider:'neon', ok: true, status: 'ok', source: 'fixture native usage',
         observed_at: now - 300, age_seconds: 300, error: null,
         account: {label, identity: label + '@example.test', active},
         windows: [
@@ -165,7 +165,7 @@
             resets_at: weeklyH === null ? null : now + weeklyH * 3600,
             reset_semantics: weeklyH === null ? 'unknown' : 'timestamp'},
         ],
-        provider_data: {measurement: 'native', observation_state: 'current', expired_windows: [], next_read_at: now + 2700},
+        provider_data: {},
         ...extra,
       });
       // 1. Blazing pulsing risk: 95% used with 24h left (T ≈ 7.6h, s ≈ 0.68).
@@ -201,15 +201,15 @@
       // 3. Active missing while inactive account is hot: stays quiet, never falls back to inactive account.
       headerFixture.neon = makeBatch([
         acct('personal', false, 95, 24),
-        {id: 'neon:second', ok: false, status: 'unavailable', stale: false, observed_at: null, age_seconds: null,
+        {id: 'neon:second', provider:'neon', ok: false, status: 'unavailable', observed_at: null,
           error: 'Room is unknown; no observation for this account', account: {label: 'second', active: true},
-          windows: [], provider_data: {measurement: 'unknown', observation_state: 'missing', expired_windows: [], next_read_at: now + 1800}},
+          windows: [], provider_data: {}},
       ]);
       await acctApi.refresh(true);
       await until(() => login.dataset.neonReason === 'unknown');
       check('1440 px: missing active account stays quiet even when inactive account is hot and hover names why',
         login.dataset.neonGlow === 'false' && login.dataset.neonPulse === 'false' &&
-        /Neon \(second\): room unknown/.test(login.title) && /next read/.test(login.title));
+        /second: unavailable.*not read/.test(login.title));
       // 4. Heuristic boundary & edge-case table.
       const risk = batch => w.neonLoginRisk(batch, now);
       const r0 = risk(makeBatch([acct('second', true, 0, 168)]));
@@ -231,22 +231,25 @@
         r995_1h.glow > 0.1 && r995_1h.glow < 0.3 && !r995_1h.pulse && /0\.5% left/.test(r995_1h.title) &&
         r90_2d.pulse && r95_1d.pulse && r100_1h.pulse && r100_1h.glow === 1 &&
         r60_3d.glow > 0 && r60_3d.glow < r60_4d.glow && r60_4d.glow < r80_3d.glow && r80_3d.glow < r90_2d.glow);
-      const rStaleFlag = risk(makeBatch([acct('second', true, 95, 24, 18, {ok: false, status: 'stale', stale: true,
-        provider_data: {measurement: 'native', observation_state: 'historical', expired_windows: []}})]));
+      const savedAccount=acct('second',true,95,24);
+      savedAccount.status='auth_needed';savedAccount.ok=false;
+      savedAccount.saved={windows:savedAccount.windows.map(w=>({...w,observed_at:now-300,last_sampled_at:now-200})),balances:[]};
+      savedAccount.windows=[];
+      const rSaved=risk(makeBatch([savedAccount]));
+      const rNoSaved = risk(makeBatch([acct('second', true, 95, 24, 18, {ok:false,status:'auth_needed',windows:[]})]));
       const rAgedOut = risk(makeBatch([acct('second', true, 95, 24, 18, {observed_at: now - 3700, age_seconds: 3700})]));
-      const rBatchErr = risk(makeBatch([acct('second', true, 95, 24)], {error: 'CLI failed'}));
+      const rBatchErr = risk(makeBatch([acct('second', true, 95, 24)], {saved_error: 'fixture ledger unreadable'}));
       const rResetPast = risk(makeBatch([acct('second', true, 95, -1)]));
       const rResetUnknown = risk(makeBatch([acct('second', true, 95, null)]));
-      const rPooledOnly = risk(makeBatch([{id: 'neon:host', ok: true, status: 'ok', stale: false, observed_at: now - 60,
-        account: {label: 'host'}, windows: acct('host', null, 95, 24).windows,
-        provider_data: {measurement: 'pooled_estimate', observation_state: 'pooled', expired_windows: []}}]));
-      check('Heuristic stays quiet and explains why on stale, aged-out, erroring, passed-reset, unknown-reset and pooled-only readings',
-        rStaleFlag.glow === 0 && /stale/.test(rStaleFlag.title) &&
-        rAgedOut.glow === 0 && /stale/.test(rAgedOut.title) &&
-        rBatchErr.glow === 0 && /meter error/.test(rBatchErr.title) &&
+      const rNoActive=risk(makeBatch([acct('second',false,95,24)]));
+      check('Risk uses dated saved figures, keeps live age distinct and names unavailable data without a fallback login',
+        rSaved.glow>0 && /saved/.test(rSaved.title) &&
+        rNoSaved.glow===0 && /auth_needed/.test(rNoSaved.title) &&
+        rAgedOut.glow>0 &&
+        rBatchErr.glow>0 && /saved readings unavailable/.test(rBatchErr.title) &&
         rResetPast.glow === 0 && /reset passed/.test(rResetPast.title) &&
-        rResetUnknown.glow === 0 && /reset time unknown/.test(rResetUnknown.title) &&
-        rPooledOnly.glow === 0 && /unknown/.test(rPooledOnly.title));
+        rResetUnknown.glow === 0 && /reset time not known/.test(rResetUnknown.title) &&
+        rNoActive.glow === 0 && /active login not known/.test(rNoActive.title));
       headerFixture.neon = neon;
       // 5. Desktop title-bar backup warning on the actual 1440 px header (Usage collapsed, desktop default):
       // sits right of #pane-toggles, keeps header height < 40 px and #panes stationary, expands/closes on real clicks & Escape.

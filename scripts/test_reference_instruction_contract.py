@@ -847,9 +847,9 @@ def test_account_readme_usage_route_does_not_teach_removed_cache_or_renewal():
                      "A banked-only 429", "no poll — `refresh=1` included",
                      "Claude Code `-p /context`"):
         assert obsolete not in text
-    for current in ("refresh=1", "renew=1", "not forwarded",
-                    "claude_accounts", "chatgpt_accounts", "neon_accounts",
-                    "providers", "banked-reset", "browser integration remains unresolved"):
+    for current in ("schemaVersion: 1", 'backend: "usage"', "oc_subscriptions.readings",
+                    "providers", "accounts", "saved_error", "saved_readings",
+                    "Other queries", "are 400", "HTTP 200", "HTTP 503"):
         assert current in text
 
 
@@ -857,8 +857,8 @@ def test_account_readme_neon_does_not_invent_manual_or_hourly_reading_routes():
     text = _account_readme()
     for obsolete in ("--mode record", "next hourly native read", "One shared batch serves every view"):
         assert obsolete not in text
-    for current in ("live signed-in login", "not_known", "no pooled estimate",
-                    "no manual attribution writer", "providers.neon"):
+    for current in ("provider-filtered", "provider=neon", "Every enrolled Neon login",
+                    "providers[].active", "dated `saved` windows", "no manual attribution writer"):
         assert current in text
 
 
@@ -923,7 +923,7 @@ def test_login_folder_guide_separates_enrollment_host_and_app_preparation():
 
 
 def test_running_recent_reference_points_to_proxy_facts_not_a_removed_info_flag():
-    text = REFERENCE.read_text(encoding="utf-8")
+    text = " ".join(REFERENCE.read_text(encoding="utf-8").split())
     assert "seat info SID --relay" not in text
     assert "exact proxy inventory is at `/_proxy/status?session=SID`" in text
 
@@ -933,8 +933,9 @@ def test_sidebar_quota_guide_distinguishes_browser_envelope_from_the_live_route(
     text = " ".join(text.split("* **Quota row**", 1)[1].split("* **Re-check settings**", 1)[0].split())
     for obsolete in ("same cached", "no click reads before", "5 s while the server refreshes"):
         assert obsolete not in text
-    for current in ("schemaVersion", "backend", "usage", "raw CLI object",
-                    "integration gap", "refresh=1", "not forwarded", "60 s"):
+    for current in ("schemaVersion: 1", 'backend: "usage"', "providers[].active",
+                    "last_sampled_at", "saved_error", "without a refresh query",
+                    "HTTP failures retain the last accepted reply", "60 s"):
         assert current in text
 
 
@@ -943,7 +944,8 @@ def test_quota_source_comments_do_not_claim_a_removed_server_cache():
     for obsolete in ("server gives each Claude login one bounded cache",
                      "reads the cached GET", "server-bounded and waits out a provider backoff"):
         assert obsolete not in text
-    for current in ("raw CLI object", "schemaVersion=1", "backend=usage", "not a server cache"):
+    for current in ("subscription owner supplies the one usage reply",
+                    "failed HTTP read retains the last accepted reply"):
         assert current in text
 
 
@@ -995,9 +997,9 @@ def test_phone_usage_comments_distinguish_supplied_fields_from_server_features()
                      "an explicit Refresh asks for a fresh provider read",
                      "waiting out the Claude rate limit"):
         assert obsolete not in text
-    for current in ("raw CLI object", "schemaVersion=1/backend=usage",
-                    "refresh=1 is not forwarded", "response-declared next read",
-                    "independent failure presentation remain required"):
+    for current in ("default normalized usage reply", "validating version and backend",
+                    "Accepted replies remain visible after named HTTP failures",
+                    "without a retired refresh query"):
         assert current in text
 
 

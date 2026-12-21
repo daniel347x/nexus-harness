@@ -347,7 +347,7 @@ def test_discovery_mark_gap_complete(tmp_path: Path) -> None:
 
 
 def test_empty_room_answer_zero_rows_and_malformed_keys_raise(tmp_path: Path) -> None:
-    """Conductor [ap:0HE6S9] proof: real Room._answer(items=[]) works cleanly across all 5 sites and missing keys raise."""
+    """Real Room._answer(items=[]) works at each retained ledger reader and missing keys raise."""
     store, real_room = _make_real_room()
     db = store_mod.connect(tmp_path / "usage.sqlite")
     try:
@@ -362,7 +362,7 @@ def test_empty_room_answer_zero_rows_and_malformed_keys_raise(tmp_path: Path) ->
         disc = sources_mod.discover_sessions(db, real_room, until=BASE_TS + 10.0)
         assert disc["discovered"] == 0 and disc["seen"] == 0 and disc["pages"] == 1
 
-        # Sites 2-5: proxy_exchanges / proxy_exchanges_by_account / refusals returning real Room._answer(items=[]).
+        # Login and refusal observations still read proxy and refusal records; payer readers are deleted.
         class _EmptyRoom:
             def proxy_exchanges(self, sid: str) -> dict[str, Any]:
                 return real_room._answer(items=[])
@@ -374,8 +374,6 @@ def test_empty_room_answer_zero_rows_and_malformed_keys_raise(tmp_path: Path) ->
                 return real_room._answer(items=[])
 
         empty_room = _EmptyRoom()
-        assert sources_mod._r11_chatgpt_accounts(empty_room, "ses-empty") == []
-        assert claude_mod._r11_claude_account(empty_room, "cc-empty") is None
         with db:
             login_res = login_mod.ingest_proxy_login_observations(db, empty_room, ["ses-empty"], accounts=["acct-0"])
             ref_res = refusals_mod.ingest_refusals(db, empty_room, ["ses-empty"])
@@ -396,10 +394,6 @@ def test_empty_room_answer_zero_rows_and_malformed_keys_raise(tmp_path: Path) ->
         bad_room = _LegacyKeyRoom()
         with pytest.raises(KeyError):
             sources_mod.discover_sessions(db, bad_room, until=BASE_TS + 50.0)
-        with pytest.raises(KeyError):
-            sources_mod._r11_chatgpt_accounts(bad_room, "s1")
-        with pytest.raises(KeyError):
-            claude_mod._r11_claude_account(bad_room, "s1")
         with pytest.raises(KeyError):
             login_mod.ingest_proxy_login_observations(db, bad_room, ["s1"])
         with pytest.raises(KeyError):

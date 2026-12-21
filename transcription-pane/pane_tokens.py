@@ -484,13 +484,19 @@ class Directory:
 
     @staticmethod
     def _marks(conn):
-        """Moments the window presets use: each Claude login's current weekly window (its reset less seven days)."""
+        """Each enabled Claude registry login's saved weekly reset, through the one saved reader."""
+        import oc_subscriptions
+        import usage_db_quota
         weeks = []
-        for account, resets in conn.execute(
-                "SELECT account, resets_at FROM quota_readings q WHERE provider='claude' AND window='weekly' "
-                "AND resets_at IS NOT NULL AND observed_at=(SELECT max(observed_at) FROM quota_readings "
-                "WHERE provider=q.provider AND account=q.account AND window=q.window) ORDER BY account"):
-            weeks.append({'account': account, 'from': resets - 7 * 86400, 'resetsAt': resets})
+        enrolled = oc_subscriptions.accounts('claude', include_disabled=False)
+        saved = usage_db_quota.saved_readings(conn, [account.id for account in enrolled])
+        for account in enrolled:
+            reading = saved.get(account.id)
+            window = next((w for w in (reading or {}).get('windows', [])
+                           if w['budget_period_kind'] == 'weekly' and w['rollup_kind'] == 'general' and w['resets_at'] is not None), None)
+            if window:
+                resets = window['resets_at']
+                weeks.append({'account': account.label, 'from': resets - 7 * 86400, 'resetsAt': resets})
         first = conn.execute('SELECT min(observed_at) FROM quota_readings').fetchone()[0]
         return {'claudeWeeks': weeks, 'firstMeterReading': first}
 
@@ -1056,11 +1062,7 @@ def _burn_meters(conn, lib, lo, hi):
         except ValueError:
             raw = {}
         raw = raw if isinstance(raw, dict) else {}
-        meter_kind, window_kind, parent_window, rollup_kind, window_scope_model, budget_period_kind = row[3:9]
-        balance = meter_kind == 'balance'
-        what = raw.get('balance' if balance else 'window')
-        what, who = what if isinstance(what, dict) else {}, raw.get('account') if isinstance(raw.get('account'), dict) else {}
-        data = raw.get('provider_data') if isinstance(raw.get('provider_data'), dict) else {}
+        balance = row[3] == 'balance'
         if balance:
             points = [(float(at), -float(left), None) for at, left in conn.execute(
                 f'SELECT observed_at, remaining FROM quota_readings WHERE {where} AND remaining IS NOT NULL '
@@ -1069,25 +1071,35 @@ def _burn_meters(conn, lib, lo, hi):
             points = [(float(at), float(used), None if resets is None else float(resets)) for at, used, resets in conn.execute(
                 f'SELECT observed_at, used_percent, resets_at FROM quota_readings WHERE {where} AND used_percent IS NOT NULL '
                 f'AND status IN ({marks}) ORDER BY observed_at', args + READINGS_OK)]
-        seconds = what.get('seconds') if type(what.get('seconds')) in (int, float) else None
-        model = what.get('model') if isinstance(what.get('model'), str) and what.get('model') else window_scope_model
-        meters.append({
-            'provider': str(provider), 'account': str(account), 'window': str(window), 'balance': balance, 'points': points,
-            'rank': (normalized, newest), 'label': what.get('label') or str(window), 'kind': what.get('kind'),
-            'model': model, 'scope': what.get('scope'), 'window_kind': window_kind, 'parent_window': parent_window,
-            'rollup_kind': rollup_kind, 'budget_period_kind': budget_period_kind,
-            'seconds': seconds or (_period_hours(str(window)) or 0) * 3600 or None,
-            'unit': row[1] or what.get('unit'), 'limit': row[2], 'resolution': what.get('percent_resolution'),
-            'estimated': bool(raw.get('estimated')), 'origin': who.get('origin'), 'plan': who.get('plan'),
-            'sources': [p for p in (data.get('opencode_providers') or []) if isinstance(p, str)]})
+        meters.append(_meter_description(provider, account, window, raw, row[1], row[2], row[3:9],
+                                         (normalized, newest), points))
     return meters
+
+
+def _meter_description(provider, account, window, raw, unit, limit, typed, rank, points):
+    """Classify series and saved edge meters; absent descriptions stay absent until presentation."""
+    meter_kind, window_kind, parent_window, rollup_kind, model, budget_period_kind = typed
+    balance = meter_kind == 'balance'
+    what = raw.get('balance' if balance else 'window') or {}
+    who, data = raw.get('account') or {}, raw.get('provider_data') or {}
+    seconds = what.get('seconds') if type(what.get('seconds')) in (int, float) else None
+    return {
+        'provider': str(provider), 'account': str(account), 'window': str(window), 'balance': balance, 'points': points,
+        'rank': rank, 'label': what.get('label'), 'kind': what.get('kind'),
+        'model': what.get('model') or model, 'scope': what.get('scope'), 'window_kind': window_kind,
+        'parent_window': parent_window, 'rollup_kind': rollup_kind, 'budget_period_kind': budget_period_kind,
+        'seconds': seconds or (_period_hours(str(window)) or 0) * 3600 or None,
+        'unit': unit or what.get('unit'), 'limit': limit, 'resolution': what.get('percent_resolution'),
+        'estimated': bool(raw.get('estimated')), 'origin': who.get('origin'), 'plan': who.get('plan'),
+        'sources': [p for p in (data.get('opencode_providers') or []) if isinstance(p, str)]}
 
 
 def _burn_accounts(lib, meters):
     """The meters as accounts, one per subscription: (accounts, merged, skipped). A discovered `default` is the provider's
     one file account when exactly one other label has readings and no label of that provider is an enrolled login; a
     ledger estimate joins its family's one metered account. Left out, and said: a product-scope window whose base window is
-    there (the same meter), a window no longer reported, a balance beside windows, and a second balance."""
+    there (the same meter), a window no longer reported, a balance beside windows, and a second balance.
+    A newer sparse edge contributes its stored facts without erasing richer descriptive fields."""
     labels, merged, skipped = {}, [], []
     for m in meters:
         labels.setdefault(m['provider'], {}).setdefault(m['account'], []).append(m['origin'])
@@ -1106,6 +1118,7 @@ def _burn_accounts(lib, meters):
             acct = accounts[m['provider'], label] = {'provider': m['provider'], 'account': label, 'labels': set(), 'windows': {},
                                                      'balances': {}, 'rank': (False, -1.0), 'origin': None, 'plan': None, 'sources': []}
         acct['labels'].add(m['account'])
+        acct['labels'].update(m.get('aliases') or [])
         if m['rank'] > acct['rank'] or (m['plan'] and not acct['plan']):
             acct.update(rank=max(m['rank'], acct['rank']), origin=m['origin'] or acct['origin'], plan=m['plan'] or acct['plan'])
         acct['sources'] = acct['sources'] or m['sources']
@@ -1115,7 +1128,11 @@ def _burn_accounts(lib, meters):
             slot[m['window']] = dict(m)
         else:                                                # two labels of one meter: every reading, the better description
             points = sorted(mine['points'] + m['points'])
-            mine.update(m if m['rank'] > mine['rank'] else {}, points=points)
+            if m.get('edge') or m['rank'] > mine['rank']:
+                mine.update({key: value for key, value in m.items() if value is not None and value != []})
+            mine['points'] = points
+            if m.get('edge'):
+                mine['edge'] = m['edge']
     allocator_providers, _store = _scripts_modules()
     meter_families, call_families = allocator_providers.meter_families(), allocator_providers.call_families()
     for acct in accounts.values():
@@ -1145,7 +1162,7 @@ def _burn_accounts(lib, meters):
             del accounts['ledger', estimate['account']]
     for acct in accounts.values():
         windows = acct['windows']
-        for name in [n for n, w in windows.items() if not w['points']]:
+        for name in [n for n, w in windows.items() if not w['points'] and not w.get('edge')]:
             skipped.append({'provider': acct['provider'], 'account': acct['account'], 'window': name, 'why': 'no reading in this span could be read'})
             del windows[name]
         for name in [n for n, w in windows.items()
@@ -1153,15 +1170,15 @@ def _burn_accounts(lib, meters):
             skipped.append({'provider': acct['provider'], 'account': acct['account'], 'window': name,
                             'why': 'the same meter as ' + windows[name]['parent_window']})
             del windows[name]
-        freshest = max((w['points'][-1][0] for w in windows.values()), default=None)
-        for name in [n for n, w in windows.items() if freshest - w['points'][-1][0] > BURN_GONE]:
+        freshest = max((w['points'][-1][0] for w in windows.values() if w['points']), default=None)
+        for name in [n for n, w in windows.items() if w['points'] and not w.get('edge') and freshest - w['points'][-1][0] > BURN_GONE]:
             skipped.append({'provider': acct['provider'], 'account': acct['account'], 'window': name,
                             'why': 'not reported since ' + _iso(windows[name]['points'][-1][0])})
             del windows[name]
-        balances = {n: b for n, b in acct['balances'].items() if b['points']}
+        balances = {n: b for n, b in acct['balances'].items() if b['points'] or b.get('edge')}
         keep = None
         if not windows and balances:
-            keep = max(balances, key=lambda n: (balances[n]['kind'] == 'prepaid', balances[n]['points'][-1][0]))
+            keep = max(balances, key=lambda n: (balances[n]['kind'] == 'prepaid', balances[n]['rank']))
         for name, balance in acct['balances'].items():
             if name != keep:
                 skipped.append({'provider': acct['provider'], 'account': acct['account'], 'window': name,
@@ -1287,87 +1304,36 @@ def _burn_spread(points, steps, values, trips, grid, resolution, segments, *, is
     return periods, {'step': smallest, 'rate': rate, 'pending': pending, 'moves': moves, 'topUps': top_ups}
 
 
-def _burn_newest(conn, provider, labels, window, edge, *, is_balance=False):
-    """One window's (or balance's) newest reading that was read at or before `edge`, under any of its account's labels,
-    however old: (moment, percent used or dollars left, reset time) or None. One step back on the window's own index."""
-    marks, column = ', '.join('?' * len(READINGS_OK)), 'remaining' if is_balance else 'used_percent'
-    best = None
-    for label in sorted(labels):
-        row = conn.execute(
-            f'SELECT observed_at, {column}, resets_at FROM quota_readings WHERE provider = ? AND account = ? AND window = ? '
-            f'AND observed_at <= ? AND {column} IS NOT NULL AND status IN ({marks}) ORDER BY observed_at DESC LIMIT 1',
-            (provider, label, window, edge) + READINGS_OK).fetchone()
-        if row is not None and (best is None or row[0] > best[0]):
-            best = row
-    return best
-
-
-def _now_of(pill, edge, stale_after, found=None):
-    """A pill's `now`, its meter at the ledger's edge, from its own windows: each with its newest reading (`found`: window
-    id → (moment, value, reset time), an earlier view's look-ups; without them the pill's own, a view that ends at the
-    edge), a cash balance likewise. Only what was read in the day before the edge is a reading now, whatever the view's
-    length: with none, `since` says when a meter of this subscription was last read (None: never)."""
-    def newest(key, mine, value):
-        row = (found or {}).get(key) or (mine['at'], mine[value], mine.get('resetsAt'))
-        return {'at': row[0], value: row[1], **({} if value == 'remaining' else {'resetsAt': row[2]}), 'stale': edge - row[0] > stale_after}
-    windows = [{'id': w['id'], 'label': w['label'], 'seconds': w['seconds'], 'unit': w['unit'], 'limit': w['limit'], 'model': w['model'],
-                'estimated': w['estimated'], **newest(w['id'], w['reading'], 'used')} for w in pill['windows']]
-    balance = pill.get('balance')
-    left = balance and {'id': balance['id'], 'label': balance['label'], 'kind': balance['kind'],
-                        **newest('balance:' + balance['id'], balance['reading'], 'remaining')}
-    out, read = {}, [w for w in windows if edge - w['at'] <= BURN_LEAD]
-    if read:
-        out['windows'] = read
-    if left and edge - left['at'] <= BURN_LEAD:
-        out['balance'] = left
-    if not out:
-        out['since'] = max([w['at'] for w in windows] + ([left['at']] if left else []), default=(pill.get('noMeter') or {}).get('since'))
-    return out
-
-
-def _burn_now(conn, lib, cache, pills, sources, hi, asof):
-    """Gives every pill its `now`: its subscription's meter at the ledger's edge (asof), the same whatever window the view
-    shows, for the line under the pill: its windows (or cash balance) as read in the day before the edge, else `since`,
-    when a meter of it was last read. A view that ends at the edge has it in its own newest readings. An earlier view
-    takes it from the pills of a view ending at the edge (the last quarter-hour's grid, kept in Cache.burns like any other:
-    one read per build), matched by key, else by family, account and model; where that view holds no reading of it, from
-    its own windows' newest readings that were read, looked up to the edge (`sources`: (pill key, window id) → (provider,
-    labels, window)). A family with no meter in the view that is read at the edge under pills this view does not have
-    (each login its own) gets `split`, their names. Never a reading after the edge, never a write."""
-    stale_after = READING_STALE_AFTER
-    if asof is None or hi >= asof:
-        for pill in pills:
-            pill['now'] = _now_of(pill, hi, stale_after)
-        return
-    cell = BURN_CELLS[0][1]
-    edge = _burn(conn, lib, cache, (asof - cell, cell, 1), asof, asof)['pills']
-    by_key, read = {p['key']: p for p in edge}, lambda p: 'windows' in p['now'] or 'balance' in p['now']  # noqa: E731
+def _burn_now(pills, sources, edge):
+    """Paint the already selected saved rows at the request edge; never another newest-row query."""
+    def clock(item):
+        at = item['observed_at'] if item['observed_at'] is not None else item['last_sampled_at']
+        return {'at': at, 'observedAt': item['observed_at'], 'lastSampledAt': item['last_sampled_at'],
+                'saved': True, 'stale': edge - at > READING_STALE_AFTER}
     for pill in pills:
-        who = (pill['family'], pill['account'], (pill['model'] or '').lower())
-        twin = by_key.get(pill['key']) or next((p for p in edge if (p['family'], p['account'], (p['model'] or '').lower()) == who), None)
-        if twin is not None and read(twin):
-            pill['now'] = twin['now']
-        elif pill['windows'] or pill.get('balance'):             # not read in the edge's day: when it last was
-            found = {name: _burn_newest(conn, provider, labels, window, asof, is_balance=is_balance)
-                     for (key, name), (provider, labels, window, is_balance) in sources.items()
-                     if key == pill['key']}
-            pill['now'] = _now_of(pill, asof, stale_after, found)
-        elif twin is not None:                                   # calls and no meter, then and now
-            pill['now'] = twin['now']
-        else:
-            others = [p['name'] for p in edge if p['family'] == pill['family'] and read(p)]
-            pill['now'] = {'split': others} if others else {
-                'since': _burn_since(conn, lib, {pill['family']}, asof).get(pill['family'])}
+        windows = []
+        for window in pill['windows']:
+            item = sources.get((pill['key'], window['id']))
+            if item:
+                windows.append({key: window[key] for key in ('id', 'label', 'seconds', 'unit', 'limit', 'model', 'estimated')} |
+                               {'used': item['percent_used'], 'resetsAt': item['resets_at'], **clock(item)})
+        now = {'windows': windows} if windows else {}
+        balance = pill.get('balance')
+        if balance:
+            item = sources.get((pill['key'], 'balance:' + balance['id']))
+            if item:
+                now['balance'] = {key: balance[key] for key in ('id', 'label', 'kind')} | {'remaining': item['remaining'], **clock(item)}
+        pill['now'] = now or {'since': None}
 
 
 # @beacon[
 #   id=opc-pane@_burn,
 #   slice_labels=opc-pane,opc-usage-store,opc-provider-billing,
 #   kind=ast,
-#   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf), each one's meter kind, window kind, parent window, rollup and budget period taken from the v7 typed columns (never a sliced window name), and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; timed periods grouped strictly by equal round(resets_at) in _burn_period_runs with zero gap/drop/tolerance heuristics — Tolerated: two readings whose stored resets_at straddle a half second can split one period in the chart — and cash balances with resets_at None computed over one unsplit run where decreases are spend and increases record explicit topUps without inferred resets; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Each pill's name, family and account order come from the one provider catalog (allocator_providers.subscription_family_display / account_display_order), never a hardcoded table. Every pill also carries now, its subscription's meter at the ledger's edge (burn.edge) whatever window the view shows, for the line under the pill (_burn_now: its windows or cash balance as read in the day before the edge, else since, when a meter of it was last read; a view that ends at the edge has it in its own newest readings, an earlier view takes it from the pills of a view ending at the edge, or looks its own windows' newest readings up to the edge). Never a reading after asOf or the edge, never a write. Kept in RequestWork.burns for the request.,
+#   comment=Tokens burn keeps its observation-clock chart history model dimensions and recorded-login call placement. Pill inventory adds enabled registry accounts with their actual declared origins and a saved edge reading, preserving single-subscription call placement and family names. Recorded registry-id keys join their matching bare-label series independently of current enrollment. Every edge meter comes from one saved_readings call with typed classification and stored descriptions; sparse edges retain richer descriptions, null-clock readings have empty series and saved figures remain after reset.,
 # ]
 def _burn(conn, lib, cache, grid, t, asof):
-    """The view's subscription burn for its grid (t0, bucket seconds, count) ending at t; see the beacon above."""
+    """The view's burn, preserving declared account origins and richer descriptions beside saved edge facts."""
     t0, _size, _count = grid
     off = _offset(t)
     cell, step = next(c for limit, c in BURN_CELLS if limit is None or t - t0 <= limit), BURN_STEP
@@ -1386,6 +1352,41 @@ def _burn(conn, lib, cache, grid, t, asof):
     account_order = allocator_providers.account_display_order()
     count = max(lead + 1, math.ceil((t - origin) / cell))
     meters = _burn_meters(conn, lib, origin, hi)
+    import oc_subscriptions
+    enrolled = oc_subscriptions.accounts(include_disabled=False)
+    aliases = {(a.provider, label): a.id for a in enrolled for label in (a.label, a.id)}
+    # A recorded registry-id key also identifies its legacy bare-label series, independently of current enrollment.
+    for meter in meters:
+        provider, ref = meter['provider'], meter['account']
+        prefix = provider + ':'
+        if ref.startswith(prefix) and ref != prefix:
+            aliases.setdefault((provider, ref), ref)
+            aliases.setdefault((provider, ref[len(prefix):]), ref)
+    enrolled_by_id = {a.id: a for a in enrolled}
+    enrolled_ids = set(enrolled_by_id)
+    ids = set(enrolled_ids)
+    for meter in meters:
+        original = meter['account']
+        ref = aliases.get((meter['provider'], original), original)
+        meter['account'] = ref
+        if (meter['provider'], original) in aliases:
+            meter['aliases'] = {original, ref.split(':', 1)[1]}
+        if ref.startswith(meter['provider'] + ':'):
+            ids.add(ref)
+    saved = lib.quota.saved_readings(conn, ids, until=hi if asof is None else asof)
+    typed = ('meter_kind', 'window_kind', 'parent_window', 'rollup_kind', 'window_scope_model', 'budget_period_kind')
+    for ref, reading in saved.items():
+        for item in reading['windows'] + reading['balances']:
+            raw = {**item['raw'], 'provider_data': item['provider_data']}
+            raw['estimated'] = reading['provider'] == 'ledger' or bool(item['provider_data'].get('estimated'))
+            if ref in enrolled_ids:
+                raw['account'] = {'origin': getattr(enrolled_by_id[ref], 'origin', None)}
+            meter = _meter_description(reading['provider'], ref, item['window'], raw, item['unit'], item['limit'],
+                                       [item[key] for key in typed], (True, item['last_sampled_at']), [])
+            meter['edge'] = item
+            if (reading['provider'], ref) in aliases:
+                meter['aliases'] = {ref.split(':', 1)[1]}
+            meters.append(meter)
     accounts, merged, skipped = _burn_accounts(lib, meters)
     feeders = collections.defaultdict(list)                          # call provider → the accounts its calls may burn
     for acct in accounts:
@@ -1451,20 +1452,19 @@ def _burn(conn, lib, cache, grid, t, asof):
             'pending': facts['pending'], 'periods': periods}
         if is_balance:
             body['topUps'] = facts['topUps']
-        return w['points'][-1], body
+        return (w['points'][-1] if w['points'] else (None, None, None)), body
 
     def cells(usd):
         return [[index, round(value, 4)] for index, value in sorted(usd.items())]
 
-    def source(acct, w):                                             # where a window's readings are stored: _burn_now's look-up
-        return (w['provider'], (acct['labels'] if w['provider'] == acct['provider'] else {w['account']}),
-                w['window'], bool(w['balance']))
     pills, sources = [], {}
     for acct in accounts:
         family, named = acct['family'], several[acct['family']] > 1 or acct['origin'] == ENROLLED
         title = (fam_display.get(family) or {}).get('short_name') or families.get(family) or family.removeprefix('provider:')
-        base = {'key': family + (':' + acct['account'] if named else ''), 'family': family, 'account': acct['account'],
-                'labels': sorted(acct['labels']), 'name': title + (' ' + acct['account'] if named else ''), 'model': None,
+        registry_key = acct['account'].startswith(acct['provider'] + ':')
+        display_label = acct['account'].split(':', 1)[1] if registry_key else acct['account']
+        base = {'key': acct['account'] if registry_key else family + (':' + acct['account'] if named else ''), 'family': family, 'account': acct['account'],
+                'labels': sorted(acct['labels']), 'name': title + (' ' + display_label if named else ''), 'model': None,
                 'plan': acct['plan'], 'trips': acct['trips'], 'unpriced': acct['unpriced'], 'windows': []}
         own = [w for w in acct['windows'].values() if not w['model']]
         groups = {None: base}
@@ -1475,21 +1475,22 @@ def _burn(conn, lib, cache, grid, t, asof):
                 pill = groups.get(word)
                 if pill is None:
                     pill = groups[word] = {**base, 'key': base['key'] + '/' + word, 'model': w['model'], 'windows': [],
-                                           'name': w['model'] + ' ' + acct['account'] if named else title + ' ' + w['model'],
+                                           'name': w['model'] + ' ' + display_label if named else title + ' ' + w['model'],
                                            'trips': int(sum(v[3] for at, v in acct['series'][word].items() if at >= view_step)), 'unpriced': None}
             newest, body = window(acct, w, 1 if family == 'glm' else 0)
-            sources[pill['key'], name] = source(acct, w)
+            sources[pill['key'], name] = w.get('edge')
             pill['windows'].append({
-                'id': name, 'label': w['label'], 'seconds': w['seconds'], 'unit': w['unit'] or 'percent', 'limit': w['limit'],
+                'id': name, 'label': w['label'] or name, 'seconds': w['seconds'], 'unit': w['unit'] or 'percent', 'limit': w['limit'],
                 'scope': w['scope'], 'model': w['model'], 'estimated': w['estimated'],
-                'reading': {'at': newest[0], 'used': newest[1], 'resetsAt': newest[2], 'stale': hi - newest[0] > stale_after}, **body})
+                'reading': {'at': newest[0], 'used': newest[1], 'resetsAt': newest[2], 'stale': newest[0] is None or hi - newest[0] > stale_after}, **body})
         if acct['balance'] is not None:
             w = acct['balance']
             newest, body = window(acct, w, 2)
-            sources[base['key'], w['window']] = source(acct, w)
+            sources[base['key'], w['window']] = w.get('edge')
             base['balance'] = {'id': w.get('window_kind') or w['window'].partition(':')[2] or w['window'],
-                               'label': w['label'], 'kind': w['kind'], 'unit': 'usd',
-                               'reading': {'at': newest[0], 'remaining': -newest[1], 'stale': hi - newest[0] > stale_after}, **body}
+                               'label': w['label'] or w['window'], 'kind': w['kind'], 'unit': 'usd',
+                               'reading': {'at': newest[0], 'remaining': None if newest[1] is None else -newest[1],
+                                           'stale': newest[0] is None or hi - newest[0] > stale_after}, **body}
         for pill in groups.values():
             if pill['windows'] and all(w['reading']['stale'] for w in pill['windows']) and not pill['model']:
                 pill['usd'] = cells(acct['usd'])                     # a meter gone quiet: the list-price dollars stay known
@@ -1510,7 +1511,7 @@ def _burn(conn, lib, cache, grid, t, asof):
                 account_order.index(account) if account in account_order else len(account_order), account,
                 pill['model'] or '')
     pills.sort(key=place)
-    _burn_now(conn, lib, cache, pills, sources, hi, asof)    # each pill's meter at the ledger's edge, whatever the view
+    _burn_now(pills, sources, hi if asof is None else asof)
     burn = {'asOf': hi, 'edge': hi if asof is None else asof, 'cell': cell, 'step': step, 't0': origin, 'count': count, 'lead': lead, 'offset': off,
             'over': BURN_OVER, 'cold': BURN_COLD, 'staleAfter': stale_after, 'pills': pills,
             'unmatched': [{'provider': provider, 'account': label, 'trips': trips, 'usd': round(usd, 4)}

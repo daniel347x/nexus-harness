@@ -1059,63 +1059,37 @@ def test_a_balance_is_dollars_spent_and_a_top_up_starts_a_new_stretch(meters):
     assert router['balance']['topUps'] == [{'at': T0 + 60 * M, 'amount': 104.0, 'remaining': 200.0}]
 
 
-def test_every_pill_carries_its_meter_at_the_ledgers_edge_whatever_window_the_view_shows(meters):
-    """`now` is the line under a pill: the subscription's meter at the ledger's edge (T0 + 3 h here), the same in a view
-    that ends there and in one that ended a day earlier, where each window's own `reading` is of that view's end. Only
-    what was read in the day before the edge is a reading now; otherwise it says since when."""
+def test_every_pill_carries_its_meter_at_the_ledgers_edge_whatever_window_the_view_shows(meters, monkeypatch):
+    """The one saved reader supplies the same edge figures in recent and historical views."""
+    from types import SimpleNamespace
+    import oc_subscriptions
     db, path = meters
-    EARLY, EDGE = (T0 - 30 * H, T0 - 28 * H), T0 + 3 * H
-    login = dict(origin='enrolled', resets=lambda at: T0 - 10 * H if at < T0 - 10 * H else T0 + 158 * H)   # its week reset in between
-    meter(db, 'claude', 'personal', 'weekly', [(T0 - 30 * H, 60), (T0 - 29 * H, 61), (T0 - 28 * H - 300, 62), (T0 - 9 * H, 1), (EDGE - 600, 4), (EDGE, 5)], **login)
-    meter(db, 'claude', 'personal', 'weekly:fable', [(T0 - 29 * H, 3), (EDGE - 60, 7)], model='Fable', scope='model', **login)
-    meter(db, 'openrouter', 'default', 'balance:credits', [(T0 - 30 * H, 100.0), (T0 - 29 * H, 95.0), (EDGE - 300, 42.5)], origin='discovered')
-    meter(db, 'kimi', 'main', 'monthly', [(T0 - 40 * H, 50.0), (T0 - 29 * H, 50.5), (EDGE - 5 * H, 51.25)], resets=T0 + 400 * H, seconds=None)   # last read five hours before the edge
-    meter(db, 'kimi', 'main', 'monthly', [(EDGE - 2 * H, 51.9), (EDGE - 60, 52.0)], resets=T0 + 400 * H, seconds=None, status='auth_needed')
-    meter(db, 'grok', 'main', 'weekly', [(T0 - 40 * H, 13), (T0 - 29 * H, 14), (T0 - 24 * H, 16)], resets=T0 + 80 * H)   # last read 27 hours before the edge
-    meter(db, 'grok', 'main', 'weekly', [(T0 - 10 * H, 17), (EDGE - 120, 17)], resets=T0 + 80 * H, status='stale')
-    meter(db, 'ledger', 'go', 'weekly', [(T0 + H, 2.0), (EDGE - 300, 2.4)], resets=T0 + 100 * H, sources=['opencode-go'])  # no meter then, an estimate now
-    trip(db, 'g1', T0 - 29 * H, 'opencode-go', 'cred_x', 0.25)
-    trip(db, 'c1', T0 - 29 * H, 'commandcode', '', 0.75)             # calls then; no meter then or now, and no call now
-    trip(db, 'o1', T0 - 29 * H, 'ollama-cloud', '', 0.5)             # calls then and now, never a meter
-    trip(db, 'o2', T0 + H, 'ollama-cloud', '', 0.5)
-    trip(db, 'x1', T0 + H, 'xai', 'main', 1.0)                       # Grok is called now and has no reading in the edge's day
-    trip(db, 'a1', T0 - 60 * H, 'anthropic', 'personal', 2.0)        # two days before any Claude reading: one pill for the family
-    db.commit()
-    edge, early, long = burn(path), burn(path, EARLY), burn(path, (EDGE - 4 * 86400, EDGE))
-    assert (edge['asOf'], edge['edge'], early['asOf'], early['edge'], long['edge']) == (EDGE, EDGE, T0 - 28 * H, EDGE, EDGE)
-    week = {'id': 'weekly', 'label': 'weekly', 'seconds': 604800, 'unit': 'percent', 'limit': 100.0, 'model': None, 'estimated': False}
-    assert pill(edge, 'claude:personal')['now'] == {'windows': [{**week, 'at': EDGE, 'used': 5, 'resetsAt': T0 + 158 * H, 'stale': False}]}
-    assert pill(edge, 'openrouter')['now'] == {'balance': {'id': 'credits', 'label': 'prepaid credit', 'kind': 'prepaid', 'at': EDGE - 300, 'remaining': 42.5, 'stale': False}}
-    for p in edge['pills']:                                          # a view ending at the edge: its own newest readings
-        assert [(w['at'], w['used'], w['resetsAt'], w['stale']) for w in p['now'].get('windows', [])] == [
-            tuple(w['reading'][k] for k in ('at', 'used', 'resetsAt', 'stale')) for w in p['windows'] if EDGE - w['reading']['at'] <= 86400], p['key']
-    then = pill(early, 'claude:personal')
-    assert then['windows'][0]['reading'] == {'at': T0 - 28 * H - 300, 'used': 62, 'resetsAt': T0 - 10 * H, 'stale': False}   # the view's own end
-    assert pill(early, 'openrouter')['balance']['reading']['remaining'] == 95.0 and pill(early, 'kimi')['windows'][0]['reading']['used'] == 50.5
-    for view in (early, long):                                       # the same line under the pill in every view
-        for key in ('claude:personal', 'claude:personal/fable', 'openrouter', 'kimi', 'grok', 'go'):
-            assert pill(view, key)['now'] == pill(edge, key)['now'], key
-    assert pill(early, 'claude:personal/fable')['now']['windows'][0]['used'] == 7 and pill(early, 'claude:personal/fable')['now']['windows'][0]['model'] == 'Fable'
-    assert [(w['id'], w['at'], w['used'], w['stale']) for w in pill(edge, 'kimi')['now']['windows']] == [('monthly', EDGE - 5 * H, 51.25, True)]   # old: it says how old
-    go = pill(early, 'go')                                           # without a meter in that view, read at the edge: the estimate, said as one
-    assert go['noMeter'] == {'since': None} and go['windows'] == [] and [(w['id'], w['used'], w['estimated'], w['stale']) for w in go['now']['windows']] == [('weekly', 2.4, True, False)]
-    grok = pill(early, 'grok')                                       # not read in the edge's day: since when, never that old percent
-    assert grok['windows'][0]['reading']['at'] == T0 - 29 * H and grok['now'] == {'since': T0 - 24 * H}
-    assert pill(long, 'grok')['windows'][0]['reading'] == {'at': T0 - 24 * H, 'used': 16, 'resetsAt': T0 + 80 * H, 'stale': True}   # a long view holds the reading itself
-    assert 'noMeter' in pill(burn(path, (EDGE - 900, EDGE)), 'grok') and pill(burn(path, (EDGE - 900, EDGE)), 'grok')['now'] == {'since': T0 - 24 * H}
-    assert pill(early, 'cmdcode')['now'] == {'since': None} and pill(early, 'ollama')['now'] == {'since': None}   # no meter then, none now
-    assert 'cmdcode' not in [p['key'] for p in edge['pills']] and pill(edge, 'ollama')['now'] == {'since': None}
-    older = burn(path, (T0 - 62 * H, T0 - 58 * H))                   # before any Claude reading: the family is one pill there, three logins' now
-    assert pill(older, 'claude')['noMeter'] == {'since': None} and pill(older, 'claude')['now'] == {'split': ['Claude personal', 'Fable personal']}
-    meter(db, 'claude', 'personal', 'weekly', [(EDGE + 60, 99)], **login)            # a reading past the edge is never used
-    meter(db, 'grok', 'main', 'weekly', [(EDGE + 60, 99)], resets=T0 + 80 * H)
-    db.commit()
-    assert burn(path, EARLY) == early and burn(path) == edge
-    tokens = owner(path)                                             # every answer is computed at its own request
-    body = {'schemaVersion': 1, 'bucket': 900, 'burn': True}
-    one, two = (tokens.answer({**body, 'from': f, 'to': t})[1]['burn'] for f, t in (EARLY, (T0 - 20 * H, T0 - 19 * H)))
-    assert pill(one, 'claude:personal')['now'] == pill(two, 'claude:personal')['now']
-    assert tokens.answer({**body, 'from': T0, 'to': EDGE})[1]['burn']['edge'] == EDGE
+    edge = T0 + 3 * H
+    enrolled = [SimpleNamespace(id='claude:personal', provider='claude', label='personal'),
+                SimpleNamespace(id='openrouter:wallet', provider='openrouter', label='wallet')]
+    monkeypatch.setattr(oc_subscriptions, 'accounts',
+                        lambda provider=None, **kw: [a for a in enrolled if provider is None or a.provider == provider])
+    for observed, sampled, used in ((T0 - 29 * H, T0 - 29 * H, 62), (edge, edge, 5), (edge + 60, edge + 60, 99)):
+        payload = {'providers': [], 'accounts': [
+            {'id': 'claude:personal', 'provider': 'claude', 'account': {'label': 'personal', 'origin': 'enrolled'},
+             'status': 'ok', 'observed_at': observed, 'windows': [
+                 {'id': 'weekly', 'kind': 'weekly', 'seconds': 604800, 'percent_used': used, 'resets_at': T0 + 158 * H},
+                 {'id': 'weekly:fable', 'kind': 'weekly', 'seconds': 604800, 'scope': 'model', 'model': 'Fable',
+                  'percent_used': used, 'resets_at': T0 + 158 * H}]},
+            {'id': 'openrouter:wallet', 'provider': 'openrouter', 'account': {'label': 'wallet'}, 'status': 'ok',
+             'observed_at': observed, 'balances': [{'id': 'credits', 'kind': 'prepaid', 'currency': 'USD',
+                                                   'remaining': 42.5 if used == 5 else 95}]}]}
+        monkeypatch.setattr(usage_db_quota.time, 'time', lambda: sampled)
+        usage_db_quota.sample(db, snapshot=lambda: payload)
+    recent = burn(path)
+    early = burn(path, (T0 - 30 * H, T0 - 28 * H))
+    assert {p['key']: p['now'] for p in recent['pills']} == {p['key']: p['now'] for p in early['pills']}
+    saved = pill(recent, 'claude:personal')['now']['windows'][0]
+    assert saved['used'] == 5 and saved['observedAt'] == edge and saved['lastSampledAt'] == edge
+    assert saved['saved'] is True
+    assert pill(early, 'claude:personal')['windows'][0]['reading']['used'] == 62
+    assert pill(early, 'claude:personal/fable')['now']['windows'][0]['model'] == 'Fable'
+    assert pill(recent, 'openrouter:wallet')['now']['balance']['remaining'] == 42.5
 
 
 def test_an_answer_without_burn_is_as_it_was_and_every_burn_is_computed_at_its_request(ledger):
@@ -1191,9 +1165,8 @@ def test_the_browser_burn_fixture_is_this_modules_own_answers(ledger):
     assert day['burn']['unmatched'] == [{'provider': 'openai', 'account': 'work', 'trips': 0, 'usd': 0.0}][:0]   # every login's calls carry its label here
     assert day['burn']['edge'] == wide['burn']['edge'] == T0 + 3 * H             # the line under each pill: the meter at the edge,
     assert {p['key']: p['now'] for p in wide['burn']['pills']} == {p['key']: p['now'] for p in day['burn']['pills']}   # the same in both views
-    assert by['go']['now'] == {'since': T0 - 72 * H} and by['openrouter']['now']['balance']['remaining'] == 400.0
-    assert [(w['id'], w['used'], w['stale']) for w in by['grok']['now']['windows']] == [('weekly', 13, True)]         # read two hours before the edge
-    assert [w['id'] for w in by['glm']['now']['windows']] == ['5h', 'weekly'] and by['kimi']['now']['windows'][0]['resetsAt'] == T0 + 312 * H
+    # These are deliberately legacy bare-label series rows, not registry-id saved readings.
+    assert all(p['now'] == {'since': None} for p in day['burn']['pills'])
     answers = json.loads(json.dumps({'day': day, 'wide': wide}))
     if os.environ.get('OC_WRITE_TOKENS_FIXTURE'):
         BURN_FIXTURE.write_text(json.dumps(answers, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')

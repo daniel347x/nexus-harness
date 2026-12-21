@@ -5,6 +5,7 @@ Offline tests only: every database is a temporary file, every clock a fixed stam
 from __future__ import annotations
 
 import sys
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,6 +28,9 @@ def connect(path):
 def seed(conn, provider, account, window, points, *, unit="percent", limit=100.0,
          resets=None, status="ok", meter_kind=None, raw="{}"):
     """One window's series: points are (observed_at, percent)."""
+    description=json.loads(raw)
+    description["account"]={"label":account}
+    raw=json.dumps(description)
     for observed, percent in points:
         used = percent if unit == "percent" else (None if percent is None else percent / 100.0 * limit)
         conn.execute(
@@ -34,9 +38,11 @@ def seed(conn, provider, account, window, points, *, unit="percent", limit=100.0
             " used, limit_value, remaining, used_percent, resets_at, age_seconds, status, source, raw,"
             " meter_kind)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (f"{provider}:{account}:{window}:{observed}:{percent}", observed, observed, provider, account,
+            (f"{provider}:{account}:{window}:{observed}:{percent}", observed, observed, provider, provider+":"+account,
              window, unit, used, limit, None if limit is None or used is None else limit - used, percent,
-             resets, None, status, "test", raw, meter_kind))
+              resets, None, status, "test", raw, meter_kind))
+        conn.execute("INSERT INTO quota_samples(reading_id,sampled_at,source) VALUES(?,?,?)",
+                     (f"{provider}:{account}:{window}:{observed}:{percent}", observed, "test"))
     conn.commit()
 
 
@@ -48,9 +54,11 @@ def seed_balance(conn, provider, account, balance_id, points, *, limit=26500.0):
             " used, limit_value, remaining, used_percent, resets_at, age_seconds, status, source, raw,"
             " meter_kind, rollup_kind, budget_period_kind)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (f"{provider}:{account}:{balance_id}:{observed}:{remaining}", observed, observed, provider, account,
-             "balance:" + balance_id, "usd", None, limit, remaining, None, None, None, "ok", "test", "{}",
-             "balance", "balance", "lifetime"))
+            (f"{provider}:{account}:{balance_id}:{observed}:{remaining}", observed, observed, provider, provider+":"+account,
+              "balance:" + balance_id, "usd", None, limit, remaining, None, None, None, "ok", "test", json.dumps({"account":{"label":account}}),
+              "balance", "balance", "lifetime"))
+        conn.execute("INSERT INTO quota_samples(reading_id,sampled_at,source) VALUES(?,?,?)",
+                     (f"{provider}:{account}:{balance_id}:{observed}:{remaining}", observed, "test"))
     conn.commit()
 
 
@@ -62,7 +70,7 @@ def test_display_pace_returns_the_latest_reading_per_window_and_its_line_to_aim(
     rows = quota.display_pace(path, now=NOW)
     assert len(rows) == 1
     row = rows[0]
-    assert (row["provider"], row["account"], row["window"]) == ("claude", "personal", "weekly")
+    assert (row["provider"], row["account"], row["window"]) == ("claude", "claude:personal", "weekly")
     assert row["used_percent"] == pytest.approx(18.0)
     assert row["pace"]["status"] == "known"
     assert row["pace"]["aim"] is None
@@ -109,7 +117,7 @@ def test_display_pace_orders_rows_by_pool_and_window(tmp_path):
     seed(conn, "claude", "personal", "5h", [(NOW, 5.0)], resets=NOW + 2 * HOUR)
     seed(conn, "claude", "personal", "weekly", [(NOW, 6.0)], resets=NOW + 84 * HOUR)
     assert [(r["provider"], r["account"], r["window"]) for r in quota.display_pace(conn, now=NOW)] == [
-        ("claude", "personal", "5h"), ("claude", "personal", "weekly"), ("zai", "main", "weekly")]
+        ("claude", "claude:personal", "5h"), ("claude", "claude:personal", "weekly"), ("zai", "zai:main", "weekly")]
 
 
 @pytest.mark.parametrize("aim", [0.0, -1.0, 100.5])

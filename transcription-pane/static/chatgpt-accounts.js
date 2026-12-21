@@ -8,7 +8,7 @@
 'use strict';
 (function () {
   const instances = new WeakMap();
-  const STATUS = '/api/chatgpt/accounts', SWITCH = '/api/chatgpt/account-switch', USAGE = '/api/chatgpt/usage';
+  const STATUS = '/api/chatgpt/accounts', SWITCH = '/api/chatgpt/account-switch', USAGE = '/api/usage';
   const epoch = value => typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) / 1000 : NaN;
   const duration = seconds => {
     const m = Math.max(0, Math.ceil(seconds / 60)), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60);
@@ -36,7 +36,7 @@
   //   id=opc-pane@mountChatGptAccounts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop and phone account selection with one synchronous Switch POST and native active badges. Evidence and quota painters expect different shapes from the current Room evidence and direct quota producers; dated completed/failed, banked and historical displays remain required, not implemented by these comments. Neither reading gates Switch. Status refreshes every 60 s while visible; lost Switch replies are not replayed or polled.,
+  //   comment=Desktop and phone account selection keeps native active badges and unchanged synchronous Switch while quota reads the one usage reply by the enrolled label already joined to the viewed credential. Dated saved figures and named failures never gate Switch. The separate evidence display retains its existing contract.,
   // ]
   function mount(root) {
     if (!root) return null;
@@ -141,64 +141,30 @@
       set('auth-warning', latest ? 'OpenAI authorization problem recorded ' + dateText(latest) +
         ' (' + ageText(latest.age) + '). The affected login is unknown.' : '');
     }
-    function resetText(value, now) {
-      const at = epoch(value);
-      return !Number.isFinite(at) ? 'reset time unknown' : (at <= now ? 'recorded reset passed · ' : 'resets ') +
-        new Date(at * 1000).toLocaleString() + (at > now ? ' · in ' + duration(at - now) : ' · current quota unknown');
-    }
     function paintQuota() {
-      // The route returns a direct oc_usage.chatgpt_account_usage reading, not this
-      // schemaVersion=1/backend=chatgpt-usage envelope. This is an integration gap,
-      // not a server cache or renewal. Banked, historical and independent failure displays remain required.
       paintEvidence();
-      const data = state.quota, reading = data?.chatgpt;
-      const now = data ? data.now + Math.max(0, (Date.now() - data.receivedAt) / 1000) : Date.now() / 1000;
-      const age = Number.isFinite(data?.ageSeconds) ? data.ageSeconds + Math.max(0, (Date.now() - data.receivedAt) / 1000) : null;
-      const stale = !!reading?.stale || !!data?.error || !!state.quotaError;
-      const out = [], addNote = value => out.push(node('div', value, 'account-quota-note'));
-      const warning = node('div', 'Codex quota is stale. Showing the last reading; current quota is unknown.', 'gpt-meter-warning');
-      if (part('plan')) part('plan').textContent = reading?.plan || '';
-      if (!data) addNote(state.quotaError || (state.shown ? 'Reading Codex quota…' : 'Quota unknown until a saved login is viewed.'));
-      else if (!reading?.ok && !reading?.stale) addNote('Quota unknown · ' + (reading?.error || data.error || 'no reading yet') + ' · Native switching remains available.');
-      else {
-        if (stale) out.push(warning);
-        if (reading?.limit_reached) addNote('Provider reported limit reached' + (stale ? ' in the historical reading' : ''));
-        for (const w of reading?.windows || []) {
-          const at = epoch(w.resets_at), passed = Number.isFinite(at) && at <= now;
-          const row = node('div', null, 'account-quota');
-          const known = Number.isFinite(w.percent) && !passed;
-          row.append(node('span', w.label || 'Quota window', 'account-quota-label'),
-            node('span', known ? Math.round(w.percent) + '% used' : '? used', 'account-quota-percent'),
-            node('span', resetText(w.resets_at, now), 'account-quota-reset' + (passed ? ' account-quota-reset-passed' : '')));
-          out.push(row);
-        }
-        for (const [model, m] of Object.entries(reading?.models || {})) {
-          const expired = Number.isFinite(epoch(m.available_at)) && epoch(m.available_at) <= now;
-          addNote(model + ' · ' + (stale ? 'historical availability: ' : '') + (expired ? 'availability unknown after recorded reset' :
-            m.available === true ? 'available' : m.available === false ? 'not available' + (m.available_at ? ' · ' + resetText(m.available_at, now) : '') : 'availability unknown'));
-        }
-        for (const note of reading?.notes || []) addNote(note);
-      }
-      if (reading?.account?.binding) addNote(reading.account.binding);
-      if (data?.error || state.quotaError) addNote('Last quota read: ' + (state.quotaError || data.error));
+      const data = state.quota, label = rows().find(r => r.id === state.shown)?.quota?.label;
+      const id = label ? 'chatgpt:' + label : null, now = Date.now() / 1000;
+      const reading = data?.accounts?.find(r => r.id === id);
+      const out = id && data ? window.OCAccounts.quotaRows(data, id, now) :
+        [node('div', label ? 'Reading Codex quota…' : 'Quota binding not known · Native switching remains available.', 'account-quota-note')];
+      if (part('plan')) part('plan').textContent = reading?.account?.plan || '';
+      if (state.quotaError) out.push(node('div', 'Last quota read failed: ' + state.quotaError, 'account-quota-note'));
       const quotas = part('quotas');
-      if (quotas) { quotas.setAttribute('data-stale', String(stale)); quotas.replaceChildren(...out); }
-      const retry = epoch(data?.retryAt || reading?.retry_at), wait = Number.isFinite(retry) && retry > now;
+      if (quotas) { quotas.setAttribute('data-stale', String(!!reading?.saved || !!state.quotaError)); quotas.replaceChildren(...out); }
       if (part('quota-status')) part('quota-status').textContent = name(state.shown) + ' · ' +
-        (age === null ? 'no provider reading yet' : 'read ' + duration(age) + ' ago') +
-        (stale ? ' · stale' : '') + (state.quotaBusy ? ' · updating…' : '') +
-        (wait ? ' · next read in ' + duration(retry - now) : '');
+        (reading?.status || 'not read') + (state.quotaBusy ? ' · updating…' : '');
       if (part('refresh')) part('refresh').disabled = !state.shown || state.quotaBusy;
       const banked = part('banked');
       if (banked) {
-        const credits = reading?.reset_credits, bankedNodes = [];
+        const credits = reading?.banked_resets, bankedNodes = [];
         bankedNodes.push(node('strong', 'Banked resets · ' + name(state.shown)));
         if (!Array.isArray(credits)) bankedNodes.push(node('div', 'Banked resets unknown · not a verified zero', 'account-quota-note'));
         else {
           const live = credits.filter(c => !Number.isFinite(epoch(c.expires_at)) || epoch(c.expires_at) > now)
             .sort((a, b) => (epoch(a.expires_at) || Infinity) - (epoch(b.expires_at) || Infinity));
-          bankedNodes.push(node('div', (live.length ? live.length + ' available' : 'none banked') + (stale ? ' · as of the historical reading' : ''),
-            'account-quota-note' + (stale ? ' account-quota-stale-inline' : '')));
+          bankedNodes.push(node('div', (live.length ? live.reduce((n, c) => n + (c.count || 1), 0) + ' available' : 'none banked'),
+            'account-quota-note'));
           for (const c of live) {
             const at = epoch(c.expires_at), urgent = at - now < 86400;
             const n = node('div', Number.isFinite(at) ? 'Expires ' + new Date(at * 1000).toLocaleString() + ' · in ' + duration(at - now) +
@@ -212,13 +178,14 @@
     }
     async function readQuota(id = state.shown, force = false) {
       if (!id) return;
+      const label = rows().find(r => r.id === id)?.quota?.label;
+      if (!label) { state.quota = null; state.quotaError = null; paintQuota(); return; }
       const revision = ++state.quotaRevision, statusRevision = state.statusRevision;
       state.quotaBusy = true; paintQuota();
       try {
-        const data = await json(USAGE + '?credentialId=' + encodeURIComponent(id) + (force ? '&refresh=1' : ''));
+        const data = await json(USAGE + '?account=' + encodeURIComponent('chatgpt:' + label));
         if (revision !== state.quotaRevision || statusRevision !== state.statusRevision || state.shown !== id) return;
-        if (data.backend !== 'chatgpt-usage' || data.credentialId !== id ||
-            data.chatgpt?.account?.opencode_credential_id && data.chatgpt.account.opencode_credential_id !== id) throw new Error('Foreign GPT quota reply rejected');
+        if (data.backend !== 'usage' || !data.accounts?.some(r => r.id === 'chatgpt:' + label)) throw new Error('Foreign GPT quota reply rejected');
         state.quota = {...data, receivedAt: Date.now()}; state.quotaError = null;
       } catch (error) {
         if (revision === state.quotaRevision && state.shown === id) state.quotaError = error.message;

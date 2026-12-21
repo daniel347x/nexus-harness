@@ -129,6 +129,11 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       }
       return response({body:{schemaVersion:1,version:token(),cards,states}});
     };
+    const quotaReply=q=>({schemaVersion:1,backend:'usage',generated_at:nowSec(),saved_error:null,
+      providers:[{provider:'claude',active:'claude:personal'}],accounts:q.get('provider')==='neon'?[]:
+        ['personal','work'].map(label=>({id:'claude:'+label,provider:'claude',status:'ok',ok:true,account:{label,active:label==='personal'},
+          observed_at:nowSec()-20,windows:[{id:'weekly',kind:'weekly_all',label:'weekly',percent_used:45,resets_at:nowSec()+172800}]}))
+          .filter(r=>!q.get('account')||r.id===q.get('account'))});
     // The editor and its sessions frame share one transport and one inventory, as they share the pane's origin in production.
     neon.transport=async(url,opts={})=>{
       const u=new URL(String(url),'http://inert'),q=u.searchParams,path=u.pathname,body=opts.body?JSON.parse(opts.body):null;
@@ -170,11 +175,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       if(path==='/api/chatgpt/accounts')return response({body:{schemaVersion:1,backend:'chatgpt-accounts',available:true,
         active:{known:true,credential_id:'fixture-gpt',credential_label:'Fixture GPT'},
         accounts:[{id:'fixture-gpt',label:'Fixture GPT',method:'chatgpt-token-sharing',quota:{state:'unmapped'}}],operation:null}});
-      if(path==='/api/chatgpt/usage')return response({body:{schemaVersion:1,backend:'chatgpt-usage',credentialId:q.get('credentialId'),
-        quotaState:'unmapped',now:nowSec(),ageSeconds:null,
-        chatgpt:{ok:false,account:{opencode_credential_id:q.get('credentialId')},error:'Optional fixture GPT quota is not enrolled'}}});
-      if(path==='/api/usage')return response({body:{schemaVersion:1,backend:'usage',ageSeconds:20,now:nowSec(),refreshing:false,
-        claude:{ok:true,account:{label:q.get('account')||'personal'},windows:[{label:'weekly',percent:45,resets_at:nowSec()+172800}]}}});
+      if(path==='/api/usage')return response({body:quotaReply(q)});
       if(path==='/api/tool-selection')return response({body:{epoch:'inert',revision:0,selection:null}});
       if(path==='/api/active-session')return response({body:{sessionId:null,age_s:null,revision:1}});
       if(path==='/api/pins')return response({body:{schemaVersion:1,pins:{}}});
@@ -217,11 +218,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       if(path==='/api/chatgpt/accounts')return response({body:{schemaVersion:1,backend:'chatgpt-accounts',available:true,
         active:{known:true,credential_id:'fixture-gpt',credential_label:'Fixture GPT'},
         accounts:[{id:'fixture-gpt',label:'Fixture GPT',method:'chatgpt-token-sharing',quota:{state:'unmapped'}}],operation:null}});
-      if(path==='/api/chatgpt/usage')return response({body:{schemaVersion:1,backend:'chatgpt-usage',credentialId:q.get('credentialId'),
-        quotaState:'unmapped',now:nowSec(),ageSeconds:null,
-        chatgpt:{ok:false,account:{opencode_credential_id:q.get('credentialId')},error:'Optional fixture GPT quota is not enrolled'}}});
-      if(path==='/api/usage')return response({body:{schemaVersion:1,backend:'usage',ageSeconds:20,now:nowSec(),refreshing:false,
-        claude:{ok:true,account:{label:'personal'},windows:[{label:'weekly',percent:45,resets_at:nowSec()+172800}]}}});
+      if(path==='/api/usage')return response({body:quotaReply(q)});
       if(path==='/api/tool-selection')return response({body:{epoch:'inert',revision:0,selection:null}});
       if(path==='/api/active-session')return response({body:{sessionId:null,age_s:null,revision:1}});
       if(path==='/api/pins')return response({body:{schemaVersion:1,pins:{}}});

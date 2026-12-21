@@ -108,7 +108,7 @@ def test_notice_per_changed_build_gap_set(tmp_path: Path, monkeypatch: pytest.Mo
         assert second["already_sent"] == [1, 4]
         assert len(store.read("SELECT id FROM messages")) == 2
 
-        # check_coverage drops lone-reader attribution and OPEN_STEP_S heuristic.
+        # Route coverage ignores call payers; price predicates apply even to covered routes.
         with usage_db_store.connect(usage_path) as udb:
             udb.execute(
                 "INSERT INTO calls(id, session_id, timestamp, provider, model, billing_account, api_proxy_usd, usage_known) "
@@ -132,8 +132,10 @@ def test_notice_per_changed_build_gap_set(tmp_path: Path, monkeypatch: pytest.Mo
             )
             cov = check.check_coverage(udb, [solo_reader, ledger_acct], since=0.0, until=200.0)
             by_kind = {g["kind"]: g for g in cov["gaps"]}
-            assert "ambiguous_account" in by_kind
-            assert by_kind["ambiguous_account"]["provider"] == "openai"
+            assert cov["covered_calls"] == 1
+            assert set(by_kind) == {"missing_price", "unregistered_route", "unknown_usage"}
+            assert by_kind["missing_price"]["provider"] == "openai"
+            assert all(gap["billing_account"] is None for gap in cov["gaps"])
             assert "unknown_usage" in by_kind
             assert by_kind["unknown_usage"]["calls"] == 1
     finally:

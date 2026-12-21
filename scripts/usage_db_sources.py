@@ -32,7 +32,6 @@ from usage_db_store import (
 from usage_db_turns import capped, class_of, edited_paths, tool_classes, waits_of
 
 TAP = Path.home() / ".local/state/opencode-companion/openai-usage"
-NOT_PERSISTED = "Historical account is not recorded"
 DISCOVERY_MARK_KEY = "ingest:discovery_mark"
 STANDING_ROLES_PATH = oc_standing.STANDING_ROLES_PATH
 
@@ -451,10 +450,10 @@ def settle_sessions(
 #   id=usage-db-sources@classify_sessions,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Populates ledger sessions and programs directly from Room; a program-less session gets a standing lane only from its exact first-class seat in the recoverable standing-role registry, never its title or ID.,
+#   comment=Sole writer of ledger session provider and model from Room requested_model and thinking_level from Room effort verbatim; copies requested_model and program metadata, with standing lanes only from the exact first-class seat and never a readback model or inferred effort.,
 # ]
 def classify_sessions(db, room) -> dict:
-    """Copy Room metadata and declared standing seats into the ledger; unknown ownership stays unattributed."""
+    """Copy Room's requested choice and metadata; readback models never overwrite the ledger session request."""
     roles = standing_roles()
     standing_lanes = {f"role:{name}": f"lane:{name}" for name in roles}
     sids = [
@@ -484,11 +483,7 @@ def classify_sessions(db, room) -> dict:
         seat_lane = standing_lanes.get(data.get("seat")) if program is None else None
         if seat_lane is not None:
             program = seat_lane
-        provider, model_name, level = model_parts(data.get("model") or data.get("requested_model"))
-        if provider is None and engine == "claude":
-            provider = "anthropic"
-        elif provider is None and engine == "antigravity":
-            provider = "antigravity"
+        provider, model_name, _ = model_parts(data.get("requested_model"))
         row = {
             "id": sid,
             "backend": engine,
@@ -498,9 +493,9 @@ def classify_sessions(db, room) -> dict:
             "seat_role_source": "room" if role_val else None,
             "agent": data.get("agent"),
             "provider": provider,
-            "model": model_name or data.get("model"),
+            "model": model_name,
             "requested_model": data.get("requested_model"),
-            "thinking_level": level,
+            "thinking_level": data.get("effort"),
             "parent_session": data.get("parent"),
             "socket": data.get("socket"),
             "native_id": data.get("engine_session_id"),
@@ -544,24 +539,6 @@ def classify_sessions(db, room) -> dict:
 # ------------------------------------------------------------------------------------------------ OpenCode delta ingest
 
 
-def _r11_chatgpt_accounts(room, sid: str) -> list[dict[str, Any]]:
-    """Read R11 proxy_exchanges for sid when Room exposes the locked F3 reader."""
-    if room is None or not hasattr(room, "proxy_exchanges"):
-        return []
-    resp = room.proxy_exchanges(sid)
-    if not isinstance(resp, dict):
-        raise RuntimeError(f"Room.proxy_exchanges({sid}): unexpected reply {resp!r}")
-    if resp.get("ok"):
-        items = resp["items"]
-        if not isinstance(items, list):
-            raise RuntimeError(f"Room.proxy_exchanges({sid}): malformed items {type(items).__name__}")
-        return list(items)
-    err = resp.get("error") or {}
-    if isinstance(err, dict) and err.get("code") in ("not_found", "unknown_coverage"):
-        return []
-    raise _room_error(resp, f"Room.proxy_exchanges({sid})")
-
-
 def _emit_deep_revert_notice(notice: dict[str, Any], mail_send=None) -> dict[str, Any]:
     key = notice["key"]
     body = (
@@ -576,7 +553,7 @@ def _emit_deep_revert_notice(notice: dict[str, Any], mail_send=None) -> dict[str
     return {"key": key, "sent": False, "body": body}
 
 
-def _apply_opencode_delta(db, sid: str, delta: dict[str, Any], *, is_purged: bool, r11_rows: list[dict[str, Any]]) -> Counter:
+def _apply_opencode_delta(db, sid: str, delta: dict[str, Any], *, is_purged: bool) -> Counter:
     counts = Counter()
     upsert_session(db, {"id": sid, "backend": "opencode"})
 
@@ -609,14 +586,6 @@ def _apply_opencode_delta(db, sid: str, delta: dict[str, Any], *, is_purged: boo
             "DELETE FROM tool_calls WHERE session_id=? AND message_id=? AND (is_final=0 OR order_closed=0)",
             (sid, absent_mid),
         )
-
-    # Extract ChatGPT wire_account_id strictly from R11 rows when unambiguous for a session/model.
-    r11_chatgpt_ids = {
-        r["wire_account_id"]
-        for r in r11_rows
-        if r.get("wire_account_kind") == "chatgpt_account_id" and r.get("wire_account_id")
-    }
-    session_chatgpt_acct = next(iter(r11_chatgpt_ids)) if len(r11_chatgpt_ids) == 1 else None
 
     # 2. Upsert calls (assistant & compaction).
     for call in delta.get("calls") or ():
@@ -662,12 +631,6 @@ def _apply_opencode_delta(db, sid: str, delta: dict[str, Any], *, is_purged: boo
                 final_reason = "later_closer"
         err_obj = call.get("error") if isinstance(call.get("error"), dict) else None
         provider = call.get("provider")
-        billing_account = session_chatgpt_acct if (provider == "openai" and session_chatgpt_acct) else None
-        billing_evidence = (
-            "R11 proxy_exchanges chatgpt_account_id"
-            if billing_account is not None
-            else NOT_PERSISTED
-        )
         row = {
             "id": call["id"],
             "session_id": sid,
@@ -685,8 +648,6 @@ def _apply_opencode_delta(db, sid: str, delta: dict[str, Any], *, is_purged: boo
             "streamed_duration_ms": streamed_duration_ms,
             "first_output_ms": first_output_ms,
             "source": "opencode",
-            "billing_account": billing_account,
-            "billing_evidence": billing_evidence,
             "finish": call.get("finish") if call.get("kind") == "assistant" else call.get("status"),
             "error_code": err_obj.get("type") if err_obj else None,
             "source_cost_usd": call.get("cost"),
@@ -819,10 +780,10 @@ def _apply_opencode_delta(db, sid: str, delta: dict[str, Any], *, is_purged: boo
 #   id=usage-db-sources@ingest_opencode,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Ingests unsettled OpenCode sessions exclusively via opencode_records.read_usage_delta (both calls accounting and turns/tool_calls), committing rows and marks atomically per session and emitting an act-2 notice on deep revert past fold_anchor_id.,
+#   comment=Ingests unsettled OpenCode calls and turns/tool_calls through opencode_records.read_usage_delta with atomic rows and marks and deep-revert notices; supplies no billing keys, preserving recorded payers on re-upsert and leaving new payers null.,
 # ]
 def ingest_opencode(db, room, *, request=None, mail_send=None, limit: int = opencode_records.DEFAULT_PAGE_LIMIT) -> dict:
-    """Ingest all unsettled OpenCode sessions in ingest_sessions via opencode_records.read_usage_delta."""
+    """Ingest native OpenCode deltas without producing or overwriting any call payer."""
     sessions = db.execute(
         """SELECT session_id, fork_checked, fork_created_at, mark_message_id, mark_cursor_next, fold_anchor_id
            FROM ingest_sessions
@@ -876,9 +837,8 @@ def ingest_opencode(db, room, *, request=None, mail_send=None, limit: int = open
                 request=request,
                 limit=limit,
             )
-            r11_rows = _r11_chatgpt_accounts(room, sid)
             with db:
-                applied = _apply_opencode_delta(db, sid, delta, is_purged=purged, r11_rows=r11_rows)
+                applied = _apply_opencode_delta(db, sid, delta, is_purged=purged)
             totals.update(applied)
             totals["sessions"] += 1
             totals["http_calls"] += delta.get("http_calls", 0)

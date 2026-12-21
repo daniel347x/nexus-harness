@@ -39,6 +39,13 @@ def connect(tmp_path):
     return store.connect(tmp_path / "usage.sqlite")
 
 
+def import_saved(conn, payload, source, *, sampled_at):
+    rows=quota._rows_from_reading(payload, source, sampled_at, account_override=payload["id"])
+    result=quota._persist(conn, rows, sampled_at)
+    conn.commit()
+    return result["inserted"]
+
+
 def test_import_reading_persists_typed_windows_and_repeats_idempotently(tmp_path):
     conn = connect(tmp_path)
     try:
@@ -59,28 +66,25 @@ def test_import_reading_persists_typed_windows_and_repeats_idempotently(tmp_path
 def test_sample_keeps_all_pools_separate_and_old_rows_unchanged(tmp_path, monkeypatch):
     conn = connect(tmp_path)
     try:
-        ollama = {"provider": "ollama", "account": {"label": "main"}, "status": "ok", "observed_at": quota_now,
+        ollama = {"id": "ollama:main", "provider": "ollama", "account": {"label": "main"}, "status": "ok", "observed_at": quota_now,
                   "windows": [{"id": "monthly", "unit": "usd", "used": 0, "limit": 300,
                                "percent_used": 0, "resets_at": quota_now + 600 * HOUR}]}
         quota.import_reading(conn, ollama, "fixture", sampled_at=quota_now)
         old = [dict(r) for r in conn.execute("SELECT * FROM quota_readings ORDER BY id")]
-        payload = {"subscriptions": {"accounts": [ollama] + [
-            reading(label, provider, at=quota_now - 60) for label, provider, _ in POOLS]}}
-        launcher = tmp_path / "oc.sh"
-        launcher.write_text("# Fixture only.\n")
+        payload = {"providers": [], "accounts": [ollama] + [
+            reading(label, provider, at=quota_now - 60) for label, provider, _ in POOLS]}
         calls = []
 
-        def run(command, **kwargs):
-            calls.append(command)
-            return SimpleNamespace(stdout=json.dumps(payload), stderr="", returncode=0)
+        def snapshot():
+            calls.append("snapshot")
+            return payload
 
-        monkeypatch.setattr(quota.subprocess, "run", run)
         monkeypatch.setattr(quota.time, "time", lambda: quota_now)
-        result = quota.sample(conn, launcher=launcher)
+        result = quota.sample(conn, snapshot=snapshot)
         assert result["ok"] and result["providers"] == {"ollama": 1, "ledger": 9}
-        assert calls == [["bash", str(launcher), "subscriptions", "snapshot"]]
-        assert payload["subscriptions"]["accounts"][1]["observed_at"] == quota_now - 60  # No payload mutation.
-        assert quota.sample(conn, launcher=launcher)["inserted"] == 0
+        assert calls == ["snapshot"]
+        assert payload["accounts"][1]["observed_at"] == quota_now - 60
+        assert quota.sample(conn, snapshot=snapshot)["inserted"] == 0
         assert report.quota_fits(conn, quota_now - HOUR, quota_now + 1) == []  # No circular meter fits.
         now_rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM quota_readings")}
         assert {r["id"] for r in old} <= set(now_rows)
@@ -92,14 +96,14 @@ def test_sample_keeps_all_pools_separate_and_old_rows_unchanged(tmp_path, monkey
 def test_display_pace_reads_only_the_latest_provider_reported_percent_and_reset(tmp_path):
     conn = connect(tmp_path)
     try:
-        quota.import_reading(conn, reading("claude", "anthropic", at=quota_now - 6 * HOUR,
+        import_saved(conn, reading("claude", "anthropic", at=quota_now - 6 * HOUR,
                                            percents={"weekly": 10.0}), "fixture", sampled_at=quota_now - 6 * HOUR)
-        quota.import_reading(conn, reading("claude", "anthropic", percents={"weekly": 18.0}), "fixture",
+        import_saved(conn, reading("claude", "anthropic", percents={"weekly": 18.0}), "fixture",
                              sampled_at=quota_now)
         rows = quota.display_pace(conn, now=quota_now)
         assert len(rows) == 1
         row = rows[0]
-        assert (row["provider"], row["account"], row["window"]) == ("ledger", "claude", "weekly")
+        assert (row["provider"], row["account"], row["window"]) == ("ledger", "ledger:claude", "weekly")
         assert row["used_percent"] == pytest.approx(18.0)
         assert row["pace"]["status"] == "known"
         assert row["pace"]["hours_left"] == pytest.approx(100.0)
@@ -118,7 +122,7 @@ def test_display_pace_names_a_missing_percent_or_reset_not_known(tmp_path):
     try:
         payload = reading("go", "opencode-go", percents={"5h": 10.0, "weekly": 10.0})
         payload["windows"][1]["percent_used"] = None
-        quota.import_reading(conn, payload, "fixture", sampled_at=quota_now)
+        import_saved(conn, payload, "fixture", sampled_at=quota_now)
         rows = {r["window"]: r for r in quota.display_pace(conn, now=quota_now)}
         assert rows["weekly"]["pace"]["status"] == "not known"
         assert rows["weekly"]["pace"]["line_per_hour"] is None
@@ -131,9 +135,9 @@ def test_display_pace_until_never_reads_a_reading_after_the_cut(tmp_path):
     conn = connect(tmp_path)
     try:
         cut = quota_now - 10 * HOUR
-        quota.import_reading(conn, reading("claude", "anthropic", at=cut - 6 * HOUR, percents={"weekly": 10.0}),
+        import_saved(conn, reading("claude", "anthropic", at=cut - 6 * HOUR, percents={"weekly": 10.0}),
                              "fixture", sampled_at=cut - 6 * HOUR)
-        quota.import_reading(conn, reading("claude", "anthropic", at=cut + 2 * HOUR, percents={"weekly": 40.0}),
+        import_saved(conn, reading("claude", "anthropic", at=cut + 2 * HOUR, percents={"weekly": 40.0}),
                              "fixture", sampled_at=cut + 2 * HOUR)
         assert quota.display_pace(conn, now=cut)[0]["used_percent"] == pytest.approx(40.0)
         row = quota.display_pace(conn, now=cut, until=cut)[0]
@@ -149,7 +153,7 @@ def test_display_pace_reads_a_balance_separately_from_windows(tmp_path):
         payload = reading("openrouter", "openrouter", percents={})
         payload["balances"] = [{"id": "credits", "label": "prepaid credit", "kind": "prepaid",
                                 "currency": "USD", "total": 500.0, "used": 70.0, "remaining": 430.0}]
-        quota.import_reading(conn, payload, "fixture", sampled_at=quota_now)
+        import_saved(conn, payload, "fixture", sampled_at=quota_now)
         rows = {r["window"]: r for r in quota.display_pace(conn, now=quota_now)}
         balance = rows["balance:credits"]
         assert (balance["kind"], balance["remaining"], balance["unit"]) == ("balance", 430.0, "usd")
@@ -161,7 +165,7 @@ def test_display_pace_reads_a_balance_separately_from_windows(tmp_path):
 def test_a_stale_meter_keeps_its_status_and_reports_no_invented_pace(tmp_path):
     conn = connect(tmp_path)
     try:
-        quota.import_reading(conn, reading("go", "opencode-go", at=quota_now - 2 * HOUR, status="stale",
+        import_saved(conn, reading("go", "opencode-go", at=quota_now - 2 * HOUR, status="stale",
                                            percents={"weekly": None}), "fixture", sampled_at=quota_now)
         row = next(r for r in quota.display_pace(conn, now=quota_now) if r["window"] == "weekly")
         assert row["status"] == "stale"
@@ -179,7 +183,7 @@ def test_a_model_scoped_sublimit_is_its_own_row(tmp_path):
         raw = {"kind": "weekly_scoped", "seconds": 604800, "scope": "model", "model": "Codex"}
         window = {**normalize_window_identity("chatgpt", raw), "unit": "percent", "used": 90,
                   "limit": 100, "percent_used": 90, "resets_at": quota_now + 100 * HOUR}
-        quota.import_reading(conn, {"provider": "chatgpt", "account": {"label": "main"}, "ok": True,
+        import_saved(conn, {"id": "chatgpt:main", "provider": "chatgpt", "account": {"label": "main"}, "ok": True,
                                     "status": "ok", "observed_at": quota_now, "windows": [window]},
                              "fixture", sampled_at=quota_now)
         row = quota.display_pace(conn, now=quota_now)[0]

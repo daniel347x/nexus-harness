@@ -50,16 +50,17 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
        if(path==='/api/tool-selection')return response({epoch:'inert',revision:0,selection:null});
        if(path==='/api/chatgpt/accounts')return response({schemaVersion:1,backend:'chatgpt-accounts',available:true,
          active:{known:true,credential_id:'fixture-gpt',credential_label:'Fixture GPT'},accounts:[{id:'fixture-gpt',label:'Fixture GPT',method:'chatgpt-token-sharing',quota:{state:'unmapped'}}],operation:null});
-       if(path==='/api/chatgpt/usage')return response({schemaVersion:1,backend:'chatgpt-usage',credentialId:q.get('credentialId'),quotaState:'unmapped',now:Date.now()/1000,ageSeconds:null,
-         chatgpt:{ok:false,account:{opencode_credential_id:q.get('credentialId')},error:'Optional fixture GPT quota is not enrolled'}});
       if(path==='/api/claude/accounts')return response(env({available:true,selected:{label:'personal',identity:{email:'personal@fixture.invalid',plan:'Max'}},
         accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:null}));
       if(path==='/api/usage'){
-        const label=q.get('account'),work=label==='work',now=Date.now()/1000;
-        if(!['personal','work'].includes(label))throw new Error('quota read must name its account');
-        return response({schemaVersion:1,backend:'usage',ageSeconds:20,now,refreshing:false,claude:{ok:true,account:{label},windows:[
-          {label:'weekly',percent:work?81:45,resets_at:now+172800},
-          {label:'Fable weekly',percent:work?63:40,resets_at:now+259200}]}});
+         const now=Date.now()/1000,ref=q.get('account');
+         const accounts=q.get('provider')==='neon'?[]:['personal','work'].map(label=>({
+           id:'claude:'+label,provider:'claude',status:'ok',ok:true,observed_at:now-20,account:{label,active:label==='personal'},windows:[
+             {id:'weekly',kind:'weekly_all',label:'weekly',percent_used:label==='work'?81:45,resets_at:now+172800},
+             {id:'fable',kind:'weekly_scoped',label:'Fable weekly',scope:'model',model:'Fable',percent_used:label==='work'?63:40,resets_at:now+259200}]}))
+           .filter(r=>!ref||r.id===ref);
+         return response({schemaVersion:1,backend:'usage',generated_at:now,saved_error:null,accounts,
+           providers:[{provider:'claude',active:'claude:personal'}]});
       }
       if(path==='/api/claude/events' || path==='/api/claude/target')return response(env({...t,targetInfo:t,status:'complete',events:[],branches:[],diagnostics:[]}));
       if(path==='/api/claude/context')return response(env({...t,targetRevision:Number(q.get('targetRevision')),text:inert.context,bytes:new TextEncoder().encode(inert.context).length,turns:2,users:1,readAt:Date.now(),status:'stored'}));

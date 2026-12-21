@@ -368,7 +368,9 @@ test('the window a line speaks of is the one that binds: of those longer than fi
 });
 
 test('the line under a pill is the meter itself, now: what is used of its window and when it resets, in Eastern time; an old reading, a balance and no meter say so',()=>{
-  const burn=B.day.burn,by=Object.fromEntries(burn.pills.map(p=>[p.key,p])),NOW=T0+3*H+240,say=(pill,now=NOW,b=burn)=>C.meterWords(b,pill,now,B.day.asOf),line=(key,now)=>say(by[key],now);
+  // Formatter-only values from the legacy chart fixture. Production saved clocks are proved in usage-truth.test.cjs.
+  const source=B.day.burn,burn={...source,pills:source.pills.map(({now,...p})=>({...p,now:C.pillNow(source,p,source.edge)}))};
+  const by=Object.fromEntries(burn.pills.map(p=>[p.key,p])),NOW=T0+3*H+240,say=(pill,now=NOW,b=burn)=>C.meterWords(b,pill,now,B.day.asOf),line=(key,now)=>say(by[key],now);
   assert.equal(burn.edge,T0+3*H);
   assert.deepEqual(line('claude:personal').parts,[['tk-pnow','27% of the week'],['tk-pdim',' · 01-19 03:00 ET']]);
   assert.deepEqual([line('claude:personal').text,line('claude:personal').state],['27% of the week · 01-19 03:00 ET','ok']);

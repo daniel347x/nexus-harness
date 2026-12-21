@@ -28,10 +28,7 @@ UNPRICED = "api_proxy_usd IS NULL AND usage_known=1"
 UNKNOWN_USAGE = "api_proxy_usd IS NULL AND COALESCE(usage_known,0)!=1"
 REASONS = {
     "unregistered_route": "no registry account covers this provider and model; subscription or cash use is unknown",
-    "unregistered_account": "the recorded billing identity has no matching reader account in the current registry",
-    "ambiguous_account": "the call has no recorded billing_account; reader attribution is never inferred",
-    "no_meter": "matching accounts are disabled or declare no usage meter",
-    "missing_allowance": "no enabled ledger meter has this model or '*' in settings.limits",
+    "no_meter": "enabled matching accounts declare no usage meter",
     "missing_price": "usage is recorded but api_proxy_usd is null, so the ledger counts no dollars",
     "unknown_usage": "api_proxy_usd and usage are unknown; a failed call is not proof of a missing price or charge",
 }
@@ -46,60 +43,47 @@ def _key(kind, account, provider, model, billing) -> str:
 #   id=oc-meter-check@check_coverage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Compare observed provider, model, and recorded calls.billing_account against enabled registry reader and ledger coverage without lone-reader inference or open-step wall-clock heuristics; pure read-only queries returning sorted gaps.,
+#   comment=Read one time-bounded call population grouped by provider and model; enabled non-ledger registry candidates determine coverage, while missing-price and unknown-usage predicates run independently for every group. No payer attribution; all-null prices remain null.,
 # ]
-def check_coverage(db, accounts, *, since, until, capabilities=None, aliases=None) -> dict[str, Any]:
-    """Check declared meter coverage strictly from recorded calls.billing_account and registry capabilities.
-
-    Ledger meters match providers (they do not filter billing_account). Reader meters match strictly
-    against a recorded billing_account (label, account id, credential id, or explicit alias) — never
-    by inferring a lone reader when billing_account is empty/null. UNKNOWN_USAGE uses no wall-clock
-    open-step heuristic.
-    """
+def check_coverage(db, accounts, *, since, until, capabilities=None) -> dict[str, Any]:
+    """Check route coverage and independent price gaps for since <= timestamp < until, without payer attribution."""
     import oc_subscriptions as subs
 
-    aliases = aliases or {}
     specs = [
         (a, (capabilities or {}).get(a.id) or subs.ADAPTERS[a.provider].capabilities(a, None))
         for a in accounts
+        if a.enabled and a.provider != "ledger"
     ]
     rows = db.execute(
-        "SELECT provider, model, COALESCE(billing_account,''), COUNT(*), "
-        "COALESCE(SUM(api_proxy_usd),0), MIN(timestamp), MAX(timestamp), "
+        "SELECT provider, model, COUNT(*), "
+        "SUM(api_proxy_usd), MIN(timestamp), MAX(timestamp), "
         f"SUM({UNPRICED}), SUM({UNKNOWN_USAGE}), "
         f"MIN(CASE WHEN {UNPRICED} THEN timestamp END), MAX(CASE WHEN {UNPRICED} THEN timestamp END), "
         f"MIN(CASE WHEN {UNKNOWN_USAGE} THEN timestamp END), MAX(CASE WHEN {UNKNOWN_USAGE} THEN timestamp END) "
         "FROM calls WHERE timestamp>=:since AND timestamp<:until "
-        "GROUP BY provider,model,COALESCE(billing_account,'')",
+        "GROUP BY provider,model",
         {"since": since, "until": until},
     ).fetchall()
     gaps: dict[str, dict[str, Any]] = {}
     covered_calls = total = 0
 
-    def add(kind, account, provider, model, billing, calls, usd, first, latest):
-        key = _key(kind, account, provider, model, billing)
-        entry = gaps.setdefault(
-            key,
-            {
-                "key": key,
-                "kind": kind,
-                "account": account,
-                "provider": provider,
-                "model": model,
-                "billing_account": billing,
-                "calls": 0,
-                "priced_usd": 0.0,
-                "first_call": first,
-                "latest_call": latest,
-                "reason": REASONS[kind],
-            },
-        )
-        entry["calls"] += calls
-        entry["priced_usd"] += usd
-        entry["first_call"] = min(entry["first_call"], first)
-        entry["latest_call"] = max(entry["latest_call"], latest)
+    def add(kind, account, provider, model, calls, usd, first, latest):
+        key = _key(kind, account, provider, model, None)
+        gaps[key] = {
+            "key": key,
+            "kind": kind,
+            "account": account,
+            "provider": provider,
+            "model": model,
+            "billing_account": None,
+            "calls": calls,
+            "priced_usd": usd,
+            "first_call": first,
+            "latest_call": latest,
+            "reason": REASONS[kind],
+        }
 
-    for provider, model, billed, count, usd, first, latest, unpriced, unknown, pf, pl, uf, ul in rows:
+    for provider, model, count, usd, first, latest, unpriced, unknown, pf, pl, uf, ul in rows:
         total += count
         route = f"{provider or ''}/{model or ''}"
         candidates = [
@@ -107,59 +91,16 @@ def check_coverage(db, accounts, *, since, until, capabilities=None, aliases=Non
             for a, c in specs
             if any(route.startswith(prefix) for prefix in c.get("model_families") or [])
         ]
-        ledgers = [(a, c) for a, c in candidates if a.provider == "ledger"]
-        readers = [(a, c) for a, c in candidates if a.provider != "ledger"]
-        matched = [
-            (a, c)
-            for a, c in readers
-            if billed
-            and (
-                billed in (a.id, a.label)
-                or aliases.get((provider, billed)) == a.id
-                or any(r.get("id") == billed for r in a.credentials)
-            )
-        ]
-        if any(a.enabled and c.get("read_usage") and c.get("quota_kind") != "none" for a, c in matched):
+        account = ",".join(sorted(a.id for a, _ in candidates)) or None
+        if any(c.get("read_usage") and c.get("quota_kind") != "none" for _, c in candidates):
             covered_calls += count
-            continue
-        metering = [(a, c) for a, c in ledgers if a.enabled and c.get("read_usage")]
-        if metering:
-            allowed = [
-                a for a, _ in metering
-                if isinstance(a.settings.get("limits"), dict)
-                and a.settings["limits"].get(model, a.settings["limits"].get("*"))
-            ]
-            account = ",".join(sorted(a.id for a, _ in metering))
-            if not allowed:
-                add("missing_allowance", account, provider, model, None, count, usd, first, latest)
-            else:
-                covered_calls += count - unpriced - unknown
-                account = ",".join(sorted(a.id for a in allowed))
-            if unpriced:
-                add("missing_price", account, provider, model, None, unpriced, 0, pf, pl)
-            if unknown:
-                add("unknown_usage", account, provider, model, None, unknown, 0, uf, ul)
-            continue
-        kind = (
-            "no_meter"
-            if matched or ledgers
-            else "ambiguous_account"
-            if not billed and readers
-            else "unregistered_account"
-            if readers
-            else "unregistered_route"
-        )
-        add(
-            kind,
-            ",".join(sorted(a.id for a, _ in matched or candidates)) or None,
-            provider,
-            model,
-            billed,
-            count,
-            usd,
-            first,
-            latest,
-        )
+        else:
+            kind = "no_meter" if candidates else "unregistered_route"
+            add(kind, account, provider, model, count, usd, first, latest)
+        if unpriced:
+            add("missing_price", account, provider, model, unpriced, usd, pf, pl)
+        if unknown:
+            add("unknown_usage", account, provider, model, unknown, usd, uf, ul)
     ordered = sorted(gaps.values(), key=lambda g: g["key"])
     return {
         "schema": "meter-check/1",
@@ -188,20 +129,6 @@ def canonical_gaps_json(report_or_gaps: Mapping[str, Any] | list[dict[str, Any]]
         for g in sorted(report_or_gaps, key=lambda item: str(item["key"]))
     ]
     return json.dumps(gaps, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _aliases(db, registry, since, until):
-    """Reuse the billing hook's registry mapping for retained raw credential IDs."""
-    import oc_subscriptions as subs
-
-    result = {}
-    for provider, billed in db.execute(
-        "SELECT DISTINCT provider,billing_account FROM calls WHERE timestamp>=? AND timestamp<? "
-        "AND billing_account LIKE 'cred_%'",
-        (since, until),
-    ):
-        result[provider, billed] = subs.billing_account(provider, billed, registry.path)
-    return result
 
 
 def inspect_db(db, *, since, until, registry_path: str | Path | None = None) -> dict[str, Any]:
@@ -238,7 +165,6 @@ def inspect_db(db, *, since, until, registry_path: str | Path | None = None) -> 
         registry.accounts,
         since=since,
         until=until,
-        aliases=_aliases(db, registry, since, until),
     )
     report.update(registry_source=registry.source, registry_path=registry.path, notes=registry.warnings)
     if registry.warnings:
@@ -275,7 +201,7 @@ def gap_line(gap: Mapping[str, Any]) -> str:
 
 
 def notice_text(build_id: int, gaps: list[Mapping[str, Any]], *, finished_at: float | None = None) -> str:
-    """Format one concise per-build notice body for Mail.send (key meter-check:<build_id>)."""
+    """Format retained per-build gaps for Mail.send, sorting unknown usage after the other findings."""
     when = (
         datetime.fromtimestamp(float(finished_at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if isinstance(finished_at, (int, float))
@@ -286,7 +212,7 @@ def notice_text(build_id: int, gaps: list[Mapping[str, Any]], *, finished_at: fl
         "\nThis check never switches accounts or changes policy. "
         "Read current coverage: oc.sh meter_check --json."
     )
-    rows = sorted(gaps, key=lambda g: (g.get("kind") in ("unknown_usage", "ambiguous_account"), str(g.get("key", ""))))
+    rows = sorted(gaps, key=lambda g: (g.get("kind") == "unknown_usage", str(g.get("key", ""))))
     shown: list[str] = []
     for gap in rows:
         line = "- " + gap_line(gap)
