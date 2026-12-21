@@ -87,10 +87,10 @@ def test_p8_additive_receipt_schema_preserves_part_c_and_old_geometry():
         indexes = [tuple(row) for row in store.read(
             "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name != 'session_stop_receipts' ORDER BY name"
         )]
-        assert schema.ensure(store) == 18
+        assert schema.ensure(store) == 19
         assert tuple(store.read(
             "SELECT version, min_reader_version, min_writer_version FROM engine_schema WHERE name = 'state'"
-        )[0]) == (18, 17, 18)
+        )[0]) == (19, 19, 19)
         for name, geometry in before.items():
             assert [tuple(row) for row in store.read(f"PRAGMA table_xinfo({name})")] == geometry
         assert [tuple(row) for row in store.read(
@@ -100,7 +100,7 @@ def test_p8_additive_receipt_schema_preserves_part_c_and_old_geometry():
         assert "session_stop_receipts" in tables
         assert "neon_prompt_state" not in {row["name"] for row in store.read("PRAGMA table_xinfo(sessions)")}
         assert store.read("PRAGMA integrity_check")[0][0] == "ok"
-        assert schema.ensure(store) == 18
+        assert schema.ensure(store) == 19
 
 
 @pytest.mark.parametrize("engine", ["claude", "antigravity", "opencode"])

@@ -822,9 +822,9 @@ def test_stop_with_close_records_self_close_without_aborting(tmp_path: Path) -> 
         assert rc == 0
         assert stopped == []
         _assert_self_no_abort(store, "ses_w2")
-        # The closing stop commits an everyday park (close flag unset) before the engine stop (spec [ap:8A9S5O] rev 14).
+        # The closing stop commits an act-stop (OpenCode stop_act_generation = 0, [ap:MTAN2E] rev 2).
         row = store.read("SELECT live_state, stop_act_generation FROM sessions WHERE id = ?", ("ses_w2",))[0]
-        assert (row["live_state"], row["stop_act_generation"]) == ("stopped", None)
+        assert (row["live_state"], row["stop_act_generation"]) == ("stopped", 0)
     finally:
         store.close()
 

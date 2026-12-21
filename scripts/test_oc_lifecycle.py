@@ -190,7 +190,7 @@ def _seed(
             (
                 sid, engine, role, 3 if host else None, *witness,
                 int(seat is not None), seat, 1 if seat else None, started, started_by_job,
-                live_state, activity, 3 if host and act_stopped else None,
+                live_state, activity, 3 if host and act_stopped else (0 if act_stopped else None),
                 3 if host and drained else None,
             ),
         )
@@ -1420,7 +1420,7 @@ def _seed_rev7_session(
                 started,
                 live_state,
                 activity,
-                generation if (engine != "opencode" and act_stopped) else None,
+                generation if (engine != "opencode" and act_stopped) else (0 if act_stopped else None),
                 drained_generation,
             ),
         )

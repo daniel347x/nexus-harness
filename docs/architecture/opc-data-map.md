@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-data-map`, `opc-engine`, `opc-room-api`.
 **Related diagrams:** [stores and retention](opc-stores.md) (`opc-stores`), [program core](opc-program-core.md) (`opc-program-core`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Desk rulings](opc-desk-rulings.md) (`opc-desk-rulings`), [seat allocator](opc-allocator.md) (`opc-allocator`), [host store](opc-host-store.md) (`opc-host-store`).
-**Status:** Keeper flood guard After view, locked `[ap:0PMKJE]` rev 2 (`[ap:4ADJDY]`) over lifecycle `[ap:40QKKD]` rev 8 (`[ap:QU599U]`; rev 7 `[ap:PA86LX]`; rev 6 `[ap:ZRARMH]`). The carrier's state step 13 and lifecycle steps 14–16 (`[ap:YO65YU]`) are followed by Part C's additive state step 17 and floors 17/17 (`[ap:9GJKVO]`, lock `[ap:31O55P]`), then locked stop path `[ap:4OSGL7]` rev 3 (lock `[ap:RHRGEO]`) additive state step 18: Core `session_stop_receipts` plus exact-target/history and partial native pending indexes, state version 18, writer floor 18 / reader floor 17; rev 7 added `operations` step 2 (`lifecycle_dispositions`, floors 1/1), rev 8 adds no schema step, and flood guard rev 2 adds `operations` step 3 (`flood_holds` + `idx_flood_holds_state_target`, v3, 11 tables, floors 1/1) without modifying `state`. This describes source, not publication, migration or resident activation.
+**Status:** Keeper flood guard After view, locked `[ap:0PMKJE]` rev 2 (`[ap:4ADJDY]`) over lifecycle `[ap:40QKKD]` rev 8 (`[ap:QU599U]`; rev 7 `[ap:PA86LX]`; rev 6 `[ap:ZRARMH]`). The carrier's state step 13 and lifecycle steps 14–16 (`[ap:YO65YU]`) are followed by Part C's additive state step 17 and floors 17/17 (`[ap:9GJKVO]`, lock `[ap:31O55P]`), locked stop path `[ap:4OSGL7]` rev 3 (lock `[ap:RHRGEO]`) additive state step 18 (`session_stop_receipts` + 2 indexes, writer floor 18 / reader floor 17), and `[ap:MTAN2E]` rev 2 (lock `[ap:30EQI7]`) data-only state step 19 (OpenCode `stop_act_generation = 0` backfill, zero DDL, floors 19/19); rev 7 added `operations` step 2 (`lifecycle_dispositions`, floors 1/1), rev 8 adds no schema step, and flood guard rev 2 adds `operations` step 3 (`flood_holds` + `idx_flood_holds_state_target`, v3, 11 tables, floors 1/1) without modifying `state`. This describes source, not publication, migration or resident activation.
 **WAL file-size policy:** `[ap:D6Q8XM]` rev 3 adds `Store.open`'s 64 MiB reset limit without changing the busy bound or SQLite's checkpoint ownership. This source view does not claim live activation.
 
 One SQLite file (`engine.sqlite3`, WAL, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `Store.open` F1 live-store refusals and U8-P9 shared or exclusive `<store>.maintenance.lock` flock) holds every managed-state table under single-module write authorization (`Store.write`). Write-lock waiting has one bound, `BUSY_SECONDS` = 30 s, on every engine connection. `Store.open` sets it through `sqlite3.connect(timeout=BUSY_SECONDS)` and `PRAGMA busy_timeout`, and then runs its WAL, `synchronous = FULL`, `journal_size_limit = WAL_LIMIT` (64 MiB) and `foreign_keys` pragmas. `Store.reader` sets it through `sqlite3.connect(timeout=BUSY_SECONDS)` alone and runs none of `Store.open`'s pragmas. `patience()` is a per-process override with no production caller. A `BEGIN IMMEDIATE` that cannot take the writer lock within that bound raises `database is locked`. Checkpointing is SQLite's automatic PASSIVE checkpoint (default `wal_autocheckpoint`, 1,000 pages), run after COMMIT by whichever connection committed. No engine code checkpoints the store; the reused WAL file is truncated to at most 64 MiB at each log reset. This is file-size policy, not a fairness guarantee. Every managed-state read flows through **one** read path (`scripts/engine/room.py` `Room`, including the stop-receipt reads, `I-4`). There is **zero** `records` table (`[ap:ERM79I]`), **zero** Switchboard or Docket table (`[ap:U2PV19]`), and **zero** removed `[ap:95BZJ7]` or `[ap:CDRNX9]` table.
@@ -18,8 +18,8 @@ flowchart TB
         FILL["Registered fillers in config/field_ownership.toml<br/>F1 login · F2 purge X12 only · F3 allocation · F4 App<br/>F5 supervision: act-stop X22 and seal X7; no X6 routing close<br/>F6 Desk · F8 operations"]
     end
 
-    subgraph CORE["Core state module · version 18 · five tables"]
-        T_ST[("programs · sessions · messages · cutover · session_stop_receipts<br/>sessions: live_state, last_activity_at, stop_act_generation; appended explicit_closed (NULL or integer 1)<br/>six retired columns remain NULL; all 17 explicit sessions indexes unchanged<br/>messages keep 36 columns, away, all ids and 12 indexes<br/>session_stop_receipts: stop_id PK, exact target, intent_kind, actor/entry_point/door, requester_json,<br/>finish_mode, boundary/completion/actuation/result JSON; no session FK<br/>target/history index + partial native pending index; floors 18/17")]
+    subgraph CORE["Core state module · version 19 · five tables"]
+        T_ST[("programs · sessions · messages · cutover · session_stop_receipts<br/>sessions: live_state, last_activity_at, stop_act_generation (NULL | >=1 Claude/Neon | 0 OpenCode), explicit_closed<br/>six retired columns remain NULL; all 17 explicit sessions indexes unchanged<br/>messages keep 36 columns, away, all ids and 12 indexes<br/>session_stop_receipts: stop_id PK, exact target, intent_kind, actor/entry_point/door, requester_json,<br/>finish_mode, boundary/completion/actuation/result JSON; no session FK<br/>target/history index + partial native pending index; step 19 backfill; floors 19/19")]
     end
 
     subgraph FEAT["Feature Modules in engine.sqlite3 (19 kept feature write modules / 22 kept schemas)"]
@@ -106,6 +106,23 @@ separately; no rollout coordinator, compatibility shim, feature flag or
 missing-table fallback is introduced. Branch tests are not live activation
 evidence.
 
+Locked stop-act survival `[ap:MTAN2E]` rev 2 (lock `[ap:30EQI7]`) appends
+data-only **state step 19** strictly after step 17 (`explicit_closed`, `17/17`)
+and step 18 (`session_stop_receipts`, `18/17`): one `UPDATE sessions SET
+stop_act_generation = 0 WHERE engine = 'opencode' AND live_state = 'stopped'
+AND stop_act_generation IS NULL` with zero DDL, zero column/index change, and
+floors **19/19** (excluding v18 stop writers that write `NULL` on OpenCode stops
+and v17/v18 readers that infer OpenCode `ended_by_act` from `live_state`). Step
+19 preserves the v16–v18 `ended_by_act` classification on stopped OpenCode rows
+rather than reconstructing historical authorship (Tolerated: pre-migration 404
+and failed-birth stopped rows receive `0`, while prospective 404 and failed-birth
+rows keep `NULL`; pre-migration stranded-running rows remain untouched for
+Rule C / `seat close`). Live activation follows the same Manager maintenance
+route after step 18: carrier publication → quiet store users, verified daily
+snapshot, exclusive `oc.sh engine schema-apply state --json` (`outcome='v19'`,
+row `[19, 19, 19]`, foreign keys enabled) → feature publication → resident
+reload and loaded-source verification.
+
 `sessions._record_stop` alone actively writes `explicit_closed` inside admitted
 `mark_stopped(explicit_close=True)`, and under locked stop path rev 3 also
 inserts the `session_stop_receipts` admission for every admitted `cause='act'`
@@ -173,6 +190,9 @@ flowchart TB
     FEATURE --> RECEIPT_SCHEMA["stop path rev 3 (lock RHRGEO): additive step 18<br/>session_stop_receipts + exact-target/history and partial native pending indexes<br/>no sessions/messages change; writer floor 18 / reader floor 17"]
     RECEIPT_SCHEMA --> RECEIPT_APPLY["Manager: quiet actual holders, verified backup, exclusive schema act<br/>durable v18 / 18 / 17 with foreign keys enabled"]
     RECEIPT_APPLY --> RECEIPT_FEATURE["stop path landing: receipt admission, deferred self-close, actual effect evidence<br/>Manager loads/verifies supported host and resident code before accepted work"]
+    RECEIPT_FEATURE --> STEP19_SCHEMA["stop-act rev 2 (lock 30EQI7): data-only step 19 (zero DDL)<br/>UPDATE sessions SET stop_act_generation = 0 WHERE engine='opencode'<br/>AND live_state='stopped' AND stop_act_generation IS NULL · floors 19/19"]
+    STEP19_SCHEMA --> STEP19_APPLY["Manager: quiet store users, verified backup, exclusive schema act<br/>durable v19 / 19 / 19 with foreign keys enabled"]
+    STEP19_APPLY --> STEP19_FEATURE["stop-act feature landing: OpenCode stop_act_generation=0, ended_by_act,<br/>Phase 1 settlement, oc_seat resume gate; Manager reloads residents"]
     ACTS --> X22["act stop: F5 X22 retires base_gone_id and retires deadline_id on explicit close or unowed stop<br/>Rule C idle eviction keeps one owed-work alarm; displaced_from_seat drops carried seat mail/seat_input from owes_work and skips automatic F5 rings<br/>seal: F5 X7 retires member deadline_id and base_gone_id"]
     ACTS --> CAPS["F1 / F3 count running; admitting resume runs X1<br/>observed reconcile runs no new cap admission"]
     BACKFILL --> TIMER["job:oc-lifecycle replaces the park and seat-cutoff jobs"]
@@ -202,7 +222,7 @@ SQLite cannot change a `CHECK` in place, and foreign keys must be switched outsi
 | Write module (`MODULES`) | Kept schema key(s) & version | Owned tables (`_EXACT_MODULE_TABLES` or `<module>_*`) |
 |---|---|---|
 | `engine` | `engine` (11) | `engine_schema` (step 10 dropped `engine_once`, `engine_heartbeat`, `engine_events`, `engine_restore_receipts`) |
-| `state` | `state` (18) | `programs`, `sessions`, `messages`, `cutover`, `session_stop_receipts`; lifecycle steps 14–16 remain unchanged; additive step 17 appends `explicit_closed` (NULL or integer 1) with floors 17/17; locked stop path rev 3 additive step 18 adds `session_stop_receipts` + exact-target/history index and partial native pending index (`finish_mode='after_turn' AND result_json IS NULL`) with writer floor 18 / reader floor 17. Purge scheduling belongs to History retention, never a stop hook. |
+| `state` | `state` (19) | `programs`, `sessions`, `messages`, `cutover`, `session_stop_receipts`; lifecycle steps 14–16 remain unchanged; additive step 17 appends `explicit_closed` (NULL or integer 1) with floors 17/17; locked stop path rev 3 additive step 18 adds `session_stop_receipts` + exact-target/history index and partial native pending index (`finish_mode='after_turn' AND result_json IS NULL`) with writer floor 18 / reader floor 17; locked `[ap:MTAN2E]` rev 2 data-only step 19 backfills `stop_act_generation = 0` on stopped OpenCode rows (zero DDL) with floors 19/19. Purge scheduling belongs to History retention, never a stop hook. |
 | `operations` | `operations` (3) | `opencode_restart_runs`, `opencode_restart_requests`, `standing_stand_downs`, `program_waits`, `delete_guard_mode`, `backup_deadlines`, `archive_targets`, `program_archives`, `halt_recovery_sessions`, `lifecycle_dispositions` (rev 7 additive step 2, floors 1/1), `flood_holds` (+ `idx_flood_holds_state_target`, flood guard rev 2 additive step 3, floors 1/1) |
 | `desk` | `desk` (4) | `desk_runs`, `desk_run_items`, `desk_rulings`, `desk_ruling_{bodies,notes,evidence,fates}`, `desk_modes`, `desk_relays`, `desk_counters`, `desk_seq_log` |
 | `alloc` | `alloc` (4) | `alloc_program_policy`, `alloc_queue`, `alloc_holds`, `alloc_hold_blockers`, `alloc_spikes`, `alloc_spike_{programs,families}`, `alloc_ladders`, `alloc_ladder_rungs`, `alloc_directives`, `alloc_directive_seats` |

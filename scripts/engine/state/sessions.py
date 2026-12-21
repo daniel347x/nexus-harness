@@ -252,12 +252,12 @@ def holds(tx: Any, session_id: str, seat: str) -> bool:
 #   id=engine.state.sessions@ended_by_act,
 #   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,opc-room-api,
 #   kind=ast,
-#   comment=The sole cause reader: Claude and Neon ended by our act iff the recorded stop_act_generation equals their generation; OpenCode uses its stopped live-state fact. Reconciliation never manufactures a stop act, and only a new admitted generation clears one.,
+#   comment=Sole cause reader across all three engines: stop_act_generation == generation for Claude and Neon and stop_act_generation == 0 for OpenCode, strictly independent of live_state; reconciliation neither manufactures nor clears a stop act.,
 # ]
 def ended_by_act(row: Mapping[str, Any]) -> bool:
-    """Read the stored cause independently of reconciliation's live-state mark."""
+    """Read the stored stop cause across all three engines independently of reconciliation's live_state."""
     if row["engine"] == "opencode":
-        return row["live_state"] == "stopped"
+        return row["stop_act_generation"] == 0
     return row["stop_act_generation"] is not None and row["stop_act_generation"] == row["generation"]
 
 
@@ -1656,7 +1656,7 @@ def _mark_stopped_attested(
     requester: Mapping[str, Any] | None = None,
     target_witness: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Preserve purge/X22 and atomically record admitted intent before the stopped no-op."""
+    """Record cause='act' stop_act_generation (generation on Claude/Neon, 0 on OpenCode) or cause='gone' without touching it, preserving explicit_closed, step-18 receipts, purge, and X22."""
     if explicit_close and cause != "act":
         raise StateRefused("invalid_argument", "explicit_close requires cause='act'")
     loaded_exts = identity.load_extension_fillers() if exts is None else exts
@@ -1695,7 +1695,7 @@ def _mark_stopped_attested(
     if cause == "act":
         tx.execute(
             "UPDATE sessions SET live_state = 'stopped', stop_act_generation = "
-            "CASE WHEN engine IN ('claude', 'antigravity') THEN generation ELSE NULL END WHERE id = ?",
+            "CASE WHEN engine IN ('claude', 'antigravity') THEN generation ELSE 0 END WHERE id = ?",
             (session,),
         )
         for _piece, hook in loaded_exts.hooks_for("X22"):
@@ -2507,7 +2507,7 @@ def stop(
 #   id=engine.state.sessions@mark_stopped,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Admitted stop fact writer preserves I-3, optional expect_seat authority, attested App and job scope, purge and X22. Only explicit_close=True with cause act records the independent close fact through _record_stop before the already-stopped return; repeated X22 retirement remains. Gone and ordinary native stops never author close or coverage.,
+#   comment=Admitted stop fact writer: cause='act' records stop_act_generation = generation (Claude/Neon) or 0 (OpenCode), preserves Part C explicit_closed, step-18 session_stop_receipts, I-3/expect_seat/App/job scope, purge and X22; cause='gone' writes live_state='stopped' leaving stop_act_generation untouched and never authoring close or coverage.,
 # ]
 def mark_stopped(
     tx: Any,
@@ -2701,7 +2701,7 @@ def _x1_resume_gate(
 #   id=engine.state.sessions@mark_running,
 #   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Running reconciliation records only the observed fact, without caps or cause clearing. OpenCode admission reads deletion through Room.purge, runs X1 resume gates, clears the stop cause and touches activity. Claude and Neon advance through next_generation.,
+#   comment=Reconcile=True writes live_state='running' preserving stop_act_generation with no cap admission; admitting reconcile=False checks Room.purge, runs X1 resume gates, touches activity and clears stop_act_generation = NULL even when live_state == 'running' and ended_by_act(row). Claude and Neon advance through next_generation.,
 # ]
 def mark_running(
     tx: Any,
@@ -2719,7 +2719,7 @@ def mark_running(
     exts: CoreExtensions | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Record an observation, or admit an OpenCode resume, without a second lifecycle state."""
+    """Reconcile live_state='running' preserving stop_act_generation, or admit OpenCode resume clearing it (including from reconciled-running)."""
     row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
     if row is None:
         raise StateRefused("no_session_row", f"session {session!r} has no row")
@@ -2733,7 +2733,7 @@ def mark_running(
         raise StateRefused(purge_ans["code"], purge_ans["message"])
     if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         raise StateRefused("session_deleted", f"session {session!r} is deleted")
-    if row["live_state"] == "running":
+    if row["live_state"] == "running" and not ended_by_act(row):
         return {"session": session, "changed": False}
     loaded_exts = identity.load_extension_fillers() if exts is None else exts
     check_tx_modules(tx, loaded_exts, ("X1",))

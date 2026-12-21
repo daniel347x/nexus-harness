@@ -520,8 +520,8 @@ def test_oc_room_report_turn_failure_cli_open_closed_foreign_and_malformed(
     try:
         with store.write("state") as tx:
             _seed_session(tx, "ses_open_1", engine="opencode", role="standing", seat="role:inbox", holds_seat=1)
-            # [ap:40QKKD] rev 5 §2.1/§5.3: OpenCode ended_by_act is live_state='stopped'.
-            _seed_session(tx, "ses_closed_1", engine="opencode", role="standing", seat="role:desk", holds_seat=1, live_state="stopped")
+            # [ap:MTAN2E] rev 2: OpenCode ended_by_act reads stop_act_generation == 0.
+            _seed_session(tx, "ses_closed_1", engine="opencode", role="standing", seat="role:desk", holds_seat=1, live_state="stopped", stop_act_generation=0)
     finally:
         store.close()
 

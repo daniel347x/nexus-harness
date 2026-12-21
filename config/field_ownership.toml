@@ -1761,7 +1761,7 @@ plane = "managed"
 table = "sessions"
 column = "stop_act_generation"
 owner_script = "engine.state.sessions.mark_stopped; next_generation; mark_running"
-moment = "Our stop act records the Claude or Neon generation; only admission clears it. Reconciliation preserves it. OpenCode keeps NULL."
+moment = "Our stop act records the Claude or Neon generation, or 0 for OpenCode; only admission clears it. Reconciliation preserves it."
 
 [[fields]]
 block = "engine.state.sessions"

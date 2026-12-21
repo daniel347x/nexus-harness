@@ -122,7 +122,7 @@ def _recent_activity(message: Mapping[str, Any]) -> float | None:
 #   id=oc-lifecycle@run_pass,
 #   slice_labels=opc-session-lifecycle,opc-optimizer-clock,opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=The one five-minute lifecycle look for all three engines: validate role and per-engine idle configuration and actor, read active Room.lifecycle_dispositions once, always probe read_process and reconcile running plus act-stopped undrained host rows (suppressing only process_not_known escalation for active settled/kept dispositions) and one OpenCode active roster, then apply stuck-holder replacement (Rule A), desk-run cutoff (Rule B) and engine-override/role inactivity (Rule C, skipping active kept dispositions beside warm bases while still evicting reconciled-alive settled rows). Read only stored host activity and engine turn reports, call the shared stop door with per-row failure isolation carrying the already-computed Rule B desk-cutoff versus Rule C idle provenance (oc_lifecycle.rule_b / oc_lifecycle.rule_c), and hand all remaining unsettled facts to the Desk through oc_seat.escalate_unsettled as job:oc-lifecycle.,
+#   comment=The one five-minute lifecycle look for all three engines: validate role and per-engine idle configuration and actor, read active Room.lifecycle_dispositions once, always probe read_process and reconcile running plus act-stopped undrained host rows (suppressing only process_not_known escalation for active settled/kept dispositions), reconcile OpenCode via UP-04 GET /api/session/active (active stopped -> mark_running reconcile preserving stop_act_generation; running ended_by_act absent from active -> re-verify inside Store.write('state') and settle via mark_stopped cause='gone' for execution absence only, while unreachable/error stays not known with zero settlement), then apply Rule A stuck-holder replacement, Rule B desk-run cutoff and Rule C inactivity through oc_seat.stop_session with per-row isolation and Desk escalation.,
 # ]
 def run_pass(
     store: Store, *, env: Mapping[str, Any] | None = None,
@@ -226,6 +226,16 @@ def run_pass(
                 sessions.touch_activity(tx, sid, ts)
             row["live_state"], row["last_activity_at"] = "running", max(row["last_activity_at"] or 0, ts)
             opencode[sid] = row
+        for sid in list(opencode):
+            row = opencode[sid]
+            if sid not in active and row["ended_by_act"]:
+                with store.write("state") as tx:
+                    fresh = room.session(sid, tx=tx, live=False)
+                    if fresh.get("ok") and fresh["data"]["live_state"] == "running" and fresh["data"]["ended_by_act"]:
+                        sessions.mark_stopped(tx, session=sid, cause="gone", actor=ACTOR, now=ts)
+                        row["live_state"] = "stopped"
+                        ledger["reconciled"].append(sid)
+                        del opencode[sid]
 
     warm = {row["session"] for row in _items(room.warm_bases(active_after=ts))}
     for sid, row in {**native, **opencode}.items():

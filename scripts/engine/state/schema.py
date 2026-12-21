@@ -48,7 +48,7 @@ RUNNING_PREDICATE: str = "live_state = 'running'"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=State DDL preserves steps 1-16 and appends the nullable explicit_closed integer fact with its inline NULL-or-1 CHECK in additive step 17. No sessions rebuild or index change occurs. One Store.schema transaction commits pending steps and floors 17/17; the carrier alone exposes no close writer or reader.,
+#   comment=State DDL preserves steps 1-16, step 17 (explicit_closed, floors 17/17), and step 18 (session_stop_receipts, floors 18/17), then appends data-only step 19 backfilling stop_act_generation = 0 on stopped OpenCode rows (zero DDL/index change) with floors 19/19.,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...] | RebuildTable, ...] = (
     (
@@ -459,18 +459,26 @@ STATE_SCHEMA += (
 )
 
 
+STATE_SCHEMA += (
+    (
+        "UPDATE sessions SET stop_act_generation = 0 "
+        "WHERE engine = 'opencode' AND live_state = 'stopped' AND stop_act_generation IS NULL",
+    ),
+)
+
+
 MIN_WRITER_VERSION = len(STATE_SCHEMA)
-MIN_READER_VERSION = 17
+MIN_READER_VERSION = len(STATE_SCHEMA)
 
 
 # @beacon[
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Apply the preserved lifecycle and administrative-close history, then the additive Core stop receipt table and indexes. State 18 excludes older stop writers with writer floor 18 while unchanged field readers retain floor 17; source publication is not schema or resident activation.,
+#   comment=Apply preserved steps 1-16, step 17 (explicit_closed, 17/17), step 18 (session_stop_receipts, 18/17), and data-only step 19 backfilling stop_act_generation = 0 on stopped OpenCode rows with writer and reader floors 19/19; source publication is not schema or resident activation.,
 # ]
 def ensure(store: Store) -> int:
-    """Install the additive stop receipt step with writer floor 18 and reader floor 17."""
+    """Install steps through data-only step 19 (OpenCode stop_act_generation=0 backfill) with floors 19/19."""
     return store.schema(
         SCHEMA_NAME,
         STATE_SCHEMA,

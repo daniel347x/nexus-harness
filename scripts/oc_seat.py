@@ -5078,7 +5078,7 @@ def _resume_opencode(
     host: Any,
     caller: str | None,
 ) -> dict[str, Any]:
-    """Admit a stopped OpenCode session through Core mark_running and its bound X1 resume gate."""
+    """Admit a stopped or reconciled-running act-stopped OpenCode session through Core mark_running and its bound X1 resume gate."""
     program = sess.get("program")
     if program is not None:
         prog = _require_room_program(room, program)
@@ -5101,7 +5101,7 @@ def _resume_opencode(
 #   id=oc-seat@resume_session,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Preserve the three-caller resume authority, Dan door, model admission and native drain proof. Refuse purged deletion, and login failover of a stopped row; ordinary stopped sessions resume through next_generation or OpenCode mark_running with bound cap admission. No park or close-flag wall remains.,
+#   comment=Preserve the three-caller resume authority, Dan door, model admission and native drain proof. Refuse purged deletion and login failover of a stopped row; Claude/Neon resume through next_generation, and explicit OpenCode resume admits both live_state == 'stopped' and reconciled-running ended_by_act == True rows into _resume_opencode -> mark_running(reconcile=False) clearing stop_act_generation = NULL, while ordinary running OpenCode rows still refuse not_offered.,
 # ]
 def resume_session(
     sid: str,
@@ -5321,7 +5321,7 @@ def resume_session(
             raise StateRefused("session_deleted", f"session {sid!r} is deleted")
         # Only after authority: OpenCode resumes its roster state, not a native generation.
         if engine == "opencode":
-            if not stopped:
+            if not stopped and not sess.get("ended_by_act"):
                 detail = f"session {sid!r} runs on opencode which has no generation resume"
                 _record_seat_refusal(
                     target_store,

@@ -478,9 +478,9 @@ def test_c09_feature_uses_migrated_store_without_a_missing_column_fallback(tmp_p
             _primary(tx)
             _seed(tx, "cc-feature", role="manager_sub")
     with Store.open(path, exclusive=True) as store:
-        assert schema.ensure(store) == 18
+        assert schema.ensure(store) == 19
         assert tuple(store.read("SELECT version, min_writer_version, min_reader_version "
-                                "FROM engine_schema WHERE name = 'state'")[0]) == (18, 18, 17)
+                                "FROM engine_schema WHERE name = 'state'")[0]) == (19, 19, 19)
     with _open_store(path) as store:
         receipt = _close(store, Room.over(store), Host(), "cc-feature")
         assert receipt["explicit_closed"] == 1 and receipt["explicit_close_recorded"] is True

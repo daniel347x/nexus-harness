@@ -2,22 +2,22 @@
 
 **Beacon tag:** `opc-session-lifecycle`.
 **Related diagrams:** [seat lifecycle](opc-seat-lifecycle.md), [data map](opc-data-map.md), [History](opc-trim.md), [usage](opc-usage-store.md), [Claude host](opc-claude-host-sessions.md), [Neon host](opc-neon-host.md), [OpenCode](opc-opencode-sessions.md), [Desk](opc-desk-rulings.md).
-**Contract:** [ap:40QKKD] rev 8, locked by [ap:QU599U] (rev 7 [ap:PA86LX]; rev 6 [ap:ZRARMH]; rev 4 idle override [ap:Y832I8] / [ap:0G71TF]; `retention_days = 7` in `config/session-history.json` per [ap:RIDRPO]). State steps 14–16 and floors 16/16 follow the carrier's step 13 ([ap:YO65YU]); rev 7 appends additive `operations` step 2 (`lifecycle_dispositions`, floors 1/1); rev 8 adds no schema step. Part C ([ap:9GJKVO], lock [ap:31O55P]) adds state step 17 (`explicit_closed`, floors 17/17); locked stop path [ap:4OSGL7] rev 3 (lock [ap:RHRGEO]) appends state step 18 (`session_stop_receipts`, writer floor 18 / reader floor 17). This is the joined source contract, not a publication or activation receipt.
+**Contract:** [ap:40QKKD] rev 8, locked by [ap:QU599U] (rev 7 [ap:PA86LX]; rev 6 [ap:ZRARMH]; rev 4 idle override [ap:Y832I8] / [ap:0G71TF]; `retention_days = 7` in `config/session-history.json` per [ap:RIDRPO]). State steps 14–16 and floors 16/16 follow the carrier's step 13 ([ap:YO65YU]); rev 7 appends additive `operations` step 2 (`lifecycle_dispositions`, floors 1/1); rev 8 adds no schema step. Part C ([ap:9GJKVO], lock [ap:31O55P]) adds state step 17 (`explicit_closed`, floors 17/17); locked stop path [ap:4OSGL7] rev 3 (lock [ap:RHRGEO]) appends state step 18 (`session_stop_receipts`, writer floor 18 / reader floor 17); [ap:MTAN2E] rev 2 (lock [ap:30EQI7]) appends data-only state step 19 (OpenCode `stop_act_generation = 0` backfill, floors 19/19), Phase 1 OpenCode post-turn settlement, and reconciled-running explicit resume. This is the joined source contract, not a publication or activation receipt.
 
 ## 1. Independent session facts and one deletion owner
 
 ```mermaid
 flowchart TB
-    subgraph FACTS["engine.sqlite3 · sessions · state version 18 · floors 18/17"]
+    subgraph FACTS["engine.sqlite3 · sessions · state version 19 · floors 19/19"]
         LS["live_state: running or stopped<br/>start, next_generation, mark_running, mark_stopped"]
         LA["last_activity_at: newest chat turn, tool call or our act<br/>monotonic; host record_output plus Core acts<br/>OpenCode: the loop's engine API read"]
-        CAUSE["stop_act_generation<br/>our native-generation stop writes the generation<br/>only sessions.ended_by_act interprets it"]
+        CAUSE["stop_act_generation (sole cause column across all 3 engines)<br/>NULL: none · >=1: Claude/Neon generation · 0: OpenCode<br/>only sessions.ended_by_act interprets it (independent of live_state)"]
         CLOSED["explicit_closed: NULL or integer 1<br/>only _record_stop at admitted administrative close<br/>no coverage, process-exit or purge meaning"]
     end
     PURGE[("purges.state<br/>pending, planned, deleting, purged and existing recovery states")]
     DISP[("operations.lifecycle_dispositions (operations step 2; floors 1/1)<br/>Claude and Neon only · (session, generation >= 1): settled or kept + reason<br/>sole owner: engine.operations.store via Store.write('operations')<br/>drained_generation stays host-only")]
     LOOP["job:oc-lifecycle · every five minutes<br/>one loop for all three engines · reads Room.lifecycle_dispositions(active_only=True) once"]
-    RECON["Phase 1: running rows, native act-stopped undrained rows excluding purged,<br/>and OpenCode active ids<br/>always probes read_process and reconciles alive/gone (settled and kept included)<br/>active disposition (settled or kept) suppresses only process_not_known escalation<br/>reconcile admits no new process and preserves the stop cause"]
+    RECON["Phase 1: running rows, native act-stopped undrained rows excluding purged,<br/>and OpenCode active ids (UP-04 GET /api/session/active)<br/>always probes read_process and reconciles alive/gone (settled and kept included)<br/>OpenCode running + ended_by_act absent from active: re-check inside Store.write('state')<br/>-> mark_stopped cause='gone' (execution absence only; unreachable stays not known, zero settlement)<br/>active disposition (settled or kept) suppresses only process_not_known escalation<br/>reconcile admits no new process and preserves stop_act_generation"]
     RULES["Phase 2 on running rows, in order<br/>A: replace a stuck standing holder through oc_standing (runs even if kept)<br/>B: stop an overdue unseated desk-run (runs even if kept)<br/>C: stop idle sessions past their idle limit (Claude 3 h override; else role limit),<br/>unless mid-turn, retained warm bases, or active kept disposition (settled does NOT skip Rule C)"]
     STOP["oc_seat.stop_session (sole stop door)<br/>explicit_close defaults false for lifecycle and automatic callers<br/>mark_stopped cause act; wait for passing writes; always stop engine<br/>Claude and Neon: stop_generation · OpenCode: oc_interrupt"]
     EXPLICIT["seat / Room / App / dedicated close APIs / curated page<br/>explicit_close=True"] --> STOP
@@ -39,9 +39,15 @@ flowchart TB
 
 Claude and Neon inactivity reads only `last_activity_at`, never a transcript tail.
 An unknown process or overdue unknown turn is a Desk item, not an inferred idle
-proof. OpenCode makes one active-roster call, then one recent-message call per
-running session. An unreachable server is skipped for that pass and gets its
-existing daily keyed Desk item.
+proof. OpenCode makes one `UP-04` active-roster call (`oc_client.oc_status` →
+`GET /api/session/active`): active stopped rows reconcile to `running` while
+preserving `stop_act_generation = 0`, and running rows with `ended_by_act`
+absent from the active roster re-verify inside `Store.write("state")` and settle
+back to `stopped` via `mark_stopped(cause="gone")` (execution absence only,
+skipping Phase 2). Remaining running OpenCode rows take one recent-message call
+each; HTTP 404 records `cause="gone"` without setting `stop_act_generation`. An
+unreachable or erroring server stays `not known` (skipping Phase 1 settlement
+and Phase 2) and gets its existing daily keyed Desk item.
 
 `Room.stopped_undrained_sessions` excludes only recorded `purges.state = 'purged'`
 through the stopped-undrained index and a purge primary-key join, projecting
@@ -76,7 +82,7 @@ flowchart LR
     INSPECT -->|"purged"| DELETED["returned session_deleted<br/>one keyed sender notice; App reports target_deleted"]
     INSPECT -->|"stood-down standing seat address"| HOLD["held stood_down<br/>same seat_number; direct mail still wakes"]
     INSPECT -->|"running and deliverable"| DELIVER["claim and native delivery; touch_activity"]
-    INSPECT -->|"OpenCode stopped"| OC["mark_running with X1 and F3 admission"] --> DELIVER
+    INSPECT -->|"OpenCode stopped or reconciled-running ended_by_act"| OC["mark_running(reconcile=False) with X1 and F3 admission<br/>clears stop_act_generation=NULL"] --> DELIVER
     INSPECT -->|"Claude or Neon stopped or gone"| WAIT["message remains waiting"]
     WAIT --> RECOVER["oc-session-recover · 60 seconds<br/>Room.wake_candidates; carrier away holds excluded"]
     RECOVER -->|"ended_by_act and due mail"| ORDINARY["ordinary wake<br/>no X20; no recovered_generations row"]
@@ -330,9 +336,14 @@ publication and supported host/resident loading verified before accepted work;
 source publication, schema application and loaded code are recorded
 separately. No rollout coordinator, compatibility shim, feature flag or
 missing-table fallback is introduced. Tolerated: a lifecycle pass inside
-OpenCode's final turn may leave the closed row running until ordinary idle
-eviction; a host exit inside the native self-close/final-effect window leaves
-the process to existing reconcile and Rule C idle eviction; a member that
+OpenCode's final turn reconciles the closed row to `running` while active
+(preserving `stop_act_generation = 0`) and settles it back to `stopped` on the
+next 5-minute pass once absent from `UP-04` `/api/session/active` (step 19
+backfills pre-migration stopped OpenCode rows to `0`—preserving v16–v18
+`ended_by_act` classification, including legacy 404/failed-birth rows—and leaves
+pre-migration stranded-running rows to Rule C / `seat close`); a host exit inside
+the native self-close/final-effect window leaves the process to existing
+reconcile and Rule C idle eviction; a member that
 never replies leaves the receipt collecting until existing reconcile and idle
 eviction; an external close during a deferred final turn leaves the self-close
 receipt uncompleted or its late attempt records the target already absent.

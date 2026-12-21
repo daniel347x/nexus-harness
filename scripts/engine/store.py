@@ -130,12 +130,12 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One literal schema code-version table, including state 18 for the additive stop receipt relation with writer floor 18 and reader floor 17, after administrative closure. Keep operations 3 and existing kept/retired membership; floors do not prove resident loading.,
+#   comment=One literal schema code-version table, including state 19 (data-only OpenCode stop_act_generation=0 backfill, floors 19/19) after step 17 (explicit_closed, 17/17) and step 18 (session_stop_receipts, 18/17). Keep operations 3 and existing kept/retired membership; floors do not prove resident loading.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     # Kept schemas (23 literal entries; unbuilt feature schemas land with their owning units)
     "engine": (11, "kept"),
-    "state": (18, "kept"),
+    "state": (19, "kept"),
     "seats.forks": (1, "kept"),
     "desk": (4, "kept"),
     "alloc": (4, "kept"),

@@ -87,9 +87,9 @@ def test_c08_additive_migration_preserves_all_geometry_values_references_and_ind
                     for table in ("session_supervision", "recovered_generations",
                                   "opencode_restart_requests", "standing_stand_downs", "program_waits",
                                   "delete_guard_mode", "halt_recovery_sessions", "lifecycle_dispositions")}
-        assert schema.ensure(store) == 18
+        assert schema.ensure(store) == 19
         assert tuple(store.read("SELECT version, min_writer_version, min_reader_version "
-                                "FROM engine_schema WHERE name = 'state'")[0]) == (18, 18, 17)
+                                "FROM engine_schema WHERE name = 'state'")[0]) == (19, 19, 19)
         after = [tuple(r) for r in store.read("PRAGMA table_xinfo(sessions)")]
         assert after[:-1] == geometry
         assert after[-1] == (59, "explicit_closed", "INTEGER", 0, None, 0, 0)
@@ -110,7 +110,7 @@ def test_c08_additive_migration_preserves_all_geometry_values_references_and_ind
         assert store._run("PRAGMA integrity_check").fetchone()[0] == "ok"
         changes = store.read("SELECT total_changes()")[0][0]
         schema_row = tuple(store.read("SELECT * FROM engine_schema WHERE name = 'state'")[0])
-        assert schema.ensure(store) == 18
+        assert schema.ensure(store) == 19
         assert store.read("SELECT total_changes()")[0][0] == changes
         assert tuple(store.read("SELECT * FROM engine_schema WHERE name = 'state'")[0]) == schema_row
 
@@ -199,8 +199,8 @@ def test_c09_carrier_backup_verify_then_exclusive_schema_act_on_private_v16(tmp_
     monkeypatch.setattr(store_module, "default_path", lambda: path)
     assert oc_engine.cmd_schema_apply(as_json=True) == 0
     verdict = json.loads(capsys.readouterr().out)
-    assert verdict["outcome"] == "v18"
-    assert verdict["row"] == [18, 18, 17]
+    assert verdict["outcome"] == "v19"
+    assert verdict["row"] == [19, 19, 19]
     assert verdict["foreign_keys"] == 1
     with Store.reader(path) as reader:
         assert reader.read("SELECT explicit_closed FROM sessions")[0][0] is None

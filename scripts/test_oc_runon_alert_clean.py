@@ -65,15 +65,15 @@ def _seed_opencode_session(
     live_state: str = "running",
 ) -> dict[str, str]:
     with store.write("state") as tx:
-        # [ap:40QKKD] rev 5 §2.1/§5.3: OpenCode ended_by_act reads live_state='stopped' instead of close_requested_at.
+        # [ap:MTAN2E] rev 2: OpenCode ended_by_act reads stop_act_generation == 0.
         tx.execute(
             """INSERT INTO sessions (
                 id, engine, program, socket, parent, role,
                 seat, seat_number, holds_seat, covered_seq,
-                started_at, live_state, program_kind, close_on_done
+                started_at, live_state, stop_act_generation, program_kind, close_on_done
             ) VALUES (?, 'opencode', NULL, NULL, NULL, 'worker',
-                      NULL, NULL, 0, 0, 1000.0, ?, 'freestanding', 0)""",
-            (sid, live_state),
+                      NULL, NULL, 0, 0, 1000.0, ?, ?, 'freestanding', 0)""",
+            (sid, live_state, 0 if live_state == "stopped" else None),
         )
     return {"OPENCODE_SESSION_ID": sid}
 
@@ -612,9 +612,9 @@ def test_subject_close_fence_before_capture_and_between_capture_and_mail(
         async def closing_capture(parent: str, text: str, label: str) -> str:
             captures.append(label)
             with store.write("state") as tx:
-                # [ap:40QKKD] rev 5 §2.1/§5.3: OpenCode ended_by_act reads live_state='stopped'.
+                # [ap:MTAN2E] rev 2: OpenCode ended_by_act reads stop_act_generation == 0.
                 tx.execute(
-                    "UPDATE sessions SET live_state = 'stopped' WHERE id = ?",
+                    "UPDATE sessions SET live_state = 'stopped', stop_act_generation = 0 WHERE id = ?",
                     ("ses_close_mid",),
                 )
             return "[ap:CAPMID1]"

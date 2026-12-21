@@ -275,10 +275,10 @@ def test_stop_then_seat_with_carries_and_m1(monkeypatch):
         assert out_row["stop_kind"] == "handoff"
         assert out_row["covered_seq"] == 1
         assert out_row["holds_seat"] is False
-        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.3: handoff_close_outgoing records act-stop (live_state/ended_by_act); close_requested_at retired.
+        # [ap:MTAN2E] rev 2: handoff_close_outgoing records OpenCode stop_act_generation = 0.
         assert out_row["live_state"] == "stopped"
         assert out_row["ended_by_act"] is True
-        assert out_row["stop_act_generation"] is None
+        assert out_row["stop_act_generation"] == 0
 
         seat = room.seat("program:[ap:HND001]")["data"]
         assert seat["holder"] == "ses_succ_2"
@@ -343,10 +343,10 @@ def test_handoff_m1_body_authority_first_note_variants(monkeypatch, note_text, e
         out_row = room.session("ses_out_1", live=False)["data"]
         assert out_row["stop_kind"] == "handoff"
         assert out_row["holds_seat"] is False
-        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.3: handoff_close_outgoing records act-stop; close_requested_at retired.
+        # [ap:MTAN2E] rev 2: handoff_close_outgoing records OpenCode stop_act_generation = 0.
         assert out_row["live_state"] == "stopped"
         assert out_row["ended_by_act"] is True
-        assert out_row["stop_act_generation"] is None
+        assert out_row["stop_act_generation"] == 0
 
         seat = room.seat("program:[ap:HND001]")["data"]
         assert seat["holder"] == "ses_succ_m1"
@@ -406,10 +406,10 @@ def test_close_request_in_the_seating(monkeypatch):
             no_wait=True, store=store, room=room, catalog=_CATALOG, env=env, now=300.0,
         )
         out_row = room.session("ses_out_1", live=False)["data"]
-        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.3: seating's handoff_close_outgoing records act-stop (live_state/ended_by_act) and stop records last_activity_at; close_requested_* retired.
+        # [ap:MTAN2E] rev 2: seating's handoff_close_outgoing records OpenCode stop_act_generation = 0 and last_activity_at.
         assert out_row["live_state"] == "stopped"
         assert out_row["ended_by_act"] is True
-        assert out_row["stop_act_generation"] is None
+        assert out_row["stop_act_generation"] == 0
         assert out_row["last_activity_at"] == 300.0
         assert "close_requested_at" not in out_row
         assert "close_requested_by" not in out_row
@@ -473,10 +473,10 @@ def test_losing_act_closes_its_successor(monkeypatch):
         assert exc.value.code == "holder_changed"
         # Losing successor is stopped via stop_session (act-stop) and interrupted; winner keeps seat.
         loser_row = room.session("ses_loser_succ", live=False)["data"]
-        # [ap:40QKKD] rev 5 §2.1/§2.2/§4.1: stop_session writes live_state='stopped'/ended_by_act; close_requested_* retired.
+        # [ap:MTAN2E] rev 2: stop_session writes OpenCode live_state='stopped' with stop_act_generation = 0.
         assert loser_row["live_state"] == "stopped"
         assert loser_row["ended_by_act"] is True
-        assert loser_row["stop_act_generation"] is None
+        assert loser_row["stop_act_generation"] == 0
         assert loser_row["holds_seat"] is False
         assert "ses_loser_succ" in interrupted
         assert room.seat("program:[ap:HND001]")["data"]["holder"] == "ses_winner"

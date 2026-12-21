@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-opencode-sessions`.
 **Related diagrams:** [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [PTY daemon](opc-pty.md) (`opc-pty`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`), [runtime compatibility](opc-runtime-compat.md) (`opc-runtime-compat`), [proxy and plugins](opc-proxy-plugins.md) (`opc-proxy-plugins`), [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`).
-**Status:** After `[ap:KAP9LR]` rev 1 over Before `978a31df3` and carrier integration `d2f3e6e7c`: §2 adds `Room.opencode_input_turn(message_id)`, reading inbox first and correlating `messages.native_id` with the descending native message stream outside the state snapshot. Existing session-wide turn, context, outcome and bulk reads are unchanged. Preserves Programs rev 6 canonical effort / selected-session Location discovery / Model.Ref+204 switch, Context Split A, and published Split B failure router/emitter, and carries `[ap:B4PRIO]` rev 2.1 role-matched launch doctrine through the one native `launch-doctrine` InstructionEntry owner with the shared outside-home worker Location. **Stop path After:** locked [ap:4OSGL7] rev 3 (lock [ap:RHRGEO]) adds Core state step 18 `session_stop_receipts` (writer floor 18 / reader floor 17): an exact OpenCode self-close records the accepted Core stop and the adapter's actual no-abort disposition; external close still calls `oc_interrupt` and records its actual HTTP outcome, with no pending-receipt completion pass. Source publication, installation and resident activation remain separate. Existing account-switch seam `[ap:UC8EUD]` retains its own changed-dependency review.
+**Status:** After `[ap:KAP9LR]` rev 1 over Before `978a31df3` and carrier integration `d2f3e6e7c`: §2 adds `Room.opencode_input_turn(message_id)`, reading inbox first and correlating `messages.native_id` with the descending native message stream outside the state snapshot. Existing session-wide turn, context, outcome and bulk reads are unchanged. Preserves Programs rev 6 canonical effort / selected-session Location discovery / Model.Ref+204 switch, Context Split A, and published Split B failure router/emitter, and carries `[ap:B4PRIO]` rev 2.1 role-matched launch doctrine through the one native `launch-doctrine` InstructionEntry owner with the shared outside-home worker Location. **Stop path & stop-act After:** locked [ap:4OSGL7] rev 3 (lock [ap:RHRGEO]) adds Core state step 18 `session_stop_receipts` (writer floor 18 / reader floor 17): an exact OpenCode self-close records the accepted Core stop and the adapter's actual no-abort disposition; external close still calls `oc_interrupt` and records its actual HTTP outcome, with no pending-receipt completion pass. Locked [ap:MTAN2E] rev 2 (lock [ap:30EQI7]) appends data-only state step 19 (backfilling stopped OpenCode rows to `stop_act_generation = 0`, floors 19/19): OpenCode `cause='act'` stops record `stop_act_generation = 0`, `sessions.ended_by_act` reads `stop_act_generation == 0` strictly independently of `live_state`, `oc_lifecycle.run_pass` Phase 1 settles reconciled-running act-stopped rows absent from `UP-04` `/api/session/active` (re-checked inside `Store.write('state')`; unreachable stays `not known`), and `oc_seat.resume_session` + admitting `mark_running(reconcile=False)` clear `stop_act_generation = NULL` from both `stopped` and reconciled-`running` rows. Source publication, installation and resident activation remain separate. Existing account-switch seam `[ap:UC8EUD]` retains its own changed-dependency review.
 
 OpenCode runs as its own WSL background service (`opencode serve`, loopback origin from `config/transport_routes.json` `opencode_base`, Basic auth from `~/.config/opencode/service.json`). Companion scripts address it solely through `scripts/oc_client.py` (mutations/prompts/live probes) and `scripts/opencode_records.py` (pure conversation/usage decoding), while every managed-state fact lives in `engine.sqlite3` (`Room`).
 
@@ -52,28 +52,31 @@ flowchart TD
     RUN -->|"captured fresh worker cwd"| PREP
     CHECK --> CLI
 ```
-Lifecycle After, [ap:40QKKD] rev 3: OpenCode keeps its native session on disk
+Lifecycle After, [ap:40QKKD] rev 3 + [ap:MTAN2E] rev 2 (lock [ap:30EQI7]): OpenCode keeps its native session on disk
 while the companion roster says running or stopped. It has no per-session
 process witness or native-generation crash recovery. State steps 14–16 use
 floors 16/16; Part C [ap:9GJKVO] rev 2 adds step 17 and floors 17/17; locked
 stop path [ap:4OSGL7] rev 3 adds step 18 `session_stop_receipts` (writer floor
-18, reader floor 17). Source publication and live activation remain separate.
+18, reader floor 17); [ap:MTAN2E] rev 2 adds data-only step 19 (`stop_act_generation = 0`
+backfill, floors 19/19). Source publication and live activation remain separate.
 
 ```mermaid
-flowchart LR
-    SEND["Mail pass or explicit resume<br/>App retains its existing Dan door"] --> DELETED{"purged?"}
+flowchart TB
+    STOP_ACT["Any OpenCode stop act: handoff · card --close / close_on_done ·<br/>stop_session · standing · seal · Rule C"] --> MARK_STOP["sessions._mark_stopped_attested(cause='act')<br/>live_state='stopped' · stop_act_generation=0<br/>+ stop receipt (external close -> oc_interrupt; exact self-close -> no_abort)"]
+    MARK_STOP --> FACT[("sessions.stop_act_generation (sole cause column)<br/>NULL: none · >=1: Claude/Neon generation · 0: OpenCode<br/>sole reader: sessions.ended_by_act (independent of live_state)")]
+    LOOP["oc_lifecycle.run_pass Phase 1<br/>oc_client.oc_status() -> GET /api/session/active (UP-04)"]
+    LOOP -->|"OSError / OpenCodeError"| UNREACH["not known: escalate unreachable<br/>skip else-arm; zero settlement"]
+    LOOP -->|"sid in active & live_state='stopped'"| RECON_UP["sessions.mark_running(reconcile=True)<br/>live_state='running' · stop_act_generation preserved (0)<br/>touch_activity; no cap admission"]
+    LOOP -->|"running & ended_by_act & sid not in active"| RECHECK["Store.write('state'): re-read Room.session in tx<br/>still running & ended_by_act?"]
+    RECHECK -->|"yes (current execution absence only)"| RECON_DOWN["sessions.mark_stopped(cause='gone')<br/>live_state='stopped' · stop_act_generation preserved (0)<br/>drop from Phase 2"]
+    RECHECK -->|"no (admitted resume won tx)"| KEEP["keep running; preserve admission"]
+    LOOP -->|"remaining running rows not in active"| RECENT["one recent-message read per running row<br/>idle past role limit -> stop door; 404 -> mark_stopped(cause='gone', stop_act_generation untouched)"]
+    MAIL["MailWorker.pass_one (every OpenCode delivery)"] --> DELETED{"purged?"}
+    RES["oc_seat.resume_session (explicit OpenCode resume)<br/>admits stopped OR reconciled-running ended_by_act"] --> DELETED
     DELETED -->|"yes"| REFUSE["session_deleted; App target_deleted"]
-    DELETED -->|"no; stopped"| MARK["mark_running admitting arm<br/>X1 resume and F3 pool gate; touch activity"]
-    MARK --> PROMPT["oc_prompt; exact native message id"]
-    STOP["stop_session: admitted act stop + stop receipt ID"] --> CHOICE{"Admitted actor is exact target?"}
-    CHOICE -->|"No: external close"| INTERRUPT["oc_interrupt; actual HTTP result recorded in stop receipt"]
-    CHOICE -->|"Yes: self-close after_turn"| SELF["no oc_interrupt; record actual no-abort disposition<br/>native execution finishes; no completion pass"]
-    LOOP["one five-minute lifecycle loop"] --> ACTIVE["one GET active roster call"]
-    ACTIVE -->|"observed executing"| RECON["mark_running reconcile<br/>no cap admission; touch activity"]
-    ACTIVE -. "optional existing Room observation: session-wide running/idle/not known only" .-> SELF
-    LOOP --> RECENT["one recent-message read per running row<br/>idle past role limit -> stop door"]
-    RECENT -->|"404"| GONE["mark stopped cause gone<br/>Mail returns session_deleted"]
+    DELETED -->|"no"| ADMIT["sessions.mark_running(reconcile=False)<br/>X1 & F3 gate · live_state='running' · stop_act_generation=NULL<br/>(runs even if live_state='running' & ended_by_act)"] --> PROMPT["oc_prompt; exact native message id"]
     MODEL["two-transaction model switch"] --> RUNNING["existing no-live-turn switch requires running state"]
+    FACT --> READ["ended_by_act readers & Room.running_sessions<br/>archive_daily sees stopped within one 5-min tick"]
 ```
 
 Idle in any optional existing Room observation means absent from the readable
