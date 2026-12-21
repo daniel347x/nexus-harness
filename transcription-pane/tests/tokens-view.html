@@ -19,6 +19,8 @@
   // (bash scripts/headless_chrome.sh --window-size=1400,1000 --screenshot=… …/tokens-view.html?shot=dock).
   const SHOT=new URLSearchParams(location.search).get('shot'),alone=(node,lift)=>{for(const n of [...document.body.children])if(n!==node)n.style.display='none';
     if(lift){const box=document.createElement('div');box.className='tk';box.style.width='1340px';box.append(node);document.body.prepend(box);}scrollTo(0,0);};   // a screenshot is of the page's top
+  const META=await (await fetch('/api/app/metadata')).json();
+  window.opcAppMetadata={get:()=>META,ready:()=>Promise.resolve(META),...META};
   const A=await (await fetch('fixtures/tokens/answers.json')).json();
   const FULL='[ap:FULLAA]',T0=1800000000,H=3600,NOW=T0+3*H+240;
   const pick=b=>b.mode==='pieces'?'pieces':b.hist?'hist':Array.isArray(b.programs)?'full':b.groupBy.length===2?(b.bucket===3600?'pivotHour':b.groupBy[1]==='program'?'pivotNames':'pivot'):(b.to!==undefined&&b.to<=T0+1)?'earlier':'all';
@@ -40,8 +42,8 @@
     const d=harness(document.getElementById('desk'));await sleep(20);
     check('the first request is the default view: last 24 h, all programs, by program, tokens',same(d.asked[0],{schemaVersion:1,last:86400,bucket:'auto',mode:'window',programs:'all',groupBy:['program'],measure:'tokens',top:12,burn:true}));   // and it asks for its subscription burn
     check('the status line says the ledger\'s edge, its age, the window, mode and bucket ['+d.text('.tk-status')+']',/Ledger through .* · 4 min old/.test(d.text('.tk-status'))&&/in the window · 30 s buckets/.test(d.text('.tk-status'))&&d.q('.tk-status').dataset.state==='ok');
-    check('totals: 23 round trips of the window\'s 23, tokens, each class, sessions, points per subscription',d.text('[data-card="trips"] .tk-cvalue')==='23'&&/100% of the window’s 23/.test(d.text('[data-card="trips"]'))&&
-      d.text('[data-card="tokens"] .tk-cvalue')===opcTokensCore.fmtTokens(A.all.totals.tokens)&&d.all('.tk-classbar span').length===5&&/pt/.test(d.text('[data-family="claude"] .tk-cvalue')));
+    check('totals: 23 round trips of the window\'s 23, tokens, each class, sessions, API value per subscription (v7)',d.text('[data-card="trips"] .tk-cvalue')==='23'&&/100% of the window’s 23/.test(d.text('[data-card="trips"]'))&&
+      d.text('[data-card="tokens"] .tk-cvalue')===opcTokensCore.fmtTokens(A.all.totals.tokens)&&d.all('.tk-classbar span').length===5&&/^\$/.test(d.text('[data-family="claude"] .tk-cvalue'))&&/no points: no rate/.test(d.text('[data-family="claude"]')));
     check('Claude\'s reasoning reads “in output” beside the others\' own figure ['+d.text('[data-card="reasoning"]')+']',/round trips count thinking in their output/.test(d.text('[data-card="reasoning"]'))&&!/^reasoning0/.test(d.text('[data-card="reasoning"]')));
     check('a subscription without a rate shows dollars, never points ['+d.text('[data-family="go"]')+']',/^\$/.test(d.text('[data-family="go"] .tk-cvalue'))&&/no points: no rate/.test(d.text('[data-family="go"]')));
     check('unpriced, unknown usage and the ⚑ long round trip are kept in view ['+d.text('[data-card="flags"]')+']',/1 unpriced/.test(d.text('[data-card="flags"]'))&&/usage unknown/.test(d.text('[data-card="flags"]'))&&/⚑ 1 over 15 min/.test(d.text('[data-card="flags"]')));
@@ -74,14 +76,14 @@
     check('a click on a program row selects it and splits it by line, with its lines asked for',same(d.last().programs,[FULL])&&same(d.last().groupBy,['line'])&&d.last().lines===true&&!!d.q('.tk-chip[data-program="'+FULL+'"]'));
     const tags=cls=>d.all('.tk-table tr.'+cls+' .tk-rlabel').map(n=>n.textContent);
     check('program-wide and unplaced are their own rows, never folded, and no several-units row is invented ['+tags('tk-tag-whole')+'|'+tags('tk-tag-several')+'|'+tags('tk-tag-missing')+']',
-      same(tags('tk-tag-whole'),['program-wide'])&&same(tags('tk-tag-several'),[])&&tags('tk-tag-missing').includes('unplaced')&&!d.q('.tk-table tr.tk-tag-other')&&/no line stamped/.test(d.text('.tk-table')));
+      same(tags('tk-tag-whole'),['program-wide'])&&same(tags('tk-tag-several'),[])&&tags('tk-tag-missing').includes('unplaced')&&!d.q('.tk-table tr.tk-tag-other')&&/not recorded/.test(d.text('.tk-table')));
     const lanes=d.q('canvas[data-chart="lanes"]'),hits=d.api.ui.hits.lanes;
     check('the lines are drawn as swimlanes on the timeline\'s axis: two lanes (program-wide and unplaced), a bar per component',painted(lanes)&&hits.filter(h=>!h.bar).length===2&&hits.filter(h=>h.bar).length>=5&&lanes.clientWidth===tl.clientWidth);
-    check('the coverage line says how much is placed, program-wide and unplaced ['+d.text('.tk-cover')+']',/% of this program’s worker tokens are in a line/.test(d.text('.tk-cover'))&&/program-wide \(Conductor, pre-pass base\)/.test(d.text('.tk-cover'))&&/unplaced:/.test(d.text('.tk-cover'))&&/rules l1/.test(d.text('.tk-cover')));
-    const leg=hits.find(h=>h.bar&&h.bar.part.component==='Leg 1');point(lanes,'pointermove',leg.x+Math.min(4,leg.w/2),leg.y+4);
-    check('hovering a component gives its start and end session, times, sessions, round trips and the window\'s share ['+d.text('.tk-tip').slice(0,60)+']',/Leg 1 · implementation/.test(d.text('.tk-tip'))&&/starts: /.test(d.text('.tk-tip'))&&/ends: /.test(d.text('.tk-tip'))&&/in this window: /.test(d.text('.tk-tip')));
-    const unnamed=hits.find(h=>h.bar&&h.bar.member);point(lanes,'pointermove',unnamed.x+2,unnamed.y+4);
-    check('unnamed work is drawn session by session',/unnamed work, drawn session by session/.test(d.text('.tk-tip')));
+    check('the coverage line says how much is placed, program-wide and unplaced ['+d.text('.tk-cover')+']',/% of this program’s worker tokens are in a line/.test(d.text('.tk-cover'))&&/program-wide \(Conductor, pre-pass base\)/.test(d.text('.tk-cover'))&&/unplaced:/.test(d.text('.tk-cover'))&&/rules l2/.test(d.text('.tk-cover')));
+    const laneHead=hits.find(h=>!h.bar&&h.lane.label==='program-wide');point(lanes,'pointermove',laneHead.x+Math.min(4,laneHead.w/2),laneHead.y+4);
+    check('hovering a lane gives its label, tokens, sessions and placement basis ['+d.text('.tk-tip').slice(0,60)+']',/program-wide/.test(d.text('.tk-tip'))&&/sessions/.test(d.text('.tk-tip'))&&/placed by: room:conductor/.test(d.text('.tk-tip')));
+    const unnamed=hits.find(h=>h.bar&&h.bar.member&&h.bar.member.id==='impl21');point(lanes,'pointermove',unnamed.x+2,unnamed.y+4);
+    check('unnamed work is drawn session by session',/implementer/.test(d.text('.tk-tip'))&&/unnamed work, drawn session by session/.test(d.text('.tk-tip')));
     point(lanes,'pointerleave',0,0);
     d.all('.tk-table tr.tk-row').find(r=>r.querySelector('.tk-rlabel').textContent==='program-wide').click();await sleep(10);
     check('a click on a line filters to it and splits by component',same(d.last().groupBy,['component'])&&d.last().filters.line.length===1&&/program-wide/.test(d.text('.tk-chip.tk-filter')));
@@ -97,7 +99,7 @@
     d.q('[data-mode="pieces"]').click();await sleep(10);
     check('whole pieces is one click and says what came before the window ['+d.text('[data-card="trips"]')+']',d.last().mode==='pieces'&&/whole pieces: \d+ before the window/.test(d.text('[data-card="trips"]'))&&/whole pieces/.test(d.text('.tk-status')));
     d.q('.tk-aboutfold > summary').click();await sleep(10);
-    check('About this view states the rule in plain words',/never a whole program/.test(d.text('.tk-about'))&&/filed whole in the bucket holding its start/.test(d.text('.tk-about'))&&/Points are estimates/.test(d.text('.tk-about'))&&/Ledger through/.test(d.text('.tk-about')));
+    check('About this view states the rule in plain words',/never a whole program/.test(d.text('.tk-about'))&&/filed whole in the bucket holding its start/.test(d.text('.tk-about'))&&/No meter readings calibrate this window’s end, so nothing is shown in points/.test(d.text('.tk-about'))&&/Ledger through/.test(d.text('.tk-about')));
     d.q('[data-mode="window"]').click();await sleep(10);
     check('About says Claude\'s thinking is in its output and what is unpriced',/Claude counts its thinking inside its output/.test(d.text('.tk-about'))&&/neither an API price nor GLM credits/.test(d.text('.tk-about')));
     // ---- dragging across the timeline zooms; back returns
@@ -231,7 +233,7 @@
     check('the choices are remembered for the next opening',JSON.parse(d.api.state&&JSON.stringify(d.api.state)).preset==='24h'&&d.api.state.hist===true);
     // ================================================================ the phone-wide host
     const frame=document.getElementById('phone');
-    await new Promise(r=>{frame.onload=r;frame.srcdoc='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="../static/tokens.css"><main id="tokens"></main><script src="../static/tokens-core.js"><\/script><script src="../static/tokens.js"><\/script>';});
+    await new Promise(r=>{frame.onload=r;frame.srcdoc='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="../static/tokens.css"><main id="tokens"></main><script>window.opcAppMetadata=parent.opcAppMetadata;<\/script><script src="../static/tokens-core.js"><\/script><script src="../static/tokens.js"><\/script>';});
     const pw=frame.contentWindow,pd=pw.document;
     const p=harness(pd.getElementById('tokens'),pw.opcTokens);await sleep(20);
     const within=n=>n.getBoundingClientRect().right<=391;
@@ -352,7 +354,7 @@
         h.timers.clear();hoverHost.remove();}
       // ---- the band off: a frame that is not displayed asks nothing; the view Dan left survives a re-read, scroll and all
       const band=document.createElement('iframe');band.title='A band-sized page';band.style.cssText='display:block;border:0;width:900px;height:320px';document.body.append(band);
-      await new Promise(r=>{band.onload=r;band.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../static/tokens.css"><main id="tokens"></main><script src="../static/tokens-core.js"><\/script><script src="../static/tokens.js"><\/script>';});
+      await new Promise(r=>{band.onload=r;band.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../static/tokens.css"><main id="tokens"></main><script>window.opcAppMetadata=parent.opcAppMetadata;<\/script><script src="../static/tokens-core.js"><\/script><script src="../static/tokens.js"><\/script>';});
       const bw=band.contentWindow,bd=bw.document,b=follower(bd.getElementById('tokens'),bw.opcTokens,{initial:{dim:'kind',dim2:'program',programs:'all'}});await settle();
       {const bc=b.q('canvas[data-chart="timeline-main"]'),bg=b.api.ui.geometry.main,bi=bg.stack.totals.findIndex(v=>v>0);bc.scrollIntoView({block:'end'});
         const br=bc.getBoundingClientRect(),at={clientX:br.left+bg.m.l+(bi+0.5)*bg.bw,clientY:br.top+bg.m.t+bg.ph-2,pointerId:1,bubbles:true};bc.dispatchEvent(new bw.PointerEvent('pointermove',at));
@@ -395,12 +397,12 @@
         const d=url.startsWith('/api/claude/sessions')?env({sessions:[],status:'complete',hasMore:false}):url==='/api/pins'?{schemaVersion:1,pins:{}}:url==='/api/tool-selection'?{epoch:'mail',revision:0,selection:null}:
           url==='/api/active-session'?{sessionId:'ses_fixture',title:'CodeNomad',age_s:0,revision:1}:url==='/oc/api/session/ses_fixture'?{data:{title:'CodeNomad',agent:'manager'}}:env({});
         return new Response(JSON.stringify(d));};
-      const mock=`window.fixture={errors:[]};addEventListener('error',e=>fixture.errors.push(e.message));const dock=top.dock;window.fetch=(...a)=>dock.transport(...a);
+      const mock=`window.fixture={errors:[]};addEventListener('error',e=>fixture.errors.push(e.message));const dock=top.dock;window.opcAppMetadata=top.opcAppMetadata;window.fetch=(...a)=>dock.transport(...a);
         Object.defineProperty(window,'localStorage',{value:{getItem:k=>dock.store.get(k)??null,setItem:(k,v)=>dock.store.set(k,String(v)),removeItem:k=>dock.store.delete(k)}});
         window.BroadcastChannel=class{postMessage(){}close(){}};
         (()=>{const f=document.getElementById('tokens-frame');let src=null;const get=f.getAttribute.bind(f),set=f.setAttribute.bind(f);
           f.getAttribute=n=>n==='src'?src:get(n);f.setAttribute=(n,v)=>{if(n!=='src')return set(n,v);src=String(v);dock.srcs.push(src);f.contentWindow.opcTokensView={shown:()=>dock.shown++};};})();`;
-      const markup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
+      const markup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script src="app-metadata\.js"><\/script>/,'').replace(/<template data-opc-defer>[\s\S]*?<\/template>/,'').replace(/  <script src="[^"]+"><\/script>/g,'')
         .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings + '\n' + contextService)}<\/script><script>${safe(refineView)}<\/script><script>${safe(reader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,tokensDock,wire,initializeTargetState};wire();initializeTargetState();')}<\/script></body>`);
       const frame=document.createElement('iframe');frame.style.cssText='display:block;border:0;width:1400px;height:1000px';frame.title='The actual desktop page';document.body.append(frame);
       let w,dd;const el=id=>dd.getElementById(id);
@@ -463,10 +465,10 @@
       await load();
       check('after a reload the band is on again at the same height, its page loaded again, the button pressed ['+Math.round(H(band()))+' px]',visible(band())&&near(H(band()),kept)&&btn().getAttribute('aria-pressed')==='true'&&
         dock.store.get('pane_tokens_split_v1')===keptSaved&&same(dock.srcs,['/tokens.html?embedded=1&live=1','/tokens.html?embedded=1&live=1'])&&near(R(band()).bottom,990)&&noPageScroll());
-      // OpenCode mode: the same band
+      // Retired OpenCode split-view mode stays on the Managers surface; the docked band stays in place
       w.fixture.api.setBackend('opencode');await sleep(40);
-      check('in OpenCode mode the band is docked at the bottom too, the header above, the page not scrolling ['+Math.round(H(band()))+' px]',visible(band())&&near(R(band()).bottom,990)&&H(band())>=120&&near(R(band()).width,1376)&&
-        R(dd.querySelector('header')).top>=0&&R(el('transcript')).bottom<R(band()).top&&noPageScroll()&&!visible(band().querySelector('.pane-title')));
+      check('requesting retired opencode mode keeps the Managers surface and docked band in place ['+Math.round(H(band()))+' px]',visible(band())&&near(R(band()).bottom,990)&&H(band())>=120&&near(R(band()).width,1376)&&
+        dd.body.classList.contains('claude-mode')&&R(dd.querySelector('header')).top>=0&&R(el('transcript')).bottom<R(band()).top&&noPageScroll()&&visible(band().querySelector('.pane-title')));
       w.fixture.api.setBackend('claude');await sleep(40);
       // narrow: the stacked panes scroll in their own area, the band stays docked
       frame.style.width='420px';await sleep(60);
@@ -515,14 +517,17 @@
     // add_meters): Claude personal burning fast, its Fable meter, an idle Claude login, a ChatGPT login near its reset, a
     // meter moving with none of our calls (Kimi), a merged pair of labels with a five-hour window (GLM), a stale meter
     // (Grok), a cash balance with a top-up (OpenRouter) and a subscription with no reading (Go). Twelve 15-minute bars.
-    {const BU=await (await fetch('fixtures/tokens/burn.json')).json(),burn=BU.day.burn,keys=burn.pills.map(p=>p.key);
+    {const BU=await (await fetch('fixtures/tokens/burn.json')).json(),rawBurn=BU.day.burn,keys=rawBurn.pills.map(p=>p.key);
+      check('C10 legacy bare-label burn fixture carries pill.now={since:null} rather than fabricating registry saved readings',rawBurn.pills.every(p=>p.now&&p.now.since===null&&!p.now.windows&&!p.now.balance));
+      const hydrateNow=b=>({...b,pills:b.pills.map(({now,...p})=>{const {now:_raw,...src}=rawBurn.pills.find(x=>x.key===p.key)||p;return {...p,now:opcTokensCore.pillNow(rawBurn,src,rawBurn.edge)};})});
+      const dayHydrated={...BU.day,burn:hydrateNow(BU.day.burn)},wideHydrated={...BU.wide,burn:hydrateNow(BU.wide.burn)};
       // bare: a server from before the line (no `now`, no `edge` in its burn); early: with it, a burn that ends an hour before the ledger's edge
       function burner(host,{old=false,bare=false,early=false,store=new Map(),component=opcTokens,initial}={}){
         const h={asked:[],files:[],host,store,now:NOW};
         h.transport=body=>{h.asked.push(body);
           if(body.burn&&old)return Promise.resolve({status:400,data:{schemaVersion:1,status:'error',error:'Tokens does not take burn'}});
           if(body.last===7776000||body.last===60)return Promise.resolve(good(pick(body)));          // the overview strip, the follower's check
-          const data={...(body.from!==undefined&&body.to-body.from>4*86400?BU.wide:BU.day),servedAt:h.now*1000,cacheHit:false,readSeconds:0.03};
+          const data={...(body.from!==undefined&&body.to-body.from>4*86400?wideHydrated:dayHydrated),servedAt:h.now*1000,cacheHit:false,readSeconds:0.03};
           if(!body.burn)delete data.burn;
           else if(bare){const {edge,...rest}=data.burn;data.burn={...rest,asOf:rest.asOf-(early?3600:0),pills:rest.pills.map(({now,...pill})=>pill)};}
           return Promise.resolve({status:200,data});};
@@ -678,7 +683,7 @@
       narrow.remove();
       // ---- a band-sized frame: the pop-up never covers the ribbon
       const bandB=document.createElement('iframe');bandB.title='A band-sized page with the overlay';bandB.style.cssText='display:block;border:0;width:900px;height:392px';document.body.append(bandB);
-      await new Promise(r=>{bandB.onload=r;bandB.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../static/tokens.css"><main id="tokens"></main><script src="../static/tokens-core.js"><\/script><script src="../static/tokens.js"><\/script>';});
+      await new Promise(r=>{bandB.onload=r;bandB.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../static/tokens.css"><main id="tokens"></main><script>window.opcAppMetadata=parent.opcAppMetadata;<\/script><script src="../static/tokens-core.js"><\/script><script src="../static/tokens.js"><\/script>';});
       const fw=bandB.contentWindow,fb=burner(fw.document.getElementById('tokens'),{component:fw.opcTokens,initial:{dim:'kind',dim2:'family'}});await sleep(30);
       {const fc=fb.canvas(),fg=fb.geo(),fr0=fb.q('.tk-burn');fr0.scrollIntoView({block:'start'});
         const cr=fc.getBoundingClientRect(),k=fg.stack.totals.findIndex(v=>v>0),at={clientX:cr.left+fg.m.l+(k+0.5)*fg.bw,clientY:cr.top+fg.m.t+fg.ph-2,pointerId:1,bubbles:true};
