@@ -900,7 +900,7 @@ def attest_history_caller(
 #   id=opc-history@capture_neon,
 #   slice_labels=opc-history,opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Sole writer of archive.sqlite3 and history_captures for Antigravity/Neon: checks before/after fstat, hashes live bytes, decodes via pure agy_records forwarding allow_incomplete (re-raising IncompleteTranscript before the ValueError wrapper so live/dry-run incomplete parallel EOF defers cleanly while strict final capture holds), consumes required committed_end and physical-offset witnesses, enforces canonical Room.purge state (refusing purged/deleting as archive_write_refused and Room errors fail-closed) before write_session, maps ArchiveWriteRefused directly to NeonCaptureError('archive_write_refused', ...) without misleading readback checksum mismatch, verifies stored_turns checksum on written or exact-witness unchanged writes before committing history_captures(status='captured') via a writable Store (opening dedicated Store.open() closed via ExitStack when reading.store is read-only); ordinary live capture takes history_lock(blocking=False) with zero F_OFD_SETLK, while final purge capture runs under caller-held history_lock and F_OFD_SETLK.,
+#   comment=Sole writer of archive.sqlite3 and history_captures for Antigravity/Neon: enforces canonical Room.purge state (refusing purged/deleting as archive_write_refused and Room errors fail-closed) immediately after history_lock and before opening archive.sqlite3 or any transcript access, then checks before/after fstat, hashes live bytes, decodes via pure agy_records forwarding allow_incomplete (re-raising IncompleteTranscript before the ValueError wrapper so live/dry-run incomplete parallel EOF defers cleanly while strict final capture holds), consumes required committed_end and physical-offset witnesses, maps ArchiveWriteRefused directly to NeonCaptureError('archive_write_refused', ...) without misleading readback checksum mismatch, verifies stored_turns checksum on written or exact-witness unchanged writes before committing history_captures(status='captured') via a writable Store (opening dedicated Store.open() closed via ExitStack when reading.store is read-only); ordinary live capture takes history_lock(blocking=False) with zero F_OFD_SETLK, while final purge capture runs under caller-held history_lock and F_OFD_SETLK.,
 # ]
 def capture_neon(
     session_id,
@@ -932,6 +932,29 @@ def capture_neon(
     with ExitStack() as stack:
         if not under_purge_lock and _acquire_lock:
             stack.enter_context(history_lock(settings, 'capture', blocking=False))
+
+        is_foreign = session_id.startswith('foreign:antigravity:')
+        key = 'antigravity:' + session_id
+        managed = session_row
+        reading = room
+        owned_room = None
+        if not is_foreign:
+            if reading is None and store is not None:
+                from engine.room import Room
+                reading = Room.over(store)
+            if reading is None:
+                from engine.room import Room
+                owned_room = Room.open()
+                stack.callback(owned_room.store.close)
+                reading = owned_room
+            try:
+                refusal = _canonical_purge_refusal(reading, session_id)
+            except Exception as error:
+                raise NeonCaptureError('archive_write_failed', f'{key}: {error}') from None
+            if refusal is not None:
+                _, msg = refusal
+                raise NeonCaptureError('archive_write_refused', f'{key}: {msg}') from None
+
         owned_con = con is None
         if owned_con:
             seed_missing(settings)
@@ -941,7 +964,6 @@ def capture_neon(
         _, source_size, source_sha256, st_before = _read_and_hash_neon_source(
             source_str, allow_incomplete=allow_incomplete)
 
-        is_foreign = session_id.startswith('foreign:antigravity:')
         if is_foreign:
             cid = session_id[len('foreign:antigravity:'):]
             try:
@@ -988,22 +1010,10 @@ def capture_neon(
                 raise IncompleteTranscript('torn-append')
             raise NeonCaptureError('capture_decode_failed', f'{source_str}: file changed during decode (torn append)')
 
-        managed = session_row
-        reading = room
-        owned_room = None
-        if not is_foreign:
-            if reading is None and store is not None:
-                from engine.room import Room
-                reading = Room.over(store)
-            if managed is None:
-                if reading is None:
-                    from engine.room import Room
-                    owned_room = Room.open()
-                    stack.callback(owned_room.store.close)
-                    reading = owned_room
-                managed = _room_data(reading.session(session_id, live=False), missing=True)
-                if managed is not None and recorded_esid is None:
-                    recorded_esid = managed.get('engine_session_id')
+        if not is_foreign and managed is None:
+            managed = _room_data(reading.session(session_id, live=False), missing=True)
+            if managed is not None and recorded_esid is None:
+                recorded_esid = managed.get('engine_session_id')
 
         engine_store = store if _writable_store(store) else None
         if engine_store is None and reading is not None:
@@ -1028,7 +1038,6 @@ def capture_neon(
                 env=env,
             )
 
-        key = 'antigravity:' + session_id
         core = _program_core(managed['program']) if managed is not None else None
         parent = managed.get('parent') if managed is not None else None
         archive_row = _archive_row(
@@ -1040,15 +1049,6 @@ def capture_neon(
             source_json=compact({'kind': 'antigravity_transcript'}),
         )
         expected_body_sha256 = hashlib.sha256(compact(reduced.turns).encode('utf-8')).hexdigest()
-
-        if not is_foreign and reading is not None:
-            try:
-                refusal = _canonical_purge_refusal(reading, session_id)
-            except Exception as error:
-                raise NeonCaptureError('archive_write_failed', f'{key}: {error}') from None
-            if refusal is not None:
-                _, msg = refusal
-                raise NeonCaptureError('archive_write_refused', f'{key}: {msg}') from None
 
         try:
             written = write_session(
@@ -1527,7 +1527,7 @@ def _archive_row(key, backend, ident, core, reduced, **fields):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Copy native conversations with Room attribution and exact marks under the existing history lock. Preserve capture's canonical purge checks and archive-write refusals; Neon inventory joins running sessions, all stopped pages and active purge targets, reporting missing transcript paths without a fallback or new lock.,
+#   comment=Copy native conversations with Room attribution and exact marks under the existing history lock. Preserve capture's canonical purge checks and archive-write refusals; Neon inventory joins running sessions, all stopped pages and active purge targets, reading canonical Room.purge disposition before any transcript_path check or file access (skipping purged/deleting on unscoped runs, refusing on explicit selection, failing closed on unreadable Room) and reporting unpurged missing transcript paths without a fallback or new lock.,
 # ]
 def archive(con, selection, *, sources=None, room=None, settings=None, engine_store=None,
             recorded_by=None, require_caller=False, env=None, _lock_held=False):
@@ -1718,6 +1718,18 @@ def _archive_body(con, selection, *, sources, room, settings, engine_store, reco
                 report['source_counts']['antigravity'] += 1
                 core = _program_core(managed['program']) if managed is not None else None
                 if selection.program is not None and core != selection.program:
+                    continue
+                try:
+                    refusal = _canonical_purge_refusal(reading, sid)
+                except Exception as error:
+                    failure(key, NeonCaptureError('archive_write_failed', f'{key}: {error}'))
+                    continue
+                if refusal is not None:
+                    pstate, pmsg = refusal
+                    if wanted is not None:
+                        failure(key, ArchiveWriteRefused(pstate, f'{key}: {pmsg}'))
+                    else:
+                        report['skipped'] += 1
                     continue
                 tpath = managed.get('transcript_path')
                 if not isinstance(tpath, str) or not tpath.strip():

@@ -1767,4 +1767,292 @@ def test_capture_neon_replaces_legacy_v3_with_parallel_batch_preserving_missing_
         store.close()
 
 
+def test_neon_capture_checks_room_purge_before_transcript_access_and_preserves_unpurged_errors(
+    world, tmp_path, monkeypatch
+):
+    """Proof ([ap:EV99EG]): ordinary unscoped Neon capture consults canonical Room.purge disposition
+    before any transcript_path check or file access, skipping purged/deleting subjects cleanly while
+    preserving explicit-selection refusal, stopped-unpurged capture, genuine capture_source_missing
+    failures for unpurged subjects, and fail-closed Room.purge errors."""
+    from engine.mark import schema as mark_schema
+    from engine.room import Room as RealRoom
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    store = _make_file_f2_store(tmp_path / 'engine-purge-order.sqlite3')
+    bad_store = Store.open(tmp_path / 'engine-missing-purges.sqlite3', create=True)
+    state_schema.ensure(bad_store)
+    mark_schema.ensure(bad_store)
+    try:
+        real_room = RealRoom.over(store)
+        bad_room = RealRoom.over(bad_store)
+        empty_sources = h.Sources(world.projects, room=real_room, opencode=OpenCode())
+
+        def make_transcript(name, text):
+            return jsonl(tmp_path / name / 'transcript_full.jsonl', [
+                {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+                 'created_at': '2026-10-01T12:34:56.789Z', 'content': text},
+                {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+                 'created_at': '2026-10-01T12:35:05.000Z', 'content': 'Answer: ' + text, 'status': 'DONE'},
+            ])
+
+        cid_purged_gone = '11111111-aaaa-4333-8444-111111111111'
+        sid_purged_gone = 'agy-' + cid_purged_gone
+        tpath_purged_gone = make_transcript('purged-gone', 'Purged gone turn')
+
+        cid_del_gone = '22222222-bbbb-4333-8444-222222222222'
+        sid_del_gone = 'agy-' + cid_del_gone
+        tpath_del_gone = make_transcript('deleting-gone', 'Deleting gone turn')
+
+        cid_del_present = '33333333-cccc-4333-8444-333333333333'
+        sid_del_present = 'agy-' + cid_del_present
+        tpath_del_present = make_transcript('deleting-present', 'Deleting present turn')
+
+        cid_purged_null = '44444444-dddd-4333-8444-444444444444'
+        sid_purged_null = 'agy-' + cid_purged_null
+
+        cid_stopped_unpurged = '55555555-eeee-4333-8444-555555555555'
+        sid_stopped_unpurged = 'agy-' + cid_stopped_unpurged
+        tpath_stopped_unpurged = make_transcript('stopped-unpurged', 'Stopped unpurged turn')
+
+        cid_stopped_pending = '66666666-ffff-4333-8444-666666666666'
+        sid_stopped_pending = 'agy-' + cid_stopped_pending
+        tpath_stopped_pending = make_transcript('stopped-pending', 'Stopped pending turn')
+
+        # 1. Seed three sessions and capture them before purge (matching real post-sweep state
+        #    where archive.sqlite3 + history_captures(status='captured') already exist).
+        for sid, cid, tpath in (
+            (sid_purged_gone, cid_purged_gone, tpath_purged_gone),
+            (sid_del_gone, cid_del_gone, tpath_del_gone),
+            (sid_del_present, cid_del_present, tpath_del_present),
+        ):
+            _seed_store_session(
+                store, sid, engine='antigravity', engine_session_id=cid,
+                transcript_path=str(tpath), close_requested_at=200.0,
+            )
+            cap = h.capture_neon(
+                sid, source_path=tpath, engine_session_id=cid,
+                con=world.con, settings=world.settings, room=real_room, store=store,
+                caller='job:oc-history-capture', under_purge_lock=True,
+            )
+            assert cap['status'] == 'captured' and cap['written'] is True
+
+        sha_purged_gone = row(world, 'antigravity:' + sid_purged_gone)['body_sha256']
+        sha_del_gone = row(world, 'antigravity:' + sid_del_gone)['body_sha256']
+        sha_del_present = row(world, 'antigravity:' + sid_del_present)['body_sha256']
+
+        # Mark canonical purges rows and unlink the already-deleted transcripts.
+        _seed_store_session(
+            store, sid_purged_null, engine='antigravity', engine_session_id=cid_purged_null,
+            transcript_path=None, close_requested_at=200.0,
+        )
+        _seed_store_session(
+            store, sid_stopped_unpurged, engine='antigravity', engine_session_id=cid_stopped_unpurged,
+            transcript_path=str(tpath_stopped_unpurged), close_requested_at=200.0,
+        )
+        _seed_store_session(
+            store, sid_stopped_pending, engine='antigravity', engine_session_id=cid_stopped_pending,
+            transcript_path=str(tpath_stopped_pending), close_requested_at=200.0,
+        )
+        with store.write(('purge', 'state')) as tx:
+            tx.execute("UPDATE sessions SET boot_id='boot-purged-null' WHERE id=?", (sid_purged_null,))
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, members_json) "
+                "VALUES (?, 'antigravity', ?, 'purged', 1, '[]')",
+                (sid_purged_gone, cid_purged_gone),
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, members_json) "
+                "VALUES (?, 'antigravity', ?, 'deleting', 1, '[]')",
+                (sid_del_gone, cid_del_gone),
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, members_json) "
+                "VALUES (?, 'antigravity', ?, 'deleting', 1, '[]')",
+                (sid_del_present, cid_del_present),
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, members_json) "
+                "VALUES (?, 'antigravity', ?, 'purged', 1, '[]')",
+                (sid_purged_null, cid_purged_null),
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                "VALUES (?, 'antigravity', ?, 'pending', 0)",
+                (sid_stopped_pending, cid_stopped_pending),
+            )
+        tpath_purged_gone.unlink()
+        tpath_del_gone.unlink()
+
+        read_paths = []
+        reduce_paths = []
+        real_read_and_hash = h._read_and_hash_neon_source
+        real_reduce = h.reduce_antigravity
+
+        def spy_read_and_hash(path, *args, **kwargs):
+            read_paths.append(str(path))
+            return real_read_and_hash(path, *args, **kwargs)
+
+        def spy_reduce(path, *args, **kwargs):
+            reduce_paths.append(str(path))
+            return real_reduce(path, *args, **kwargs)
+
+        monkeypatch.setattr(h, '_read_and_hash_neon_source', spy_read_and_hash)
+        monkeypatch.setattr(h, 'reduce_antigravity', spy_reduce)
+
+        forbidden_paths = {str(tpath_purged_gone), str(tpath_del_gone), str(tpath_del_present)}
+
+        # 2. Unscoped capture: skips all 4 purged/deleting rows with zero transcript access,
+        #    captures both stopped-but-unpurged rows, exits ok with zero failures.
+        cap_res = h.capture(
+            world.con, world.settings, sources=empty_sources, room=real_room,
+            engine_store=store, recorded_by='job:oc-history-capture',
+        )
+        assert cap_res['state'] == 'ok', cap_res
+        assert cap_res['failed'] == 0 and cap_res['failures'] == []
+        assert cap_res['skipped'] == 4
+        assert cap_res['archived'] == 2
+        assert set(cap_res['written']) == {
+            'antigravity:' + sid_stopped_unpurged,
+            'antigravity:' + sid_stopped_pending,
+        }
+        assert sid_purged_null not in cap_res['neon_without_transcript_path']
+        assert forbidden_paths.isdisjoint(read_paths)
+        assert forbidden_paths.isdisjoint(reduce_paths)
+        assert row(world, 'antigravity:' + sid_purged_gone)['body_sha256'] == sha_purged_gone
+        assert row(world, 'antigravity:' + sid_del_gone)['body_sha256'] == sha_del_gone
+        assert row(world, 'antigravity:' + sid_del_present)['body_sha256'] == sha_del_present
+        assert real_room.history_capture(sid_stopped_unpurged)['ok'] is True
+        assert real_room.history_capture(sid_stopped_pending)['ok'] is True
+
+        # 3. Unscoped dry-run: skips all 4 purged/deleting rows with zero transcript access.
+        read_paths.clear()
+        reduce_paths.clear()
+        dry_res = h.archive(
+            world.con, h.Selection(dry_run=True), sources=empty_sources, room=real_room,
+            settings=world.settings, engine_store=store, recorded_by='job:oc-history-capture',
+        )
+        assert dry_res['failed'] == 0 and dry_res['failures'] == []
+        assert dry_res['skipped'] == 4
+        assert dry_res['unchanged'] == 2 and dry_res['archived'] == 0
+        assert forbidden_paths.isdisjoint(read_paths)
+        assert forbidden_paths.isdisjoint(reduce_paths)
+
+        # 4. Explicit --session (live and dry-run): refuses purged/deleting with archive_write_refused
+        #    before any transcript access (even when file is absent, unchanged on disk, or path is null).
+        for sid, expected_state in (
+            (sid_purged_gone, 'purged'),
+            (sid_del_present, 'deleting'),
+            (sid_purged_null, 'purged'),
+        ):
+            for dry_run in (False, True):
+                read_paths.clear()
+                reduce_paths.clear()
+                exp_res = h.archive(
+                    world.con, h.Selection(sessions={'antigravity:' + sid}, dry_run=dry_run),
+                    sources=empty_sources, room=real_room, settings=world.settings,
+                    engine_store=store, recorded_by='job:oc-history-capture',
+                )
+                assert exp_res['failed'] == 1, (sid, dry_run, exp_res)
+                assert exp_res['unchanged'] == 0 and exp_res['archived'] == 0
+                assert exp_res['failures'][0]['code'] == 'archive_write_refused'
+                assert f'canonical purge state is {expected_state}' in exp_res['failures'][0]['reason']
+                assert read_paths == [] and reduce_paths == []
+
+        # 5. Direct capture_neon with absent file refuses archive_write_refused before touching disk
+        #    (both with room=real_room and with room=None, store=store, session_row=...).
+        for sid, cid, missing_path, expected_state, call_kwargs in (
+            (sid_purged_gone, cid_purged_gone, tpath_purged_gone, 'purged', {'room': real_room}),
+            (sid_del_gone, cid_del_gone, tpath_del_gone, 'deleting', {'room': real_room}),
+            (
+                sid_purged_gone, cid_purged_gone, tpath_purged_gone, 'purged',
+                {'room': None, 'session_row': {'id': sid_purged_gone, 'program': None, 'role': 'worker', 'socket': None, 'parent': None}},
+            ),
+        ):
+            read_paths.clear()
+            reduce_paths.clear()
+            with pytest.raises(h.NeonCaptureError) as direct_err:
+                h.capture_neon(
+                    sid, source_path=missing_path, engine_session_id=cid,
+                    con=world.con, settings=world.settings, store=store,
+                    caller='job:oc-history-capture', under_purge_lock=True, **call_kwargs,
+                )
+            assert direct_err.value.code == 'archive_write_refused'
+            assert f'canonical purge state is {expected_state}' in direct_err.value.message
+            assert read_paths == [] and reduce_paths == []
+
+        # 6. Genuine missing-source error on an unpurged stopped session still fails capture_source_missing.
+        cid_missing = '77777777-aaaa-4333-8444-777777777777'
+        sid_missing = 'agy-' + cid_missing
+        tpath_missing = tmp_path / 'unpurged-missing' / 'transcript_full.jsonl'
+        _seed_store_session(
+            store, sid_missing, engine='antigravity', engine_session_id=cid_missing,
+            transcript_path=str(tpath_missing), close_requested_at=200.0,
+        )
+        read_paths.clear()
+        reduce_paths.clear()
+        res_missing = h.capture(
+            world.con, world.settings, sources=empty_sources, room=real_room,
+            engine_store=store, recorded_by='job:oc-history-capture',
+        )
+        assert res_missing['state'] == 'failed'
+        assert res_missing['failed'] == 1
+        assert res_missing['skipped'] == 4
+        assert res_missing['failures'][0]['key'] == 'antigravity:' + sid_missing
+        assert res_missing['failures'][0]['code'] == 'capture_source_missing'
+        assert str(tpath_missing) in read_paths
+        assert forbidden_paths.isdisjoint(read_paths)
+
+        # 7. Unreadable Room.purge (unknown_coverage from store missing purges table) fails closed
+        #    in _archive_body (both explicit and unscoped, live and dry-run) with zero transcript access.
+        cid_bad = '88888888-bbbb-4333-8444-888888888888'
+        sid_bad = 'agy-' + cid_bad
+        tpath_bad = make_transcript('unreadable-purge', 'Unreadable purge turn')
+        _seed_store_session(
+            bad_store, sid_bad, engine='antigravity', engine_session_id=cid_bad,
+            transcript_path=str(tpath_bad), close_requested_at=200.0,
+        )
+        bad_sources = h.Sources(world.projects, room=bad_room, opencode=OpenCode())
+        for dry_run in (False, True):
+            read_paths.clear()
+            reduce_paths.clear()
+            bad_exp = h.archive(
+                world.con, h.Selection(sessions={'antigravity:' + sid_bad}, dry_run=dry_run),
+                sources=bad_sources, room=bad_room, settings=world.settings,
+                engine_store=bad_store, recorded_by='job:oc-history-capture',
+            )
+            assert bad_exp['failed'] == 1 and bad_exp['skipped'] == 0
+            assert 'unknown_coverage' in bad_exp['failures'][0]['reason']
+            assert read_paths == [] and reduce_paths == []
+
+        monkeypatch.setattr(real_room, 'purge', bad_room.purge)
+        for dry_run in (False, True):
+            read_paths.clear()
+            reduce_paths.clear()
+            bad_explicit_purge = h.archive(
+                world.con, h.Selection(sessions={'antigravity:' + sid_stopped_unpurged}, dry_run=dry_run),
+                sources=empty_sources, room=real_room, settings=world.settings,
+                engine_store=store, recorded_by='job:oc-history-capture',
+            )
+            assert bad_explicit_purge['failed'] == 1 and bad_explicit_purge['skipped'] == 0
+            assert bad_explicit_purge['failures'][0]['code'] == 'archive_write_failed'
+            assert 'unknown_coverage' in bad_explicit_purge['failures'][0]['reason']
+            assert read_paths == [] and reduce_paths == []
+
+            read_paths.clear()
+            reduce_paths.clear()
+            bad_unscoped = h.archive(
+                world.con, h.Selection(dry_run=dry_run),
+                sources=empty_sources, room=real_room, settings=world.settings,
+                engine_store=store, recorded_by='job:oc-history-capture',
+            )
+            assert bad_unscoped['failed'] == 7 and bad_unscoped['skipped'] == 0
+            assert all(item['code'] == 'archive_write_failed' for item in bad_unscoped['failures'])
+            assert all('unknown_coverage' in item['reason'] for item in bad_unscoped['failures'])
+            assert read_paths == [] and reduce_paths == []
+    finally:
+        bad_store.close()
+        store.close()
+
+
 REAL_COMPACT_FACTS = h.compact_facts
