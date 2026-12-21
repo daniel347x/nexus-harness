@@ -62,7 +62,7 @@ The run uses:
 
 RUN, message numbers, K and the files above are the actual run, selected items, idempotency key and ruling or round inputs; choose the reason and delivery route for the real case.
 
-The ruling and its message commit together in `("desk", "state")`. `CH-F6-1` (`X18`) is the single four-case answer-custody gate (minus its retired revision branch under `[ap:95BZJ7]`), and `desk_relays` records custody transfers across its six `transfer_kind` values (`inbox_relay`, `escalate`, `ruling_to_manager`, `ruling_to_program`, `primary_relay`, `primary_revision`). `Room.answers_for` reads the single `answer:‹root_id›` row (zero answer-revision chain or 100-hop cap; revised rulings travel as superseding `steer` messages per `8a` CQ-2), while delivery remains the message row's state.
+The ruling and its message commit together in `("desk", "state")`. `CH-F6-1` (`X18`) is the single four-case answer-custody gate (minus its retired revision branch under `[ap:95BZJ7]`), and `desk_relays` records custody transfers across its six `transfer_kind` values (`inbox_relay`, `escalate`, `ruling_to_manager`, `ruling_to_program`, `primary_relay`, `primary_revision`). `Room.answers_for` pages the recorded chain beginning at `answer:‹root_id›`, following its `supersedes` links in one read snapshot. Revised ruling answers travel as superseding `steer` messages per `8a` CQ-2; delivery remains the message row's state.
 
 Every managed write uses I-3's caller identity and in-transaction authority. The Desk may perform the Manager work its live permission grants, including `oc.sh backup decide` for a blocked delete. A ruling closing a session performs `oc.sh seat close ‹S›` and records its outcome before committing that ruling.
 
