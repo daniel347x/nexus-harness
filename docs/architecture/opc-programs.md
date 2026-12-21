@@ -90,6 +90,12 @@ The browser displays “Last active” with a UTC hover and keeps that order wit
 Opening, refresh, filter changes and relevant actions read again; Programs installs no polling
 timer. This V2 path does not call the older V1 `universe.project` session display projection.
 
+The older V1 membership projection selects only program/session star and showcase subjects.
+Its seal readers ask Room for sealed programs; its card snapshot merges starred programs with
+the complete sealed inventory instead of projecting unstarred open program bodies. An exact
+card checks its exact program star subject. History names and pins use their actual subject
+namespaces, and the Boom bridge no longer requests run history that its reply discards.
+
 ```mermaid
 flowchart TB
     REQ["Manager App (:9911) HTTP request<br/>(no follower thread · no RAM snapshot · no SealQueue)"]
