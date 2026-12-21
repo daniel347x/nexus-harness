@@ -76,7 +76,7 @@ Every managed write uses I-3's caller identity and in-transaction authority. The
 
 `oc-mem-ingest.timer` retains its 15-minute schedule. `oc-mem-claims.timer` checks hourly at :30 UTC, with one finished claims run per claims day and serialized starts. Its act-5 dispatch writes a rowed session and first input. Room's close facts and I-9 process answer distinguish a live run, a gone unfinished run and a finished run; OpenCode's idle turn is not session closure.
 
-Dan's one-hour bounded-job cutoff closes an unfinished claims session and reports it to the primary; the next run starts from the newest **finished** run, with already-written claims in its inventory. `finished_at_ms` is written by the claim writer's finish act, not inferred from a digest or successor. The Desk's separate one-hour run cutoff is owned by `job:oc-seat-cutoff`, CH-CUT/X19; its dispatcher closes the run and releases unfinished items according to their rows.
+Dan's one-hour bounded-job cutoff closes an unfinished claims session and reports it to the primary; the next run starts from the newest **finished** run, with already-written claims in its inventory. `finished_at_ms` is written by the claim writer's finish act, not inferred from a digest or successor. The Desk's separate one-hour run cutoff is handled by `job:oc-lifecycle` through `oc_lifecycle.run_pass` and `oc_seat.stop_session`; its dispatcher closes the run and releases unfinished items according to their rows.
 
 Launch and seating acts write O22 check-in deadlines; `oc.sh checkin [--until T]` refreshes them. They surface unfinished work without a quiet-time heuristic. The Manager's explicit response is `oc.sh seat close ‹S›` or `oc.sh room close ‹S›`.
 
