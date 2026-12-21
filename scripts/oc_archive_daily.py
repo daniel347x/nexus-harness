@@ -6,8 +6,9 @@
     oc.sh archive_daily --status      print systemd's own facts for oc-archive-daily.{timer,service} (display only)
 
 Runs strictly in order:
-  1. Open/halted programs' registered frozen roots not overlapping any Room.open_sessions(program=P)
-     socket (every logical-open session holds, including idle parks and OpenCode process='not known'; everyday parks do not).
+  1. Open/halted programs' registered outer frozen roots: a missing socket holds every outer frozen root
+     except the current holder of program:{P}; a recorded socket holds only on ancestry overlap either way.
+     Room.open_sessions(program=P) includes idle parks and OpenCode process='not known'; everyday parks do not hold.
   2. Due sealed programs (Room lifecycle=='sealed', no active Room.marks(kind='keep'), past sealed_at retention).
   3. oc_dev_artifacts.clean for each archived sealed program (first-class dev_roots cleanup under Design F2 §3.9.10).
   4. One Mail.send receipt to role:inbox reporting exact facts and judging nothing.
@@ -491,7 +492,7 @@ async def _plan_and_cut_open_program(
         "export": None,
     }
 
-    # Read logical-open sessions fail-closed: active and idle parks hold, everyday parks do not (OpenCode not known holds).
+    # Read logical-open sessions fail-closed; socket overlap applies even when process is not known.
     try:
         open_sessions = _room_open_sessions(room, prog_handle)
     except DailyArchiveRefused as error:
@@ -529,6 +530,8 @@ async def _plan_and_cut_open_program(
     for sess in open_sessions:
         sock = sess.get("socket")
         if not isinstance(sock, str) or not sock.strip():
+            if sess.get("seat") == f"program:{prog_handle}" and sess.get("holds_seat") is True:
+                continue
             unresolved_sessions.append({
                 "session_id": sess.get("id"),
                 "socket": sock,
@@ -781,7 +784,22 @@ async def _plan_and_cut_open_program(
             row["outcome"] = "archived" if exp_res.get("outcome") in ("archived", "already_archived") else "cut"
         else:
             row["outcome"] = "cut"
-    except (cut.CutRefused, oc_freeze.ArchiveRefused) as error:
+    except cut.CutRefused as error:
+        row["outcome"] = "held"
+        refusals = {item["uuid"]: item for item in (error.refusals or ())}
+        stopped_detail = (
+            "cut stopped before moves; refusal codes: "
+            + ", ".join(dict.fromkeys(item["code"] for item in refusals.values()))
+            if refusals else str(error)
+        )
+        for rid in eligible:
+            refused = refusals.get(rid)
+            row["held_roots"].append({
+                "root": rid,
+                "reason": refused["code"] if refused else "cut_stopped",
+                "detail": refused["message"] if refused else stopped_detail,
+            })
+    except oc_freeze.ArchiveRefused as error:
         row["outcome"] = "held"
         reason = getattr(error, "code", None) or "refused_delete"
         for rid in eligible:
@@ -1012,7 +1030,7 @@ async def run_daily(
 #   id=oc-archive-daily@main,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=CLI entrypoint for oc.sh archive_daily ([--apply] | --status): dry run by default, --apply attests job:oc-archive-daily and runs open-program cuts (holding every Room.open_sessions socket including OpenCode not known), due sealed program archiving from config/archive.toml with zero code defaults, dev_artifacts clean, one Mail.send receipt to role:inbox, and filename-order report retention; --status prints systemd's own facts for oc-archive-daily.{timer,service} only.,
+#   comment=CLI entrypoint for oc.sh archive_daily ([--apply] | --status): dry run by default, --apply attests job:oc-archive-daily and runs open-program cuts (a missing socket holds every outer frozen root except the current holder of program:{P}; a recorded socket holds only on ancestry overlap either way, including OpenCode process not known), due sealed program archiving from config/archive.toml with zero code defaults, dev_artifacts clean, one Mail.send receipt to role:inbox, and filename-order report retention; --status prints systemd's own facts for oc-archive-daily.{timer,service} only.,
 # ]
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
