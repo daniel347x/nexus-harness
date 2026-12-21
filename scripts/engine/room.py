@@ -4988,7 +4988,7 @@ class Room:
     #   id=engine-room@allocator_ladders,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read alloc_ladders and alloc_ladder_rungs directly in one snapshot (zero alloc_look_state or cash budget reads) with optional stored scope_kind and exact ladder_id predicates before rung attachment or resolution: strips no_chinese and excludes company_facing rungs in both raw and resolved modes, keeping resolved tiers strictly preferred/acceptable/last_resort with banned rungs skipped and zero cash_routes output.,
+    #   comment=Select raw scope/identity or the actual enabled global/overlay/program resolution population before ladder JSON and rung hydration. Preserve exact bound selectors, raw versions, three-tier override order and the existing retired-field/rung exclusions without another ladder inventory.,
     # ]
     @_query
     def allocator_ladders(
@@ -5000,21 +5000,37 @@ class Room:
         overlay_scope: str | None = None,
         resolved: bool = False,
     ) -> dict[str, Any]:
-        """Allocator ladders and rungs; optional scope_kind/ladder_id selection precedes raw rung attachment or resolution, without no_chinese, company_facing rungs, or retired look/cash state."""
+        """Allocator scope and identity selection before hydration, preserving raw rows and resolved tier composition."""
         prog = _ap_handle(program) if program is not None else None
         with self.store.read_snapshot() as snap:
             where, args = self._where((
                 ("scope_kind=?", scope_kind),
                 ("ladder_id=?", ladder_id),
             ))
+            if resolved:
+                scope_clauses = ["(scope_kind = 'global' AND scope_key = '*')"]
+                scope_args = []
+                if overlay_scope is not None:
+                    scope_clauses.append("(scope_kind = 'crunch_overlay' AND scope_key = ?)")
+                    scope_args.append(overlay_scope)
+                if prog is not None:
+                    scope_clauses.append("(scope_kind = 'program' AND scope_key = ?)")
+                    scope_args.append(prog)
+                where += (" AND " if where else " WHERE ") + "(" + " OR ".join(scope_clauses) + ") AND enabled = 1"
+                args += tuple(scope_args)
+            else:
+                if prog is not None:
+                    where += (" AND " if where else " WHERE ") + "scope_kind = 'program' AND scope_key = ?"
+                    args += (prog,)
+                if overlay_scope is not None:
+                    where += (" AND " if where else " WHERE ") + "scope_kind = 'crunch_overlay' AND scope_key = ?"
+                    args += (overlay_scope,)
             ladders = [
                 self._alloc_json(r)
                 for r in snap.read("SELECT * FROM alloc_ladders" + where + " ORDER BY ladder_id", args)
             ]
-            rung_where, rung_args = self._where((
-                ("ladder_id=?", ladder_id),
-                ("ladder_id IN (SELECT ladder_id FROM alloc_ladders WHERE scope_kind=?)", scope_kind),
-            ))
+            rung_where = " WHERE ladder_id IN (SELECT ladder_id FROM alloc_ladders" + where + ")" if where else ""
+            rung_args = args if where else ()
             rungs = [
                 dict(r)
                 for r in snap.read(
@@ -5026,18 +5042,9 @@ class Room:
         for ladder in ladders:
             ladder.pop("no_chinese", None)
         if not resolved:
-            selected = [
-                row
-                for row in ladders
-                if (prog is None or (row["scope_kind"] == "program" and row["scope_key"] == prog))
-                and (
-                    overlay_scope is None
-                    or (row["scope_kind"] == "crunch_overlay" and row["scope_key"] == overlay_scope)
-                )
-            ]
             items = [
                 {**row, "rungs": [rung for rung in rungs if rung["ladder_id"] == row["ladder_id"]]}
-                for row in selected
+                for row in ladders
             ]
             return self._answer(items=items)
 

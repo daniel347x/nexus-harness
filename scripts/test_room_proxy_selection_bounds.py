@@ -77,5 +77,6 @@ def test_proxy_consumer_selects_its_typed_population(proxy_world, monkeypatch, c
                 assert len(received) <= 207
         finally:
             db.close()
-    assert plans and all("proxy_exchanges_account_idx" in plan or "proxy_exchanges_session_idx" in plan
-                         for plan in plans)
+    access = [plan for plan in plans if "proxy_exchanges " in plan]
+    assert access and all("proxy_exchanges_account_idx" in plan or "proxy_exchanges_session_idx" in plan
+                          for plan in access)

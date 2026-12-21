@@ -103,6 +103,12 @@ account/configuration question; the complete `boom_runs` history remains unchang
 algorithm in the same snapshot, preserving cursor progress through filtered pages.
 Boom metadata uses exact requested program and seat reads. Forklift classification retains
 the complete distinct `programs.started_by` set through a narrow column-only Room read.
+Allocator queue, hold, raw-ladder and directive readers accept exact stored identities before
+projection or limit. Ladder JSON and rungs are selected for the actual raw scope or enabled
+global/overlay/program resolution population before composition; raw versions remain intact.
+Proxy readers select the existing refusal candidate set or recorded wire kind/states before
+hydration. Login ingest exhausts selected account pages; newest account evidence asks separately
+for its completed and failed winner instead of scanning successes to establish a missing failure.
 Rev 6 changes no schema: F5 issues no further deadline rings for `ended_by_act`
 subjects, attested non-session lifecycle escalations are notices, and
 `Desk.commit_ruling(deliver='recorded')` admits stored non-session asks without
