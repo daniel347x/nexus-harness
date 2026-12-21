@@ -16,6 +16,7 @@ from engine import identity
 from engine.mark import schema as mark_schema
 from engine.operations import schema as operations_schema
 from engine.operations.store import record_program_archive, set_archive_target
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import StateRefused, schema as state_schema
 from engine.store import Store
@@ -32,6 +33,8 @@ def run(coro):
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.running_sessions/program read purges.
+    purge_schema.ensure(store)
     mark_schema.ensure(store)
     operations_schema.ensure(store)
     return store
@@ -89,6 +92,7 @@ def _seed_open_session(
     socket: str | None,
 ) -> None:
     with store.write("state") as tx:
+        # [ap:40QKKD] rev 5 §2.1: live_state='running' replaces retired close_requested_at IS NULL.
         tx.execute(
             """INSERT INTO sessions (
                 id, engine, program, socket, parent, role,
@@ -97,7 +101,7 @@ def _seed_open_session(
                 spool, read_offset, seat, seat_number, holds_seat, seat_input,
                 covered_seq, stop_kind, stopped_at,
                 context_tokens, context_window, context_at,
-                started_at, started_by_job, close_requested_at, close_requested_by,
+                started_at, started_by_job, live_state,
                 engine_session_id, program_kind, transcript_path, run_dir, run_scope,
                 drained_generation, close_on_done, label, excluded_families, prompt_source
             ) VALUES (
@@ -107,7 +111,7 @@ def _seed_open_session(
                 NULL, NULL, NULL, NULL, 0, NULL,
                 0, NULL, NULL,
                 NULL, NULL, NULL,
-                100.0, NULL, NULL, NULL,
+                100.0, NULL, 'running',
                 NULL, 'program', NULL, NULL, NULL,
                 NULL, 0, NULL, NULL, NULL
             )""",
@@ -310,7 +314,7 @@ def test_receipt_names_each_held_root_with_its_open_session_and_judges_nothing(t
     store = _open_store(tmp_path)
     try:
         _seed_program(store, "[ap:OPEN02]", title="OpenCodeProg", lifecycle="open")
-        # OpenCode session has process == "not known" in Room.open_sessions -> MUST still hold!
+        # OpenCode session has process == "not known" in Room.running_sessions -> MUST still hold!
         _seed_open_session(
             store,
             "ses_oc_live_1",
@@ -397,7 +401,8 @@ def _daily_program_seat_case(
                 (program, "u-archive", "job:oc-archive-daily", 100.0),
             )
         room = Room.over(store)
-        open_reply = room.open_sessions(program=program, live=False)
+        # [ap:40QKKD] rev 5 §2.2: Room.running_sessions replaces deleted Room.open_sessions.
+        open_reply = room.running_sessions(program=program, live=False)
         assert open_reply["ok"] is True
         open_items = open_reply["items"]
         chains = {rid: ["u-root", "u-program", rid] for rid in roots}
@@ -807,7 +812,7 @@ def test_sealed_retention_no_code_default_and_no_kind_coercion(tmp_path: Path) -
 
 def test_daily_step2_holds_sealed_program_with_open_session_or_room_error(tmp_path: Path) -> None:
     """WO-15 (F9): run_daily Step 2 (using real oc_archive_sealed.export_sealed_root) holds a due
-    sealed unkept program when Room.open_sessions returns an open session (including OpenCode
+    sealed unkept program when Room.running_sessions returns a running session (including OpenCode
     process == 'not known') or a Room error, with zero NEXUS calls and zero dev clean."""
     store = _open_store(tmp_path)
     try:
@@ -858,7 +863,7 @@ def test_daily_step2_holds_sealed_program_with_open_session_or_room_error(tmp_pa
         assert res_open["sealed"][0]["reason"] == "program_has_open_sessions"
         assert "program_has_open_sessions" in mail_open.sent[0]["body"]
 
-        # Now prove Step 2 also holds cleanly when Room.open_sessions returns a Room error.
+        # Now prove Step 2 also holds cleanly when Room.running_sessions returns a Room error.
         class FailingOpenSessionsRoom:
             def programs(self, **kwargs):
                 return room.programs(**kwargs)
@@ -869,7 +874,8 @@ def test_daily_step2_holds_sealed_program_with_open_session_or_room_error(tmp_pa
             def marks(self, **kwargs):
                 return room.marks(**kwargs)
 
-            def open_sessions(self, **kwargs):
+            # [ap:40QKKD] rev 5 §2.2: Room.running_sessions replaces deleted Room.open_sessions.
+            def running_sessions(self, **kwargs):
                 return {"ok": False, "code": "unknown_coverage", "message": "coverage unknown"}
 
         mail_err = FakeMail()
@@ -1001,8 +1007,9 @@ def test_daily_cut_uses_room_archive_target_records_created_dock_and_reuses_afte
             def marks(self, **kwargs):
                 return room.marks(**kwargs)
 
-            def open_sessions(self, **kwargs):
-                return room.open_sessions(**kwargs)
+            # [ap:40QKKD] rev 5 §2.2: Room.running_sessions replaces deleted Room.open_sessions.
+            def running_sessions(self, **kwargs):
+                return room.running_sessions(**kwargs)
 
             def archive_target(self, program, **kwargs):
                 return {"ok": False, "code": "unknown_coverage", "message": "operations coverage unknown"}

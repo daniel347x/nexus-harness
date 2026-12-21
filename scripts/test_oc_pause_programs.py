@@ -12,6 +12,7 @@ import pytest
 
 from engine import identity
 from engine.identity import INIT_CGROUP_NS
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import messages, schema as state_schema
 from engine.store import Store
@@ -25,6 +26,8 @@ REF = "[ap:WORD01]"
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.program reads purges via session projection.
+    purge_schema.ensure(store)
     return store
 
 

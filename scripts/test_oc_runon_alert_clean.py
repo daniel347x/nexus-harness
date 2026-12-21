@@ -22,6 +22,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import oc_common  # noqa: E402
 import oc_runon_alert as mod  # noqa: E402
 from engine import identity  # noqa: E402
+from engine.purge import schema as purge_schema  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import schema as state_schema  # noqa: E402
 from engine.store import Store  # noqa: E402
@@ -30,6 +31,8 @@ from engine.store import Store  # noqa: E402
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "runon_alert.sqlite3", create=True)
     state_schema.ensure(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.session reads purges.
+    purge_schema.ensure(store)
     return store
 
 
@@ -37,14 +40,15 @@ def _seed_session(store: Store, sid: str) -> dict[str, str]:
     secret = f"secret-{sid}"
     bhash = hashlib.sha256(secret.encode("utf-8")).hexdigest()
     with store.write("state") as tx:
+        # [ap:40QKKD] rev 5 §2.1: live_state='running' replaces retired close_requested_at IS NULL.
         tx.execute(
             """INSERT INTO sessions (
                 id, engine, program, socket, parent, role,
                 generation, boot_id, binding_sha256, run_dir,
                 seat, seat_number, holds_seat, covered_seq,
-                started_at, close_requested_at, program_kind, close_on_done
+                started_at, live_state, program_kind, close_on_done
             ) VALUES (?, 'claude', NULL, NULL, NULL, 'worker', 1, 'boot-1', ?, '/tmp/r',
-                      NULL, NULL, 0, 0, 1000.0, NULL, 'freestanding', 0)""",
+                      NULL, NULL, 0, 0, 1000.0, 'running', 'freestanding', 0)""",
             (sid, bhash),
         )
     return {
@@ -58,17 +62,18 @@ def _seed_opencode_session(
     store: Store,
     sid: str,
     *,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
 ) -> dict[str, str]:
     with store.write("state") as tx:
+        # [ap:40QKKD] rev 5 §2.1/§5.3: OpenCode ended_by_act reads live_state='stopped' instead of close_requested_at.
         tx.execute(
             """INSERT INTO sessions (
                 id, engine, program, socket, parent, role,
                 seat, seat_number, holds_seat, covered_seq,
-                started_at, close_requested_at, program_kind, close_on_done
+                started_at, live_state, program_kind, close_on_done
             ) VALUES (?, 'opencode', NULL, NULL, NULL, 'worker',
                       NULL, NULL, 0, 0, 1000.0, ?, 'freestanding', 0)""",
-            (sid, close_requested_at),
+            (sid, live_state),
         )
     return {"OPENCODE_SESSION_ID": sid}
 
@@ -549,12 +554,13 @@ def test_subject_close_fence_before_capture_and_between_capture_and_mail(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Subject Room.session(subject, live=False).close_requested_at IS NULL fence runs before capture AND before Mail."""
+    """Subject Room.session(subject, live=False) ended_by_act/purged fence runs before capture AND before Mail ([ap:40QKKD] rev 5 §5.3)."""
     store = _open_store(tmp_path)
     try:
-        # 1. Distinct open writer (job:oc-upgrade-watch) reporting on a CLOSED subject -> fenced BEFORE capture.
+        # 1. Distinct open writer (job:oc-upgrade-watch) reporting on an ended subject -> fenced BEFORE capture.
         _patch_attested_unit(monkeypatch, tmp_path, unit="oc-upgrade-watch.service")
-        _seed_opencode_session(store, "ses_closed_before", close_requested_at=1500.0)
+        # [ap:40QKKD] rev 5 §2.1/§5.3: live_state='stopped' sets OpenCode ended_by_act=True.
+        _seed_opencode_session(store, "ses_closed_before", live_state="stopped")
         captures: list[str] = []
 
         async def fake_capture(parent: str, text: str, label: str) -> str:
@@ -572,7 +578,8 @@ def test_subject_close_fence_before_capture_and_between_capture_and_mail(
         out_before = json.loads(capsys.readouterr().out)
         assert rc_before == 0
         assert out_before["skipped"] is True
-        assert out_before["skip_reason"] == "subject_close_requested"
+        # [ap:40QKKD] rev 5 §5.3: skip_reason is 'subject_ended' (replaces retired 'subject_close_requested').
+        assert out_before["skip_reason"] == "subject_ended"
         assert out_before["stage"] == "before_capture"
         assert out_before["anchor"] is None
         assert out_before["message_id"] is None
@@ -580,7 +587,7 @@ def test_subject_close_fence_before_capture_and_between_capture_and_mail(
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
         assert list((tmp_path / "receipts").glob("*.json")) == []
 
-        # 2. Short-joins-only (needs_notice=False) on a closed subject -> STILL fenced before capture.
+        # 2. Short-joins-only (needs_notice=False) on an ended subject -> STILL fenced before capture.
         res_short_closed = asyncio.run(
             mod.publish_alert(
                 _payload(
@@ -599,14 +606,15 @@ def test_subject_close_fence_before_capture_and_between_capture_and_mail(
         assert res_short_closed["stage"] == "before_capture"
         assert captures == []
 
-        # 3. Subject closes BETWEEN capture and Mail.send -> capture landed, Mail.send skipped!
-        oc_env = _seed_opencode_session(store, "ses_close_mid", close_requested_at=None)
+        # 3. Subject stops BETWEEN capture and Mail.send -> capture landed, Mail.send skipped!
+        oc_env = _seed_opencode_session(store, "ses_close_mid", live_state="running")
 
         async def closing_capture(parent: str, text: str, label: str) -> str:
             captures.append(label)
             with store.write("state") as tx:
+                # [ap:40QKKD] rev 5 §2.1/§5.3: OpenCode ended_by_act reads live_state='stopped'.
                 tx.execute(
-                    "UPDATE sessions SET close_requested_at = 2500.0 WHERE id = ?",
+                    "UPDATE sessions SET live_state = 'stopped' WHERE id = ?",
                     ("ses_close_mid",),
                 )
             return "[ap:CAPMID1]"
@@ -622,7 +630,8 @@ def test_subject_close_fence_before_capture_and_between_capture_and_mail(
         out_mid = json.loads(capsys.readouterr().out)
         assert rc_mid == 0
         assert out_mid["skipped"] is True
-        assert out_mid["skip_reason"] == "subject_close_requested"
+        # [ap:40QKKD] rev 5 §5.3: skip_reason is 'subject_ended' (replaces retired 'subject_close_requested').
+        assert out_mid["skip_reason"] == "subject_ended"
         assert out_mid["stage"] == "before_mail"
         assert out_mid["anchor"] == "[ap:CAPMID1]"
         assert out_mid["message_id"] is None

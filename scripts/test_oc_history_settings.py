@@ -13,6 +13,8 @@ REPOSITORY_CONFIG = settings.CONFIG_PATH
 KEPT_KEYS = {
     'view_window_days',
     'view_wide_window_days',
+    # [ap:40QKKD] rev 5 §6.1/§8.2: retention_days added (DR-20261221-016 / M-26901).
+    'retention_days',
     'export_grain',
     'export_dir',
     'originals_dir',
@@ -76,12 +78,14 @@ def test_defaults_and_repository_file_have_exact_12_kept_keys(tmp_path, monkeypa
     repository = json.loads(REPOSITORY_CONFIG.read_text(encoding='utf-8'))
     assert set(repository) == KEPT_KEYS
     assert set(settings.DEFAULTS) == KEPT_KEYS
-    assert len(repository) == 12
+    # [ap:40QKKD] rev 5 §6.1/§8.2: 12 prior kept keys + retention_days (7 in repo, None in DEFAULTS).
+    assert len(repository) == 13
     # Zero §3.9.7 daily/carry retention keys added in 7a
     assert not any('daily' in k or 'carry' in k for k in repository)
     assert not any('daily' in k or 'carry' in k for k in settings.DEFAULTS)
     assert repository == {
         **settings.DEFAULTS,
+        'retention_days': 7,
         'library_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary',
         'lock_dir': '~/.local/state/opencode-companion/transcription-pane',
     }
@@ -91,6 +95,7 @@ def test_defaults_and_repository_file_have_exact_12_kept_keys(tmp_path, monkeypa
     assert set(loaded_dict) == KEPT_KEYS
     assert loaded_dict == {
         **expanded_defaults(tmp_path),
+        'retention_days': 7,
         'library_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary',
         'lock_dir': str(tmp_path / '.local/state/opencode-companion/transcription-pane'),
     }
@@ -258,7 +263,8 @@ def test_history_status_and_help_omit_retired_trim_enabled(tmp_path, monkeypatch
     loaded = settings.load(path=cfg)
     st = oc_history.status(loaded)
     assert set(st['settings']) == KEPT_KEYS
-    assert len(st['settings']) == 12
+    # [ap:40QKKD] rev 5 §6.1/§8.2: 12 prior kept keys + retention_days.
+    assert len(st['settings']) == 13
     assert 'trim_enabled' not in st['settings']
 
     for flag in (False, True):

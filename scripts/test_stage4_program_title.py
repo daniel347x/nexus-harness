@@ -17,6 +17,7 @@ import oc_room
 import oc_running
 import workflowy_invocation
 from engine.identity import IdentityRefused
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import StateRefused, programs as state_programs, schema as state_schema
 from engine.store import StateWakeSignalError, Store
@@ -26,6 +27,8 @@ def _make_state_db(tmp_path: Path, name: str = "stage4_titles.sqlite3") -> Path:
     db_path = tmp_path / name
     with Store.open(db_path, create=True) as store:
         state_schema.ensure(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.programs/Room.seat read purges.
+        purge_schema.ensure(store)
         with store.write("state") as tx:
             tx.execute(
                 """INSERT INTO sessions (
@@ -381,6 +384,8 @@ def test_apply_titles_calls_writer_only_for_unique_matching_identity(tmp_path: P
     ]
     with Store.open(db_path, create=True) as store:
         state_schema.ensure(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.programs/Room.seat read purges.
+        purge_schema.ensure(store)
         with store.write("state") as tx:
             tx.execute(
                 """INSERT INTO sessions (
@@ -932,6 +937,8 @@ def test_one_call_per_null_root_dry_run_conflict_authority_and_c12_wake_failure(
     db_c12 = tmp_path / "c12_wake.sqlite3"
     with Store.open(db_c12, create=True) as store:
         state_schema.ensure(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.programs/Room.seat read purges.
+        purge_schema.ensure(store)
         with store.write("state") as tx:
             tx.execute(
                 """INSERT INTO sessions (
@@ -996,6 +1003,8 @@ def test_apply_titles_midpass_authority_loss_aborts_preserving_earlier_commits(t
     mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr_1"}
     with Store.open(db_path, create=True) as store:
         state_schema.ensure(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.programs/Room.seat read purges.
+        purge_schema.ensure(store)
         with store.write("state") as tx:
             tx.execute(
                 """INSERT INTO sessions (
@@ -1039,6 +1048,8 @@ def test_program_titles_cli_main_and_multipage_drain(tmp_path: Path, capsys):
     mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr_1"}
     with Store.open(db_path, create=True) as store:
         state_schema.ensure(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.programs/Room.seat read purges.
+        purge_schema.ensure(store)
         with store.write("state") as tx:
             tx.execute(
                 """INSERT INTO sessions (

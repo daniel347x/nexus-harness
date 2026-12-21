@@ -130,7 +130,8 @@ def _setup_attested_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         '[[message_key_families]]\npiece = "F1"\nprefixes = ["login-expiring:", "signin-age:", "login-config-missing:", "login-recover:", "claude-refusal:"]\n\n'
         '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\ninterfaces = ["X14"]\nstore_modules = []\n\n'
         '[[extension_fillers]]\npiece = "F5"\nfactory = "engine.supervision.hooks:build_f5_fillers"\n'
-        'interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20", "X22"]\nstore_modules = ["supervision"]\n\n'
+        # [ap:40QKKD] rev 5 §5.5: F5 X6 deleted, X7 seal retirement added.
+        'interfaces = ["X1", "X2", "X3", "X5", "X7", "X13", "X19", "X20", "X22"]\nstore_modules = ["supervision"]\n\n'
         '[[extension_fillers]]\npiece = "F1"\nfactory = "engine.login.fillers:build_fillers"\n'
         'interfaces = ["X1", "X3", "X4", "X13", "X15"]\nstore_modules = []\n\n'
         '[[extension_fillers]]\npiece = "F3"\nfactory = "engine.alloc.fillers:build_f3_fillers"\n'
@@ -591,10 +592,11 @@ def test_a_archived_history_turns_join_real_history_archive_aliases_against_room
 
     try:
         with store.write("state") as tx:
+            # [ap:40QKKD] rev 5 §2.1/§2.2: live_state='stopped' replaces retired close_requested_at for historical copy_decision.
             tx.execute(
                 "INSERT INTO sessions (id, engine, engine_session_id, role, holds_seat, program_kind, "
-                "close_on_done, covered_seq, started_at, close_requested_at, label) VALUES "
-                "(?, 'claude', ?, 'manager', 0, 'freestanding', 0, 0, 100.0, 200.0, 'Manager-Session-440')",
+                "close_on_done, covered_seq, started_at, live_state, label) VALUES "
+                "(?, 'claude', ?, 'manager', 0, 'freestanding', 0, 0, 100.0, 'stopped', 'Manager-Session-440')",
                 (rowed_sid, rowed_uuid),
             )
             tx.execute(
