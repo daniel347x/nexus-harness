@@ -465,17 +465,19 @@ def test_root_readme_fork_report_keeps_page_and_authored_projection_gaps_explici
         assert current in forks
 
 
-def test_root_readme_boom_gatherer_does_not_teach_an_environment_override():
+def test_root_readme_boom_names_current_single_writer_and_answerer_routes():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "OC_VIEW_RESEARCH_AGENT" not in text
-    for current in ("--research-agent AGENT", "current Room policy", "not an environment override"):
+    for obsolete in ("OC_VIEW_RESEARCH_AGENT", "--research-agent", "boom_gatherers"):
+        assert obsolete not in text
+    for current in ("freshly collected deterministic packet", "one shared writer",
+                    "one tool-enabled answering agent", "not a crop of the packet file"):
         assert current in text
 
 
 def test_root_readme_boom_answerer_uses_current_ladder_policy_not_a_fixed_model():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "boom_answerers`, Claude Opus 5.5 by default" not in text
-    for current in ("--answer-agent AGENT", "Neither ladder name fixes the current model",
+    for current in ("--answer-agent AGENT", "The ladder name does not fix the current model",
                     "Room program exclusions and pool closures"):
         assert current in text
     # The sealed standing writer is a distinct route with its own real default.
