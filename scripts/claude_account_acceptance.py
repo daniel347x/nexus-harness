@@ -54,9 +54,9 @@ INHERITED_ENVIRON = {
     "CLAUDE_CONFIG_DIR": INHERITED_CONFIG_DIR,
 }
 SHARED_DIGEST_KEYS = ("prompt_sha256", "settings_sha256", "mcp_sha256", "profile_sha256")
-SYNTHETIC_SHARED_DIRS = ("projects", "file-history", "todos", "plans", "skills", "plugins")
+SYNTHETIC_SHARED_DIRS = ("projects", "file-history", "todos", "session-env", "sessions", "skills", "plugins")
 SYNTHETIC_SHARED_FILES = ("settings.json", "history.jsonl")
-SYNTHETIC_PRIVATE = ("backups", "cache", "telemetry", "statsig")
+SYNTHETIC_PRIVATE = ("backups", "cache", "telemetry", "statsig", "rm-guard", "debug", "plans")
 
 
 def _launch_account(label, config_dir, identity):
@@ -136,13 +136,8 @@ def _read_json(path):
         return None
 
 
-def _is_private(name):
-    """Use the mapper's account-state/local-backup classification in acceptance too."""
-    return accounts.private_store_name(name)
-
-
 def shared_folder_failures(home, directory):
-    """Empty when every non-account store in ~/.claude is linked and no account state is."""
+    """Empty when every existing allowlisted store in ~/.claude is linked and no private entry is."""
     failures: list[str] = []
     canonical, directory = Path(home) / '.claude', Path(directory)
     if not canonical.is_dir():
@@ -150,25 +145,20 @@ def shared_folder_failures(home, directory):
     if not directory.is_dir():
         return [f'the second login folder does not exist: {directory}']
     for entry in sorted(canonical.iterdir()):
-        target = directory / entry.name
-        if _is_private(entry.name):
-            if target.is_symlink():
-                failures.append(f'{entry.name}: account-owned entry is linked to the default login')
+        if entry.name not in accounts.SHARED_STORES:
             continue
+        target = directory / entry.name
         if not target.is_symlink():
             failures.append(f'{entry.name}: shared store is not linked (state or history would split)')
-        elif target.resolve() != entry.resolve():
+        elif not accounts.is_canonical_link(target, entry, canonical):
             failures.append(f'{entry.name}: link points somewhere other than the default folder')
+    for existing in sorted(directory.iterdir()):
+        if existing.name not in accounts.SHARED_STORES and accounts.is_link_into_default(existing, canonical):
+            failures.append(f'{existing.name}: private entry is linked into the default login')
     if not (directory / 'projects').is_symlink():
         failures.append('projects: conversation history is not shared with the default login')
-    elif (directory / 'projects').resolve() != (canonical / 'projects').resolve():
+    elif not accounts.is_canonical_link(directory / 'projects', canonical / 'projects', canonical):
         failures.append('projects: conversation history resolves outside ~/.claude/projects')
-    # The mixed cache: release notes are installation data (shared), the rest of the cache is not.
-    changelog = canonical / 'cache' / 'changelog.md'
-    if changelog.exists():
-        linked_changelog = directory / 'cache' / 'changelog.md'
-        if not linked_changelog.is_symlink() or linked_changelog.resolve() != changelog.resolve():
-            failures.append('cache/changelog.md: release notes are not shared with the default login')
 
     original = _read_json(Path(home) / '.claude.json') or {}
     mirrored = _read_json(directory / '.claude.json')
@@ -194,7 +184,6 @@ def _synthetic_home(root):
         (canonical / name).write_text('{}\n')
     for name in SYNTHETIC_PRIVATE:
         (canonical / name).mkdir()
-    (canonical / 'cache' / 'changelog.md').write_text('release notes are installation data\n')
     (canonical / '.credentials.json').write_text('{"synthetic": true}\n')
     (home / '.claude.json').write_text(json.dumps({
         'hasCompletedOnboarding': True,
