@@ -950,6 +950,7 @@ def test_field_ownership_c0_registrations_and_halt_class() -> None:
             "effort",
             "resume",
             "note_writer",
+            "open_neon_gate",
         ],
     }
     assert units["oc-manager-app.service"] == {
