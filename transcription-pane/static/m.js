@@ -256,15 +256,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // @beacon[
   //   id=opc-pane@phoneSendDelivery,
-  //   slice_labels=opc-pane,opc-composer,
+  //   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
   //   kind=ast,
-  //   comment=One phone Send is one POST /api/send with the explicit target from sendBodyFor (role:primary, role:inbox, role:desk, or exact session:<id>), the pill's retained id as messageUuid, original and submitted words, recorded reply_segments, and explicit delivery (context.delivery when set, else default 'steer'; zero turnLive inference), then one live Room read for session: targets. A 200 with the message row is durable Mail acceptance; refusals or transport errors throw visibly and words stay. No retry, receipt loop, journal, or engine id guess.,
+  //   comment=One phone POST /api/send keeps the captured target, retained id, full words, provenance segments, native delivery and explicit emergency choice. A committed reply forwards its real release receipt/error to the shared away display without undoing Mail acceptance; refusals keep words. No retry, journal or guessed engine.,
   // ]
   async function phoneSendDelivery(context) {
     const body=sendBodyFor(context);
     const reply=await apiJson('/api/send', body, {signal:context.signal});
     if (reply.schemaVersion !== 1 || !reply.message || typeof reply.message !== 'object')
       throw new Error('Send reply schema mismatch; words stay.');
+    globalThis.OCAwayMode?.receivedSend(document, reply);
+    const releaseNote=globalThis.OCAwayMode?.sendSummary(reply);
+    if (releaseNote) notice(releaseNote);
     if (body.target.startsWith('session:')) await refreshRoomState(body.target.slice('session:'.length));
     return {acknowledged:true, sendId:context.sendId, reply};
   }

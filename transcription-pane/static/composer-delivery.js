@@ -53,6 +53,7 @@
         throw new Error('The pane server answered HTTP ' + response.status + ' without readable JSON; the words stay.');
       }
       if (!response.ok) throw new Error((data && (data.error || data.message)) || 'Send failed: HTTP ' + response.status);
+      if (root.document) root.OCAwayMode?.receivedSend(root.document, data);
       return Object.freeze({ acknowledged: true, sendId: context.sendId, reply: data });
     }
     return Object.freeze({ send, sendBody });

@@ -3224,6 +3224,7 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
       }
       const id = reply?.message?.id || reply?.message?.key || messageUuid;
       status('📤 sent → ' + target + (pressed && pressed.delivery === 'queue' ? ' (queued)' : '') + (id ? '  ' + id : '') + ' · original in recovery'
+        + (globalThis.OCAwayMode?.sendSummary(reply) ? ' · ' + globalThis.OCAwayMode.sendSummary(reply) : '')
         + (copied ? '' : ' · clipboard unavailable') + (lastSaved ? '' : ' · last-sent shortcut not saved')
         + (storedChanged ? ' · stored draft changed; draft retained' : '')
         + (draftSaved ? '' : ' · draft NOT cleared: cleared draft could not be persisted/read back'), draftSaved ? 'ok' : 'err');
@@ -3668,7 +3669,9 @@ async function postSendBody(body) {
     reply_segments: Array.isArray(body.reply_segments) ? body.reply_segments : null };
   if (body.delivery === 'queue') payload.delivery = 'queue';
   if (typeof body.emergency === 'boolean') payload.emergency = body.emergency;
-  return apiJson('/api/send', payload);
+  const reply = await apiJson('/api/send', payload);
+  globalThis.OCAwayMode?.receivedSend(document, reply);
+  return reply;
 }
 async function refreshRoomState(sid = null) {
   const errors = [];

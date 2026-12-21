@@ -9,7 +9,7 @@
     if (typeof value === 'string') return value;
     if (value?.error && typeof value.error === 'object')
       return [value.error.code, value.error.message].filter(Boolean).join(': ') || JSON.stringify(value.error);
-    return [value?.code, value?.message || value?.error].filter(Boolean).join(': ') || 'The reading is unavailable';
+    return [value?.code || value?.status, value?.message || value?.error].filter(Boolean).join(': ') || 'The reading is unavailable';
   };
   const countText = value => Number.isInteger(value) && value >= 0 ? String(value) : 'not known';
   // @beacon[
@@ -21,6 +21,43 @@
   function captureEmergency(doc) {
     const choice = doc.querySelector('[data-away-emergency]');
     return choice ? choice.checked === true : undefined;
+  }
+  function controlRequest(action, data, requestId) {
+    if (!data || !['not_holding','holding','catching_up'].includes(data.mode))
+      throw new Error('Away status unavailable; read the current status before changing it.');
+    if (action === 'retry') {
+      if (data.mode !== 'catching_up' || data.report !== null || !Number.isInteger(data.revision) ||
+          data.revision < 1 || typeof data.operation !== 'string' || !data.operation)
+        throw new Error('Retry needs the current reportless catch-up operation and revision.');
+      return {url:'/api/away/retry',body:{operation:data.operation,expectedRevision:data.revision}};
+    }
+    if (!['hold','release'].includes(action)) throw new Error('Unknown away action');
+    if (typeof requestId !== 'string' || !requestId) throw new Error('A request UUID is unavailable');
+    return {url:'/api/away/set',body:{hold:action === 'hold',requestId}};
+  }
+  // @beacon[
+  //   id=opc-pane@sendSummary,
+  //   slice_labels=opc-away,opc-app-surface,
+  //   kind=ast,
+  //   comment=Render only the Send reply's committed M-id and actual release receipt, post-fence disposition or named error. A failed release never becomes an uncommitted Send, and accepted control is never report completion.,
+  // ]
+  function sendSummary(reply) {
+    const release = reply?.release;
+    if (!release) return '';
+    const id = reply?.message?.id ?? 'not known';
+    if (release.ok !== true) return 'Mail M-' + id + ' committed; release failed: ' + errorText(release);
+    if (release.disposition === 'after_release')
+      return 'Mail M-' + id + ' committed after the release fence; held until the report passes.';
+    if (release.disposition === 'batch_pending') return 'Mail M-' + id + ' is waiting for an existing batch report.';
+    if (release.disposition === 'held_during_catch_up')
+      return 'Mail M-' + id + ' is held until the current report passes; it was not added to that batch.';
+    let text = 'Mail M-' + id + ' committed; release accepted';
+    if (release.control?.revision != null) text += ' at control revision ' + release.control.revision;
+    if (release.status?.ok === false) text += '; later status unavailable: ' + errorText(release.status);
+    return text + '.';
+  }
+  function receivedSend(doc, reply) {
+    controllers.get(doc)?.noteSend(reply);
   }
   // @beacon[
   //   id=opc-pane@readingView,
@@ -55,9 +92,9 @@
   //   id=opc-pane@mountAwayMode,
   //   slice_labels=opc-away,opc-app-surface,
   //   kind=ast,
-  //   comment=One desktop/phone status display over GET /api/away/status and OCTitleBarItem.mount. Read on mount, visibility and one visible-page 60-second cadence; failed reads replace current mode with Away status unavailable. Phone placement stays outside the warning stack and the independent emergency choice never needs this reading.,
+  //   comment=One desktop/phone controller through OCTitleBarItem.mount: shared mode/count/diagnostic reads on mount, actions, visibility and one visible-page 60-second cadence; explicit Hold/Release and reportless revision-CAS Retry use the existing routes. Preserve act receipts and failures, never infer a mode, and keep phone warnings and emergency choice independent.,
   // ]
-  function mountAwayMode(doc, {fetchStatus, every = (fn, ms) => setInterval(fn, ms)} = {}) {
+  function mountAwayMode(doc, {fetchStatus, postAction, every = (fn, ms) => setInterval(fn, ms)} = {}) {
     if (controllers.has(doc)) return controllers.get(doc);
     const shared = root.OCTitleBarItem || (typeof require === 'function' ? require('./titlebar-item.js') : null);
     const item = shared?.mount(doc, {key:'away-mode',closedText:'Mail hold ▾',openText:'Mail hold ▴',
@@ -71,7 +108,18 @@
       if (!response.ok && answer?.ok !== false) throw new Error('HTTP ' + response.status);
       return answer;
     });
-    let sequence = 0, caption = 'Away status unavailable';
+    const write = postAction || (async (url, body) => {
+      const response = await root.fetch(url, {method:'POST',cache:'no-store',credentials:'same-origin',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      const answer = await response.json();
+      if (!response.ok) {
+        const error = new Error(String(errorText(answer)));
+        error.refused = response.status < 500;
+        throw error;
+      }
+      return answer;
+    });
+    let sequence = 0, caption = 'Away status unavailable', current = null, notice = '';
     const paintCaption = () => {
       if (item.trigger) item.trigger.textContent = caption +
         (item.trigger.getAttribute('aria-expanded') === 'true' ? ' ▴' : ' ▾');
@@ -90,6 +138,28 @@
         line.textContent = text;
         row.append(line);
       }
+      if (notice) {
+        const result = doc.createElement('div');
+        result.setAttribute('data-away-action-result','');
+        result.textContent = notice;
+        row.append(result);
+      }
+      if (current) {
+        const actions = doc.createElement('div');
+        actions.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;';
+        const name = current.mode === 'not_holding' ? 'hold' : current.mode === 'holding' ? 'release'
+          : current.report === null && Number.isInteger(current.revision) && current.revision > 0
+            && typeof current.operation === 'string' && current.operation ? 'retry' : null;
+        if (name) {
+          const button = doc.createElement('button');
+          button.type = 'button';
+          button.textContent = {hold:'Hold',release:'Release',retry:'Retry'}[name];
+          button.setAttribute('data-away-action',name);
+          button.addEventListener('click', () => { void act(name); });
+          actions.append(button);
+        }
+        row.append(actions);
+      }
       if (view.diagnostics.length) {
         const details = doc.createElement('details'), summary = doc.createElement('summary'), body = doc.createElement('pre');
         summary.textContent = 'Source details';
@@ -105,19 +175,57 @@
       const own = ++sequence;
       try {
         const answer = await read();
-        if (own === sequence) paint(readingView(answer));
+        if (own === sequence) {
+          const view = readingView(answer);
+          current = answer.data;
+          paint(view);
+        }
       } catch (error) {
-        if (own === sequence) paint({title:'Away status unavailable',lines:[String(error.message || error)],diagnostics:[]});
+        if (own === sequence) {
+          current = null;
+          paint({title:'Away status unavailable',lines:[String(error.message || error)],diagnostics:[]});
+        }
       }
     }
-    const controller = {...item,poll};
+    // @beacon[
+    //   id=opc-pane@mountAwayMode.act,
+    //   slice_labels=opc-away,opc-app-surface,
+    //   kind=ast,
+    //   comment=Send one explicit Hold/Release or genuine Retry using the latest successful shared operation/revision reading. Preserve the committed control receipt separately from a later status failure, show exact refusals or unknown replies, then read status once; never start a unit, retry automatically or declare report completion.,
+    // ]
+    async function act(name) {
+      let request;
+      try {
+        request = controlRequest(name, current, name === 'retry' ? null : root.crypto?.randomUUID?.());
+      } catch (error) {
+        notice = 'Action not sent: ' + String(error.message || error);
+        await poll();
+        return;
+      }
+      try {
+        const answer = await write(request.url, request.body);
+        if (answer?.ok !== true) throw new Error(String(errorText(answer)));
+        notice = answer.control?.revision != null
+          ? 'Accepted control revision ' + answer.control.revision + '; this is not report completion.'
+          : 'No new control row; the current status is shown below.';
+        if (answer.status?.ok === false) notice += ' Later status unavailable: ' + errorText(answer.status);
+      } catch (error) {
+        notice = (error.refused ? 'Action refused: ' : 'Action reply not known: ') + String(error.message || error);
+      }
+      await poll();
+    }
+    function noteSend(reply) {
+      notice = sendSummary(reply);
+      void poll();
+    }
+    const controller = {...item,poll,act,noteSend};
     controllers.set(doc,controller);
     void poll();
     every(() => { if (doc.hidden !== true) return poll(); },POLL_MS);
     doc.addEventListener('visibilitychange', () => { if (doc.hidden !== true) void poll(); });
     return controller;
   }
-  root.OCAwayMode = Object.freeze({ captureEmergency, readingView, mountAwayMode, POLL_MS });
+  root.OCAwayMode = Object.freeze({ captureEmergency, controlRequest, sendSummary, receivedSend, readingView, mountAwayMode, POLL_MS });
   if (typeof module === 'object' && module.exports) module.exports = root.OCAwayMode;
   else if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => mountAwayMode(document));

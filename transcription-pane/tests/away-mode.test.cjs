@@ -6,7 +6,8 @@ function source(name) { return fs.readFileSync(path.join(sourceRoot, name), 'utf
 function functionSource(name, file, indent = '') {
   const text = source(file), start = text.indexOf('function ' + name + '(');
   assert.notEqual(start, -1, name + ' exists in the actual page');
-  return text.slice(start, text.indexOf('\n' + indent + '}', start) + indent.length + 2);
+  return text.slice(text.slice(start-6,start)==='async '?start-6:start,
+    text.indexOf('\n' + indent + '}', start) + indent.length + 2);
 }
 function runFunction(name, file, globals, indent = '') {
   return vm.runInNewContext('(' + functionSource(name, file, indent) + ')', globals);
@@ -100,4 +101,25 @@ test('a failed base reading stays unavailable with its named error, never Not ho
   assert.throws(()=>awayModule().readingView({ok:false,error:{code:'core_read_failed',message:'Fixture unavailable'}}),
     /core_read_failed: Fixture unavailable/);
   assert.throws(()=>awayModule().readingView({ok:true,data:{}}),/mode was not recorded/);
+});
+
+test('control requests use the shown operation/revision and expose no blind or report-present Retry', () => {
+  const away=awayModule(), data={mode:'catching_up',operation:'held-operation',revision:6,report:null};
+  assert.deepEqual(JSON.parse(JSON.stringify(away.controlRequest('retry',data,null))),
+    {url:'/api/away/retry',body:{operation:'held-operation',expectedRevision:6}});
+  for (const missing of [null,{...data,revision:null},{...data,report:{}},{...data,report:undefined}])
+    assert.throws(()=>away.controlRequest('retry',missing,null),/unavailable|Retry needs/);
+  assert.deepEqual(JSON.parse(JSON.stringify(away.controlRequest('hold',{mode:'not_holding'},'operation-uuid'))),
+    {url:'/api/away/set',body:{hold:true,requestId:'operation-uuid'}});
+  assert.equal(away.controlRequest('release',{mode:'holding'},'request-uuid').body.hold,false);
+});
+
+test('Send summary preserves a committed M-id and named release error without claiming an uncommitted Send', () => {
+  const away=awayModule();
+  const summary=away.sendSummary({message:{id:27},release:{ok:false,error:{code:'away_moved',message:'Fixture race'}}});
+  assert.match(summary,/Mail M-27 committed; release failed: away_moved: Fixture race/);
+  assert.match(away.sendSummary({message:{id:28},release:{ok:true,disposition:'after_release'}}),
+    /after the release fence; held until the report passes/);
+  assert.match(away.sendSummary({message:{id:29},release:{ok:true,control:{revision:8},status:{ok:false,error:{code:'read_failed'}}}}),
+    /accepted at control revision 8; later status unavailable: read_failed/);
 });

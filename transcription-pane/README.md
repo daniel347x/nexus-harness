@@ -3380,13 +3380,31 @@ The shared status display reads `GET /api/away/status`, which delegates to Line 
 Source details retain the adapter's unit, writer and report envelopes, including unavailable
 reads, exact input-turn sources and terminal unit exit status 2. A failed base read replaces
 the mode with **Away status unavailable**, never a guessed mode. Reads happen on mount,
-visibility and one visible-page 60-second cadence. The phone status sits outside its unchanged
+after an action, visibility and one visible-page 60-second cadence. The phone status sits outside its unchanged
 warning stack.
 
-This is private source work. The status route still needs Line A's adapter to be integrated;
-its focused route tests substitute that unpublished owner boundary. Hold/Release/Retry and
-ordinary Send's release act still await the shared request-door correction. They are not
-represented as working or live by this section.
+**Hold** and **Release** use CLASS_A `POST /api/away/set` with exactly
+`{hold:boolean, requestId:string}`. Hold uses the UUID as its operation; Release reads the
+current operation fresh and calls the shared release act. **Retry** is offered only for a fresh,
+reportless Catching up reading and posts exactly `{operation, expectedRevision}` to CLASS_A
+`/api/away/retry`. The one product adapter calls `ManagerAway.retry_catch_up`; a stale revision
+refuses rather than starting another writer. A returned control revision is an act receipt,
+not report completion, and a failed later status read remains visible beside that receipt.
+Both routes pass the existing verified request door into the published shared owner.
+Only these two CLASS_A controls additionally admit desktop loopback; other Dan-door
+requirements remain unchanged. No App route starts a unit.
+
+An ordinary Send to the current primary is a release act after Mail commits. Its row is
+evaluated by the shared hold predicate, never by a browser count. A row after an existing
+release fence stays held for delivery after that report; it is not silently added to the batch.
+If release fails, HTTP 200 still preserves the committed Mail row and its M-id alongside the
+named release error. The UI shows that distinction; existing retained-id adapters reuse
+their message id on an explicit retry. Emergency Send never initiates release.
+
+This is private source work. The status/retry adapters and App provenance/config still need
+the actual Line A implementation to be integrated. Focused consumer tests substitute that
+public product boundary while exercising the real shared control owner, Store, Room and
+request doors. They do not certify the joined App provenance or full catch-up production.
 After approved integration and activation, the Manager must run
 `transcription-pane/start.sh restart`, verify its running source, then reload desktop and `/m`.
 No local source commit or isolated browser fixture is a deployment receipt.
@@ -3394,7 +3412,7 @@ No local source commit or isolated browser fixture is a deployment receipt.
 Focused checks are `tests/test_manager_away.py`, `tests/away-mode.test.cjs`,
 `tests/composer-delivery.test.cjs` and the `away-mode` browser suite. The browser fixture
 uses actual page markup, the shared status mount and actual body-builder functions with inert
-transport at desktop, 390 px and 320 px widths. It is not a complete Hold/Release flow, live Mail delivery,
+transport at desktop, 390 px and 320 px widths. It is not real catch-up production, native Mail delivery,
 physical iPhone or WebKit acceptance.
 
 ### Send integrity and evidence boundaries

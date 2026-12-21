@@ -120,6 +120,7 @@ CLASS_A = frozenset((
     "/api/read-aloud/settings/test", "/api/read-aloud/settings/catalog",
     "/api/glimpse/writer", "/api/glimpse/cache-refresh",
     "/api/pairing/approve", "/api/pairing/revoke",
+    "/api/away/set", "/api/away/retry",
 ))
 CLASS_C = frozenset((
     "/api/item-stars", "/api/pins", "/api/showcase", "/api/bookmarks",
@@ -2632,6 +2633,12 @@ class Handler(BaseHTTPRequestHandler):
         self._verified_door = verified
         return verified
 
+    # @beacon[
+    #   id=opc-pane@Handler._admit_write,
+    #   slice_labels=opc-away,opc-app-surface,
+    #   kind=ast,
+    #   comment=Preserve the existing request-door and write-class admission; only the contract-named away set/retry CLASS_A routes also admit desktop loopback. Other CLASS_A/CLASS_C Dan-door requirements and pairing approval remain unchanged.,
+    # ]
     def _admit_write(self, path):
         category = write_class(path)
         if category is None:
@@ -2639,7 +2646,8 @@ class Handler(BaseHTTPRequestHandler):
         door = self._request_door()
         if path == "/api/pairing/approve" and not pairings.is_cloudflare_door(door):
             raise ReaderError(403, "cloudflare_access_required", "pairing approval requires Cloudflare Access")
-        if category in ("A", "C") and not pairings.is_dan_door(door):
+        away_loopback = path in ("/api/away/set", "/api/away/retry") and door == "loopback"
+        if category in ("A", "C") and not pairings.is_dan_door(door) and not away_loopback:
             raise ReaderError(403, "dan_door_required", "this act requires a Dan door")
         return door
 
@@ -2703,20 +2711,122 @@ class Handler(BaseHTTPRequestHandler):
     def _away_status_route(self, query):
         if self.command != "GET":
             raise ReaderError(405, "method", "away status is GET only")
+        answer = self._away_reading()
+        return self._json(200 if answer.get("ok") is True else 503, answer)
+
+    def _away_reading(self):
         import app_room_hub
         import oc_away
         try:
             with app_room_hub.open_room() as room:
-                answer = oc_away.status(room)
+                return oc_away.status(room)
         except app_room_hub.RoomUnavailableError as error:
             raise ReaderError(503, "away_status_unavailable", str(error)) from error
-        return self._json(200 if answer.get("ok") is True else 503, answer)
+
+    @staticmethod
+    def _away_error(error):
+        code = error.code if isinstance(error, StateRefused) else (
+            "stale_build" if isinstance(error, StaleBuildError) else
+            getattr(error, "status", None) or "away_status_unavailable")
+        return {"ok": False, "error": {"code": code, "message": str(error)}}
+
+    def _away_after_act(self, control):
+        try:
+            status = self._away_reading()
+        except Exception as error:
+            status = self._away_error(error)
+        return {"ok": True, "control": control, "status": status}
+
+    # @beacon[
+    #   id=opc-pane@Handler._away_set_route,
+    #   slice_labels=opc-away,opc-app-surface,
+    #   kind=ast,
+    #   comment=CLASS_A Hold/Release forwards the existing verified request door to the sole ManagerAway acts. Read the current operation fresh through request-scoped Room on release; preserve a committed control separately from any failed later status read. No unit start or App state writer.,
+    # ]
+    def _away_set_route(self, query):
+        door = self._admit_write("/api/away/set")
+        args = self._json_args(query)
+        if (set(args) != {"hold", "requestId"} or not isinstance(args["hold"], bool)
+                or not isinstance(args["requestId"], str) or not args["requestId"]):
+            raise ReaderError(400, "schema", "away set takes exactly hold boolean and requestId string")
+        from engine.msg.away import ManagerAway
+        control = None
+        if args["hold"]:
+            with request_store(self) as store:
+                control = ManagerAway(store).set_hold(args["requestId"], attested_actor=True, door=door,
+                    env=getattr(self.server, "attestation_env", None))
+        else:
+            import app_room_hub
+            try:
+                with app_room_hub.open_room() as room:
+                    current = room_value(room.manager_away())
+            except app_room_hub.RoomUnavailableError as error:
+                raise ReaderError(503, "away_status_unavailable", str(error)) from error
+            if current["mode"] != "not_holding":
+                with request_store(self) as store:
+                    control = ManagerAway(store).begin_catch_up(current["operation"], attested_actor=True,
+                        door=door, env=getattr(self.server, "attestation_env", None))
+        return self._json(200, self._away_after_act(control))
+
+    # @beacon[
+    #   id=opc-pane@Handler._away_retry_route,
+    #   slice_labels=opc-away,opc-app-surface,
+    #   kind=ast,
+    #   comment=CLASS_A genuine Retry forwards operation, the shown expected revision, actual verified door and attested environment to the one oc_away.retry adapter. Preserve its act receipt and later status separately and let shared CAS/refusal semantics surface unchanged.,
+    # ]
+    def _away_retry_route(self, query):
+        door = self._admit_write("/api/away/retry")
+        args = self._json_args(query)
+        if (set(args) != {"operation", "expectedRevision"} or not isinstance(args["operation"], str)
+                or not args["operation"] or type(args["expectedRevision"]) is not int
+                or args["expectedRevision"] < 1):
+            raise ReaderError(400, "schema", "away retry takes exactly operation string and positive expectedRevision integer")
+        import oc_away
+        with request_store(self) as store:
+            answer = oc_away.retry(store, operation=args["operation"], expected_revision=args["expectedRevision"],
+                attested_actor=True, door=door, env=getattr(self.server, "attestation_env", None))
+        return self._json(200, answer)
+
+    # @beacon[
+    #   id=opc-pane@Handler._release_after_send,
+    #   slice_labels=opc-away,opc-app-surface,
+    #   kind=ast,
+    #   comment=After committed ordinary Mail, evaluate the real stored row through the shared hold predicate and Room in the same transaction, then call the sole release act with the actual request door. Report post-fence and batch-pending facts without another batch; preserve the committed M-id and exact release/read error on failure.,
+    # ]
+    def _release_after_send(self, store, row, door):
+        from engine.msg.away import ManagerAway
+        try:
+            room = Room.over(store)
+            with store.write("state") as tx:
+                stored = room_value(room.message(row["id"], tx=tx))
+                if stored["state"] != "waiting":
+                    return None
+                hold = ManagerAway.delivery_hold(tx, stored)
+                if hold == "none":
+                    return None
+                current = room_value(room.manager_away(tx=tx))
+            if hold == "batch_alias_pending":
+                return {"ok": True, "disposition": "batch_pending"}
+            if current["mode"] == "catching_up":
+                return {"ok": True, "disposition": ("after_release"
+                        if current["through"] is not None and row["id"] > current["through"]
+                        else "held_during_catch_up"), "operation": current["operation"],
+                        "through": current["through"]}
+            control = ManagerAway(store).begin_catch_up(current["operation"], attested_actor=True, door=door,
+                env=getattr(self.server, "attestation_env", None))
+            answer = self._away_after_act(control)
+            later = answer["status"].get("data") if answer["status"].get("ok") is True else None
+            answer["disposition"] = ("after_release" if later and later["operation"] == current["operation"]
+                and later["through"] is not None and row["id"] > later["through"] else "release_accepted")
+            return answer
+        except Exception as error:
+            return self._away_error(error)
 
     # @beacon[
     #   id=opc-pane@Handler._send_route,
     #   slice_labels=opc-pane,opc-app-surface,opc-mail,opc-session-lifecycle,opc-away,
     #   kind=ast,
-    #   comment=POST /api/send Class B HTTP-to-Mail adapter: preserves explicit targets, retained messageUuid, F4 door/provenance and lifecycle resume/deletion handling; emergency true delegates the attributable bypass key to Mail.send without changing native delivery or releasing the away hold. Explicit null delivery remains steer.,
+    #   comment=POST /api/send preserves target, messageUuid, provenance and lifecycle handling. Explicit emergency delegates its key/bypass to Mail without release; ordinary committed current-primary Mail uses the shared predicate/release act with the actual door. Keep the M-id plus exact release error, batch-pending or post-fence outcome; explicit null delivery stays steer.,
     # ]
     def _send_route(self, query):
         args = self._json_args(query)
@@ -2777,7 +2887,10 @@ class Handler(BaseHTTPRequestHandler):
                 original_text=original,
                 reply_segments_json=json.dumps(segments, ensure_ascii=False) if segments is not None else None,
                 author_kind="dan_app" if pairings.is_dan_door(door) else "author_not_recorded")
-            return self._json(200, {"schemaVersion": 1, "message": row, "created": created, "door": door})
+            release = (self._release_after_send(store, row, door)
+                       if not emergency and row.get("state") == "waiting" else None)
+            return self._json(200, {"schemaVersion": 1, "message": row, "created": created,
+                                    "door": door, "release": release})
 
     # @beacon[
     #   id=opc-pane@close_press,
@@ -3923,6 +4036,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/conversation/binding": self._conversation_binding,
             "/api/send": self._send_route, "/api/session/close": self._close_press,
             "/api/away/status": self._away_status_route,
+            "/api/away/set": self._away_set_route, "/api/away/retry": self._away_retry_route,
             "/api/opencode/model": self._opencode_model_route,
             "/api/usage": self._usage_route, "/api/telemetry": self._telemetry_route,
         }
