@@ -13,7 +13,7 @@ from .. import identity, store as engine_store
 from ..identity import IdentityRefused
 from . import CoreExtensions, FillerLoadError, StateRefused, require_executable_filler
 from . import process as state_process
-from .sessions import ended_by_act, _is_purged
+from .sessions import ended_by_act
 
 STANDING_SEATS: frozenset[str] = frozenset({
     "role:primary",
@@ -577,7 +577,7 @@ def resolve_sender_notice_target(
     exclude_to: str | Collection[str] | None = None,
     fallback_if_excluded: str | None = None,
 ) -> str | None:
-    """Resolve one canonical notice destination for a sender or parent session ID (shared across failure & Mail notices)."""
+    """Resolve the canonical notice destination, reading deletion only through Room.purge."""
     if exclude_to is None:
         excluded: set[str] = set()
     elif isinstance(exclude_to, str):
@@ -604,20 +604,26 @@ def resolve_sender_notice_target(
                 target = seat if (prow is not None and prow["lifecycle"] == "open") else "role:primary"
             else:
                 target = seat
-        elif not _is_purged(tx, sender):
-            target = str(sender_row["id"])
-        elif isinstance(sender_row["program"], str) and sender_row["program"]:
-            prow = tx.execute(
-                "SELECT lifecycle FROM programs WHERE id = ?",
-                (sender_row["program"],),
-            ).fetchone()
-            target = (
-                f"program:{sender_row['program']}"
-                if (prow is not None and prow["lifecycle"] == "open")
-                else "role:primary"
-            )
         else:
-            target = "role:primary"
+            from ..room import Room
+
+            purge_ans = Room.over(tx.store).purge(sender, tx=tx)
+            if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+                raise StateRefused(purge_ans["code"], purge_ans["message"])
+            if not (purge_ans["ok"] and purge_ans["data"]["state"] == "purged"):
+                target = str(sender_row["id"])
+            elif isinstance(sender_row["program"], str) and sender_row["program"]:
+                prow = tx.execute(
+                    "SELECT lifecycle FROM programs WHERE id = ?",
+                    (sender_row["program"],),
+                ).fetchone()
+                target = (
+                    f"program:{sender_row['program']}"
+                    if (prow is not None and prow["lifecycle"] == "open")
+                    else "role:primary"
+                )
+            else:
+                target = "role:primary"
     else:
         target = "role:primary"
 
@@ -632,7 +638,7 @@ def resolve_sender_notice_target(
 #   id=engine.state.messages@resolve_supervisor_targets,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-mail,
 #   kind=ast,
-#   comment=One failure-supervisor router over birth facts and the coupled message's carry chain. Preserve seat, role and parent routing; normalize only absent or purged waiters, not stopped resumable ones. Drop self-addresses without a down-seat probe, unrelated message scan or supervision import.,
+#   comment=One failure-supervisor router preserves birth, seat, role, parent and coupled carry facts. Normalize absent waiters or deletion confirmed by Room.purge, propagating coverage failures; stopped waiters remain resumable. No unrelated message scan or supervision import.,
 # ]
 def resolve_supervisor_targets(
     tx: Any,
@@ -695,7 +701,15 @@ def resolve_supervisor_targets(
                     "SELECT id FROM sessions WHERE id = ?",
                     (raw_to,),
                 ).fetchone()
-                if r_sess is None or _is_purged(tx, r_sess["id"]):
+                normalize_waiter = r_sess is None
+                if r_sess is not None:
+                    from ..room import Room
+
+                    purge_ans = Room.over(tx.store).purge(r_sess["id"], tx=tx)
+                    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+                        raise StateRefused(purge_ans["code"], purge_ans["message"])
+                    normalize_waiter = purge_ans["ok"] and purge_ans["data"]["state"] == "purged"
+                if normalize_waiter:
                     resolved = resolve_sender_notice_target(
                         tx,
                         raw_to,
@@ -752,7 +766,7 @@ def resolve_supervisor_targets(
 #   id=engine.state.messages@emit_turn_failure_notice,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-mail,
 #   kind=ast,
-#   comment=One shared turn-failure emitter for all engines. Suppress only an absent, purged or act-stopped subject using the stored cause helper; reconciliation's stopped mark alone is not a cause. Preserve keyed supervisor notices and X14 without coverage or lifecycle writes.,
+#   comment=One turn-failure emitter suppresses absent or act-stopped subjects, then consults Room.purge for deletion with coverage failures propagated. A reconciled stopped mark is not a cause. Preserve keyed supervisor notices and X14 without coverage or lifecycle writes.,
 # ]
 def emit_turn_failure_notice(
     tx: Any,
@@ -776,7 +790,14 @@ def emit_turn_failure_notice(
         raise StateRefused("invalid_argument", "body must be a non-empty string")
 
     sess_row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-    if sess_row is None or ended_by_act(sess_row) or _is_purged(tx, session_id):
+    if sess_row is None or ended_by_act(sess_row):
+        return []
+    from ..room import Room
+
+    purge_ans = Room.over(tx.store).purge(session_id, tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         return []
 
     message_row: Any = None
@@ -1122,7 +1143,7 @@ def _call_read_proc(
 #   id=engine.state.messages@evaluate_wake,
 #   slice_labels=opc-data-map,opc-mail,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=One wake evaluator for time, covered input and gone session rings. Preserve carry and coverage precedence; purged targets fire deleted, and Claude/Neon I-9 gone fires gone only when the stored cause says no act ended this generation. Hold act-stopped targets independently of live_state, and never fire on an unknown process.,
+#   comment=One wake evaluator preserves time, carry and coverage precedence. Deletion comes only from Room.purge with its coverage refusal; purged targets fire deleted. I-9 gone fires only when no act ended the generation. Hold act-stopped targets independently of live_state and never fire on unknown process state.,
 # ]
 def evaluate_wake(
     tx: Any,
@@ -1211,7 +1232,12 @@ def evaluate_wake(
         ):
             stop_kind = sess["stop_kind"] if sess["stop_kind"] in _VALID_STOP_KINDS else "done"
             return True, (f"covered:{stop_kind}" if is_ring else None), None
-        if _is_purged(tx, sess["id"]):
+        from ..room import Room
+
+        purge_ans = Room.over(tx.store).purge(sess["id"], tx=tx)
+        if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+            raise StateRefused(purge_ans["code"], purge_ans["message"])
+        if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
             return True, ("deleted" if is_ring else None), None
         if ended_by_act(sess):
             return False, None, None
@@ -1233,7 +1259,12 @@ def evaluate_wake(
         ).fetchone()
         if sess is None:
             return False, None, None
-        if _is_purged(tx, target_sid):
+        from ..room import Room
+
+        purge_ans = Room.over(tx.store).purge(target_sid, tx=tx)
+        if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+            raise StateRefused(purge_ans["code"], purge_ans["message"])
+        if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
             return True, ("deleted" if is_ring else None), None
         if ended_by_act(sess):
             return False, None, None
@@ -1377,7 +1408,7 @@ def drop_body(
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> bool:
-    """Drop eligible delivered content for the attested retention job, never internal away state."""
+    """Drop eligible content for retention, reading the purged-recipient arm through Room.purge."""
     try:
         unit_kind, bare_unit = identity.attested_unit(environ=env)
         actors = identity.load_non_session_actors()
@@ -1421,8 +1452,13 @@ def drop_body(
                 eligible = True
             elif tx.execute("SELECT 1 FROM messages WHERE key = ? LIMIT 1", (f"carry:{id}",)).fetchone() is not None:
                 eligible = True
-            elif passed_to is not None and row["to"] == passed_to and sess is not None and _is_purged(tx, passed_to):
-                eligible = True
+            elif passed_to is not None and row["to"] == passed_to and sess is not None:
+                from ..room import Room
+
+                purge_ans = Room.over(tx.store).purge(passed_to, tx=tx)
+                if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+                    raise StateRefused(purge_ans["code"], purge_ans["message"])
+                eligible = purge_ans["ok"] and purge_ans["data"]["state"] == "purged"
 
     if not eligible:
         return False

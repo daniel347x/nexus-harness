@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from engine.room import Room
-from engine.state import StateRefused, park_write_modules, resume_write_modules, sessions
+from engine.state import StateRefused, messages, park_write_modules, resume_write_modules, seat_write_modules, sessions, start_write_modules
 from test_lifecycle_core import _primary, _seed, _store
 
 
@@ -108,3 +108,132 @@ def test_record_output_activity_is_monotonic_and_fence_checked():
                 read_offset=40, activity_at=100.0,
             )["updated"]
             assert tx.execute("SELECT last_activity_at FROM sessions WHERE id = 'cc-output'").fetchone()[0] == 80.0
+
+
+@pytest.mark.parametrize("program", [None, "[ap:NT001]"])
+def test_notice_target_keeps_stopped_parent_and_reroutes_only_purged_parent(program):
+    with _store() as store:
+        with store.write("state") as tx:
+            if program is not None:
+                tx.execute("INSERT INTO programs(id, kind, lifecycle, stance) VALUES (?, 'full', 'open', 'done')", (program,))
+            _seed(tx, "cc-parent", live_state="stopped", stop_act_generation=1, program=program)
+            assert messages.resolve_sender_notice_target(tx, "cc-parent") == "cc-parent"  # Locked §5.3.
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges(target, engine, state, members_json) VALUES ('cc-parent', 'claude', 'purged', '[]')"
+            )
+        with store.write("state") as tx:
+            expected = f"program:{program}" if program is not None else "role:primary"
+            assert messages.resolve_sender_notice_target(tx, "cc-parent") == expected  # Kept deletion fallback, §5.3.
+
+
+@pytest.mark.parametrize("caller_kind", ["conductor", "desk"])
+def test_veto_stop_preserves_non_primary_i3_admission(caller_kind):
+    with _store() as store:
+        with store.write("state") as tx:
+            caller_facts = {"role": "conductor"}
+            if caller_kind == "desk":
+                caller_facts = {"role": "standing", "seat": "role:desk", "seat_number": 1, "holds_seat": 1}
+            _seed(tx, "ses-caller", engine="opencode", **caller_facts)
+            _seed(tx, "cc-child", role="desk-run" if caller_kind == "desk" else "worker", parent="ses-caller")
+        with store.write(park_write_modules()) as tx:
+            result = sessions.mark_stopped(
+                tx, session="cc-child", cause="act", by="ses-caller",
+                env={"OPENCODE_SESSION_ID": "ses-caller"}, now=30.0,
+            )
+            assert result["changed"] is True  # Veto [ap:4171SG]: preserve today's I-3 admission.
+            child = tx.execute("SELECT * FROM sessions WHERE id = 'cc-child'").fetchone()
+            assert child["live_state"] == "stopped" and sessions.ended_by_act(child)
+
+
+@pytest.mark.parametrize("gap", ["missing_table", "reader_floor"])
+def test_veto_unknown_purge_coverage_refuses(gap):
+    from engine.purge import schema as purge_schema
+    from engine.state import schema as state_schema
+    from engine.store import Store
+    from engine.supervision import schema as supervision_schema
+
+    with Store.memory() as store:
+        state_schema.ensure(store)
+        supervision_schema.ensure(store)
+        if gap == "reader_floor":
+            purge_schema.ensure(store)
+            store.schema("purge", purge_schema.PURGE_SCHEMA, min_writer_version=1, min_reader_version=2)
+        with store.write("state") as tx:
+            _primary(tx)
+            _seed(tx, "cc-subject")
+        with store.write(park_write_modules()) as tx:
+            with pytest.raises(StateRefused) as caught:
+                sessions.mark_stopped(tx, session="cc-subject", cause="act", by="ses-primary", env={})
+            assert caught.value.code == "unknown_coverage"  # Veto [ap:4171SG]: Room owns the refusal.
+            row = tx.execute("SELECT live_state, stop_act_generation FROM sessions WHERE id = 'cc-subject'").fetchone()
+            assert tuple(row) == ("running", None)
+
+
+def test_veto_desk_close_opens_its_derived_composition():
+    from engine.desk import schema as desk_schema
+    from engine.desk.store import Desk, desk_close_write_modules
+
+    with _store() as store:
+        desk_schema.ensure(store)
+        with store.write("state") as tx:
+            _seed(tx, "ses-desk", engine="opencode", role="standing",
+                  seat="role:desk", seat_number=1, holds_seat=1)
+        modules = desk_close_write_modules()
+        assert modules == ("desk", "state", "supervision")  # Conductor M-26445.
+        with store.write(modules) as tx:
+            assert tx.modules == frozenset(modules)
+        with pytest.raises(StateRefused) as caught:
+            Desk(store).close_run(
+                "missing-proof-run", reason="composition proof", caller="ses-desk",
+                env={"OPENCODE_SESSION_ID": "ses-desk"}, now=30.0,
+            )
+        assert caught.value.code == "run_not_found"  # The real writer opened and reached its run lookup.
+
+
+@pytest.mark.parametrize("due", [False, True])
+@pytest.mark.parametrize("birth_route", ["unit", "peer"])
+def test_remediation_lifecycle_replacement_requires_due_holder(tmp_path, monkeypatch, due, birth_route):
+    from test_engine_state_writers import _setup_cgroup
+    from test_lifecycle_core import _message
+
+    _setup_cgroup(tmp_path, monkeypatch, "oc-lifecycle")
+    with _store() as store:
+        with store.write("state") as tx:
+            _seed(tx, "ses-old", engine="opencode", role="standing",
+                  seat="role:inbox", seat_number=1, holds_seat=1)
+            _message(tx, "proof:stuck-input", "role:inbox", state="passed",
+                     passed_to="ses-old", passed_seq=1, passed_at=1000.0)
+        now = 6000.0 if due else 1200.0
+        birth = {"attested_peer": "job:oc-lifecycle"} if birth_route == "peer" else {
+            "attested_job_start": True, "env": {},
+        }
+        with store.write(start_write_modules()) as tx:
+            result = sessions.start(
+                tx, core_row={"id": "ses-new", "engine": "opencode", "role": "standing",
+                              "holds_seat": 0, "covered_seq": 0, "close_on_done": 0,
+                              "program_kind": "freestanding", "excluded_families": []},
+                now=now, **birth,
+            )
+            assert result["session"] == "ses-new"  # Conductor M-26460: the same declared act starts the replacement.
+        args = dict(
+            seat="role:inbox", session="ses-new", expect_holder="ses-old",
+            first_input={"key": "proof:replacement", "kind": "steer", "sender": "job:oc-lifecycle",
+                         "body": "Replacement work", "delivery": "steer"},
+            env={}, attested_recovery=True, handoff_close_outgoing=True,
+            now=now,
+        )
+        if due:
+            with store.write(seat_write_modules()) as tx:
+                result = sessions.seat(tx, **args)
+                assert result["previous"] == "ses-old"  # Locked §3.3 A, Conductor M-26453.
+                assert sessions.holds(tx, "ses-new", "role:inbox")
+                old = tx.execute("SELECT * FROM sessions WHERE id = 'ses-old'").fetchone()
+                assert old["live_state"] == "stopped" and sessions.ended_by_act(old)
+        else:
+            with pytest.raises(StateRefused):
+                with store.write(seat_write_modules()) as tx:
+                    sessions.seat(tx, **args)
+            with store.write("state") as tx:
+                assert sessions.holds(tx, "ses-old", "role:inbox")
+                assert not sessions.holds(tx, "ses-new", "role:inbox")

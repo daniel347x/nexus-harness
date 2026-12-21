@@ -257,11 +257,6 @@ def ended_by_act(row: Mapping[str, Any]) -> bool:
     return row["stop_act_generation"] is not None and row["stop_act_generation"] == row["generation"]
 
 
-def _is_purged(tx: Any, session: str) -> bool:
-    row = tx.execute("SELECT state FROM purges WHERE target = ?", (session,)).fetchone()
-    return row is not None and row["state"] == "purged"
-
-
 # @beacon[
 #   id=engine.state.sessions@touch_activity,
 #   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
@@ -780,7 +775,7 @@ _DAILY_COUNTED_SESSIONS_SQL: str = (
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core birth writer preserves identity, cwd/effort, X11 and bound X1/X12 admissions, immutable feature columns and daily concurrency proofs. A successful birth records running and its activity timestamp; an OpenCode post-create refusal records stopped without a close flag or X6. Labels and live cap counts use running rows; undrained daily generations retain their process-gone proof.,
+#   comment=Core birth writer preserves identity, cwd/effort, X11, caps and X1/X12 admission. Listed jobs may start through scheduled_start, standing_recover or seat_cutoff_replace on either existing attestation route. Successful birth records running and activity; failed OpenCode admission records stopped, with no close flag or X6.,
 # ]
 def start(
     tx: Any,
@@ -1005,10 +1000,11 @@ def start(
             )
         if not (
             "scheduled_start" in actor_row["acts"] or "standing_recover" in actor_row["acts"]
+            or "seat_cutoff_replace" in actor_row["acts"]
         ):
             raise StateRefused(
                 "act_not_listed",
-                f"{attested_peer} does not list 'scheduled_start' or 'standing_recover'",
+                f"{attested_peer} does not list 'scheduled_start', 'standing_recover' or 'seat_cutoff_replace'",
             )
         if core_row.get("parent") is not None:
             raise StateRefused("invalid_argument", "listed-job start requires parent to be None")
@@ -1024,10 +1020,11 @@ def start(
         actor_row = actors.get(f"{bare_unit}.service")
         if actor_row is None or not (
             "scheduled_start" in actor_row["acts"] or "standing_recover" in actor_row["acts"]
+            or "seat_cutoff_replace" in actor_row["acts"]
         ):
             raise StateRefused(
                 "act_not_listed",
-                f"job:{bare_unit} does not list 'scheduled_start' or 'standing_recover'",
+                f"job:{bare_unit} does not list 'scheduled_start', 'standing_recover' or 'seat_cutoff_replace'",
             )
         if core_row.get("parent") is not None:
             raise StateRefused("invalid_argument", "listed-job start requires parent to be None")
@@ -1283,7 +1280,7 @@ def start(
 #   id=engine.state.sessions@begin_opencode_model_switch,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode model switch Tx1 preserves engine and X11 admission and clears requested model facts and effort before HTTP. A stopped session is eligible; only a recorded purged target is refused. No switch witness or journal is added.,
+#   comment=OpenCode model switch Tx1 preserves engine and X11 admission and clears requested facts before HTTP. Read deletion through Room.purge, including its coverage refusal; a stopped session remains eligible. No switch witness or journal is added.,
 # ]
 def begin_opencode_model_switch(
     tx: Any,
@@ -1306,7 +1303,12 @@ def begin_opencode_model_switch(
         raise StateRefused("no_session_row", f"session {session!r} has no row")
     if row["engine"] != "opencode":
         raise StateRefused("invalid_argument", f"model switch is OpenCode-only, got engine={row['engine']!r}")
-    if _is_purged(tx, session):
+    from ..room import Room
+
+    purge_ans = Room.over(tx.store).purge(session, tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         raise StateRefused("session_deleted", f"session {session!r} is deleted")
 
     exclusions = _read_effective_exclusions_for_session(tx, row)
@@ -1384,7 +1386,12 @@ def _mark_stopped_attested(
     if row is None:
         raise StateRefused("no_session_row", f"session {session!r} has no row")
 
-    if _is_purged(tx, session):
+    from ..room import Room
+
+    purge_ans = Room.over(tx.store).purge(session, tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         return {"session": session, "changed": False, "status": "already_stopped"}
     if require_started_by_job is not None and row["started_by_job"] != require_started_by_job:
         raise StateRefused("no_authority", f"{actor} did not start session {session!r}")
@@ -1452,7 +1459,12 @@ def _holder_cannot_act(
 ) -> bool:
     if holder is None:
         return True
-    if _is_purged(tx, holder["id"]):
+    from ..room import Room
+
+    purge_ans = Room.over(tx.store).purge(holder["id"], tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         return True
     if ended_by_act(holder):
         return False
@@ -1469,7 +1481,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core seating CAS preserves the six authority cases, program identity, X11, X2 and existing X12 purge fence, numbered tenures, first input and carries. A holder our act stopped remains resumable and is not replaced as crashed. Optional hand-over act-stops the outgoing holder through X22. Only purged new holders are refused; no park or close flag remains.,
+#   comment=Core seating CAS preserves tenure, input, carries, X11 and X2/X12/X22 ownership. The existing attested_recovery form also admits job:oc-lifecycle listing seat_cutoff_replace when its named outgoing holder is due in this transaction and handoff_close_outgoing is true. Ordinary recovery still uses cannot-act. Room.purge owns deletion reads; outgoing hand-over records the stop act.,
 # ]
 def seat(
     tx: Any,
@@ -1490,7 +1502,7 @@ def seat(
     catalog: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Seat `session` into `seat` in one atomic CAS transaction (Design §3.5)."""
+    """Seat atomically, preserving recovery and admitting the declared in-transaction lifecycle cutoff act."""
     from . import messages
 
     _validate_seat_syntax(seat)
@@ -1508,7 +1520,12 @@ def seat(
     new_row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
     if new_row is None:
         raise StateRefused("no_session_row", f"new holder session {session!r} has no row")
-    if _is_purged(tx, session):
+    from ..room import Room
+
+    purge_ans = Room.over(tx.store).purge(session, tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         raise StateRefused("session_deleted", f"new holder session {session!r} is deleted")
     if new_row["seat"] not in (None, seat):
         raise StateRefused(
@@ -1577,6 +1594,17 @@ def seat(
                 if _holder_cannot_act(tx, current_holder, expect_holder_generation):
                     case_num = 5
                     caller_actor = "job:oc-standing-recover"
+            elif (unit_kind, bare_unit) == ("job", "oc-lifecycle"):
+                actor_row = actors.get("oc-lifecycle.service")
+                if actor_row is None or "seat_cutoff_replace" not in actor_row["acts"]:
+                    raise StateRefused("act_not_listed", "job:oc-lifecycle does not list 'seat_cutoff_replace'")
+                if (
+                    expect_holder is not None
+                    and handoff_close_outgoing
+                    and seat_cutoff_due(tx, expect_holder, time.time() if now is None else float(now))
+                ):
+                    case_num = 5
+                    caller_actor = "job:oc-lifecycle"
     else:
         # Check session caller cases (1 and 2) when caller or session env is present.
         has_caller_claim = caller is not None or bool(_non_empty_session_vars(os.environ if env is None else env))
@@ -1616,6 +1644,7 @@ def seat(
         can_close_outgoing = caller_actor is not None and (
             caller_actor == expect_holder
             or holds(tx, caller_actor, "role:primary")
+            or (case_num == 5 and caller_actor == "job:oc-lifecycle")
             or (
                 is_program_seat
                 and target_program is not None
@@ -2144,7 +2173,7 @@ def stop(
 #   id=engine.state.sessions@mark_stopped,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Idempotent stopped-state writer: our act records the current stop_act_generation and runs only F5 X22, preserving deadlines; observed gone records only live_state. Preserve session, App, job ownership and expect-seat authority. Lifecycle jobs use their declared lifecycle_stop or lifecycle_reconcile acts; no purge, close flag or park writer remains.,
+#   comment=Idempotent stop fact writer preserves today's I-3 check_caller admission without a primary-only restriction. Privileged seat authority applies only when expect_seat is supplied. Preserve attested App and job acts and X22 retirement; Room.purge owns deletion and coverage facts. Gone reconciliation records no stop cause.,
 # ]
 def mark_stopped(
     tx: Any,
@@ -2160,7 +2189,7 @@ def mark_stopped(
     attested_actor: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Record our stop act, or the reconciler's observed disappearance."""
+    """Record the stop with unchanged I-3 admission; expect_seat alone adds the existing holder checks."""
     if cause not in ("act", "gone"):
         raise StateRefused("invalid_argument", f"unknown stop cause {cause!r}")
     if cause == "gone":
@@ -2211,8 +2240,6 @@ def mark_stopped(
     else:
         caller_row = check_caller(tx, by, env)
         actor = caller_row["id"]
-        if actor != session and expect_seat is None and not holds(tx, actor, "role:primary"):
-            raise StateRefused("no_authority", f"caller {actor!r} may stop itself or a seat it holds")
 
     if expect_seat is not None:
         _validate_seat_syntax(expect_seat)
@@ -2332,7 +2359,7 @@ def _x1_resume_gate(
 #   id=engine.state.sessions@mark_running,
 #   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Record running state. Reconciliation records only an observed fact, without cap admission or cause clearing. The admitting OpenCode arm runs X1 resume gates while the target is stopped, then clears its stop cause and touches activity. Claude and Neon advance through next_generation.,
+#   comment=Running reconciliation records only the observed fact, without caps or cause clearing. OpenCode admission reads deletion through Room.purge, runs X1 resume gates, clears the stop cause and touches activity. Claude and Neon advance through next_generation.,
 # ]
 def mark_running(
     tx: Any,
@@ -2357,7 +2384,12 @@ def mark_running(
     if reconcile:
         tx.execute("UPDATE sessions SET live_state = 'running' WHERE id = ?", (session,))
         return {"session": session, "changed": row["live_state"] != "running"}
-    if _is_purged(tx, session):
+    from ..room import Room
+
+    purge_ans = Room.over(tx.store).purge(session, tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         raise StateRefused("session_deleted", f"session {session!r} is deleted")
     if row["live_state"] == "running":
         return {"session": session, "changed": False}
@@ -2464,7 +2496,7 @@ def recovery_work(
 #   id=engine.state.sessions@next_generation,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Advance one drained or boot-proved Claude/Neon generation with existing X11, cwd/effort and X1 cap admissions. Refuse only recorded purged deletion, not stopped state. The stored cause selects ordinary due-mail wake versus X20 crash recovery; only crashes get the recovery peer and ledger. The CAS records running, clears the old stop cause and touches activity, preserving carries and pre-spawn spool drain.,
+#   comment=Advance a drained or boot-proved Claude/Neon generation with existing X11, cwd/effort and X1 caps. Read deletion and coverage through Room.purge. The stored cause selects ordinary wake versus X20 crash recovery; only crashes get the recovery ledger. Preserve carries, spool drain, running state and monotonic activity.,
 # ]
 def next_generation(
     tx: Any,
@@ -2501,7 +2533,12 @@ def next_generation(
     engine = row["engine"]
     if engine not in ("claude", "antigravity"):
         raise StateRefused("invalid_argument", f"next_generation is Claude/Neon-only, got engine={engine!r}")
-    if _is_purged(tx, session):
+    from ..room import Room
+
+    purge_ans = Room.over(tx.store).purge(session, tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         raise StateRefused("session_deleted", f"session {session!r} is deleted")
     if isinstance(expected_generation, bool) or row["generation"] != expected_generation:
         raise StateRefused(
@@ -2832,7 +2869,7 @@ def record_process(
 #   id=engine.state.sessions@record_output,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Host output CAS preserves both generation/spool fence cases, offsets, context facts, model clearing, coupled Neon replies and X13. Explicit activity_at advances the one activity fact monotonically; turn_ended alone writes no activity. Purged or act-stopped error replies preserve passing/not-known evidence without notifying, while genuine failures use the shared emitter.,
+#   comment=Host output CAS preserves generation/spool fences, context, replies and X13. Explicit activity_at advances the one activity fact. Act-stopped error replies are suppressed; otherwise deletion is read through Room.purge with coverage errors propagated. Genuine failures use the shared emitter.,
 # ]
 def record_output(
     tx: Any,
@@ -2897,8 +2934,15 @@ def record_output(
         "SELECT role, engine, generation, live_state, stop_act_generation FROM sessions WHERE id = ?",
         (session,),
     ).fetchone()
-    # Any park is treated like the flag here: a parked generation's error reply is its stop, not a turn failure.
-    close_requested = ended_by_act(sess_row) or _is_purged(tx, session)
+    if ended_by_act(sess_row):
+        close_requested = True
+    else:
+        from ..room import Room
+
+        purge_ans = Room.over(tx.store).purge(session, tx=tx)
+        if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+            raise StateRefused(purge_ans["code"], purge_ans["message"])
+        close_requested = purge_ans["ok"] and purge_ans["data"]["state"] == "purged"
 
     neon_replies_updated = 0
     for native_id, replied_at, reply_error in neon_replies:
