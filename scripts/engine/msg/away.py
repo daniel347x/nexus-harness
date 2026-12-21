@@ -26,7 +26,7 @@ def _operation(value: str) -> str:
 #   id=msg.away@ManagerAway,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=The one owner of Hold Manager Mail: kind='away' control revisions (away:<n>, current = not superseded), the immutable release descriptor (away-batch:<op>), the catch-up report insert (catch-up:<op>), and the one hold predicate; it never writes an envelope's delivery fields.,
+#   comment=The one owner of Hold Manager Mail: kind='away' control revisions (away:<n>, current = not superseded), the immutable release descriptor (away-batch:<op>), public acts set_hold/begin_catch_up/retry_catch_up/insert_report (catching_up advances revision via retry_catch_up while reportless and exits only through _record_passed -> complete), and the one hold predicate; it never writes an envelope's delivery fields.,
 # ]
 class ManagerAway:
     """Own explicit hold acts and their message records; MailWorker alone records delivery outcomes."""
@@ -185,6 +185,43 @@ class ManagerAway:
                 body=_json({"v": 1, "operation": operation, "through": through, "members": members}),
                 wake="now", delivery="steer", now=now, _mint=messages._AWAY_MINT,
             )
+            return self._control(tx, current, operation, "catching_up", current["away_since"], sender, now)
+
+    # @beacon[
+    #   id=msg.away@ManagerAway.retry_catch_up,
+    #   slice_labels=opc-away,
+    #   kind=ast,
+    #   comment=Explicit attested catch-up retry act in one state tx: verifies catching_up for operation with descriptor, absent catch-up report, and expected_revision CAS, then appends away:<rev+1> in catching_up leaving away-batch untouched.,
+    # ]
+    def retry_catch_up(
+        self,
+        operation: str,
+        expected_revision: int,
+        *,
+        caller: str | None = None,
+        env: Mapping[str, Any] | None = None,
+        attested_actor: bool = False,
+    ) -> dict[str, Any]:
+        """Append one attested retry revision for a reportless catch-up; preserve the release descriptor."""
+        operation = _operation(operation)
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 1:
+            raise StateRefused("invalid_argument", "expected_revision must be a positive integer")
+        with self.store.write("state") as tx:
+            sender = self._admit(tx, caller, env, attested_actor)
+            current = self.current(tx)
+            if current is None or current["mode"] != "catching_up":
+                raise StateRefused("not_catching_up", "there is no active catch-up")
+            if current["operation"] != operation:
+                raise StateRefused("operation_mismatch", "retry names a different hold operation")
+            if self._descriptor(tx, operation) is None:
+                raise StateRefused("not_catching_up", "the operation has no release descriptor")
+            if tx.execute("SELECT id FROM messages WHERE key = ?", (f"catch-up:{operation}",)).fetchone() is not None:
+                raise StateRefused("report_already_exists", "catch-up report already exists; Mail owns its delivery")
+            if current["revision"] != expected_revision:
+                raise StateRefused(
+                    "away_moved", f"away control is at revision {current['revision']}, not {expected_revision}",
+                )
+            now = float(self.clock())
             return self._control(tx, current, operation, "catching_up", current["away_since"], sender, now)
 
     def insert_report(self, operation, ref, body, *, caller=None, env=None, attested_actor=False):

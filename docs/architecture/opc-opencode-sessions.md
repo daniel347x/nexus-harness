@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-opencode-sessions`.
 **Related diagrams:** [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [PTY daemon](opc-pty.md) (`opc-pty`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`), [runtime compatibility](opc-runtime-compat.md) (`opc-runtime-compat`), [proxy and plugins](opc-proxy-plugins.md) (`opc-proxy-plugins`), [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`).
-**Status:** Private combined Launch Phase B After view for `[ap:X7XMQ5]` revision 3 over current main `81e432c32`: fresh native creates forward directory and omit parentID, explicit doctrine uses InstructionEntry, and native forks remain unchanged. Preserves Programs revision 6 canonical effort, executed fork variant override, selected-session native Location discovery and Model.Ref/204 switching. Context Split A and the published Split B failure router/emitter remain preserved; the focused context diagram below describes Split A only. Source publication, installation and resident activation remain separate. Existing account-switch seam `[ap:UC8EUD]` retains its own changed-dependency review.
+**Status:** After `[ap:KAP9LR]` rev 1 over Before `978a31df3` and carrier integration `d2f3e6e7c`: §2 adds `Room.opencode_input_turn(message_id)`, reading inbox first and correlating `messages.native_id` with the descending native message stream outside the state snapshot. Existing session-wide turn, context, outcome and bulk reads are unchanged. Preserves Launch Phase B (`[ap:X7XMQ5]` rev 3/4), Programs rev 6 canonical effort / selected-session Location discovery / Model.Ref+204 switch, Context Split A, and published Split B failure router/emitter. Source publication, installation and resident activation remain separate. Existing account-switch seam `[ap:UC8EUD]` retains its own changed-dependency review.
 
 OpenCode runs as its own WSL background service (`opencode serve`, loopback origin from `config/transport_routes.json` `opencode_base`, Basic auth from `~/.config/opencode/service.json`). Companion scripts address it solely through `scripts/oc_client.py` (mutations/prompts/live probes) and `scripts/opencode_records.py` (pure conversation/usage decoding), while every managed-state fact lives in `engine.sqlite3` (`Room`).
 
@@ -73,34 +73,44 @@ flowchart LR
 - **Launch Phase B After:** Room-managed fresh creates forward the caller's absolute directory and omit native `parentID`, eliminating native subagent wakes and Location override while retaining Room `sessions.parent`. Native `oc_fork` is unchanged, including explicit `before`, full context, copied entries and top-level fork lineage. An explicit memory system prompt uses `oc_put_instruction_entry(..., "memory-doctrine", ...)`, requiring 204 before Tx1 and M1; a failed PUT leaves no managed row or input and only a best-effort-interrupted empty native remnant. UP-20 pins that experimental route. This source view does not prove Manager activation or provider-bound bytes.
 - **Revision 4 private After extension:** each already checked role's decoded model GET directory equals its actual fresh POST `location.directory`; the optional worker agent GET uses the same worker directory. The Conductor uses `CONDUCTOR_CWD`, and the fresh worker reuses `_run_quick`'s captured `worker_directory`. Native forks, previously unchecked routes, allocator attempts, Model.Ref, variant rules and native later errors are unchanged. Catalog observation is not a reservation. No stored OpenCode cwd or Location, fallback catalog, new gate or move is introduced. The selected-session Programs reader and Context extractor remain separate owners. This private source view is neither held main publication nor running adoption proof.
 
-## 2. Live `(b)` OpenCode context truth & converged Split A callers (`[ap:OTCZEW]` Split A)
+## 2. Live `(b)` OpenCode reads in Room: session-wide context and per-input turn
 
 ```mermaid
 flowchart TB
     subgraph OC_LIVE["OpenCode Native API (:4096 · pinned in oc_upgrade_checks.py UP-03/UP-04/UP-13)"]
-        MSG_API["GET /api/session/{id}/message?order=desc&type=assistant&limit=10<br/>Session.Message.Assistant (model, finish, error, tokens, time.completed)<br/>GET /api/session/{id}/message?order=desc&type=idle&limit=1<br/>Session.Message.Idle (outcome, error, time.created)"]
+        ACT_API["GET /api/session/active<br/>in-memory active session ID map (session-wide only)"]
+        INBOX_API["GET /api/session/{id}/inbox via oc_client.oc_inbox<br/>pending unpromoted prompts (checked FIRST for monotonic per-input turn read)"]
+        MSG_API["GET /api/session/{id}/message?order=desc&type=assistant&limit=10 (context)<br/>GET /api/session/{id}/message?order=desc&type=idle&limit=1 (unanchored session outcome)<br/>GET /api/session/{id}/message?order=desc&limit=200 (unfiltered seq-ordered pages, stop on native_id)"]
         SESSION_API["GET /api/session/{id} via existing oc_session<br/>validated exact ID · current native location.directory"]
         MOD_API["GET /api/model?location[directory]=… via existing oc_models<br/>native directory unchanged · exact executed (providerID, id) · limit.input & limit.context"]
     end
 
     subgraph ROOM_A["Single Live (b) Authority · scripts/engine/room.py (never stored in SQLite)"]
-        EXTR["Room.session(sid, live=True) & Room.opencode_live_context(sid, before=...)<br/>off-snapshot: bounded assistant + optional idle, exact native session, then scoped catalog<br/>bulk gains zero per-session context HTTP; existing batched active observation unchanged<br/>input + cache.read + cache.write · existing positive input/context rule<br/>same live_context; partial tokens/model/time survive unavailable Location or limits<br/>current Location is not historical assistant attribution; independent last_turn_outcome<br/>stored OpenCode sessions.{model,context_tokens,context_window,context_at} remain NULL"]
+        ACT_H["_read_opencode_active()<br/>session-wide turn (running | idle | not known) for Room.session & bulk lists"]
+        LIVE_H["_read_opencode_live_state(sid, exclude_message_id, include_idle)<br/>off-snapshot context & unanchored last_turn_outcome"]
+        TURN_H["_read_opencode_input_turn(sid, native_id)<br/>off-snapshot: oc_inbox first -> in_inbox; else desc seq /message until user(id=native_id)<br/>-> turn_open (no later idle) | turn_ended(first idle after user) | not_known"]
+        EXTR["Room.session(sid, live=True) · Room.opencode_live_context(sid, before=...)<br/>Room.opencode_input_turn(message_id) (PK snapshot -> off-snapshot native correlation)<br/>(Neon per-input/turn already uses Room._neon_turn + messages.replied_at)"]
     end
 
-    subgraph CALLERS_A["Converged Split A Consumers"]
-        CS["plugins/context-status.ts<br/>1 door: oc.sh room session --json -> data.live_context<br/>aligned seat_roles.toml roles · standing handover wording · failed last_turn_outcome"]
-        FORK["scripts/oc_seat.py<br/>_read_opencode_self_fork_fill_detail -> Room.opencode_live_context (incl. cache.write)<br/>cmd_info projects live_context & last_turn_outcome"]
-        G7["scripts/oc_claude.py · oc_ask.py · oc_steer.py (G7)<br/>OpenCode: fraction = tokens / live_context.window (NO profile.window cap)<br/>all 6 direct routes upgrade missing live_context via Room.session(to, live=True)<br/>Claude/Neon window and role composition: opc-context-module.md"]
-        STAND["config/standing_roles.toml & scripts/oc_standing.py<br/>validated context_target (Inbox 0.30; Desk/Allocator unset) -> CH-F1-1 at birth<br/>oc.sh inbox_agent wording · holder() displays live_context & last_turn_outcome"]
-        DISP["Display pass-throughs<br/>oc_room.py session text · transcription-pane/{standing_agents,claude_live}.py"]
+    subgraph CALLERS_A["Converged Consumers"]
+        CS["plugins/context-status.ts · oc_seat · oc_claude/ask/steer (G7) · standing · display"]
+        AWAY_C["Per-input turn consumers (e.g., BDPNHH catch-up writer recovery)"]
     end
 
-    MSG_API --> EXTR
-    SESSION_API -- "exact current directory" --> EXTR
-    EXTR -- "explicit native directory only" --> MOD_API
-    MOD_API -- "scoped limit or reasoned unknown" --> EXTR
-    EXTR --> CS & FORK & G7 & STAND & DISP
+    ACT_API --> ACT_H --> EXTR
+    MSG_API --> LIVE_H
+    SESSION_API -- "exact current directory" --> LIVE_H
+    LIVE_H -- "explicit native directory only" --> MOD_API
+    MOD_API -- "scoped limit or reasoned unknown" --> LIVE_H
+    LIVE_H --> EXTR
+    INBOX_API -- "1. inbox first" --> TURN_H
+    MSG_API -- "2. desc seq until native_id" --> TURN_H
+    TURN_H --> EXTR
+    EXTR --> CS
+    EXTR --> AWAY_C
 ```
+
+The new single-input read stores nothing. It closes its messages/sessions PK snapshot before HTTP, returns `in_inbox` immediately for a pending input, and otherwise pages unfiltered native messages in descending sequence order until the exact user ID. The nearest subsequent `idle` supplies that input's turn outcome, including shared native turn boundaries for coalesced steer inputs. Shutdown without an `idle` remains `turn_open`; missing or unreadable facts return `not_known` with a reason. The per-input consumer edge is an interface available for later product work, not an implemented BDPNHH consumer.
 
 ## 3. Stop-gated OpenCode restart (`F8` · `opencode_server.py` · `oc-opencode-restart.{service,timer}`)
 
