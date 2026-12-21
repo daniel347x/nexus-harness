@@ -17,7 +17,7 @@ const { page } = require('./dictation-scopes-fixture.cjs');
 const WT_PANE = path.resolve(__dirname, '..');
 const WT_ROOT = path.resolve(WT_PANE, '..');
 const SID_444 = 'cc-800e5e88-ddad-46e2-8e38-b448f0693b40';
-const SID_CLOSED = 'cc-closed44-ddad-46e2-8e38-b448f0693b40';
+const SID_DELETED = 'cc-closed44-ddad-46e2-8e38-b448f0693b40';
 const SID_OC_MGR = 'ses_ocreply444001';
 
 const readStatic = name => fs.readFileSync(path.join(WT_PANE, 'static', name), 'utf8');
@@ -113,23 +113,31 @@ refusals_schema.ensure(store)
 write_stat(6101, 1111)
 write_stat(6102, 1112)
 with store.write("state") as tx:
+    # [ap:40QKKD] §§2.1-2.2: fixture rows hold live_state and activity, not retired close flags.
     tx.execute(
         "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, generation, "
-        "covered_seq, close_on_done, pid, pid_start, boot_id, started_at) "
-        "VALUES (?, 'claude', 'manager', 'role:primary', 444, 1, 1, 0, 0, 6101, 1111, 'boot-node-route', 1700000000.0)",
+        "covered_seq, close_on_done, pid, pid_start, boot_id, started_at, live_state, last_activity_at) "
+        "VALUES (?, 'claude', 'manager', 'role:primary', 444, 1, 1, 0, 0, 6101, 1111, 'boot-node-route', 1700000000.0, 'running', 1700000000.0)",
         (sys.argv[3],),
     )
     tx.execute(
         "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done, "
-        "pid, pid_start, boot_id, started_at, close_requested_at, close_requested_by) "
-        "VALUES (?, 'claude', 'manager', 1, 0, 0, 0, 6102, 1112, 'boot-node-route', 1700000000.0, 1700000100.0, 'app:oc-manager-app')",
+        "pid, pid_start, boot_id, started_at, live_state, last_activity_at, stop_act_generation) "
+        "VALUES (?, 'claude', 'manager', 1, 0, 0, 0, 6102, 1112, 'boot-node-route', 1700000000.0, 'stopped', 1700000100.0, 1)",
         (sys.argv[4],),
     )
     tx.execute(
         "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done, "
-        "started_at, label) "
-        "VALUES (?, 'opencode', 'manager_sub', 1, 0, 0, 0, 1700000050.0, 'OpenCode Sub 444-a')",
+        "started_at, label, live_state, last_activity_at) "
+        "VALUES (?, 'opencode', 'manager_sub', 1, 0, 0, 0, 1700000050.0, 'OpenCode Sub 444-a', 'running', 1700000050.0)",
         (sys.argv[5],),
+    )
+
+# [ap:40QKKD] §§5.1, 6.2: only recorded purge state makes an exact Send fail as deleted.
+with store.write("purge") as tx:
+    tx.execute(
+        "INSERT INTO purges (target, engine, state, members_json) VALUES (?, 'claude', 'purged', '[]')",
+        (sys.argv[4],),
     )
 
 team = "fixture-team.cloudflareaccess.com"
@@ -181,7 +189,7 @@ async function startRealServer() {
   const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
   delete env.PYTHONPATH;
   delete env.AGY_SCRIPTS;
-  const child = spawn(pickPython(), ['-u', '-c', PY_SERVER_HARNESS, WT_PANE, tmpDir, SID_444, SID_CLOSED, SID_OC_MGR], {
+  const child = spawn(pickPython(), ['-u', '-c', PY_SERVER_HARNESS, WT_PANE, tmpDir, SID_444, SID_DELETED, SID_OC_MGR], {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -527,37 +535,37 @@ test('phone delivery uses the same default for every target and preserves explic
   }
 });
 
-test('desktop Reply to already-closed exact session refuses HTTP 409 target_closed, keeps words/id and shows ! on reopen', async () => {
+test('desktop Reply to deleted exact session refuses HTTP 409 target_deleted, keeps words/id and shows ! on reopen', async () => {
   const srv = await startRealServer();
   try {
     const sendLog = [];
     const oneBlockWriter = [
       '<<<NOTE-BLOCK>>>',
-      '### Closed session check',
+      '### Deleted session check',
       'Summary.',
       '<<<REPLY-DRAFT>>>',
-      '["Keep these words when session is closed."]',
+      '["Keep these words when session is deleted."]',
     ].join('\n');
     const f = page({ writerText: oneBlockWriter, refineText: t => t });
     mountDesktopDelivery(f, srv, sendLog);
 
-    const key = 'item:claude:' + SID_CLOSED + '@turn-closed';
+    const key = 'item:claude:' + SID_DELETED + '@turn-closed';
     f.ctx.opcReply.configure({
       host: {
-        target: () => ({ session: 'claude:' + SID_CLOSED, name: 'Closed Manager' }),
+        target: () => ({ session: 'claude:' + SID_DELETED, name: 'Deleted Manager' }),
         origin: () => ({
           backend: 'claude',
-          target: { id: SID_CLOSED, targetRef: SID_CLOSED, executionId: SID_CLOSED, role: 'Manager', source: 'room' },
+          target: { id: SID_DELETED, targetRef: SID_DELETED, executionId: SID_DELETED, role: 'Manager', source: 'room' },
         }),
         deliver: context => f.ctx.deliverCoreReply(context),
         focus() {},
       },
     });
 
-    assert.equal(f.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Closed turn.' }), true);
+    assert.equal(f.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Deleted turn.' }), true);
     const c = f.ctx.opcComposer.get();
     const box = f.q('textarea');
-    box.value = 'Keep these words when session is closed.';
+    box.value = 'Keep these words when session is deleted.';
     box.fire('input');
     f.q('.opc-note-write-full').click();
     await c.settled();
@@ -569,19 +577,21 @@ test('desktop Reply to already-closed exact session refuses HTTP 409 target_clos
     await c.settled();
 
     assert.equal(sendLog.length, 1);
-    assert.equal(sendLog[0].status, 409, `Expected 409 target_closed, got ${sendLog[0].status} ${JSON.stringify(sendLog[0].data)}`);
-    assert.equal(sendLog[0].data.status, 'target_closed');
+    // [ap:40QKKD] §§5.1, 6.2: deletion is the 409 refusal; stopped sessions instead resume.
+    assert.equal(sendLog[0].status, 409, `Expected 409 target_deleted, got ${sendLog[0].status} ${JSON.stringify(sendLog[0].data)}`);
+    assert.equal(sendLog[0].data.status, 'target_deleted');
 
     const failed = c.state().pills[blockId];
     assert.ok(failed && failed.phase === 'failed');
     assert.ok(failed.sendId);
-    assert.ok(failed.text.includes('Keep these words when session is closed.'));
+    assert.ok(failed.text.includes('Keep these words when session is deleted.'));
 
-    // Reopening Reply shows the '!' badge on the failed block pill and error text naming the closed session.
-    assert.equal(f.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Closed turn.' }), true);
+    // Reopening Reply still preserves the failed pill and names the unavailable session.
+    assert.equal(f.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Deleted turn.' }), true);
     assert.equal(f.q('[data-id="' + blockId + '"]').querySelector('.dr-mark').textContent, '!');
-    assert.match(f.q('.opc-structure-text').textContent, new RegExp(SID_CLOSED));
-    assert.deepEqual(await srv.messages(), [], '409 target_closed must write zero Mail rows');
+    assert.match(f.q('.opc-structure-text').textContent, new RegExp(SID_DELETED));
+    // [ap:40QKKD] §5.1: the deleted-target App refusal precedes Mail insertion.
+    assert.deepEqual(await srv.messages(), [], '409 target_deleted must write zero Mail rows');
   } finally {
     await srv.close();
   }

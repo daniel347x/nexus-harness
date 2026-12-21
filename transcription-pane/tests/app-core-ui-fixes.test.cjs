@@ -49,7 +49,10 @@ function roomSessionReply(sid, overrides = {}) {
       title: 'Manager-Session-431',
       label: 'Manager-Session-431',
       display_name: 'Manager-Session-431',
-      close_requested_at: null,
+      // [ap:40QKKD] §2.2: Room projects engine lifecycle facts, not retired close flags.
+      live_state: 'running',
+      ended_by_act: false,
+      purge_state: null,
       context: { state: 'unknown', occupancy_tokens: null, window_tokens: null, measured_at: null, model: null, reason: 'no_observation' },
       ...overrides,
     },
@@ -157,10 +160,11 @@ test('sessions.js selectFromV2 binds live Claude and Neon Managers strictly from
   }
 });
 
-test('sessions.js selectFromV2 keeps closed Managers and non-Manager sessions read-only without calling /api/claude/target', async () => {
-  const closedReply = roomSessionReply(CLAUDE_SID, { state: 'closed', close_requested_at: 1700000000 });
+test('sessions.js selectFromV2 keeps purged Managers and non-Manager sessions read-only without calling /api/claude/target', async () => {
+  // [ap:40QKKD] §§5.1, 6.2: deletion, not a stop, makes a Manager unavailable.
+  const purgedReply = roomSessionReply(CLAUDE_SID, { state: 'closed', live_state: 'stopped', ended_by_act: true, purge_state: 'purged' });
   const workerReply = roomSessionReply(NEON_SID, { runtime: 'antigravity', role: 'worker', is_manager: false });
-  const { api, fetches, intents } = makeSessionsHost(new Map([[CLAUDE_SID, closedReply], [NEON_SID, workerReply]]));
+  const { api, fetches, intents } = makeSessionsHost(new Map([[CLAUDE_SID, purgedReply], [NEON_SID, workerReply]]));
   await api.selectFromV2(CLAUDE_SID);
   await api.selectFromV2(NEON_SID);
   assert.equal(fetches.every(u => u.startsWith('/api/v2/sessions/')), true);
@@ -255,12 +259,14 @@ test('m.html and m.css stack .m-send-target-row above .m-actions-row and give #m
   assert.match(M_CSS, /@media \(max-width: 560px\) \{[\s\S]*?\.m-top-nav \{ flex-wrap: wrap;[\s\S]*?#m-views \{ flex: 1 0 100%; display: grid; grid-template-columns: repeat\(4, minmax\(0, 1fr\)\);/);
 });
 
-test('WO-1: sessions.js selectFromV2, openCurrentManager, and cardStateFromRoom treat real sleeping Room Managers (process:gone, shows:gone) as reconnectable and keep closed/archived/worker rows read-only', async () => {
-  for (const [sid, runtime] of [[CLAUDE_SID, 'claude'], [NEON_SID, 'antigravity']]) {
+test('WO-1: sessions.js selectFromV2, openCurrentManager, and cardStateFromRoom reconnect stopped Room Managers and keep purged/archived/worker rows read-only', async () => {
+  // [ap:40QKKD] §§2.2, 4.3, 5.1: keep the unreconciled crash case and add both stopped causes.
+  for (const [sid, runtime] of [[CLAUDE_SID, 'claude'], [NEON_SID, 'antigravity']]) for (const [liveState, endedByAct] of [['running', false], ['stopped', false], ['stopped', true]]) {
     const sleepingReply = roomSessionReply(sid, {
       runtime,
-      state: 'open',
-      close_requested_at: null,
+      state: liveState === 'stopped' ? 'closed' : 'open',
+      live_state: liveState,
+      ended_by_act: endedByAct,
       process: 'gone',
       shows: 'gone',
       generation: 1,
@@ -275,7 +281,8 @@ test('WO-1: sessions.js selectFromV2, openCurrentManager, and cardStateFromRoom 
     assert.equal(host1.api.state.session.lifecycle, 'sleeping', runtime);
     assert.equal(host1.api.state.session.capabilities.reconnect, true, runtime);
     assert.equal(host1.api.state.session.capabilities.nativeInput, false, runtime);
-    assert.equal(host1.api.state.session.capabilities.controls, runtime === 'claude', runtime);
+    // [ap:40QKKD] §§2.2, 4.3: stopped rows lose running controls; the unreconciled case keeps them.
+    assert.equal(host1.api.state.session.capabilities.controls, runtime === 'claude' && liveState === 'running', runtime);
     assert.equal(host1.api.state.targetRoomId, sid, runtime);
     // cardStateFromRoom (reached via refreshTargetDisplay -> applyClaudeCard) sets gone:false, lifecycle:'sleeping'.
     for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r));
@@ -285,7 +292,8 @@ test('WO-1: sessions.js selectFromV2, openCurrentManager, and cardStateFromRoom 
     assert.equal(host1.appliedCards.at(-1).card.lifecycle, 'sleeping', runtime);
 
     // 2. openCurrentManager targets the sleeping primary Manager from v2MarksClient.getManagers().
-    const mgrRow = { id: sid, runtime, state: 'open', is_primary: true, display_name: 'Manager-Session-431' };
+    // [ap:40QKKD] §5.1: the stopped holder remains addressable through its seat.
+    const mgrRow = { id: sid, runtime, state: sleepingReply.session.state, live_state: liveState, ended_by_act: endedByAct, purge_state: null, is_primary: true, display_name: 'Manager-Session-431' };
     const host2 = makeSessionsHost(new Map([[sid, sleepingReply]]), { mountV2: true, managers: [mgrRow] });
     const opened = await host2.api.openCurrentManager(sid);
     assert.equal(opened, true, runtime);
@@ -295,19 +303,19 @@ test('WO-1: sessions.js selectFromV2, openCurrentManager, and cardStateFromRoom 
     assert.equal(host2.fetches.every(u => !u.startsWith('/api/claude/target')), true, runtime);
   }
 
-  // 3. Closed, archived (copy:'historical' and archived:true), and non-Manager worker rows with process:'gone', shows:'gone' stay read-only.
-  const closedSid = 'cc-33333333-e96d-43ce-b793-2c7fdf04066b';
+  // 3. [ap:40QKKD] §§5.1, 6.2: purged rows stay read-only; archive and role exclusions remain.
+  const purgedSid = 'cc-33333333-e96d-43ce-b793-2c7fdf04066b';
   const histSid = 'cc-44444444-e96d-43ce-b793-2c7fdf04066b';
   const archFlagSid = 'agy-55555555-d13f-4b7b-b082-bb275a0b49ad';
   const workerSid = 'agy-66666666-d13f-4b7b-b082-bb275a0b49ad';
   const replies = new Map([
-    [closedSid, roomSessionReply(closedSid, { state: 'closed', close_requested_at: 1700000000, process: 'gone', shows: 'gone', generation: 1 })],
-    [histSid, { ...roomSessionReply(histSid, { state: 'open', close_requested_at: null, process: 'gone', shows: 'gone', generation: 1 }), copy: 'historical' }],
-    [archFlagSid, roomSessionReply(archFlagSid, { runtime: 'antigravity', archived: true, state: 'open', close_requested_at: null, process: 'gone', shows: 'gone', generation: 1 })],
-    [workerSid, roomSessionReply(workerSid, { runtime: 'antigravity', role: 'worker', is_manager: false, state: 'open', close_requested_at: null, process: 'gone', shows: 'gone', generation: 1 })],
+    [purgedSid, roomSessionReply(purgedSid, { state: 'closed', live_state: 'stopped', ended_by_act: true, purge_state: 'purged', process: 'gone', shows: 'gone', generation: 1 })],
+    [histSid, { ...roomSessionReply(histSid, { state: 'open', process: 'gone', shows: 'gone', generation: 1 }), copy: 'historical' }],
+    [archFlagSid, roomSessionReply(archFlagSid, { runtime: 'antigravity', archived: true, state: 'open', process: 'gone', shows: 'gone', generation: 1 })],
+    [workerSid, roomSessionReply(workerSid, { runtime: 'antigravity', role: 'worker', is_manager: false, state: 'open', process: 'gone', shows: 'gone', generation: 1 })],
   ]);
   const roHost = makeSessionsHost(replies);
-  for (const sid of [closedSid, histSid, archFlagSid, workerSid]) {
+  for (const sid of [purgedSid, histSid, archFlagSid, workerSid]) {
     await roHost.api.selectFromV2(sid);
     assert.equal(roHost.api.state.session.capabilities.reconnect, false, sid);
     assert.equal(roHost.api.state.targetRoomId, null, sid);
@@ -316,8 +324,9 @@ test('WO-1: sessions.js selectFromV2, openCurrentManager, and cardStateFromRoom 
   assert.equal(roHost.fetches.every(u => !u.startsWith('/api/claude/target')), true);
 });
 
-test('WO-1: app.js handleTargetMessage, refreshRoomState, reload revalidation, and Reconnect handle real sleeping Room Managers (process:gone, shows:gone) without forgotten-records falsehood', async () => {
-  for (const [sid, runtime] of [[CLAUDE_SID, 'claude'], [NEON_SID, 'antigravity']]) {
+test('WO-1: app.js handleTargetMessage, refreshRoomState, reload revalidation, and Reconnect handle stopped Room Managers without forgotten-records falsehood', async () => {
+  // [ap:40QKKD] §§2.2, 4.3, 5.1: keep the unreconciled crash case and add both stopped causes.
+  for (const [sid, runtime] of [[CLAUDE_SID, 'claude'], [NEON_SID, 'antigravity']]) for (const [liveState, endedByAct] of [['running', false], ['stopped', false], ['stopped', true]]) {
     const f = pane();
     const calls = [];
     const posted = [];
@@ -330,8 +339,9 @@ test('WO-1: app.js handleTargetMessage, refreshRoomState, reload revalidation, a
 
     let currentReply = roomSessionReply(sid, {
       runtime,
-      state: 'open',
-      close_requested_at: null,
+      state: liveState === 'stopped' ? 'closed' : 'open',
+      live_state: liveState,
+      ended_by_act: endedByAct,
       process: 'gone',
       shows: 'gone',
       generation: 1,
@@ -344,7 +354,8 @@ test('WO-1: app.js handleTargetMessage, refreshRoomState, reload revalidation, a
       if (url === '/api/v2/managers') return jsonResp({ ok: true, managers: [] });
       if (url === '/api/claude/reconnect') {
         reconnects.push(JSON.parse(opts.body));
-        currentReply = roomSessionReply(sid, { runtime, state: 'open', close_requested_at: null, process: 'alive', shows: 'idle', generation: 2 });
+        // [ap:40QKKD] §5.4: next_generation restores running and clears the act cause.
+        currentReply = roomSessionReply(sid, { runtime, state: 'open', live_state: 'running', ended_by_act: false, process: 'alive', shows: 'idle', generation: 2 });
         return jsonResp({ schemaVersion: 1, result: { session: sid, generation: 2 } });
       }
       throw new Error('unexpected fetch: ' + url);
@@ -373,7 +384,8 @@ test('WO-1: app.js handleTargetMessage, refreshRoomState, reload revalidation, a
     assert.equal(f.api.state.claudeTarget.lifecycle, 'sleeping', runtime);
     assert.deepEqual(
       { ...f.api.state.claudeTarget.capabilities },
-      { nativeInput: false, controls: runtime === 'claude', reconnect: true },
+      // [ap:40QKKD] §§2.2, 4.3: stopped Managers reconnect without running controls.
+      { nativeInput: false, controls: runtime === 'claude' && liveState === 'running', reconnect: true },
       runtime,
     );
     assert.equal(f.api.reconnectableManager(), true, runtime);
@@ -402,17 +414,19 @@ test('WO-1: app.js handleTargetMessage, refreshRoomState, reload revalidation, a
     assert.equal(f.api.state.claudeTarget.generation, 2, runtime);
     assert.equal(f.api.isClaudeManager(), true, runtime);
 
-    // 4. Reload revalidation when a previously live saved Room target now reports process:'gone', shows:'gone' at the same generation.
-    const savedLive = f.api.validatedClaudeTarget(
-      roomSessionReply(sid, { runtime, state: 'open', close_requested_at: null, process: 'alive', shows: 'idle', generation: 1 }),
+    // 4. [ap:40QKKD] §2.2: reload with unchanged capabilities. Keep the running alive -> gone
+    // schedule; stopped rows are saved stopped, since their running controls have already changed.
+    const savedTarget = f.api.validatedClaudeTarget(
+      roomSessionReply(sid, { runtime, state: liveState === 'stopped' ? 'closed' : 'open', live_state: liveState, ended_by_act: endedByAct, process: liveState === 'running' ? 'alive' : 'gone', shows: liveState === 'running' ? 'idle' : 'gone', generation: 1 }),
       sid,
     );
     const fReload = pane();
-    fReload.storage.set(fReload.api.K.claudeTarget, JSON.stringify(savedLive));
+    fReload.storage.set(fReload.api.K.claudeTarget, JSON.stringify(savedTarget));
     fReload.ctx.fetch = async url => {
       if (url.startsWith('/api/claude/target')) throw new Error('retired /api/claude/target must never be called');
       if (url === '/api/v2/sessions/' + encodeURIComponent(sid)) {
-        return jsonResp(roomSessionReply(sid, { runtime, state: 'open', close_requested_at: null, process: 'gone', shows: 'gone', generation: 1 }));
+        // [ap:40QKKD] §§2.2, 5.1: a saved stopped identity remains resumable.
+        return jsonResp(roomSessionReply(sid, { runtime, state: liveState === 'stopped' ? 'closed' : 'open', live_state: liveState, ended_by_act: endedByAct, process: 'gone', shows: 'gone', generation: 1 }));
       }
       throw new Error('unexpected reload fetch: ' + url);
     };
@@ -424,17 +438,22 @@ test('WO-1: app.js handleTargetMessage, refreshRoomState, reload revalidation, a
     assert.equal(fReload.el('claude-reselect').hidden, false, runtime);
     assert.doesNotMatch(fReload.api.state.nativeTargetStatus, /records were forgotten/i, runtime);
 
-    // 5. Reload rejects a previously live saved Room target that is now closed.
-    const fClosedReload = pane();
-    fClosedReload.storage.set(fClosedReload.api.K.claudeTarget, JSON.stringify(savedLive));
-    fClosedReload.ctx.fetch = async url => {
+    // 5. [ap:40QKKD] §§5.1, 6.2: keep the saved-running -> unavailable schedule,
+    // with deletion, not stopping, removing the saved running capabilities.
+    const savedLive = f.api.validatedClaudeTarget(
+      roomSessionReply(sid, { runtime, process: 'alive', shows: 'idle', generation: 1 }),
+      sid,
+    );
+    const fPurgedReload = pane();
+    fPurgedReload.storage.set(fPurgedReload.api.K.claudeTarget, JSON.stringify(savedLive));
+    fPurgedReload.ctx.fetch = async url => {
       if (url === '/api/v2/sessions/' + encodeURIComponent(sid)) {
-        return jsonResp(roomSessionReply(sid, { runtime, state: 'closed', close_requested_at: 1700000000, process: 'gone', shows: 'gone', generation: 1 }));
+        return jsonResp(roomSessionReply(sid, { runtime, state: 'closed', live_state: 'stopped', ended_by_act: true, purge_state: 'purged', process: 'gone', shows: 'gone', generation: 1 }));
       }
-      throw new Error('unexpected closed reload fetch: ' + url);
+      throw new Error('unexpected purged reload fetch: ' + url);
     };
-    await fClosedReload.api.initializeTargetState();
-    assert.equal(fClosedReload.api.state.claudeTarget, null, runtime);
+    await fPurgedReload.api.initializeTargetState();
+    assert.equal(fPurgedReload.api.state.claudeTarget, null, runtime);
 
     assert.equal(calls.every(c => !c.url.startsWith('/api/claude/target')), true, runtime);
   }
