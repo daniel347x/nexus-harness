@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import hashlib
 import io
 import json
 import os
@@ -99,8 +98,8 @@ def test_c08_additive_migration_preserves_all_geometry_values_references_and_ind
         assert store.read("SELECT count(*) FROM sessions WHERE explicit_closed IS NOT NULL")[0][0] == 0
         for table, rows in children.items():
             assert [tuple(r) for r in store.read(f"SELECT * FROM {table}")] == rows
-        assert store.read("PRAGMA foreign_key_check") == []
-        assert store.read("PRAGMA integrity_check")[0][0] == "ok"
+        assert store._run("PRAGMA foreign_key_check").fetchall() == []
+        assert store._run("PRAGMA integrity_check").fetchone()[0] == "ok"
         changes = store.read("SELECT total_changes()")[0][0]
         schema_row = tuple(store.read("SELECT * FROM engine_schema WHERE name = 'state'")[0])
         assert schema.ensure(store) == 17
