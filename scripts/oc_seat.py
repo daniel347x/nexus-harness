@@ -3490,12 +3490,6 @@ def launch_manager_sub_session(
 
 # ------------------------------------------------------------------------------------ LOCKED R22 self-forks
 
-# @beacon[
-#   id=oc-seat@_run_opencode_self_fork,
-#   slice_labels=opc-claude-seats,opc-fork-lane,
-#   kind=ast,
-#   comment=LOCKED R22 / F1+F3 §3.13 four-step OpenCode self-fork: enforces --before <messageID> and R9 fill check, commits pre_effect_start, forks natively, inherits caller_row.get('effort') strictly (never an untransmitted --variant), forwards explicit row (or None when omitted) in start_args, and inserts the child via sessions.start.,
-# ]
 def _active_manager_forks(store: Store, tx: Any, caller_id: str) -> list[dict[str, Any]]:
     """The caller's active manager_fork rows inside `tx`, through Room.active_sessions (the held-slot read)."""
     ans = Room.over(store).active_sessions(parent=caller_id, role="manager_fork", tx=tx, live=False)
@@ -3508,6 +3502,12 @@ def _active_manager_forks(store: Store, tx: Any, caller_id: str) -> list[dict[st
     return list(ans.get("items") or [])
 
 
+# @beacon[
+#   id=oc-seat@_run_opencode_self_fork,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
+#   kind=ast,
+#   comment=LOCKED R22 / F1+F3 §3.13 four-step OpenCode self-fork: enforces --before <messageID> and R9 fill check, commits pre_effect_start, forks natively, inherits caller_row.get('effort') strictly (never an untransmitted --variant), forwards explicit row (or None when omitted) in start_args, and inserts the child via sessions.start.,
+# ]
 def _run_opencode_self_fork(
     *,
     store: Store,
