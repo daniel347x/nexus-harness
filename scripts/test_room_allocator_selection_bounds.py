@@ -436,7 +436,7 @@ def test_statements_pin_selects_exact_program_ladder(allocator_world, monkeypatc
     ladder_reads = probe.sql_reads("alloc_ladders")
     rung_reads = probe.sql_reads("alloc_ladder_rungs")
     assert len(ladder_reads) == 1 and "WHERE ladder_id=?" in ladder_reads[0][0]
-    assert ladder_reads[0][1] == (TARGET_LADDER,)
+    assert ladder_reads[0][1] == (TARGET_LADDER, TARGET_PROGRAM)
     assert {row["ladder_id"] for row in rung_reads[0][2]} == {TARGET_LADDER}
     assert any("sqlite_autoindex_alloc_ladders_1" in plan for plan in probe.plans)
     assert any("sqlite_autoindex_alloc_ladder_rungs_1" in plan for plan in probe.plans)
@@ -445,7 +445,7 @@ def test_statements_pin_selects_exact_program_ladder(allocator_world, monkeypatc
     changed_new = asyncio.run(statements.pin(None, TARGET_PROGRAM, "new-ladders", enabled=1))
     assert changed_new is True
     assert probe.projected_ids("ladder") == []
-    assert probe.sql_reads("alloc_ladders")[0][1] == (f"program:{TARGET_PROGRAM}:new-ladders",)
+    assert probe.sql_reads("alloc_ladders")[0][1] == (f"program:{TARGET_PROGRAM}:new-ladders", TARGET_PROGRAM)
     room = Room.open(allocator_world)
     try:
         updated = room.allocator_ladders(ladder_id=TARGET_LADDER, resolved=False)["items"][0]
