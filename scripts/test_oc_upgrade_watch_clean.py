@@ -388,12 +388,14 @@ def test_claude_version_live_mark_good_and_no_fallbacks(tmp_path: Path) -> None:
     with pytest.raises(claude_version.Refused, match="corrupt_kept_copy"):
         claude_version.restore_binary(paths, "2.1.300", dry_run=False, out=lambda _m: None)
 
-    # running_versions reads Room.open_sessions(engine="claude") + I-9 + /proc/<pid>/exe.
+    # [ap:40QKKD] rev 5 §2.1/§2.2: running_versions reads Room.running_sessions(engine="claude") + I-9 + /proc/<pid>/exe.
     store = Store.memory()
     try:
+        from engine.purge import schema as purge_schema
         from engine.state import schema as state_schema
 
         state_schema.ensure(store)
+        purge_schema.ensure(store)
         proc = tmp_path / "proc"
         boot_id_file = tmp_path / "boot_id"
         boot_id_file.write_text("boot-test-1\n", encoding="utf-8")
@@ -407,9 +409,9 @@ def test_claude_version_live_mark_good_and_no_fallbacks(tmp_path: Path) -> None:
             tx.execute(
                 "INSERT INTO sessions (id, engine, role, requested_model, generation, pid, pid_start, "
                 "boot_id, binding_sha256, spool, read_offset, started_at, run_dir, "
-                "holds_seat, covered_seq, close_on_done) "
+                "holds_seat, covered_seq, close_on_done, live_state) "
                 "VALUES (?, 'claude', 'worker', 'anthropic/claude-opus-5-5', 1, 4242, 9999, "
-                "'boot-test-1', ?, ?, 0, 1700000000.0, ?, 0, 0, 0)",
+                "'boot-test-1', ?, ?, 0, 1700000000.0, ?, 0, 0, 0, 'running')",
                 (
                     "cc-11111111-1111-1111-1111-111111111111",
                     "a" * 64,

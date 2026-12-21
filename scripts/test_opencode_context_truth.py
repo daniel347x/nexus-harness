@@ -98,7 +98,8 @@ def _seed_session(
     pid: int | None = None,
     pid_start: int | None = None,
     boot_id: str | None = None,
-    close_requested_at: float | None = None,
+    # [ap:40QKKD] rev 5 §2.1/§2.2: close_requested_at retired; running rows require live_state='running'.
+    live_state: str = "running",
 ) -> None:
     eff_gen = generation if generation is not None else (1 if engine in ("claude", "antigravity") else None)
     eff_boot = boot_id if boot_id is not None else ("boot-split-a" if engine in ("claude", "antigravity") else None)
@@ -110,7 +111,7 @@ def _seed_session(
                 model, requested_model, generation, pid, pid_start, boot_id, binding_sha256,
                 seat, seat_number, holds_seat, covered_seq,
                 context_tokens, context_window, context_at, context_target,
-                started_at, close_requested_at, program_kind, close_on_done, label
+                started_at, live_state, program_kind, close_on_done, label
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
             (
                 sid,
@@ -134,7 +135,7 @@ def _seed_session(
                 context_at,
                 context_target,
                 _NOW,
-                close_requested_at,
+                live_state,
                 "program" if program else "freestanding",
                 label,
             ),
@@ -342,10 +343,11 @@ def test_room_session_opencode_live_context_survives_seven_errors_includes_cache
         assert "last_turn_outcome failed (opencode_idle)" in text_out
         assert "provider.invalid-request" in text_out
 
-        # Bulk Room.open_sessions(live=True) makes ZERO per-session oc_recent_messages / oc_models calls (C17).
+        # Bulk Room.running_sessions(live=True) makes ZERO per-session oc_recent_messages / oc_models calls (C17).
+        # [ap:40QKKD] rev 5 §2.2: Room.open_sessions deleted and replaced by Room.running_sessions.
         recent_calls.clear()
         monkeypatch.setattr(oc_client, "oc_models", lambda *, directory: (_ for _ in ()).throw(AssertionError("bulk must not call oc_models")))
-        bulk = room.open_sessions(live=True)
+        bulk = room.running_sessions(live=True)
         assert bulk["ok"] is True
         assert recent_calls == []
         by_id = {item["id"]: item for item in bulk["items"]}
@@ -672,9 +674,19 @@ def test_standing_roles_config_validation_and_birth_context_target(
         assert rec_held["outcomes"][0]["status"] == "held"
         assert rec_held["outcomes"][0]["detail"] == "opencode_holder_unclosed"
 
-        # Close inbox-117, then recover() spawns inbox-118 with context_target = 0.30 stamped via CH-F1-1.
+        # [ap:40QKKD] rev 5 §2.1/§4.1/§5.4: close_requested_at retired; an act-stopped OpenCode holder still
+        # wakes on mail (recover() returns noop/stopped), and only a purged holder is replaced by recover().
         with store.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = ? WHERE id = ?", (_NOW + 20, "ses_inbox_new_1"))
+            tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = ?", ("ses_inbox_new_1",))
+        rec_stopped = oc_standing.recover(role="inbox", store=store, catalog=catalog, choose_seat_fn=fake_choose, now=_NOW + 20)
+        assert rec_stopped["outcomes"][0]["status"] == "noop"
+        assert rec_stopped["outcomes"][0]["reason"] == "stopped"
+
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, state, members_json) VALUES (?, 'opencode', 'purged', '[]')",
+                ("ses_inbox_new_1",),
+            )
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **_kw: {"id": "ses_inbox_new_2"})
         rec_ok = oc_standing.recover(role="inbox", store=store, catalog=catalog, choose_seat_fn=fake_choose, now=_NOW + 30)
         assert rec_ok["outcomes"][0]["status"] == "recovered"

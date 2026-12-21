@@ -36,21 +36,25 @@ def test_opencode_probe_reads_only_api_info_never_session_active(monkeypatch):
 
 
 def test_opencode_active_probe_reads_room_open_sessions():
+    from engine.purge.schema import ensure as ensure_purge
     from engine.state.schema import ensure as ensure_state
 
     store = Store.memory()
     ensure_state(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.running_sessions projects purge_state from purges.
+    ensure_purge(store)
     room = Room.over(store)
     try:
+        # [ap:40QKKD] rev 5 §2.1/§2.2: close_requested_at retired; Room.running_sessions filters live_state='running'.
         with store.write("state") as tx:
             tx.execute(
                 """INSERT INTO sessions
-                   (id, engine, role, holds_seat, covered_seq, close_on_done, started_at, close_requested_at)
+                   (id, engine, role, holds_seat, covered_seq, close_on_done, started_at, live_state)
                    VALUES
-                   ('ses_open_1', 'opencode', 'worker', 0, 0, 0, 100.0, NULL),
-                   ('ses_open_2', 'opencode', 'worker', 0, 0, 0, 101.0, NULL),
-                   ('ses_closed', 'opencode', 'worker', 0, 0, 0, 90.0, 95.0),
-                   ('cc-open-1', 'claude', 'worker', 0, 0, 0, 102.0, NULL)"""
+                   ('ses_open_1', 'opencode', 'worker', 0, 0, 0, 100.0, 'running'),
+                   ('ses_open_2', 'opencode', 'worker', 0, 0, 0, 101.0, 'running'),
+                   ('ses_closed', 'opencode', 'worker', 0, 0, 0, 90.0, 'stopped'),
+                   ('cc-open-1', 'claude', 'worker', 0, 0, 0, 102.0, 'running')"""
             )
         assert v.opencode_active_probe(room=room) == 2
     finally:
