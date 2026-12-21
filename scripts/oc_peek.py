@@ -12,7 +12,7 @@
 
 Resolves `--sid` strictly through `Room.session(S)` / `Room.session_by_prefix(prefix)` (with explicit
 History lookup for unrowed archived ids), and resolves program targets strictly through `Room.program(P)`
-and `Room.open_sessions(program=P)`. Pure Room-first resolution with no prefix-to-engine heuristics,
+and `Room.running_sessions(program=P)`. Pure Room-first resolution with no prefix-to-engine heuristics,
 no YAML state reads, no sleep/polling loops, and no per-call deadlines.
 """
 from __future__ import annotations
@@ -223,7 +223,7 @@ def _room_targets(handle: str, *, room: Any = None) -> list[dict[str, Any]]:
 #   id=oc-peek@select_sessions,
 #   slice_labels=opc-room-api,opc-addressing,
 #   kind=ast,
-#   comment=Select target sessions strictly through Room.program(P) / Room.open_sessions(program=P) or _room_targets(--sid); no meta rules or native inventories.,
+#   comment=Select targets through Room.program and its running_sessions population, or explicit session reads; no meta rules or native inventory scans.,
 # ]
 def select_sessions(args: argparse.Namespace, *, room: Any = None) -> list[dict[str, Any]]:
     """Select program lead, program workers, or explicit --sid strictly from Room."""
@@ -249,10 +249,10 @@ def select_sessions(args: argparse.Namespace, *, room: Any = None) -> list[dict[
                 return [dict(lead_state)]
             return _room_targets(str(lead_id), room=active_room)
 
-        open_ans = active_room.open_sessions(program=args.program)
+        open_ans = active_room.running_sessions(program=args.program)
         if not isinstance(open_ans, dict) or open_ans.get("error"):
-            err = (open_ans or {}).get("error") if isinstance(open_ans, dict) else "malformed Room.open_sessions answer"
-            raise SystemExit(f"{args.program}: Room.open_sessions failed: {err}")
+            err = (open_ans or {}).get("error") if isinstance(open_ans, dict) else "malformed Room.running_sessions answer"
+            raise SystemExit(f"{args.program}: Room.running_sessions failed: {err}")
         kids = [
             dict(row)
             for row in (open_ans.get("items") or ())

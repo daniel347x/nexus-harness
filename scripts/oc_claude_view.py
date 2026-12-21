@@ -94,13 +94,13 @@ def _object_json(raw: Any) -> dict[str, Any]:
 
 
 def list_all(*, room: Any = None, program: str | None = None, parent: str | None = None, role: str | None = None) -> list[dict[str, Any]]:
-    """Open Claude sessions strictly from `Room.open_sessions(engine='claude', ...)`."""
+    """Running Claude sessions strictly from Room."""
     owned = room is None
     active_room = _open_room() if owned else room
     try:
-        ans = active_room.open_sessions(engine="claude", program=program, parent=parent, role=role)
+        ans = active_room.running_sessions(engine="claude", program=program, parent=parent, role=role)
         if not isinstance(ans, dict) or ans.get("ok") is False or ans.get("error"):
-            raise RuntimeError(f"Room.open_sessions(engine='claude') failed: {(ans or {}).get('error')}")
+            raise RuntimeError(f"Room.running_sessions(engine='claude') failed: {(ans or {}).get('error')}")
         return [dict(row) for row in (ans.get("items") or ()) if isinstance(row, Mapping)]
     finally:
         if owned:
@@ -115,11 +115,11 @@ def asked_rows(
     role: str | None = None,
     socket: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Filtered open Claude sessions strictly from `Room.open_sessions(engine='claude', ...)`."""
+    """Filtered running Claude sessions strictly from Room."""
     owned = room is None
     active_room = _open_room() if owned else room
     try:
-        ans = active_room.open_sessions(
+        ans = active_room.running_sessions(
             engine="claude",
             program=program,
             parent=parent,
@@ -127,7 +127,7 @@ def asked_rows(
             socket=socket,
         )
         if not isinstance(ans, dict) or ans.get("ok") is False or ans.get("error"):
-            raise RuntimeError(f"Room.open_sessions(engine='claude') failed: {(ans or {}).get('error')}")
+            raise RuntimeError(f"Room.running_sessions(engine='claude') failed: {(ans or {}).get('error')}")
         return [dict(row) for row in (ans.get("items") or ()) if isinstance(row, Mapping)]
     finally:
         if owned:
@@ -474,9 +474,9 @@ def _is_historical_room_row(row: Mapping[str, Any]) -> bool:
     """Explicit recorded-fact predicate choosing History over live (U9-P7)."""
     if row.get("purge_state") == "purged" or row.get("purged") is True:
         return True
-    closed = row.get("close_requested_at") is not None
+    stopped = row.get("live_state") == "stopped"
     engine = row.get("engine")
-    if closed and engine in ("claude", "antigravity") and not row.get("transcript_path"):
+    if stopped and engine in ("claude", "antigravity") and not row.get("transcript_path"):
         return True
     return False
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Permanent per-response usage ledger on schema v8 with Room + engine decoders.
+"""Permanent per-response usage ledger on schema v9 with Room + engine decoders.
 
     oc.sh usage_db migrate [--db PATH]          # once at coordinated activation
     oc.sh usage_db build --since 48h
@@ -57,7 +57,7 @@ from usage_db_store import (
     SCHEMA_VERSION,
     UsageSchemaMismatchError,
     connect,
-    migrate_v8,
+    migrate_v9,
     record_meter_build,
     schema_version,
     state_get,
@@ -93,7 +93,7 @@ def _close_room(room) -> None:
 #   id=usage-db@build,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Require PRAGMA user_version == 8 and build the existing ledger through Room and native ingesters with direct catalog prices then an injected test sampler or sample(snapshot=oc_subscriptions.snapshot) before owner-fact settlement. Never fills or rewrites billing evidence. Records builds and canonical meter gaps then retires closed tap files and runs the existing horizon and vacuum work after commit.,
+#   comment=Require PRAGMA user_version == 9 and build the ledger through Room and native ingesters with direct catalog prices then an injected test sampler or sample(snapshot=oc_subscriptions.snapshot). Preserve target-specific final-read failures and settle permanently only on purge without filling or rewriting billing evidence. Keep meter-build, bounds, post-commit tap retirement and horizon owners.,
 # ]
 def build(
     db,
@@ -108,7 +108,7 @@ def build(
     sampler=None,
     registry_path=None,
 ):
-    """Build schema v8 through native owners, sample the full normalized snapshot, and settle without a billing backfill."""
+    """Build schema version 9 through native owners and normalized quota snapshots, with purge-only settlement and no billing backfill."""
     from usage_db_claude import ingest_claude
     from usage_db_horizon import run_daily
     from usage_db_lines import label_lines
@@ -481,7 +481,7 @@ EXIT_LOCKED = 75
 #   id=usage-db@main,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=The usage CLI shares one per-ledger lock between builds and applied horizon passes; migrate runs the one-shot usage_db_store.migrate_v8 (the activation step for user_version 8); fixed DEFAULT_DB (tests pass --db), read-only commands open readonly=True with zero DDL, pace uses pure display_pace, committed builds invoke oc_meter_check.after_build(args.db, through=build_id) directly and loudly, and SQLite lock errors return exit 75.,
+#   comment=The usage CLI shares the existing ledger lock for builds and applied horizon passes. Explicit migrate reads Room and runs usage v9 reopening before builds; read-only commands issue no DDL, pace remains pure, committed builds report meter checks, and SQLite lock errors return exit 75.,
 # ]
 def main(argv=None):
     """Dispatch usage ledger commands and invoke oc_meter_check.after_build(db, through=build_id) after committed builds."""
@@ -548,7 +548,8 @@ def main(argv=None):
     if args.command == "timers":
         return timers("install" if args.install else "uninstall" if args.uninstall else "status")
     if args.command == "migrate":
-        print(json.dumps(migrate_v8(args.db.expanduser()), indent=2))
+        with _open_room() as room:
+            print(json.dumps(migrate_v9(args.db.expanduser(), room), indent=2))
         return 0
     now = time.time()
     try:

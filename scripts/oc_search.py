@@ -3,7 +3,7 @@
 
 Searches across all three engines strictly via Room and native engine readers,
 with no local engine DB reads, no host scans, no prefix routing, and visible History errors:
-- Live session selection comes strictly from Room (`Room.open_sessions`, `Room.sessions_overlapping(since, until)`,
+- Live session selection comes strictly from Room (`Room.running_sessions`, `Room.sessions_overlapping(since, until)`,
   `Room.session(S)`, `Room.session_by_prefix(prefix)`).
 - Live bodies are read strictly by each Room session's recorded `engine`:
   - `opencode`: `oc_client.oc_messages(sid)` (OpenCode's HTTP API);
@@ -99,7 +99,9 @@ def session_info(row: Mapping[str, Any]) -> dict[str, Any]:
         "transcript_path": row.get("transcript_path"),
         "engine_session_id": row.get("engine_session_id"),
         "run_dir": row.get("run_dir"),
-        "close_requested_at": row.get("close_requested_at"),
+        "live_state": row.get("live_state"),
+        "last_activity_at": row.get("last_activity_at"),
+        "purge_state": row.get("purge_state"),
         "history": row.get("history"),
         "copy": "historical" if row.get("history") else "live",
     }
@@ -133,7 +135,7 @@ def admits(info: Mapping[str, Any], args: argparse.Namespace) -> bool:
 #   id=oc-search@select_room_sessions,
 #   slice_labels=opc-basic,opc-room-api,opc-addressing,
 #   kind=ast,
-#   comment=Select live sessions strictly from Room (Room.session, Room.session_by_prefix, Room.sessions_overlapping, Room.open_sessions) with no local engine DB reads or host scans.,
+#   comment=Select sessions strictly from Room primary-key, prefix, activity-window or running-session reads; preserve explicit historical selection without local engine database reads or host scans.,
 # ]
 def select_room_sessions(args: argparse.Namespace, *, room: Any) -> dict[str, dict[str, Any]]:
     """Select live Room sessions matching filters strictly through Room."""
@@ -198,9 +200,9 @@ def select_room_sessions(args: argparse.Namespace, *, room: Any) -> dict[str, di
             seen.add(nxt)
             cursor = nxt
     else:
-        ans = room.open_sessions(engine=engine, program=program, live=False)
+        ans = room.running_sessions(engine=engine, program=program, live=False)
         if not isinstance(ans, dict) or ans.get("ok") is False or ans.get("error"):
-            raise RuntimeError(f"Room.open_sessions failed: {(ans or {}).get('error')}")
+            raise RuntimeError(f"Room.running_sessions failed: {(ans or {}).get('error')}")
         rows.extend(dict(item) for item in (ans.get("items") or ()) if isinstance(item, Mapping) and item.get("id"))
 
     admitted: dict[str, dict[str, Any]] = {}

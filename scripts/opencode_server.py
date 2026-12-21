@@ -1717,7 +1717,7 @@ def _list_waiting_restart_requests(room: Room) -> list[dict[str, Any]]:
 #   id=oc-server@drain_ready_opencode_restarts,
 #   slice_labels=opc-basic,opc-opencode-sessions,opc-engine,
 #   kind=ast,
-#   comment=Serial oc-opencode-restart.service executor (--drain-ready): settles interrupted runs, cancels closed or witnessed-gone waiting requesters, claims the ready cohort in one short tx, and invokes warm restart outside SQLite; its server starts in oc-opencode.service, not this oneshot. Records completed/refused/not known and notifies once on terminal outcomes.,
+#   comment=Serial restart executor settles interrupted runs and cancels waiting requesters only on the recorded act-stop cause, purge or witnessed disappearance. Claim the ready cohort in one short transaction, restart through the separate OpenCode unit outside SQLite, and record one honest terminal outcome and notice.,
 # ]
 def drain_ready_opencode_restarts(
     *,
@@ -1765,7 +1765,7 @@ def drain_ready_opencode_restarts(
             sdata = sans['data']
             if sdata.get('engine') not in ('claude', 'antigravity'):
                 continue
-            if sdata.get('close_requested_at') is not None:
+            if sdata.get('ended_by_act') or sdata.get('purge_state') == 'purged':
                 continue
             gen = sdata.get('generation')
             if isinstance(gen, bool) or not isinstance(gen, int) or gen < 1:

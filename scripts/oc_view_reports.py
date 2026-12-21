@@ -127,7 +127,7 @@ def _recorded_time(session: dict[str, Any]) -> float:
     t = session.get("time") or {}
     values = [t.get("updated"), t.get("created")]
     values.extend(session.get(field) for field in (
-        "started_at", "stopped_at", "context_at", "close_requested_at", "idle_since", "passing_since",
+        "started_at", "stopped_at", "context_at", "last_activity_at", "idle_since", "passing_since",
     ))
     return max(
         (float(val * 1000 if val < 1e11 else val) for val in values

@@ -1,4 +1,4 @@
-"""The usage ledger's single declared SQLite schema (user_version 8) and shared idempotent writes.
+"""The usage ledger's single declared SQLite schema (user_version 9) and shared idempotent writes.
 
 Source stores are never opened writable. All clocks here are UTC epoch seconds;
 token buckets are disjoint except native Claude output, whose thinking split is
@@ -15,7 +15,7 @@ import time
 from usage_db_login import SCHEMA as CHATGPT_LOGIN_SCHEMA
 
 DEFAULT_DB = Path.home() / ".local/state/opencode-companion/usage.sqlite"
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 SCHEMA_VERSION_KEY = "usage_schema_version"
 
 
@@ -461,7 +461,7 @@ def _shared_views(db: sqlite3.Connection) -> None:
     )
 
 
-def _create_schema(db: sqlite3.Connection) -> None:
+def _create_schema(db: sqlite3.Connection, *, version: int = SCHEMA_VERSION) -> None:
     """Create the complete declared schema, indexes, and views inside the active transaction."""
     for name, columns in (
         ("sessions", SESSION_COLUMNS),
@@ -525,8 +525,8 @@ def _create_schema(db: sqlite3.Connection) -> None:
         db.execute(statement)
     _totals_views(db)
     _shared_views(db)
-    state_put(db, SCHEMA_VERSION_KEY, SCHEMA_VERSION)
-    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    state_put(db, SCHEMA_VERSION_KEY, version)
+    db.execute(f"PRAGMA user_version = {version}")
 
 
 # @beacon[
@@ -559,10 +559,10 @@ def schema_version(db: sqlite3.Connection) -> int:
 #   id=usage-db-store@connect,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Opens usage.sqlite checking PRAGMA user_version == 8 once with zero runtime schema probes: brand-new empty files initialize the complete declared schema atomically, existing mismatched versions raise UsageSchemaMismatchError, and readonly=True opens ?mode=ro with query_only=ON.,
+#   comment=Open usage.sqlite at declared version 9 with no runtime layout probes. Fresh files initialize atomically; existing mismatches require the explicit migration; read-only opens use mode ro and query_only without DDL.,
 # ]
 def connect(path: Path | str = DEFAULT_DB, *, readonly: bool = False) -> sqlite3.Connection:
-    """Open usage.sqlite and enforce PRAGMA user_version == SCHEMA_VERSION (8) once at open."""
+    """Open usage.sqlite and enforce the declared v9 schema once at open."""
     raw = str(path)
     in_memory = raw == ":memory:"
     resolved = None if in_memory else Path(path).expanduser().resolve()
@@ -656,7 +656,7 @@ def _rebuild_table_dropping(
 #   id=usage-db-store@migrate_v8,
 #   slice_labels=opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Explicit one-shot migration to the declared schema at PRAGMA user_version = 8: from below 7 it atomically drops deprecated program/line columns and ensures ingest_sessions/ingest_files and finality/order-closure columns; from 7 it adds the nullable ingest_sessions.parked_settled_generation (owned by usage_db_sources, spec [ap:8A9S5O] rev 14); then rebuilds views and stamps the version. Idempotent once at 8; run once at the coordinated activation before any usage build opens the ledger.,
+#   comment=The retained v8 layout migration drops deprecated columns, adds generation and file read marks, rebuilds views and stamps exactly version 8 atomically. migrate_v9 uses this predecessor for older ledgers before its lifecycle reopen; this is not a runtime compatibility path.,
 # ]
 def migrate_v8(target: sqlite3.Connection | Path | str) -> dict:
     """Explicit one-shot migration to schema v8; idempotent once PRAGMA user_version == 8."""
@@ -669,11 +669,11 @@ def migrate_v8(target: sqlite3.Connection | Path | str) -> dict:
         db = target
     try:
         found = schema_version(db)
-        if found == SCHEMA_VERSION:
-            return {"version": SCHEMA_VERSION, "migrated": False}
-        if found > SCHEMA_VERSION:
+        if found == 8:
+            return {"version": 8, "migrated": False}
+        if found > 8:
             raise UsageSchemaMismatchError(
-                f"usage_schema_mismatch: cannot downgrade user_version={found} to {SCHEMA_VERSION}"
+                f"usage_schema_mismatch: cannot downgrade user_version={found} to 8"
             )
         started = time.time()
         if db.in_transaction:
@@ -706,14 +706,70 @@ def migrate_v8(target: sqlite3.Connection | Path | str) -> dict:
                 ingest_have = _existing_columns(db, "ingest_sessions")
                 if ingest_have is not None and "parked_settled_generation" not in ingest_have:
                     db.execute("ALTER TABLE ingest_sessions ADD COLUMN parked_settled_generation INTEGER")
-                _create_schema(db)
+                _create_schema(db, version=8)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
         finally:
             db.isolation_level = old_isolation
-        return {"version": SCHEMA_VERSION, "migrated": True, "seconds": round(time.time() - started, 2)}
+        return {"version": 8, "migrated": True, "seconds": round(time.time() - started, 2)}
+    finally:
+        if owns_conn:
+            db.close()
+
+
+# @beacon[
+#   id=usage-db-store@migrate_v9,
+#   slice_labels=opc-stores,opc-usage-store,
+#   kind=ast,
+#   comment=Explicit activation migration to usage v9: reopen close_and_gone rows unless Room records purged, preserving finalized calls and file marks while marking the current generation read through. Older ledgers first take the existing v8 layout migration; the v9 reopen and version stamp commit together and reruns do nothing.,
+# ]
+def migrate_v9(target: sqlite3.Connection | Path | str, room) -> dict:
+    """Reopen resumable v8 terminal rows without ingesting or finalizing them again."""
+    owns_conn = not isinstance(target, sqlite3.Connection)
+    db = (
+        sqlite3.connect(Path(target).expanduser().resolve(), timeout=60, factory=LedgerConnection)
+        if owns_conn else target
+    )
+    db.row_factory = sqlite3.Row
+    try:
+        found = schema_version(db)
+        if found == SCHEMA_VERSION:
+            return {"version": SCHEMA_VERSION, "migrated": False}
+        if found > SCHEMA_VERSION:
+            raise UsageSchemaMismatchError(
+                f"usage_schema_mismatch: cannot downgrade user_version={found} to {SCHEMA_VERSION}"
+            )
+        if found < 8:
+            migrate_v8(db)
+        if db.in_transaction:
+            db.commit()
+        reopened = 0
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT session_id FROM ingest_sessions WHERE settlement_reason='close_and_gone'"
+            ).fetchall()
+            for row in rows:
+                sid = row["session_id"]
+                session = room.session(sid, live=False)
+                if not session.get("ok"):
+                    raise ValueError(f"Room.session({sid}) refused during usage migration: {session.get('error')}")
+                purge = room.purge(sid)
+                if not purge.get("ok") and (purge.get("code") or (purge.get("error") or {}).get("code")) != "not_found":
+                    raise ValueError(f"Room.purge({sid}) refused during usage migration: {purge.get('error')}")
+                if purge.get("ok") and purge["data"]["state"] == "purged":
+                    continue
+                db.execute(
+                    "UPDATE ingest_sessions SET settled_at=NULL, settlement_reason=NULL, "
+                    "parked_settled_generation=? WHERE session_id=?",
+                    (session["data"]["generation"], sid),
+                )
+                reopened += 1
+            state_put(db, SCHEMA_VERSION_KEY, SCHEMA_VERSION)
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        return {"version": SCHEMA_VERSION, "migrated": True, "reopened": reopened}
     finally:
         if owns_conn:
             db.close()

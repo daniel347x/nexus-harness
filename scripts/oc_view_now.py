@@ -217,7 +217,7 @@ class Window:
                                   "antigravity": "ok"}
 
     def claude_for(self, programs=(), since_ms=None) -> list:
-        """Return Room-loaded Claude sessions (widening via Room.open_sessions(engine='claude') when needed)."""
+        """Return Room-loaded Claude sessions, widening through the running inventory when needed."""
         if self.claude_asked is None or not programs:
             return self.claude
         room = (self.room or {}).get("room")
@@ -225,7 +225,7 @@ class Window:
             return self.claude
         known = {s.get("id") for s in self.claude}
         for prog in programs:
-            ans = _require_room_ok(room.open_sessions(engine="claude", program=prog), f"Room.open_sessions(claude,{prog})")
+            ans = _require_room_ok(room.running_sessions(engine="claude", program=prog), f"Room.running_sessions(claude,{prog})")
             for item in ans.get("items") or ():
                 sid = item.get("id")
                 if sid and sid not in known:
@@ -247,13 +247,13 @@ ROOM_PAGE = 200
 #   id=oc-view-now@phase_token,
 #   slice_labels=opc-boom,opc-room-api,
 #   kind=ast,
-#   comment=Shared pure view projection of exact Room shows phrases, with closed only for an explicit close request; running and prompt open alone mean native busy, recorded waits stay waits and missing facts stay unknown.,
+#   comment=Project exact Room shows phrases, using the recorded stopped state only when shows is absent. Running and prompt open mean native busy; waits and unknown facts remain distinct.,
 # ]
 def phase_token(shows) -> str | None:
-    """Preserve Room's wording; a recorded close is not inferred from absent activity."""
+    """Preserve Room's wording and its independent recorded live state."""
     if isinstance(shows, dict):
-        if shows.get("shows") is None and shows.get("close_requested_at") is not None:
-            return "closed"
+        if shows.get("shows") is None and shows.get("live_state") == "stopped":
+            return "stopped"
         shows = shows.get("shows")
     if shows in (None, ""):
         return None
@@ -280,7 +280,7 @@ def _session_from_room(item: dict) -> dict:
         md["conductor_n"] = item["seat_number"]
     created = _epoch_ms(item.get("started_at"))
     updated = max(_epoch_ms(item.get(field)) for field in (
-        "started_at", "stopped_at", "context_at", "close_requested_at", "idle_since", "passing_since",
+        "started_at", "stopped_at", "context_at", "last_activity_at", "idle_since", "passing_since",
     ))
     return {
         "id": item["id"],
@@ -308,7 +308,7 @@ def _session_from_room(item: dict) -> dict:
 #   id=oc-view-now@room_inventory,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Read open and window-overlapping sessions through Room, preserving exact shows phrases and source errors; recency comes only from recorded session clocks.,
+#   comment=Read running and activity-overlapping Room sessions with exact shows and source errors; recency uses recorded activity and session clocks, never retired close time.,
 # ]
 def room_inventory(cut_ms=None, *, room=None) -> dict:
     """Room's open and overlapping session inventory for NOW."""
@@ -317,7 +317,7 @@ def room_inventory(cut_ms=None, *, room=None) -> dict:
     opened = Room.open() if owned else room
     out = {"ok": False, "active": {}, "tokens": {}, "coverage": {"store": "ok"}, "room": opened, "notes": []}
     try:
-        ans = _require_room_ok(opened.open_sessions(), "Room.open_sessions")
+        ans = _require_room_ok(opened.running_sessions(), "Room.running_sessions")
         for item in ans.get("items") or ():
             if isinstance(item, dict) and item.get("id"):
                 tok = phase_token(item) or "not known"
@@ -349,7 +349,7 @@ def _agy_session_from_room(data: dict) -> dict:
 #   id=oc-view-now@agy_inventory,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Read canonical Neon sessions through Room open and overlap queries, preserving recorded waits separately from native busy and propagating real errors.,
+#   comment=Read Neon sessions through Room running and activity-overlap queries, preserving recorded waits separately from native busy and propagating owner errors.,
 # ]
 def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool = False,
                   room=None) -> dict:
@@ -359,7 +359,7 @@ def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool =
     opened = Room.open() if owned else room
     try:
         by_id: dict[str, dict] = {}
-        ans = _require_room_ok(opened.open_sessions(engine="antigravity"), "Room.open_sessions(antigravity)")
+        ans = _require_room_ok(opened.running_sessions(engine="antigravity"), "Room.running_sessions(antigravity)")
         for row in ans.get("items") or ():
             if isinstance(row, dict) and row.get("id"):
                 by_id[row["id"]] = row
@@ -418,7 +418,7 @@ def _pk_sessions(opened, sids: list[str]) -> dict[str, dict]:
                 continue
             raise RuntimeError(f"Room.session({sid}): {_room_error(ans)}")
         data = ans.get("data")
-        if isinstance(data, dict) and data.get("close_requested_at") is None:
+        if isinstance(data, dict) and data.get("live_state") == "running":
             data = _require_room_ok(opened.session(sid, live=True), f"Room.session({sid})")["data"]
         if isinstance(data, dict) and data.get("id"):
             found[sid] = data
@@ -429,7 +429,7 @@ def _pk_sessions(opened, sids: list[str]) -> dict[str, dict]:
 #   id=oc-view-now@program_sessions,
 #   slice_labels=opc-basic,opc-engine,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Read open program members and indexed current/previous seat holders through Room; preserve actual seat_number, live display projection and errors without invented seat history.,
+#   comment=Read running program members and indexed current or previous holders through Room, preserving seat numbers, independent process display and errors without invented history.,
 # ]
 def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None, room=None) -> list[dict]:
     """Every Room-recorded open or seat-held session for the listed programs via Room only."""
@@ -443,7 +443,7 @@ def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None, ro
         canonical: dict[str, dict] = {}
         holder_ids: list[str] = []
         for h in handles:
-            ans = _require_room_ok(opened.open_sessions(program=h), f"Room.open_sessions(program={h})")
+            ans = _require_room_ok(opened.running_sessions(program=h), f"Room.running_sessions(program={h})")
             for row in ans.get("items") or ():
                 if isinstance(row, dict) and row.get("id"):
                     canonical[row["id"]] = row
@@ -489,7 +489,7 @@ def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None, ro
 #   id=oc-view-now@window_inventory,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Build the three-backend NOW window from Room open sessions, real indexed time overlap and explicit live PK reads; preserve exact phases, actual clocks and Room failures.,
+#   comment=Build the three-engine NOW window from Room running sessions, indexed activity overlap and explicit live primary-key reads, preserving exact phases, clocks and owner failures.,
 # ]
 def window_inventory(cut_ms: float, *, programs=(), room=None) -> Window:
     """Canonical recent and open sessions across all three engines strictly from Room."""
@@ -498,7 +498,7 @@ def window_inventory(cut_ms: float, *, programs=(), room=None) -> Window:
     opened = Room.open() if owned else room
     try:
         canonical: dict[str, dict] = {}
-        ans = _require_room_ok(opened.open_sessions(), "Room.open_sessions")
+        ans = _require_room_ok(opened.running_sessions(), "Room.running_sessions")
         for row in ans.get("items") or ():
             if isinstance(row, dict) and row.get("id"):
                 canonical[row["id"]] = row

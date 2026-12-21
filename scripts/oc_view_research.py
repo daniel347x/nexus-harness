@@ -118,7 +118,7 @@ def read_program_exclusions(program: str, *, room: Any = None) -> tuple[str, ...
 #   id=oc-view-research@resolve_boom_scope,
 #   slice_labels=opc-boom,opc-program-core,
 #   kind=ast,
-#   comment=Resolve migrated or core-only programs through the shared read-only identity helper, then recorded session/socket relations or explicit programless scope; read real exclusions without registration.,
+#   comment=Resolve program or programless scope through the shared read-only identity owner and recorded running session or socket relations, retaining declared exclusions without registration or a private roster.,
 # ]
 def resolve_boom_scope(
     target: str | None,
@@ -156,7 +156,7 @@ def resolve_boom_scope(
 
             # Fact 2: target is the socket of a recorded session (or a recorded session id) whose program names P.
             found_program: str | None = None
-            open_sock = active_room.open_sessions(socket=clean_target)
+            open_sock = active_room.running_sessions(socket=clean_target)
             o_code = _room_error_code(open_sock)
             if o_code is None:
                 for item in open_sock.get("items") or ():
@@ -164,7 +164,7 @@ def resolve_boom_scope(
                         found_program = item["program"].strip()
                         break
             elif o_code not in ("not_found", "invalid_argument"):
-                _require_room_ok(open_sock, f"Room.open_sessions(socket={clean_target})")
+                _require_room_ok(open_sock, f"Room.running_sessions(socket={clean_target})")
 
             if found_program is None:
                 sess_ans = active_room.session(clean_target, live=False)
@@ -350,7 +350,7 @@ def seat_process_state(session_row: dict[str, Any]) -> str:
 
 
 def _seat_terminal_end(session_row: dict[str, Any]) -> dict[str, Any] | None:
-    """Derive a stage seat's completion strictly from Room.session(S) facts (stop_kind, close_requested_at, I-9)."""
+    """Project a stage seat's recorded card, process and stopped-state facts."""
     stop_kind = session_row.get("stop_kind")
     if isinstance(stop_kind, str) and stop_kind.strip():
         phase = "done" if stop_kind in ("done", "completed", "ended", "idle") else "attention"
@@ -358,12 +358,8 @@ def _seat_terminal_end(session_row: dict[str, Any]) -> dict[str, Any] | None:
     engine = str(session_row.get("engine") or "").strip().lower()
     if engine in ("claude", "antigravity") and seat_process_state(session_row) == "gone":
         return {"phase": "gone", "category": "process_gone"}
-    if engine == "opencode":
-        from engine.room import Room
-
-        if Room.session_is_closed(session_row):
-            closed_by = "close_requested" if session_row.get("close_requested_at") is not None else "parked_everyday"
-            return {"phase": "gone", "category": closed_by}
+    if engine == "opencode" and session_row.get("live_state") == "stopped":
+        return {"phase": "stopped", "category": "stopped"}
     return None
 
 

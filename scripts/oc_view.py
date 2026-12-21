@@ -2,7 +2,7 @@
 """oc_view.py — "one boom": view conductor programs and sessions strictly through Room and Workflowy.
 
 State across all three engines (OpenCode, Claude Code, Antigravity/Neon) comes strictly from
-Room (I-4: `Room.program`, `Room.program_kind`, `Room.seat`, `Room.reports`, `Room.open_sessions`,
+Room (I-4: `Room.program`, `Room.program_kind`, `Room.seat`, `Room.reports`, `Room.running_sessions`,
 `Room.sessions_born`, `Room.session`, `Room.session_by_prefix`). Conversation bodies come through
 each engine's single native reader (`opencode_records`, `claude_records`, `agy_records`).
 Workflowy connections read the single declared endpoint from `scripts/workflowy_endpoint.py`
@@ -778,7 +778,7 @@ def record_for(records: dict[str, str], handle: str) -> str:
 #   id=oc-view@all_room_tenures,
 #   slice_labels=opc-basic,opc-room-api,opc-addressing,
 #   kind=ast,
-#   comment=The one Room-backed tenure builder: current/open members and indexed seat_latest_number/seat_by_number history, with actual stop/close/hold facts and no HTML report or invented invocation Brief rows.,
+#   comment=Build tenure rows from Room running members and indexed seat history, with actual live state, activity, card and hold facts; no report-derived lifecycle or invented Brief rows.,
 # ]
 def _all_room_tenures(program: str, *, room: Any = None) -> list[dict]:
     """Current and historical Conductor rows from Room seats and sessions, never HTML reports."""
@@ -789,7 +789,7 @@ def _all_room_tenures(program: str, *, room: Any = None) -> list[dict]:
     try:
         s_ans = _require_room_ok(active_room.seat(f"program:{program}"), f"Room.seat(program:{program})")
         seat_data = s_ans.get("data") if isinstance(s_ans.get("data"), dict) else {}
-        o_ans = _require_room_ok(active_room.open_sessions(program=program), f"Room.open_sessions({program})")
+        o_ans = _require_room_ok(active_room.running_sessions(program=program), f"Room.running_sessions({program})")
         open_items = [s for s in (o_ans.get("items") or ()) if isinstance(s, dict)]
 
         by_key: dict[tuple[int, str], dict[str, Any]] = {}
@@ -883,7 +883,7 @@ def _all_room_tenures(program: str, *, room: Any = None) -> list[dict]:
                 f"{label}: {data[field] if data[field] is not None else 'not known'}"
                 for field, label in (
                     ("stopped_at", "stopped at"), ("stop_kind", "stop kind"),
-                    ("close_requested_at", "close requested at"),
+                    ("live_state", "live state"), ("last_activity_at", "last activity at"),
                 )
             )
             _add_row(
@@ -1294,7 +1294,7 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
 
 
 def _fork_sockets_from_room_and_history(*, room: Any = None) -> set[str]:
-    """Recorded manager_fork sockets from Room.open_sessions / Room.sessions_born (+ History labelled historical)."""
+    """Recorded Manager-fork sockets from Room running sessions, birth windows and labelled History."""
     from engine.room import Room
     from oc_running import program_handle
 
@@ -1303,8 +1303,8 @@ def _fork_sockets_from_room_and_history(*, room: Any = None) -> set[str]:
     active_room = Room.open() if owned else room
     try:
         ans = _require_room_ok(
-            active_room.open_sessions(role="manager_fork"),
-            "Room.open_sessions(role='manager_fork')",
+            active_room.running_sessions(role="manager_fork"),
+            "Room.running_sessions(role='manager_fork')",
         )
         for row in ans.get("items") or ():
             if isinstance(row, dict):
@@ -1362,7 +1362,7 @@ def _fork_sockets_from_room_and_history(*, room: Any = None) -> set[str]:
 #   id=oc-view@result_view_targets,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Classify named handles strictly from Room.program(handle) vs recorded manager_fork sockets in Room.open_sessions/Room.sessions_born (+ History), with zero sift disk caches or error swallows.,
+#   comment=Classify named handles from Room program records and Manager-fork sockets in running inventory, birth windows and labelled History, without sift caches or swallowed errors.,
 # ]
 async def result_view_targets(
     handles: list[str],

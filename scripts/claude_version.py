@@ -155,7 +155,7 @@ def running_versions(
     proc_root: Path = Path("/proc"),
     boot_id_path: Path = Path("/proc/sys/kernel/random/boot_id"),
 ) -> dict[str, Any]:
-    """Read running Claude Code versions from Room.open_sessions(engine='claude') + I-9 + /proc/<pid>/exe.
+    """Read running Claude Code versions from Room.running_sessions(engine='claude') + I-9 + /proc/<pid>/exe.
 
     Display only; never reads ~/.local/state/claude/locks or os.kill(pid, 0). Unreadable /proc or
     witness entries are reported visibly as 'not known'.
@@ -170,12 +170,12 @@ def running_versions(
         own_store = Store.open()
         active_room = Room(own_store)
     try:
-        answer = active_room.open_sessions(engine="claude", live=False)
+        answer = active_room.running_sessions(engine="claude", live=False)
     finally:
         if own_store is not None:
             own_store.close()
     if not answer.get("ok"):
-        raise Refused(f"Room.open_sessions failed: {answer.get('error')}")
+        raise Refused(f"Room.running_sessions failed: {answer.get('error')}")
     rows = answer.get("items") or []
 
     by_version: dict[str, list[int]] = {}
@@ -302,7 +302,7 @@ def update_state(paths: Paths, environ=None) -> dict:
 #   id=opc@claude_version.cmd_status,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=claude_version status: launcher target, on-disk versions, running versions from Room.open_sessions + I-9 + /proc/<pid>/exe (display only, reporting not known visibly), known-good record, rollback default (never swallowing Refused), and update state.,
+#   comment=Show the launcher target, disk versions and running Claude versions from Room.running_sessions plus witnessed process executables; retain visible unknowns, the known-good record, rollback choice and update state.,
 # ]
 def cmd_status(
     paths: Paths,

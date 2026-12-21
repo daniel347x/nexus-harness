@@ -1,6 +1,6 @@
 """Lightweight, read-only running-session inventory strictly from Room (Destination 2, U9-P1).
 
-Reads open sessions via `Room.open_sessions()` and bounded parent ownership rows via
+Reads running sessions via `Room.running_sessions()` and bounded parent ownership rows via
 explicit primary-key `Room.session(sid)` lookups. No legacy meta rules,
 no prefix-to-engine routing, no per-call deadlines, and no swallows.
 
@@ -215,7 +215,7 @@ def lean_row(
 #   id=oc-running@render_lean_entry,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Render one group header and its Room session rows from Room.open_sessions facts (exact Room shows, no histories or meta heuristics).,
+#   comment=Render one group and its recorded running-session rows with exact Room shows, without history or metadata heuristics.,
 # ]
 def render_lean_entry(
     label: str,
@@ -299,7 +299,7 @@ def render_running(
 #   id=oc-running@collect_running,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Read open sessions strictly from Room.open_sessions() plus explicit PK Room.session(sid) lookups for bounded parent ids.,
+#   comment=Read Room.running_sessions and bounded primary-key parent lookups; keep process and turn observations distinct from roster state.,
 # ]
 async def collect_running(
     no_workflowy: bool = False,
@@ -314,9 +314,9 @@ async def collect_running(
     owned = room is None
     active_room = Room.open() if owned else room
     try:
-        ans = active_room.open_sessions()
+        ans = active_room.running_sessions()
         if not isinstance(ans, dict) or ans.get("ok") is False or ans.get("error"):
-            err = (ans or {}).get("error") if isinstance(ans, dict) else "malformed Room.open_sessions answer"
+            err = (ans or {}).get("error") if isinstance(ans, dict) else "malformed Room.running_sessions answer"
             return {"error": f"running sessions not known: {brief(err, 180)}"}
         open_rows = [row for row in (ans.get("items") or ()) if isinstance(row, Mapping) and row.get("id")]
         active_rows = [row for row in open_rows if _is_active_shows(row.get("shows"))]
@@ -400,7 +400,7 @@ def running_pool_labels(
 #   id=oc-running@run_running,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Print running and prompt-open/waiting sessions from Room.open_sessions() per Design §2.3, with pool labels from Room.session.login and static subscriptions; fails visibly on Room or pool errors.,
+#   comment=Print running and prompt-open or waiting sessions from Room.running_sessions, with recorded login and declared pool labels; report Room and pool errors visibly.,
 # ]
 async def run_running(no_workflowy: bool = False, verify_programs: bool = False, *, room: Any = None) -> int:
     data = await collect_running(no_workflowy=no_workflowy, verify_programs=verify_programs, room=room)
@@ -438,7 +438,7 @@ async def running_envelope(no_workflowy: bool = False, verify_programs: bool = F
 #   id=oc-running@run_running_json,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Emit view --running --json from Room.open_sessions() with Room shows, engine, role, login, model, and pool grouping.,
+#   comment=Emit the running JSON view from Room.running_sessions with exact shows, engine, role, login, model and pool grouping.,
 # ]
 async def run_running_json(no_workflowy: bool = False, verify_programs: bool = False, *, room: Any = None) -> int:
     envelope = await running_envelope(no_workflowy=no_workflowy, verify_programs=verify_programs, room=room)

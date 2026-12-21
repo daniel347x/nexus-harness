@@ -27,6 +27,8 @@ def run(coro):
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    from engine.purge import ensure as ensure_purge
+    ensure_purge(store)
     reports_schema.ensure(store)
     dev_roots_schema.ensure(store)
     snapshots_schema.ensure(store)
@@ -108,6 +110,10 @@ def _seed_session(
                 close_requested_at,
                 "program" if program else None,
             ),
+        )
+        tx.execute(
+            "UPDATE sessions SET live_state=?, last_activity_at=100.0, close_requested_at=NULL WHERE id=?",
+            ("stopped" if close_requested_at is not None else "running", sid),
         )
 
 
@@ -624,7 +630,7 @@ def test_program_listing_groups_by_pk_room_session_and_open_sessions_no_sessions
         assert [s["id"] for s in rest] == ["ses_unattrib"]
         assert "session" in spy.called
         assert "session_chain" in spy.called
-        assert "open_sessions" in spy.called
+        assert "running_sessions" in spy.called
         assert "sessions" not in spy.called
         assert "sessions_born" not in spy.called
 
@@ -640,6 +646,8 @@ def test_load_programs_from_room_refuses_reports_unknown_coverage(tmp_path: Path
     store = Store.open(tmp_path / "no-reports.sqlite3", create=True)
     try:
         state_schema.ensure(store)
+        from engine.purge import ensure as ensure_purge
+        ensure_purge(store)
         _seed_program(store, "[ap:OPEN01]", title="Open Demo", lifecycle="open")
         _seed_session(
             store,

@@ -8,7 +8,7 @@
 Runs strictly in order:
   1. Open/halted programs' registered outer frozen roots: a missing socket holds every outer frozen root
      except the current holder of program:{P}; a recorded socket holds only on ancestry overlap either way.
-     Room.open_sessions(program=P) includes idle parks and OpenCode process='not known'; everyday parks do not hold.
+     Room.running_sessions(program=P) supplies the recorded running population, including unknown process reports.
   2. Due sealed programs (Room lifecycle=='sealed', no active Room.marks(kind='keep'), past sealed_at retention).
   3. oc_dev_artifacts.clean for each archived sealed program (first-class dev_roots cleanup under Design F2 §3.9.10).
   4. One Mail.send receipt to role:inbox reporting exact facts and judging nothing.
@@ -191,12 +191,12 @@ def _room_program_keeps(room: Any) -> set[str]:
 
 
 def _room_open_sessions(room: Any, program_handle: str) -> list[dict[str, Any]]:
-    page = room.open_sessions(program=program_handle, live=False)
+    page = room.running_sessions(program=program_handle, live=False)
     if not isinstance(page, dict) or page.get("ok") is not True or page.get("error"):
         err = page.get("error") if isinstance(page, dict) and isinstance(page.get("error"), dict) else {}
         raise DailyArchiveRefused(
             "open_sessions_unreadable",
-            f"Room.open_sessions({program_handle}) failed: {err.get('message') or page}",
+            f"Room.running_sessions({program_handle}) failed: {err.get('message') or page}",
         )
     return list(page.get("items") or ())
 

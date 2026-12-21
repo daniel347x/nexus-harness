@@ -67,15 +67,15 @@ class Room:
             return answer(items=self.names[:1], has_more=True, next_cursor='second page')
         return answer(items=self.names[1:] if cursor is not None else self.names)
 
-    def open_sessions(self, *, engine=None, live=True, **kwargs):
-        self.calls.append(('open_sessions', engine, live))
+    def running_sessions(self, *, engine=None, live=True, **kwargs):
+        self.calls.append(('running_sessions', engine, live))
         items = list(self.open_neon) if engine == 'antigravity' else []
         if self.on_open_sessions is not None:
             self.on_open_sessions()
         return answer(items=items)
 
-    def parked_sessions(self, *, reason=None, engine=None, limit=200, cursor=None, live=True):
-        self.calls.append(('parked_sessions', engine, live))
+    def stopped_sessions(self, *, engine=None, limit=200, cursor=None, live=True):
+        self.calls.append(('stopped_sessions', engine, live))
         return answer(items=list(self.parked_neon) if engine == 'antigravity' else [])
 
     def purges_active(self, *, limit=200, cursor=None):
@@ -450,6 +450,10 @@ def _seed_store_session(
                 engine_session_id, program_kind, transcript_path, socket,
             ),
         )
+        tx.execute(
+            "UPDATE sessions SET live_state=?, last_activity_at=100.0, close_requested_at=NULL WHERE id=?",
+            ('stopped' if close_requested_at is not None else 'running', sid),
+        )
 
 
 def test_complete_neon_inventory_uses_open_sessions_then_paginated_purges_active_closing_race(world, tmp_path):
@@ -509,12 +513,12 @@ def test_complete_neon_inventory_uses_open_sessions_then_paginated_purges_active
     # Verify exact call ordering: logical-open open_sessions(engine='antigravity', live=False), then the parked
     # read, BEFORE purges_active (the set union of spec [ap:8A9S5O] rev 14).
     call_kinds = [call[0] for call in world.room.calls]
-    open_idx = call_kinds.index('open_sessions')
-    parked_idx = call_kinds.index('parked_sessions')
+    open_idx = call_kinds.index('running_sessions')
+    parked_idx = call_kinds.index('stopped_sessions')
     purge_idx = call_kinds.index('purges_active')
     assert open_idx < parked_idx < purge_idx
-    assert ('open_sessions', 'antigravity', False) in world.room.calls
-    assert ('parked_sessions', 'antigravity', False) in world.room.calls
+    assert ('running_sessions', 'antigravity', False) in world.room.calls
+    assert ('stopped_sessions', 'antigravity', False) in world.room.calls
     # Foreign and Claude purge rows skipped; racing_sid already seen in open_sessions so not re-fetched.
     session_lookups = [call[1] for call in world.room.calls if call[0] == 'session']
     assert closed_sid in session_lookups
@@ -677,7 +681,7 @@ def test_compact_month_refuses_open_or_non_purged_owners_and_admits_once_all_pur
 
         # 3. Close sid_a and mark sid_a purged, while sibling owner sid_b is still pending -> still refused!
         with store.write(('purge', 'state')) as tx:
-            tx.execute('UPDATE sessions SET close_requested_at=300.0 WHERE id=?', (sid_a,))
+            tx.execute("UPDATE sessions SET live_state='stopped' WHERE id=?", (sid_a,))
             tx.execute(
                 "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, members_json) "
                 "VALUES (?, 'antigravity', ?, 'purged', 1, '[]')",
@@ -1320,14 +1324,13 @@ def test_capture_neon_refuses_canonical_purged_and_older_capture_without_checksu
         key_d = 'antigravity:' + sid_d
         _seed_store_session(bad_store, sid_d, engine='antigravity', engine_session_id=ENGINE_NATIVE, close_requested_at=200.0)
         bad_room = RealRoom.over(bad_store)
-        with pytest.raises(h.NeonCaptureError) as err_d:
+        with pytest.raises(RuntimeError, match="unknown_coverage") as err_d:
             h.capture_neon(
                 sid_d, source_path=tpath_2, engine_session_id=ENGINE_NATIVE,
                 con=world.con, settings=world.settings, room=bad_room, store=bad_store,
                 caller='job:oc-history-capture', under_purge_lock=True,
             )
-        assert err_d.value.code == 'archive_write_failed'
-        assert 'unknown_coverage' in err_d.value.message
+        assert 'purges' in str(err_d.value)
         assert row(world, key_d) is None
     finally:
         bad_store.close()
@@ -1599,6 +1602,10 @@ def test_capture_neon_incomplete_parallel_batch_eof_defers_live_but_holds_final_
                 'run_dir, run_scope, drained_generation, boot_id, pid, pid_start, close_on_done) '
                 "VALUES (?, 'antigravity', 'worker', 1, 0, 0, 100.0, 200.0, ?, 'freestanding', ?, ?, ?, 1, ?, 999999, 12345, 0)",
                 (sid, ENGINE_NATIVE, str(tpath), str(run_dir), scope, boot_id),
+            )
+            tx.execute(
+                "UPDATE sessions SET live_state='stopped', last_activity_at=200.0, close_requested_at=NULL WHERE id=?",
+                (sid,),
             )
             tx.execute(
                 "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "

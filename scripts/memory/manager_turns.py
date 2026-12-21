@@ -121,7 +121,7 @@ def _conversation_from_room(row: dict[str, Any]) -> Conversation:
     name = str(row.get("label") or row.get("chosen_name") or row.get("title") or sid)
     last_at = max(
         _epoch_ms(row.get("stopped_at")),
-        _epoch_ms(row.get("close_requested_at")),
+        _epoch_ms(row.get("last_activity_at")),
         _epoch_ms(row.get("started_at")),
     )
     purged = bool(row.get("purged")) or row.get("purge_state") == "purged"
@@ -151,8 +151,8 @@ def _discover_room_managers(
     by_id: dict[str, dict[str, Any]] = {}
     for engine in ("claude", "antigravity"):
         ans = _check_room(
-            room.open_sessions(engine=engine, role="manager", live=False),
-            f"open_sessions_{engine}",
+            room.running_sessions(engine=engine, role="manager", live=False),
+            f"running_sessions_{engine}",
         )
         for item in ans.get("items") or ():
             if isinstance(item, dict) and item.get("id"):
@@ -200,7 +200,7 @@ def _discover_room_managers(
 #   id=opc-memory@manager_conversations,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Lists Manager conversations strictly from Room (open_sessions + sessions_overlapping/sessions_born) and pre-C7 archival History, choosing copy in {live, historical} up front from recorded transcript_path/purge facts with zero folder scans, prefix guesses, or live-to-History swallows.,
+#   comment=List Manager conversations from Room running sessions and activity-window reads plus pre-cutover History; choose live or historical copies from recorded transcript and purge facts, without folder scans or fallback reads.,
 # ]
 def conversations(
     *,

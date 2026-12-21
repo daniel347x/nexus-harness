@@ -152,6 +152,11 @@ def _seed_session(
                 label,
             ),
         )
+        tx.execute(
+            "UPDATE sessions SET live_state=?, last_activity_at=?, "
+            "close_requested_at=NULL, close_requested_by=NULL WHERE id=?",
+            ("stopped" if close_requested_at is not None else "running", _NOW, sid),
+        )
 
 
 def _seed_program(store: Store, prog_id: str, *, lifecycle: str = "open") -> None:
@@ -341,7 +346,7 @@ def test_each_line_one_owner_read_not_known_on_failure(
     failing_room = Room(store)
     monkeypatch.setattr(failing_room, "program_waits", lambda **_kw: {"ok": False, "error": {"code": "db_locked", "message": "waits busy"}})
     monkeypatch.setattr(failing_room, "sessions_by_parent", lambda *_a, **_kw: {"ok": False, "error": {"code": "sub_err", "message": "sub failed"}})
-    monkeypatch.setattr(failing_room, "open_sessions", lambda **_kw: {"ok": False, "error": {"code": "open_err", "message": "open failed"}})
+    monkeypatch.setattr(failing_room, "running_sessions", lambda **_kw: {"ok": False, "error": {"code": "open_err", "message": "open failed"}})
     monkeypatch.setattr(failing_room, "login_selection", lambda **_kw: {"ok": False, "error": {"code": "login_err", "message": "login table missing"}})
 
     def _boom_wfsize() -> dict[str, Any]:
@@ -643,24 +648,24 @@ def test_sub_sessions_from_forks_read(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert subs["items"][0]["socket"] == "[ap:SUBA11]"
     assert subs["items"][0]["process"] == "alive"
     assert subs["items"][0]["deadline"]["passed"] is False
-    assert subs["items"][0]["close_requested_at"] is None
+    assert subs["items"][0]["live_state"] == "running"
     assert subs["items"][1]["label"] is None
     assert subs["items"][1]["socket"] is None
     assert subs["items"][1]["process"] == "gone"
     assert subs["items"][1]["deadline"]["passed"] is True
-    assert subs["items"][1]["close_requested_at"] is None
+    assert subs["items"][1]["live_state"] == "running"
     assert subs["items"][2]["label"] == "417-c"
     assert subs["items"][2]["socket"] == "[ap:SUBC33]"
-    assert subs["items"][2]["close_requested_at"] == _NOW - 600
+    assert subs["items"][2]["live_state"] == "stopped"
 
     assert [r["id"] for r in subs["forks"]] == ["cc-fork-a", "cc-fork-closed"]
     assert subs["forks"][0]["role"] == "manager_fork"
     assert subs["forks"][0]["socket"] == "[ap:FKA111]"
     assert subs["forks"][0]["process"] == "alive"
     assert subs["forks"][0]["deadline"]["passed"] is False
-    assert subs["forks"][0]["close_requested_at"] is None
+    assert subs["forks"][0]["live_state"] == "running"
     assert subs["forks"][1]["socket"] == "[ap:FKC333]"
-    assert subs["forks"][1]["close_requested_at"] == _NOW - 500
+    assert subs["forks"][1]["live_state"] == "stopped"
 
     # Use real oc_steer.manager_admission so open/closed manager_sub and manager_fork flow into You may steer.
     monkeypatch.setattr(room, "sessions_by_parent", real_by_parent)
@@ -688,21 +693,19 @@ def test_sub_sessions_from_forks_read(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert steer_by_target["cc-primary"]["status"] == "allowed"
     assert steer_by_target["cc-sub-a"]["status"] == "allowed"
     assert steer_by_target["cc-sub-b"]["status"] == "allowed"
-    assert steer_by_target["cc-sub-closed"]["status"] == "refused"
-    assert steer_by_target["cc-sub-closed"]["code"] == "target_closed"
+    assert steer_by_target["cc-sub-closed"]["status"] == "allowed"
     assert steer_by_target["cc-fork-a"]["status"] == "allowed"
-    assert steer_by_target["cc-fork-closed"]["status"] == "refused"
-    assert steer_by_target["cc-fork-closed"]["code"] == "target_closed"
+    assert steer_by_target["cc-fork-closed"]["status"] == "allowed"
 
     rendered = oc_managers.render(view)
     assert "  cc-sub-a · label=417-a · socket=[ap:SUBA11] · process=alive · deadline=live" in rendered
     assert "  cc-sub-b · label=not known · socket=not known · process=gone · deadline=passed" in rendered
-    assert "  cc-sub-closed · label=417-c · socket=[ap:SUBC33] · process=not known · deadline=not recorded · closed at " in rendered
+    assert "  cc-sub-closed · label=417-c · socket=[ap:SUBC33] · process=not known · deadline=not recorded · stopped" in rendered
     assert "  Quick forks:" in rendered
     assert "    cc-fork-a · label=not known · socket=[ap:FKA111] · process=alive · deadline=live" in rendered
-    assert "    cc-fork-closed · label=not known · socket=[ap:FKC333] · process=not known · deadline=not recorded · closed at " in rendered
-    assert "cc-sub-closed: refused (target_closed" in rendered
-    assert "cc-fork-closed: refused (target_closed" in rendered
+    assert "    cc-fork-closed · label=not known · socket=[ap:FKC333] · process=not known · deadline=not recorded · stopped" in rendered
+    assert "cc-sub-closed: allowed" in rendered
+    assert "cc-fork-closed: allowed" in rendered
     assert "cc-worker" not in rendered.split("Open (")[0]
     assert "closed sub-sessions: not known (pending C0" not in rendered
 
@@ -738,11 +741,11 @@ def test_sub_sessions_from_forks_read(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert len(paged_subs["items"]) == 205
     assert paged_subs["items"][0]["id"] == "cc-sub-0000"
     assert paged_subs["items"][-1]["id"] == "cc-sub-0204"
-    assert sum(1 for r in paged_subs["items"] if r["close_requested_at"] is not None) == 102
+    assert sum(1 for r in paged_subs["items"] if r["live_state"] == "stopped") == 102
     assert len(paged_subs["forks"]) == 205
     assert paged_subs["forks"][0]["id"] == "cc-fork-0000"
     assert paged_subs["forks"][-1]["id"] == "cc-fork-0204"
-    assert sum(1 for r in paged_subs["forks"] if r["close_requested_at"] is not None) == 102
+    assert sum(1 for r in paged_subs["forks"] if r["live_state"] == "stopped") == 102
 
     # Loud failure if Room.sessions_by_parent signals has_more without next_cursor or stalls on a repeated cursor.
     monkeypatch.setattr(

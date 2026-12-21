@@ -698,11 +698,11 @@ def hydrate_rulings(reader: Any, rows: Sequence[Any]) -> list[dict[str, Any]]:
 #   id=engine-desk@desk_close_write_modules,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Derives the canonical Desk close transaction tuple at each call by adding desk to core state.close_write_modules() (bound X6/X19 fillers); no private filler list or fallback.,
+#   comment=Derive the Desk run-stop transaction by adding desk to Core park_write_modules, the bound X22 act-stop selector; no private filler list or unused purge authority.,
 # ]
 def desk_close_write_modules() -> tuple[str, ...]:
     """Return the sorted Store.write tuple combining desk with the core's bound close-filler modules."""
-    modules = state.close_write_modules()
+    modules = state.park_write_modules()
     core_modules = (modules,) if isinstance(modules, str) else modules
     return tuple(sorted({"desk", *core_modules}))
 
@@ -1178,7 +1178,7 @@ class Desk:
     #   id=engine-desk@Desk.commit_ruling,
     #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=Commits one Desk v4 ruling and its declared delivery atomically in one ('desk','state') transaction: attests caller==desk_session, performs exact-match idempotent retry first, resolves active answers solely via Room.active_answer_for(tx=tx), refuses deliver='answer' with ask_sender_closed on closed ask senders before allocating a ruling, admits closed-sender deliver='recorded' with NULL answer/found IDs when no active answer exists, attaches read-only Room.recipient_disposition(live=False, tx=tx) on deliver='to-program', executes X18/CQ-2/desk_relays custody transfer, writes ruling + child rows + desk_seq_log witness, and marks desk_run_items.exit='ruled'.,
+    #   comment=Commits ruling and declared delivery atomically with exact retry and Room-owned answer chains. Running and stopped askers accept answers; only purged askers refuse ask_sender_deleted or admit recorded delivery without a fake answer. Preserve X18 custody, CQ-2 revisions, recipient disposition, ruling children and the sequence witness.,
     # ]
     def commit_ruling(
         self,
@@ -1324,8 +1324,8 @@ class Desk:
                     retry_root = _room_ok(room.message(root_id, tx=tx))["data"]
                     if retry_root["kind"] == "ask":
                         retry_sender = _sender_session_in_tx(room, retry_root.get("sender"), tx=tx)
-                        if retry_sender is not None and retry_sender.get("close_requested_at") is not None:
-                            hydrated["sender_closed"] = True
+                        if retry_sender is not None and retry_sender.get("purge_state") == "purged":
+                            hydrated["sender_deleted"] = True
                 elif existing["deliver"] == "to-program" and existing["program_ap"] and ex_msg is not None:
                     hydrated["recipient_disposition"] = _room_ok(
                         room.recipient_disposition(
@@ -1370,7 +1370,7 @@ class Desk:
 
             # Validate deliver preconditions BEFORE allocating ruling_id / ruling_seq.
             is_cq2_answer_revision = False
-            recorded_sender_closed = False
+            recorded_sender_deleted = False
             if deliver == "answer":
                 if root["kind"] != "ask":
                     raise StateRefused(
@@ -1378,17 +1378,17 @@ class Desk:
                         f"deliver='answer' requires an ask root; M-{root_id} has kind {root['kind']!r}",
                     )
                 sender_data = _sender_session_in_tx(room, root.get("sender"), tx=tx)
-                if sender_data is not None and sender_data.get("close_requested_at") is not None:
+                if sender_data is not None and sender_data.get("purge_state") == "purged":
                     raise StateRefused(
-                        "ask_sender_closed",
-                        f"ask M-{root_id} sender {root['sender']} already has close requested; "
-                        "cannot deliver kind='answer' without bouncing session_closed. "
+                        "ask_sender_deleted",
+                        f"ask M-{root_id} sender {root['sender']} is purged; "
+                        "cannot deliver kind='answer' to a deleted session. "
                         "Use --deliver to-program or --deliver to-manager if a live seat still needs the ruling, "
                         "or --deliver recorded if resolved/moot.",
                         details={
                             "root_message_id": root_id,
                             "sender": root["sender"],
-                            "sender_close_requested_at": sender_data["close_requested_at"],
+                            "sender_purge_state": sender_data["purge_state"],
                             "sender_program": sender_data.get("program"),
                             "sender_seat": sender_data.get("seat"),
                         },
@@ -1434,16 +1434,16 @@ class Desk:
                             )
                     else:
                         sender_data = _sender_session_in_tx(room, root.get("sender"), tx=tx)
-                        sender_closed = (
-                            sender_data is not None and sender_data.get("close_requested_at") is not None
+                        sender_deleted = (
+                            sender_data is not None and sender_data.get("purge_state") == "purged"
                         )
-                        if sender_closed and found_ans_id is None:
-                            recorded_sender_closed = True
-                        elif sender_closed:
+                        if sender_deleted and found_ans_id is None:
+                            recorded_sender_deleted = True
+                        elif sender_deleted:
                             raise StateRefused(
                                 "answer_not_found",
                                 f"deliver='recorded' on ask M-{root_id} found no active answer in Room; "
-                                "omit --answer-found to record a closed-sender ask without an answer",
+                                "omit --answer-found to record a deleted-sender ask without an answer",
                             )
                         else:
                             raise StateRefused(
@@ -1660,8 +1660,8 @@ class Desk:
             _advance_ruling_tx(tx, rid, at_ms)
             inserted = tx.execute(BY_ID_SQL, (rid,)).fetchall()
             hydrated = self._hydrate(tx, inserted)[0]
-            if recorded_sender_closed:
-                hydrated["sender_closed"] = True
+            if recorded_sender_deleted:
+                hydrated["sender_deleted"] = True
             if to_program_disposition is not None:
                 hydrated["recipient_disposition"] = to_program_disposition
             return hydrated, sent_msg, True
@@ -1839,7 +1839,7 @@ class Desk:
     #   id=engine-desk@Desk.close_run,
     #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=Closes an open Desk run as superseded in one desk_close_write_modules() transaction derived from the core's bound X6/X19 fillers: admits role:desk or role:primary, splits exit IS NOT NULL->done and exit IS NULL->released, sends surviving desk-cards:<run_id> notice (T37-4), closes W via core sessions.request_close (I-8), and sends desk-run-timeout:<run_id> when reason=='timed_out'.,
+    #   comment=Supersede an open Desk run in one Core-derived X22 transaction: preserve ruled items and surviving cards, release unexited items, mark the run session stopped by our act, and retain the keyed timeout notice. Desk or primary authority is attested before the domain writes.,
     # ]
     def close_run(
         self,
@@ -1926,11 +1926,12 @@ class Desk:
                     (int(card_msg["id"]), run_id),
                 )
 
-            # Request W's close via core I-8 (idempotent if packet-sw1-b already closed W).
+            # Stop the run's session through the Core act writer in this transaction.
             if run_row["desk_session"]:
-                state_sessions.request_close(
+                state_sessions.mark_stopped(
                     tx,
                     session=run_row["desk_session"],
+                    cause="act",
                     by=caller_id,
                     expect_seat=None,
                     env=env,

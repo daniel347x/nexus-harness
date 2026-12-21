@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-seat-lifecycle`.
 **Related diagrams:** [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`), [host core](opc-host-core.md) (`opc-host-core`), [OpenCode sessions](opc-opencode-sessions.md) (`opc-opencode-sessions`), [seat allocator](opc-allocator.md) (`opc-allocator`), [fork lane](opc-fork-lane.md) (`opc-fork-lane`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_seat.py`, `scripts/oc_backend.py`, `scripts/session_kinds.py`, `scripts/engine/state/sessions.py`, `scripts/engine/seats/forks.py`, `scripts/oc_standing.py`, `scripts/oc_seat_posture.py`, `scripts/oc_claude_restart.py`, `scripts/oc_relay.py`, `scripts/oc_step.py`, `scripts/lifecycle_probes/{claude,neon,opencode}_probe.py`; includes Wave 29 K2e `4d8e250dc` one-shot sealed Claude writer passthrough and Wave 30 H6 `af075771f`). Seams `pending final changed-dependency check`: `retained seams [ap:OG7C7M]` and `B1 C3`.
+**Status:** Joined lifecycle After contract, [ap:40QKKD] rev 3, state version 16 and floors 16/16. Admission, typed receipts, prompt snapshots and engine containment stay at their existing owners. Source is not activation evidence.
 
 Every seat start across **Claude Code**, **OpenCode**, and **Antigravity (Neon)** passes through one backend resolver (`oc_backend.backend_for`), Core `X11` admission (`engine/state/sessions.py`), and `engine.sqlite3` single-store writes. Retired seat-wait polling loops, legacy seatbase JSON files, and duplicate engine-stop paths are gone: M1 confirmation uses `Room.open_state_watch()` (zero timer/poll), completion wakes use `oc.sh ring`, and engine stops delegate to `oc_seat._stop_session_engine`.
 
@@ -18,8 +18,8 @@ flowchart TB
 
     subgraph ADMIT["Single Admission & Engine Routing"]
         BK["oc_backend.py::backend_for() (called once per fresh start)<br/>session_kinds.py (declarative kind catalog)<br/>oc_seat_posture.py::choose_seat() (pooled DeepSeek / allocator)"]
-        ST["engine/state/sessions.py (Store.write + CoreExtensions)<br/>x11_admit_request · x11_prove_claim · x11_prove_protected_seating<br/>pre_effect_start -> start() / seat() / next_generation()<br/>close_failed_start · stop() (I-7) · request_close() (I-8)<br/>park() (sole park writer) / unpark() (sole clear) · row_is_closed()"]
-        FILL["In-tx Fillers: F1 login (X1/X3/X4/X13/X15) · F3 alloc (X1/X7)<br/>F5 supervision (X1/X2/X3/X5/X6/X13/X19/X20/X22) · F8 operations (X1/X5/X7/X21)<br/>F1/F3 caps gate start OR resume-from-parked; F3 keeps its pre_effect admission"]
+        ST["Core state acts and admission<br/>start / seat / next_generation / mark_running / mark_stopped<br/>one stop door: oc_seat.stop_session; stop cards keep coverage and stance"]
+        FILL["F1 and F3 count running and gate admitting resumes<br/>F5 X22 retires base-gone on act stop; F5 X7 retires both pointers at seal<br/>F8 operations and all other admission checks remain"]
     end
 
     subgraph ENGINES["Three Engines & First-Input Confirmation"]
@@ -42,19 +42,19 @@ flowchart TB
     PRB -. "read-only OS/engine inspection" .-> CL & OC & AG
 ```
 
-Restart prep and the resume authority ordering (close spec `[ap:8A9S5O]` rev 14): `--close-covered` reads only the active contract, so it never upgrades an idle-parked kept-open seat to everyday, and resume runs the existing three-caller authority before any engine branch.
+Stopping and resuming use recorded live state and the independent purge fact.
 
 ```mermaid
 flowchart LR
-    COVERED["close_covered"] --> ACTIVE["Room.active_sessions(engine, live=False)"] --> OWES["session_owes_work"]
-    OWES -->|"false"| PARK["oc_seat.park_session(reason='everyday')"]
-    RESUME["oc_seat.resume_session"] --> AUTH["existing 3-caller authority<br/>role:primary / program:P · App Dan resume<br/>login-watch Claude non-Manager only"]
-    AUTH -->|"OpenCode parked"| GUARD["parked stop guard"] --> UNPARK["sessions.unpark"]
-    AUTH -->|"OpenCode unparked"| REFUSE["not_offered"]
-    UNPARK -->|"Store.write(resume_write_modules())<br/>target still parked; start_key=None; no X12/birth write"| X1["bound X1 gate, mode=resume"]
-    X1 --> F1["F1 seat/fork caps"] & F3["F3 pool cap"]
-    COUNT["Room.open_counted + oc_seat fork prechecks"] --> ACTIVE
-    CURATE["Room.open_forks_for_curation"] --> LOGICAL["Room.open_sessions"]
+    COVERED["restart preparation"] --> RUNNING["Room.running_sessions"] --> OWES["session_owes_work"]
+    OWES -->|"false"| STOP["stop_session: mark_stopped cause act, then always stop engine"]
+    RESUME["explicit resume or due mail"] --> AUTH["existing caller authority"] --> DELETED{"purged?"}
+    DELETED -->|"yes"| REFUSE["session_deleted"]
+    DELETED -->|"no; Claude or Neon"| GUARD["drain proof and old live-process stop guard"] --> NEXT["next_generation: running, clear cause, touch activity"]
+    DELETED -->|"no; OpenCode"| MARK["mark_running admitting arm"] --> PROMPT["oc_prompt"]
+    NEXT & MARK --> X1["X1 resume gate: F1 and F3 running caps"]
+    STAND["standing stop records stand_down at the current seat_number"] --> STOP
+    STAND --> HOLD["seat mail held; direct mail still wakes"]
 ```
 
 ## 2. Kept `oc_seat.py` & `oc_standing.py` invariants (`2a578068a`)
@@ -66,4 +66,4 @@ flowchart LR
 | Rowed one-shot sealed writer (`K2e`) | `oc_seat.py` (`4d8e250dc`) + `host.py`/`launch.py` (`af075771f`) | Passthrough for rowed one-shot sealed Claude writer seats with `output_tokens` and private-store boundaries. |
 | Single engine stop path (`I-8`) | `oc_seat.py::_stop_session_engine` | Delegated by `oc_seat.cmd_close`, `oc_seal.finish`, `oc_engine` (Wave 30 WO 8), and `oc_standing.stop`; zero duplicate engine-stop implementations. |
 | Standing seats (`O1`/`O5`) | `oc_standing.py` | Strictly 6 verbs: `holder`, `hand-over`, `recover` (`job:oc-standing-recover`), `stop` (`standing_stand_downs` N-1), `wait-on` (`program_waits` N-2, `role:primary` writes), `check-in` (`job:oc-check-in`). |
-| Open-session discovery (`B1–B3, B9`) | `oc_seat.py::cmd_{list,socket,forks,resolve}` | Reads `Room.open_sessions` and unique PK prefix lookup directly; no `seatbases` file or host scan. |
+| Session discovery (`B1–B3, B9`) | `oc_seat.py::cmd_{list,socket,forks,resolve}` | Reads `Room.running_sessions`, stopped pages and exact prefix lookup; stopped sessions are resumable, with no private roster or host scan. |

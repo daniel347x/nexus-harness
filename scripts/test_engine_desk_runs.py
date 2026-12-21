@@ -386,7 +386,7 @@ def test_crash_before_start_tx_leaves_items_unclaimed(tmp_path, monkeypatch):
         assert room.message_by_key("desk-run:DK-20261215-000020")["code"] == "not_found"
         # W closed via I-8, and a subsequent real start_run claims the item cleanly.
         w = room.session("ses_desk_crash_1", live=False)["data"]
-        assert w["close_requested_at"] == 310.0
+        assert w["live_state"] == "stopped"
         res = desk.start_run(
             "ses_desk",
             [mid],
@@ -684,20 +684,20 @@ def test_run_close_superseded_frees_accepted_items(tmp_path, monkeypatch):
 
 
 def test_desk_close_write_modules_uses_core_selector_at_each_call(monkeypatch):
-    monkeypatch.setattr(state, "close_write_modules", lambda: "state")
+    monkeypatch.setattr(state, "park_write_modules", lambda: "state")
     assert desk_close_write_modules() == ("desk", "state")
-    monkeypatch.setattr(state, "close_write_modules", lambda: ("purge", "state", "supervision"))
-    assert desk_close_write_modules() == ("desk", "purge", "state", "supervision")
+    monkeypatch.setattr(state, "park_write_modules", lambda: ("state", "supervision"))
+    assert desk_close_write_modules() == ("desk", "state", "supervision")
 
 
 @pytest.mark.parametrize("refuse_after_close", [False, True], ids=["commits", "rolls_back"])
-def test_close_run_with_bound_x6_fillers_is_one_transaction(tmp_path, monkeypatch, refuse_after_close):
+def test_close_run_with_bound_x22_filler_is_one_transaction(tmp_path, monkeypatch, refuse_after_close):
     store, room, desk, _cfg = _open_world(tmp_path)
     try:
         exts = identity.load_extension_fillers()
-        assert exts.get_hook("F2", "X6") is not None
-        assert exts.get_hook("F5", "X6") is not None
-        assert desk_close_write_modules() == ("desk", "purge", "state", "supervision")
+        assert exts.get_hook("F2", "X6") is None
+        assert exts.get_hook("F5", "X22") is not None
+        assert desk_close_write_modules() == ("desk", "state", "supervision")
         _patch_opencode_sessions(monkeypatch, "ses_close_fillers")
         m_card = _insert_passed_message(
             store, key="notice:close-fillers:card", kind="notice", sender="ses_asker",
@@ -725,13 +725,13 @@ def test_close_run_with_bound_x6_fillers_is_one_transaction(tmp_path, monkeypatc
 
         def refuse_timeout_notice(tx, **kwargs):
             if kwargs.get("key") == f"desk-run-timeout:{run_id}":
-                # Both real X6 hooks and the surviving card notice have already run in this same transaction.
-                assert tx.modules == frozenset({"desk", "purge", "state", "supervision"})
-                assert tx.execute("SELECT close_requested_at FROM sessions WHERE id = ?", (sid,)).fetchone()[0] == 310.0
-                assert tx.execute("SELECT state FROM purges WHERE target = ?", (sid,)).fetchone()[0] == "pending"
-                assert tx.execute("SELECT returned_why FROM messages WHERE id = ?", (deadline_id,)).fetchone()[0] == "session_closed"
+                # The real X22 act and surviving card notice share this transaction.
+                assert tx.modules == frozenset({"desk", "state", "supervision"})
+                assert tx.execute("SELECT live_state FROM sessions WHERE id = ?", (sid,)).fetchone()[0] == "stopped"
+                assert tx.execute("SELECT state FROM purges WHERE target = ?", (sid,)).fetchone() is None
+                assert tx.execute("SELECT state FROM messages WHERE id = ?", (deadline_id,)).fetchone()[0] == "waiting"
                 assert tx.execute("SELECT 1 FROM messages WHERE key = ?", (f"desk-cards:{run_id}",)).fetchone()
-                raise StateRefused("test_close_refused", "Refuse after both bound X6 fillers.")
+                raise StateRefused("test_close_refused", "Refuse after the bound X22 act.")
             return send_message(tx, **kwargs)
 
         if refuse_after_close:
@@ -756,10 +756,10 @@ def test_close_run_with_bound_x6_fillers_is_one_transaction(tmp_path, monkeypatc
             assert closed["done_count"] == 1 and closed["released_roots"] == [m_open]
             assert closed["card_notice"] is not None and closed["timeout_notice"] is not None
             session = room.session(sid, live=False)["data"]
-            assert session["close_requested_at"] == 310.0 and session["close_requested_by"] == "ses_desk"
-            assert store.read("SELECT state FROM purges WHERE target = ?", (sid,))[0][0] == "pending"
+            assert session["live_state"] == "stopped"
+            assert store.read("SELECT state FROM purges WHERE target = ?", (sid,)) == []
             deadline = room.message(deadline_id)["data"]
-            assert deadline["state"] == "returned" and deadline["returned_why"] == "session_closed"
+            assert deadline["state"] == "waiting"
     finally:
         store.close()
 
@@ -1168,12 +1168,11 @@ def test_run_close_requests_run_session_close(tmp_path, monkeypatch):
             now=300.0,
         )
         w_sid = res["desk_session"]
-        assert room.session(w_sid, live=False)["data"]["close_requested_at"] is None
+        assert room.session(w_sid, live=False)["data"]["live_state"] == "running"
 
         desk.close_run("DK-20261215-000140", reason="superseded", caller="ses_desk", env=_env("ses_desk"), now=330.0)
         w_after = room.session(w_sid, live=False)["data"]
-        assert w_after["close_requested_at"] == 330.0
-        assert w_after["close_requested_by"] == "ses_desk"
+        assert w_after["live_state"] == "stopped"
     finally:
         store.close()
 
@@ -2153,8 +2152,8 @@ def test_is_ring_root_rejects_direct_and_carried_rings_uniformly(tmp_path, monke
         # X8 directly inside Tx2 also rejects carried ring.
         with store.write(("desk", "state")) as tx:
             tx.execute(
-                """INSERT INTO sessions (id, engine, role, parent, program_kind, close_on_done, holds_seat, covered_seq, started_at)
-                   VALUES ('ses_x8_w', 'opencode', 'desk-run', 'ses_desk', 'freestanding', 0, 0, 0, 200.0)"""
+                """INSERT INTO sessions (id, engine, role, parent, program_kind, close_on_done, holds_seat, covered_seq, started_at, live_state)
+                   VALUES ('ses_x8_w', 'opencode', 'desk-run', 'ses_desk', 'freestanding', 0, 0, 0, 200.0, 'running')"""
             )
             with pytest.raises(StateRefused) as e_x8:
                 x8_start_run(
