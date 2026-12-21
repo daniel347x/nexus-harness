@@ -431,12 +431,13 @@ def _account_exchange_evidence(
     *,
     expected_kind: str,
 ) -> tuple[str, str | None, dict[str, Any] | None, dict[str, Any] | None]:
-    """Read newest completed and newest failed R11 proxy_exchanges rows for one wire identity and kind via Room."""
+    """Ask Room separately for the newest completed and failed row of this exact recorded wire kind."""
     last_completed: dict[str, Any] | None = None
     last_failed: dict[str, Any] | None = None
-    cursor: str | None = None
-    while True:
-        ans = room.proxy_exchanges_by_account(wire_account_id, limit=200, cursor=cursor)
+    for selected_state in ("completed", "failed"):
+        ans = room.proxy_exchanges_by_account(
+            wire_account_id, wire_account_kind=expected_kind, states=(selected_state,), limit=1,
+        )
         if not ans.get("ok"):
             reason = str(ans.get("code") or "room_error")
             detail = ans.get("message")
@@ -467,14 +468,6 @@ def _account_exchange_evidence(
                     "wire_account_kind": item.get("wire_account_kind"),
                     "evidence_kind": "sent_and_answered",
                 }
-            if last_completed is not None and last_failed is not None:
-                return "ok", None, last_completed, last_failed
-        if not ans.get("has_more"):
-            break
-        next_cursor = ans.get("next_cursor")
-        if not isinstance(next_cursor, str) or not next_cursor:
-            raise RuntimeError("Room.proxy_exchanges_by_account returned has_more=True without next_cursor")
-        cursor = next_cursor
     if last_completed is None and last_failed is None:
         return "not_known", "no_proxy_exchanges_recorded", None, None
     return "ok", None, last_completed, last_failed

@@ -116,7 +116,7 @@ def _unwrap_room_items(resp: Any, op: str) -> list[dict[str, Any]]:
 #   id=usage-db-login@ingest_proxy_login_observations,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Folds R11 Room.proxy_exchanges and Room.proxy_exchanges_by_account into chatgpt_login_observations strictly from declared proxy fields (wire_account_kind=='chatgpt_account_id', catalog-checked models, typed status/outcome/error_type with zero prose regexes) and advances BUILD_KEY only in the committing transaction.,
+#   comment=Fold Room-selected ChatGPT wire exchanges in completed or failed states, exhausting account keysets before the existing typed category/model fold. Keep unknown categories, recorded clocks and transaction-owned BUILD_KEY without prose matching or forwarded-row hydration.,
 # ]
 def ingest_proxy_login_observations(
     db,
@@ -126,7 +126,7 @@ def ingest_proxy_login_observations(
     accounts: Iterable[str] = (),
     until: float | None = None,
 ) -> dict[str, Any]:
-    """Fold R11 proxy_exchanges rows into chatgpt_login_observations from declared wire fields only."""
+    """Fold every selected ChatGPT exchange from declared wire fields, including all account pages."""
     from usage_db_store import state_get, state_put
 
     if room is None:
@@ -140,19 +140,31 @@ def ingest_proxy_login_observations(
     collected: dict[str, dict[str, Any]] = {}
     if has_by_session:
         for sid in sessions:
-            for row in _unwrap_room_items(room.proxy_exchanges(sid), f"Room.proxy_exchanges({sid})"):
+            for row in _unwrap_room_items(
+                room.proxy_exchanges(sid, wire_account_kind="chatgpt_account_id", states=("completed", "failed")),
+                f"Room.proxy_exchanges({sid})",
+            ):
                 eid = row.get("exchange_id")
                 if eid:
                     collected[str(eid)] = row
     if has_by_account:
         for acct in accounts:
-            for row in _unwrap_room_items(
-                room.proxy_exchanges_by_account(acct),
-                f"Room.proxy_exchanges_by_account({acct})",
-            ):
-                eid = row.get("exchange_id")
-                if eid:
-                    collected[str(eid)] = row
+            cursor, seen_cursors = None, set()
+            while True:
+                answer = room.proxy_exchanges_by_account(
+                    acct, wire_account_kind="chatgpt_account_id", states=("completed", "failed"),
+                    cursor=cursor,
+                )
+                for row in _unwrap_room_items(answer, f"Room.proxy_exchanges_by_account({acct})"):
+                    eid = row.get("exchange_id")
+                    if eid:
+                        collected[str(eid)] = row
+                if not answer.get("has_more"):
+                    break
+                cursor = answer.get("next_cursor")
+                if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                    raise RuntimeError("Room.proxy_exchanges_by_account cursor did not advance")
+                seen_cursors.add(cursor)
 
     allowed_models = chatgpt_public_models()
     changed = 0

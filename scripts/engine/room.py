@@ -2583,12 +2583,25 @@ class Room:
     #   id=engine-room@Room.proxy_exchanges,
     #   slice_labels=opc-room-api,opc-data-map,opc-proxy-plugins,
     #   kind=ast,
-    #   comment=Index-backed reader returning every R11 proxy_exchanges row for one session ordered by exchange_id ASC via proxy_exchanges_session_idx (never truncated, has_more=False); absent table returns unknown_coverage via @_query with zero sqlite_master probe.,
+    #   comment=Read one session's proxy exchanges through its existing index with optional exact wire kind, states and refusal-status-or-failed selection before hydration. Preserve complete defaults and exchange-id order without truncation; absent coverage remains explicit.,
     # ]
     @_query
-    def proxy_exchanges(self, session: str, *, tx: Any = None) -> dict[str, Any]:
-        """Return every R11 ``proxy_exchanges`` row for ``session`` (never one chosen, never truncated)."""
+    def proxy_exchanges(
+        self, session: str, *, wire_account_kind: str | None = None, states: Sequence[str] | None = None,
+        refusal_statuses: Sequence[int] | None = None, tx: Any = None,
+    ) -> dict[str, Any]:
+        """Every selected R11 exchange for a session, with typed stored predicates before hydration."""
         sid = _non_empty_str(session, "session")
+        where, args = ["session_id IS NOT NULL", "session_id = ?"], [sid]
+        if wire_account_kind is not None:
+            where.append("wire_account_kind = ?")
+            args.append(wire_account_kind)
+        if states is not None:
+            where.append("state IN (SELECT value FROM json_each(?))")
+            args.append(json.dumps(list(states)))
+        if refusal_statuses is not None:
+            where.append("(http_status IN (SELECT value FROM json_each(?)) OR state = 'failed')")
+            args.append(json.dumps(list(refusal_statuses)))
         cols = (
             "exchange_id, session_id, route, requested_model, response_model, "
             "wire_account_id, wire_account_kind, state, http_status, stream_outcome, "
@@ -2596,8 +2609,8 @@ class Room:
         )
         rows = self._sql_read(
             f"SELECT {cols} FROM proxy_exchanges INDEXED BY proxy_exchanges_session_idx "
-            "WHERE session_id IS NOT NULL AND session_id = ? ORDER BY exchange_id ASC",
-            (sid,),
+            "WHERE " + " AND ".join(where) + " ORDER BY exchange_id ASC",
+            args,
             tx=tx,
         )
         items = [dict(row) for row in rows]
@@ -2607,23 +2620,33 @@ class Room:
     #   id=engine-room@Room.proxy_exchanges_by_account,
     #   slice_labels=opc-room-api,opc-data-map,opc-proxy-plugins,
     #   kind=ast,
-    #   comment=Bounded keyset-paged reader over proxy_exchanges_account_idx for one wire_account_id ordered (ended_at DESC, rowid DESC) with keyword-only limit<=500 (default 200) and zero temp B-tree; absent table returns unknown_coverage via @_query.,
+    #   comment=Page one wire account through proxy_exchanges_account_idx with optional exact wire kind and states before hydration. Preserve ended-at/rowid descending keysets, null-time continuation and the existing page-size rule, including empty requested state sets.,
     # ]
     @_query
     def proxy_exchanges_by_account(
         self,
         wire_account_id: str,
         *,
+        wire_account_kind: str | None = None,
+        states: Sequence[str] | None = None,
         limit: int = 200,
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Bounded newest-first reader over R11 ``proxy_exchanges`` for one ``wire_account_id``."""
+        """Newest-first selected exchanges for one wire identity, with unchanged null-aware account keysets."""
         acct = _non_empty_str(wire_account_id, "wire_account_id")
         limit = _limit(limit)
         if limit > 500:
             raise ValueError("limit must be at most 500")
         after = _uncursor("proxy_exchanges_by_account", cursor)
+        selected, selected_args = [], []
+        if wire_account_kind is not None:
+            selected.append("wire_account_kind = ?")
+            selected_args.append(wire_account_kind)
+        if states is not None:
+            selected.append("state IN (SELECT value FROM json_each(?))")
+            selected_args.append(json.dumps(list(states)))
+        selection_sql = "".join(" AND " + clause for clause in selected)
         cols = (
             "exchange_id, session_id, route, requested_model, response_model, "
             "wire_account_id, wire_account_kind, state, http_status, stream_outcome, "
@@ -2632,9 +2655,9 @@ class Room:
         if after is None:
             rows = self._sql_read(
                 f"SELECT {cols} FROM proxy_exchanges INDEXED BY proxy_exchanges_account_idx "
-                "WHERE wire_account_id IS NOT NULL AND wire_account_id = ? "
+                f"WHERE wire_account_id IS NOT NULL AND wire_account_id = ?{selection_sql} "
                 "ORDER BY ended_at DESC, rowid DESC LIMIT ?",
-                (acct, limit + 1),
+                (acct, *selected_args, limit + 1),
                 tx=tx,
             )
         else:
@@ -2650,20 +2673,20 @@ class Room:
             if cursor_ended is None:
                 rows = self._sql_read(
                     f"SELECT {cols} FROM proxy_exchanges INDEXED BY proxy_exchanges_account_idx "
-                    "WHERE wire_account_id IS NOT NULL AND wire_account_id = ? "
+                    f"WHERE wire_account_id IS NOT NULL AND wire_account_id = ?{selection_sql} "
                     "AND ended_at IS NULL AND rowid < ? "
                     "ORDER BY ended_at DESC, rowid DESC LIMIT ?",
-                    (acct, cursor_rowid, limit + 1),
+                    (acct, *selected_args, cursor_rowid, limit + 1),
                     tx=tx,
                 )
             else:
                 rows = list(
                     self._sql_read(
                         f"SELECT {cols} FROM proxy_exchanges INDEXED BY proxy_exchanges_account_idx "
-                        "WHERE wire_account_id IS NOT NULL AND wire_account_id = ? "
+                        f"WHERE wire_account_id IS NOT NULL AND wire_account_id = ?{selection_sql} "
                         "AND ended_at <= ? AND (ended_at < ? OR rowid < ?) "
                         "ORDER BY ended_at DESC, rowid DESC LIMIT ?",
-                        (acct, cursor_ended, cursor_ended, cursor_rowid, limit + 1),
+                        (acct, *selected_args, cursor_ended, cursor_ended, cursor_rowid, limit + 1),
                         tx=tx,
                     )
                 )
@@ -2672,9 +2695,9 @@ class Room:
                     rows.extend(
                         self._sql_read(
                             f"SELECT {cols} FROM proxy_exchanges INDEXED BY proxy_exchanges_account_idx "
-                            "WHERE wire_account_id IS NOT NULL AND wire_account_id = ? "
+                            f"WHERE wire_account_id IS NOT NULL AND wire_account_id = ?{selection_sql} "
                             "AND ended_at IS NULL ORDER BY ended_at DESC, rowid DESC LIMIT ?",
-                            (acct, rem),
+                            (acct, *selected_args, rem),
                             tx=tx,
                         )
                     )

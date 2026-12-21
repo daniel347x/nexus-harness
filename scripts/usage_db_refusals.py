@@ -137,11 +137,14 @@ def _ingest_room_refusals(db, room, *, limit: int = 200) -> dict[str, Any]:
 
 
 def _ingest_proxy_exchanges_refusals(db, room, sessions: Iterable[str]) -> dict[str, Any]:
+    """Classify only the existing HTTP-status-or-failed candidates selected by Room."""
     if room is None or not hasattr(room, "proxy_exchanges"):
         return {"status": "Room.proxy_exchanges unavailable (pending Unit 3/2 F3)", "events": 0}
     counts = Counter()
     for sid in sessions:
-        items, _more = _unwrap_room_page(room.proxy_exchanges(sid), f"Room.proxy_exchanges({sid})")
+        items, _more = _unwrap_room_page(
+            room.proxy_exchanges(sid, refusal_statuses=UPSTREAM_REFUSAL_STATUSES),
+            f"Room.proxy_exchanges({sid})")
         for row in items:
             eid = row.get("exchange_id")
             if not eid:
