@@ -76,7 +76,10 @@ EXIT_UNHELD = 5
 EXIT_STALE_BUILD = 75
 
 CHECK_IN_BODY = (
-    "Scheduled check-in: sweep `oc.sh view` (Room) and `oc.sh usage` (each provider's own answer), "
+    "Scheduled check-in: call `context_status` with no arguments. At its reported target, "
+    "finish the coherent item in hand, cover only inputs actually handled, and use "
+    "`oc.sh standing hand-over inbox --carry FILE` before taking another batch. Otherwise, "
+    "sweep `oc.sh view` (Room) and `oc.sh usage` (each provider's own answer), "
     "relay each finding keyed by the finding (`oc.sh steer --manager desk --file F "
     "--key check-in:<finding key>` plus exactly one message kind: choose `--rules`, `--writes`, `--asks` or `--notice` "
     "for the actual message under your standing permission; F contains that message, "
@@ -85,7 +88,10 @@ CHECK_IN_BODY = (
 )
 
 ALLOCATOR_CHECK_IN_BODY = (
-    "Scheduled allocator check-in: confirm your seat with `oc.sh standing holder allocator`, "
+    "Scheduled allocator check-in: call `context_status` with no arguments. At its reported target, "
+    "finish the coherent item in hand, cover only inputs actually handled, and use "
+    "`oc.sh standing hand-over allocator --carry FILE` before taking another batch. Otherwise, "
+    "confirm your seat with `oc.sh standing holder allocator`, "
     "run one allocator pass per [ap:51IP7G] and [ap:S9M5VD] (check live provider usage, "
     "pool status, and allocations, and update policy if needed), and cover this item with your stop."
 )
