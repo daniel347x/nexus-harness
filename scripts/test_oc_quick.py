@@ -620,12 +620,12 @@ def test_run_quick_fresh_walks_past_kimi_pool_at_limit_and_openrouter_below_mini
             caller="ses_mgr",
             env={},
         )
-        # Seed 4 open Kimi sessions (Kimi concurrency_limit = 4) so rung 0 refuses pool_at_limit.
+        # [ap:40QKKD] rev 5 §2.1/§2.2: seed 4 running Kimi rows for the pool limit.
         with store.write("state") as tx:
             for idx in range(4):
                 tx.execute(
-                    """INSERT INTO sessions (id, engine, role, program_kind, holds_seat, close_on_done, pool, covered_seq, started_at)
-                       VALUES (?, 'opencode', 'worker', 'freestanding', 0, 1, 'kimi', 0, 120.0)""",
+                    """INSERT INTO sessions (id, engine, role, program_kind, holds_seat, close_on_done, pool, covered_seq, started_at, live_state)
+                       VALUES (?, 'opencode', 'worker', 'freestanding', 0, 1, 'kimi', 0, 120.0, 'running')""",
                     (f"ses_kimi_open_{idx}",),
                 )
 

@@ -386,12 +386,12 @@ class TestPhaseB:
             def terminate(sid, generation):
                 data = Room.over(store).session(sid, live=False)["data"]
                 assert data["stop_note"] == note
-                # [ap:8A9S5O] rev 14, "Park and unpark": an unsealed closing stop parks before its actuator.
-                assert data["covered_seq"] == 1 and data["close_requested_at"] is None
-                assert data["parked_reason"] == "everyday"
-                assert data["engine"] == "opencode" and data["parked_generation"] is None
+                # [ap:40QKKD] rev 5 §2.2/§4.3: the closing card commits an act-stop before its actuator.
+                assert data["covered_seq"] == 1 and data["live_state"] == "stopped"
+                assert data["ended_by_act"] is True
+                assert data["engine"] == "opencode" and data["stop_act_generation"] is None
                 assert data["generation"] == generation
-                assert data["parked_at"] is not None
+                assert data["last_activity_at"] is not None
                 seen.append(sid)
                 raise RuntimeError("Simulated immediate self termination after commit")
 
@@ -730,15 +730,16 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Preserve additive Step 11 and app_act through Step 13 (carrier floors 13, [ap:AZQ9CC])."""
+    """Preserve additive Step 11 and app_act through lifecycle steps 14–16."""
     assert Path(state_schema.__file__).resolve().parents[2] == SCRIPTS_DIR
     assert Path(engine_store.__file__).resolve().parents[1] == SCRIPTS_DIR
 
     # Step 10 (app_act) stays verbatim at index 9; Step 11 appends stop_note TEXT.
-    assert len(state_schema.STATE_SCHEMA) == 13
+    # [ap:40QKKD] rev 5 §2.1: lifecycle appends SQL/rebuild/SQL after carrier step 13.
+    assert len(state_schema.STATE_SCHEMA) == 16
     assert state_schema.STATE_SCHEMA[9] == ("ALTER TABLE sessions ADD COLUMN app_act TEXT",)
     assert state_schema.STATE_SCHEMA[10] == ("ALTER TABLE sessions ADD COLUMN stop_note TEXT",)
-    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (13, "kept")
+    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (16, "kept")
 
     db_path = tmp_path / "phase_a_upgrade.sqlite3"
     with Store.open(db_path, create=True) as store:
@@ -752,17 +753,18 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
         assert "app_act" in pre_cols
         assert "stop_note" not in pre_cols
 
-        # 2. state.schema.ensure(store) upgrades through Step 13 in one transaction, floors 13/13.
-        assert state_schema.ensure(store) == 13
-        assert state_schema.ensure(store) == 13  # idempotent
+        # [ap:40QKKD] rev 5 §2.1: all lifecycle steps and final floors commit together.
+        assert state_schema.ensure(store) == 16
+        assert state_schema.ensure(store) == 16  # idempotent
         row = store.read(
             "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'"
         )[0]
-        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (13, 13, 13)
+        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (16, 16, 16)
 
         # Verify stop_note column metadata (nullable TEXT, zero SQL default, zero new index).
         info = {r["name"]: r for r in store.read("PRAGMA table_info(sessions)")}
-        assert len(info) == 56
+        # [ap:40QKKD] rev 5 §2.1: three additive lifecycle columns, no dropped columns.
+        assert len(info) == 59
         sn = info["stop_note"]
         assert sn["type"] == "TEXT" and sn["notnull"] == 0 and sn["dflt_value"] is None and sn["pk"] == 0
         sess_indexes = {r["name"] for r in store.read("PRAGMA index_list(sessions)") if r["origin"] == "c"}
@@ -780,8 +782,8 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
             _insert_minimal_session(tx, "post-phase-a")
         assert store.read("SELECT stop_note FROM sessions WHERE id = 'post-phase-a'")[0]["stop_note"] is None
 
-    # 3. Step 13's internal away kind fences all prior readers, including v12.
-    for prior_ver in (12, 11, 10, 9):
+    # [ap:40QKKD] rev 5 §2.1: lifecycle floors also fence the carrier's prior reader.
+    for prior_ver in (13, 12, 11, 10, 9):
         monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (prior_ver, "kept"))
         with pytest.raises(engine_store.StaleBuildError):
             with Store.reader(db_path, raise_on_stale=True) as reader:
@@ -789,11 +791,12 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
 
     # 4. Monotonic floor preservation: ensure() never lowers recorded floors.
     # Only the current writer performs the supported migration.
-    monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (13, "kept"))
+    # [ap:40QKKD] rev 5 §2.1: only the lifecycle writer performs this migration.
+    monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (16, "kept"))
     with Store.memory() as mem:
         mem.schema("state", state_schema.STATE_SCHEMA[:11], min_writer_version=11, min_reader_version=11)
-        assert state_schema.ensure(mem) == 13
+        assert state_schema.ensure(mem) == 16
         floor_row = mem.read(
             "SELECT min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'"
         )[0]
-        assert (floor_row["min_writer_version"], floor_row["min_reader_version"]) == (13, 13)
+        assert (floor_row["min_writer_version"], floor_row["min_reader_version"]) == (16, 16)

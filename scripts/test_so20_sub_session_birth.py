@@ -109,9 +109,10 @@ def _setup_env_and_ownership(
         '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\ninterfaces = ["X14"]\nstore_modules = []\n',
     ]
     if with_f5:
+        # [ap:40QKKD] rev 5 §5.5: F5 retires X6 and fills X7 beside X22.
         blocks.append(
             '[[extension_fillers]]\npiece = "F5"\nfactory = "engine.supervision.hooks:build_f5_fillers"\n'
-            'interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20", "X22"]\nstore_modules = ["supervision"]\n'
+            'interfaces = ["X1", "X2", "X3", "X5", "X7", "X13", "X19", "X20", "X22"]\nstore_modules = ["supervision"]\n'
         )
     if with_f1:
         blocks.append(
@@ -520,13 +521,14 @@ def test_declare_label_and_cmd_sub_recording_and_uniqueness(
     store, room = _open_store(tmp_path)
     try:
         _seed_primary(store, sid="ses_prim_417", seat_number=417, engine="opencode", holds_seat=1)
+        # [ap:40QKKD] rev 5 §2.1: label uniqueness covers running rows only.
         with store.write("state") as tx:
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, parent, program_kind, close_on_done, holds_seat, covered_seq, started_at) "
+                "INSERT INTO sessions (id, engine, role, parent, program_kind, close_on_done, holds_seat, covered_seq, started_at, live_state) "
                 "VALUES "
-                "('ses_sub_1', 'opencode', 'manager_sub', 'ses_prim_417', 'freestanding', 0, 0, 0, 200.0),"
-                "('ses_sub_2', 'opencode', 'manager_sub', 'ses_prim_417', 'freestanding', 0, 0, 0, 201.0),"
-                "('ses_worker_1', 'opencode', 'worker', 'ses_prim_417', 'freestanding', 0, 0, 0, 202.0)"
+                "('ses_sub_1', 'opencode', 'manager_sub', 'ses_prim_417', 'freestanding', 0, 0, 0, 200.0, 'running'),"
+                "('ses_sub_2', 'opencode', 'manager_sub', 'ses_prim_417', 'freestanding', 0, 0, 0, 201.0, 'running'),"
+                "('ses_worker_1', 'opencode', 'worker', 'ses_prim_417', 'freestanding', 0, 0, 0, 202.0, 'running')"
             )
 
         # Direct declare_label checks: non-self refused, non-manager_sub refused, empty refused.
@@ -646,10 +648,10 @@ def test_declare_label_and_cmd_sub_recording_and_uniqueness(
         r2 = _row(store, "ses_sub_2")
         assert r2["label"] is None and r2["socket"] is None  # one Store.write rolled back cleanly
 
-        # Closing ses_sub_1 frees label '417-a' for open ses_sub_2 under idx_sessions_open_label.
+        # [ap:40QKKD] rev 5 §2.1: stopping ses_sub_1 frees its label for running ses_sub_2.
         with store.write("state") as tx:
             tx.execute(
-                "UPDATE sessions SET close_requested_at = 300.0, close_requested_by = 'app:oc-manager-app' WHERE id = 'ses_sub_1'"
+                "UPDATE sessions SET live_state = 'stopped' WHERE id = 'ses_sub_1'"
             )
             wrote_after_close = state_sessions.declare_label(
                 tx,
