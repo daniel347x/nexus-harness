@@ -4330,7 +4330,8 @@ class Room:
         primaries += int(to is not None and passed_to is None)
         if primaries > 1:
             raise ValueError(
-                "pass at most one of to, passed_to, carry_of, supersedes, ref "
+                "conflicting primary selectors: choose at most one of passed_to, carry_of, supersedes, ref; "
+                "to may accompany passed_to as its recipient filter, or be used alone "
                 "(sender is a filter when combined with another primary)"
             )
 

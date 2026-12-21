@@ -1260,6 +1260,10 @@ def test_messages_bounded_paths_id_order_and_unbounded_refused():
         assert [i["id"] for i in room.messages(passed_to="s-to", state="passing")["items"]] == [m4]
         gen_seq = room.messages(passed_to="s-to", state="passed", generation=1, after_seq=1, limit=5)
         assert [i["id"] for i in gen_seq["items"]] == [m2]
+        addressed = room.messages(to="s-to", passed_to="s-to", state="passed", limit=5)
+        assert addressed["ok"] is True
+        assert [i["id"] for i in addressed["items"]] == [m1, m2]
+        assert room.messages(to="s-other", passed_to="s-to", state="passed", limit=5)["items"] == []
 
         # Path 3 (carry_of=): ASC carry rows; newest=True returns largest carry, or root fallback when none.
         assert [i["id"] for i in room.messages(carry_of=f"M-{m1}")["items"]] == [m5, m6]
@@ -1278,7 +1282,7 @@ def test_messages_bounded_paths_id_order_and_unbounded_refused():
 
         # Unbounded & conflicting selector refusals.
         assert room.messages()["code"] == "invalid_argument"
-        assert room.messages(to="s-to", passed_to="s-to", state="waiting")["code"] == "invalid_argument"
+        assert room.messages(to="s-to", carry_of=m1, state="waiting")["code"] == "invalid_argument"
         assert room.messages(carry_of=m1, supersedes=m3)["code"] == "invalid_argument"
         assert room.messages(state="waiting", after_id=1, cursor="abc")["code"] == "invalid_argument"
         assert room.messages(state="bogus")["code"] == "invalid_argument"

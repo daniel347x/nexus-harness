@@ -128,7 +128,10 @@ def test_proof6_sqlite_failure_rolls_back_the_whole_sample(db):
 def test_proof8_reply_live_saved_active_and_unreadable(db, tmp_path, monkeypatch):
     persist(db, reading(), T)
     items = [reading(ok=False), reading("claude:work")]
-    monkeypatch.setattr(subscriptions, "snapshot", lambda provider=None: snapshot(*copy.deepcopy(items)))
+    monkeypatch.setattr(subscriptions, "snapshot", lambda provider=None, *, include_engines=True: {
+        key: value for key, value in snapshot(*copy.deepcopy(items)).items()
+        if include_engines or key != "engines"
+    })
     result = subscriptions.readings(db=db)
     assert result["backend"] == "usage" and "engines" not in result
     assert "saved" in result["accounts"][0] and "saved" not in result["accounts"][1]
@@ -144,7 +147,10 @@ def test_proof9_main_reply_exit_and_saved_tables(db, monkeypatch, capsys):
     persist(db, reading(), T)
     persist(db, reading("kimi:night"), T)
     items = [reading(ok=False), reading("kimi:night", ok=False)]
-    monkeypatch.setattr(subscriptions, "snapshot", lambda provider=None: snapshot(*copy.deepcopy(items)))
+    monkeypatch.setattr(subscriptions, "snapshot", lambda provider=None, *, include_engines=True: {
+        key: value for key, value in snapshot(*copy.deepcopy(items)).items()
+        if include_engines or key != "engines"
+    })
     expected = subscriptions.readings(db=db)
     original = subscriptions.readings
     monkeypatch.setattr(subscriptions, "readings", lambda **kw: original(db=db, **kw))
