@@ -102,7 +102,7 @@ ALLOWED_MODULE_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("state", "supervision"),
 })
 _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
-    "state": frozenset({"programs", "sessions", "messages", "cutover"}),
+    "state": frozenset({"programs", "sessions", "messages", "cutover", "session_stop_receipts"}),
     "warm": frozenset({"warm_bases"}),
     "seats": frozenset({"seats_fork_reports", "seats_fork_programs"}),
     "purge": frozenset({"purges", "purge_uses", "history_captures"}),
@@ -130,12 +130,12 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One literal schema code-version table, including state 17 for the additive explicit_closed carrier with floors 17/17 and operations 3 (flood_holds, floors 1/1). Preserve kept/retired membership and reject unlisted schemas or exceeded writer/reader floors at Store.open, transactions and Room reads without lazy imports or guessed versions.,
+#   comment=One literal schema code-version table, including state 18 for the additive stop receipt relation with writer floor 18 and reader floor 17, after administrative closure. Keep operations 3 and existing kept/retired membership; floors do not prove resident loading.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     # Kept schemas (23 literal entries; unbuilt feature schemas land with their owning units)
     "engine": (11, "kept"),
-    "state": (17, "kept"),
+    "state": (18, "kept"),
     "seats.forks": (1, "kept"),
     "desk": (4, "kept"),
     "alloc": (4, "kept"),

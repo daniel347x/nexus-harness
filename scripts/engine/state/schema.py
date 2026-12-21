@@ -417,6 +417,38 @@ STATE_SCHEMA += (
     ),
 )
 
+STATE_SCHEMA += (
+    (
+        """CREATE TABLE session_stop_receipts (
+            stop_id TEXT PRIMARY KEY NOT NULL,
+            session_id TEXT NOT NULL,
+            engine TEXT NOT NULL CHECK (engine IN ('claude', 'opencode', 'antigravity')),
+            generation INTEGER CHECK (generation IS NULL OR
+                (typeof(generation) = 'integer' AND generation >= 1)),
+            target_witness_json TEXT,
+            intent_kind TEXT NOT NULL CHECK (intent_kind IN ('core_act', 'native_act')),
+            actor TEXT NOT NULL,
+            entry_point TEXT NOT NULL,
+            door TEXT,
+            recorded_at REAL NOT NULL,
+            source_commit TEXT,
+            requester_json TEXT,
+            finish_mode TEXT NOT NULL CHECK (finish_mode IN ('immediate', 'after_turn')),
+            boundary_json TEXT,
+            completion_json TEXT,
+            actuation_json TEXT,
+            result_json TEXT,
+            CHECK (engine != 'opencode' OR generation IS NULL)
+        )""",
+        "CREATE INDEX idx_session_stop_receipts_history "
+        "ON session_stop_receipts(session_id, recorded_at, stop_id)",
+        "CREATE INDEX idx_session_stop_receipts_pending "
+        "ON session_stop_receipts(session_id, generation, stop_id) "
+        "WHERE engine IN ('claude', 'antigravity') "
+        "AND finish_mode = 'after_turn' AND result_json IS NULL",
+    ),
+)
+
 
 STATE_SCHEMA += (
     (
@@ -431,13 +463,13 @@ STATE_SCHEMA += (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Apply the preserved lifecycle history and additive explicit_closed carrier in one Store.schema transaction with floors 17/17. Version 16 close writers omit the independent fact and its pill reader includes closed subs; the maintenance-only carrier is not a mixed-version feature release.,
+#   comment=Apply the preserved lifecycle and administrative-close history, then the additive Core stop receipt table and indexes. State 18 excludes older stop writers with writer floor 18 while unchanged field readers retain floor 17; source publication is not schema or resident activation.,
 # ]
 def ensure(store: Store) -> int:
-    """Install state 17 and floors 17/17 atomically; existing rows gain only a NULL close fact."""
+    """Install the additive stop receipt step with writer floor 18 and reader floor 17."""
     return store.schema(
         SCHEMA_NAME,
         STATE_SCHEMA,
         min_writer_version=len(STATE_SCHEMA),
-        min_reader_version=len(STATE_SCHEMA),
+        min_reader_version=17,
     )

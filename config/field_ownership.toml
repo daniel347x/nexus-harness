@@ -1782,6 +1782,159 @@ owner_script = "usage_db_sources"
 moment = "owned by usage_db_sources, not by sessions.park: the parked generation already read in full; ingest and settle_sessions skip a generation equal to it without calling _finalize_open_rows, read generation g+1, and never clear the permanent settled_at (close spec [ap:8A9S5O] rev 14)"
 
 [[fields]]
+block = "engine.state.session_stop_receipts"
+field = "stop_id"
+plane = "managed"
+table = "session_stop_receipts"
+column = "stop_id"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Immutable correlation ID at the existing admitted stop or private native-owner act."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "session_id"
+plane = "managed"
+table = "session_stop_receipts"
+column = "session_id"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Exact target identity, retained even when native cleanup preceded managed birth."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "engine"
+plane = "managed"
+table = "session_stop_receipts"
+column = "engine"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Recorded target engine, never inferred from the session ID spelling."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "generation"
+plane = "managed"
+table = "session_stop_receipts"
+column = "generation"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Original native generation; OpenCode keeps NULL rather than a fictional process generation."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "target_witness_json"
+plane = "managed"
+table = "session_stop_receipts"
+column = "target_witness_json"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Immutable original PID, start, boot, scope and spool snapshot, not a later successor witness."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "intent_kind"
+plane = "managed"
+table = "session_stop_receipts"
+column = "intent_kind"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Core admission and evidence-only native ownership remain distinct provenance classes."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "actor"
+plane = "managed"
+table = "session_stop_receipts"
+column = "actor"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Actual admitted actor or privately captured native-owner process; diagnostic caller text is not permission."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "entry_point"
+plane = "managed"
+table = "session_stop_receipts"
+column = "entry_point"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Code-declared origin at the actual producer, not a free-text reason detector."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "door"
+plane = "managed"
+table = "session_stop_receipts"
+column = "door"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Retain the existing verified App Dan door when that producer actually admitted it."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "recorded_at"
+plane = "managed"
+table = "session_stop_receipts"
+column = "recorded_at"
+owner_script = "engine.state.sessions._record_stop"
+moment = "UTC epoch seconds of this receipt, independent of genuine covering stopped_at."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "source_commit"
+plane = "managed"
+table = "session_stop_receipts"
+column = "source_commit"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Actual bound source identity when available; unavailable identity remains NULL."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "requester_json"
+plane = "managed"
+table = "session_stop_receipts"
+column = "requester_json"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Already verified producer context or actual kernel peer evidence, never an unverified session claim."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "finish_mode"
+plane = "managed"
+table = "session_stop_receipts"
+column = "finish_mode"
+owner_script = "engine.state.sessions._record_stop"
+moment = "Exact admitted self-close is after_turn; other targets and native-owner cleanup remain immediate."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "boundary_json"
+plane = "managed"
+table = "session_stop_receipts"
+column = "boundary_json"
+owner_script = "engine.state.sessions.record_stop_actuation"
+moment = "Immutable arm: Neon candidate IDs in the Core act transaction, or the actual Claude spool boundary."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "completion_json"
+plane = "managed"
+table = "session_stop_receipts"
+column = "completion_json"
+owner_script = "engine.state.sessions.record_stop_actuation"
+moment = "Positive native ends commit with the durable output cursor before semantic suppression; collection is not success."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "actuation_json"
+plane = "managed"
+table = "session_stop_receipts"
+column = "actuation_json"
+owner_script = "engine.state.sessions.record_stop_actuation"
+moment = "Append actual owner, attempt, syscall and result observations without overwriting earlier attempts."
+
+[[fields]]
+block = "engine.state.session_stop_receipts"
+field = "result_json"
+plane = "managed"
+table = "session_stop_receipts"
+column = "result_json"
+owner_script = "engine.state.sessions.record_stop_actuation"
+moment = "Actual final actuator or HTTP result; an absent result is never native success."
+
+[[fields]]
 block = "engine.state.sessions"
 field = "row"
 plane = "managed"
