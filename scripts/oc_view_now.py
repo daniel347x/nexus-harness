@@ -998,12 +998,15 @@ def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False
 
 
 def starred_beyond(rows: list[Row], *, room=None) -> list[str]:
-    """Starred programs needing Dan outside the window strictly via Room.marks / Room.program / ProgramCards.load."""
+    """Select program stars at Room before classifying their recorded cards outside the current window."""
     from engine.room import Room
     owned = room is None
     opened = Room.open() if owned else room
     try:
-        marks = _room_pages(lambda cursor: opened.marks(kind="star", limit=ROOM_PAGE, cursor=cursor), "Room.marks")
+        marks = _room_pages(
+            lambda cursor: opened.marks(kind="star", subject_prefix="program:", limit=ROOM_PAGE, cursor=cursor),
+            "Room.marks",
+        )
         listed = {_core_of(r.handle) for r in rows if r.kind == "program"}
         now_s = time.time()
         out: list[str] = []

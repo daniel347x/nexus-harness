@@ -223,10 +223,10 @@ def read_fork_dates(forks) -> dict:
 #   id=oc-view-find@room_programs,
 #   slice_labels=opc-boom,opc-room-api,
 #   kind=ast,
-#   comment=Read every program's recorded metadata, canonical ProgramCards.load card, and star mark strictly from Room (Room.programs, ProgramCards.load, Room.marks), failing visibly on Room error.,
+#   comment=Keep the complete program and card finder index while selecting only program Star subjects at Room before mark hydration. Preserve recorded metadata, canonical card loading and visible owner failures without a cross-family mark drain.,
 # ]
 def room_programs(*, room: Any = None) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], set[str]]:
-    """Return (programs_by_core, cards_by_core, starred_cores) strictly from Room and ProgramCards."""
+    """Return the complete program/card index and owner-selected program stars without unrelated marks."""
     from engine.room import Room
     from program_cards import ProgramCards
 
@@ -268,7 +268,7 @@ def room_programs(*, room: Any = None) -> tuple[dict[str, dict[str, Any]], dict[
         m_seen: set[str] = set()
         while True:
             mpage = _require_room_ok(
-                active_room.marks(kind="star", limit=200, cursor=m_cursor),
+                active_room.marks(kind="star", subject_prefix="program:", limit=200, cursor=m_cursor),
                 "Room.marks",
             )
             for mark in mpage.get("items") or ():

@@ -167,10 +167,11 @@ def _room_all_programs(room: Any) -> list[dict[str, Any]]:
 
 
 def _room_program_keeps(room: Any) -> set[str]:
+    """Read program Keep subjects selected at Room, retaining canonical-handle validation."""
     kept: set[str] = set()
     cursor: str | None = None
     while True:
-        page = room.marks(kind="keep", limit=100, cursor=cursor)
+        page = room.marks(kind="keep", subject_prefix="program:", limit=100, cursor=cursor)
         if not isinstance(page, dict) or page.get("ok") is not True or page.get("error"):
             err = page.get("error") if isinstance(page, dict) and isinstance(page.get("error"), dict) else {}
             raise DailyArchiveRefused(

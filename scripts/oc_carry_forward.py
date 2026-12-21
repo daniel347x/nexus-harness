@@ -155,10 +155,10 @@ def _room_all_programs(room: Any) -> list[dict[str, Any]]:
 #   id=oc-carry-forward@_room_marks,
 #   slice_labels=opc-basic,opc-archive,opc-room-api,
 #   kind=ast,
-#   comment=Read active Room.marks(kind='keep') paginated fail-closed and extract ONLY canonical program:[ap:CORE] subjects as program handles; non-program subjects (session:, turn:, view:, model:) are ignored and never guessed into Workflowy handles.,
+#   comment=Read active Keep marks with the program subject prefix selected at Room before hydration, then validate canonical AP handles. Preserve complete paging and visible failures without reading unrelated subject families or guessing Workflowy identities.,
 # ]
 def _room_marks(*, room: Any = None) -> set[str]:
-    """Return set of canonical '[ap:CORE]' handles with an active program:[ap:CORE] keep mark."""
+    """Return canonical program Keep handles from the owner-selected program subject family."""
     from engine.room import Room
 
     opened = Room.open() if room is None else None
@@ -167,7 +167,7 @@ def _room_marks(*, room: Any = None) -> set[str]:
         kept: set[str] = set()
         cursor: str | None = None
         while True:
-            page = active.marks(kind="keep", limit=100, cursor=cursor)
+            page = active.marks(kind="keep", subject_prefix="program:", limit=100, cursor=cursor)
             if not isinstance(page, dict) or page.get("ok") is not True or page.get("error"):
                 err = page.get("error") if isinstance(page, dict) and isinstance(page.get("error"), dict) else {}
                 raise CarryRefused("marks_unreadable", f"Room.marks(keep) failed: {err.get('message') or page}")
