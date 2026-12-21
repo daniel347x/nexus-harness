@@ -548,8 +548,11 @@ def main(argv=None):
     if args.command == "timers":
         return timers("install" if args.install else "uninstall" if args.uninstall else "status")
     if args.command == "migrate":
-        with _open_room() as room:
+        room = _open_room()
+        try:
             print(json.dumps(migrate_v9(args.db.expanduser(), room), indent=2))
+        finally:
+            _close_room(room)
         return 0
     now = time.time()
     try:
