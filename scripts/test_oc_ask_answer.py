@@ -335,6 +335,76 @@ def test_ask_defaults_to_caller_socket_or_refuses_no_fallback(tmp_path: Path) ->
         store.close()
 
 
+@pytest.mark.parametrize("missing_id", [False, True])
+def test_ask_capture_reads_detail_handle_before_mail_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], missing_id: bool,
+) -> None:
+    import oc_common
+
+    calls = []
+
+    class Fake:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def call(self, tool, verb, params):
+            calls.append((tool, verb, params))
+            detail = {
+                "success": True, "nodes_created": 1,
+                "root_node_ids": ["2dcf692b-891d-43c4-9fe1-eccec342b640"],
+                "_source": {"content": {"name": params["name"], "note_chars": 0}},
+            }
+            if not missing_id:
+                detail["ap_id"] = "[ap:88GVJH]"
+            detail["uuid"] = "2dcf692b-891d-43c4-9fe1-eccec342b640"
+            reply = json.dumps({
+                "success": True, "operation": "anchor.point.capture",
+                "changed": True, "warnings": [], "detail": detail,
+            })
+            assert "[ap:X36V6H]" in reply
+            if not missing_id:
+                assert reply.index("[ap:X36V6H]") < reply.index("[ap:88GVJH]")
+            return reply
+
+    monkeypatch.setattr(oc_common, "Workflowy", Fake)
+    store = _open_store(tmp_path)
+    try:
+        env = _seed_session(store, "ses_ask_cite")
+        _seed_session(store, "ses_target_s")
+        question = "About [ap:X36V6H]: which unit owns this?"
+        f = _write_q(tmp_path, "question-citation.md", question)
+        real_ask = oc_ask.ask
+        monkeypatch.setattr(
+            oc_ask, "ask",
+            lambda a: real_ask(a, store=store, env=env, capture=None),
+        )
+        rc = oc_ask.main([
+            "ses_target_s", "--socket", "[ap:EXPL01]", "--key", "q-cite", "--file", str(f),
+        ])
+        assert len(calls) == 1
+        tool, verb, params = calls[0]
+        assert (tool, verb) == ("anchor", "point.capture")
+        assert params["parent_handle"] == "[ap:EXPL01]"
+        assert params["ap_id"] == "auto"
+        assert params["tags"] == ["prog-steer--expand"]
+        assert params["name"] == f"💬 Q&A · {question}"
+        if missing_id:
+            assert rc == 4
+            err = capsys.readouterr().err
+            assert "capture_failed" in err and "is not known" in err
+            assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+        else:
+            assert rc == 0
+            row = Room.over(store).message_by_key("ask:ses_ask_cite:q-cite")["data"]
+            assert row["record"] == "[ap:88GVJH]"
+    finally:
+        store.close()
+
+
 def test_ask_resolves_no_seat_at_send(tmp_path: Path) -> None:
     store = _open_store(tmp_path)
     try:

@@ -608,6 +608,79 @@ def _start_fake_workflowy_server(
     return server, f"http://127.0.0.1:{port}/mcp"
 
 
+def _capture_ack(title: str, *, missing_id: bool = False) -> dict[str, Any]:
+    detail = {
+        "success": True, "nodes_created": 1,
+        "root_node_ids": ["2dcf692b-891d-43c4-9fe1-eccec342b640"],
+        "_source": {"content": {"name": title, "note_chars": 0}},
+    }
+    if not missing_id:
+        detail["ap_id"] = "[ap:LOGPUB]"
+    detail["uuid"] = "2dcf692b-891d-43c4-9fe1-eccec342b640"
+    return {
+        "success": True, "operation": "anchor.point.capture",
+        "changed": True, "warnings": [], "detail": detail,
+    }
+
+
+@pytest.mark.parametrize("use_seam", [False, True])
+def test_inbox_publish_reads_detail_handle(
+    monkeypatch: pytest.MonkeyPatch, use_seam: bool,
+) -> None:
+    import oc_view
+    import workflowy_endpoint
+
+    calls = []
+
+    def capture(parent, title, content):
+        calls.append((parent, title, content))
+        reply = json.dumps(_capture_ack(title))
+        assert reply.index("[ap:X36V6H]") < reply.index("[ap:LOGPUB]")
+        return reply
+
+    class Fake:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def call(self, tool, verb, params):
+            assert (tool, verb) == ("anchor", "point.capture")
+            assert params["ap_id"] == "auto"
+            return capture(params["parent_handle"], params["name"], params["content"])
+
+    monkeypatch.setattr(oc_view, "WorkflowyHTTP", Fake)
+    monkeypatch.setattr(workflowy_endpoint, "endpoint", lambda _path: None)
+    title = "Inbox log · relay of [ap:X36V6H]"
+    assert oc_inbox_agent.publish_log(
+        [], parent="[ap:INBX01]", title=title, capture=capture if use_seam else None,
+    ) == "[ap:LOGPUB]"
+    assert len(calls) == 1
+    assert calls[0][:2] == ("[ap:INBX01]", title)
+
+
+def test_inbox_publish_without_detail_handle_refuses(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        reply = json.dumps(_capture_ack("Inbox log · relay of [ap:X36V6H]", missing_id=True))
+        assert "[ap:X36V6H]" in reply
+        rc = oc_inbox_agent.main(
+            ["log", "--publish", "--parent", "[ap:INBX01]"], store=store,
+            capture=lambda _p, _t, _c: reply,
+        )
+        assert rc == 4
+        err = capsys.readouterr().err
+        assert "publish_failed" in err and "is not known" in err
+    finally:
+        store.close()
+
+
 def test_inbox_log_publish_captures_room_query_to_explicit_parent(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -645,7 +718,7 @@ def test_inbox_log_publish_captures_room_query_to_explicit_parent(
         captured_calls: list[dict[str, Any]] = []
         server, url = _start_fake_workflowy_server(
             tok,
-            capture_response={"success": True, "ap_id": "[ap:LOGPUB]"},
+            capture_response=_capture_ack("Inbox log"),
             captured_calls=captured_calls,
         )
         cfg_path = tmp_path / "opencode.json"
@@ -763,14 +836,18 @@ def test_cut_verbs_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
 
     src = Path(oc_inbox_agent.__file__).read_text(encoding="utf-8")
     tree = ast.parse(src)
+    # The capture reader is imported locally; it must not add module-level live paths.
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            assert all(alias.name != "oc_common" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != "oc_common"
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 assert not alias.name.startswith("engine.seats"), f"forbidden import {alias.name}"
-                assert alias.name != "oc_common", "forbidden import oc_common"
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             assert not mod.startswith("engine.seats"), f"forbidden import-from {mod}"
-            assert mod != "oc_common", "forbidden import-from oc_common"
         elif isinstance(node, ast.Attribute) and node.attr == "home":
             raise AssertionError("oc_inbox_agent.py must not reference Path.home()")

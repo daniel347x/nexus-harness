@@ -1510,6 +1510,7 @@ def _capture_explain_page(
         return parsed.canonical
 
     import oc_common
+    from workflowy_invocation import WorkflowyToolError
 
     async def _do() -> Any:
         async with oc_common.WorkflowyHTTP() as wf:
@@ -1525,23 +1526,13 @@ def _capture_explain_page(
             )
 
     reply = asyncio.run(_do())
-    data = oc_common.note_json(reply) if isinstance(reply, str) else None
-    if not isinstance(data, Mapping) or data.get("success") is not True:
+    try:
+        return oc_common.captured_ap(reply)
+    except WorkflowyToolError as exc:
         raise DeskError(
-            f"point.capture under {dock} did not acknowledge success: {str(reply)[:200]}",
+            f"point.capture under {dock}: {exc}",
             code="capture_unacknowledged",
-        )
-    detail = data.get("detail")
-    ap_id = detail.get("ap_id") if isinstance(detail, Mapping) else None
-    if not isinstance(ap_id, str) or not ap_id.strip():
-        raise DeskError(
-            f"point.capture under {dock} returned no detail.ap_id",
-            code="capture_unacknowledged",
-        )
-    parsed = anchor_ids.parse_handle(ap_id)
-    if parsed.kind != "ap":
-        raise DeskError(f"point.capture returned invalid ap_id {ap_id!r}", code="capture_unacknowledged")
-    return parsed.canonical
+        ) from None
 
 
 def _explain_brief(rid: str, ruling: Mapping[str, Any]) -> tuple[str, str]:

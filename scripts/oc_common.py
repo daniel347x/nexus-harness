@@ -74,9 +74,11 @@ from oc_view import (  # noqa: E402  — the boom is the reference Workflowy plu
 from workflowy_invocation import (  # noqa: E402
     RPCFailure,
     TransportFailure,
+    WorkflowyToolError,
     call_with_recovery,
     capable,
     result_text,
+    tool_error,
 )
 import workflowy_endpoint  # noqa: E402  — the one declared Workflowy endpoint reader
 import anchor_ids  # noqa: E402  — the one AP codec
@@ -99,7 +101,7 @@ __all__ = [
     "ap_core", "map_arguments", "QUICK_PAGE",
     "program_short_name", "today", "hms", "read_text_source", "prose_flag", "parse_model",
     "cap_line", "cap_list",
-    "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
+    "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "captured_ap", "find_yaml_key",
     "newest_session_index",
     "parse_session_id", "format_session_id", "normalize_session_id",
 ]
@@ -628,6 +630,36 @@ def note_json(txt: str) -> dict | None:
     except (json.JSONDecodeError, TypeError):
         return None
     return j if isinstance(j, dict) else None
+
+
+# @beacon[
+#   id=oc-common@captured_ap,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The one anchor.point.capture handle reader: returns the canonical detail.ap_id of an acknowledged mutation ack (success is True); raises WorkflowyToolError on an unreadable reply, a missing or false success, or a missing or non-AP detail.ap_id; never scans the reply text and never falls back to a top-level ap_id or uuid.,
+# ]
+def captured_ap(reply: str) -> str:
+    """Return only an acknowledged capture's canonical detail.ap_id, never a prose citation."""
+    data = note_json(reply) if isinstance(reply, str) else None
+    if data is None:
+        raise WorkflowyToolError(f"point.capture: unreadable reply: {str(reply)[:200]}")
+    if data.get("success") is not True:
+        raise WorkflowyToolError(
+            f"point.capture not acknowledged: {str(reply)[:200]}",
+            error=tool_error(data) or None,
+        )
+    detail = data.get("detail")
+    ap_id = detail.get("ap_id") if isinstance(detail, dict) else None
+    try:
+        parsed = anchor_ids.parse_handle(ap_id) if isinstance(ap_id, str) else None
+    except ValueError:
+        parsed = None
+    if parsed is None or parsed.kind != "ap":
+        raise WorkflowyToolError(
+            "point.capture acknowledged without detail.ap_id; whether a page was created is not known: "
+            f"{str(reply)[:200]}"
+        )
+    return parsed.canonical
 
 
 def find_yaml_key(obj: Any, key: str) -> Any:
