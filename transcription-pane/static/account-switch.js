@@ -1,7 +1,6 @@
 /* Shared Claude account reader: account names ONLY change the quota view;
  * the green ring follows the new-work default, never a historical restart receipt.
- * The browser keeps account-labelled quota snapshots. Its expected usage envelope is distinct from the
- * production route's raw CLI object; these renderers do not establish a working server cache or quota bridge.
+ * Quota views consume the subscription owner's normalized usage reply, retaining accepted replies on failure.
  * A press is one synchronous POST whose own reply is shown; a lost reply reads "not known" and is never
  * replayed or polled. The display refreshes every 60 s while the page is visible (and on visibilitychange),
  * and every read failure is shown by name. Both headers receive the same ordered login status, separate from
@@ -62,7 +61,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,opc-neon-usage,
   //   kind=ast,
-  //   comment=One ordered status reader feeds account controls; supplied usage-envelope fields feed the viewed login's banked and Neon renderers without proving the current raw-CLI route supplies them. The display refreshes every 60 s while visible and on visibilitychange; a press shows its synchronous reply, a lost reply reads not known without replay, and a failed status read is visible.,
+  //   comment=Ordered login status feeds the unchanged account controls while named Claude usage replies feed the viewed quota and a separate provider-filtered reply feeds Neon pop-up and header chip. Accepted replies survive named read failures; switching and renewal remain independent.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -89,7 +88,7 @@
     const view = { status: null, labels: [], error: null, statusError: null, press: null,
       idle: null, shown: null, lastSelected: null, submitting: false, using: false, defaultError: null,
       statusRead: 0,
-      quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map() };
+      quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map(), neon: null, neonError: null, neonBusy: false };
     const renewal = window.OCClaudeRenewal?.mount(root, { readJson, newId,
       caption: label => accountCaption(label, view.status?.accounts?.find(row => row?.label === label)?.identity?.email),
       refresh: () => refreshStatus(true) });
@@ -208,51 +207,28 @@
     }
 
     function paintNeon() {
-      // Desktop only: the Neon pop-up is a sibling of the Claude/GPT widgets and is painted from
-      // the newest already-fetched named Claude quota response; no request of its own.
       const block = typeof document.querySelector === 'function' ? document.querySelector('[data-neon-accounts]') : null;
       if (!block) return;
       const host = block.querySelector('[data-neon-rows]');
       if (!host) return;
-      let newest = null;
-      for (const data of view.quotas.values()) {
-        if (!newest || (data.receivedAt || 0) > (newest.receivedAt || 0)) newest = data;
-      }
-      const now = Number.isFinite(newest?.now) ? newest.now + Math.max(0, (Date.now() - newest.receivedAt) / 1000) : Date.now() / 1000;
-      let nodes;
-      if (!newest) {
-        const waiting = document.createElement('div');
-        waiting.className = 'account-quota-note';
-        waiting.textContent = 'Neon quota is not available yet; this view needs a compatible quota response.';
-        nodes = [waiting];
-      } else {
-        nodes = neonRows(newest.neon, now);
-      }
+      const nodes = neonRows(view.neon, Date.now() / 1000);
+      if (view.neonError) nodes.push(noteRow('Last Neon read failed: ' + view.neonError));
       const key = nodes.map(node => node.outerHTML).join('');
       if (host.renderKey !== key) { host.replaceChildren(...nodes); host.renderKey = key; }
-      block.setAttribute('data-stale', String(Boolean(newest?.neon?.error)));
+      block.setAttribute('data-stale', String(Boolean(view.neonError)));
     }
 
-    function quotaAge(data) {
-      // Use the response's explicit age when supplied; a missing field does not establish provider freshness.
-      return Number.isFinite(data?.ageSeconds) ? data.ageSeconds + Math.max(0, (Date.now() - data.receivedAt) / 1000) : null;
-    }
-    function quotaRetryAt(label) {
-      const data = view.quotas.get(label), reading = data?.claude;
-      const at = Number.isFinite(reading?.retry_at) ? reading.retry_at : Number.isFinite(data?.retryAt) ? data.retryAt : null;
-      return at !== null && at * 1000 > Date.now() ? at * 1000 : null;
-    }
-    function agoText(seconds) {
-      return seconds < 45 ? 'just now' : seconds < 90 ? '1 min ago' : seconds < 3600 ? Math.floor(seconds / 60) + ' min ago' :
-        Math.floor(seconds / 3600) + ' h ago';
-    }
-    function untilText(ms) {
-      const seconds = Math.max(0, Math.ceil(ms / 1000));
-      return seconds < 60 ? seconds + 's' : seconds < 3600 ? Math.ceil(seconds / 60) + ' min' : Math.ceil(seconds / 3600) + ' h';
-    }
-    function clockStamp(seconds) {
-      try { return new Date(seconds * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
-      catch (error) { return ''; }
+    async function readNeon() {
+      if (view.neonBusy || !document.querySelector?.('[data-neon-accounts]')) return;
+      view.neonBusy = true;
+      try {
+        const result = await readJson('/api/usage?provider=neon'), data = result.body;
+        if (!result.ok || data?.schemaVersion !== 1 || data.backend !== 'usage' ||
+            !Array.isArray(data.accounts) || data.accounts.some(r => r.provider !== 'neon' || !r.id?.startsWith('neon:')))
+          throw new Error(data?.error || 'Unexpected Neon usage reply');
+        view.neon = data; view.neonError = null;
+      } catch (error) { view.neonError = error.message; }
+      finally { view.neonBusy = false; paintNeon(); }
     }
     function asOf(seconds) {
       return Number.isFinite(seconds) && seconds > 0 ? 'as of ' + new Date(seconds * 1000).toLocaleString([],
@@ -266,82 +242,26 @@
     //   comment=Render the viewed login's supplied banked-count and expiry fields with their recorded times and stale marks; this formatter supplies no banked-reset reader and painting never reads a provider.,
     // ]
     function paintBankedResets(reading, now, add) {
-      const credits = reading?.reset_credits, observed = reading?.reset_credits_observed_at;
-      const age = Number.isFinite(observed) && observed > 0 && observed <= now ? Math.max(now - observed,
-        Number.isFinite(reading.reset_credits_age_seconds) ? reading.reset_credits_age_seconds : 0) : null;
-      const retry = reading?.reset_credits_retry_at;
-      const waiting = Number.isFinite(retry) && retry > now;
-      const retryNote = waiting ? ' · banked read rate limited · next read in ' + untilText((retry - now) * 1000) : '';
-      if (!Array.isArray(credits) || !credits.every(c => c && Number.isInteger(c.count) && c.count > 0)) {
-        add('Banked resets: unknown' + retryNote);
-        return;
-      }
+      const banked = reading?.banked_resets;
+      const credits = Array.isArray(banked) ? banked : banked?.items;
+      if (!Array.isArray(credits)) { add('Banked resets: not known'); return; }
       const live = credits.filter(c => !Number.isFinite(c.expires_at) || c.expires_at > now);
-      const total = live.reduce((n, c) => n + c.count, 0);
-      const stale = Boolean(reading.reset_credits_stale) || waiting || age === null;
-      const expiry = live.length && live.every(c => Number.isFinite(c.expires_at)) ?
-        Math.min(...live.map(c => c.expires_at)) : null;
-      const next = !total ? '' : ' · next expiry ' + (expiry === null ? 'unknown' : new Date(expiry * 1000).toLocaleString([],
-        { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }));
-      add('Banked resets: ' + total + (stale ? ' at last reading · stale' : '') + ' · ' + asOf(observed) + next + retryNote,
-        'account-quota-note' + (stale ? ' account-quota-stale-inline' : ''));
+      add('Banked resets: ' + live.reduce((n, c) => n + (c.count || 1), 0) + ' · ' + asOf(reading.observed_at));
+      for (const c of live) add('Banked reset · expiry ' + (Number.isFinite(c.expires_at) ? new Date(c.expires_at * 1000).toLocaleString() : 'not known'));
     }
     function paintQuota() {
       if (!quotaEl) return;
-      const label = view.shown, data = view.quotas.get(label), reading = data?.claude;
-      const age = quotaAge(data);
-      const retryAt = quotaRetryAt(label);
-      const now = Number.isFinite(data?.now) ? data.now + Math.max(0, (Date.now() - data.receivedAt) / 1000) : Date.now() / 1000;
-      const rows = [], add = (text, cls = 'account-quota-note') => { const n = document.createElement('div'); n.className = cls; n.textContent = text; rows.push(n); };
-      const failed = data?.error || view.quotaErrors.get(label);
-      const stale = Boolean(reading?.stale) || Boolean(reading && failed);
-      const known = view.status?.accounts?.find(row => row.label === label);
-      if (!label) add('Choose an account to view its quota.');
-      else if (view.status?.available && (!known || known.enrolled === false) && !reading) add(say(label) + ' needs login.');
-      else if (!reading) add(view.quotaErrors.get(label) ? 'Quota unavailable: ' + view.quotaErrors.get(label) : 'Reading ' + say(label) + ' quota…');
-      else if (!reading.ok && !reading.stale) add('Quota unavailable: ' + (reading.note || reading.error || data.error || 'no reading') +
-        (retryAt ? ' · next read in ' + untilText(retryAt - Date.now()) : ''));
-      else {
-        const windows = Array.isArray(reading.windows) ? reading.windows : [];
-        // Keep missing weekly windows visible as unknown, never as zero or another account's data.
-        // Match by structured window kind/scope (emitted by oc_usage / oc_subscriptions), never label prose.
-        const slots = [
-          ['Weekly', w => w.kind === 'weekly_all' || w.kind === 'seven_day' || (w.kind === 'weekly' && w.scope !== 'model')],
-          ['Fable weekly', w => w.kind === 'weekly_scoped' || (w.kind === 'weekly' && w.scope === 'model')],
-        ];
-        const used = new Set();
-        slots.forEach(([name, pred]) => {
-          const index = windows.findIndex((w, n) => !used.has(n) && pred(w));
-          if (index >= 0) used.add(index);
-          quotaRow(name, index >= 0 ? windows[index] : {}, now, rows);
-        });
-        windows.forEach((w, i) => { if (!used.has(i)) quotaRow(String(w.label || 'Window'), w, now, rows); });
-        if (reading.extra_usage_enabled) add('Extra usage is on');
-        if (stale) {
-          const observed = Number.isFinite(reading.observed_at) ? clockStamp(reading.observed_at)
-            : Number.isFinite(data.observedAt) ? clockStamp(data.observedAt) : '';
-          const detail = reading.stale ? 'current reading unavailable: ' + (reading.note || reading.error || 'unknown')
-            : failed ? 'current reading unavailable: ' + failed : 'do not trust this as current';
-          const notice = document.createElement('div');
-          notice.className = 'account-quota-note account-quota-stale';
-          notice.textContent = 'Stale: the last reading' +
-            (age === null ? '' : ' (' + agoText(age) + (observed ? ', as of ' + observed : '') + ')') + ' · ' + detail;
-          rows.unshift(notice);
-        }
-        if (retryAt) add('Rate limited: next read in ' + untilText(retryAt - Date.now()) +
-          (reading.note ? ' · ' + reading.note : ''));
-      }
-      if (reading) paintBankedResets(reading, now, add);
+      const label = view.shown, data = view.quotas.get(label), id = 'claude:' + label;
+      const reading = data?.accounts?.find(r => r.id === id), now = Date.now() / 1000;
+      const rows = quotaRows(data, id, now), failed = view.quotaErrors.get(label);
+      if (failed) rows.push(noteRow('Last refresh failed: ' + failed));
+      if (reading) paintBankedResets(reading, now, text => rows.push(noteRow(text)));
       const key = rows.map(n => n.outerHTML).join('');
       if (quotaEl.renderKey !== key) { quotaEl.replaceChildren(...rows); quotaEl.renderKey = key; }
-      quotaEl.setAttribute('data-stale', stale ? 'true' : 'false');
-      if (quotaStatus) quotaStatus.textContent = label ? say(label) + ' quota · ' +
-        (age === null ? 'not read yet' : 'read ' + agoText(age)) +
-        (reading?.plan ? ' · ' + String(reading.plan).replace(/^max_(\d+)x$/i, 'Max $1×') : '') +
-        (stale ? ' · stale' : '') + (view.quotaBusy.has(label) ? ' · updating…' : '') +
-        (retryAt ? ' · rate limited · next read in ' + untilText(retryAt - Date.now()) : '') +
-        (failed ? ' · last refresh failed: ' + failed : '') : '';
-      if (refreshButton) refreshButton.textContent = retryAt ? 'Waiting · ' + untilText(retryAt - Date.now()) : 'Refresh quota';
+      quotaEl.setAttribute('data-stale', String(!!reading?.saved || !!failed));
+      if (quotaStatus) quotaStatus.textContent = say(label) + ' quota' + (reading?.account?.plan ? ' · ' + reading.account.plan : '') +
+        (view.quotaBusy.has(label) ? ' · updating…' : '') + (failed ? ' · last refresh failed: ' + failed : '');
+      if (refreshButton) refreshButton.textContent = 'Refresh quota';
     }
 
     async function readQuota(label, force = false) {
@@ -349,10 +269,10 @@
       view.quotaBusy.add(label);
       paintQuota();
       try {
-        const result = await readJson('/api/usage?account=' + encodeURIComponent(label) + (force ? '&refresh=1' : ''));
+        const result = await readJson('/api/usage?account=' + encodeURIComponent('claude:' + label));
         const data = result.body;
         if (!result.ok || data?.schemaVersion !== 1 || data.backend !== 'usage') throw new Error(data?.error || 'HTTP ' + result.status);
-        if (data.claude && data.claude.account?.label !== label) throw new Error('account label mismatch; quota not shown');
+        if (!data.accounts?.some(r => r.id === 'claude:' + label)) throw new Error('account label mismatch; quota not shown');
         view.quotas.set(label, { ...data, receivedAt: Date.now() }); view.quotaErrors.delete(label);
       } catch (error) { view.quotaErrors.set(label, error.message); }
       finally {
@@ -402,6 +322,7 @@
       }
       renewal?.observe(view.status, view.statusError);
       paint();
+      void readNeon();
       if (quotaEl) for (const row of view.status?.accounts || []) {
         if (view.labels.includes(row.label) && row.enrolled !== false) void readQuota(row.label);
       }
@@ -490,146 +411,67 @@
   //   id=opc-pane@neonRows,
   //   slice_labels=opc-pane,opc-neon-usage,
   //   kind=ast,
-  //   comment=Render supplied legacy Neon detail fields for desktop and phone without fetching or acting: native/manual/pool/history values and response-declared next-read time remain labelled by their input, not proof the current producer supplies them. Operator text keeps native sign-in, complete explicit-identity registry enrollment, and the unresolved manual-attribution feature distinct.,
+  //   comment=Render every Neon account from the one usage reply for desktop and phone marking the engine-owned active login and displaying live windows or dated saved readings including before-reset percentages. This is presentation only with no native action or legacy cache fields.,
   // ]
   function neonRows(neon, now) {
     const rows = [];
-    const note = (text, extra) => {
-      const node = document.createElement('div');
-      node.className = 'account-quota-note' + (extra ? ' ' + extra : '');
-      node.textContent = text; rows.push(node); return node;
-    };
-    const row = (name, percent, detail, title) => {
-      const node = document.createElement('div'); node.className = 'account-quota';
-      const label = document.createElement('span'); label.className = 'account-quota-label'; label.textContent = name;
-      const figure = document.createElement('strong'); figure.className = 'account-quota-percent'; figure.textContent = percent;
-      const sub = document.createElement('span'); sub.className = 'account-quota-reset'; sub.textContent = detail || '';
-      node.append(label, figure, sub);
-      if (title) node.title = title;
-      rows.push(node); return node;
-    };
-    if (!neon || typeof neon !== 'object') {
-      note('Neon quota is unknown: this response has no Neon account reading.');
-      return rows;
-    }
-    const stamp = seconds => {
-      try { return new Date(seconds * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); }
-      catch (error) { return ''; }
-    };
-    const ago = seconds => !Number.isFinite(seconds) ? 'age unknown' : seconds < 45 ? 'just now' :
-      seconds < 3600 ? Math.round(seconds / 60) + ' min old' : Math.round(seconds / 360) / 10 + ' h old';
-    const span = seconds => {
-      const minutes = Math.max(0, Math.round(seconds / 60));
-      return minutes < 60 ? minutes + 'm' : minutes < 1440 ? Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm' :
-        Math.floor(minutes / 1440) + 'd ' + Math.floor(minutes % 1440 / 60) + 'h';
-    };
-    const leftOf = window => {
-      if (!window || typeof window !== 'object') return null;
-      const used = Number.isFinite(window.percent_used) ? window.percent_used
-        : window.unit === 'percent' && Number.isFinite(window.used) ? window.used : null;
-      return used === null ? null : Math.max(0, Math.min(100, 100 - used));
-    };
-    const resetOf = window => {
-      const at = Number.isFinite(window.resets_at) ? window.resets_at : null;
-      if (at === null) return 'reset time unknown';
-      return at <= now ? 'reset passed — new reading needed' : 'resets ' + stamp(at) + ' · in ' + span(at - now);
-    };
-    const amountOf = (window, pooled) => {
-      if (window.unit === 'usd' && Number.isFinite(window.used) && Number.isFinite(window.limit)) {
-        return '$' + window.used.toFixed(2) + ' of $' + window.limit + (pooled ? ' estimated equivalent API value' : ' API value');
-      }
-      return Number.isFinite(window.used) && Number.isFinite(window.limit) ? window.used + ' of ' + window.limit + ' ' + (window.unit || '') : '';
-    };
-    const accounts = Array.isArray(neon.accounts) ? neon.accounts : [];
-    if (neon.error) note('Neon read failed: ' + neon.error, 'account-quota-stale-inline');
-    if (!accounts.length) {
-      note('Neon room unknown: no Neon account reading yet' + (neon.error ? '.' : ' (none enrolled or readable).'));
-    }
+    const accounts = neon?.accounts?.filter(r => r.provider === 'neon') || [];
+    const active = neon?.providers?.find(p => p.provider === 'neon')?.active;
+    if (!active) rows.push(noteRow('Neon active login not known'));
     for (const reading of accounts) {
-      const data = reading && typeof reading === 'object' ? reading : {};
-      const source = data.provider_data && typeof data.provider_data === 'object' ? data.provider_data : {};
-      const measurement = ['native', 'manual', 'pooled_estimate'].includes(source.measurement) ? source.measurement : 'unknown';
-      const state = ['current', 'historical', 'pooled', 'missing'].includes(source.observation_state) ? source.observation_state : 'missing';
-      const measuredPool = measurement === 'pooled_estimate' || state === 'pooled';
-      const pooled = measuredPool || data.id === 'neon:host';  // the reserved entry for pooled host history
-      const account = data.account && typeof data.account === 'object' ? data.account : {};
-      const label = pooled ? 'Pooled estimate · all Neon calls' :
-        String(account.label || account.identity || data.id || 'Neon account');
-      // Attribution is evidence about the binding, never a native identity proof. The operator's
-      // declaration is named plainly beside the account; the App never assigns it retroactively.
-      const attribution = !pooled && source.attribution && typeof source.attribution === 'object' ? source.attribution : {};
-      const attributionText = attribution.kind === 'operator_declared' ?
-          'operator-declared as ' + (attribution.label || 'an enrolled label') +
-            (attribution.identity ? ' (' + attribution.identity + ')' : '') +
-            (Number.isFinite(attribution.declared_at) ? ' at ' + stamp(attribution.declared_at) : '') +
-            ' · not native identity verification' :
-        attribution.kind === 'native_verified' ? 'native identity verified' : '';
-      const activeText = pooled ? '' : account.active === true ?
-          (attribution.kind === 'operator_declared' ? 'operator-declared active login' : 'active login') :
-        account.active === false ? 'not the operator-declared login' : 'active login not provable';
-      const title = [label, account.identity && account.identity !== account.label ? account.identity : '',
-        account.plan ? 'plan ' + account.plan : '', account.binding, data.source,
-        pooled ? 'not cash and not a named account' : [attributionText, activeText].filter(Boolean).join(' · ')]
-        .filter(Boolean).join(' · ');
-      const observed = Number.isFinite(data.observed_at) ? data.observed_at : null;
-      const age = Number.isFinite(data.age_seconds) ? data.age_seconds : observed !== null && now >= observed ? now - observed : null;
-      const seen = observed !== null ? 'as of ' + stamp(observed) + ' (' + ago(age) + ')' : 'observation time unknown';
-      const windows = (Array.isArray(data.windows) ? data.windows : []).filter(window => window && typeof window === 'object');
-      const observedWindows = (Array.isArray(source.observed_windows) ? source.observed_windows : [])
-        .filter(window => window && typeof window === 'object');
-      const observedFor = window => observedWindows.find(row =>
-        String(row.id || '') === String(window.id || '') || String(row.label || '') === String(window.label || ''));
-      const expired = new Set(Array.isArray(source.expired_windows) ? source.expired_windows.map(String) : []);
-      const manual = source.manual_reading && typeof source.manual_reading === 'object' ? source.manual_reading : null;
-      const manualText = manual && Number.isFinite(manual.taken_at) ?
-        'hand reading taken ' + stamp(manual.taken_at) + (manual.taken_by ? ' by ' + manual.taken_by : '') : '';
-      const statusSub = [measuredPool ? 'pooled estimated equivalent room — not cash and not a named account' :
-          measurement === 'native' ? 'native last reading' : measurement === 'manual' ? 'hand reading' : 'pooled history estimate unknown',
-        seen, manualText, attributionText, activeText].filter(Boolean).join(' · ');
-      if (state === 'missing' || measurement === 'unknown') {
-        row(label, '—', 'room unknown' + (data.error ? ': ' + data.error : ' · ' + statusSub), title);
-        continue;
-      }
-      if (state === 'historical' || data.ok !== true) {
-        // A failed newer read or a historical observation keeps its last observed percentages,
-        // dated, and says plainly that the current room is unknown. Never current, never a refill.
-        const last = observedWindows.length ? observedWindows : windows;
-        row(label, '—', [state === 'historical' ? 'historical · current room unknown' :
-          'current reading unavailable · current room unknown', seen, manualText, attributionText, activeText]
-          .filter(Boolean).join(' · '), title);
-        last.forEach(window => {
-          const left = leftOf(window);
-          if (left === null) return;
-          const id = String(window.id || '');
-          const passed = expired.has(id) || expired.has(String(window.label || ''));
-          row(String(window.label || window.kind || id || 'window'), Math.round(left) + '% left at last observation',
-            [seen, 'current room unknown', passed ? 'reset passed — new reading needed' : resetOf(window)]
-              .filter(Boolean).join(' · '),
-            title + ' · last observation, not the current room');
-        });
-        continue;
-      }
-      row(label, windows.length ? '' : '—', statusSub, title);
-      windows.forEach(window => {
-        const key = String(window.id || window.label || '');
-        const passed = expired.has(key) || expired.has(String(window.label || ''));
-        const observed = passed ? observedFor(window) : null;
-        const left = passed ? leftOf(observed) : leftOf(window);
-        const name = String(window.label || window.kind || window.id || 'window');
-        const parts = passed ?
-          [observed ? 'last observed ' + seen : '', 'current room unknown', 'reset passed — new reading needed'] :
-          [amountOf(window, pooled), resetOf(window)];
-        row(name, left === null ? '—' : Math.round(left) + '% left' + (passed ? ' at last observation' : ''),
-          parts.filter(Boolean).join(' · '),
-          title + (window.scope === 'product' ? ' · product scope' : window.scope === 'model' ? ' · model scope' : ''));
-      });
+      rows.push(noteRow(reading.account.label + (reading.id === active ? ' · active login' : '') +
+        (reading.account.plan ? ' · plan ' + reading.account.plan : '')));
+      rows.push(...quotaRows(neon, reading.id, now));
+      if (reading.provider_data?.validation_required)
+        rows.push(noteRow('validation_required' + (reading.provider_data.validation_url ? ': ' + reading.provider_data.validation_url : '')));
     }
-    const next = Number.isFinite(neon.next_read_at) ? neon.next_read_at : null;
-    if (next !== null) note('Response-declared next Neon read ' + stamp(next) +
-      (next > now ? ' · in ' + span(next - now) : ' · due now'));
-    note('Native sign-in is yours to run outside the App: agy acp --login');
-    note('Registry enrollment uses oc.sh subscriptions enroll neon:LABEL --identity NATIVE_ID with the actual public identity. ' +
-      'Enrollment does not sign in or prove the active login. Manual Neon attribution remains unresolved.');
+    if (!accounts.length) rows.push(noteRow('Neon: not read'));
+    rows.push(noteRow('Native sign-in: agy acp --login'));
+    return rows;
+  }
+
+  function noteRow(text) {
+    const node = document.createElement('div'); node.className = 'account-quota-note'; node.textContent = text; return node;
+  }
+  function quotaRows(data, id, now) {
+    const reading = data?.accounts?.find(r => r.id === id), rows = [];
+    const saved = reading?.status !== 'ok' && reading?.saved;
+    const current = reading?.status === 'ok' ? reading : saved;
+    const stamp = value => Number.isFinite(value) ? new Date(value * 1000).toLocaleString() : 'time not known';
+    if (!current) rows.push(noteRow(reading ? reading.status + (reading.error ? ': ' + reading.error : '') + ' · not read' : 'Reading quota…'));
+    else {
+      if (saved) rows.push(noteRow('Saved reading · ' + reading.status + (reading.error ? ': ' + reading.error : '')));
+      for (const w of current.windows || []) {
+        const raw = w.raw?.window || w, observed = saved ? w.observed_at : reading.observed_at;
+        const clock = Number.isFinite(observed) ? 'read ' + stamp(observed) : 'sampled ' + stamp(w.last_sampled_at);
+        quotaRow(raw.label || w.window || w.id || 'Window', w, now, rows, !!saved);
+        rows.push(noteRow((saved ? 'Saved · ' : '') + clock +
+          (saved && Number.isFinite(w.resets_at) && w.resets_at <= now ? ' before the reset at ' + stamp(w.resets_at) + '; has not been read since.' : '')));
+      }
+      if (reading.provider === 'claude') {
+        const windows=(current.windows || []).map(w=>w.raw?.window || w);
+        for (const [label, predicate] of [
+          ['Weekly', w=>w.kind === 'weekly_all' || w.kind === 'seven_day' || (w.kind === 'weekly' && w.scope !== 'model')],
+          ['Fable weekly', w=>w.kind === 'weekly_scoped' || (w.kind === 'weekly' && w.scope === 'model')],
+        ]) if (!windows.some(predicate)) {
+          quotaRow(label, {}, now, rows);
+          rows.push(noteRow(label + ': not read'));
+        }
+      }
+      if (!current.windows?.length && !current.balances?.length) rows.push(noteRow('Window not read'));
+      for (const b of current.balances || []) {
+        const raw = b.raw?.balance || b;
+        rows.push(noteRow((raw.label || raw.id || b.window || 'Balance') + ': ' +
+          (Number.isFinite(b.remaining) ? b.remaining + ' ' + (b.unit || raw.currency || '') + ' left' : 'figure not known') +
+          (saved ? ' · saved · ' + (Number.isFinite(b.observed_at) ? 'read ' + stamp(b.observed_at) : 'sampled ' + stamp(b.last_sampled_at)) : '')));
+      }
+      if (reading.provider_data?.extra_usage?.is_enabled) rows.push(noteRow('Extra usage is on'));
+      if (reading.provider_data?.limit_reached) rows.push(noteRow('Provider reported limit reached'));
+      for (const [model, m] of Object.entries(reading.models || {}))
+        rows.push(noteRow(model + ': ' + (m.available === true ? 'available' : m.available === false ? 'not available' : 'availability not known')));
+    }
+    if (reading?.account?.binding) rows.push(noteRow(reading.account.binding));
+    if (data?.saved_error) rows.push(noteRow('saved readings unavailable: ' + data.saved_error));
     return rows;
   }
 
@@ -637,7 +479,7 @@
     const node = document.createElement('div'); node.className = 'account-quota m-meter';
     const at = typeof w.resets_at === 'number' ? w.resets_at : Date.parse(w.resets_at) / 1000;
     const expired = Number.isFinite(at) && at <= now;
-    const percent = Number.isFinite(w.percent) && (historical || !expired) ? Math.max(0, Math.min(100, w.percent)) : null;
+    const percent = Number.isFinite(w.percent_used) ? w.percent_used : null;
     const label = document.createElement('span'); label.className = 'account-quota-label m-meter-label'; label.textContent = name;
     const figure = document.createElement('strong'); figure.className = 'account-quota-percent m-meter-percent';
     figure.textContent = percent === null ? '— used' : Math.round(percent) + '% used';
@@ -659,7 +501,7 @@
     rows.push(node);
   }
 
-  window.OCAccounts = { mount, get: root => instances.get(root), labelsOf, caption: accountCaption, fitAccountSheets, neonRows };
+  window.OCAccounts = { mount, get: root => instances.get(root), labelsOf, caption: accountCaption, fitAccountSheets, neonRows, quotaRows };
   document.addEventListener('toggle', event => {
     if (event.target.matches?.('.account-details')) fitAccountSheets();
   }, true);

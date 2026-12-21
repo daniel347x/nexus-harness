@@ -12,13 +12,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server  # noqa: E402
 
 
-@pytest.mark.parametrize("status, stdout, accepted", [
-    (0, '{"ok": true}', True),
-    (1, '{"ok": false, "status": "not_known", "access": "lapsed"}', True),
-    (2, '{"ok": false}', False),
-    (1, "{bad JSON", False),
+@pytest.mark.parametrize("status, stdout, code", [
+    (0, '{"schemaVersion": 1, "backend": "usage", "accounts": []}', 200),
+    (1, '{"schemaVersion": 1, "backend": "usage", "status": "registry_error"}', 503),
+    (2, '{"ok": false}', 503),
+    (1, "{bad JSON", 503),
 ])
-def test_rev4_c23_cli_non_success_is_still_a_usage_reading(monkeypatch, status, stdout, accepted):
+def test_usage_truth_child_exit_is_the_http_status(monkeypatch, status, stdout, code):
     calls = []
     def run(command, **kwargs):
         calls.append((command, kwargs))
@@ -30,9 +30,10 @@ def test_rev4_c23_cli_non_success_is_still_a_usage_reading(monkeypatch, status, 
     handler.command = "GET"
     handler.server = SimpleNamespace()
     handler._json = lambda code, body: (code, body)
-    if accepted:
-        assert handler._usage_route("account=third") == (200, json.loads(stdout))
+    actual, body = handler._usage_route("account=claude:third")
+    assert actual == code
+    if stdout != "{bad JSON":
+        assert body == json.loads(stdout)
     else:
-        with pytest.raises((subprocess.CalledProcessError, ValueError)):
-            handler._usage_route("account=third")
-    assert calls[0][0][-2:] == ["--account", "third"]
+        assert body["status"] == "request_failed"
+    assert calls[0][0][-2:] == ["--account", "claude:third"]

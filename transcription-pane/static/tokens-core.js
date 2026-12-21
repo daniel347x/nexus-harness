@@ -491,19 +491,22 @@ const opcTokensCore = (() => {
     if (!meter) return out('unknown', [['tk-pdim', 'needs a pane-server restart']],
       [pill.name + ': this view ends before the ledger’s edge, and the pane server does not send the meter’s reading at the edge yet. Restart it once.']);
     const head = pill.name + ' now · the meter at the ledger’s edge (' + fmtET(edge, {date: false}) + ')' + (pill.plan ? ' · ' + pill.plan : '');
+    const savedClock = x => x.saved ? 'saved · ' + (finite(x.observedAt) ? 'read ' : 'sampled ') + whole(x.at) : read(x.at);
     const w = meterWindow(meter.windows), b = meter.balance;
     if (w) {
-      const passed = finite(w.resetsAt) && w.resetsAt <= now, old = !!w.stale || passed, used = fmtUsed(w.used) + ' of ' + windowWords(w), est = w.estimated ? ' (est.)' : '';
+      const passed = finite(w.resetsAt) && w.resetsAt <= now, old = !!w.stale || passed,
+        used = (finite(w.used) ? fmtUsed(w.used) : 'figure not known') + ' of ' + windowWords(w), est = w.estimated ? ' (est.)' : '';
       const reset = !finite(w.resetsAt) ? 'no reset time' : passed ? 'has reset since' : when(w.resetsAt);
-      const lines = meter.windows.map(x => (x.label || x.id) + ': ' + (finite(x.used) ? fmtPoints2(x.used) + '% used' : 'not read') + (x.estimated ? ' (an estimate: our own calls at list prices)' : '') + ' · ' + read(x.at)
+      const lines = meter.windows.map(x => (x.label || x.id) + ': ' + (finite(x.used) ? fmtPoints2(x.used) + '% used' : 'figure not known') + (x.estimated ? ' (an estimate: our own calls at list prices)' : '') + ' · ' + savedClock(x)
         + (x.stale ? ', ' + ago(x.at) : '') + ' · ' + (!finite(x.resetsAt) ? 'no reset time' : x.resetsAt <= now ? 'its reset (' + whole(x.resetsAt) + ') has passed since' : 'resets ' + whole(x.resetsAt) + ', in ' + fmtDuration(x.resetsAt - now))
+        + (x.saved && finite(x.resetsAt) && x.resetsAt <= now ? ' · read at that time before the reset; has not been read since' : '')
         + (meter.windows.length > 1 && x === w ? ' · the one on the line' : ''));
-      return out(old ? 'old' : 'ok', [['tk-pnow', used], ['tk-pdim', est + (old ? ' ' + ago(w.at) : '') + ' · ' + reset]], [head, ...lines, ...METER_MEANING]);
+      return out(old ? 'old' : 'ok', [['tk-pnow', used], ['tk-pdim', est + (w.saved ? ' · saved' : '') + (old ? ' ' + ago(w.at) : '') + ' · ' + reset]], [head, ...lines, ...METER_MEANING]);
     }
     if (b) {
-      const old = !!b.stale, left = fmtUsd(b.remaining) + ' left';
+      const old = !!b.stale, left = finite(b.remaining) ? fmtUsd(b.remaining) + ' left' : 'balance not known';
       return out(old ? 'old' : 'ok', [['tk-pnow', left], ['tk-pdim', (old ? ' ' + ago(b.at) : '') + ' · no reset']],
-        [head, (b.label || 'balance') + ': ' + fmtUsd(b.remaining) + ' left · ' + read(b.at) + (old ? ', ' + ago(b.at) : '') + ' · a cash balance has no window and no reset, so no percent',
+        [head, (b.label || 'balance') + ': ' + left + ' · ' + savedClock(b) + (old ? ', ' + ago(b.at) : '') + ' · a cash balance has no window and no reset, so no percent',
           'This line is the balance itself, now. It is the same in every view and under the pointer.', 'The pill’s own number is another thing: the dollars an hour of this view, or of the bar you point at, and the days the balance lasts at that pace.']);
     }
     if (Array.isArray(meter.split)) return out('none', [['tk-pdim', 'now metered as ' + meter.split.length + ' pill' + (meter.split.length === 1 ? '' : 's')]],

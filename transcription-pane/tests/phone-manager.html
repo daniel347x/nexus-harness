@@ -61,17 +61,17 @@
       }
       if(u.pathname==='/api/chatgpt/accounts')return json({schemaVersion:1,backend:'chatgpt-accounts',available:true,
         active:{known:true,credential_id:'fixture-gpt',credential_label:'Fixture GPT'},accounts:[],operation:null});
-      if(u.pathname==='/api/chatgpt/usage')return json({schemaVersion:1,backend:'chatgpt-usage',credentialId:q.credentialId,
-        quotaState:'unavailable',now:phoneFixture.now/1000,ageSeconds:null,refreshing:false,chatgpt:{ok:false,error:'Fixture quota is not enrolled'}});
       if(u.pathname==='/api/usage'){
-        const now=phoneFixture.now/1000,work=q.account==='work';
-        if(q.account){
-          phoneFixture.accountUsageReads.push(q);
-          return json({schemaVersion:1,backend:'usage',ageSeconds:70,refreshing:false,now,claude:{ok:true,account:{label:q.account},windows:[
-            {label:'weekly',kind:'weekly_all',percent:work?81:45,resets_at:new Date((now+(work?172800:50400))*1000).toISOString()},
-            {label:'Fable weekly',kind:'weekly_scoped',percent:work?63:40,resets_at:new Date((now+(work?259200:50400))*1000).toISOString()}]}});
-        }
-        return json({schemaVersion:1,backend:'usage',now,ageSeconds:70,refreshing:false,claude:{ok:true,windows:[],reset_credits:[]},neon:{ok:false,accounts:[]}});
+        const now=phoneFixture.now/1000;
+        if(q.account)phoneFixture.accountUsageReads.push(q);
+        const accounts=['personal','work'].map(label=>{
+          const work=label==='work';return {id:'claude:'+label,provider:'claude',status:'ok',ok:true,
+            account:{label,active:label==='personal'},observed_at:now-70,banked_resets:[],windows:[
+              {id:'weekly',label:'weekly',kind:'weekly_all',percent_used:work?81:45,resets_at:now+(work?172800:50400)},
+              {id:'fable',label:'Fable weekly',kind:'weekly_scoped',scope:'model',model:'Fable',percent_used:work?63:40,resets_at:now+(work?259200:50400)}]};
+        }).filter(r=>!q.account||r.id===q.account);
+        return json({schemaVersion:1,backend:'usage',generated_at:now,saved_error:null,accounts,
+          providers:[{provider:'claude',active:'claude:personal'}]});
       }
       if(u.pathname==='/api/read-aloud/item')return json({schemaVersion:1,backend:'read-aloud',found:true,id:'item-phone',
         item:{id:'item-phone',key:{backend:'claude',conversation:sid,message:'assistant-1',part:'text'},sourceHash:'0'.repeat(64),
@@ -166,7 +166,7 @@
         a('[data-account-viewing]').textContent==='Viewing Work quota\nNOT the default for new work · Personal is default for new work'&&work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&w.getComputedStyle(personal).outlineColor===personalRing&&
         w.getComputedStyle(work).outlineStyle==='solid'&&w.getComputedStyle(work).outlineColor==='rgb(255, 180, 84)'&&phoneFixture.accountPosts.length===0&&
-        switcher.textContent==='Move everything now (restart) · Work'&&!switcher.disabled&&phoneFixture.accountUsageReads.some(q=>q.account==='work'&&q.refresh===undefined));
+        switcher.textContent==='Move everything now (restart) · Work'&&!switcher.disabled&&phoneFixture.accountUsageReads.some(q=>q.account==='claude:work'&&q.refresh===undefined));
       switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!accountApi.state.submitting);
       const posted=phoneFixture.accountPosts[0];
       check('phone: only explicit Switch posts once with label and operation ID, with no sessionStorage journal or cancel button',

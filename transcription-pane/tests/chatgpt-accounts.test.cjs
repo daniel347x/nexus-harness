@@ -33,18 +33,20 @@ function status({active=A,known=true,operation=null,available=true,rows,error=nu
   return {schemaVersion:1,backend:'chatgpt-accounts',available,error,mapping:{configured:true},operation,
     active:{known,credential_id:known?active:null,credential_label:active===A?LABEL_A:LABEL_B,detail:known?'Native public readback':'Native selection unknown'},
     accounts:rows || [{id:A,label:LABEL_A,method:'chatgpt-token-sharing',active:active===A,quota:{state:'mapped',label:'fixture-a',authPresent:true}},
-      {id:B,label:LABEL_B,method:'chatgpt-token-sharing',active:active===B,quota:{state:'unmapped',label:null,authPresent:false}}]};
+      {id:B,label:LABEL_B,method:'chatgpt-token-sharing',active:active===B,quota:{state:'mapped',label:'fixture-b',authPresent:true}}]};
 }
 function receipt(phase='pending', credentialId=B, id='gpt-operation-1') {
   return {id,credentialId,label:credentialId===A?LABEL_A:LABEL_B,phase,detail:'Fixture native selection '+phase,
     attempted:phase!=='pending',startedAt:1,updatedAt:2,finishedAt:['pending','attempting'].includes(phase)?null:3,activeAtFinish:credentialId};
 }
 function quota(id=A, overrides={}) {
-  return {schemaVersion:1,backend:'chatgpt-usage',credentialId:id,quotaState:'mapped',now:NOW/1000,observedAt:NOW/1000-70,
-    ageSeconds:70,refreshing:false,retryAt:null,error:null,chatgpt:{ok:true,account:{label:id===A?'fixture-a':'fixture-b',opencode_credential_id:id,
-      active:id===A,binding:'Operator mapping only; not independent identity verification.'},plan:id===A?'Fixture Pro':'Fixture Plus',
-      windows:[{label:'weekly',percent:id===A?39:72,resets_at:NOW/1000+7200}],models:{Astra:{available:true,available_at:null}},
-      reset_credits:[{expires_at:NOW/1000+3600,granted_at:NOW/1000-10,title:'Fixture grant'}]},...overrides};
+  return {schemaVersion:1,backend:'usage',generated_at:NOW/1000,saved_error:null,providers:[],accounts:[
+    {id:'chatgpt:'+(id===A?'fixture-a':'fixture-b'),provider:'chatgpt',status:'ok',ok:true,observed_at:NOW/1000-70,
+      account:{label:id===A?'fixture-a':'fixture-b',active:id===A,plan:id===A?'Fixture Pro':'Fixture Plus',
+        binding:'Operator mapping only; not independent identity verification.'},
+      windows:[{id:'weekly',kind:'weekly',label:'weekly',percent_used:id===A?39:72,resets_at:NOW/1000+7200}],
+      models:{Astra:{available:true,available_at:null}},banked_resets:[
+        {expires_at:NOW/1000+3600,granted_at:NOW/1000-10,title:'Fixture grant'}]}],...overrides};
 }
 const observation = (age, category = 'success', source = 'opencode_completion_with_billing_sample') =>
   ({at:new Date(NOW - age * 1000).toISOString(), age_seconds:age, category, source, model:'gpt-6.2-sol'});
@@ -59,7 +61,7 @@ function withEvidence(body, {success = observation(180), failures = [], terminal
 }
 function boot({body=status(),storage=new Map(),route,quotaRoute,openInView}={}) {
   const ui=panel(), requests=[],events=[],timers=new Map(); let clock=NOW,seq=0;
-  const document={readyState:'complete',hidden:false,querySelectorAll:selector=>selector==='[data-chatgpt-accounts]'?[ui.root]:[],
+  const document={readyState:'complete',hidden:false,querySelector:()=>null,querySelectorAll:selector=>selector==='[data-chatgpt-accounts]'?[ui.root]:[],
     createElement:()=>element(),addEventListener(){},dispatchEvent:e=>events.push(e)};
   ui.root.ownerDocument=document;
   class Clock extends Date { static now() { return clock; } }
@@ -70,7 +72,10 @@ function boot({body=status(),storage=new Map(),route,quotaRoute,openInView}={}) 
     fetch:async(url,options={})=>{
       const request={url,method:options.method||'GET',body:options.body?JSON.parse(options.body):null};requests.push(request);
       const u=new URL(url,'http://offline.invalid'); let data;
-      if(u.pathname==='/api/chatgpt/usage') data=quotaRoute?await quotaRoute(u.searchParams.get('credentialId'),request):quota(u.searchParams.get('credentialId'));
+      if(u.pathname==='/api/usage') {
+        const id=u.searchParams.get('account')==='chatgpt:fixture-a'?A:B;
+        data=quotaRoute?await quotaRoute(id,request):quota(id);
+      }
       else data=route?await route(request):typeof body==='function'?body():body;
       if(data instanceof Error)throw data;
       const answer=data?.httpStatus?data:{httpStatus:200,data};
@@ -117,10 +122,10 @@ test('a direct quota reading names the envelope gap without inventing quota or d
   assert.equal(posts(p).length,0);
 });
 
-test('quota comments name the direct producer and retain the missing display requirements',()=>{
-  assert.match(source,/direct oc_usage\.chatgpt_account_usage reading/);
-  assert.match(source,/not a server cache or renewal/);
-  assert.match(source,/Banked, historical and independent failure displays remain required/);
+test('quota reads the usage owner by the enrolled label while keeping Switch independent',()=>{
+  assert.match(source,/enrolled label/);
+  assert.match(source,/USAGE = '\/api\/usage'/);
+  assert.doesNotMatch(source,/chatgpt-usage/);
 });
 
 test('renewal guide opens the Anchor Point in View without an account request or Switch state change',async()=>{
@@ -146,7 +151,7 @@ test('renewal guide opens the Anchor Point in View without an account request or
 
 test('active-change: the quota view follows an external switch, not the old 92% reading',async()=>{
   let active=A;const work=deferred();
-  const reading=id=>{const q=quota(id);q.chatgpt.windows[0].percent=id===A?92:1;return q;};
+  const reading=id=>{const q=quota(id);q.accounts[0].windows[0].percent_used=id===A?92:1;return q;};
   const p=boot({body:()=>status({active}),quotaRoute:id=>id===B?work.promise:reading(id)});await tick();
   assert.match(p.ui.quotas.text,/92% used/);
   active=B;await p.api.refresh();await tick();
@@ -154,7 +159,7 @@ test('active-change: the quota view follows an external switch, not the old 92% 
   assert.equal(p.api.snapshot().shown,B,'a changed native active ID moves the quota view too');
   assert.doesNotMatch(p.ui.quotas.text,/92% used/,'old-account quota disappears before the new read lands');
   work.resolve(reading(B));await tick();
-  assert.match(p.ui.quotas.text,/1% used/);assert.equal(p.api.snapshot().quota.credentialId,B);
+  assert.match(p.ui.quotas.text,/1% used/);assert.equal(p.api.snapshot().quota.accounts[0].id,'chatgpt:fixture-b');
   assert.equal(posts(p).length,0,'following is read-only, even for a CLI/Manager switch');
 });
 
@@ -180,7 +185,7 @@ test('active-change: a late old-account quota cannot repaint the automatic new-a
   let active=A;const old=deferred();
   const p=boot({body:()=>status({active}),quotaRoute:id=>id===A?old.promise:quota(id)});await tick();
   active=B;await p.api.refresh();await tick();old.resolve(quota(A));await tick();
-  assert.equal(p.api.snapshot().shown,B);assert.equal(p.api.snapshot().quota.credentialId,B);
+  assert.equal(p.api.snapshot().shown,B);assert.equal(p.api.snapshot().quota.accounts[0].id,'chatgpt:fixture-b');
   assert.match(p.ui.quotas.text,/72% used/);assert.doesNotMatch(p.ui.quotas.text,/39% used/);
   assert.equal(p.ui.plan.textContent,'Fixture Plus');assert.match(p.ui.banked.text,/Studio/);
 });
@@ -211,39 +216,41 @@ test('view buttons only read the chosen quota; viewed/active states and optional
   assert.match(p.ui.viewing.textContent,/NOT the active account/);assert.match(p.ui.quotas.text,/72% used/);
   assert.match(p.ui.quotas.text,/Operator mapping only; not independent identity verification/);
   assert.match(p.ui.banked.text,/Banked resets · Studio/);assert.equal(p.ui.plan.textContent,'Fixture Plus');assert.equal(p.ui.switch.disabled,false);
-  assert.ok(p.requests.some(r=>r.url==='/api/chatgpt/usage?credentialId='+encodeURIComponent(B)));
+  assert.ok(p.requests.some(r=>r.url==='/api/usage?account=chatgpt%3Afixture-b'));
   assert.ok(p.requests.every(r=>!r.url.includes('refresh=1')));
-  p.ui.refresh.listeners.click();await tick();assert.ok(p.requests.some(r=>r.url.endsWith('&refresh=1')));
+  const reads=p.requests.length;p.ui.refresh.listeners.click();await tick();assert.ok(p.requests.length>reads);
+  assert.ok(p.requests.every(r=>!r.url.includes('refresh=1')));
   assert.ok(p.requests.every(r=>!r.url.includes('renew=1')),'GPT quota reads never request a Claude renewal');
 });
 
 for(const quotaState of ['unmapped','invalid','unverified'])test(quotaState+' quota never disables a valid native Switch or claims zero banked resets',async()=>{
-  const p=boot({quotaRoute:id=>quota(id,{quotaState,ageSeconds:null,chatgpt:{ok:false,error:'Optional quota '+quotaState,account:{opencode_credential_id:id}}})});
+  const p=boot({quotaRoute:id=>{const q=quota(id),r=q.accounts[0];r.ok=false;r.status='not_known';r.error='Optional quota '+quotaState;r.windows=[];r.banked_resets=null;return q;}});
   await tick();p.api.viewAccount(B);await tick();
-  assert.match(p.ui.quotas.text,/Quota unknown/);assert.match(p.ui.banked.text,/unknown · not a verified zero/);
+  assert.match(p.ui.quotas.text,/not_known/);assert.match(p.ui.banked.text,/unknown · not a verified zero/);
   assert.equal(p.ui.switch.disabled,false);assert.equal(posts(p).length,0);
 });
 
-test('stale/unknown quota and exhausted percentages disclose history but never gate the switch',async()=>{
-  const q=quota(B,{ageSeconds:900,error:'Last provider read failed',retryAt:NOW/1000+600});
-  q.chatgpt={...q.chatgpt,ok:false,stale:true,windows:[{label:'weekly',percent:100,resets_at:NOW/1000+3600}]};
+test('saved quota and exhausted percentages disclose history but never gate the switch',async()=>{
+  const q=quota(B),r=q.accounts[0];
+  r.status='auth_needed';r.ok=false;r.error='Last provider read failed';
+  r.saved={windows:[{label:'weekly',percent_used:100,resets_at:NOW/1000+3600,observed_at:NOW/1000-900,last_sampled_at:NOW/1000-800}],balances:[]};r.windows=[];
   const p=boot({quotaRoute:id=>id===B?q:quota(id)});await tick();p.api.viewAccount(B);await tick();
-  assert.equal(p.ui.quotas.getAttribute('data-stale'),'true');assert.match(p.ui.quotas.text,/Codex quota is stale/);
-  assert.match(p.ui.quotas.text,/100% used/);assert.match(p.ui.quotas.text,/historical availability/);
-  assert.match(p.ui.banked.text,/as of the historical reading/);assert.match(p.ui['quota-status'].textContent,/next read in 10m/);
+  assert.equal(p.ui.quotas.getAttribute('data-stale'),'true');assert.match(p.ui.quotas.text,/Saved reading/);
+  assert.match(p.ui.quotas.text,/100% used/);assert.match(p.ui.quotas.text,/Saved · read/);
   assert.equal(p.ui.switch.disabled,false);
 });
 
-test('a stale Codex reading is a quiet warning with a stale foot, while its numbers stay readable',async()=>{
-  const q=quota(B,{ageSeconds:900,error:'Last provider read failed',retryAt:NOW/1000+600});
-  q.chatgpt={...q.chatgpt,ok:false,stale:true,windows:[{label:'weekly',percent:100,resets_at:NOW/1000+3600}]};
+test('a saved Codex reading is labelled with its sample time when its observation clock is absent',async()=>{
+  const q=quota(B),r=q.accounts[0];
+  r.status='auth_needed';r.ok=false;
+  r.saved={windows:[{label:'weekly',percent_used:100,resets_at:NOW/1000-1,observed_at:null,last_sampled_at:NOW/1000-900}],balances:[]};r.windows=[];
   const p=boot({quotaRoute:id=>id===B?q:quota(id)});await tick();p.api.viewAccount(B);await tick();
   const notice=p.ui.quotas.children[0];
   assert.ok(notice,'the stale warning is the first quota row');
-  assert.equal(notice.className,'gpt-meter-warning');
-  assert.match(p.ui.quotas.text,/Codex quota is stale/);
+  assert.match(notice.textContent,/Saved reading/);
+  assert.match(p.ui.quotas.text,/Saved · sampled/);
   assert.match(p.ui.quotas.text,/100% used/, 'the historical percentage stays readable');
-  assert.match(p.ui['quota-status'].textContent,/read 15m ago · stale/);
+  assert.match(p.ui.quotas.text,/before the reset.*not been read since/);
   assert.equal(p.ui.switch.disabled,false,'stale quota never gates the native Switch');
 });
 
@@ -276,7 +283,7 @@ test('absent or remapped evidence stays unavailable or unverified while quota an
   await p.api.refresh();await tick();
   assert.match(p.ui.evidence.text,/no matching sample/);
   assert.match(p.ui.ledger.text,/Sample cutoff:/);
-  assert.match(p.ui.quotas.text,/39% used/);
+  assert.doesNotMatch(p.ui.quotas.text,/39% used/);
   body=status();await p.api.refresh();await tick();
   assert.match(p.ui.evidence.text,/GPT work evidence unavailable/);
   assert.match(p.ui.ledger.text,/current evidence read has no ledger cutoff/);
@@ -293,10 +300,10 @@ test('the newest typed OpenAI authorization issue is shown once, however old, be
   const latest=observation(240,'authorization_without_http','opencode_native');
   // Generic HTTP/quota/terminal events and older authorization failures alone never qualify.
   const clean=withEvidence(status(),{failures:[...nonAuth],terminal});
-  const cleanPage=boot({body:()=>clean,quotaRoute:id=>{const q=quota(id,{ageSeconds:900});q.error='Last provider read failed';return q;}});await tick();
+  const cleanPage=boot({body:()=>clean});await tick();
   assert.equal(cleanPage.ui['auth-warning'].text,'');
   let body=withEvidence(status(),{failures:[...nonAuth,stale],terminal});
-  const p=boot({body:()=>body,quotaRoute:id=>{const q=quota(id,{ageSeconds:900});q.error='Last provider read failed';return q;}});await tick();
+  const p=boot({body:()=>body});await tick();
   assert.equal(p.ui['auth-warning'].text,`OpenAI authorization problem recorded ${new Date(stale.at).toLocaleString()} (1d 0h ago). The affected login is unknown.`);
   assert.doesNotMatch(p.ui['auth-warning'].text,/Family|Studio|403|terminal/);
   body=withEvidence(status(),{failures:[...nonAuth,stale,latest,grant],terminal});
@@ -304,7 +311,7 @@ test('the newest typed OpenAI authorization issue is shown once, however old, be
   const warning=p.ui['auth-warning'].text;
   assert.equal(warning,`OpenAI authorization problem recorded ${new Date(latest.at).toLocaleString()} (4m ago). The affected login is unknown.`);
   assert.doesNotMatch(warning,/Family|Studio|403|terminal/);
-  assert.match(p.ui.quotas.text,/Codex quota is stale/);
+  assert.match(p.ui.quotas.text,/read/);
   assert.match(p.ui.quotas.text,/72% used/);
   assert.equal(p.ui.switch.disabled,false);
   p.advance(86400);p.api.paintQuota();
@@ -337,34 +344,33 @@ test('superseded GET and late Switch ACK cannot move the current view or erase i
   assert.equal(posts(p).length,1);
 });
 
-test('passed resets remove old percentages and model availability, and expired banked grants disappear',async()=>{
-  const q=quota();q.chatgpt.windows[0].resets_at=q.now-1;q.chatgpt.models.Astra.available_at=q.now-1;q.chatgpt.reset_credits[0].expires_at=q.now-1;
+test('live figures stay reported after a passed reset, and expired banked grants disappear',async()=>{
+  const q=quota();q.accounts[0].windows[0].resets_at=q.generated_at-1;q.accounts[0].banked_resets[0].expires_at=q.generated_at-1;
   const p=boot({quotaRoute:()=>q});await tick();
-  assert.doesNotMatch(p.ui.quotas.text,/39% used/);assert.match(p.ui.quotas.text,/\? used/);
-  assert.match(p.ui.quotas.text,/recorded reset passed/);assert.match(p.ui.quotas.text,/availability unknown after recorded reset/);
+  assert.match(p.ui.quotas.text,/39% used/);assert.match(p.ui.quotas.text,/Reset passed/);
   assert.match(p.ui.banked.text,/none banked/);assert.doesNotMatch(p.ui.banked.text,/Expires/);
 });
 
 test('countdown is repainted against elapsed browser time, never a fabricated post-reset zero',async()=>{
   const p=boot();await tick();assert.match(p.ui.quotas.text,/39% used/);
-  p.advance(7201);p.api.paintQuota();assert.match(p.ui.quotas.text,/current quota unknown/);assert.doesNotMatch(p.ui.quotas.text,/39% used|0% used/);
+  p.advance(7201);p.api.paintQuota();assert.match(p.ui.quotas.text,/Reset passed/);assert.match(p.ui.quotas.text,/39% used/);assert.doesNotMatch(p.ui.quotas.text,/\b0% used/);
 });
 
-for(const mismatch of ['credentialId','bound account','backend'])test('foreign quota '+mismatch+' is rejected rather than attributed to the viewed account',async()=>{
-  const p=boot({quotaRoute:id=>{const q=quota(id);if(id===B){if(mismatch==='credentialId')q.credentialId=A;else if(mismatch==='bound account')q.chatgpt.account.opencode_credential_id=A;else q.backend='usage';}return q;}});
+for(const mismatch of ['account id','backend'])test('foreign quota '+mismatch+' is rejected rather than attributed to the viewed account',async()=>{
+  const p=boot({quotaRoute:id=>{const q=quota(id);if(id===B){if(mismatch==='account id')q.accounts[0].id='chatgpt:fixture-a';else q.backend='foreign';}return q;}});
   await tick();p.api.viewAccount(B);await tick();assert.match(p.ui.quotas.text,/Foreign GPT quota reply rejected/);
   assert.doesNotMatch(p.ui.quotas.text,/72% used|39% used/);assert.equal(p.ui.plan.textContent,'');assert.equal(p.ui.switch.disabled,false);
 });
 
 test('a late other-account quota cannot replace the current view, plan or banked resets',async()=>{
   const late=deferred();const p=boot({quotaRoute:id=>id===B?late.promise:quota(id)});await tick();p.api.viewAccount(B);p.api.viewAccount(A);
-  late.resolve(quota(B));await tick();assert.equal(p.api.snapshot().quota.credentialId,A);assert.equal(p.ui.plan.textContent,'Fixture Pro');
+  late.resolve(quota(B));await tick();assert.equal(p.api.snapshot().quota.accounts[0].id,'chatgpt:fixture-a');assert.equal(p.ui.plan.textContent,'Fixture Pro');
   assert.match(p.ui.quotas.text,/39% used/);assert.doesNotMatch(p.ui.quotas.text,/72% used/);assert.match(p.ui.banked.text,/Family GPT/);
 });
 
 test('late old quota for the same ID cannot overwrite a newer explicit provider read',async()=>{
   const late=deferred();let reads=0;const p=boot({quotaRoute:id=>++reads===1?late.promise:quota(id)});await tick();
-  await p.api.readQuota(A,true);const old=quota(A);old.chatgpt.plan='OLD';old.chatgpt.windows[0].percent=99;late.resolve(old);await tick();
+  await p.api.readQuota(A,true);const old=quota(A);old.accounts[0].account.plan='OLD';old.accounts[0].windows[0].percent_used=99;late.resolve(old);await tick();
   assert.equal(p.ui.plan.textContent,'Fixture Pro');assert.doesNotMatch(p.ui.quotas.text,/99% used/);
 });
 
@@ -455,7 +461,7 @@ test('a legacy saved switch key is ignored after reload, with no operation poll 
 test('single-login enrollment help is informational and starts no enrollment or native action',async()=>{
   const all=status();const p=boot({body:{...all,accounts:all.accounts.slice(0,1)}});await tick();
   assert.equal(p.ui.enrollment.hidden,false);assert.equal(p.ui.accounts.children.length,1);assert.equal(p.ui.switch.disabled,true);
-  assert.equal(posts(p).length,0);assert.ok(p.requests.every(r=>r.url.startsWith('/api/chatgpt/')));
+  assert.equal(posts(p).length,0);assert.ok(p.requests.every(r=>r.url.startsWith('/api/chatgpt/') || r.url.startsWith('/api/usage?account=')));
 });
 
 test('a late stale Switch reply cannot overwrite a newer external active read and never reposts',async()=>{

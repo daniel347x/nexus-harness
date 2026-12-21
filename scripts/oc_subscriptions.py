@@ -1493,6 +1493,38 @@ def snapshot(provider: str | None = None, *, path: str | Path | None = None, ctx
     return _snapshot_from_readings(registry, readings, time.time(), provider, engines=_engine_answers(ctx))
 
 
+# @beacon[
+#   id=oc-subscriptions@readings,
+#   slice_labels=opc-provider-billing,opc-pane,
+#   kind=ast,
+#   comment=The one usage reply with live normalized readings and engine-owned active flags; attaches saved_readings once for not-ok accounts and reports SavedReadingsError as saved_error without dropping live accounts. RegistryError prevents reply construction and provider readers remain purely live.,
+# ]
+def readings(*, provider=None, account=None, db=None) -> dict:
+    """Compose live quota and saved fallback once, without a second provider matcher."""
+    from usage_db_quota import SavedReadingsError, default_db, saved_readings
+
+    if account is not None:
+        if ":" not in account or not all(account.split(":", 1)):
+            raise RegistryError("account must be P:LABEL")
+        item = read_usage(account)
+        result = _snapshot_from_readings(_current_registry(None), [item], time.time(), item["provider"])
+    else:
+        result = snapshot(provider)
+    result.pop("engines", None)
+    result.update(backend="usage", saved_error=None)
+    ids = [item["id"] for item in result["accounts"] if item["status"] != "ok"]
+    if ids:
+        try:
+            saved = saved_readings(default_db() if db is None else db, ids)
+        except SavedReadingsError as error:
+            result["saved_error"] = str(error)
+        else:
+            for item in result["accounts"]:
+                if item["status"] != "ok" and item["id"] in saved:
+                    item["saved"] = saved[item["id"]]
+    return result
+
+
 def _switch_result(
     item: Account,
     mode: str | None,
