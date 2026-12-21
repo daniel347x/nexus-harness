@@ -104,13 +104,13 @@
       check('desktop: Usage starts collapsed, the account widgets hidden but mounted and reading; Usage shows them',el('account-usage').hidden&&!root.getClientRects().length&&
         (el('usage-toggle').click(),!el('account-usage').hidden&&root.getClientRects().length>0&&el('usage-toggle').getAttribute('aria-pressed')==='true'));
       const ring=w.getComputedStyle(personal).outlineColor;
-      check('desktop: the account quota sheet starts folded; Personal has the active green ring, independently of the view',!details.open&&
+      check('desktop: the account quota sheet starts folded; Personal has the active green ring, independently of the view',!details.matches(':popover-open')&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&personal.getAttribute('aria-pressed')==='true'&&
         w.getComputedStyle(personal).outlineStyle==='solid'&&ring==='rgb(76, 217, 100)'&&fx.accountPosts.length===0&&
         [...root.querySelectorAll('.account-actions button')].every(b=>!/cancel/i.test(b.textContent))&&!('cancel' in accountApi));
       work.click();await until(()=>quotas()[0]?.querySelector('.m-meter-percent').textContent==='81% used','Work quota');
       check('desktop: one Work tap views own quota only, keeps Personal as new-work default, and exposes separate default/restart actions',
-        details.open&&a('[data-account-viewing]').textContent==='Viewing Work quota\nNOT the default for new work · Personal is default for new work'&&
+        details.matches(':popover-open')&&a('[data-account-viewing]').textContent==='Viewing Work quota\nNOT the default for new work · Personal is default for new work'&&
         quotas().map(n=>n.querySelector('.m-meter-percent').textContent).join('|')==='81% used|63% used'&&
         quotas().map(n=>n.querySelector('.m-meter-sub').textContent.split(' · ')[0]).join('|')==='Resets in 2d 0h|Resets in 3d 0h'&&
         work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&personal.dataset.active==='true'&&work.dataset.active==='false'&&
@@ -149,7 +149,7 @@
         a('[data-account-running]').textContent==='Still running on Personal: 2'&&!fx.requests.some(u=>u.includes('/cancel')));
       fx.accountSelected='personal';
       accountApi.state.press=null;accountApi.state.error=null;fx.accountOperation=null;fx.accountPhase='waiting';fx.accountDetail='';
-      await accountApi.refresh();details.open=false;el('usage-toggle').click();
+      await accountApi.refresh();details.hidePopover();el('usage-toggle').click();
     }
     const inner=el('claude-sessions-frame');
     let page=assets['sessions.html'].replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,a,p)=>a+'="'+assetUrl('/'+p)+'"');

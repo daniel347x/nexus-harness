@@ -98,7 +98,7 @@
     }
 
     function fromControls(mode) {
-      if (details) details.open = false; // The desktop quota sheet would cover the private surface.
+      if (details?.matches?.(':popover-open')) details.hidePopover?.(); // The desktop quota popover would cover the private surface.
       return start(shown, mode);
     }
 

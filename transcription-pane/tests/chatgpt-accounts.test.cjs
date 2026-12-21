@@ -17,6 +17,10 @@ const deferred = () => { let resolve, reject; const promise = new Promise((a,b) 
 
 function element(attrs = {}) {
   return {attrs:{...attrs},textContent:'',title:'',className:'',children:[],listeners:{},disabled:false,hidden:false,open:false,
+    isConnected:true,popoverOpen:false,showCalls:0,hideCalls:0,
+    showPopover() { this.showCalls++; this.popoverOpen = true; },
+    hidePopover() { this.hideCalls++; this.popoverOpen = false; },
+    matches(sel) { return sel === ':popover-open' && this.popoverOpen; },
     setAttribute(k,v) { this.attrs[k]=String(v); }, getAttribute(k) { return this.attrs[k] ?? null; },
     addEventListener(k,fn) { this.listeners[k]=fn; }, append(...nodes) { this.children.push(...nodes); },
     replaceChildren(...nodes) { this.children=nodes; },
@@ -480,4 +484,18 @@ test('a late stale Switch reply cannot overwrite a newer external active read an
   assert.equal(p.ui.current.textContent,LABEL_B,'the late stale reply did not overwrite the newer external active login');
   assert.equal(p.ui.button(B).getAttribute('data-active'),'true');
   assert.equal(p.api.snapshot().status.active.credential_id,B);
+});
+
+test('popover sheet opens via showPopover and refreshes on ToggleEvent newState=open only',async()=>{
+  const p=boot();await tick();
+  const reads=()=>p.requests.filter(r=>r.url==='/api/chatgpt/accounts').length;
+  const before=reads();
+  p.ui.details.listeners.toggle({newState:'closed'});await tick();
+  assert.equal(reads(),before,'closing popover does not refresh');
+  p.ui.details.listeners.toggle({newState:'open'});await tick();
+  assert.equal(reads(),before+1,'opening popover refreshes account status');
+  assert.equal(p.ui.details.popoverOpen,false);
+  p.api.viewAccount(B);await tick();
+  assert.equal(p.ui.details.popoverOpen,true,'viewAccount opens popover via showPopover');
+  assert.equal(p.ui.details.showCalls,1);
 });

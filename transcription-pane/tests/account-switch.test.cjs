@@ -38,6 +38,12 @@ function panel() {
   personal.parentNode = buttonRow; work.parentNode = buttonRow;
   buttonRow.appendChild = function (node) { this.children.push(node); buttons.push(node); node.parentNode = this; return node; };
   const viewing = element(), switchButton = element(), quotas = element(), quotaStatus = element(), refresh = element();
+  const details = Object.assign(element(), {
+    isConnected: true, popoverOpen: false, showCalls: 0, hideCalls: 0,
+    showPopover() { this.showCalls++; this.popoverOpen = true; },
+    hidePopover() { this.hideCalls++; this.popoverOpen = false; },
+    matches(sel) { return sel === ':popover-open' && this.popoverOpen; },
+  });
   const renewalControls = element();
   const neonRowsHost = element();
   const neon = {
@@ -55,6 +61,7 @@ function panel() {
     '[data-account-quotas]': quotas,
     '[data-account-quota-status]': quotaStatus,
     '[data-account-refresh]': refresh,
+    '[data-account-details]': details,
     '[data-account-renewal-controls]': renewalControls,
   };
   const root = {
@@ -65,7 +72,7 @@ function panel() {
     getAttribute(name) { return this.attrs[name] ?? null; },
   };
   return { root, current, identity, status, personal, work, buttons, buttonRow, viewing, switchButton, quotas, quotaStatus,
-    refresh, renewalControls, header: element(), neon, neonRows: neonRowsHost };
+    refresh, details, renewalControls, header: element(), neon, neonRows: neonRowsHost };
 }
 
 function accounts({ selected = 'personal', epoch = 4, available = true, installed = true, operation = null, error = null,
@@ -887,4 +894,46 @@ test('new enrollments appear on refresh and static labels absent from status sta
   page.ui.work.listeners.click();
   assert.equal(page.ui.switchButton.textContent, 'Move everything now (restart) · Work · work@example.test');
   assert.equal(page.ui.switchButton.disabled, false);
+});
+
+test('desktop title bar uses three uniform popover usage buttons (Claude, GPT, Neon) while mobile keeps Context labels', async () => {
+  const indexHtml = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
+  const mobileHtml = fs.readFileSync(path.join(__dirname, '../static/m.html'), 'utf8');
+  const usageMatch = indexHtml.match(/<div id="account-usage"[\s\S]*?<button id="pair-device-btn"/);
+  assert.ok(usageMatch, 'desktop #account-usage block exists');
+  const usageHtml = usageMatch[0];
+  const triggers = [...usageHtml.matchAll(/<button\b([^>]*)>([^<]+)<\/button>/g)]
+    .filter(([, attrs]) => attrs.includes('popovertarget='))
+    .map(([, attrs, label]) => ({
+      target: (attrs.match(/popovertarget="([^"]+)"/) || [])[1],
+      label: label.trim(),
+      mini: /class="[^"]*\bmini\b/.test(attrs),
+      dialog: attrs.includes('aria-haspopup="dialog"'),
+    }));
+  assert.deepEqual(triggers, [
+    { target: 'claude-usage', label: 'Claude ▾', mini: true, dialog: true },
+    { target: 'chatgpt-usage', label: 'GPT ▾', mini: true, dialog: true },
+    { target: 'neon-usage', label: 'Neon ▾', mini: true, dialog: true },
+  ]);
+  assert.doesNotMatch(usageHtml, /account-label|data-account-current|data-gpt-current|<details\s+class="account-details"/);
+  assert.match(mobileHtml, /data-account-current/);
+  assert.match(mobileHtml, /data-gpt-current/);
+
+  const page = boot({
+    body: accounts({ selected: 'personal' }),
+    renewalRoute: async () => ({ status: 200, body: { flowId: 'op-1', label: 'work', mode: 'monthly', phase: 'awaiting_code', authorization_url: 'https://claude.ai/oauth/fixture' } }),
+  });
+  await tick();
+  assert.equal(typeof page.api.showSheet, 'function');
+  assert.equal('fitAccountSheets' in page.api, false);
+  page.ui.work.listeners.click();
+  await tick();
+  assert.equal(page.ui.details.popoverOpen, true);
+  assert.equal(page.ui.details.showCalls, 1);
+  // Clicking renewal inside the open desktop popover hides it via hidePopover().
+  const renewBtn = page.ui.renewalControls.children[0];
+  renewBtn.listeners.click();
+  await tick();
+  assert.equal(page.ui.details.popoverOpen, false);
+  assert.equal(page.ui.details.hideCalls, 1);
 });

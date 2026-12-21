@@ -36,7 +36,7 @@
   //   id=opc-pane@mountChatGptAccounts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop and phone account selection keeps native active badges and unchanged synchronous Switch while quota reads the one usage reply by the enrolled label already joined to the viewed credential. Dated saved figures and named failures never gate Switch. The separate evidence display retains its existing contract.,
+  //   comment=Desktop popover sheet and phone Context account selection keep native active badges and unchanged synchronous Switch while quota reads the one usage reply by the enrolled label already joined to the viewed credential. Dated saved figures and named failures never gate Switch. The separate evidence display retains its existing contract.,
   // ]
   function mount(root) {
     if (!root) return null;
@@ -49,7 +49,7 @@
     const rows = () => state.status?.accounts || [];
     const name = id => rows().find(r => r.id === id)?.label || id || '—';
     const active = () => state.status?.active?.known ? state.status.active.credential_id : null;
-    const detail = () => { const d = part('details'); if (d) d.open = true; };
+    const detail = () => window.OCAccounts?.showSheet?.(part('details'));
     function paint() {
       const selected = active(), accounts = rows(), busy = state.submitting;
       const caption = row => window.OCAccounts?.caption?.(row.label, row.email) ?? row.label;
@@ -89,7 +89,6 @@
       root.setAttribute('data-busy', String(busy));
       if (part('enrollment')) part('enrollment').hidden = accounts.length > 1;
       paintQuota();
-      window.OCAccounts?.fitAccountSheets?.();
     }
     function paintEvidence() {
       // login_evidence supplies status, evidence_kind, last_completed and last_failed.
@@ -278,7 +277,7 @@
     });
     part('switch')?.addEventListener('click', () => void switchAccount());
     part('refresh')?.addEventListener('click', () => void refresh(true));
-    part('details')?.addEventListener('toggle', () => { if (part('details').open) void refresh(); });
+    part('details')?.addEventListener('toggle', event => { if (event.newState === 'open') void refresh(); });
     if (typeof doc.addEventListener === 'function') {
       doc.addEventListener('visibilitychange', () => { if (doc.hidden !== true) { void refresh(); schedule(); } });
     }

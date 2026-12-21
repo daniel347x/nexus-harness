@@ -137,7 +137,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     // Assertions below exercise the production functions and real labeled controls;
     // only host/provider IO and browser-local storage are inert.
      check('actual pane Manager functions and scripts initialize cleanly',inert.errors.length===0);
-     check('actual Manager fixture loads the production GPT account owner with inert routes',!!w.OCChatGPTAccounts.get(el('chatgpt-account'))&&el('chatgpt-account').querySelector('[data-gpt-current]').textContent==='Fixture GPT');
+     check('actual Manager fixture loads the production GPT account owner with inert routes',!!w.OCChatGPTAccounts.get(el('chatgpt-account'))&&el('chatgpt-account').querySelector('[data-gpt-viewing]').textContent.includes('Fixture GPT')&&el('chatgpt-account').querySelector('[data-gpt-account][data-active="true"]').textContent.includes('Fixture GPT'));
     {
       const root=el('claude-account'),personal=root.querySelector('[data-account="personal"]'),work=root.querySelector('[data-account="work"]');
       // The same account widgets sit behind the header's Usage, collapsed by default (README, "Claude accounts:
@@ -147,7 +147,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       await until(()=>quota()?.textContent==='45% used');draft('Account viewing leaves Manager dictation alone.');work.click();
       await until(()=>quota()?.textContent==='81% used');
       check('Manager pane integrates the actual shared account module and CSS: Usage reveals the collapsed group, Work is read-only, its sheet opens, Personal stays active and dictation is untouched',
-        usageCollapsed&&!el('account-usage').hidden&&root.querySelector('[data-account-details]').open&&
+        usageCollapsed&&!el('account-usage').hidden&&root.querySelector('[data-account-details]').matches(':popover-open')&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&work.getAttribute('aria-pressed')==='true'&&
         w.getComputedStyle(personal).outlineStyle==='solid'&&w.getComputedStyle(personal).outlineColor==='rgb(76, 217, 100)'&&
         root.querySelector('[data-account-quotas]').querySelectorAll('.account-quota').length===2&&
@@ -156,7 +156,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       check('viewing an account that is not the new-work default is an orange read-only comparison that says so in words',
         root.getAttribute('data-viewing-inactive')==='true'&&w.getComputedStyle(work).outlineColor==='rgb(255, 180, 84)'&&
         root.querySelector('[data-account-viewing]').textContent==='Viewing Work quota\nNOT the default for new work · Personal is default for new work');
-      personal.click();root.querySelector('[data-account-details]').open=false;draft('');el('usage-toggle').click();
+      personal.click();root.querySelector('[data-account-details]').hidePopover();draft('');el('usage-toggle').click();
     }
      check('registered Manager gets visible native controls',!el('claude-manager-panel').hidden&&!el('send-btn').disabled);
      // The details over the box: closed by default, two live lines (the applied model and thinking; what Send goes to); open, the controls.
@@ -346,9 +346,9 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       usage.click();await sleep(20);
       root.querySelector('[data-account="work"]').click();await sleep(20);
       const sheet=root.querySelector('.account-sheet').getBoundingClientRect();
-      check('420px account quota sheet (Usage shown) stays inside the page, with active login and view kept separate',collapsed&&!el('account-usage').hidden&&details.open&&sheet.width>100&&
+      check('420px account quota sheet (Usage shown) stays inside the page, with active login and view kept separate',collapsed&&!el('account-usage').hidden&&details.matches(':popover-open')&&sheet.width>100&&
         sheet.left>=0&&sheet.right<=frame.clientWidth+1&&d.documentElement.scrollWidth<=frame.clientWidth+1&&root.querySelector('[data-account="personal"]').dataset.active==='true');
-      details.open=false;usage.click();
+      details.hidePopover();usage.click();
     }
     // Batch B: a collected conversation sleeps, stays selectable, and Send reconnects it.
     await select(sleeping);

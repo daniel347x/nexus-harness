@@ -310,9 +310,10 @@ body.claude-mode.hide-dictation.hide-tool #pane-editor, body.claude-mode.hide-di
 body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view #claude-viewer, body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view #main-divider { display: none; }
 body.claude-mode.hide-dictation #tool-column { flex: 1 1 0; }
 body.claude-mode.hide-dictation.hide-tool #pane-layout, body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view #pane-layout { grid-template-columns: minmax(0, 1fr); }
-/* Usage (app.js usageToggle) keeps the compact account widgets together. Detail and account comparisons open in
-   their own sheets, not in header flow. A narrow split still wraps; a hidden group's Claude switch marks Usage. */
-.account-usage { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; min-width: 0; max-width: 100%; }
+/* Usage (app.js usageToggle) keeps the three compact usage popover buttons (Claude, GPT, Neon) together.
+   Detail and account comparisons open in their own popovers, not in header flow. A narrow split still wraps;
+   a hidden group's Claude switch marks Usage. */
+.account-usage { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0; max-width: 100%; }
 .account-usage[hidden] { display: none; }
 body:has(#account-usage[hidden] #claude-account[data-busy="true"]) #usage-toggle::after { content: " · switching…"; color: var(--blue); }
 /* The details over the box (index.html #dictation-details; app.js paintDetailsSummary): closed, a disclosure arrow and two lines
@@ -400,10 +401,8 @@ body.claude-mode #claude-effective { margin:1px 0 3px; padding:2px 8px; font-siz
 #opencode-context, #opencode-observation { color: var(--dim); margin: 3px 0; }
 #opencode-receipts { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12em; overflow: auto; }
 
-/* Claude account switch (account-switch.js): active login and enrolled labels beside the pane status. */
-.account-switch { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-size: 12px; min-width: 0; max-width: 100%; position: relative; }
-.account-switch .account-label { color: var(--dim); }
-.account-switch .pill { max-width: 10em; padding: 1px 9px; }
+/* Account usage popover triggers and sheet controls (account-switch.js, chatgpt-accounts.js). */
+.account-switch { flex: none; display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-size: 12px; min-width: 0; max-width: 100%; position: relative; }
 .account-switch .account-identity { max-width: 16em; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-switch .account-status { max-width: 26em; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-switch .account-status:empty { display: none; }

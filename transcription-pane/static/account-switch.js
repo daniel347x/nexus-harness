@@ -23,13 +23,9 @@
     return address && address !== label ? label + ' · ' + address : label;
   }
 
-  function fitAccountSheets() {
-    for (const sheet of document.querySelectorAll('header .account-details[open] > .account-sheet')) {
-      const rect = sheet.getBoundingClientRect();
-      if (!rect.width) continue;
-      const prior = parseFloat(sheet.style.translate) || 0;
-      const shift = Math.max(8 - rect.left + prior, Math.min(0, document.documentElement.clientWidth - 8 - rect.right + prior));
-      sheet.style.translate = shift ? shift + 'px' : '';
+  function showSheet(sheet) {
+    if (sheet && typeof sheet.showPopover === 'function' && sheet.isConnected !== false && !sheet.matches?.(':popover-open')) {
+      sheet.showPopover();
     }
   }
 
@@ -61,7 +57,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,opc-neon-usage,
   //   kind=ast,
-  //   comment=Ordered login status feeds the unchanged account controls while named Claude usage replies feed the viewed quota and a separate provider-filtered reply feeds Neon pop-up and header chip. Accepted replies survive named read failures; switching and renewal remain independent.,
+  //   comment=Ordered login status feeds the Claude account controls (desktop popover sheet and phone Context) while named Claude usage replies feed the viewed quota and a separate provider-filtered reply feeds the Neon pop-up and header chip. Accepted replies survive named read failures; switching and renewal remain independent.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -105,9 +101,7 @@
         if (template && template.className) button.className = template.className;
         button.textContent = say(label);
         if (typeof button.addEventListener === 'function') button.addEventListener('click', () => show(label));
-        // Desktop: keep the account row together, before Quota & switching. Mobile: append in its row.
-        if (details && details.parentNode === host && typeof host.insertBefore === 'function') host.insertBefore(button, details);
-        else if (typeof host.appendChild === 'function') host.appendChild(button);
+        if (typeof host.appendChild === 'function') host.appendChild(button);
         else return;
         accountButtons.push(button);
       });
@@ -135,7 +129,7 @@
       const viewed = accountCaption(say(view.shown), byLabel[view.shown]?.identity?.email);
       const busy = view.submitting;
       const available = status.available === true;
-      if (busy && details) details.open = true; // A reload must not hide the waiting switch's outcome.
+      if (busy && details) showSheet(details);
 
       if (current) {
         current.textContent = selected ? say(selected) : '—';
@@ -203,7 +197,6 @@
       renewal?.show(view.shown);
       paintQuota();
       paintNeon();
-      fitAccountSheets();
     }
 
     function paintNeon() {
@@ -285,7 +278,7 @@
     function show(label) {
       if (!view.labels.includes(label)) return;
       view.shown = label;
-      if (details) details.open = true;
+      if (details) showSheet(details);
       paint();
       void readQuota(label, false); // Selection is unchanged; the current route may perform a direct provider read.
     }
@@ -504,11 +497,7 @@
     rows.push(node);
   }
 
-  window.OCAccounts = { mount, get: root => instances.get(root), labelsOf, caption: accountCaption, fitAccountSheets, neonRows, quotaRows };
-  document.addEventListener('toggle', event => {
-    if (event.target.matches?.('.account-details')) fitAccountSheets();
-  }, true);
-  window.addEventListener?.('resize', fitAccountSheets);
+  window.OCAccounts = { mount, get: root => instances.get(root), labelsOf, caption: accountCaption, showSheet, neonRows, quotaRows };
 
   function mountNeonGate() {
     const sheet = document.querySelector('#neon-usage');

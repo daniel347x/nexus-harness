@@ -49,6 +49,12 @@
       {id:'neon:third',provider:'neon',ok:true,status:'ok',observed_at:now-900,
         account:{label:'third',active:true},windows:windows(41,18),provider_data:{}}]};
   const labels = ['personal', 'work', 'third'];
+  const gptAccounts = [
+    {id: 'openai:primary', label: 'OpenAI', email: 'primary@example.test', method: 'oauth', active: true,
+      quota: {state: 'mapped', label: 'openai', authPresent: true}},
+    {id: 'openai:backup', label: 'Work GPT', email: 'work-gpt@example.test', method: 'oauth', active: false,
+      quota: {state: 'mapped', label: 'work-gpt', authPresent: true}},
+  ];
   window.headerFixture = {requests: [], neon};
   window.headerFixture.transport = async (url, options) => {
     headerFixture.requests.push({url, method: options?.method || 'GET'});
@@ -58,11 +64,18 @@
       accounts: labels.map(label => ({label, enrolled: true, identity: {email: label + '@example.test'}})),
       running_accounts: [], running_accounts_available: true,
     };
+    else if (url === '/api/chatgpt/accounts') data = {
+      schemaVersion: 1, backend: 'chatgpt-accounts', available: true, mapping: 'configured', error: null,
+      active: {known: true, credential_id: 'openai:primary', credential_label: 'OpenAI', detail: 'Inert readback'},
+      operation: null, accounts: gptAccounts,
+    };
     else if (url==='/api/usage?provider=neon') data=headerFixture.neon;
     else if (url.startsWith('/api/usage?account=')) {
       const id=new URL(url,'http://fixture').searchParams.get('account');
+      const [provider, label] = id.split(':');
       data={schemaVersion:1,backend:'usage',generated_at:now,saved_error:null,providers:[],
-        accounts:[{id,provider:'claude',status:'ok',ok:true,observed_at:now,account:{label:id.split(':')[1]},windows:[]}]};
+        accounts:[{id,provider,status:'ok',ok:true,observed_at:now,account:{label,plan:provider==='chatgpt'?'Plus':'Max'},
+          windows:windows(label==='work'||label==='work-gpt'?73:28,15),banked_resets:[]}]};
     }
     else throw Error('No live route allowed: ' + url);
     return new Response(JSON.stringify(data));
@@ -77,21 +90,21 @@
     return frame.contentDocument;
   };
   try {
-    const [html, controller, phone, defaults, refineSettings, app, titlebarItem, backupWarning] = await Promise.all(
-      ['index.html', 'account-switch.js', 'm.html', 'refine-defaults.js', 'refine-settings.js', 'app.js', 'titlebar-item.js', 'backup-warning.js'].map(read));
+    const [html, controller, gptController, phone, defaults, refineSettings, app, titlebarItem, backupWarning] = await Promise.all(
+      ['index.html', 'account-switch.js', 'chatgpt-accounts.js', 'm.html', 'refine-defaults.js', 'refine-settings.js', 'app.js', 'titlebar-item.js', 'backup-warning.js'].map(read));
     const appWithoutMain = app.replace(/main\(\);\s*$/, '');
     const desktop = new DOMParser().parseFromString(html, 'text/html');
     desktop.body.innerHTML = desktop.querySelector('header').outerHTML + '<main id="panes">The panes start here.</main>';
     desktop.getElementById('status').remove(); // createStatusToast holds this node out of layout in the actual App.
     desktop.getElementById('account-usage').hidden = false;
-    desktop.querySelector('[data-gpt-current]').textContent = 'Personal';
     const mock = 'window.fetch = (...args) => top.headerFixture.transport(...args);';
     let lastDoc = null, lastWin = null;
     for (const width of [3440, 2560, 1440]) {
-      const d = await load(desktop, [mock, defaults, refineSettings, appWithoutMain, controller, 'window.syncNeonLogin = wireNeonLoginChip();'], width), w = frame.contentWindow;
+      const d = await load(desktop, [mock, defaults, refineSettings, appWithoutMain, controller, gptController, 'window.syncNeonLogin = wireNeonLoginChip();'], width), w = frame.contentWindow;
       lastDoc = d; lastWin = w;
       await until(() => d.querySelectorAll('[data-neon-rows] .account-quota').length === 4);
       await until(() => d.getElementById('neon-login-copy')?.dataset.neonReason === 'ok');
+      await until(() => d.querySelectorAll('#chatgpt-account button[data-gpt-account]').length === 2);
       const header = d.querySelector('header'), rows = d.querySelector('[data-neon-rows]');
       const rect = node => node.getBoundingClientRect();
       const height = rect(header).height, paneTop = rect(d.getElementById('panes')).top;
@@ -101,9 +114,18 @@
       check(width + ' px: both meters and every shared detail row are present', rows.textContent ===
         w.OCAccounts.neonRows(neon, now).map(node => node.textContent).join(''));
       if (measureOnly) continue;
-      const chip = d.querySelector('[popovertarget="neon-usage"]'), popup = d.getElementById('neon-usage');
-      check(width + ' px: one small Neon chip and no expanded header cards', chip && popup &&
-        !popup.matches(':popover-open') && rect(chip).width < 100 && height < 40);
+      const usageButtons = [...d.querySelectorAll('#account-usage > .account-switch > button[popovertarget]')];
+      const [claudeBtn, gptBtn, chip] = usageButtons;
+      const claudePopup = d.getElementById('claude-usage'), gptPopup = d.getElementById('chatgpt-usage'), popup = d.getElementById('neon-usage');
+      check(width + ' px: three uniform usage popover buttons (Claude, GPT, Neon) with no static header labels',
+        usageButtons.length === 3 &&
+        usageButtons.map(b => b.textContent.trim() + ':' + b.getAttribute('popovertarget')).join('|') ===
+          'Claude ▾:claude-usage|GPT ▾:chatgpt-usage|Neon ▾:neon-usage' &&
+        usageButtons.every(b => b.classList.contains('mini') && b.getAttribute('aria-haspopup') === 'dialog' && rect(b).width < 100) &&
+        rect(claudeBtn).right <= rect(gptBtn).left && rect(gptBtn).right <= rect(chip).left &&
+        !d.querySelector('header .account-label, header [data-account-current], header [data-gpt-current], header details.account-details') &&
+        claudePopup && gptPopup && popup &&
+        !claudePopup.matches(':popover-open') && !gptPopup.matches(':popover-open') && !popup.matches(':popover-open') && height < 40);
       check(width + ' px: title, toggles, account widgets and Help share one row',
         ['.title', '#pane-toggles', '#usage-toggle', '#account-usage', '#help-open']
           .every(selector => rect(d.querySelector(selector)).top < rect(header).top + 12));
@@ -132,12 +154,45 @@
       check(width + ' px: Escape closes the pop-up and returns focus to Neon',
         !popup.matches(':popover-open') && d.activeElement === chip);
       check(width + ' px: opening and closing do not fetch or write', headerFixture.requests.length === before);
-      d.querySelector('#claude-account summary').click();
-      check(width + ' px: all three Claude logins, identity and existing actions remain in the account sheet',
+      await click(claudeBtn);
+      const cBox = rect(claudePopup);
+      check(width + ' px: Claude button opens contained popover with all three logins, identity and actions without moving panes',
+        claudePopup.matches(':popover-open') && rect(header).height === height && rect(d.getElementById('panes')).top === paneTop &&
+        cBox.left >= 0 && cBox.right <= width && cBox.top >= 0 && cBox.bottom <= w.innerHeight &&
+        w.getComputedStyle(claudePopup).overflowY === 'auto' &&
         [...d.querySelectorAll('button[data-account]')].length === 3 &&
         [...d.querySelectorAll('button[data-account]')].every(node => node.closest('.account-sheet')) &&
         d.querySelector('[data-account-identity]').textContent.includes('third@example.test') &&
         !d.querySelector('[data-account-switch]').disabled);
+      if (width === 1440) await shot('claude-open-1440');
+      await click(d.querySelector('#claude-account button[data-account="work"]'));
+      await until(() => d.querySelector('[data-account-viewing]').textContent.includes('Work'));
+      check(width + ' px: trusted click on an account button inside Claude popover keeps it open and updates the viewed quota',
+        claudePopup.matches(':popover-open') && d.querySelector('[data-account-viewing]').textContent.includes('NOT the default for new work'));
+      await click(claudeBtn);
+      check(width + ' px: clicking Claude again closes its popover', !claudePopup.matches(':popover-open'));
+      await click(claudeBtn);
+      const gptStatusBefore = headerFixture.requests.filter(r => r.url === '/api/chatgpt/accounts').length;
+      await click(gptBtn);
+      await until(() => headerFixture.requests.filter(r => r.url === '/api/chatgpt/accounts').length > gptStatusBefore);
+      const gBox = rect(gptPopup);
+      check(width + ' px: GPT button opens contained popover, refreshes status, dismisses Claude, and leaves panes stationary',
+        gptPopup.matches(':popover-open') && !claudePopup.matches(':popover-open') &&
+        rect(header).height === height && rect(d.getElementById('panes')).top === paneTop &&
+        gBox.left >= 0 && gBox.right <= width && gBox.top >= 0 && gBox.bottom <= w.innerHeight &&
+        w.getComputedStyle(gptPopup).overflowY === 'auto' &&
+        d.querySelector('[data-gpt-viewing]').textContent.includes('OpenAI') &&
+        d.querySelector('#chatgpt-account button[data-gpt-account="openai:primary"]').dataset.active === 'true');
+      if (width === 1440) await shot('gpt-open-1440');
+      await click(d.querySelector('#chatgpt-account button[data-gpt-account="openai:backup"]'));
+      await until(() => d.querySelector('[data-gpt-viewing]').textContent.includes('Work GPT'));
+      check(width + ' px: trusted click on an account button inside GPT popover keeps it open and updates the viewed quota',
+        gptPopup.matches(':popover-open') && d.querySelector('[data-gpt-viewing]').textContent.includes('NOT the active account'));
+      await click(d.getElementById('panes'));
+      check(width + ' px: outside click closes GPT popover', !gptPopup.matches(':popover-open'));
+      await click(gptBtn); await escape();
+      check(width + ' px: Escape closes GPT popover and returns focus to GPT button',
+        !gptPopup.matches(':popover-open') && d.activeElement === gptBtn);
     }
     // Live cached-batch glow, hover, layout and heuristic checks on the 1440 px desktop header.
     if (!measureOnly) {
@@ -297,7 +352,9 @@
         openPanelRect.top >= bwRect.bottom && openPanelRect.left >= 0 && openPanelRect.right <= 1441 &&
         Math.abs(rect(header).height - bwBaseH) < 0.5 && Math.abs(rect(panes).top - bwBasePaneTop) < 0.5);
       await shot('backup-warning-open-1440');
-      await click(panes);
+      const fRect = frame.getBoundingClientRect(), pRect = rect(panes);
+      await mouse('press', fRect.left + 20, fRect.top + pRect.top + 8);
+      await mouse('release', fRect.left + 20, fRect.top + pRect.top + 8);
       check('1440 px: clicking away on the panes closes the backup overlay', bwPanel.hidden && bwBtn.getAttribute('aria-expanded') === 'false');
       await click(bwBtn);
       check('1440 px: clicking the backup item again toggles the overlay closed', !bwPanel.hidden);
@@ -311,14 +368,19 @@
       check('1440 px: green backup reading hides the title-bar item completely', bw.box.hidden && bwPanel.hidden);
     }
     const mobile = new DOMParser().parseFromString(phone, 'text/html');
+    const mobileHasContextLabels = !!mobile.querySelector('#m-account [data-account-current]') &&
+      !!mobile.querySelector('#m-chatgpt-account [data-gpt-current]') &&
+      !mobile.querySelector('#m-top [popovertarget]');
     mobile.body.innerHTML = mobile.getElementById('m-neon').outerHTML;
     const d = await load(mobile, [controller], 390), host = d.querySelector('[data-neon-rows]') || d.getElementById('m-neon');
     const expected = frame.contentWindow.OCAccounts.neonRows(neon, now);
     host.replaceChildren(...expected);
-    check('Phone Context keeps all shared Neon rows visible without a pop-up',
-      expected.length === 9 && !d.querySelector('[popover]') && expected.every(node => node.getClientRects().length > 0));
-    check('Every account request is read-only and uses an existing route', headerFixture.requests.every(request =>
-      request.method === 'GET' && /^\/api\/(?:claude\/accounts|usage\?account=)/.test(request.url)));
+    check('Phone Context keeps all shared Neon rows and mobile account labels unchanged without a top-bar pop-up',
+      mobileHasContextLabels && expected.length === 11 && !d.querySelector('[popover]') && expected.every(node => node.getClientRects().length > 0));
+    const badRequests = headerFixture.requests.filter(request =>
+      request.method !== 'GET' || !/^\/api\/(?:app\/metadata|claude\/accounts|chatgpt\/accounts|usage\?(?:account=|provider=neon))/.test(request.url));
+    check('Every account request is read-only and uses an existing route' + (badRequests.length ? ' ' + JSON.stringify(badRequests) : ''),
+      badRequests.length === 0);
   } catch (error) {
     checks.push({name: 'Fixture completed without an exception', passed: false, error: String(error.stack || error)});
   }

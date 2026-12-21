@@ -3,24 +3,21 @@
 :root { --account-attention: #ffb454; --account-attention-bg: #302417; }
 [data-oc-accounts] [hidden] { display: none !important; }
 [data-account-viewing] { display: block; font-size: 14px; line-height: 1.5; color: #d8e8ff; }
-.account-details { position: relative; }
-.account-details > summary { cursor: pointer; color: #b8d4ff; }
-.account-sheet { position: absolute; z-index: 40; right: 0; top: 24px; width: min(420px, calc(100vw - 32px)); padding: 14px;
-  box-sizing: border-box; background: #151b25; border: 1px solid #536079; border-radius: 10px; box-shadow: 0 10px 30px #0008; }
+/* The desktop header holds one compact popover button per provider (Claude, GPT, Neon).
+   Each native top-layer popover keeps account and quota details out of header flow;
+   the phone's expanded Context sections are unchanged. */
+.account-sheet {
+  position: fixed; inset: 48px 12px auto auto; margin: 0;
+  width: min(420px, calc(100vw - 24px)); max-height: calc(100dvh - 64px); overflow-y: auto;
+  padding: 14px; box-sizing: border-box; background: #151b25; color: #e4eaf5;
+  border: 1px solid #536079; border-radius: 10px; box-shadow: 0 10px 30px #0008;
+  font-size: 12px; overflow-wrap: anywhere;
+}
+.neon-sheet { width: min(640px, calc(100vw - 24px)); font-size: 14px; }
+.neon-sheet > strong { display: block; margin-bottom: 8px; }
 [data-account-quotas] { display: grid; gap: 6px; margin-top: 8px; }
 [data-oc-accounts] .account-quota { display: grid; grid-template-columns: 1fr auto; gap: 3px 12px; padding: 9px 10px;
   border-radius: 7px; background: #1c2431; min-width: 0; margin: 0; }
-/* The desktop header holds only the Neon chip. Its native top-layer pop-up keeps every shared
-   quota row out of header flow; the phone's expanded Context grid below is unchanged. */
-#neon-account { flex: none; }
-.neon-sheet {
-  position: fixed; inset: 48px 12px auto auto; margin: 0;
-  width: min(640px, calc(100vw - 24px)); max-height: calc(100dvh - 64px); overflow-y: auto;
-  padding: 14px; box-sizing: border-box; background: #151b25; color: #e4eaf5;
-  border: 1px solid #536079; border-radius: 10px; box-shadow: 0 10px 30px #0008;
-  font-size: 14px; overflow-wrap: anywhere;
-}
-.neon-sheet > strong { display: block; margin-bottom: 8px; }
 header .account-buttons { display: flex; flex-wrap: wrap; gap: 9px; margin: 8px 0 10px; }
 header .account-sheet .account-identity { display: block; max-width: none; white-space: normal; overflow-wrap: anywhere; }
 [data-neon-rows] { display: grid; gap: 6px; }
@@ -53,10 +50,6 @@ header .account-sheet .account-identity { display: block; max-width: none; white
 .account-switch .account-status { max-width: 42em; white-space: normal; overflow-wrap: anywhere; }
 .m-account .account-actions button { min-height: 42px; font-size: 15px; flex: 1; }
 .m-account [data-account-viewing] { margin-top: 3px; }
-@media (max-width: 600px) {
-  .account-switch .account-details { position: static; }
-  .account-switch .account-sheet { left: 0; right: auto; top: calc(100% + 5px); width: min(420px, calc(100vw - 32px)); max-height: 60vh; overflow-y: auto; }
-}
 /* Native GPT uses the quota presentation, not Claude's restart controller. */
 [data-chatgpt-accounts] { min-width: 0; overflow-wrap: anywhere; }
 [data-chatgpt-accounts] [hidden] { display: none !important; }
@@ -83,7 +76,6 @@ header .account-sheet .account-identity { display: block; max-width: none; white
 .gpt-help summary { cursor: pointer; color: #b8d4ff; }
 .gpt-help code { white-space: normal; overflow-wrap: anywhere; }
 [data-gpt-current] { overflow-wrap: anywhere; min-width: 0; }
-[data-chatgpt-accounts] .account-sheet { max-height: 75vh; overflow-y: auto; }
 /* A deliberately viewed other account must not look like the green active/default one. */
 :is([data-oc-accounts], [data-chatgpt-accounts]) button[aria-pressed="true"][data-active="false"] {
   outline: 3px solid var(--account-attention); outline-offset: 2px; border-color: var(--account-attention); background: #422b12; color: #ffe1b3;

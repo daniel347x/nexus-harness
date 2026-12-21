@@ -54,64 +54,56 @@
     </span>
     <div id="status" class="status">starting…</div>
     <button id="status-history" type="button" class="mini" title="Full Send, Refine and other status messages from this page">Status</button>
-    <!-- Usage (app.js usageToggle): shows or hides the account widgets after it, as a group (they wrap together); collapsed
-         by default and remembered. Hidden, they keep working; a Claude account switch in progress marks the button. -->
-    <button id="usage-toggle" type="button" class="mini" aria-pressed="false" aria-controls="account-usage" title="Show or hide the Claude and GPT accounts: active login, quota and switching">Usage</button>
+    <!-- Usage (app.js usageToggle): shows or hides the Claude, GPT and Neon usage buttons after it, as a group (they wrap
+         together); collapsed by default and remembered. Hidden, they keep working; a Claude account switch in progress marks the button. -->
+    <button id="usage-toggle" type="button" class="mini" aria-pressed="false" aria-controls="account-usage" title="Show or hide Claude, GPT and Neon usage and account switching">Usage</button>
     <div id="account-usage" class="account-usage" hidden>
     <div id="claude-account" class="account-switch" data-oc-accounts role="group" aria-label="Claude account">
-      <span class="account-label">Claude · active</span>
-      <span class="pill" data-account-current>—</span>
-      <details class="account-details" data-account-details>
-        <summary title="Claude quota and account switching">Quota</summary>
-        <div class="account-sheet">
-          <span class="account-identity" data-account-identity></span>
-          <div class="account-buttons">
-            <button type="button" class="mini" data-account="personal">Personal</button>
-            <button type="button" class="mini" data-account="work">Work</button>
-          </div>
-          <strong data-account-viewing></strong>
-          <div data-account-quotas></div>
-          <div class="account-quota-foot"><span data-account-quota-status></span><button type="button" class="mini" data-account-refresh>Refresh quota</button></div>
-          <div class="account-actions"><button type="button" data-account-switch disabled>Switch</button></div>
-          <div class="account-hint">Switch restarts the Claude host after running work finishes, then resumes the Manager. Account names only view quota.</div>
-          <div class="claude-renewal-controls" data-account-renewal-controls hidden></div>
-          <span class="account-status" data-account-status role="status"></span>
+      <button type="button" class="mini" popovertarget="claude-usage" aria-haspopup="dialog" title="Claude quota and account switching">Claude ▾</button>
+      <div id="claude-usage" class="account-sheet" popover data-account-details role="dialog" aria-label="Claude account">
+        <span class="account-identity" data-account-identity></span>
+        <div class="account-buttons">
+          <button type="button" class="mini" data-account="personal">Personal</button>
+          <button type="button" class="mini" data-account="work">Work</button>
         </div>
-      </details>
+        <strong data-account-viewing></strong>
+        <div data-account-quotas></div>
+        <div class="account-quota-foot"><span data-account-quota-status></span><button type="button" class="mini" data-account-refresh>Refresh quota</button></div>
+        <div class="account-actions"><button type="button" data-account-switch disabled>Switch</button></div>
+        <div class="account-hint">Switch restarts the Claude host after running work finishes, then resumes the Manager. Account names only view quota.</div>
+        <div class="claude-renewal-controls" data-account-renewal-controls hidden></div>
+        <span class="account-status" data-account-status role="status"></span>
+      </div>
     </div>
     <div id="chatgpt-account" class="account-switch" data-chatgpt-accounts role="group" aria-label="GPT account">
-      <span class="account-label">GPT · active</span><span class="pill" data-gpt-current>—</span>
-      <details class="account-details" data-gpt-details>
-        <summary title="GPT quota and account switching">Quota</summary>
-        <div class="account-sheet">
-          <div class="gpt-account-buttons" data-gpt-accounts></div>
-          <strong data-gpt-viewing></strong>
-          <div class="gpt-work-evidence" role="group" aria-label="GPT work login evidence">
-            <strong>GPT work login</strong>
-            <div data-gpt-evidence></div>
-            <div class="account-quota-note" data-gpt-ledger></div>
-            <div class="gpt-auth-warning" data-gpt-auth-warning role="status"></div>
-            <a data-gpt-guide href="/glimpse.html?handle=%5Bap%3AMKM0TW%5D">Login renewal guide</a>
-            <div class="account-quota-note">OpenCode renewal needs the PC browser callback. Separate Codex sign-in can use phone approval.</div>
-          </div>
-          <strong>Codex quota</strong><span class="m-plan" data-gpt-plan></span>
-          <div class="account-quota-note">These readings come from Codex. They do not prove the GPT work login.</div>
-          <div data-gpt-quotas></div>
-          <div class="account-quota-foot"><span data-gpt-quota-status></span><button type="button" class="mini" data-gpt-refresh>Refresh quota / active</button></div>
-          <div class="account-actions"><button type="button" data-gpt-switch disabled>Switch</button></div>
-          <div data-gpt-banked></div>
-          <div class="account-hint">Names only view quota. Switch selects the native saved login for new OpenCode requests, without restarting anything or stopping Claude. A captured in-flight request, including retries, keeps its old login.</div>
-          <details class="gpt-help" data-gpt-enrollment><summary>Enroll another saved ChatGPT login</summary><p>See “ChatGPT accounts” in the app README for private standalone OpenCode enrollment at the PC. Keep the first login saved. Quota enrollment is separate and optional; missing quota does not prevent native Switch.</p></details>
-          <div class="account-status" data-gpt-status role="status"></div>
+      <button type="button" class="mini" popovertarget="chatgpt-usage" aria-haspopup="dialog" title="GPT quota and account switching">GPT ▾</button>
+      <div id="chatgpt-usage" class="account-sheet" popover data-gpt-details role="dialog" aria-label="GPT account">
+        <div class="gpt-account-buttons" data-gpt-accounts></div>
+        <strong data-gpt-viewing></strong>
+        <div class="gpt-work-evidence" role="group" aria-label="GPT work login evidence">
+          <strong>GPT work login</strong>
+          <div data-gpt-evidence></div>
+          <div class="account-quota-note" data-gpt-ledger></div>
+          <div class="gpt-auth-warning" data-gpt-auth-warning role="status"></div>
+          <a data-gpt-guide href="/glimpse.html?handle=%5Bap%3AMKM0TW%5D">Login renewal guide</a>
+          <div class="account-quota-note">OpenCode renewal needs the PC browser callback. Separate Codex sign-in can use phone approval.</div>
         </div>
-      </details>
+        <strong>Codex quota</strong><span class="m-plan" data-gpt-plan></span>
+        <div class="account-quota-note">These readings come from Codex. They do not prove the GPT work login.</div>
+        <div data-gpt-quotas></div>
+        <div class="account-quota-foot"><span data-gpt-quota-status></span><button type="button" class="mini" data-gpt-refresh>Refresh quota / active</button></div>
+        <div class="account-actions"><button type="button" data-gpt-switch disabled>Switch</button></div>
+        <div data-gpt-banked></div>
+        <div class="account-hint">Names only view quota. Switch selects the native saved login for new OpenCode requests, without restarting anything or stopping Claude. A captured in-flight request, including retries, keeps its old login.</div>
+        <details class="gpt-help" data-gpt-enrollment><summary>Enroll another saved ChatGPT login</summary><p>See “ChatGPT accounts” in the app README for private standalone OpenCode enrollment at the PC. Keep the first login saved. Quota enrollment is separate and optional; missing quota does not prevent native Switch.</p></details>
+        <div class="account-status" data-gpt-status role="status"></div>
+      </div>
     </div>
-    <!-- Neon: one compact desktop chip; native popover gives click-outside / Escape closing without changing layout.
-         Every detail row still comes from account-switch.js neonRows and the same cached usage responses (no new
-         poll or switch). The shared phone Context renderer remains expanded and unchanged. -->
+    <!-- Neon: same compact desktop popover button as Claude and GPT; every detail row still comes from account-switch.js
+         neonRows and the same usage responses (no new poll or switch). Phone Context remains expanded and unchanged. -->
     <div id="neon-account" class="account-switch" data-neon-accounts role="group" aria-label="Neon accounts">
       <button type="button" class="mini" popovertarget="neon-usage" aria-haspopup="dialog" title="Neon room left: every reading, source and reset">Neon ▾</button>
-      <div id="neon-usage" class="neon-sheet" popover role="dialog" aria-labelledby="neon-usage-title">
+      <div id="neon-usage" class="account-sheet neon-sheet" popover role="dialog" aria-labelledby="neon-usage-title">
         <strong id="neon-usage-title">Neon · room left</strong>
         <button type="button" class="mini" data-neon-gate-open>Open Neon Gate</button>
         <div data-neon-gate-status role="status"></div>

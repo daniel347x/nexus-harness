@@ -67,8 +67,8 @@ display rows); it does not consume these server answers successfully. Its **unav
 is a reader-contract gap, not a zero count or a verified sign-in verdict. The intended count and
 sign-in display still needs that integration; no automatic closer is supplied. Copy remains separate and ungated.
 Activate with the guarded pane-server restart after publication, then desktop and `/m` page reloads.
-**Usage**, right of the header's **Status**, shows or hides the Claude
-and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
+**Usage**, right of the header's **Status**, shows or hides three uniform popover buttons (**Claude ▾**, **GPT ▾**, **Neon ▾**)
+as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
 Claude switch in progress marks the button (**· switching…**). **❓ Help**, the header's last button (on `/m`, **?** after ☀
 at the end of the top row), opens one wide modal (`static/help.js`, `help.css`); its content is data, `static/help-content.js`.
 At its top, always, the organizing table (*At a glance*): the selected tab's own `glance`, or the shared
@@ -2758,13 +2758,14 @@ enrolled labels, login health and open-session counts; it is not a passthrough o
   ordinary polls preserve a deliberate comparison. Viewing never switches, even while another switch waits.
   Both providers' stale readings have a separate boxed **18px orange warning** above their numbers,
   using the same orange as an inactive comparison; both notices remain readable together. GPT's foot also says stale.
-- **Desktop header:** the same active label/email and read-only account buttons, behind the header's **Usage**
-  (collapsed by default). Tapping an account opens **Quota & switching**, with that account's readings and the
-  separate action buttons. The same Usage group carries a read-only **Neon** block, painted from the same
-  provider-filtered `GET /api/usage?provider=neon` reply. Every enrolled Neon login appears and the active
-  one is marked from `providers[].active`. Its live windows or dated `saved` windows follow the same
-  presentation rule as Claude and GPT. The header login chip consumes this very reply, not a named-Claude
-  response. Use the native sign-in flow when authentication is needed; there is no manual attribution writer.
+- **Desktop header:** three uniform popover buttons — **Claude ▾**, **GPT ▾**, **Neon ▾** — behind the header's **Usage**
+  (collapsed by default). Clicking **Claude ▾** opens the Claude account pop-up with the enrolled accounts,
+  active login/email, quota readings and separate action buttons; **GPT ▾** opens the GPT pop-up; and **Neon ▾**
+  opens the read-only Neon pop-up, painted from the same provider-filtered `GET /api/usage?provider=neon` reply.
+  Every enrolled Neon login appears and the active one is marked from `providers[].active`. Its live windows or
+  dated `saved` windows follow the same presentation rule as Claude and GPT. The header login chip consumes this
+  very reply, not a named-Claude response. Use the native sign-in flow when authentication is needed; there is no
+  manual attribution writer.
 - **Move everything now (restart) · ‹label›** is the separate full-restart action, including when that
   label is already the default but older processes still use another login. No
   confirmation dialog. The label is the button's wording, not proof that the fleet moved: the App calls
@@ -5245,13 +5246,13 @@ of ★ Starred), with its own divider (`--view-width`, `pane_view_width_v1`), sh
 
 ### ChatGPT accounts: view work login evidence and quota; switch new OpenCode requests
 
-**Desktop header → Quota & switching · GPT**, and **phone → Context → ChatGPT**, show the saved
+**Desktop header → Usage → GPT ▾**, and **phone → Context → ChatGPT**, show the saved
 OpenAI connections using their actual native labels, not assumed Personal/Work identities. Tap a
 name to **view only**. When the status includes an email for that row, its button, viewed heading
 and Switch show it beside the label. A native label that is already the email is shown once;
 a generic label with no email stays usable. Quota windows, model availability, reset times, age/provenance and banked
 resets belong to that viewed login, through its enrolled label and the one usage reply.
-The green ring and **GPT · active** come from OpenCode's current
+The green ring and active login indicator come from OpenCode's current
 public integration list. Viewing another account gives its button an **orange outline** and a large
 orange **NOT the active account** heading above its quota. When the active login changes (from the app,
 CLI or Manager), the view follows it on the next status read; ordinary polls preserve a deliberate

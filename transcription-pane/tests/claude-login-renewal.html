@@ -234,7 +234,7 @@
 
       if (kind === 'desktop') {
         folded.hidden = false;
-        root.querySelector('[data-account-details]').open = true;
+        root.querySelector('[data-account-details]').showPopover();
         controller.select('third');
         const annual = root.querySelector('.claude-renewal-controls button:nth-child(2)');
         annual.click();
@@ -390,7 +390,7 @@
       meterMode = 'current';
       if (kind === 'desktop') {
         folded.hidden = false;
-        root.querySelector('[data-account-details]').open = true;
+        root.querySelector('[data-account-details]').showPopover();
       } else {
         d.body.dataset.view = 'context';
         folded.hidden = false;

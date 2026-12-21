@@ -119,7 +119,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       await mount(kind,width);
       check(prefix+'real markup names its GPT group and production controller/script ordering',root.matches('[data-chatgpt-accounts]')&&root.getAttribute('aria-label')==='GPT account'&&
         (kind==='desktop'?desktop:phone).includes('chatgpt-accounts.js')&&w.OCChatGPTAccounts.mount(root)===api);
-      if(kind==='desktop'){part('details').querySelector('summary').click();await sleep(20);await until(()=>!api.snapshot().statusBusy&&!api.snapshot().quotaBusy);}
+      if(kind==='desktop'){root.querySelector('[popovertarget="chatgpt-usage"]').click();await sleep(20);await until(()=>!api.snapshot().statusBusy&&!api.snapshot().quotaBusy);}
       check(prefix+'saved labels and their emails remain literal text with the correct active ring',
         button(A).textContent===labels[A]+' · '+emails[A]+' · active'&&button(B).textContent===labels[B]+' · '+emails[B]&&
         !button(B).querySelector('literal, literal-email')&&part('viewing').textContent.includes(emails[A])&&
@@ -212,7 +212,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
 
       const claudeRoot=d.querySelector('[data-oc-accounts]'),claude=w.OCAccounts.get(claudeRoot);
       const cpart=name=>claudeRoot.querySelector('[data-account-'+name+']'),cbutton=label=>claudeRoot.querySelector('[data-account="'+label+'"]');
-      if(kind==='desktop')cpart('details').open=true;
+      if(kind==='desktop')cpart('details').showPopover();
       check(prefix+'all three Claude buttons show their own addresses without clipping',
         Object.entries(claudeEmails).every(([label,email])=>cbutton(label).textContent.includes(email)&&
           cbutton(label).scrollWidth<=cbutton(label).clientWidth+1)&&d.documentElement.scrollWidth<=w.innerWidth+1);
@@ -245,6 +245,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       claude.select('personal');f.claudeSelected='work';await claude.refresh(false);await until(()=>!claude.state.quotaBusy.size);
       check(prefix+'Claude also follows an externally changed default with its own quota',claude.state.shown==='work'&&
         cpart('quotas').textContent.includes('1% used')&&claudeRoot.dataset.viewingInactive==='false'&&f.posts.length===0);
+      if(kind==='desktop')root.querySelector('[popovertarget="chatgpt-usage"]').click();
       const viewReach=await reachable(button(B));
       check(prefix+'view button is reachable and label wraps within the page '+JSON.stringify(f.reach),viewReach&&button(B).scrollWidth<=button(B).clientWidth+1);
       await api.refresh();await until(()=>!api.snapshot().quotaBusy);
