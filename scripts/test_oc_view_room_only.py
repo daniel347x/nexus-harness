@@ -123,9 +123,11 @@ class _FakeRoom:
                     "error": {"code": "not_found", "message": handle}}
         return {"ok": True, "data": dict(row)}
 
-    def marks(self, *, kind=None, limit: int = 200, cursor=None) -> dict:
+    def marks(self, *, kind=None, subject_prefix=None, limit: int = 200, cursor=None) -> dict:
         del limit, cursor
-        items = [dict(m) for m in self._marks if kind is None or m.get("kind") == kind]
+        items = [dict(m) for m in self._marks
+                 if (kind is None or m.get("kind") == kind)
+                 and (subject_prefix is None or m["subject"].startswith(subject_prefix))]
         return {"ok": True, "items": items, "has_more": False}
 
 
