@@ -767,10 +767,17 @@ def _query(method):
     return read
 
 
+_SQLITE_MAX_INT = 2**63 - 1
+
+
 def _limit(value: Any) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise ValueError("limit must be a positive integer")
     return value
+
+
+def _fetch_limit(limit: int) -> int:
+    return -1 if limit >= _SQLITE_MAX_INT else limit + 1
 
 
 def _ap_handle(value: Any) -> str:
@@ -1403,6 +1410,19 @@ class Room:
         if value is not None and not isinstance(value, str):
             raise ValueError("invalid cursor for this question")
         return value
+
+    @staticmethod
+    def _is_finite_real(value: Any) -> bool:
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+
+    @staticmethod
+    def _real_text_cursor(kind: str, cursor: str | None) -> tuple[float, str] | None:
+        raw = _uncursor(kind, cursor)
+        if raw is None:
+            return None
+        if not (isinstance(raw, list) and len(raw) == 2 and Room._is_finite_real(raw[0]) and isinstance(raw[1], str)):
+            raise ValueError("invalid cursor for this question")
+        return (float(raw[0]), raw[1])
 
     # ------------------------------------------------------------------ core session sub-queries
 
@@ -5133,7 +5153,7 @@ class Room:
     #   id=engine-room@allocator_directives,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Select directive rows by exact identity or existing program/look/disposition and limit, then read seat metadata only for those selected ids in the same snapshot. Preserve created-at order, raw revisions and default limit without a global seat drain.,
+    #   comment=Keyset-paged directive selection by exact identity or program/look/disposition, limit, and opaque (created_at, directive_id) cursor in created_at DESC, directive_id ASC order with limit+1 lookahead, then reads seat metadata only for the returned page in the same snapshot.,
     # ]
     @_query
     def allocator_directives(
@@ -5144,35 +5164,45 @@ class Room:
         look_id: str | None = None,
         disposition: str | None = None,
         limit: int = 20,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Selected allocator directive revisions and only their normalized seat rungs."""
+        """Keyset-paged allocator directive revisions and only their normalized seat rungs."""
         limit = _limit(limit)
+        after = self._real_text_cursor("allocator_directives", cursor)
         pid = _ap_handle(program) if program is not None else None
+        parts: list[tuple[Any, ...]] = [
+            ("directive_id=?", directive_id),
+            ("program=?", pid),
+            ("look_id=?", look_id),
+            ("disposition=?", disposition),
+        ]
+        if after is not None:
+            parts.append(("(created_at < ? OR (created_at = ? AND directive_id > ?))", after[0], after[0], after[1]))
         with self.store.read_snapshot() as snap:
-            where, args = self._where((
-                ("directive_id=?", directive_id),
-                ("program=?", pid),
-                ("look_id=?", look_id),
-                ("disposition=?", disposition),
-            ))
-            rows = [
-                self._alloc_json(r)
-                for r in snap.read(
-                    "SELECT * FROM alloc_directives" + where + " ORDER BY created_at DESC LIMIT ?",
-                    (*args, limit),
-                )
-            ]
-            seats: dict[str, list[dict[str, Any]]] = {}
-            seat_where = "directive_id = ?" if directive_id is not None else "directive_id IN (SELECT value FROM json_each(?))"
-            seat_args = (directive_id,) if directive_id is not None else (json.dumps([row["directive_id"] for row in rows]),)
-            seat_rows = snap.read(
-                "SELECT * FROM alloc_directive_seats WHERE " + seat_where + " ORDER BY directive_id, rank_order",
-                seat_args,
+            where, args = self._where(parts)
+            raw = snap.read(
+                "SELECT * FROM alloc_directives" + where + " ORDER BY created_at DESC, directive_id ASC LIMIT ?",
+                (*args, _fetch_limit(limit)),
             )
-            for srow in seat_rows:
-                seats.setdefault(srow["directive_id"], []).append(dict(srow))
+            more = len(raw) > limit
+            rows = [self._alloc_json(r) for r in raw[:limit]]
+            seats: dict[str, list[dict[str, Any]]] = {}
+            if rows or directive_id is not None:
+                seat_where = "directive_id = ?" if directive_id is not None else "directive_id IN (SELECT value FROM json_each(?))"
+                seat_args = (directive_id,) if directive_id is not None else (json.dumps([row["directive_id"] for row in rows]),)
+                seat_rows = snap.read(
+                    "SELECT * FROM alloc_directive_seats WHERE " + seat_where + " ORDER BY directive_id, rank_order",
+                    seat_args,
+                )
+                for srow in seat_rows:
+                    seats.setdefault(srow["directive_id"], []).append(dict(srow))
         rows = [{**row, "seats": seats.get(row["directive_id"], [])} for row in rows]
-        return self._answer(items=rows)
+        next_cursor = (
+            _cursor("allocator_directives", [rows[-1]["created_at"], rows[-1]["directive_id"]])
+            if (more and rows)
+            else None
+        )
+        return self._answer(items=rows, more=more, cursor=next_cursor)
 
     # ------------------------------------------------------------------ Retained: Desk v4 (F6 + kept readers)
 
@@ -6683,7 +6713,7 @@ class Room:
     #   id=engine-room@Room.fork_reports,
     #   slice_labels=opc-room-api,opc-engine,opc-fork-lane,
     #   kind=ast,
-    #   comment=Read seats_fork_reports and seats_fork_programs directly in two batched SELECTs inside one snapshot with zero table-presence probes; absent tables refuse unknown_coverage.,
+    #   comment=Keyset-paged read of seats_fork_reports (manager_session_num DESC, manager_session_sub ASC, reported_at DESC, fork_session ASC) and seats_fork_programs in two batched SELECTs inside one snapshot with limit+1 lookahead and zero table-presence probes; absent tables refuse unknown_coverage.,
     # ]
     @_query
     def fork_reports(
@@ -6692,9 +6722,23 @@ class Room:
         manager_session_num: int | None = None,
         program_ap: str | None = None,
         limit: int = 20,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Newest fork reports with one batched read of seats_fork_programs."""
+        """Keyset-paged newest fork reports with one batched read of seats_fork_programs."""
         limit = _limit(limit)
+        after_raw = _uncursor("fork_reports", cursor)
+        after: tuple[int, str, float, str] | None = None
+        if after_raw is not None:
+            if not (
+                isinstance(after_raw, list)
+                and len(after_raw) == 4
+                and type(after_raw[0]) is int
+                and isinstance(after_raw[1], str)
+                and self._is_finite_real(after_raw[2])
+                and isinstance(after_raw[3], str)
+            ):
+                raise ValueError("invalid cursor for this question")
+            after = (after_raw[0], after_raw[1], float(after_raw[2]), after_raw[3])
         where: list[str] = []
         args: list[Any] = []
         if manager_session_num is not None:
@@ -6703,17 +6747,23 @@ class Room:
         if program_ap is not None:
             where.append("r.fork_session IN (SELECT fork_session FROM seats_fork_programs WHERE program_ap = ?)")
             args.append(_ap_handle(program_ap))
+        if after is not None:
+            where.append(
+                "(r.manager_session_num < ? OR (r.manager_session_num = ? AND "
+                "(r.manager_session_sub > ? OR (r.manager_session_sub = ? AND "
+                "(r.reported_at < ? OR (r.reported_at = ? AND r.fork_session > ?))))))"
+            )
+            args.extend((after[0], after[0], after[1], after[1], after[2], after[2], after[3]))
         clause = " WHERE " + " AND ".join(where) if where else ""
         with self.store.read_snapshot() as snap:
-            items = [
-                dict(row)
-                for row in snap.read(
-                    "SELECT r.* FROM seats_fork_reports r"
-                    + clause
-                    + " ORDER BY r.manager_session_num DESC, r.manager_session_sub ASC, r.reported_at DESC LIMIT ?",
-                    (*args, limit),
-                )
-            ]
+            raw = snap.read(
+                "SELECT r.* FROM seats_fork_reports r"
+                + clause
+                + " ORDER BY r.manager_session_num DESC, r.manager_session_sub ASC, r.reported_at DESC, r.fork_session ASC LIMIT ?",
+                (*args, _fetch_limit(limit)),
+            )
+            more = len(raw) > limit
+            items = [dict(row) for row in raw[:limit]]
             by_session: dict[str, list[dict[str, Any]]] = {item["fork_session"]: [] for item in items}
             if items:
                 marks = ",".join("?" for _ in items)
@@ -6727,7 +6777,20 @@ class Room:
                     )
             for item in items:
                 item["programs"] = by_session[item["fork_session"]]
-        return self._answer(items=items)
+        next_cursor = (
+            _cursor(
+                "fork_reports",
+                [
+                    items[-1]["manager_session_num"],
+                    items[-1]["manager_session_sub"],
+                    items[-1]["reported_at"],
+                    items[-1]["fork_session"],
+                ],
+            )
+            if (more and items)
+            else None
+        )
+        return self._answer(items=items, more=more, cursor=next_cursor)
 
     # @beacon[
     #   id=engine-room@Room.prog_records,
@@ -6805,7 +6868,8 @@ class Room:
         actor: str | None = None,
         exclude_action_kinds: Sequence[str] = (),
         limit: int = 20,
-    ) -> list[dict[str, Any]]:
+        after: tuple[str, float, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
         count = _limit(limit)
         where: list[str] = []
         args: list[Any] = []
@@ -6833,6 +6897,11 @@ class Room:
         if excluded:
             where.append("o.action_kind NOT IN (" + ", ".join("?" for _ in excluded) + ")")
             args.extend(excluded)
+        if after is not None:
+            where.append(
+                "(o.program > ? OR (o.program = ? AND (o.created_at > ? OR (o.created_at = ? AND o.owed_id > ?))))"
+            )
+            args.extend((after[0], after[0], after[1], after[1], after[2]))
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         rows = self._sql_read(
             "SELECT r.program, r.owed_id, r.action_kind, r.text, r.state, r.urgency, r.source_ref, "
@@ -6840,10 +6909,10 @@ class Room:
             "FROM (SELECT o.program, o.owed_id, o.action_kind, o.text, o.state, o.urgency, o.source_ref, "
             "o.created_at, o.updated_at, o.version FROM prog_owed o"
             + clause
-            + " ORDER BY o.created_at ASC, o.owed_id ASC LIMIT ?) r "
+            + " ORDER BY o.program ASC, o.created_at ASC, o.owed_id ASC LIMIT ?) r "
             "LEFT JOIN prog_owed_owners ow ON ow.program = r.program AND ow.owed_id = r.owed_id "
             "ORDER BY r.program ASC, r.created_at ASC, r.owed_id ASC, ow.actor ASC",
-            (*args, count),
+            (*args, _fetch_limit(count)),
             tx=reader,
         )
         items: dict[tuple[str, str], dict[str, Any]] = {}
@@ -6856,7 +6925,9 @@ class Room:
                 items[key] = item
             if row["actor"] is not None:
                 item["owners"].append(row["actor"])
-        return list(items.values())
+        all_items = list(items.values())
+        more = len(all_items) > count
+        return all_items[:count], more
 
     def _query_report_rows(
         self,
@@ -6866,7 +6937,8 @@ class Room:
         include_also: bool = False,
         state: str | None = None,
         limit: int = 20,
-    ) -> list[dict[str, Any]]:
+        after: tuple[float, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
         count = _limit(limit)
         where: list[str] = []
         args: list[Any] = []
@@ -6887,13 +6959,17 @@ class Room:
                 raise ValueError(f"state must be one of {', '.join(_REPORT_STATES)}")
             where.append("state = ?")
             args.append(state)
+        if after is not None:
+            where.append("(created_at < ? OR (created_at = ? AND report_ap > ?))")
+            args.extend((after[0], after[0], after[1]))
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         rows = self._sql_read(
             "SELECT * FROM prog_reports" + clause + " ORDER BY created_at DESC, report_ap ASC LIMIT ?",
-            (*args, count),
+            (*args, _fetch_limit(count)),
             tx=reader,
         )
-        return [_project_report(row) for row in rows]
+        more = len(rows) > count
+        return [_project_report(row) for row in rows[:count]], more
 
     def _attach_program_kind(self, card: dict[str, Any], *, reader: Any) -> dict[str, Any] | None:
         res = self.program_kind(card["program"], tx=reader)
@@ -6917,15 +6993,15 @@ class Room:
             err = self._attach_program_kind(card, reader=snap)
             if err is not None:
                 return err
-            owed = self._query_owed_rows(snap, program=pid, limit=100)
-            reports = self._query_report_rows(snap, home_program=pid, include_also=True, limit=10)
+            owed, _ = self._query_owed_rows(snap, program=pid, limit=100)
+            reports, _ = self._query_report_rows(snap, home_program=pid, include_also=True, limit=10)
         return self._answer(data={**card, "owed": {"items": owed}, "reports": reports})
 
     # @beacon[
     #   id=engine-room@Room.program_cards,
     #   slice_labels=opc-room-api,opc-engine,opc-cards-reports,
     #   kind=ast,
-    #   comment=Read prog_cards directly with zero migration probes, stripping prog_cards.kind and delegating program kind and kind= filtering strictly to Room.program_kind; absent tables refuse unknown_coverage.,
+    #   comment=Keyset-paged read of prog_cards (updated_at DESC, program ASC) with opaque cursor and lookahead, stripping prog_cards.kind and delegating program kind and kind= filtering strictly to Room.program_kind; absent tables refuse unknown_coverage.,
     # ]
     @_query
     def program_cards(
@@ -6934,9 +7010,11 @@ class Room:
         kind: str | None = None,
         programs: Sequence[str] | None = None,
         limit: int = 20,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Program cards directly from prog_cards; kind delegates strictly to Room.program_kind."""
+        """Keyset-paged program cards directly from prog_cards; kind delegates strictly to Room.program_kind."""
         limit = _limit(limit)
+        after = self._real_text_cursor("program_cards", cursor)
         if kind is not None and kind not in _PROGRAM_KINDS:
             raise ValueError(f"kind must be one of {', '.join(_PROGRAM_KINDS)}")
         where: list[str] = []
@@ -6948,36 +7026,58 @@ class Room:
                 args.extend(handles)
             else:
                 where.append("0")
+        if after is not None:
+            where.append("(updated_at < ? OR (updated_at = ? AND program > ?))")
+            args.extend((after[0], after[0], after[1]))
         clause = " WHERE " + " AND ".join(where) if where else ""
         with self.store.read_snapshot() as snap:
+            items: list[dict[str, Any]] = []
             if kind is None:
                 rows = snap.read(
                     "SELECT * FROM prog_cards" + clause + " ORDER BY updated_at DESC, program ASC LIMIT ?",
-                    (*args, limit),
+                    (*args, _fetch_limit(limit)),
                 )
+                more = len(rows) > limit
+                for row in rows[:limit]:
+                    card = _project_prog_card(row)
+                    err = self._attach_program_kind(card, reader=snap)
+                    if err is not None:
+                        return err
+                    items.append(card)
             else:
                 rows = snap.read(
                     "SELECT * FROM prog_cards" + clause + " ORDER BY updated_at DESC, program ASC",
                     tuple(args),
                 )
-            items: list[dict[str, Any]] = []
-            for row in rows:
-                card = _project_prog_card(row)
-                err = self._attach_program_kind(card, reader=snap)
-                if err is not None:
-                    return err
-                if kind is not None and card["kind"] != kind:
-                    continue
-                items.append(card)
-                if len(items) >= limit:
-                    break
-        return self._answer(data={"count": len(items), "items": items, "kind": kind}, items=items)
+                more = False
+                for row in rows:
+                    card = _project_prog_card(row)
+                    err = self._attach_program_kind(card, reader=snap)
+                    if err is not None:
+                        return err
+                    if card["kind"] != kind:
+                        continue
+                    if len(items) >= limit:
+                        more = True
+                        break
+                    items.append(card)
+        next_cursor = (
+            _cursor("program_cards", [items[-1]["updated_at"], items[-1]["program"]])
+            if (more and items)
+            else None
+        )
+        return self._answer(
+            data={"count": len(items), "items": items, "kind": kind},
+            items=items,
+            more=more,
+            cursor=next_cursor,
+        )
 
     # @beacon[
     #   id=engine-room@Room.cards,
     #   slice_labels=opc-room-api,opc-engine,opc-cards-reports,
     #   kind=ast,
-    #   comment=Read prog_cards strictly through Room.program_cards (zero desk_cards routing and zero table-presence probes); refuses invalid_argument on cursor or conflicting program/programs.,
+    #   comment=Keyset-paged read of prog_cards strictly through Room.program_cards (zero desk_cards routing and zero table-presence probes); forwards opaque cursor and refuses invalid_argument on bad cursor or conflicting program/programs.,
     # ]
     @_query
     def cards(
@@ -6989,15 +7089,13 @@ class Room:
         limit: int = 20,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Program cards only; delegates strictly to program_cards with zero Desk routing."""
+        """Program cards only; delegates strictly to program_cards with keyset cursor forwarding and zero Desk routing."""
         _limit(limit)
-        if cursor is not None:
-            raise ValueError("cursor is not supported on Room.cards")
         if program is not None and programs is not None:
             raise ValueError("pass either program or programs, not both")
         if program is not None:
-            return self.program_cards(kind=kind, programs=[program], limit=limit)
-        return self.program_cards(kind=kind, programs=programs, limit=limit)
+            return self.program_cards(kind=kind, programs=[program], limit=limit, cursor=cursor)
+        return self.program_cards(kind=kind, programs=programs, limit=limit, cursor=cursor)
 
     @_query
     def owed(
@@ -7008,18 +7106,37 @@ class Room:
         actor: str | None = None,
         exclude_action_kinds: Sequence[str] = (),
         limit: int = 20,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Owed items and prog_owed_owners directly from SQLite."""
+        """Keyset-paged Owed items and prog_owed_owners directly from SQLite."""
+        after_raw = _uncursor("owed", cursor)
+        after: tuple[str, float, str] | None = None
+        if after_raw is not None:
+            if not (
+                isinstance(after_raw, list)
+                and len(after_raw) == 3
+                and isinstance(after_raw[0], str)
+                and self._is_finite_real(after_raw[1])
+                and isinstance(after_raw[2], str)
+            ):
+                raise ValueError("invalid cursor for this question")
+            after = (after_raw[0], float(after_raw[1]), after_raw[2])
         with self.store.read_snapshot() as snap:
-            items = self._query_owed_rows(
+            items, more = self._query_owed_rows(
                 snap,
                 program=program,
                 state=state,
                 actor=actor,
                 exclude_action_kinds=exclude_action_kinds,
                 limit=limit,
+                after=after,
             )
-        return self._answer(items=items)
+        next_cursor = (
+            _cursor("owed", [items[-1]["program"], items[-1]["created_at"], items[-1]["owed_id"]])
+            if (more and items)
+            else None
+        )
+        return self._answer(items=items, more=more, cursor=next_cursor)
 
     # @beacon[
     #   id=engine-room@Room.report,
@@ -7063,16 +7180,19 @@ class Room:
         include_briefs: bool = False,
         state: str | None = None,
         limit: int = 20,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Reports with batched links and optional briefs directly from prog_reports*."""
+        """Keyset-paged reports with batched links and optional briefs directly from prog_reports*."""
         target = home_program if home_program is not None else program
+        after = self._real_text_cursor("reports", cursor)
         with self.store.read_snapshot() as snap:
-            items = self._query_report_rows(
+            items, more = self._query_report_rows(
                 snap,
                 home_program=target,
                 include_also=include_also,
                 state=state,
                 limit=limit,
+                after=after,
             )
             if items:
                 by_report: dict[str, list[dict[str, Any]]] = {item["report_ap"]: [] for item in items}
@@ -7099,7 +7219,12 @@ class Room:
                     briefs_by_report[row["report_ap"]].append(dict(row))
                 for item in items:
                     item["briefs"] = briefs_by_report[item["report_ap"]]
-        return self._answer(items=items)
+        next_cursor = (
+            _cursor("reports", [items[-1]["created_at"], items[-1]["report_ap"]])
+            if (more and items)
+            else None
+        )
+        return self._answer(items=items, more=more, cursor=next_cursor)
 
     # ------------------------------------------------------------------ Retained: Relay
 
@@ -7111,15 +7236,28 @@ class Room:
         program_ap: str | None = None,
         state: str | None = None,
         limit: int = 20,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Relay series directly from relay_series with zero migration probes."""
+        """Keyset-paged relay series delegating to RelayStore.list_series with zero migration probes."""
         limit = _limit(limit)
-        if series_ap is not None:
-            row = RelayStore.get_series(self.store, series_ap)
-            items = [row] if row is not None else []
-        else:
-            items = RelayStore.list_series(self.store, program_ap=program_ap, state=state, limit=limit)
-        return self._answer(items=items)
+        after = self._real_text_cursor("relay_series", cursor)
+        fetch = None if limit >= _SQLITE_MAX_INT else limit + 1
+        rows = RelayStore.list_series(
+            self.store,
+            series_ap=series_ap,
+            program_ap=program_ap,
+            state=state,
+            limit=fetch,
+            after=after,
+        )
+        more = len(rows) > limit
+        items = rows[:limit]
+        next_cursor = (
+            _cursor("relay_series", [items[-1]["updated_at"], items[-1]["series_ap"]])
+            if (more and items)
+            else None
+        )
+        return self._answer(items=items, more=more, cursor=next_cursor)
 
     # @beacon[
     #   id=engine-room@Room.relay_status,
@@ -7306,14 +7444,34 @@ class Room:
         leg_num: int | None = None,
         scope_kind: str | None = None,
         limit: int = 20,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Structured test runs directly from relay_test_runs."""
+        """Keyset-paged structured test runs delegating to RelayStore.list_test_runs."""
         limit = _limit(limit)
+        after = self._real_text_cursor("relay_test_runs", cursor)
         canonical = canon_ap(series_ap)
-        items = RelayStore.list_test_runs(
-            self.store, canonical, leg_num=leg_num, scope_kind=scope_kind, limit=limit
+        fetch = None if limit >= _SQLITE_MAX_INT else limit + 1
+        rows = RelayStore.list_test_runs(
+            self.store,
+            canonical,
+            leg_num=leg_num,
+            scope_kind=scope_kind,
+            limit=fetch,
+            after=after,
         )
-        return self._answer(data={"series": canonical, "count": len(items), "items": items}, items=items)
+        more = len(rows) > limit
+        items = rows[:limit]
+        next_cursor = (
+            _cursor("relay_test_runs", [items[-1]["recorded_at"], items[-1]["run_id"]])
+            if (more and items)
+            else None
+        )
+        return self._answer(
+            data={"series": canonical, "count": len(items), "items": items},
+            items=items,
+            more=more,
+            cursor=next_cursor,
+        )
 
     # @beacon[
     #   id=engine-room@Room.relay_snapshot,

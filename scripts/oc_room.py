@@ -1487,6 +1487,7 @@ def _fork_cli(room: Room, args: dict, *, env=None) -> dict:
             manager_session_num=args.get("manager_session"),
             program_ap=args.get("program"),
             limit=args.get("limit", 20),
+            cursor=args.get("cursor"),
         )
     _require_i3_caller(room.store, env=env)
     values = {
@@ -1514,7 +1515,7 @@ def _card_cli(room: Room, args: dict, *, env=None) -> dict:
     if sub == "get":
         return room.card(args["program"])
     if sub == "list":
-        return room.program_cards(limit=args.get("limit", 20))
+        return room.program_cards(limit=args.get("limit", 20), cursor=args.get("cursor"))
     names = ("card_ap", "purpose_rev", "purpose_why", "result_state", "result_report_ap", "expected_version")
     values = {key: args[key] for key in names if key in args}
     values.update(
@@ -1544,6 +1545,7 @@ def _owed_cli(room: Room, args: dict, *, env=None) -> dict:
             actor=args.get("actor"),
             exclude_action_kinds=args["exclude_action_kind"],
             limit=args.get("limit", 20),
+            cursor=args.get("cursor"),
         )
     cards = CardsStore(room.store, clock=room.clock)
     values = {"state": args["state"], "expected_version": args.get("expected_version")}
@@ -2285,7 +2287,8 @@ def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=
             return room.allocator_directives(
                 program=entity,
                 disposition=args.get("disposition"),
-                limit=int(limit or 20),
+                limit=20 if limit is None else limit,
+                cursor=args.get("cursor"),
             )
         if action == "get":
             if not entity:
@@ -2513,13 +2516,19 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
             include_briefs=a.get("include_briefs", False),
             state=a.get("state"),
             limit=page["limit"],
+            cursor=page["cursor"],
         )
     if verb == "relay":
         sub = a["relay_verb"]
         if sub == "roots":
             return _relay_roots(room, a)
         if sub == "series":
-            return room.relay_series(program_ap=a.get("program"), state=a.get("state"), limit=page["limit"])
+            return room.relay_series(
+                program_ap=a.get("program"),
+                state=a.get("state"),
+                limit=page["limit"],
+                cursor=page["cursor"],
+            )
         if sub == "handups":
             return room.relay_handups(a["series_ap"], leg_num=a.get("leg"))
         if sub == "evaluations":
@@ -2528,7 +2537,11 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
             return room.relay_piece_checks(a["series_ap"], piece_id=a.get("piece"), leg_num=a.get("leg"))
         if sub == "test-runs":
             return room.relay_test_runs(
-                a["series_ap"], leg_num=a.get("leg"), scope_kind=a.get("scope_kind"), limit=page["limit"]
+                a["series_ap"],
+                leg_num=a.get("leg"),
+                scope_kind=a.get("scope_kind"),
+                limit=page["limit"],
+                cursor=page["cursor"],
             )
         return {
             "status": room.relay_status,

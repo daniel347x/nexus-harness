@@ -551,7 +551,7 @@ def test_directive_get_selects_id_beyond_old_first_hundred(allocator_world, monk
     directive_reads = probe.sql_reads("alloc_directives")
     seat_reads = probe.sql_reads("alloc_directive_seats")
     assert len(directive_reads) == 1 and "WHERE directive_id=?" in directive_reads[0][0]
-    assert directive_reads[0][1] == (TARGET_DIRECTIVE, 20)
+    assert directive_reads[0][1] == (TARGET_DIRECTIVE, 21)
     assert TARGET_DIRECTIVE not in directive_reads[0][0]
     assert len(seat_reads) == 1 and "WHERE directive_id = ?" in seat_reads[0][0]
     assert {row["directive_id"] for row in seat_reads[0][2]} == {TARGET_DIRECTIVE}

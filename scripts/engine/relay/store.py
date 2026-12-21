@@ -149,6 +149,19 @@ def _integer(value: Any, what: str, minimum: int = 0) -> int:
     return value
 
 
+def _after_keyset(value: Any) -> tuple[float, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, tuple) or len(value) != 2:
+        raise RelayInvalidRecord(f"after must be a (timestamp, id) 2-tuple, not {value!r}")
+    ts = _epoch(value[0], "after[0]")
+    key = value[1]
+    if not isinstance(key, str):
+        raise RelayInvalidRecord(f"after[1] must be a string, not {key!r}")
+    assert ts is not None
+    return (ts, key)
+
+
 def _done_when(value: Any) -> list:
     """Validate both string items and the live typed acceptance item grammar."""
     if value is None:
@@ -335,21 +348,37 @@ class RelayStore:
         return dict(rows[0]) if rows else None
 
     @staticmethod
-    def list_series(store: Store, *, program_ap: str | None = None, state: str | None = None,
-                    limit: int = 20) -> list[dict]:
+    def list_series(
+        store: Store,
+        *,
+        series_ap: str | None = None,
+        program_ap: str | None = None,
+        state: str | None = None,
+        limit: int | None = 20,
+        after: tuple[float, str] | None = None,
+    ) -> list[dict]:
         sql = "SELECT * FROM relay_series"
         where: list[str] = []
         args: list[Any] = []
+        if series_ap is not None:
+            where.append("series_ap = ?")
+            args.append(canon_ap(series_ap))
         if program_ap is not None:
             where.append("program_ap = ?")
             args.append(canon_ap(program_ap))
         if state is not None:
             where.append("state = ?")
             args.append(_enum(state, "state", SERIES_STATES))
+        keyset = _after_keyset(after)
+        if keyset is not None:
+            where.append("(updated_at < ? OR (updated_at = ? AND series_ap > ?))")
+            args.extend((keyset[0], keyset[0], keyset[1]))
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY updated_at DESC, series_ap LIMIT ?"
-        args.append(max(1, int(limit)))
+        sql += " ORDER BY updated_at DESC, series_ap ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(_integer(limit, "limit", 1))
         return [dict(row) for row in store.read(sql, args)]
 
     @staticmethod
@@ -363,12 +392,26 @@ class RelayStore:
             "SELECT * FROM relay_audits WHERE series_ap = ? ORDER BY started_at, audit_id", (canon_ap(series_ap),))]
 
     @staticmethod
-    def _list_rows(store, table, series_ap, *, order, filters=None, limit=None) -> list[dict]:
+    def _list_rows(
+        store,
+        table,
+        series_ap,
+        *,
+        order,
+        filters=None,
+        extra_where: str | None = None,
+        extra_args: Sequence[Any] = (),
+        limit: int | None = None,
+    ) -> list[dict]:
         keys = {"series_ap": canon_ap(series_ap)}
         keys.update({key: value for key, value in (filters or {}).items() if value is not None})
-        sql = f"SELECT * FROM {table} WHERE " + " AND ".join(f"{key} = ?" for key in keys)
-        sql += f" ORDER BY {order}"
+        where = [f"{key} = ?" for key in keys]
         args = list(keys.values())
+        if extra_where is not None:
+            where.append(extra_where)
+            args.extend(extra_args)
+        sql = f"SELECT * FROM {table} WHERE " + " AND ".join(where)
+        sql += f" ORDER BY {order}"
         if limit is not None:
             sql += " LIMIT ?"
             args.append(_integer(limit, "limit", 1))
@@ -426,11 +469,30 @@ class RelayStore:
                                      filters={"audit_id": audit_id})
 
     @staticmethod
-    def list_test_runs(store, series_ap, *, leg_num=None, scope_kind=None, limit=20) -> list[dict]:
+    def list_test_runs(
+        store,
+        series_ap,
+        *,
+        leg_num=None,
+        scope_kind=None,
+        limit: int | None = 20,
+        after: tuple[float, str] | None = None,
+    ) -> list[dict]:
         if scope_kind is not None:
             _enum(scope_kind, "scope_kind", TEST_SCOPES)
-        return RelayStore._list_rows(store, "relay_test_runs", series_ap, order="recorded_at DESC, run_id",
-                                     filters={"leg_num": leg_num, "scope_kind": scope_kind}, limit=limit)
+        keyset = _after_keyset(after)
+        extra_where = "(recorded_at < ? OR (recorded_at = ? AND run_id > ?))" if keyset is not None else None
+        extra_args = (keyset[0], keyset[0], keyset[1]) if keyset is not None else ()
+        return RelayStore._list_rows(
+            store,
+            "relay_test_runs",
+            series_ap,
+            order="recorded_at DESC, run_id ASC",
+            filters={"leg_num": leg_num, "scope_kind": scope_kind},
+            extra_where=extra_where,
+            extra_args=extra_args,
+            limit=limit,
+        )
 
     @staticmethod
     def list_acceptance_recordings(store, series_ap) -> list[dict]:
