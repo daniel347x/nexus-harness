@@ -276,6 +276,27 @@ def _dedupe_unknown(entries: list[dict]) -> list[dict]:
     return out
 
 
+def _witness_from_receipt(
+    stop_receipt: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Extract original (witness, run_scope, recorded_boot_id) from a receipt without reading live rows."""
+    target = stop_receipt.get("target_witness")
+    if target is None:
+        return None, None, None
+    pid, pid_start, boot_id = target.get("pid"), target.get("pid_start"), target.get("boot_id")
+    if pid is not None and pid_start is not None and boot_id is not None:
+        witness: dict[str, Any] | None = {
+            "pid": int(pid),
+            "pid_start": int(pid_start),
+            "boot_id": str(boot_id),
+        }
+    elif pid is None and pid_start is None:
+        witness = None
+    else:
+        witness = {"pid": pid, "pid_start": pid_start, "boot_id": boot_id}
+    return witness, target.get("run_scope"), boot_id
+
+
 # @beacon[
 #   id=claude-headless@stop_generation,
 #   slice_labels=opc-claude-host-sessions,opc-neon-host,
@@ -326,11 +347,8 @@ async def stop_generation(
         ):
             raise ValueError("stop receipt target does not match the native invocation")
         stop_id = stop_receipt["stop_id"]
-        target = stop_receipt["target_witness"]
-        if target is not None:
-            witness = {key: target.get(key) for key in ("pid", "pid_start", "boot_id")}
-            run_scope = target.get("run_scope")
-            recorded_boot_id = target.get("boot_id")
+        if stop_receipt.get("target_witness") is not None:
+            witness, run_scope, recorded_boot_id = _witness_from_receipt(stop_receipt)
 
     async def record(event=None, result=None):
         if store is None:

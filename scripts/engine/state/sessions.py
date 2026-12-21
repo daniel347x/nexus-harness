@@ -1473,9 +1473,14 @@ def _record_stop(
         engine = row["engine"]
         generation = row["generation"]
         if engine != "opencode":
-            target_witness = {
+            merged = {
                 key: row[key] for key in ("pid", "pid_start", "boot_id", "run_scope", "spool")
             }
+            if target_witness is not None:
+                for key in ("pid", "pid_start", "boot_id", "run_scope", "spool"):
+                    if merged[key] is None and target_witness.get(key) is not None:
+                        merged[key] = target_witness[key]
+            target_witness = merged
     generation = None if engine == "opencode" else generation
     changed = False
     if explicit_close:
@@ -1648,6 +1653,8 @@ def _mark_stopped_attested(
     exts: CoreExtensions | None = None,
     require_started_by_job: str | None = None,
     entry_point: str = "sessions.mark_stopped",
+    requester: Mapping[str, Any] | None = None,
+    target_witness: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Preserve purge/X22 and atomically record admitted intent before the stopped no-op."""
     if explicit_close and cause != "act":
@@ -1673,7 +1680,8 @@ def _mark_stopped_attested(
     close_receipt = (
         _record_stop(
             tx, session, ts, actor=actor, entry_point=entry_point, row=row,
-            explicit_close=explicit_close, door=door,
+            explicit_close=explicit_close, door=door, requester=requester,
+            target_witness=target_witness,
         )
         if cause == "act" else {
             "explicit_closed": row["explicit_closed"], "explicit_close_recorded": False,
@@ -1701,7 +1709,7 @@ def _mark_stopped_attested(
 #   id=engine.state.sessions@close_failed_start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Host stop of its failed new start records an act stop through Core and F5 X22. Preserve the explicit before_process_ran proof for X12 failed_start release; never infer that proof from an absent pid, and never schedule a purge.,
+#   comment=Host stop of its failed new start records an act stop and Core stop receipt (carrying declared entry_point, verified requester and spawned witness) through Core and F5 X22. Preserve the explicit before_process_ran proof for X12 failed_start release; never infer that proof from an absent pid, and never schedule a purge.,
 # ]
 def close_failed_start(
     tx: Any,
@@ -1709,6 +1717,10 @@ def close_failed_start(
     session: str,
     before_process_ran: bool = False,
     now: float | None = None,
+    entry_point: str = "sessions.close_failed_start",
+    requester: Mapping[str, Any] | None = None,
+    target_witness: Mapping[str, Any] | None = None,
+    receipt_out: dict[str, Any] | None = None,
 ) -> float:
     """Close a failed new start as `'claude-host'` once; emit X12 `failed_start` ONLY when `before_process_ran is True`."""
     if not isinstance(before_process_ran, bool):
@@ -1717,16 +1729,21 @@ def close_failed_start(
             f"before_process_ran must be a bool, got {before_process_ran!r}",
         )
     if not before_process_ran:
-        _mark_stopped_attested(
-            tx, session=session, actor="claude-host", now=now, entry_point="sessions.close_failed_start",
+        res = _mark_stopped_attested(
+            tx, session=session, actor="claude-host", now=now,
+            entry_point=entry_point, requester=requester, target_witness=target_witness,
         )
+        if receipt_out is not None and "stop_receipt" in res:
+            receipt_out["stop_receipt"] = res["stop_receipt"]
         return time.time() if now is None else float(now)
     exts = identity.load_extension_fillers()
     check_tx_modules(tx, exts, ("X22", "X12"))
     res = _mark_stopped_attested(
         tx, session=session, actor="claude-host", now=now, exts=exts,
-        entry_point="sessions.close_failed_start",
+        entry_point=entry_point, requester=requester, target_witness=target_witness,
     )
+    if receipt_out is not None and "stop_receipt" in res:
+        receipt_out["stop_receipt"] = res["stop_receipt"]
     if res["changed"]:
         for _piece, hook in exts.hooks_for("X12"):
             hook(
@@ -1791,6 +1808,7 @@ def seat(
     handoff_close_outgoing: bool = False,
     protected_proof: Mapping[str, Any] | None = None,
     catalog: Mapping[str, Any] | None = None,
+    entry_point: str = "sessions.seat.handoff",
     now: float | None = None,
 ) -> dict[str, Any]:
     """Seat atomically, preserving recovery and admitting the declared in-transaction lifecycle cutoff act."""
@@ -2121,7 +2139,7 @@ def seat(
             door=None,
             now=ts,
             exts=exts,
-            entry_point="sessions.seat.handoff",
+            entry_point=entry_point,
         )
 
     for _piece, hook in exts.hooks_for("X2"):
@@ -2269,6 +2287,7 @@ def stop(
                 "changed": False,
                 "closes": [],
                 "seal": None,
+                "stop_receipts": [],
             }
         touch_activity(tx, caller, ts)
 
@@ -2504,6 +2523,7 @@ def mark_stopped(
     failed_start_by_host: bool = False,
     attested_actor: bool = False,
     entry_point: str = "sessions.mark_stopped",
+    requester: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Keep stop admission and X22; first explicit close precedes the already-stopped return."""
@@ -2590,6 +2610,7 @@ def mark_stopped(
         now=now,
         require_started_by_job=require_started_by_job,
         entry_point=entry_point,
+        requester=requester,
     )
 
 
