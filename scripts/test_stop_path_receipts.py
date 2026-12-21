@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -105,6 +104,7 @@ def test_p8_additive_receipt_schema_preserves_part_c_and_old_geometry():
 
 @pytest.mark.parametrize("engine", ["claude", "antigravity", "opencode"])
 def test_p1_admitted_receipts_retain_actor_target_and_covering_record(world, engine):
+    world.monkeypatch.setattr(oc_seat.oc_client, "oc_interrupt", lambda sid: (200, {"interrupted": True}))
     sid = f"{engine}-history"
     _seed(world.store, sid, engine=engine)
     other_env = _seed(world.store, "ses_other_stop_actor", engine="opencode")
@@ -294,15 +294,30 @@ def test_p2_p3_p6_real_close_rpc_and_output_defer_signal_until_final_text(world,
     asyncio.run(scenario())
 
 
-def test_p4_real_pidfd_signal_retains_attempt_and_observed_outcome(world, monkeypatch):
-    from test_claude_host_census_close import _mirror_live_child_proc, _spawn_sleeper
+def test_p4_real_pidfd_signal_retains_attempt_and_observed_outcome(world, monkeypatch, request):
+    from test_claude_host_census_close import _spawn_sleeper
+    from engine.state import process as process_state
 
     sid = "cc-" + str(uuid.uuid4())
     _seed(world.store, sid)
     child = _spawn_sleeper(env={"CC_CONTEXT_EXECUTION_ID": sid, "CC_CONTEXT_GENERATION": "1"})
+
+    def clean_child():
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=3)
+
+    request.addfinalizer(clean_child)
     proc = world.tmp / "actuator-proc"
     proc.mkdir()
-    witness = _mirror_live_child_proc(proc, child.pid)
+    entry = proc / str(child.pid)
+    entry.mkdir()
+    (entry / "stat").write_text(Path(f"/proc/{child.pid}/stat").read_text())
+    (entry / "environ").write_bytes(Path(f"/proc/{child.pid}/environ").read_bytes())
+    witness = process_state.capture_witness(
+        child.pid, proc=Path("/proc"), boot_id_path=Path("/proc/sys/kernel/random/boot_id"),
+    )
+    assert witness is not None
     boot = world.tmp / "actuator-boot"
     boot.write_text(witness["boot_id"] + "\n")
     with world.store.write("state") as tx:
