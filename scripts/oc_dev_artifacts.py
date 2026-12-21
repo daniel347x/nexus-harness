@@ -478,20 +478,24 @@ def check_commits_on_remotes(
 # ----------------------------------------------------------------------------- first-class /proc check
 
 
-def _proc_stat_state(pid_dir: Path) -> tuple[str | None, OSError | None]:
-    """Read Linux process state character from /proc/<pid>/stat, or (None, err) on error."""
+def _proc_stat(pid_dir: Path) -> tuple[str | None, int | None, OSError | None]:
+    """Read state and ppid after comm's closing parenthesis in /proc/<pid>/stat."""
     stat_path = pid_dir / "stat"
     try:
         raw = stat_path.read_text(encoding="ascii", errors="replace")
     except (FileNotFoundError, ProcessLookupError):
-        return None, None
+        return None, None, None
     except OSError as error:
-        return None, error
+        return None, None, error
     rparen = raw.rfind(")")
     if rparen < 0:
-        return None, None
-    fields = raw[rparen + 2 :].split()
-    return (fields[0] if fields else None), None
+        return None, None, None
+    fields = raw[rparen + 1 :].split()
+    try:
+        ppid = int(fields[1])
+    except (IndexError, ValueError):
+        ppid = None
+    return (fields[0] if fields else None), ppid, None
 
 
 def _token_references_root(token: str, canonical_root: str) -> bool:
@@ -535,7 +539,7 @@ def _token_references_root(token: str, canonical_root: str) -> bool:
 #   id=oc_dev_artifacts@check_proc_in_use,
 #   slice_labels=opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Single OS /proc liveness pass under Design §3.9.10 (Desk D-744 rev 1): checks cmdline across every live PID (skipping self cmdline) and cwd across own-UID live PIDs (including self cwd), skips exited PIDs (ENOENT/ESRCH) and zombies (Z/X/x), holds fail-closed on unreadable /proc root or any positive readable match, and counts unreadable per-PID /proc/<pid> entries honestly in proc_unreadable without holding while continuing the pass so later positive matches still hold (zero daemon-name allowlists or start-time heuristics).,
+#   comment=Single OS /proc scan under Design §3.9.10: one live stat ppid walk from self exempts only self and ancestors from cmdline matching; own-UID cwd checks still include them. Every other live PID keeps the same cmdline matcher. Skips exited PIDs and zombies (Z/X/x), holds on unreadable /proc root or positive readable matches, and counts unreadable per-PID entries in proc_unreadable without holding or double-counting discovery reads (Desk D-744 rev 1).,
 # ]
 def check_proc_in_use(
     root_path: str,
@@ -544,7 +548,11 @@ def check_proc_in_use(
     self_pid: int | None = None,
     my_uid: int | None = None,
 ) -> tuple[bool, str, str, int]:
-    """Confirm /proc shows no live process with readable cwd or cmdline inside `root_path`; count unreadable per-PID entries in `proc_unreadable` without holding (Desk D-744 rev 1)."""
+    """Check readable cwd and cmdline use, exempting OS-proven self/ancestor cmdlines only.
+
+    Own-UID cwd checks still include self and ancestors. Count unreadable per-PID
+    entries in `proc_unreadable` without holding (Desk D-744 rev 1).
+    """
     canonical_root = canonical_path(root_path)
     pid_self = os.getpid() if self_pid is None else int(self_pid)
     uid_self = os.geteuid() if my_uid is None else int(my_uid)
@@ -553,6 +561,15 @@ def check_proc_in_use(
         entries = os.listdir(proc_root)
     except OSError as error:
         return False, "proc_unreadable", f"cannot list {proc_root}: {error}", 0
+
+    ancestry_pids = {pid_self}
+    ancestor = pid_self
+    while True:
+        _, ppid, _ = _proc_stat(proc_root / str(ancestor))
+        if ppid is None or ppid <= 0 or ppid in ancestry_pids:
+            break
+        ancestry_pids.add(ppid)
+        ancestor = ppid
 
     proc_unreadable = 0
     pids = sorted(int(name) for name in entries if name.isdigit())
@@ -567,7 +584,7 @@ def check_proc_in_use(
             continue
 
         own_uid = st.st_uid == uid_self
-        state, stat_err = _proc_stat_state(pid_dir)
+        state, _, stat_err = _proc_stat(pid_dir)
         if state in ("Z", "X", "x"):
             continue
         if stat_err is not None and own_uid:
@@ -575,8 +592,8 @@ def check_proc_in_use(
                 continue
             proc_unreadable += 1
 
-        # Check cmdline across EVERY live PID (skip only our own PID's cmdline self-match).
-        if pid != pid_self:
+        # Exempt only this invocation's OS-proven ancestry from cmdline matching.
+        if pid not in ancestry_pids:
             raw_cmd: bytes | None = None
             try:
                 raw_cmd = (pid_dir / "cmdline").read_bytes()
@@ -603,7 +620,7 @@ def check_proc_in_use(
                             proc_unreadable,
                         )
 
-        # Check cwd across own-UID live PIDs (including our own PID's cwd).
+        # Check cwd across own-UID live PIDs, including self and ancestors.
         if own_uid:
             cwd_target: str | None = None
             try:
@@ -611,14 +628,14 @@ def check_proc_in_use(
             except (FileNotFoundError, ProcessLookupError):
                 if not pid_dir.exists():
                     continue
-                state_after, _ = _proc_stat_state(pid_dir)
+                state_after, _, _ = _proc_stat(pid_dir)
                 if state_after in ("Z", "X", "x"):
                     continue
                 proc_unreadable += 1
             except OSError:
                 if not pid_dir.exists():
                     continue
-                state_after, _ = _proc_stat_state(pid_dir)
+                state_after, _, _ = _proc_stat(pid_dir)
                 if state_after in ("Z", "X", "x"):
                     continue
                 proc_unreadable += 1
