@@ -53,6 +53,8 @@ flowchart TB
     TBL --> ROOM
 ```
 
+`oc.sh steer --record`, a recorded `oc.sh ask` and `inbox_agent log --publish` take the captured page's handle only from the acknowledged reply's `detail.ap_id` through `oc_common.captured_ap`; `messages.record` is that handle, steer freezes only that page, and a reply without `success: true` and `detail.ap_id` refuses before `Mail.send`.
+
 ## 2. Dead-claim outcomes through one passed transition
 
 `Mail.step` Step 1 reads `passing` rows and the target's recorded engine, then checks the **claim process** through `I-9`; this is not a recipient-turn verdict. In-loop outcomes revalidate the claim witness, state and mark in independent `Store.write('state')` transactions. A lost CAS changes nothing.

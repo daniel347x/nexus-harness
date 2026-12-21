@@ -384,23 +384,6 @@ def render_log(items: Sequence[Mapping[str, Any]], *, verbose: bool = False) -> 
     return "\n".join(lines)
 
 
-def _extract_captured_ap(raw: str) -> str:
-    text = raw or ""
-    stripped = text.strip()
-    if stripped.startswith("{"):
-        try:
-            decoded = json.loads(stripped)
-        except ValueError:
-            decoded = None
-        if isinstance(decoded, dict):
-            if decoded.get("success") is False or decoded.get("error"):
-                raise RuntimeError(f"Workflowy point.capture failed: {text}")
-    cites = anchor_ids.find_ap_citations(text)
-    if not cites:
-        raise RuntimeError(f"Workflowy point.capture did not return an Anchor Point handle ({text!r})")
-    return cites[0]
-
-
 def _capture_workflowy_log(
     parent_ap: str,
     title: str,
@@ -408,6 +391,7 @@ def _capture_workflowy_log(
     *,
     config_path: Path | str | None = None,
 ) -> str:
+    import oc_common
     import workflowy_endpoint
     from oc_view import WorkflowyHTTP
 
@@ -429,7 +413,7 @@ def _capture_workflowy_log(
             )
 
     raw = asyncio.run(_do())
-    return _extract_captured_ap(raw)
+    return oc_common.captured_ap(raw)
 
 
 def publish_log(
@@ -443,6 +427,8 @@ def publish_log(
     now: float | None = None,
 ) -> str:
     """Capture the exact rendered Room log under an explicit ``[ap:CORE]`` parent via ``WorkflowyHTTP``."""
+    import oc_common
+
     if not isinstance(parent, str) or not parent.strip():
         raise ValueError("--parent must be an explicit [ap:CORE] Anchor Point handle")
     try:
@@ -458,7 +444,7 @@ def publish_log(
     eff_title = title if title is not None else f"Inbox log · {len(items)} items · {_format_utc(ts)}"
 
     if capture is not None:
-        return _extract_captured_ap(capture(canonical_parent, eff_title, rendered))
+        return oc_common.captured_ap(capture(canonical_parent, eff_title, rendered))
     return _capture_workflowy_log(canonical_parent, eff_title, rendered, config_path=config_path)
 
 
@@ -574,7 +560,7 @@ def _err(msg: str) -> None:
 #   id=oc-inbox-agent@main,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Destination 2 CLI entry point for oc.sh inbox_agent (status, beat, show, queue, log, relay): opens Store.reader for read-only verbs and Store.open for relay, rejects cut verbs and --session on beat, wires log --window onto indexed Room.messages(to=..., wake=...), and publishes log --publish strictly through oc_view.WorkflowyHTTP.,
+#   comment=Destination 2 CLI entry point for oc.sh inbox_agent (status, beat, show, queue, log, relay): opens Store.reader for read-only verbs and Store.open for relay, rejects cut verbs and --session on beat, wires log --window onto indexed Room.messages(to=..., wake=...), and publishes log --publish strictly through oc_view.WorkflowyHTTP; log --publish reports oc_common.captured_ap's detail.ap_id.,
 # ]
 def main(
     argv: list[str] | None = None,

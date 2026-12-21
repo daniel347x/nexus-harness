@@ -223,6 +223,68 @@ def test_cut_names_pages_and_target_and_validates_before_create(tmp_path: Path) 
         store.close()
 
 
+@pytest.mark.parametrize(
+    ("second_register", "second_code"),
+    [({"readable": True}, "enclosed_by_frozen_root"),
+     ({"readable": False}, "freeze_register_unreadable")],
+)
+def test_apply_cut_collects_each_live_shape_refusal_before_any_move(
+    tmp_path: Path, second_register, second_code: str,
+) -> None:
+    """The production producer, not a cut stub, must judge both queued handles."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store)
+        env = _seed_caller(store, "cc-11111111-1111-1111-1111-111111111191", seat=f"program:{PROG}")
+        nodes = {
+            PROG: ("u-prog", "u-root"), "u-parent": ("u-parent", "u-root"),
+            "[ap:PAG001]": ("u-p1", "u-prog"), "[ap:PAG002]": ("u-p2", "u-prog"),
+        }
+        chains = {
+            PROG: ["u-root", "u-prog"], "u-parent": ["u-root", "u-parent"],
+            "[ap:PAG001]": ["u-root", "u-prog", "u-p1"],
+            "[ap:PAG002]": ["u-root", "u-prog", "u-p2"],
+        }
+        wf = FakeWF({
+            ("system", "cache.refresh"): {"success": True, "deduplicated": False},
+            ("node", "scry"): _scry_live(nodes),
+            ("node", "ancestors"): _ancestors_from_map(chains),
+            ("node", "freeze.status"): lambda p: {
+                "success": True,
+                "register": {"readable": True} if p["handle"] == "u-p1" else second_register,
+                "enclosing_frozen_roots": [p["handle"]],
+                "pins": [], "registered_without_mark": [],
+                "frozen_roots": [{"root": p["handle"]}],
+            },
+        })
+        ledger = tmp_path / "cuts.jsonl"
+        with pytest.raises(C.CutRefused) as raised:
+            run(C.apply_cut(
+                wf, PROG, ["[ap:PAG001]", "[ap:PAG002]"],
+                create_target=True, parent="u-parent", apply=True,
+                room=Room.over(store), store=store, env=env, ledger=ledger,
+            ))
+        # Check attempted effects even when the old first-refusal implementation fails below.
+        assert not any(verb in ("dock.create", "move") for _, verb, _ in wf.calls)
+        assert not ledger.exists()
+        second_message = (
+            "handle [ap:PAG002] (u-p2) lies inside an enclosing frozen root"
+            if second_code == "enclosed_by_frozen_root" else "freeze register unreadable for u-p2"
+        )
+        assert raised.value.refusals == [
+            {"uuid": "u-p1", "code": "enclosed_by_frozen_root",
+             "message": "handle [ap:PAG001] (u-p1) lies inside an enclosing frozen root"},
+            {"uuid": "u-p2", "code": second_code, "message": second_message},
+        ]
+        assert [p["handle"] for _, verb, p in wf.calls if verb == "freeze.status"] == ["u-p1", "u-p2"]
+    finally:
+        store.close()
+
+
+def test_cut_refused_defaults_to_no_per_handle_refusals() -> None:
+    assert C.CutRefused("invalid_argument", "bad cut arguments").refusals is None
+
+
 def test_move_root_to_explicit_i3_and_lock_check(tmp_path: Path) -> None:
     store = _open_store(tmp_path)
     try:

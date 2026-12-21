@@ -7,7 +7,8 @@ What a caller learns:
   takes a shared non-blocking ``flock`` on ``maintenance_lock_path(path)`` (refusing ``store_maintenance`` while
   exclusively locked), or an exclusive hold (refusing ``store_in_use`` while any holder exists);
   refuses ``store_missing`` when absent unless ``create=True``; sets
-  ``auto_vacuum=INCREMENTAL`` on brand-new stores and WAL/FULL/busy_timeout/foreign_keys; validates every existing
+  ``auto_vacuum=INCREMENTAL`` on brand-new stores and WAL/FULL/busy_timeout/foreign_keys with a 64 MiB
+  ``journal_size_limit`` at log reset (SQLite owns automatic PASSIVE checkpoints); validates every existing
   ``engine_schema`` row against the static literal ``SCHEMA_CODE_VERSIONS`` table and writer floors before running
   ``ENGINE_SCHEMA`` (steps 1-9 empty, breaking step 10 dropping ``engine_once``, ``engine_heartbeat``,
   ``engine_events``, ``engine_restore_receipts``, empty breaking step 11 raising ``engine``'s writer floor to 11
@@ -183,6 +184,7 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
 STORE_DIR_ENV = "OC_ENGINE_DIR"
 FILE_NAME = "engine.sqlite3"
 BUSY_SECONDS = 30.0
+WAL_LIMIT = 64 * 1024 * 1024
 LOCK_SECONDS = 2 * BUSY_SECONDS
 
 # Kept retirement allowlists and passive module-load constants until later units retire them.
@@ -569,11 +571,12 @@ def _is_unadmitted_git_checkout() -> bool:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=One SQLite store across 20 MODULES with exact-table and prefix authorization, static ALLOWED_MODULE_COMPOSITIONS writes, one-time C7 cutover_write(), F1 live-store open refusals before mkdir/lock/connect/schema, U8-P9 shared non-blocking maintenance flock for Store.open/Store.reader (store_maintenance) and exclusive Store.open(exclusive=True) (store_in_use), create=False missing-store refusal, incremental vacuum on new stores, static schema floors, ENGINE_SCHEMA step 11, post-COMMIT state.wake, and writer-floor checks inside BEGIN IMMEDIATE.,
+#   comment=One SQLite store across 20 MODULES with exact-table and prefix authorization, static ALLOWED_MODULE_COMPOSITIONS, C7 cutover_write, F1 live-store refusals, shared or exclusive non-blocking maintenance flock and explicit create. Store.open keeps one 30 s busy bound and WAL/FULL/foreign_keys, adds journal_size_limit=WAL_LIMIT (64 MiB at log reset), and leaves automatic PASSIVE checkpoints to SQLite. Preserve brand-new incremental vacuum, literal schema floors, post-COMMIT state.wake and writer-floor checks inside BEGIN IMMEDIATE.,
 # ]
 class Store:
     """One engine store: one SQLite connection enforcing I-1's module/pair authority, static literal schema floors,
-    F1 live-store open guards, and the U8-P9 shared or exclusive maintenance flock, shared across threads under ``_held``."""
+    F1 live-store open guards, and U8-P9 shared or exclusive maintenance flock, shared across threads under ``_held``.
+    File writers keep the 30 s busy bound and a 64 MiB WAL reset limit with SQLite-owned checkpoints."""
 
     def __init__(self, db: sqlite3.Connection, path: Path | None, *, _maint_lock_fd: int | None = None):
         self._lock = threading.RLock()
@@ -634,6 +637,7 @@ class Store:
         U8-P9: holds the shared maintenance flock (``store_maintenance`` under an exclusive holder), or with
         ``exclusive=True`` the exclusive flock (``store_in_use`` under any holder), until close. Missing stores
         refuse ``store_missing`` unless ``create=True``.
+        Keeps SQLite's automatic PASSIVE checkpoint and bounds the reused WAL to ``WAL_LIMIT`` at log reset.
         """
         path = Path(path) if path else default_path()
         resolved = path.expanduser().resolve()
@@ -679,6 +683,7 @@ class Store:
                 db.execute("PRAGMA auto_vacuum=INCREMENTAL")
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
+            db.execute(f"PRAGMA journal_size_limit={WAL_LIMIT}")
             db.execute("PRAGMA foreign_keys=ON")
             os.chmod(resolved, 0o600)
             return cls(db, resolved, _maint_lock_fd=maint_fd)

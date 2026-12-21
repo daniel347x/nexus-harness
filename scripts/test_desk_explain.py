@@ -82,6 +82,55 @@ def seeded(cfg, desk, *, outcome="to-dan", ref="B1.1", refs=None, title="One dat
     return seed_ruling(desk, ref=ref, outcome=outcome, title=title)
 
 
+@pytest.mark.parametrize("missing_id", [False, True])
+def test_explain_capture_reads_detail_handle(monkeypatch, missing_id):
+    import json
+    import oc_common
+
+    calls = []
+
+    class Fake:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def call(self, tool, verb, params):
+            calls.append((tool, verb, params))
+            detail = {
+                "success": True, "nodes_created": 1,
+                "root_node_ids": ["2dcf692b-891d-43c4-9fe1-eccec342b640"],
+                "_source": {"content": {"name": params["name"], "note_chars": 0}},
+            }
+            if not missing_id:
+                detail["ap_id"] = "[ap:88GVJH]"
+            detail["uuid"] = "2dcf692b-891d-43c4-9fe1-eccec342b640"
+            reply = json.dumps({
+                "success": True, "operation": "anchor.point.capture",
+                "changed": True, "warnings": [], "detail": detail,
+            })
+            assert "[ap:X36V6H]" in reply
+            if not missing_id:
+                assert reply.index("[ap:X36V6H]") < reply.index("[ap:88GVJH]")
+            return reply
+
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", Fake)
+    if missing_id:
+        with pytest.raises(oc_desk.DeskError) as caught:
+            oc_desk._capture_explain_page("[ap:DOCK01]", "Explain [ap:X36V6H]", "Brief")
+        assert caught.value.code == "capture_unacknowledged"
+    else:
+        assert oc_desk._capture_explain_page(
+            "[ap:DOCK01]", "Explain [ap:X36V6H]", "Brief",
+        ) == "[ap:88GVJH]"
+    assert len(calls) == 1
+    assert calls[0] == ("anchor", "point.capture", {
+        "parent_handle": "[ap:DOCK01]", "name": "Explain [ap:X36V6H]",
+        "content": "Brief", "ap_id": "auto",
+    })
+
+
 def test_cli_explicit_json_and_stored_field(cfg, desk, runtime, capsys, monkeypatch):
     rid = seeded(cfg, desk)["id"]
     code, value, text, _ = cli(capsys, monkeypatch, cfg, "explain", rid, "--write-report", "--json")

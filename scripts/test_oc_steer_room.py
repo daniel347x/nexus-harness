@@ -1417,6 +1417,82 @@ def test_record_program_target_uses_working_notes_and_refuses_null(
         store.close()
 
 
+@pytest.mark.parametrize("missing_id", [False, True])
+def test_record_capture_reads_detail_handle_and_freezes_only_that_page(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    missing_id: bool,
+) -> None:
+    import oc_common
+
+    calls = []
+
+    class Fake:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def call(self, tool, verb, params):
+            calls.append((tool, verb, params))
+            detail = {
+                "success": True, "nodes_created": 1,
+                "root_node_ids": ["2dcf692b-891d-43c4-9fe1-eccec342b640"],
+                "_source": {"content": {"name": params["name"], "note_chars": 0}},
+            }
+            if not missing_id:
+                detail["ap_id"] = "[ap:88GVJH]"
+            detail["uuid"] = "2dcf692b-891d-43c4-9fe1-eccec342b640"
+            reply = json.dumps({
+                "success": True, "operation": "anchor.point.capture",
+                "changed": True, "warnings": [], "detail": detail,
+            })
+            assert "[ap:X36V6H]" in reply
+            if not missing_id:
+                assert reply.index("[ap:X36V6H]") < reply.index("[ap:88GVJH]")
+            return reply
+
+    monkeypatch.setattr(oc_common, "Workflowy", Fake)
+    store = _open_store(tmp_path)
+    try:
+        caller = "ses_cite_caller"
+        env = _seed_session(store, caller, socket="[ap:CALL01]")
+        _seed_program(store, "[ap:PRG001]", notes_ap="[ap:WN0001]")
+        body = "Conductor -035 of [ap:X36V6H] relays Dan's ruling"
+        f = _write_text(tmp_path, "record-citation.md", body)
+        freezes = []
+        args = oc_steer.build_parser().parse_args([
+            "[ap:PRG001]", "--writes", "--record", "--key", "r-cite", "--file", str(f),
+        ])
+        rc = oc_steer.run(
+            args, store=store, env=env, capture=None,
+            freeze=lambda *args: freezes.append(args),
+        )
+        assert len(calls) == 1
+        tool, verb, params = calls[0]
+        assert (tool, verb) == ("anchor", "point.capture")
+        assert params["parent_handle"] == "[ap:WN0001]"
+        assert params["ap_id"] == "auto"
+        assert params["tags"] == [oc_steer.STEER_TAG]
+        assert params["name"] == f"📨 Steer · {body[:60]}"
+        if missing_id:
+            assert rc == 4
+            err = capsys.readouterr().err
+            assert "capture_failed" in err and "is not known" in err
+            assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+            assert freezes == []
+        else:
+            assert rc == 0
+            row = Room.over(store).message_by_key(f"steer:{caller}:r-cite")["data"]
+            assert row["record"] == "[ap:88GVJH]"
+            assert freezes == [("[ap:88GVJH]", f"M-{row['id']}", caller)]
+            assert "· record [ap:88GVJH]" in capsys.readouterr().out
+    finally:
+        store.close()
+
+
 def test_record_sid_target_files_under_target_socket_and_refuses_null_naming_target(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
