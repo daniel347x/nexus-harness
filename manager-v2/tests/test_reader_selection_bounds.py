@@ -170,13 +170,20 @@ def test_conversation_rounds_select_mark_and_note_scope_before_hydration(large_w
 
 def test_global_turn_items_select_only_names_of_actual_items(large_world, monkeypatch):
     """A11: every real turn item stays, but unrelated session names are not projected."""
+    with Store.open(_engine_path()) as store:
+        with store.write("mark") as tx:
+            tx.execute(
+                "INSERT INTO mark_marks(subject, kind, value, set_at) "
+                "VALUES ('session:cc-unrelated', 'name', 'Legacy name', 2)",
+            )
     with _room() as room:
         observed = _record_mark_projection(room, monkeypatch)
         payload = marks_bridge.read_turn_items(room=room)
         assert len(payload["items"]) == 5001
         assert payload["session_names"][CLAUDE_SID]["name"] == "Selected Manager"
+        assert payload["session_names"]["cc-unrelated"]["name"] == "Legacy name"
         names = [subject for subject in observed if subject.startswith("session:")]
-        assert names == [f"session:{CLAUDE_SID}"]
+        assert set(names) == {f"session:{CLAUDE_SID}", "session:cc-unrelated"}
 
 
 @pytest.mark.parametrize("position, expected", [(None, ["u-1"]), ("a-3", [])])

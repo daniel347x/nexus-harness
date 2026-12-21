@@ -372,7 +372,7 @@ def _fold_session_rows(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 #   id=opc-v2@read_global_marks,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Read global marks or the caller's exact selected program/session subjects through the same Room marks reader before hydration. Preserve complete unfiltered defaults, empty selections, shared tag definitions and revision witnesses; an absent store or failed page never becomes an empty successful inventory.,
+#   comment=Read global marks or the caller's literal stored program/session identities through the same Room selector before hydration, without new address validation on stored facts. Preserve complete defaults, empty selections, shared tag definitions and revision/error semantics.,
 # ]
 def read_global_marks(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB, *,
                       room: Room | None = None, program_ids: Sequence[str] | None = None,
@@ -383,7 +383,7 @@ def read_global_marks(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGI
         room = open_room(engine_db_path)
     try:
         program_subjects = [f"program:{pid}" for pid in program_ids] if program_ids is not None else None
-        session_subjects = [session_subject(sid) for sid in session_ids] if session_ids is not None else None
+        session_subjects = [f"session:{sid}" for sid in session_ids] if session_ids is not None else None
         program_rows, tag_defs = _drain_room_marks(
             room, subject_prefix="program:", subjects=program_subjects, include_tag_defs=True,
         )
@@ -487,7 +487,7 @@ def read_session_marks(engine_db_path: Path | str | None | Any, sid: str, *,
 #   id=opc-v2@read_turn_items,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Read all turn items or one conversation's exact turn-subject prefix through Room marks and notes before hydration. Retain cleared-star metadata without inventing stars and select names only for the actual resulting item sessions. One request and Room, with no cache or lost global inventory.,
+#   comment=Read all turn items or one conversation's exact turn-subject prefix through Room marks and notes before hydration. Keep cleared-star metadata and select literal stored names only for actual resulting item sessions, without new identity validation. One request and Room, with no cache or lost global inventory.,
 # ]
 def read_turn_items(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB, *,
                     room: Room | None = None, session_id: str | None = None) -> dict[str, Any]:
@@ -506,7 +506,7 @@ def read_turn_items(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE
         )
         since, revisions = _read_revisions(room)
         items = _fold_turn_item_rows(star_rows, tag_rows, note_rows, tag_defs)
-        item_subjects = list(dict.fromkeys(session_subject(item["session_id"]) for item in items.values()))
+        item_subjects = list(dict.fromkeys(f"session:{item['session_id']}" for item in items.values()))
         name_rows, _ = _drain_room_marks(
             room, kind="name", subject_prefix="session:", subjects=item_subjects,
         )

@@ -3941,7 +3941,7 @@ class Room:
     #   id=engine-room@Room.messages,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Index-bounded message queries over the existing address, state, carry, supersession, ref and sender paths. Optional native-id sets, presence and carry predicates select stored rows before paging and projection, without a total-result cap. Preserve existing unbounded-query refusals and pending away exclusions; explicit hold facts use their own Room reads.,
+    #   comment=Index-bounded message queries over the existing address, state, carry, supersession, ref and sender paths. Native-id sets preserve exact stored values and select before paging/projection, beside optional presence and carry predicates. Keep default coverage, pending away exclusions and existing query refusals without a result cap.,
     # ]
     @_query
     def messages(
@@ -3997,7 +3997,10 @@ class Room:
         if native_ids is not None:
             if isinstance(native_ids, (str, bytes)):
                 raise ValueError("native_ids must be a sequence of non-empty strings")
-            selected_ids = list(dict.fromkeys(_non_empty_str(value, "native_id") for value in native_ids))
+            selected_ids = list(native_ids)
+            if any(not isinstance(value, str) or not value for value in selected_ids):
+                raise ValueError("native_ids must contain non-empty strings")
+            selected_ids = list(dict.fromkeys(selected_ids))
             native_selection = json.dumps(selected_ids)
         if native_id_required not in (None, "not_null", "nonempty"):
             raise ValueError("native_id_required must be not_null or nonempty")
@@ -5465,7 +5468,7 @@ class Room:
     #   id=engine-room@Room.marks,
     #   slice_labels=opc-room-api,opc-marks,
     #   kind=ast,
-    #   comment=Read mark_marks directly with id keysets and kind, exact subject, literal prefix or an exact subject set selected before hydration. Empty sets select no marks and unfiltered defaults stay complete; tag definitions and tx reads retain their existing contracts. No bind-count cap, cache or migration probe.,
+    #   comment=Read mark_marks directly with id keysets and kind, exact subject, literal prefix or an exact subject set selected before hydration without normalizing stored identities. Empty sets stay empty and defaults stay complete; tag definitions and tx reads retain their contracts with no bind cap, cache or migration probe.,
     # ]
     @_query
     def marks(
@@ -5497,7 +5500,10 @@ class Room:
         if subjects is not None:
             if isinstance(subjects, (str, bytes)):
                 raise ValueError("subjects must be a sequence of non-empty strings")
-            selected_subjects = list(dict.fromkeys(_non_empty_str(value, "subject") for value in subjects))
+            selected_subjects = list(subjects)
+            if any(not isinstance(value, str) or not value for value in selected_subjects):
+                raise ValueError("subjects must contain non-empty strings")
+            selected_subjects = list(dict.fromkeys(selected_subjects))
             where.append("subject IN (SELECT value FROM json_each(?))")
             args.append(json.dumps(selected_subjects))
         if subject_prefix is not None:
