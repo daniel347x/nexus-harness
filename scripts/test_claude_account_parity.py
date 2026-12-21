@@ -189,13 +189,14 @@ def test_resume_under_the_second_login_reuses_the_default_snapshot(tmp_path, cwd
 
 
 # ---------------------------------------------------------------------------------------------
-# Shared directory: everything that is not account state points at the canonical ~/.claude
+# Shared directory: only the explicit accounts.SHARED_STORES allowlist points at ~/.claude
 # ---------------------------------------------------------------------------------------------
 
-CANONICAL_DIRS = ("projects", "file-history", "skills", "plugins", "todos", "plans",
-                  "shell-snapshots", "sessions")
+CANONICAL_DIRS = ("projects", "file-history", "skills", "plugins", "todos", "session-env",
+                  "sessions")
 CANONICAL_FILES = ("history.jsonl", "settings.json")
-PRIVATE_DIRS = ("backups", "cache", "telemetry", "statsig")
+PRIVATE_DIRS = ("backups", "cache", "telemetry", "statsig", "rm-guard", "debug", "plans",
+                "shell-snapshots")
 
 CANONICAL_CLAUDE_JSON = {
     "hasCompletedOnboarding": True,
@@ -238,28 +239,18 @@ def test_prepare_shared_directory_links_every_non_account_store(tmp_path):
 
     result = accounts.prepare_shared_directory(directory, home=home)
 
-    assert result["shared"] == sorted([*CANONICAL_DIRS, *CANONICAL_FILES, "cache/changelog.md"])
+    assert result["shared"] == sorted([*CANONICAL_DIRS, *CANONICAL_FILES])
     assert result["private"] == sorted([".credentials.json", "policy-limits.json", *PRIVATE_DIRS])
+    assert result["unlinked"] == []
     for name in result["shared"]:
-        if name == "cache/changelog.md":
-            continue
         link = directory / name
         assert link.is_symlink(), name
         assert link.resolve() == (canonical / name).resolve(), name
-    # The mixed cache: release notes are installation data and stay shared; the rest of the cache
-    # is account-bound and stays private. The account folder keeps a real cache directory.
-    assert not (directory / "cache").is_symlink()
-    assert (directory / "cache" / "changelog.md").is_symlink()
-    assert (directory / "cache" / "changelog.md").resolve() == (
-        canonical / "cache" / "changelog.md").resolve()
-    # Account state is never linked, copied or created: the second login stays a separate login.
+    # Account state, cache (wholly), and per-config runtime dirs are never linked or created.
     assert not (directory / ".credentials.json").exists()
     assert not (directory / ".claude.json").is_symlink()
     for name in (*PRIVATE_DIRS, "policy-limits.json"):
-        if name == "cache":
-            assert (directory / "cache").is_dir() and not (directory / "cache").is_symlink()
-            continue
-        assert not (directory / name).exists(), name
+        assert not (directory / name).exists() and not (directory / name).is_symlink(), name
     # The canonical stores themselves are read, never rewritten.
     assert (canonical / ".credentials.json").read_text() == '{"synthetic": true}\n'
 
@@ -273,7 +264,9 @@ def test_prepare_shared_directory_links_every_non_account_store(tmp_path):
             assert mirrored["projects"][cwd][key] == value, (cwd, key)
 
     # Idempotent: a second pass reports the same links and makes no new ones.
-    assert accounts.prepare_shared_directory(directory, home=home)["shared"] == result["shared"]
+    again = accounts.prepare_shared_directory(directory, home=home)
+    assert again["shared"] == result["shared"]
+    assert again["unlinked"] == []
     assert (directory / "projects").resolve() == (canonical / "projects").resolve()
 
 
@@ -291,6 +284,233 @@ def test_prepare_shared_directory_refuses_to_hide_an_existing_store(tmp_path):
 
     assert existing.read_text() == "existing history must be migrated deliberately\n"
     assert (canonical / "projects").is_dir() and not (canonical / "projects").is_symlink()
+
+
+def test_prepare_shared_directory_shares_only_allowlisted_stores(tmp_path):
+    """Proof 1 ([ap:004E7H] rev 2 §1): explicit allowlist with one owner; everything else stays private."""
+    import claude_account_acceptance as acceptance
+
+    home = tmp_path / "home"
+    home.mkdir()
+    canonical = _seed_canonical(home)
+    (canonical / ".last-cleanup").write_text("2026-12-21T01:15:00Z\n")
+    (canonical / ".last-update-result.json").write_text("{}\n")
+    (canonical / "future-claude-runtime").mkdir()
+    (canonical / "future-claude-runtime" / "state.bin").write_text("future\n")
+    directory = tmp_path / ".claude-work"
+
+    assert isinstance(accounts.SHARED_STORES, frozenset)
+    assert {"projects", "sessions", "session-env", "file-history", "settings.json"}.issubset(
+        accounts.SHARED_STORES
+    )
+    for private_name in ("rm-guard", "debug", "plans", "shell-snapshots",
+                         ".last-cleanup", ".last-update-result.json", "future-claude-runtime"):
+        assert private_name not in accounts.SHARED_STORES
+
+    result = accounts.prepare_shared_directory(directory, home=home)
+
+    expected_shared = sorted(name for name in (*CANONICAL_DIRS, *CANONICAL_FILES) if name in accounts.SHARED_STORES)
+    assert result["shared"] == expected_shared
+    assert "sessions" in result["shared"]
+    assert "session-env" in result["shared"]
+    for private_name in (
+        "rm-guard", "debug", "plans", "shell-snapshots", "cache",
+        ".last-cleanup", ".last-update-result.json", "future-claude-runtime",
+    ):
+        assert private_name in result["private"], private_name
+        assert not (directory / private_name).exists() and not (directory / private_name).is_symlink(), private_name
+    assert "cache/changelog.md" not in result["shared"]
+    assert acceptance.shared_folder_failures(home, directory) == []
+
+
+def test_prepare_shared_directory_existing_entries_by_disk_fact(tmp_path):
+    """Proof 2 ([ap:004E7H] rev 2 §2): existing entries decided strictly by recorded disk fact."""
+    home = tmp_path / "home"
+    home.mkdir()
+    canonical = _seed_canonical(home)
+    (canonical / "rm-guard" / "c09f").mkdir(parents=True)
+    (canonical / "rm-guard" / "c09f" / "rm").write_text("own=default\n")
+    (canonical / "debug" / "keep.log").write_text("default debug\n")
+    (canonical / "plans" / "keep.md").write_text("default plan\n")
+    (canonical / "shell-snapshots" / "snap.sh").write_text("echo default\n")
+    (canonical / ".last-cleanup").write_text("default cleanup\n")
+    (canonical / ".last-update-result.json").write_text('{"default": true}\n')
+
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    (outside / "note.txt").write_text("operator managed\n")
+
+    target_dir = home / ".claude-third"
+    target_dir.mkdir()
+    # Canonical allowlisted link (must stay linked, never unlinked).
+    (target_dir / "sessions").symlink_to(canonical / "sessions", target_is_directory=True)
+    # Private real entries (must stay untouched, never refused or relinked).
+    (target_dir / "rm-guard" / "c09f").mkdir(parents=True)
+    (target_dir / "rm-guard" / "c09f" / "rm").write_text("own=third\n")
+    (target_dir / ".last-cleanup").write_text("third cleanup\n")
+    # Stale non-allowlisted symlinks into ~/.claude (live, dangling, and relative).
+    (target_dir / "debug").symlink_to(canonical / "debug", target_is_directory=True)
+    (target_dir / "plans").symlink_to(canonical / "plans", target_is_directory=True)
+    (target_dir / "shell-snapshots").symlink_to(canonical / "shell-snapshots", target_is_directory=True)
+    (target_dir / ".last-update-result.json").symlink_to(canonical / ".last-update-result.json")
+    (target_dir / "downloads").symlink_to(canonical / "downloads", target_is_directory=True)  # dangling
+    (target_dir / "paste-cache").symlink_to(Path("..") / ".claude" / "paste-cache", target_is_directory=True)  # relative dangling
+    # Operator symlink outside ~/.claude (must stay untouched).
+    (target_dir / "custom").symlink_to(outside, target_is_directory=True)
+
+    expected_stale = sorted([
+        ".last-update-result.json", "debug", "downloads", "paste-cache", "plans", "shell-snapshots",
+    ])
+    checked = accounts.prepare_shared_directory(target_dir, home=home, check_only=True, mirror_preferences=False)
+    assert checked["unlinked"] == expected_stale
+    assert "sessions" not in checked["unlinked"]
+    for name in expected_stale:
+        assert (target_dir / name).is_symlink(), f"check_only must not unlink {name}"
+
+    applied = accounts.prepare_shared_directory(target_dir, home=home, mirror_preferences=False)
+    assert applied["unlinked"] == expected_stale
+    assert (target_dir / "sessions").is_symlink() and (target_dir / "sessions").resolve() == (canonical / "sessions").resolve()
+    assert (target_dir / "rm-guard" / "c09f" / "rm").read_text() == "own=third\n"
+    assert not (target_dir / "rm-guard").is_symlink()
+    assert (target_dir / ".last-cleanup").read_text() == "third cleanup\n"
+    assert not (target_dir / ".last-cleanup").is_symlink()
+    for name in expected_stale:
+        assert not (target_dir / name).exists() and not (target_dir / name).is_symlink(), name
+    # Canonical targets in ~/.claude were never deleted or modified.
+    assert (canonical / "debug" / "keep.log").read_text() == "default debug\n"
+    assert (canonical / "plans" / "keep.md").read_text() == "default plan\n"
+    assert (canonical / "shell-snapshots" / "snap.sh").read_text() == "echo default\n"
+    assert (canonical / ".last-update-result.json").read_text() == '{"default": true}\n'
+    # External operator link untouched.
+    assert (target_dir / "custom").is_symlink() and (target_dir / "custom").resolve() == outside.resolve()
+    # Idempotent second pass unlinks nothing.
+    again = accounts.prepare_shared_directory(target_dir, home=home, mirror_preferences=False)
+    assert again["unlinked"] == []
+
+    # Allowlisted conflict atomicity: refuses before any unlink or symlink mutation.
+    conflict_dir = home / ".claude-conflict"
+    (conflict_dir / "projects").mkdir(parents=True)
+    (conflict_dir / "projects" / "kept.jsonl").write_text("keep\n")
+    (conflict_dir / "plans").symlink_to(canonical / "plans", target_is_directory=True)
+    with pytest.raises(ValueError, match="existing store is not the canonical link"):
+        accounts.prepare_shared_directory(conflict_dir, home=home, mirror_preferences=False)
+    assert (conflict_dir / "projects" / "kept.jsonl").read_text() == "keep\n"
+    assert (conflict_dir / "plans").is_symlink()  # no partial unlink before refusal
+    assert not (conflict_dir / "skills").exists()  # no partial symlink creation before refusal
+
+    # Other allowlisted conflict shapes also refuse: real settings.json, real sessions/, wrong-target skills link.
+    for label, setup in (
+        ("settings", lambda d: (d / "settings.json").write_text('{"local": true}\n')),
+        ("sessions", lambda d: (d / "sessions").mkdir()),
+        ("skills", lambda d: (d / "skills").symlink_to(outside, target_is_directory=True)),
+    ):
+        bad = home / f".claude-bad-{label}"
+        bad.mkdir()
+        setup(bad)
+        with pytest.raises(ValueError, match="existing store is not the canonical link"):
+            accounts.prepare_shared_directory(bad, home=home, mirror_preferences=False)
+
+
+def test_live_shaped_third_and_work_prepare_cleanly(tmp_path):
+    """Proof 3 ([ap:004E7H] rev 2 §3): live-shaped ~/.claude-third and ~/.claude-work succeed cleanly."""
+    import claude_account_acceptance as acceptance
+
+    home = tmp_path / "home"
+    canonical = home / ".claude"
+    active_shared_dirs = ("file-history", "plugins", "projects", "session-env", "sessions", "skills")
+    for name in active_shared_dirs:
+        (canonical / name).mkdir(parents=True)
+    (canonical / "settings.json").write_text('{"env": {}}\n')
+    for name in ("backups", "cache/model-catalog", "debug", "plans", "rm-guard/c09f", "shell-snapshots", "telemetry"):
+        (canonical / name).mkdir(parents=True)
+    (canonical / "rm-guard" / "c09f" / "rm").write_text(f"own={canonical}/rm-guard\n")
+    (canonical / ".claude.json").write_text("{}\n")
+    (canonical / ".credentials.json").write_text('{"acct": "personal"}\n')
+    (canonical / ".last-cleanup").write_text("2026-12-21\n")
+    (canonical / ".last-update-result.json").write_text("{}\n")
+    (canonical / "OC-SENTINEL-DO-NOT-DELETE").write_text("sentinel\n")
+    (canonical / "settings.json.bak-222").write_text("{}\n")
+    (home / ".claude.json").write_text(json.dumps(CANONICAL_CLAUDE_JSON))
+
+    mirrored_base = {
+        k: CANONICAL_CLAUDE_JSON[k] for k in accounts.PREFERENCE_KEYS if k in CANONICAL_CLAUDE_JSON
+    }
+    mirrored_base["projects"] = {
+        cwd: {k: v for k, v in vals.items() if k in accounts.PROJECT_KEYS}
+        for cwd, vals in CANONICAL_CLAUDE_JSON["projects"].items()
+    }
+
+    # Live ~/.claude-third layout (2026-12-21).
+    third = home / ".claude-third"
+    third.mkdir()
+    for name in active_shared_dirs:
+        (third / name).symlink_to(canonical / name, target_is_directory=True)
+    (third / "settings.json").symlink_to(canonical / "settings.json")
+    (third / "history.jsonl").symlink_to(canonical / "history.jsonl")  # dangling allowlisted link
+    for name in ("backups", "cache/model-catalog", "rm-guard/c09f", "telemetry"):
+        (third / name).mkdir(parents=True)
+    (third / "rm-guard" / "c09f" / "rm").write_text(f"own={third}/rm-guard\n")
+    (third / "cache" / "changelog.md").symlink_to(canonical / "cache" / "changelog.md")  # dangling in private cache
+    third_json_bytes = json.dumps({**mirrored_base, "oauthAccount": {"emailAddress": "third@example.invalid"}})
+    (third / ".claude.json").write_text(third_json_bytes)
+    (third / ".credentials.json").write_text('{"acct": "third"}\n')
+    (third / "OC-SENTINEL-DO-NOT-DELETE").write_text("sentinel\n")
+    third_stale = (".last-cleanup", ".last-update-result.json", "downloads", "paste-cache", "shell-snapshots")
+    for name in third_stale:
+        (third / name).symlink_to(canonical / name, target_is_directory=(name not in (".last-cleanup", ".last-update-result.json")))
+
+    # Live ~/.claude-work layout (2026-12-21).
+    work = home / ".claude-work"
+    work.mkdir()
+    for name in active_shared_dirs:
+        (work / name).symlink_to(canonical / name, target_is_directory=True)
+    (work / "settings.json").symlink_to(canonical / "settings.json")
+    for name in ("backups", "cache/model-catalog", "telemetry"):
+        (work / name).mkdir(parents=True)
+    work_json_bytes = json.dumps({**mirrored_base, "oauthAccount": {"emailAddress": "work@example.invalid"}})
+    (work / ".claude.json").write_text(work_json_bytes)
+    (work / ".credentials.json").write_text('{"acct": "work"}\n')
+    (work / "OC-SENTINEL-DO-NOT-DELETE").write_text("sentinel\n")
+    for name in ("policy-limits.json", "policy-limits.json.signature.json", "policy-limits.json.stamp.json",
+                 "remote-settings.json", "remote-settings.json.synced-at"):
+        (work / name).write_text("{}\n")
+    work_stale = (".last-cleanup", ".last-update-result.json", "shell-snapshots")
+    for name in work_stale:
+        (work / name).symlink_to(canonical / name, target_is_directory=(name == "shell-snapshots"))
+
+    res_third = accounts.prepare_shared_directory(third, home=home, mirror_preferences=False)
+    res_work = accounts.prepare_shared_directory(work, home=home, mirror_preferences=False)
+
+    expected_active = sorted([*active_shared_dirs, "settings.json"])
+    assert res_third["shared"] == expected_active
+    assert res_third["unlinked"] == sorted(third_stale)
+    assert (third / "rm-guard" / "c09f" / "rm").read_text() == f"own={third}/rm-guard\n"
+    assert not (third / "rm-guard").is_symlink()
+    assert (third / "sessions").is_symlink() and (third / "sessions").resolve() == (canonical / "sessions").resolve()
+    assert (third / "history.jsonl").is_symlink()  # dangling allowlisted link preserved
+    assert not (third / "debug").exists() and not (third / "debug").is_symlink()
+    assert not (third / "plans").exists() and not (third / "plans").is_symlink()
+    assert (third / ".claude.json").read_text() == third_json_bytes
+    assert acceptance.shared_folder_failures(home, third) == []
+
+    assert res_work["shared"] == expected_active
+    assert res_work["unlinked"] == sorted(work_stale)
+    for forbidden in ("rm-guard", "debug", "plans", "shell-snapshots", ".last-cleanup", ".last-update-result.json"):
+        assert not (work / forbidden).exists() and not (work / forbidden).is_symlink(), forbidden
+    assert (work / "sessions").is_symlink() and (work / "sessions").resolve() == (canonical / "sessions").resolve()
+    assert (work / ".claude.json").read_text() == work_json_bytes
+    assert acceptance.shared_folder_failures(home, work) == []
+
+
+def test_denylist_and_relinkable_removed():
+    """Proof 4 ([ap:004E7H] rev 2 §4): denylist, RELINKABLE, and acceptance wrapper are removed."""
+    import claude_account_acceptance as acceptance
+
+    assert isinstance(accounts.SHARED_STORES, frozenset)
+    assert not hasattr(accounts, "PRIVATE")
+    assert not hasattr(accounts, "RELINKABLE")
+    assert not hasattr(accounts, "private_store_name")
+    assert not hasattr(acceptance, "_is_private")
 
 
 # ---------------------------------------------------------------------------------------------

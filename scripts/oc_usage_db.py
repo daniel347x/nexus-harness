@@ -93,7 +93,7 @@ def _close_room(room) -> None:
 #   id=usage-db@build,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Require PRAGMA user_version == 9 and build the ledger through Room and native ingesters with direct catalog prices then an injected test sampler or sample(snapshot=oc_subscriptions.snapshot). Preserve target-specific final-read failures and settle permanently only on purge without filling or rewriting billing evidence. Keep meter-build, bounds, post-commit tap retirement and horizon owners.,
+#   comment=Require PRAGMA user_version == 9 and build the ledger through Room and native ingesters, an injected test sampler or sample(snapshot=oc_subscriptions.snapshot), and purge-only owner-fact settlement with target-specific final-read failures, then update session bounds and run direct catalog seed_prices + price_calls before inspect_meter_db. Never fills or rewrites billing evidence. Records builds and canonical meter gaps then retires closed tap files and runs the existing horizon and vacuum work after commit.,
 # ]
 def build(
     db,
@@ -108,7 +108,7 @@ def build(
     sampler=None,
     registry_path=None,
 ):
-    """Build schema v9 through native owners and normalized quota snapshots, with purge-only settlement and no billing backfill."""
+    """Build schema v9 through native owners, sample and purge-only settle, then price all calls before meter inspection without billing backfill."""
     from usage_db_claude import ingest_claude
     from usage_db_horizon import run_daily
     from usage_db_lines import label_lines
@@ -154,18 +154,7 @@ def build(
         receipt["phases"] = stamp_phases(db, since, until, room=active_room, request=request)
         receipt["lines"] = label_lines(db, room=active_room)
 
-        try:
-            catalog = load_catalog(fetcher=catalog_fetcher)
-            seed_prices(db, catalog)
-            price_calls(db)
-            receipt["prices"] = {"ok": True}
-        except CatalogLoadError as error:
-            msg = f"{type(error).__name__}: {error}"
-            receipt["prices"] = {"ok": False, "error": msg}
-            receipt["warnings"].append(msg)
-
         receipt["quota"] = sampler(db) if sampler is not None else sample(db, snapshot=oc_subscriptions.snapshot)
-        update_session_bounds(db)
 
         def _final_read(_sid, engine, _data):
             if engine == "claude":
@@ -184,6 +173,17 @@ def build(
     finally:
         if owns_room:
             _close_room(active_room)
+
+    update_session_bounds(db)
+    try:
+        catalog = load_catalog(fetcher=catalog_fetcher)
+        seed_prices(db, catalog)
+        price_calls(db)
+        receipt["prices"] = {"ok": True}
+    except CatalogLoadError as error:
+        msg = f"{type(error).__name__}: {error}"
+        receipt["prices"] = {"ok": False, "error": msg}
+        receipt["warnings"].append(msg)
 
     from oc_meter_check import LOOKBACK as METER_LOOKBACK, canonical_gaps_json, inspect_db as inspect_meter_db
 

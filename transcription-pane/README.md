@@ -919,7 +919,7 @@ context at the run's first and last model response and its wall clock: phases ar
 does not classify. Forks start at their own launch message (or original launch time): copied base history contributes
 neither runs nor minutes. Their first context includes the inherited material already in memory; their growth and
 phases describe only their own work. Missing fork provenance keeps the legacy calculation. **A GPT session**
-(OpenCode, model `openai/…`/`…gpt…`, else a Sol/Astra agent name; `oc_telemetry.is_gpt`), whatever its role, has a
+(an OpenCode session whose recorded model is recognized by `oc_telemetry.is_gpt`), whatever its role, has a
 second line under each run: where that run's time went, `wall · wait 2.4m 7% · think 1.6m 5% · write 2.5m 8% · tools 1.4m 4% · helpers 24m 75%`
 (minutes, shares of wall: first-output wait, thinking, writing tool calls, own tool execution, helper waits).
 Helpers separate pure foreground seat waits and idle gaps tied by shell ID to a successful background seat-wait
@@ -931,21 +931,11 @@ the run's own `oc.sh telemetry --sid … --phases` totals (`oc_telemetry.pane_st
 the run's window; the hover/tap view adds the long form, step counts and the exact command). It spans from the moments'
 column (`.tele-phases`), wrapping between its parts. A step still running is not extrapolated; a matched background
 completion can add observed helper idle through its notification even after the last completed step, so a live
-run's line grows with each telemetry refresh. **A Claude session** has the same second line, measured from the host's
-retained stream records (`host.sqlite3`'s `events` and the `stdout.bin` byte ranges they name) over that run's own
-window, through the same `pane_stream_phases` funnel: **wait** is each attempt's own first output (`message_start`
-`ttft_ms`, retries kept apart), **think** is the native thinking window between a thinking block's open and close
-(narration blocks excluded, so it is a span and not pure compute), **write** is observed `tool_use` block start to
-input stop (a buffered burst can hide earlier generation, and is flagged rather than guessed), **tools** is
-permission-reply dispatch to result, with a flagged arguments-complete fallback when no dispatch witness exists—not
-tool-body-only. Helpers/idle/other and active time follow the GPT rules above. Where a clock is buffered, missing,
-collected (`stream_deltas_collected`: fragment stats unknown, boundary clocks and final tool-input
-classification preserved, cached by own-session `working_store` revision), or the native thinking
-duration disagrees with its host-arrival span, the hover/tap view names it rather
-than guessing, and a transcript-only run (no host recording) shows
-`phases unavailable · no host stream recording` in place of its line. Fork generations count only their own events;
-resume generations have individual phase lines even inside one job-context segment, each with its own CLI window.
-On **both** backends (and OpenCode helper rows on any model), tools retain their total and add
+run's line grows with each telemetry refresh. **A Claude session** receives `phases unavailable` for each
+run segment through `claude_pane_phases`, with its `oc.sh telemetry --sid SID --phases` command. This path reads
+no host-stream clocks and supplies no measured wait/thinking/writing/tool split. Native Claude token usage
+remains a separate report (`oc.sh claude_usage`).
+For entries with measured stream phases, tools retain their total and add
 `(tests …m; refresh …m; other …m)`: tests are blocking pure executed test-runner calls; refresh is blocking map
 refresh wrappers/direct launches/job-status calls. Only executed argv count; quoted mentions do not.
 Test/work mixtures stay wholly in other tools with `mixed_test_work`; refresh/work mixtures do too, with `mixed_refresh_work`.
@@ -964,20 +954,15 @@ own fields (`start-up 50.3 KT · edit@57.2 KT · … · 0/0/96/14 min · ⚑2`; 
 flags and notes. Each page's collapsed **list info · key to the telemetry** block (top of the list) holds a
 plain-words key to all of this (`TELE_KEY` in `sessions.js`). Viewport rows read `GET /api/telemetry?program=CORE` (one per program with a visible row) or `?sid=…`
 (one per freestanding tree, up to 40): again when the drawn rows' own stamps move, every 15 s while something in it is
-busy or waiting, 5 s after `computing`, 30 s after a failure (the last numbers stay). The server
-(`pane_telemetry.PaneTelemetry`) answers its last memo with `computedAt` immediately, or `computing` when cold;
-the answer path opens no file or database. One niced `oc.sh telemetry --pane-batch --json` child runs at most
-once a minute for programs and session groups asked within the last 120 s. It reads one inventory, probes and
-skips unchanged signatures, computes changed answers with the CLI's own rules and streams one JSON line per key.
-A child still running at 120 s gets SIGTERM, then SIGKILL 10 s later; finished lines remain published, old memos
-for unfinished keys carry the failure, and those keys lead the next run. No in-process computation remains.
-The App and its child use the same published snapshot, loaded at the App's next restart.
-
-The regenerable disk parses in `~/.local/state/opencode-companion/telemetry/` are collected silently on CLI
-startup and by the pane's batch child after its requested keys finish, at most once every six hours across processes.
-Superseded extractor versions, archived/removed sources and entries unused for seven days go; recent
-reads/publications and in-flight cache operations are spared. A miss reparses authoritative records.
-`bash scripts/oc.sh telemetry --sweep-cache` runs the same collection once without printing a success message.
+busy or waiting, 5 s after `computing`, 30 s after a failure (the last numbers stay). The server calls
+`pane_telemetry.program` or `pane_telemetry.sessions` for that request. Each call creates and closes one
+`oc_telemetry.Inventory`, selects recorded Room sessions and reads their engine records, then computes the
+CLI's pane entries in process. Responses carry those entries and explicit `problems`; a program answer also
+carries its roll-up. `asOf` and `computedAt` are response-time stamps, not the age of a retained measurement.
+The request path keeps no cross-request memo or local parse cache and launches no telemetry child.
+Handled reader failures can answer `503 telemetry_unavailable`; per-session failures remain named in
+`problems`, with a completely failed requested session group answering unavailable. A missing session row
+can leave no entry. Read the returned entries and problems rather than treating a response as complete coverage.
 
 **History sweep.** One more background thread (`history_sweep.HistorySweep`, started by `server.main`) runs the
 archiver: it waits `sweep_start_delay_minutes` after a pane start, then every `sweep_check_minutes` runs

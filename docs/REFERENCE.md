@@ -388,11 +388,14 @@ changes need no service restart; installed plugin/config changes still use the e
   Read `oc.sh room session SID --json` for current facts. Missing model, context, timestamp or target stays
   not known. The worker's own `context_status` and reported capacity also inform continuation.
   A message naming a new job note does not update the stored socket.
-- **Generation resume:** `oc.sh seat resume SID [--model MODEL] [--variant LEVEL] [--follow-up] [--json]`
-  starts the next open Claude or Neon generation with NO input. OpenCode has no generation resume.
+- **Resume without an assignment:** `oc.sh seat resume SID [--model MODEL] [--variant LEVEL] [--follow-up] [--json]`
+  starts the next admitted Claude or Neon generation with NO input. Stopped OpenCode sessions instead mark running
+  through `sessions.mark_running` without a generation; running OpenCode sessions have no generation-resume act. Neither route changes the socket.
   `--follow-up` declares admission mode; it does not send a prompt or return a first-input M number.
   Model and effort choices go through the actual resume owner; no default is inferred from an old example.
-  A live in-generation `apply_effort` does not rewrite `sessions.effort` (core amendment D-3).
+  After a successful native Claude `apply_effort` reply, `Host.dispatch` records requested `sessions.effort`
+  through `record_requested_effort`; a generation / row mismatch returns `requested_effort_refusal` alongside
+  native success. This records requested choice, not proof of execution or historical call effort.
 - **First-input idempotency & live model preflight (OpenCode):** ordinary `quick` dispatch creates the session
   and commits its first Mail input in separate transactions through `oc_seat.dispatch_two_tx`.
   Its pre-start `Room.message_by_key` read returns an already committed M1 for the same key without another start.
@@ -990,8 +993,8 @@ The lean renderer does not fetch histories; proxy markers are separate observati
 runtime proof of complete named/recent visualization.
 
 The non-verbose `oc.sh view "[ap:PROG]"` loader reads Room program, kind, seat, report and collected tenure
-facts, not authored ConductorState fields. A declared Ledger handle can select a separate Workflowy Ledger
-read. Its report renderer declares the latest three collected tenure rows (`--conductors N`), without an
+facts, not authored ConductorState fields. Authored Ledger content stays at its own page; this loader does
+not read it from a Room Ledger field. Its report renderer declares the latest three collected tenure rows (`--conductors N`), without an
 always-shown -001 or ignition. The following describes that projection. The named/recent selector uses the
 actual `window.status_ok` fact; this is not complete visualization proof.
 An older conductor's final is the last assistant text of the turn spanning successor creation:
@@ -1695,16 +1698,17 @@ A follow-up job in the same session shows `carried` context, never start-up. ⚑
 resting on shell parsing, or report writes before the last edit); `--full` shows each boundary's message index
 (`oc.sh peek --sid … --at N` checks it), the phase table, growth by activity, top 5 largest items (KB), helpers and every
 flag (bounded to the newest 10 job segments by default; `--all` uncaps). `--json` is the same data, one record per segment plus a roll-up (schema `oc-telemetry/1`, for the pane).
-Only implementers' job-context phases are classified in this default view. **The pane** shows it on every
-program-tree row (desktop sidebar and phone Programs) through `pane_program` / `pane_session`, the library entry it
-calls in-process: these same fields for implementer jobs, and for every other role only its context at each job
-segment's first and last response and its wall clock (transcription-pane README, History page). Roles come from the session title,
-the socket's title or its `session_role:` line. A quick worker's role is the role word there; one with no role word
-stays unclassified, and the pane shows its context and wall clock only, not an implementer phase split. Each flat RESULT leg is a job socket; leg/unit labels come from its
+Only implementers' job-context phases are classified in this default view. The App computes per-program or
+per-session entries through `pane_program` / `pane_session` in process, returning explicit read problems with
+the available entries. Implementer entries can carry job phases; other readable roles receive basic recorded
+context and time facts. Roles come from Room's recorded role and codebook row, not session titles or socket prose.
+A generic or missing role can be refined by its recorded row; with neither fact, the role stays unclassified.
+Each flat RESULT leg is a job socket; leg/unit labels come from its
 title, and same-session follow-ups remain separate jobs.
 `oc.sh telemetry` is always live and uncached (no local cache directory and no sweep verb; `--no-cache` is accepted as a
-compatibility no-op). `--pane-batch` serves the Manager App's batch child (JSON requests on stdin, JSON lines on
-stdout). Rules and evidence: the feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests:
+compatibility no-op). The separate `--pane-batch --json` interface accepts JSON requests on stdin and emits JSON
+lines on stdout. Current App requests call the pane computation functions directly. Rules and evidence:
+the feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests:
 `bash scripts/run_tests.sh scripts/test_oc_telemetry.py` (frozen golden sessions under `scripts/fixtures/telemetry/`).
 
 **Stream/tool timing, for any role on supported backends:** `oc.sh telemetry --sid SID --phases` reports wall-clock minutes and

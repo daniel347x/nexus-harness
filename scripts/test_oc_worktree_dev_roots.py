@@ -1,7 +1,8 @@
 """Unit 7 checkpoint 7i-c C1 tests for oc_worktree and oc_dev_artifacts over dev_roots (Design §3.9.10).
 
-Every test uses isolated tmp_path stores, temporary git repos/worktrees/clones, and
-synthetic tmp_path /proc trees — zero live engine store, zero live git worktrees,
+Every test uses isolated tmp_path stores and temporary git repos/worktrees/clones.
+Most use synthetic /proc trees; the wrapper-chain proofs use real /proc with
+disposable processes — zero live engine store, zero production git worktrees,
 zero live Claude host socket, and zero Workflowy calls.
 """
 from __future__ import annotations
@@ -11,6 +12,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import textwrap
 from typing import Any
 
 import pytest
@@ -146,10 +149,12 @@ def _add_fake_proc(
     cwd: str | Path | None = None,
     cmdline: bytes = b"sleep\x0060\x00",
     stat_state: str = "S",
+    ppid: int = 1,
+    comm: str = "proc",
 ) -> Path:
     pid_dir = proc_root / str(pid)
     pid_dir.mkdir(parents=True, exist_ok=True)
-    (pid_dir / "stat").write_text(f"{pid} (proc) {stat_state} 1 1 1 0 -1 0\n", encoding="ascii")
+    (pid_dir / "stat").write_text(f"{pid} ({comm}) {stat_state} {ppid} 1 1 0 -1 0\n", encoding="ascii")
     (pid_dir / "cmdline").write_bytes(cmdline)
     if cwd is not None:
         cwd_link = pid_dir / "cwd"
@@ -157,6 +162,204 @@ def _add_fake_proc(
             cwd_link.unlink()
         os.symlink(str(cwd), cwd_link)
     return pid_dir
+
+
+def _remove_via_live_wrapper_chain(tmp_path: Path, worktree: Path) -> dict[str, Any]:
+    """Keep two path-naming bash ancestors alive while the production owner removes."""
+    remover = tmp_path / "remove.py"
+    remover.write_text(
+        textwrap.dedent(
+            """\
+            import json
+            from pathlib import Path
+            import sys
+            from engine.store import Store
+            import oc_worktree as WT
+
+            store = Store.open(Path(sys.argv[1]))
+            try:
+                try:
+                    result = WT.remove(
+                        sys.argv[2],
+                        store=store,
+                        env={"OPENCODE_SESSION_ID": "ses_creator"},
+                    )
+                except WT.WorktreeRefused as error:
+                    result = {"ok": False, "code": error.code, "message": error.message}
+                print(json.dumps(result))
+            finally:
+                store.close()
+            """
+        ),
+        encoding="utf-8",
+    )
+    outer = tmp_path / "outer.sh"
+    inner = tmp_path / "inner.sh"
+    outer.write_text('bash "$@" &\nchild=$!\nwait "$child"\n', encoding="utf-8")
+    inner.write_text('"$@" &\nchild=$!\nwait "$child"\n', encoding="utf-8")
+    result = subprocess.run(
+        [
+            "bash", str(outer), str(inner), sys.executable, str(remover),
+            str(tmp_path / "engine.sqlite3"), str(worktree),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return json.loads(result.stdout)
+
+
+@pytest.mark.exclusive
+def test_worktree_remove_live_wrapper_chain(tmp_path: Path) -> None:
+    world = _make_repo_world(tmp_path)
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PROG01]")
+        _seed_session(store, "ses_creator", program="[ap:PROG01]")
+        worktree = world["scratch_root"] / "wrapper-worktree"
+        WT.add(
+            "[ap:PROG01]", str(world["primary"]), str(worktree),
+            git_args=("-b", "wrapper-proof", "origin/main"),
+            store=store, env={"OPENCODE_SESSION_ID": "ses_creator"},
+        )
+
+        result = _remove_via_live_wrapper_chain(tmp_path, worktree)
+        print("Wrapper-chain removal:", result)
+        assert result["ok"] is True, result
+        assert not worktree.exists()
+        row = Room.over(store).dev_roots(root_path=str(worktree))["items"][0]
+        assert row["state"] == "removed"
+        assert row["removed_by"] == "ses_creator"
+    finally:
+        store.close()
+
+
+@pytest.mark.exclusive
+def test_worktree_remove_live_other_holder(tmp_path: Path) -> None:
+    world = _make_repo_world(tmp_path)
+    store = _open_store(tmp_path)
+    holder = None
+    try:
+        _seed_program(store, "[ap:PROG01]")
+        _seed_session(store, "ses_creator", program="[ap:PROG01]")
+        worktree = world["scratch_root"] / "held-worktree"
+        WT.add(
+            "[ap:PROG01]", str(world["primary"]), str(worktree),
+            git_args=("-b", "holder-proof", "origin/main"),
+            store=store, env={"OPENCODE_SESSION_ID": "ses_creator"},
+        )
+
+        # This separate bash is not an ancestor of the remover.
+        # Its read blocks on our pipe, so readiness proves it remains live.
+        holder = subprocess.Popen(
+            ["bash", "-c", "printf 'ready\\n'; read -r _", "holder", str(worktree / "README.md")],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        assert holder.stdout is not None and holder.stdout.readline() == "ready\n"
+        result = _remove_via_live_wrapper_chain(tmp_path, worktree)
+        print("Other holder removal:", result)
+        assert result["ok"] is False, result
+        assert result["code"] == "proc_cmdline_in_use"
+        assert f"pid {holder.pid}:" in result["message"]
+        assert worktree.is_dir()
+        row = Room.over(store).dev_roots(root_path=str(worktree))["items"][0]
+        assert row["state"] == "active"
+
+        assert holder.stdin is not None
+        holder.stdin.write("release\n")
+        holder.stdin.close()
+        assert holder.wait(timeout=10) == 0
+        result = _remove_via_live_wrapper_chain(tmp_path, worktree)
+        print("After the exact holder exits:", result)
+        assert result["ok"] is True, result
+        assert not worktree.exists()
+        row = Room.over(store).dev_roots(root_path=str(worktree))["items"][0]
+        assert row["state"] == "removed"
+    finally:
+        if holder is not None:
+            if holder.poll() is None:
+                holder.terminate()
+                holder.wait(timeout=10)
+            if holder.stdin is not None:
+                holder.stdin.close()
+            if holder.stdout is not None:
+                holder.stdout.close()
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("holder", "expected_code", "expected_pid"),
+    [
+        ("none", "", None),
+        ("self cwd", "proc_cwd_in_use", 40),
+        ("ancestor cwd", "proc_cwd_in_use", 20),
+        ("child cmdline", "proc_cmdline_in_use", 50),
+        ("sibling cmdline", "proc_cmdline_in_use", 60),
+    ],
+)
+def test_proc_ancestry_exempts_only_cmdline(
+    tmp_path: Path, holder: str, expected_code: str, expected_pid: int | None,
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    proc_root = tmp_path / "proc"
+    for pid, ppid in ((40, 30), (30, 20), (20, 0)):
+        _add_fake_proc(
+            proc_root, pid, ppid=ppid, cwd=tmp_path,
+            cmdline=f"bash\x00{root}\x00".encode(),
+            comm="wrapper ) with (spaces)",
+        )
+    if holder in ("self cwd", "ancestor cwd"):
+        assert expected_pid is not None
+        _add_fake_proc(proc_root, expected_pid, cwd=root, ppid=30 if expected_pid == 40 else 0)
+    elif holder in ("child cmdline", "sibling cmdline"):
+        assert expected_pid is not None
+        _add_fake_proc(
+            proc_root, expected_pid, ppid=40 if holder == "child cmdline" else 30,
+            cwd=tmp_path, cmdline=f"bash\x00{root}/file\x00".encode(),
+        )
+
+    ok, code, message, unreadable = DA.check_proc_in_use(
+        str(root), proc_root=proc_root, self_pid=40,
+    )
+    assert ok is (expected_code == "")
+    assert code == expected_code
+    assert unreadable == 0
+    if expected_pid is not None:
+        assert f"pid {expected_pid}:" in message
+
+
+def test_proc_ancestry_stops_at_unreadable_link_without_double_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    proc_root = tmp_path / "proc"
+    for pid, ppid in ((10, 20), (20, 30), (30, 0)):
+        _add_fake_proc(
+            proc_root, pid, ppid=ppid, cwd=tmp_path,
+            cmdline=f"bash\x00{root}\x00".encode(),
+        )
+    real_read_text = Path.read_text
+
+    def read_stat(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == proc_root / "20" / "stat":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_stat)
+    ok, code, message, unreadable = DA.check_proc_in_use(
+        str(root), proc_root=proc_root, self_pid=10,
+    )
+    assert ok is False and code == "proc_cmdline_in_use"
+    assert "pid 30:" in message
+    assert unreadable == 1
 
 
 def test_worktree_add_and_remove_lifecycle_authorization_and_proc_checks(

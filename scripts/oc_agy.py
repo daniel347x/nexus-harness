@@ -3,7 +3,7 @@
 Public CLI `resume-frontend` and direct un-admitted `fork`/`resume`/`load` entry points are deleted.
 - `_host_resume_frontend` is an internal helper called strictly by Unit 2's admitted U2-P5 act.
 - `info`, `context_of`, and `sessions_on_socket` read through Room session and running-session reads.
-- `close` delegates to the one act-stop door and the witnessed Neon engine stop.
+- `close` delegates to `oc_seat.stop_session`, the one act-stop door and witnessed Neon engine stop.
 """
 from __future__ import annotations
 

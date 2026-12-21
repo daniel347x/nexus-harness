@@ -118,9 +118,10 @@ def test_composition_is_body_only_with_frontmatter_stripped():
 def test_native_manager_gpt_choices_use_6_1_without_a_subscription_multiplier():
     result = manager.compose_manager_prompt(strict=True)
     runtime = " ".join(runtime_text().split())
+    body = " ".join(result["text"].split())
     assert runtime_text().strip() in result["text"]
     assert "`quick-sol61-…`" in runtime
-    assert "2 times the Standard rate in API pricing; subscription points unmeasured" in runtime
+    assert "2× Standard API pricing, subscription points unmeasured" in body
     assert "quick-sol62" not in runtime
     assert "2.5" not in runtime
     assert result["warnings"] == []
@@ -135,13 +136,9 @@ REUSE = ("An engage fork already at work on a very similar topic may take the ne
 
 
 def test_fork_boom_is_the_one_call_titled_boom():
-    """The runtime names the title convention and the report; the body (manager.md) keeps the boom's mechanics."""
-    runtime = ' '.join(runtime_text().split())
-    for words in ('A **fork boom**', 'the same call titled `Boom · ‹what›`', '`seat report --no-human`',
-                  'a plain boom in your own turn is enough'):
-        assert words in runtime
+    """Single prompt home in manager.md names the fork-boom title convention and report contract."""
     body = ' '.join(manager.compose_manager_prompt(strict=True)['text'].split())
-    for words in ('On “fork boom” (with or without a hint)', '`--hint-file`', 'byte-exact'):
+    for words in ('**fork boom**', '`Boom · ‹what›`', '`seat report --no-human`', '--hint-file'):
         assert words in body
 
 
@@ -218,12 +215,12 @@ def test_composed_body_preserves_key_doctrine_lines():
     for line in (
         "**Never correct Dan or claim he made a mistake**",
         "**`cd repo && … grep -r … .` is a root search**",
-        "**Complete, don't delete.**",
-        "**Pass handles as you have them.**",
-        "`map.refresh`: never loop.",
-        "**Never run a mutation and its confirming read in parallel.**",
-        "When you think *file search*, think *Slice Catalog*.",
-        "Letting new public/entry-point functions ship with no slice membership.",
+        "**Complete, don't delete**",
+        "**Handles — pass what you have.**",
+        "NEVER loop or overlap `beacon(verb='map.refresh')`",
+        "**NEVER run a mutation and its confirming read in parallel.**",
+        "When you think *file search*, think *Slice Catalog*",
+        "**Beacon upkeep — curate, don't carpet-bomb:**",
     ):
         assert line in text
 
@@ -247,14 +244,13 @@ def test_open_code_only_mechanics_are_replaced_and_native_ones_present():
         "mcp__workflowy__anchor",
         "mcp__workflowy__slice_group",
         "mcp__workflowy__system",
-        "not doubled `workflowy_*` names",
         "`{verb, params}`",
         "never substitute an OpenCode MCP receipt",
-        "Bash, Read, Write, Edit, Grep and Glob",
+        "`Bash`, `Read`, `Write`, `Edit`, `Grep`, and `Glob`",
         "Claude Code's own **Grep** tool",
         "Claude Code's Read returns at most 2,000 lines per call",
-        "The host refuses a root search it is certain of, before anything runs",
-        "What it\n  cannot be sure of passes, so the rule is still yours to keep.",
+        "refuses root searches it is certain of before execution",
+        "what it cannot\n  be sure of passes, so the rule stays yours to keep.",
     ):
         assert native in text
 

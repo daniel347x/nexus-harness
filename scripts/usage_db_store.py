@@ -345,11 +345,17 @@ DAILY_COLUMNS = {
     "refusal_counts": "TEXT NOT NULL DEFAULT '{}'",
 }
 
-LIVE_TOTAL_METRICS = """
+def call_unpriced_sql(alias: str = "") -> str:
+    """SQL predicate for a call with neither API-proxy dollars nor GLM credits."""
+    prefix = f"{alias}." if alias else ""
+    return f"({prefix}api_proxy_usd IS NULL AND {prefix}glm_credits IS NULL)"
+
+
+LIVE_TOTAL_METRICS = f"""
     1 AS call_count,
     c.reasoning IS NULL AS reasoning_null,
     coalesce(c.usage_known,1)=0 AS unknown_usage,
-    c.api_proxy_usd IS NULL AND c.glm_credits IS NULL AS unpriced_calls,
+    {call_unpriced_sql("c")} AS unpriced_calls,
     c.context_tokens IS NOT NULL AS context_count,
     c.model_start IS NULL AS no_start,
     coalesce(c.model_end-c.model_start>900,0) AS long_calls,

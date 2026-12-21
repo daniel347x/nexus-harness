@@ -364,42 +364,48 @@ the trusted selection into both auth preflight and child launch. Room records th
 `login_dir` and `login_scope`; the selector's version is not a per-generation epoch certificate.
 Usage and launch admission keep the actual bound account distinct from another login's readings.
 
-`~/.claude` is the canonical shared store. Each extra directory links **every existing
-non-account child**: projects (including subagents, tool results and memory), file-history,
-skills, plugins, settings.json, history.jsonl, paste-cache, session-env, sessions,
-shell-snapshots, downloads and installation housekeeping; plans, todos, user agents/rules and
-other non-account stores are linked when present. Missing canonical stores are not created by
-enrollment. `Host.use_account` checks and prepares an extra account's links before committing the
-new-work selector. The App's direct selector act verifies and commits the target but does not call
-the shared-directory preparer. Neither route proves that every enrolled folder has current link parity.
-An existing conflicting
-history/config store is never hidden or overwritten. Native atomic replacement can replace a file
-symlink; the next check reports a conflict rather than discarding user data (disposable cleanup/
-updater stamps and the changelog cache are simply relinked). Directory links
-(notably projects/file-history/plugins) keep native atomic writes inside the canonical store.
+`~/.claude` is the canonical shared store. Each extra directory links **only the existing entries
+named in `accounts.SHARED_STORES`**: `projects` (including subagents, tool results and memory),
+`sessions` (per-PID records read by Room and history trim), `file-history`, `todos`, `session-env`,
+`history.jsonl`, `settings.json`, `plugins`, `skills`, `agents`, `commands`, `rules` and `CLAUDE.md`.
+Missing canonical stores are not created by enrollment. Every other entry in `~/.claude` is private
+to its own config directory and is never linked, including `rm-guard`, `debug`, `plans`,
+`shell-snapshots`, `.last-cleanup`, `.last-update-result.json`, `cache/` wholly, and any folder a
+future Claude Code release adds. `Host.use_account` checks and prepares an extra account's links
+before committing the new-work selector. The App's direct selector act verifies and commits the
+target but does not call the shared-directory preparer. Neither route proves that every enrolled
+folder has current link parity. An existing conflicting allowlisted store is never hidden or
+overwritten: if an allowlisted entry in the extra directory is not already the canonical link, the
+preparer refuses before mutating anything. Native atomic replacement can replace a file symlink;
+the next check reports a conflict rather than discarding user data. Directory links (notably
+`projects`/`file-history`/`plugins`/`sessions`) keep native atomic writes inside the canonical store.
 
-Backup artifacts (`*.bak`, `*.bak-*`, `*.backup.*`, editor `*~`) are not active stores: each
-folder keeps its own untouched copies, even when their contents differ. An account-switch restart's
-`_verify_account_target` calls `prepare_shared_directory(..., mirror_preferences=False)` before stopping
-the old host. This is not read-only: it can create missing links or relink the named disposable files.
-A conflicting active store refuses there; there is no separate read-only plan later applied after host
-shutdown. A warm restart without an account target does not run that account preparation.
+Existing non-allowlisted entries in an extra directory are judged solely by the recorded fact on
+disk: real files and folders (such as `rm-guard`, backup artifacts or credentials) and symlinks
+pointing outside `~/.claude` stay untouched, while stale symlinks into `~/.claude` left by earlier
+runs are unlinked without touching `~/.claude`. An account-switch restart's `_verify_account_target`
+calls `prepare_shared_directory(..., mirror_preferences=False)` before stopping the old host. This
+is not read-only: it can create missing allowlisted links or unlink stale non-allowlisted links into
+`~/.claude`. A conflicting allowlisted store refuses there; there is no separate read-only plan
+later applied after host shutdown. A warm restart without an account target does not run that
+account preparation.
 
-Separate: `.credentials.json` and its `.oauth_refresh.lock` (the CLI's token-refresh lock
-directory, often left behind empty), native `.claude.json`, account-state `backups/`,
-telemetry/statsig, remote-settings and policy-limits caches. `cache/model-catalog` remains account-local;
-`cache/changelog.md` is shared by link. Default deliberately keeps `CLAUDE_CONFIG_DIR` **unset**:
-setting it to `~/.claude` would move account state from `~/.claude.json` to
-`~/.claude/.claude.json`. Each extra folder's `.claude.json` retains its own OAuth identity and
-feature/model caches. Enrollment calls the preparer with preference mirroring enabled, copying the
-declared `PROJECT_KEYS` and `PREFERENCE_KEYS` from the default into that extra account's private file.
-Host selection and account-switch restart use `mirror_preferences=False`; each does not mirror
-`.claude.json` preferences, even during stopped-host maintenance. This is default-to-extra preference
-synchronization at enrollment, not a shared account-state file or an automatic all-folder synchronizer.
-Real cross-account parity remains operator acceptance: the existence of this helper proves neither the
-current links in Dan's folders nor identical native behavior. The host's explicit policy remains
-authoritative; account/organization managed policy can legitimately differ, and sharing history does
-not merge provider accounts.
+Separate (private by default): `.credentials.json` and its `.oauth_refresh.lock` (the CLI's
+token-refresh lock directory, often left behind empty), native `.claude.json`, account-state
+`backups/`, the entire `cache/` directory, telemetry/statsig, remote-settings and policy-limits
+caches, `OC-SENTINEL-DO-NOT-DELETE`, and per-config runtime folders (`rm-guard`, `debug`, `plans`,
+`shell-snapshots`). Default deliberately keeps `CLAUDE_CONFIG_DIR` **unset**: setting it to
+`~/.claude` would move account state from `~/.claude.json` to `~/.claude/.claude.json`. Each extra
+folder's `.claude.json` retains its own OAuth identity and feature/model caches. Enrollment calls
+the preparer with preference mirroring enabled, copying the declared `PROJECT_KEYS` and
+`PREFERENCE_KEYS` from the default into that extra account's private file. Host selection and
+account-switch restart use `mirror_preferences=False`; each does not mirror `.claude.json`
+preferences, even during stopped-host maintenance. This is default-to-extra preference
+synchronization at enrollment, not a shared account-state file or an automatic all-folder
+synchronizer. Real cross-account parity remains operator acceptance: the existence of this helper
+proves neither the current links in Dan's folders nor identical native behavior. The host's explicit
+policy remains authoritative; account/organization managed policy can legitimately differ, and
+sharing history does not merge provider accounts.
 
 #### Real enrolled-account acceptance (Manager + Dan, after merge/activation)
 

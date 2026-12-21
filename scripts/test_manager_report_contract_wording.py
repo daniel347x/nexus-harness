@@ -24,13 +24,9 @@ def test_manager_guide_names_typed_report_inputs_and_actual_existing_page():
         assert required in text
 
 
-@pytest.mark.parametrize("path", [
-    "agents/prompts/manager.md",
-    "agents/prompts/overlays/claude_manager_runtime.md",
-    "agents/prompts/overlays/agy_manager_runtime.md",
-])
-def test_manager_report_teaching_has_real_inputs_and_separate_commit_effects(path):
-    text = " ".join((ROOT / path).read_text(encoding="utf-8").split())
+def test_manager_report_teaching_has_real_inputs_and_separate_commit_effects():
+    """Single authoritative prompt home in manager.md (runtime overlays no longer duplicate it)."""
+    text = " ".join((ROOT / "agents/prompts/manager.md").read_text(encoding="utf-8").split())
     for required in (
         "--report-json REPORT_JSON --human-file HUMAN_FILE", "--no-human",
         "receipt_ap", "manager_session_num", "manager_session_id", "fork_kind",

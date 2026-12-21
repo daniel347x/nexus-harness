@@ -1019,7 +1019,7 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and exact-key role_policy; recognizes Manager conversation roles via seat_roles.manager_conversation_roles() for fork refusal, MANAGER_REQUEST_ENV, and carried pre-C7 --forward-subagent-text; supports sealed_writer=True (zero built-in tools, empty mcp.json, replace-mode system_prompt, disable_skills, skipping Workflowy endpoint/bearer resolution) and optional positive signed-64-bit output_tokens (materializing CLAUDE_CODE_MAX_OUTPUT_TOKENS into per-run settings.json env and child_env); applies is_route_variable across every surviving path, refuses annual credentials by name (annual_login_refused), and keeps stored snapshots byte-identical on resume/fork.,
+#   comment=Builds fixed native launches from bound settings and exact-key role_policy; recognizes Manager conversation roles via seat_roles.manager_conversation_roles() to reject Manager fork destinations and select MANAGER_REQUEST_ENV and carried pre-C7 --forward-subagent-text; supports sealed_writer=True (zero built-in tools, empty mcp.json, replace-mode system_prompt, disable_skills, skipping Workflowy endpoint/bearer resolution) and optional positive signed-64-bit output_tokens (materializing CLAUDE_CODE_MAX_OUTPUT_TOKENS into per-run settings.json env and child_env); applies is_route_variable across every surviving path, refuses annual credentials by name (annual_login_refused), and keeps stored snapshots byte-identical on resume/fork.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -1063,7 +1063,7 @@ def build_launch(
     bytes, ``mcp.json`` with only the Workflowy URL and context-tool script path migrated, the stored role policy. Identical
     bytes are what let the fork's first call read the base from the prompt cache. A fork never
     runs as a Manager, and a fork is never also a resume. A Manager base is forked only into a
-    worker (``Host.fork_base`` checks its self-fork): from a snapshot whose launch recorded them,
+    non-Manager role: from a snapshot whose launch recorded them,
     a fork and its later resumes carry the base's ``agents.json`` (``--agents``; it shapes the
     Agent tool) and its ``request_env`` byte-identically, so every request byte matches the base.
     A Manager's own launch sets :data:`MANAGER_REQUEST_ENV` and records it as ``request_env``.

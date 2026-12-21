@@ -26,7 +26,7 @@ flowchart TB
         CL["Claude host (host.py launch/fork/resume/close_session)"]
         OC["OpenCode service (:4096 oc_client.py · R22 --before)"]
         AG["Neon / Antigravity (host.py antigravity dispatch)"]
-        WAIT["oc_seat.await_first_input_delivery()<br/>arms Room.open_state_watch() before read (zero poll/timer)<br/>oc_seat._stop_session_engine() (single I-8 stop path)"]
+        WAIT["oc_seat.await_first_input_delivery()<br/>arms Room.open_state_watch() before read (zero poll/timer)<br/>oc_seat.stop_session() -> oc_seat._stop_session_engine() (one act-stop door)"]
     end
 
     subgraph PROBES["Lifecycle Probes & Fork Records"]
@@ -64,6 +64,6 @@ flowchart LR
 | Two-tx dispatch & M1 confirmation | `oc_seat.py::cmd_dispatch`, `await_first_input_delivery` | Writes `sessions.start`, then `M1` + dispatcher's `I-10` ring; confirms `M1` delivery via `Room.open_state_watch()` (zero `seat wait` or timer loops). |
 | Self-forks (`R9`, `R22`) | `oc_seat.py::cmd_fork_self`, `start_manager_fork`, `start_conductor_self_fork` | Reads `fork_context_limit` directly from `scripts/.oc_config.json` (`--override-context` explicit opt-in); OpenCode requires `--before <messageID>` (`before_message_required`). |
 | Rowed one-shot sealed writer (`K2e`) | `oc_seat.py` (`4d8e250dc`) + `host.py`/`launch.py` (`af075771f`) | Passthrough for rowed one-shot sealed Claude writer seats with `output_tokens` and private-store boundaries. |
-| Single engine stop path (`I-8`) | `oc_seat.py::_stop_session_engine` | Delegated by `oc_seat.cmd_close`, `oc_seal.finish`, `oc_engine` (Wave 30 WO 8), and `oc_standing.stop`; zero duplicate engine-stop implementations. |
+| One act-stop door (`[ap:40QKKD]` §4.1) | `oc_seat.py::{stop_session,_stop_session_engine}` | `cmd_close`, `oc_claude.cancel`, `oc_agy.close`, `oc_lifecycle`, `oc_standing.stop`, and owner cutoffs delegate to `oc_seat.stop_session`: commit `sessions.mark_stopped(cause='act')`, wait for passing Mail, then call `_stop_session_engine` (filing `lifecycle-unsettled:` on unsettled stops). |
 | Standing seats (`O1`/`O5`) | `oc_standing.py` | Strictly 6 verbs: `holder`, `hand-over`, `recover` (`job:oc-standing-recover`), `stop` (`standing_stand_downs` N-1), `wait-on` (`program_waits` N-2, `role:primary` writes), `check-in` (`job:oc-check-in`). |
 | Session discovery (`B1–B3, B9`) | `oc_seat.py::cmd_{list,socket,forks,resolve}` | Reads `Room.running_sessions`, stopped pages and exact prefix lookup; stopped sessions are resumable, with no private roster or host scan. |

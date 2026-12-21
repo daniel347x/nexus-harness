@@ -10,7 +10,8 @@
   defaults; never refusing `not known`), resumes a gone session through U2-P5, and sends via
   `Mail.send`.
 - `wait` records an I-10 ring via `Mail.send`.
-- `cancel` delegates to the one stop door, preserving its existing Manager-specific restriction.
+- `cancel` delegates to `oc_seat.stop_session`, the one stop door (refusing
+  `role == 'manager'`): mark stopped first, then the owed engine stop.
 """
 from __future__ import annotations
 
@@ -810,7 +811,7 @@ def build_parser() -> argparse.ArgumentParser:
     w = sub.add_parser("wait", help="record an I-10 ring on the session")
     w.add_argument("id")
 
-    c = sub.add_parser("cancel", help="close one non-Manager Claude session via I-8")
+    c = sub.add_parser("cancel", help="stop one non-Manager Claude session through the stop door")
     c.add_argument("id")
     _add_prose_flag(c, "--note", help_text="close reason note")
 

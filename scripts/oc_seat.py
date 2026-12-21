@@ -2157,11 +2157,11 @@ def _validate_native_stop_result(engine: str, sid: str, res: Any) -> None:
 
 
 def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host: Any = None) -> Any:
-    """Stop the recorded engine after its act-stop mark; preserve structured stop failures."""
+    """Stop the recorded engine after its act-stop mark; preserve structured stop failures without changing lifecycle facts."""
     if engine == "opencode":
         try:
             res = oc_client.oc_interrupt(sid)
-        except Exception as exc:  # noqa: BLE001 — the act stays durable; surface the engine failure
+        except Exception as exc:  # noqa: BLE001 — the act stays durable; surface stop failure without changing lifecycle facts
             raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP error): {exc}") from exc
         if not (isinstance(res, tuple) and len(res) == 2):
             raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP invalid): {res!r}")
@@ -3496,12 +3496,6 @@ def launch_manager_sub_session(
 
 # ------------------------------------------------------------------------------------ LOCKED R22 self-forks
 
-# @beacon[
-#   id=oc-seat@_run_opencode_self_fork,
-#   slice_labels=opc-claude-seats,opc-fork-lane,
-#   kind=ast,
-#   comment=LOCKED R22 / F1+F3 §3.13 four-step OpenCode self-fork: enforces --before <messageID> and R9 fill check, commits pre_effect_start, forks natively, inherits caller_row.get('effort') strictly (never an untransmitted --variant), forwards explicit row (or None when omitted) in start_args, and inserts the child via sessions.start.,
-# ]
 def _active_manager_forks(store: Store, tx: Any, caller_id: str) -> list[dict[str, Any]]:
     """Read the caller's running manager_fork rows through Room, inside the admission transaction."""
     ans = Room.over(store).running_sessions(parent=caller_id, role="manager_fork", tx=tx, live=False)
@@ -3514,6 +3508,12 @@ def _active_manager_forks(store: Store, tx: Any, caller_id: str) -> list[dict[st
     return list(ans.get("items") or [])
 
 
+# @beacon[
+#   id=oc-seat@_run_opencode_self_fork,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
+#   kind=ast,
+#   comment=LOCKED R22 / F1+F3 §3.13 four-step OpenCode self-fork: enforces --before <messageID> and R9 fill check, commits pre_effect_start, forks natively, inherits caller_row.get('effort') strictly (never an untransmitted --variant), forwards explicit row (or None when omitted) in start_args, and inserts the child via sessions.start.,
+# ]
 def _run_opencode_self_fork(
     *,
     store: Store,
@@ -5400,7 +5400,7 @@ def resume_session(
 #   id=oc-seat@cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=CLI entry for generation resume: delegates to resume_session (D-3 & B2 narrow host resume / antigravity(operation='resume'), no --socket, no direct send) and fills Contract C receipt directly.,
+#   comment=CLI entry for resume_session: Claude/Neon start the admitted next generation while stopped OpenCode sessions mark running without a generation; no --socket or input send, and Contract C receipt fields come directly from the result.,
 # ]
 def cmd_resume(
     a: argparse.Namespace,
@@ -5412,7 +5412,7 @@ def cmd_resume(
     env: Mapping[str, Any] | None = None,
     receipt: dict[str, Any] | None = None,
 ) -> int:
-    """Start next generation for session S with NO input."""
+    """Resume Claude/Neon or mark stopped OpenCode session S running with NO input."""
     res = resume_session(
         a.sid,
         model=getattr(a, "model", None),
@@ -6092,10 +6092,10 @@ def cmd_rows(a: argparse.Namespace) -> int:
 #   id=oc-seat@parser,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the Destination 2 oc_seat CLI parser for create/dispatch/quick (with --after-refusal, zero --login per R15/CQ-1), fork (--base/--self with --before and --override-context), resume (--follow-up, no --socket), state, info, cancel, close, list, socket, forks, resolve, rows, and report.,
+#   comment=Build the Destination 2 oc_seat CLI parser for create/dispatch/quick (with --after-refusal, zero --login per R15/CQ-1), fork (--base/--self with --before and --override-context), engine-specific resume (--follow-up, no --socket or input), stop-door close, state, info, cancel, list, socket, forks, resolve, rows, and report.,
 # ]
 def build_parser() -> argparse.ArgumentParser:
-    """Construct the Destination 2 seat CLI parser."""
+    """Construct the seat CLI parser with distinct stop-door close and engine-specific resume teaching."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -6192,7 +6192,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--json", action="store_true", help="emit trailing Contract C JSON receipt")
     d.set_defaults(fn=cmd_dispatch)
 
-    r = sub.add_parser("resume", help="start next generation for an open session (NO input sent)")
+    r = sub.add_parser("resume", help="resume Claude/Neon or mark stopped OpenCode running (NO input sent)")
     r.add_argument("sid", help="exact session id")
     r.add_argument("--model", help="provider/model (defaults to current generation model; refuses if null)")
     r.add_argument("--variant", choices=VARIANTS, help="thinking level")
