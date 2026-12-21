@@ -1375,6 +1375,14 @@ Under Destination 2 (Database Design [ap:CQBBJZ]), all managed state lives in on
   answer M-‹n› --file F` writes the answer to an ask; `oc.sh room session-meta set ‹S› --socket [ap:X]` declares a
   session's Workflowy socket once (`WHERE socket IS NULL`, by self or `role:primary`, delegated to
   `engine.state.sessions.declare_socket`); `oc.sh seat close ‹S›` and `oc.sh room close ‹S›` close sessions.
+- **Other session declarations:** `oc.sh room session-meta set SID --program-kind freestanding` fills a
+  missing kind only when the session has no program or program seat; the same declared kind is idempotent,
+  not a membership move. `oc.sh room session-meta set SID --transcript-path PATH` declares an existing
+  absolute regular, non-symlink Claude or Neon transcript whose filename or suffix matches the recorded
+  native identity. These two forms require `role:primary` and consult `Room.purge`; choose exactly one
+  metadata flag per call, including the existing `--socket` alternative. Transcript declaration delegates to
+  `sessions.record_transcript_path`, preserving its stored spelling and same-file rule. Neither form restores
+  files or starts work. Exact declaring contracts: [Program Core](architecture/opc-program-core.md).
 - **Keeper flood guard (`oc.sh room flood`, `[ap:0PMKJE]` rev 2):** `FloodGuard` (`scripts/engine/msg/flood.py`) owns
   `operations.flood_holds` (additive step 3, v3, floors `1/1`). At `>= 50` eligible un-released non-exempt
   non-away-held waiting rows on one recipient, Level 1 holds delivery to that target and sends one
