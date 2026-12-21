@@ -23,7 +23,7 @@ flowchart TB
 
     subgraph MAIL["Core Mail Engine · engine/msg/{vocab,store,worker}.py + oc_engine.py (M3)"]
         SEND["Mail.send (I-5 · Store.write('state'))<br/>public kinds: steer | ask | answer | ring | notice<br/>deliveries: steer | queue · existing wakes and F4/F6 gates<br/>emergency=True -> send_message -> emergency_key after attestation"]
-        AWAY["ManagerAway.set_hold · begin_catch_up · retry_catch_up · insert_report<br/>explicit attested acts -> state.messages sole INSERT<br/>kind away controls and descriptors; notice catch-up report"]
+        AWAY["ManagerAway.set_hold · begin_catch_up · retry_catch_up · insert_report<br/>explicit attested acts (explicit door for app: callers) -> state.messages sole INSERT<br/>kind away controls and descriptors; notice catch-up report"]
         TBL[("engine.sqlite3 · state.messages (state v13)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
         LOOP["scripts/oc_engine.py (M3 · oc-engine.service · Type=notify WatchdogSec=3600 [ap:GFLHZS] · Range 2B)<br/>run | pass | pass-one | settle-one | stop-pass | stopped | alert | status | capture | daily<br/>Step 2: session-closed: returns &amp; snapshot-prechecked program-blocked: notices via resolve_sender_notice_target + inspect_recipient<br/>checks read_halt_lock + F8 X21 while halted -> spawns per-claim unit"]
         DUTIES["M3 Scheduled Units & Windows Duties (engine/windows_duties.py + config/windows_watch.toml)<br/>oc-seat-cutoff (pause, X19 1 h [ap:MGS0KW]) · oc-infra-watch (run, [[units]] registry)<br/>oc-access-heal (run, Tailscale fail-closed empty_serve_status_output) ·<br/>oc-workflowy-tab (run) · oc-windows-watch (run) · oc-standing-recover & oc-check-in (O1)"]
@@ -102,7 +102,7 @@ A recorded Neon reply may be successful or erroneous: this settlement still chec
 
 ```mermaid
 flowchart TB
-    ACT["Explicit acts: role:primary holder, or attested unit act away_control<br/>ManagerAway.set_hold · begin_catch_up · retry_catch_up(op, expected_revision) · insert_report"] --> INS["state.messages._insert_message_impl (sole INSERT)<br/>reserved families away: · away-batch: · catch-up: · emergency:"]
+    ACT["Explicit acts: role:primary holder, or attested unit act away_control<br/>ManagerAway.set_hold · begin_catch_up · retry_catch_up(op, expected_revision) · insert_report<br/>explicit caller-set door forwarded for app: callers (None for non-App); F4 X14 validates &amp; writes messages.door"] --> INS["state.messages._insert_message_impl (sole INSERT)<br/>reserved families away: · away-batch: · catch-up: · emergency:"]
     SEND["Mail.send(…, emergency=True)<br/>send_message -> emergency_key after attestation, wake now"] --> INS
     INS --> CTRL[("kind='away' control away:&lt;n&gt;<br/>supersedes chain; current = not superseded<br/>retry_catch_up advances catching_up revision while report absent")]
     INS --> DESC[("kind='away' descriptor away-batch:&lt;op&gt;<br/>through + members[]; waiting, permanent")]
@@ -123,7 +123,7 @@ Every `kind='away'` body is durable control or membership state, not delivered c
 
 `state.messages.emergency_key(sender, caller_key)` is the one canonical builder, including for dedupe prechecks ([ap:AMHI6K]). Emergency declaration bypasses only the away hold, never recipient, native, halt or wake gates. An uncertain bypass message gets an engine-minted emergency notice; an active catch-up report can be resent through existing uncertainty resolution but cannot be dropped while catching up.
 
-`retry_catch_up` admits the existing primary or attested `away_control` actor, then checks mode, operation, descriptor, report absence and expected revision in one state transaction. It appends `away:<rev+1>` in `catching_up` without changing the release population. Once the report exists, Mail owns delivery and uncertainty resolution; `_record_passed` completes the latest retry revision.
+`retry_catch_up` admits the existing primary or attested `away_control` actor, then checks mode, operation, descriptor, report absence and expected revision in one state transaction. It appends `away:<rev+1>` in `catching_up` without changing the release population. Once the report exists, Mail owns delivery and uncertainty resolution; `_record_passed` completes the latest retry revision. All four public `ManagerAway` acts accept explicit keyword-only `door` for attested `app:` callers (`None` for non-App callers and engine-internal `complete`) and pass it to `state.messages.insert_message`, leaving F4 X14 (`x14_record_door_and_provenance`) as the sole door validator and writer (`[ap:E76DXE]`).
 
 No presence, browser-local state, new delivery loop or raw-backlog fallback is introduced. Report production, packet verification, emergency producer choices and App/CLI controls remain product work; controls stay unexposed until H4SQYT's activation order is satisfied.
 

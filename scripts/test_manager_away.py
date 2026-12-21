@@ -689,3 +689,129 @@ def test_retry_report_in_any_state_precedes_revision_cas(store, state):
         _owner(store).retry_catch_up(OP, 1, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
     assert caught.value.code == "report_already_exists"
     assert [dict(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == before
+
+
+def _write_away_ownership_config(tmp_path: Path, name: str = "away-door-ownership.toml") -> Path:
+    base = identity.DEFAULT_OWNERSHIP_CONFIG.read_text()
+    target = 'id = "app:oc-manager-app"\nkind = "app"\nunit = "oc-manager-app.service"\nacts = ['
+    assert target in base
+    updated = base.replace(
+        target,
+        'id = "app:oc-manager-app"\nkind = "app"\nunit = "oc-manager-app.service"\nacts = ["away_control", ',
+        1,
+    ) + """
+[[non_session_actors]]
+id = "job:test-away"
+kind = "job"
+unit = "test-away.service"
+acts = ["away_control"]
+"""
+    config = tmp_path / name
+    config.write_text(updated)
+    return config
+
+
+def test_app_away_acts_carry_actual_request_door_and_preserve_x14_and_non_app_doors(store, monkeypatch, tmp_path):
+    """App-attested ManagerAway acts carry the explicit request door into F4 X14; non-App callers stay door=None."""
+    config = _write_away_ownership_config(tmp_path)
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", config)
+    monkeypatch.setattr(identity, "attested_unit", lambda **kw: ("app", "oc-manager-app"))
+    owner = _owner(store, NOW)
+    room = Room.over(store)
+
+    def assert_invalid_door(fn):
+        before = [dict(row) for row in store.read("SELECT * FROM messages ORDER BY id")]
+        for bad_door in (None, "", "tailscale:dan", "cloudflare_access:"):
+            with pytest.raises(StateRefused) as caught:
+                fn(bad_door)
+            assert caught.value.code == "invalid_door"
+            assert [dict(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == before
+
+    # 1. Invalid/missing doors refuse via unchanged F4 X14 before any row is written; valid Dan door 1 succeeds.
+    assert_invalid_door(lambda d: owner.set_hold(OP, attested_actor=True, env={}, door=d))
+    held = owner.set_hold(OP, attested_actor=True, env={}, door="cloudflare_access:dan@example.com")
+    assert held["sender"] == "app:oc-manager-app"
+    assert held["door"] == "cloudflare_access:dan@example.com"
+    assert room.message(held["id"])["data"]["door"] == "cloudflare_access:dan@example.com"
+
+    # Empty release refuses invalid/missing door without writing, then carries actual door on not_holding.
+    assert_invalid_door(lambda d: owner.begin_catch_up(OP, attested_actor=True, env={}, door=d))
+    empty_rel = owner.begin_catch_up(OP, attested_actor=True, env={}, door="loopback")
+    assert empty_rel["mode"] == "not_holding" and empty_rel["door"] == "loopback"
+    assert room.message(empty_rel["id"])["data"]["door"] == "loopback"
+    assert store.read("SELECT id FROM messages WHERE key GLOB 'away-batch:*'") == []
+
+    # 2. Non-empty release carries actual door onto BOTH away-batch:<op> descriptor and catching_up control;
+    #    invalid door rolls back the entire transaction (zero descriptor, zero control).
+    held2 = owner.set_hold(OP2, attested_actor=True, env={}, door="cloudflare_access:dan@example.com")
+    assert held2["revision"] == 3 and held2["door"] == "cloudflare_access:dan@example.com"
+    _insert(store, "app-door-member")
+    assert_invalid_door(lambda d: owner.begin_catch_up(OP2, attested_actor=True, env={}, door=d))
+    assert store.read("SELECT id FROM messages WHERE key=?", (f"away-batch:{OP2}",)) == []
+    released = owner.begin_catch_up(OP2, attested_actor=True, env={}, door="paired:cred-1")
+    assert released["mode"] == "catching_up" and released["revision"] == 4
+    assert released["door"] == "paired:cred-1"
+    descriptor = _row(store, store.read("SELECT id FROM messages WHERE key=?", (f"away-batch:{OP2}",))[0]["id"])
+    assert descriptor["sender"] == "app:oc-manager-app" and descriptor["door"] == "paired:cred-1"
+    assert room.message(descriptor["id"])["data"]["door"] == "paired:cred-1"
+    assert room.message(released["id"])["data"]["door"] == "paired:cred-1"
+
+    # 3. retry_catch_up carries actual door onto the new catching_up revision without touching the descriptor.
+    assert_invalid_door(lambda d: owner.retry_catch_up(OP2, 4, attested_actor=True, env={}, door=d))
+    retried = owner.retry_catch_up(OP2, 4, attested_actor=True, env={}, door="loopback")
+    assert retried["revision"] == 5 and retried["door"] == "loopback"
+    assert room.message(retried["id"])["data"]["door"] == "loopback"
+    assert _row(store, descriptor["id"])["door"] == "paired:cred-1"
+
+    # 4. insert_report shares _admit and carries actual door for app callers while refusing invalid doors.
+    assert_invalid_door(lambda d: owner.insert_report(OP2, "[ap:REPDOOR]", "Report", attested_actor=True, env={}, door=d))
+    report, created = owner.insert_report(
+        OP2, "[ap:REPDOOR]", "Report body", attested_actor=True, env={}, door="loopback",
+    )
+    assert created and report["sender"] == "app:oc-manager-app"
+    assert report["door"] == "loopback" and report["author_kind"] == "app_notice"
+    assert room.message(report["id"])["data"]["door"] == "loopback"
+
+    # 5. Engine-internal complete writes sender='engine' with door=None.
+    _marked(store, report["id"])
+    with store.write("state") as tx:
+        assert worker._record_passed(
+            tx, row=report, passed_to="ses-primary",
+            cas=("state='passing' AND claim_pid=?", (WITNESS["pid"],)), now=NOW + 10,
+        ) is not None
+    done = room.manager_away()["data"]
+    assert done["mode"] == "not_holding" and done["control_sender"] == "engine"
+    assert _row(store, done["control_id"])["door"] is None
+
+    # 6. Non-App callers (role:primary session and job:* attested unit) keep door=None, even if a stray door is passed.
+    op_session = "33333333-3333-4333-8333-333333333333"
+    s_env = {"OPENCODE_SESSION_ID": "ses-primary"}
+    s_hold = owner.set_hold(op_session, caller="ses-primary", env=s_env, door="cloudflare_access:dan@example.com")
+    assert s_hold["sender"] == "ses-primary" and s_hold["door"] is None
+    _insert(store, "session-non-app-member")
+    s_rel = owner.begin_catch_up(op_session, caller="ses-primary", env=s_env, door="paired:cred-1")
+    assert s_rel["door"] is None
+    assert _row(store, store.read("SELECT id FROM messages WHERE key=?", (f"away-batch:{op_session}",))[0]["id"])["door"] is None
+    s_retry = owner.retry_catch_up(op_session, s_rel["revision"], caller="ses-primary", env=s_env, door="loopback")
+    assert s_retry["door"] is None
+    s_rep, _ = owner.insert_report(op_session, "[ap:REPSES]", "Session report", caller="ses-primary", env=s_env, door="loopback")
+    assert s_rep["door"] is None
+    _marked(store, s_rep["id"])
+    with store.write("state") as tx:
+        worker._record_passed(
+            tx, row=s_rep, passed_to="ses-primary",
+            cas=("state='passing' AND claim_pid=?", (WITNESS["pid"],)), now=NOW + 20,
+        )
+
+    op_job = "44444444-4444-4444-8444-444444444444"
+    monkeypatch.setattr(identity, "attested_unit", lambda **kw: ("job", "test-away"))
+    j_hold = owner.set_hold(op_job, attested_actor=True, env={}, door="cloudflare_access:dan@example.com")
+    assert j_hold["sender"] == "job:test-away" and j_hold["door"] is None
+    _insert(store, "job-non-app-member")
+    j_rel = owner.begin_catch_up(op_job, attested_actor=True, env={}, door="paired:cred-1")
+    assert j_rel["door"] is None
+    assert _row(store, store.read("SELECT id FROM messages WHERE key=?", (f"away-batch:{op_job}",))[0]["id"])["door"] is None
+    j_retry = owner.retry_catch_up(op_job, j_rel["revision"], attested_actor=True, env={}, door="loopback")
+    assert j_retry["door"] is None
+    j_rep, _ = owner.insert_report(op_job, "[ap:REPJOB]", "Job report", attested_actor=True, env={}, door="loopback")
+    assert j_rep["door"] is None
