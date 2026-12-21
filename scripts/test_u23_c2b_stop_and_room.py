@@ -89,18 +89,21 @@ def _seed_session(
     holds_seat: int = 0,
     generation: int | None = 1,
     binding_sha: str | None = None,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
 ) -> None:
+    if stop_act_generation is None and live_state == "stopped" and engine != "opencode":
+        stop_act_generation = generation
     with store.write("state") as tx:
         tx.execute(
             """
             INSERT INTO sessions (
                 id, engine, program, program_kind, role, seat, holds_seat,
                 generation, binding_sha256, covered_seq, close_on_done, started_at,
-                close_requested_at
-            ) VALUES (?, ?, NULL, 'freestanding', ?, ?, ?, ?, ?, 0, 0, 1000.0, ?)
+                live_state, last_activity_at, stop_act_generation
+            ) VALUES (?, ?, NULL, 'freestanding', ?, ?, ?, ?, ?, 0, 0, 1000.0, ?, 1000.0, ?)
             """,
-            (sid, engine, role, seat, holds_seat, generation, binding_sha, close_requested_at),
+            (sid, engine, role, seat, holds_seat, generation, binding_sha, live_state, stop_act_generation),
         )
 
 
@@ -150,9 +153,12 @@ def test_wo1_stop_session_engine_accepts_already_absent_and_orphans_ended(
         rc = oc_seat.cmd_close(argparse.Namespace(sid=sid), store=store, room=room, host=_Host(), env=env)
         captured = capsys.readouterr()
         assert rc == 0
-        assert f"closed {sid} ({engine})" in captured.out
+        assert f"stopped {sid} ({engine})" in captured.out
         assert captured.err == ""
-        assert room.session(sid, live=False)["data"]["parked_reason"] == "everyday"
+        data = room.session(sid, live=False)["data"]
+        assert data["live_state"] == "stopped"
+        assert data["ended_by_act"] is True
+        assert data["stop_act_generation"] == 3
         if engine == "claude":
             assert calls == [("close_session", {"session_id": sid, "generation": 3})]
         else:
@@ -183,13 +189,87 @@ def test_wo1_stop_session_engine_accepts_already_absent_and_orphans_ended(
             ),
             ("close_stuck", "pids=[42]", "close_stuck (1 pid(s) remaining)"),
         ),
+        (
+            _stop_reply(
+                status="scope_stop_failed",
+                code="scope_kill_refused",
+                pids=[77],
+                detail="scope_stop_failed (unit still populated)",
+            ),
+            ("scope_stop_failed", "scope_kill_refused", "pids=[77]", "scope_stop_failed (unit still populated)"),
+        ),
+    ],
+)
+def test_wo1_cmd_close_reports_unsettled_native_stop_files_desk_ask_and_exits_zero(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    engine: str,
+    reply: dict[str, Any],
+    expected_tokens: tuple[str, ...],
+) -> None:
+    store = _open_store(tmp_path / "wo1_unsettled.sqlite3")
+    room = Room.over(store)
+    secret = "wo1-unsettled-secret"
+    binding_sha = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+    try:
+        _seed_session(
+            store,
+            sid="cc-mgr",
+            engine="claude",
+            role="manager",
+            seat="role:primary",
+            holds_seat=1,
+            binding_sha=binding_sha,
+        )
+        sid = "cc-w-unsettled" if engine == "claude" else "agy-w-unsettled"
+        _seed_session(store, sid=sid, engine=engine, generation=2)
+
+        class _Host:
+            def call(self, method: str, **params: Any) -> Any:
+                return dict(reply)
+
+        env = {
+            "CC_CONTEXT_EXECUTION_ID": "cc-mgr",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": secret,
+        }
+        rc = oc_seat.cmd_close(argparse.Namespace(sid=sid), store=store, room=room, host=_Host(), env=env)
+        captured = capsys.readouterr()
+        expected_key = f"lifecycle-unsettled:{sid}:2:stop_{reply['status']}"
+        assert rc == 0
+        assert captured.err == ""
+        assert f"stopped {sid} ({engine})" in captured.out
+        assert "unsettled" in captured.out
+        assert expected_key in captured.out
+        for token in expected_tokens:
+            assert token in captured.out
+        data = room.session(sid, live=False)["data"]
+        assert data["live_state"] == "stopped"
+        assert data["ended_by_act"] is True
+        assert data["stop_act_generation"] == 2
+        asks = store.read('SELECT key, kind, sender, "to" FROM messages WHERE "to" = ?', ("role:desk",))
+        assert len(asks) == 1
+        assert dict(asks[0]) == {
+            "key": expected_key,
+            "kind": "ask",
+            "sender": "cc-mgr",
+            "to": "role:desk",
+        }
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+@pytest.mark.parametrize(
+    "reply,expected_tokens",
+    [
         ({"ok": True}, ("status=None", "code=None", "pids=None", "detail=None")),
         ({"status": "unexpected", "code": "weird", "pids": [9], "detail": "bad state"}, ("unexpected", "weird", "pids=[9]", "bad state")),
         (None, ("status=invalid", "code=invalid_reply", "pids=[]", "None")),
         (["not-a-mapping"], ("status=invalid", "code=invalid_reply", "pids=[]", "not-a-mapping")),
     ],
 )
-def test_wo1_cmd_close_fails_loudly_without_printing_closed_on_bad_native_stop(
+def test_wo1_cmd_close_fails_loudly_without_printing_stopped_on_malformed_native_stop(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     engine: str,
@@ -225,13 +305,16 @@ def test_wo1_cmd_close_fails_loudly_without_printing_closed_on_bad_native_stop(
         rc = oc_seat.cmd_close(argparse.Namespace(sid=sid), store=store, room=room, host=_Host(), env=env)
         captured = capsys.readouterr()
         assert rc == oc_backend.EXIT_ERROR
-        assert "closed" not in captured.out
+        assert "stopped" not in captured.out
         assert "engine_stop_failed" in captured.err
         for token in expected_tokens:
             assert token in captured.err
-        # The everyday park stays durably committed despite the failed engine stop; the flag is never written.
+        # The act-stop mark stays durably committed despite the malformed engine stop, and no Desk ask is filed.
         data = room.session(sid, live=False)["data"]
-        assert (data["parked_reason"], data["close_requested_at"]) == ("everyday", None)
+        assert data["live_state"] == "stopped"
+        assert data["ended_by_act"] is True
+        assert data["stop_act_generation"] == 2
+        assert store.read('SELECT id FROM messages WHERE "to" = ?', ("role:desk",)) == []
     finally:
         store.close()
 
@@ -259,8 +342,9 @@ def test_wo4_sessions_stop_wakes_via_open_state_watch_with_zero_sleep(
             tx.execute(
                 """
                 INSERT INTO sessions (
-                    id, engine, program, program_kind, role, covered_seq, close_on_done, holds_seat, started_at
-                ) VALUES ('ses_w1', 'opencode', NULL, 'freestanding', 'worker', 0, 0, 0, 100.0)
+                    id, engine, program, program_kind, role, covered_seq, close_on_done, holds_seat, started_at,
+                    live_state, last_activity_at
+                ) VALUES ('ses_w1', 'opencode', NULL, 'freestanding', 'worker', 0, 0, 0, 100.0, 'running', 100.0)
                 """
             )
             m1, _ = state_messages.insert_message(
@@ -347,8 +431,9 @@ def test_wo4_sessions_stop_in_memory_clear_vs_blocking_and_room_error(monkeypatc
             tx.execute(
                 """
                 INSERT INTO sessions (
-                    id, engine, program, program_kind, role, covered_seq, close_on_done, holds_seat, started_at
-                ) VALUES ('ses_mem', 'opencode', NULL, 'freestanding', 'worker', 0, 0, 0, 100.0)
+                    id, engine, program, program_kind, role, covered_seq, close_on_done, holds_seat, started_at,
+                    live_state, last_activity_at
+                ) VALUES ('ses_mem', 'opencode', NULL, 'freestanding', 'worker', 0, 0, 0, 100.0, 'running', 100.0)
                 """
             )
             m_passed, _ = state_messages.insert_message(
@@ -512,7 +597,7 @@ def test_wo8_room_open_counted_uses_strictly_seat_roles_and_matches_fillers(
         _seed_session(store, sid="cc-helper-1", engine="claude", role="helper")
         _seed_session(store, sid="cc-fork-1", engine="claude", role="manager_fork")
         _seed_session(store, sid="cc-mgr-1", engine="claude", role="manager")
-        _seed_session(store, sid="cc-closed-worker", engine="claude", role="worker", close_requested_at=1500.0)
+        _seed_session(store, sid="cc-closed-worker", engine="claude", role="worker", live_state="stopped")
 
         # Default config includes manager_fork via config/seat_roles.toml (and matches fillers._counted_claude_roles).
         assert "manager_fork" in login_fillers._counted_claude_roles()

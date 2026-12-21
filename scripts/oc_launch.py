@@ -253,7 +253,7 @@ def _close_if_owned(store: Store, owned: bool) -> None:
 #   id=oc-launch@_close_unseated_session,
 #   slice_labels=opc-seat-lifecycle,opc-claude-seats,
 #   kind=ast,
-#   comment=Close a refused Conductor through the composed X6 transaction when its sessions row committed (row_committed=True: always on Claude and Neon, whose host commits the row at the native start), read its generation, wait for passing messages, and delegate engine stop to oc_seat; skips DB close only when an uncommitted OpenCode birth/seeded/resume tx rolled back (row_committed=False) while still stopping the live engine and surfacing any close or stop failure.,
+#   comment=Stop a refused Conductor through oc_seat.stop_session when its sessions row committed (row_committed=True: always on Claude and Neon, whose host commits the row at the native start); skips DB stop only when an uncommitted OpenCode birth/seeded/resume tx rolled back (row_committed=False) while still stopping the live engine and surfacing any stop failure.,
 # ]
 def _close_unseated_session(
     store: Store,
@@ -440,9 +440,9 @@ def _build_protected_proof(
     row = sess_ans["data"]
     if row.get("purge_state") == "purged":
         raise oc_backend.SeatError(
-            f"❌ close_requested: started session {session_id} has close requested",
+            f"❌ session_deleted: started session {session_id} is deleted",
             oc_backend.EXIT_ERROR,
-            code="close_requested",
+            code="session_deleted",
         )
     if row.get("generation") != gen:
         raise oc_backend.SeatError(

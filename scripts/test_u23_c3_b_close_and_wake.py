@@ -105,7 +105,9 @@ def _seed_session(
     boot_id: str | None = None,
     binding_secret: str | None = None,
     covered_seq: int = 0,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
+    purged: bool = False,
     model: str | None = None,
     requested_model: str | None = None,
     run_dir: str | None = None,
@@ -129,14 +131,17 @@ def _seed_session(
         if binding_sha is None:
             binding_secret = f"secret-{sid}"
             binding_sha = hashlib.sha256(binding_secret.encode("utf-8")).hexdigest()
+    if stop_act_generation is None and live_state == "stopped" and engine != "opencode":
+        stop_act_generation = generation
     with store.write("state") as tx:
         tx.execute(
             """INSERT INTO sessions (
                 id, engine, program, program_kind, socket, parent, role,
                 model, requested_model, generation, pid, pid_start, boot_id, binding_sha256,
-                seat, seat_number, holds_seat, covered_seq, started_at, close_requested_at,
+                seat, seat_number, holds_seat, covered_seq, started_at,
+                live_state, last_activity_at, stop_act_generation,
                 run_dir, cwd, effort, close_on_done
-            ) VALUES (?, ?, ?, ?, '[ap:SCK001]', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100.0, ?, ?, ?, ?, 0)""",
+            ) VALUES (?, ?, ?, ?, '[ap:SCK001]', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100.0, ?, 100.0, ?, ?, ?, ?, 0)""",
             (
                 sid,
                 engine,
@@ -154,12 +159,20 @@ def _seed_session(
                 seat_number,
                 holds_seat,
                 covered_seq,
-                close_requested_at,
+                live_state,
+                stop_act_generation,
                 run_dir,
                 cwd,
                 effort,
             ),
         )
+    if purged:
+        with store.write("purge") as tx:
+            tx.execute(
+                """INSERT INTO purges (target, engine, state, members_json, ended_at, why)
+                   VALUES (?, ?, 'purged', '[]', '2026-12-20T00:00:00Z', 'test_purged')""",
+                (sid, engine),
+            )
     if engine == "claude":
         assert binding_secret is not None
         return {
@@ -485,8 +498,11 @@ def test_wo4_room_close_runs_full_i8_wait_for_no_passing_and_engine_stop(
 
     def _observed_wait(store_arg: Store, *, session: str, **kw: Any) -> None:
         order.append("wait_start")
-        # The everyday park must already be durably committed before wait_for_no_passing (no purge-pending row).
-        assert Room.over(store_arg).session(session, live=False)["data"]["parked_reason"] == "everyday"
+        # The act-stop mark must already be durably committed before wait_for_no_passing (no purge-pending row).
+        row_data = Room.over(store_arg).session(session, live=False)["data"]
+        assert row_data["live_state"] == "stopped"
+        assert row_data["ended_by_act"] is True
+        assert row_data["stop_act_generation"] == 4
         assert not store_arg.read("SELECT target, state FROM purges WHERE target = ?", (session,))
 
         def _settle() -> None:
@@ -511,8 +527,21 @@ def test_wo4_room_close_runs_full_i8_wait_for_no_passing_and_engine_stop(
     assert out["data"]["engine"] == "claude"
     assert out["data"]["generation"] == 4
     assert out["data"]["changed"] is True
+    assert out["data"]["status"] == "stopped"
+    assert out["data"]["stop_result"]["status"] == "already_absent"
+    presented = oc_room.present(out, "close")
+    assert "session:cc-target · stopped · as of " in presented
+    assert "close requested" not in presented
     assert order == ["wait_start", "settled", "wait_done", "host:close_session"]
     assert stop_calls == [("close_session", {"session_id": "cc-target", "generation": 4})]
+
+    # Text-mode idempotent repeat shows stopped/already_stopped cleanly without retired wording.
+    rc2 = oc_room.main(["close", "cc-target", "--db", str(db_path)], env=mgr_env)
+    out2_txt = capsys.readouterr().out
+    assert rc2 == 0
+    assert "session:cc-target · " in out2_txt
+    assert "already closed" not in out2_txt
+    assert "close requested" not in out2_txt
 
 
 @pytest.mark.parametrize("engine", ["claude", "antigravity"])
@@ -527,9 +556,13 @@ def test_wo4_room_close_runs_full_i8_wait_for_no_passing_and_engine_stop(
             {"status": "not_known", "code": "process_not_known", "pids": [], "detail": "witness invalid"},
             ("not_known", "process_not_known", "witness invalid"),
         ),
+        (
+            {"status": "scope_stop_failed", "code": "scope_kill_refused", "pids": [909], "detail": "unit populated"},
+            ("scope_stop_failed", "scope_kill_refused", "909", "unit populated"),
+        ),
     ],
 )
-def test_wo4_room_close_surfaces_close_stuck_and_not_known_loudly(
+def test_wo4_room_close_reports_unsettled_stop_files_desk_ask_and_exits_zero(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -537,8 +570,8 @@ def test_wo4_room_close_surfaces_close_stuck_and_not_known_loudly(
     reply: dict[str, Any],
     expected_tokens: tuple[str, ...],
 ) -> None:
-    """oc.sh room close surfaces structured close_stuck/not_known engine stop failures while keeping close_requested_at durable."""
-    db_path = tmp_path / f"wo4_fail_{engine}.sqlite3"
+    """oc.sh room close reports unsettled close_stuck/scope_stop_failed/not_known receipts, files one Desk ask, and exits 0 (§4.1)."""
+    db_path = tmp_path / f"wo4_unsettled_{engine}.sqlite3"
     prog = "[ap:CLSF01]"
     sid = "cc-stuck" if engine == "claude" else "agy-stuck"
     with _open_full_store(db_path) as store:
@@ -549,20 +582,70 @@ def test_wo4_room_close_surfaces_close_stuck_and_not_known_loudly(
         )
         _seed_session(store, sid, engine=engine, role="worker", program=prog, generation=2)
 
-    class _BadHost:
+    class _UnsettledHost:
         def call(self, method: str, **params: Any) -> dict[str, Any]:
             return dict(reply)
 
-    monkeypatch.setattr(oc_backend, "connect", lambda **kw: _BadHost())
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: _UnsettledHost())
     rc = oc_room.main(["close", sid, "--db", str(db_path), "--json"], env=mgr_env)
+    out = json.loads(capsys.readouterr().out)
+    expected_key = f"lifecycle-unsettled:{sid}:2:stop_{reply['status']}"
+    assert rc == 0
+    assert out["ok"] is True
+    assert out["data"]["status"] == "stopped"
+    assert out["data"]["stop_result"]["status"] == reply["status"]
+    assert out["data"]["desk_item"] == expected_key
+    presented = oc_room.present(out, "close")
+    assert f"session:{sid} · stopped · unsettled {reply['status']}" in presented
+    assert f"desk {expected_key}" in presented
+    for token in expected_tokens:
+        assert token in presented
+    with Store.open(db_path, create=False) as store:
+        data = Room.over(store).session(sid, live=False)["data"]
+        assert data["live_state"] == "stopped"
+        assert data["ended_by_act"] is True
+        assert data["stop_act_generation"] == 2
+        asks = store.read('SELECT key, kind, sender, "to" FROM messages WHERE "to" = ?', ("role:desk",))
+        assert len(asks) == 1
+        assert dict(asks[0]) == {
+            "key": expected_key,
+            "kind": "ask",
+            "sender": "ses_mgr_f",
+            "to": "role:desk",
+        }
+
+
+def test_wo4_room_close_surfaces_malformed_stop_reply_loudly(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """oc.sh room close still exits non-zero with engine_stop_failed on malformed native replies and files no Desk ask."""
+    db_path = tmp_path / "wo4_malformed.sqlite3"
+    prog = "[ap:CLSF02]"
+    with _open_full_store(db_path) as store:
+        _seed_program(store, prog)
+        mgr_env = _seed_session(
+            store, "ses_mgr_m", engine="opencode", role="manager",
+            program=None, program_kind="freestanding", seat="role:primary", holds_seat=1, seat_number=1,
+        )
+        _seed_session(store, "cc-malformed", engine="claude", role="worker", program=prog, generation=2)
+
+    class _BadHost:
+        def call(self, method: str, **params: Any) -> dict[str, Any]:
+            return {"status": "unexpected", "code": "weird", "pids": [9], "detail": "bad reply"}
+
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: _BadHost())
+    rc = oc_room.main(["close", "cc-malformed", "--db", str(db_path), "--json"], env=mgr_env)
     out = json.loads(capsys.readouterr().out)
     assert rc != 0
     assert out["ok"] is False
     assert out["error"]["code"] == "engine_stop_failed"
-    for token in expected_tokens:
-        assert token in out["error"]["message"]
+    assert "unexpected" in out["error"]["message"]
     with Store.open(db_path, create=False) as store:
-        assert Room.over(store).session(sid, live=False)["data"]["parked_reason"] == "everyday"
+        data = Room.over(store).session("cc-malformed", live=False)["data"]
+        assert data["live_state"] == "stopped" and data["ended_by_act"] is True
+        assert store.read('SELECT id FROM messages WHERE "to" = ?', ("role:desk",)) == []
 
 
 def test_wo4_room_pause_and_unpause_delegate_through_oc_pause(
@@ -718,8 +801,10 @@ def test_wo5_case_b_not_known_process_holds_covered_ring_false(
 
 
 @pytest.mark.parametrize("via_seat", [False, True])
-def test_wo5_case_c_closed_worker_makes_waiting_covered_ring_due(tmp_path: Path, via_seat: bool) -> None:
-    """Case (c): worker with close_requested_at IS NOT NULL makes covered:M1 due even while M1 is still waiting."""
+def test_wo5_case_c_act_stopped_holds_and_purged_worker_makes_waiting_covered_ring_due(
+    tmp_path: Path, via_seat: bool
+) -> None:
+    """Case (c): act-stopped worker holds covered:M1 false (§5.3), while purged worker makes it due even while M1 is waiting."""
     db_path = tmp_path / f"wo5_c_{via_seat}.sqlite3"
     prog = "[ap:WO5C01]"
     live = _live_witness()
@@ -735,7 +820,7 @@ def test_wo5_case_c_closed_worker_makes_waiting_covered_ring_due(tmp_path: Path,
             holds_seat=1 if via_seat else 0,
             seat_number=1 if via_seat else None,
             pid=live["pid"], pid_start=str(live["pid_start"]), boot_id=live["boot_id"],
-            close_requested_at=150.0,
+            live_state="stopped",
         )
         with store.write("state") as tx:
             m1, _ = state_messages.insert_message(
@@ -746,7 +831,7 @@ def test_wo5_case_c_closed_worker_makes_waiting_covered_ring_due(tmp_path: Path,
             # M1 is still state='waiting' (passed_to IS NULL)!
             if via_seat:
                 # insert_message refuses seat-addressed covered:M rings (§5.5); seed waiting ring directly
-                # to prove _wake_is_due's held-seat lookup (UNIQUE sessions(seat) WHERE holds_seat = 1).
+                # to prove evaluate_wake's held-seat lookup (UNIQUE sessions(seat) WHERE holds_seat = 1).
                 ring_id = tx.execute(
                     """INSERT INTO messages (key, kind, sender, "to", body, wake, delivery, state, claims, created_at)
                        VALUES (?, 'ring', 'cc-cond', 'cc-cond', 'wake', ?, 'steer', 'waiting', 0, 150.0)""",
@@ -758,6 +843,20 @@ def test_wo5_case_c_closed_worker_makes_waiting_covered_ring_due(tmp_path: Path,
                     to="cc-cond", body="wake", wake=f"covered:{m1['id']}", delivery="steer",
                 )
                 ring_id = ring["id"]
+            # Act-stopped target still owes M1 and wakes to take it -> covered:M1 holds false.
+            assert state_messages.due_waiting_messages(tx, ["cc-cond"], now=200.0, limit=1) == []
+
+        rec_stopped = Room.over(store).recovery_work("cc-cond")
+        assert rec_stopped["ok"] is True
+        assert rec_stopped["data"] == {"session": "cc-cond", "status": "none", "message_id": None}
+
+        # Once the worker is purged, covered:M1 fires deleted immediately even while M1 is waiting.
+        with store.write("purge") as ptx:
+            ptx.execute(
+                """INSERT INTO purges (target, engine, state, members_json, ended_at, why)
+                   VALUES ('wk-closed', 'claude', 'purged', '[]', '2026-12-20T00:00:00Z', 'test_purged')"""
+            )
+        with store.write("state") as tx:
             assert [row["id"] for row in state_messages.due_waiting_messages(tx, ["cc-cond"], now=200.0, limit=1)] == [ring_id]
 
         rec = Room.over(store).recovery_work("cc-cond")
@@ -830,16 +929,17 @@ def test_wo5_case_d_carried_m1_holds_false_until_carry_covered_returned_closed_o
 
 
 # ==============================================================================
-# WO-6 · oc_handoff._close_successor_on_failure with real repo X6 fillers
+# WO-6 · oc_handoff._close_successor_on_failure with real repo X22 fillers
 # ==============================================================================
 
 
-def test_wo6_close_successor_on_failure_real_store_repo_x6_fillers(tmp_path: Path) -> None:
-    """WO-6 direct + end-to-end contended handoff against real repo config/field_ownership.toml X6 fillers."""
-    # Verify real repo config/field_ownership.toml is active with F2 (purge) + F5 (supervision) on X6.
+def test_wo6_close_successor_on_failure_real_store_repo_x22_fillers(tmp_path: Path) -> None:
+    """WO-6 direct + end-to-end contended handoff against real repo config/field_ownership.toml X22 fillers."""
+    # Verify real repo config/field_ownership.toml is active with F5 on X22 and no X6 fillers (§5.5).
     exts = identity.load_extension_fillers()
-    x6_pieces = {piece for piece, _hook in exts.hooks_for("X6")}
-    assert {"F2", "F5"} <= x6_pieces
+    x22_pieces = {piece for piece, _hook in exts.hooks_for("X22")}
+    assert "F5" in x22_pieces
+    assert list(exts.hooks_for("X6")) == []
 
     db_path = tmp_path / "wo6_handoff" / "engine.sqlite3"
     prog = "[ap:HND601]"
@@ -887,9 +987,11 @@ def test_wo6_close_successor_on_failure_real_store_repo_x6_fillers(tmp_path: Pat
         )
         assert res == {"closed_row": True, "close_error": None}
         succ_row = Room.over(store).session("cc-succ-direct", live=False)["data"]
-        assert succ_row["close_requested_at"] is not None
+        assert succ_row["live_state"] == "stopped"
+        assert succ_row["ended_by_act"] is True
+        assert succ_row["stop_act_generation"] == 3
         purge_rows = store.read("SELECT target, state FROM purges WHERE target = ?", ("cc-succ-direct",))
-        assert len(purge_rows) == 1 and purge_rows[0]["state"] == "pending"
+        assert purge_rows == []
         assert direct_stops == [("close_session", {"session_id": "cc-succ-direct", "generation": 3})]
 
         # Part B: end-to-end contended execute_handoff (seat holder flips before Step 4 -> holder_changed -> _close_successor_on_failure).
@@ -937,9 +1039,11 @@ def test_wo6_close_successor_on_failure_real_store_repo_x6_fillers(tmp_path: Pat
             )
         # Step 4 failed with true domain refusal holder_changed (never missing_store_module!).
         assert handoff_exc.value.code == "holder_changed"
-        # _close_successor_on_failure closed cc-succ-contended with X6 purges row AND passed integer generation=2!
+        # _close_successor_on_failure stopped cc-succ-contended with X22 (zero purge row) AND passed integer generation=2!
         cont_row = Room.over(store).session("cc-succ-contended", live=False)["data"]
-        assert cont_row["close_requested_at"] is not None
+        assert cont_row["live_state"] == "stopped"
+        assert cont_row["ended_by_act"] is True
+        assert cont_row["stop_act_generation"] == 2
         cont_purges = store.read("SELECT target, state FROM purges WHERE target = ?", ("cc-succ-contended",))
-        assert len(cont_purges) == 1 and cont_purges[0]["state"] == "pending"
+        assert cont_purges == []
         assert contend_stops == [("close_session", {"session_id": "cc-succ-contended", "generation": 2})]

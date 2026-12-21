@@ -4,8 +4,8 @@
 Replaces the legacy private-queue inbox agent whole onto Destination 2's single-store
 producers with zero module-level live filesystem paths and zero compatibility shims:
 - ``status``: ``Room.seat('role:inbox')`` + ``Room.session(holder)`` I-9 ``process`` +
-  optional display-only ``Room.deadline(holder)`` (exit 0 alive, 3 not known, 4 gone or
-  close_requested, 5 no holder).
+  optional display-only ``Room.deadline(holder)`` (exit 0 alive or act-stopped, 3 not known,
+  4 purged or crashed, 5 no holder).
 - ``beat``: I-3 caller attestation (`check_caller` + `holds(..., 'role:inbox')`),
   rejecting ``--session``.
 - ``show <M-n|n>``: ``Room.message(n)``.
@@ -174,7 +174,7 @@ def _read_text_file(path_arg: str, *, label: str) -> str:
 #   id=oc-inbox-agent@status,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Read role:inbox seat holder, I-9 session process state, and display-only deadline strictly via Room: exit 0 alive, 3 not known (including OpenCode), 4 gone or close_requested, 5 no holder.,
+#   comment=Read role:inbox seat holder, I-9 session process state, and display-only deadline strictly via Room: exit 0 alive or act-stopped, 3 not known (including OpenCode), 4 purged or crashed, 5 no holder.,
 # ]
 def status(store: Store, *, live: bool = True) -> tuple[int, dict[str, Any]]:
     """Read ``role:inbox`` status strictly from ``Room.seat``, ``Room.session``, and ``Room.deadline``."""

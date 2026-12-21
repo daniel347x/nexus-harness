@@ -286,7 +286,7 @@ def read_program(room: Any, handle: str) -> dict[str, Any]:
 #   id=oc-engage@conductor_card,
 #   slice_labels=opc-engage,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Project the Conductor from Room.recipient_disposition and evaluate_context_guard: check closed, absent, sealed, gone or unknown holders before live reads; context past comes from the evaluator's refuse state and closes context-full ask/offer choices, not from another threshold comparison.,
+#   comment=Project the Conductor from Room.recipient_disposition and evaluate_context_guard: check deleted, stopped, absent, sealed, gone or unknown holders before live reads; context past comes from the evaluator's refuse state and closes context-full ask/offer choices, not from another threshold comparison.,
 # ]
 def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
     prog = look.get("program") or {}
@@ -476,6 +476,8 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     target = P if live else (c.get("session") or P)
     not_live = {
         "closed": f"{who} is closed: {c.get('why')}",
+        "deleted": f"{who} is deleted: {c.get('why')}",
+        "stopped (wakes on mail)": f"{who} is stopped: {c.get('why')}",
         "gone": f"{who} is gone: {c.get('why')}",
         "none": f"no Conductor ({c.get('why')})",
         "not known": f"not known whether {who} is live ({c.get('why')})",

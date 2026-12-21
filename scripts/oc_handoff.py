@@ -219,9 +219,9 @@ def execute_handoff(
             )
         if seat_data.get("purge_state") == "purged":
             raise oc_backend.SeatError(
-                f"❌ close_requested: caller {caller_id!r} already has close requested",
+                f"❌ session_deleted: caller {caller_id!r} is deleted",
                 oc_backend.EXIT_ERROR,
-                code="close_requested",
+                code="session_deleted",
             )
         outgoing_row = oc_seat._require_room_session(target_room, caller_id, live=False)
         outgoing_engine = outgoing_row["engine"]
@@ -362,9 +362,9 @@ def execute_handoff(
                     succ_row = oc_seat._require_room_session(target_room, succ_id, live=False)
                     if succ_row.get("purge_state") == "purged":
                         raise oc_backend.SeatError(
-                            f"❌ close_requested: successor {succ_id} has close requested",
+                            f"❌ session_deleted: successor {succ_id} is deleted",
                             oc_backend.EXIT_ERROR,
-                            code="close_requested",
+                            code="session_deleted",
                         )
                     req_m = succ_row.get("requested_model")
                     admit = state_sessions.x11_admit_request(
