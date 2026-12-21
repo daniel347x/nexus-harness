@@ -384,6 +384,12 @@ async def strip_board_row(wf: Any, board: str, core: str) -> str:
 # ----------------------------------------------------------------------------- I-8 engine stop helper
 
 
+# @beacon[
+#   id=oc-seal@stop_session_engine,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Post-commit cohort actuator waits only for passing Mail writes, reads the recorded engine through Room, then calls oc_seat._stop_session_engine for the supplied generation. It does not wait for native turn completion or retain stop provenance.,
+# ]
 def stop_session_engine(
     store: Any,
     session_id: str,
@@ -409,6 +415,12 @@ def stop_session_engine(
     oc_seat._stop_session_engine(ans["data"]["engine"], session_id, generation)
 
 
+# @beacon[
+#   id=oc-seal@stop_cohort,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Synchronously consume every committed closed pair exactly once, stopping other sessions before the caller itself. Running the caller last does not defer its signal until the native turn ends; no durable actuation receipt is retained here.,
+# ]
 def stop_cohort(
     store: Any,
     pairs: Sequence[tuple[str, int | None]],

@@ -140,6 +140,54 @@ Report coverage, startup adoption and X5's fresh-issue arm read the existing
 subject. Running and crashed subjects keep recurrence; X22's one-shot owed-work
 alarm and the ordinary resume/claim re-arm remain unchanged.
 
+### 3.1. Current closing-card actuation and the missing receipt
+
+This is the source Before at `064d644a4`, not a proposed stop policy. The
+independent administrative-close fact in locked Part C revision 2
+([ap:9GJKVO]) is not present at that pin.
+
+```mermaid
+sequenceDiagram
+    participant Native as Current native turn
+    participant Card as oc_card.run_stop
+    participant Core as sessions.stop / _mark_stopped_attested
+    participant Cohort as oc_seal.stop_cohort
+    participant Actuator as oc_seat._stop_session_engine
+    participant Engine as Claude or Neon host / OpenCode API
+    Native->>Card: card --close, or done with close_on_done
+    Card->>Core: covering CAS, optional quick seal, act-stop mark and X22
+    Note over Core: Actor is admitted but not retained as stop provenance
+    Core-->>Card: committed closes, or seal.closed
+    Card->>Cohort: stop the returned cohort, caller last
+    Note over Cohort: wait_for_no_passing waits for delivery writes, not native completion
+    Cohort->>Actuator: recorded engine, exact session and generation
+    Actuator->>Engine: close_session / antigravity close / oc_interrupt
+    Note over Engine: Host stop_generation verifies pidfds before SIGTERM; OpenCode aborts the session
+    Engine-->>Actuator: structured native result, or HTTP status and body
+    Note over Native,Engine: A self-close can terminate its still-running tool call before final prose
+    Note over Core,Engine: No durable correlation joins the admitted stop to verified signal outcomes
+```
+
+`oc_card.run_stop` sends a quick seal through `oc_seal.finish`; that consumer
+uses the same `stop_cohort` path. A regular explicit close instead enters
+`oc_seat.stop_session`, commits `sessions.mark_stopped`, waits for passing
+Mail writes and calls the same engine actuator. Its idempotent state branch
+still attempts the native stop. Neither path keeps an actor-to-signal receipt.
+
+The host's Claude `NativeSession._frame_facts` already recognizes main-chain
+`result` frames, and Neon's `Native._frame_facts` recognizes exact ACP prompt
+reply IDs. Both use generation-fenced `sessions.record_output`; native
+completion remains distinct from coverage. No current consumer uses those
+facts to defer a self-close. `stop_act_generation` is a current cause marker,
+not retained history: `next_generation` clears it.
+
+The host also calls `close_task.stop_generation` directly for startup cleanup,
+replacement and Neon path conflicts. Those origins must not be attributed to
+an agent close merely because the target is the same. The actuator's returned
+`pids` and final status do not retain the time and outcome of each individual
+signal. The forensic evidence and unknown historical authorship are recorded
+in [ap:9TQEDA]; no wrong-target kill is established by that record.
+
 ## 4. Deletion stays orthogonal
 
 History alone selects automatic purge candidates by stopped activity age
