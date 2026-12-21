@@ -15,6 +15,7 @@ import pytest
 import oc_engine
 from engine import identity
 from engine.msg.worker import pass_one, settle_one
+from engine.purge import schema as purge_schema
 from engine.state import CoreExtensions
 from engine.state import messages as state_messages
 from engine.state import schema as state_schema
@@ -26,6 +27,7 @@ def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     supervision_schema.ensure(store)
+    purge_schema.ensure(store)  # [ap:40QKKD] rev 5 §2.2: inspect_recipient/Room.purge reads purges
     return store
 
 
@@ -49,6 +51,7 @@ def _seed_session(
         pid_start = None
         boot_id = None
     b_sha = hashlib.sha256(binding.encode("utf-8")).hexdigest() if binding else None
+    # [ap:40QKKD] rev 5 §2.1: seed live_state='running' on active sessions.
     tx.execute(
         """INSERT INTO sessions (
             id, engine, program, socket, parent, role,
@@ -57,7 +60,7 @@ def _seed_session(
             seat, seat_number, holds_seat, seat_input,
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
-            started_at, started_by_job, close_requested_at, close_requested_by,
+            started_at, started_by_job, live_state,
             engine_session_id, program_kind, transcript_path, run_dir, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
@@ -67,7 +70,7 @@ def _seed_session(
             ?, NULL, ?, NULL,
             0, NULL, NULL,
             NULL, NULL, NULL,
-            1000.0, NULL, NULL, NULL,
+            1000.0, NULL, 'running',
             NULL, 'freestanding', NULL, NULL, NULL,
             NULL, 0, NULL, NULL, NULL
         )""",
@@ -167,6 +170,7 @@ class _RecordingNotices:
 # ---------------------------------------------------------------------------------------------- install & unit templates
 
 def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
+    # [ap:40QKKD] rev 5 §3.1/§8.2: oc-lifecycle.{service,timer} replaces retired oc-seat-cutoff.{service,timer}.
     assert oc_engine.UNITS == (
         "oc-engine.service",
         "oc-engine-alert.service",
@@ -174,8 +178,8 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
         "oc-infra-watch.timer",
         "oc-engine-daily.service",
         "oc-engine-daily.timer",
-        "oc-seat-cutoff.service",
-        "oc-seat-cutoff.timer",
+        "oc-lifecycle.service",
+        "oc-lifecycle.timer",
         "oc-access-heal.service",
         "oc-access-heal.timer",
         "oc-workflowy-tab.service",
@@ -202,7 +206,7 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
     for timer_name in (
         "oc-infra-watch.timer",
         "oc-engine-daily.timer",
-        "oc-seat-cutoff.timer",
+        "oc-lifecycle.timer",
         "oc-access-heal.timer",
         "oc-workflowy-tab.timer",
         "oc-windows-watch.timer",
@@ -278,10 +282,10 @@ def test_unit_text_type_notify_watchdogsec_3600_restart_always_onfailure_and_exp
 
 
 def test_timer_job_units_carry_per_run_deadline_with_measured_basis_and_own_hook() -> None:
+    # [ap:40QKKD] rev 5 §3.1/§8.2: oc-seat-cutoff.service retired; replacement oc-lifecycle.service carries Type=oneshot + ExecStopPost hook.
     for unit_name in (
         "oc-engine-daily.service",
         "oc-infra-watch.service",
-        "oc-seat-cutoff.service",
         "oc-access-heal.service",
         "oc-workflowy-tab.service",
         "oc-windows-watch.service",
@@ -293,6 +297,10 @@ def test_timer_job_units_carry_per_run_deadline_with_measured_basis_and_own_hook
         assert "ExecStopPost=/bin/bash" in text
         assert "engine stopped" in text
         assert "[ap:ERSQ0A]" in text
+    lifecycle_text = oc_engine.unit_text("oc-lifecycle.service", user="daniel347x", home="/home/daniel347x", uid=1000)
+    assert "Type=oneshot" in lifecycle_text
+    assert "ExecStopPost=/bin/bash" in lifecycle_text
+    assert "engine stopped" in lifecycle_text
 
 
 def test_infra_watch_unit_carries_its_one_hour_floor_beside_its_basis() -> None:
@@ -306,12 +314,13 @@ def test_infra_watch_unit_carries_its_one_hour_floor_beside_its_basis() -> None:
 
 
 def test_alert_and_watch_units_carry_xdg_runtime_dir_written_at_install() -> None:
+    # [ap:40QKKD] rev 5 §3.1/§8.2: oc-lifecycle.service replaces retired oc-seat-cutoff.service.
     for name in (
         "oc-engine.service",
         "oc-engine-alert.service",
         "oc-infra-watch.service",
         "oc-engine-daily.service",
-        "oc-seat-cutoff.service",
+        "oc-lifecycle.service",
         "oc-access-heal.service",
         "oc-workflowy-tab.service",
         "oc-windows-watch.service",
@@ -732,7 +741,9 @@ def test_infra_watch_reads_declared_list_only_each_on_its_owners_manager(tmp_pat
         assert ("usage-db-sample.timer", False) in seen
         assert ("usage-db-backup.service", False) in seen
         assert ("oc-engine.service", False) in seen
-        assert ("oc-seat-cutoff.timer", False) in seen
+        # [ap:40QKKD] rev 5 §3.1/§8.2: oc-lifecycle.{timer,service} replaces retired oc-seat-cutoff.
+        assert ("oc-lifecycle.timer", False) in seen
+        assert ("oc-lifecycle.service", False) in seen
         assert ("oc-access-heal.service", False) in seen
         assert ("oc-workflowy-tab.service", False) in seen
         assert ("oc-windows-watch.service", False) in seen

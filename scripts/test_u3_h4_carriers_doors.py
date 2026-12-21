@@ -139,7 +139,9 @@ def _seed_session(
     pid: int | None = 4242,
     pid_start: int | None = 9001,
     boot_id: str | None = "boot-h4-test",
-    close_requested_at: float | None = None,
+    # [ap:40QKKD] rev 5 §2.1: live_state and stop_act_generation replace retired close_requested_at.
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
     model: str | None = "anthropic/claude-opus-5-5",
     requested_model: str | None = "anthropic/claude-opus-5-5",
     effort: str | None = "high",
@@ -157,7 +159,7 @@ def _seed_session(
             spool, read_offset, seat, seat_number, holds_seat, seat_input,
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
-            started_at, started_by_job, close_requested_at, close_requested_by,
+            started_at, started_by_job, live_state, stop_act_generation,
             engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
@@ -167,7 +169,7 @@ def _seed_session(
             NULL, NULL, ?, ?, ?, NULL,
             0, NULL, NULL,
             1000, 200000, 100.0,
-            100.0, NULL, ?, NULL,
+            100.0, NULL, ?, ?,
             ?, 'freestanding', NULL, ?, ?, ?, NULL,
             NULL, 0, NULL, '[]', ?
         )""",
@@ -185,7 +187,8 @@ def _seed_session(
             seat,
             seat_number,
             holds_seat,
-            close_requested_at,
+            live_state,
+            stop_act_generation,
             engine_session_id,
             run_dir,
             cwd,
@@ -758,7 +761,9 @@ def test_c3_opencode_restart_full_lifecycle_and_unit_install(
                 pid=5001,
                 pid_start=9001,
                 boot_id="boot-c3-current",
-                close_requested_at=150.0,
+                # [ap:40QKKD] rev 5 §2.1/§5.3: cancel_unrunnable checks ended_by_act (stop_act_generation == generation).
+                live_state="stopped",
+                stop_act_generation=1,
             )
 
         primary_env = _claude_caller_env("cc-primary", 1)

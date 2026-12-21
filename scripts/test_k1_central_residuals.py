@@ -29,6 +29,7 @@ from engine import identity, store as engine_store  # noqa: E402
 from engine.alloc import schema as alloc_schema  # noqa: E402
 from engine.alloc.store import Allocator  # noqa: E402
 from engine.identity import INIT_CGROUP_NS  # noqa: E402
+from engine.purge import schema as purge_schema  # noqa: E402
 from engine.state import (  # noqa: E402
     StateRefused,
     __all__ as STATE_ALL,
@@ -65,6 +66,13 @@ def _factory_x6_only(_ctx: Any) -> dict[str, Any]:
         _CALL_LOG.append(("X6", dict(kwargs)))
 
     return {"X6": _x6}
+
+
+def _factory_x22_only(_ctx: Any) -> dict[str, Any]:
+    def _x22(tx: Any, **kwargs: Any) -> None:
+        _CALL_LOG.append(("X22", dict(kwargs)))
+
+    return {"X22": _x22}
 
 
 def _factory_x1_only(_ctx: Any) -> dict[str, Any]:
@@ -277,15 +285,16 @@ def test_all_write_module_selectors_canonical_against_production_toml() -> None:
     assert "pre_effect_write_modules" in STATE_ALL
     assert "claim_write_modules" in STATE_ALL
 
+    # [ap:40QKKD] rev 5 §5.5: F2 X6 deleted; seal/stop_done/close resolve over X7/X22/X19 without purge.
     expected_prod = {
-        "seal": (seal_write_modules(), ("alloc", "operations", "purge", "state", "supervision")),
-        "stop_done": (stop_write_modules(kind="done"), ("alloc", "operations", "purge", "state", "supervision")),
+        "seal": (seal_write_modules(), ("alloc", "operations", "state", "supervision")),
+        "stop_done": (stop_write_modules(kind="done"), ("alloc", "operations", "state", "supervision")),
         "stop_close": (stop_write_modules(kind="blocked", close=True), ("operations", "state", "supervision")),
         "park": (park_write_modules(), ("state", "supervision")),
         "stop_plain": (stop_write_modules(kind="blocked", close=False), ("operations", "state", "supervision")),
         "start": (start_write_modules(), ("alloc", "operations", "purge", "state", "supervision")),
         "seat": (seat_write_modules(), ("purge", "state", "supervision")),
-        "close": (close_write_modules(), ("purge", "state", "supervision")),
+        "close": (close_write_modules(), ("state", "supervision")),
         "resume": (resume_write_modules(), ("alloc", "operations", "state", "supervision")),
         "reopen": (reopen_write_modules(), ("purge", "state")),
         "drain": (drain_write_modules(), ("purge", "state")),
@@ -351,40 +360,41 @@ def test_request_close_cohort_a_refuses_missing_x19_module_and_admits_close_writ
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cohort A seat_cutoff_close refuses missing_store_module when X19's module is omitted and passes with close_write_modules()."""
+    """[ap:40QKKD] rev 5 §3.1/§3.3/§4.1/§5.5: Cohort A seat_cutoff_due refuses missing_store_module when X19's module is omitted and passes with close_write_modules(); oc-lifecycle mark_stopped invokes X22."""
     _CALL_LOG.clear()
     cfg = _write_ownership(
         tmp_path,
         fillers_toml=(
             f'[[extension_fillers]]\npiece = "F5"\nfactory = "{__name__}:_factory_x19_only"\n'
             'interfaces = ["X19"]\nstore_modules = ["supervision"]\n\n'
-            f'[[extension_fillers]]\npiece = "F2"\nfactory = "{__name__}:_factory_x6_only"\n'
-            'interfaces = ["X6"]\nstore_modules = []\n'
+            f'[[extension_fillers]]\npiece = "F2"\nfactory = "{__name__}:_factory_x22_only"\n'
+            'interfaces = ["X22"]\nstore_modules = []\n'
         ),
         actors_toml=(
             '[[non_session_actors]]\n'
-            'id = "job:oc-seat-cutoff"\n'
+            'id = "job:oc-lifecycle"\n'
             'kind = "job"\n'
-            'unit = "oc-seat-cutoff.service"\n'
-            'acts = ["own_failure", "notice", "seat_cutoff_close"]\n'
+            'unit = "oc-lifecycle.service"\n'
+            'acts = ["own_failure", "notice", "lifecycle_stop", "seat_cutoff_replace"]\n'
         ),
         name="cutoff_x19_mod.toml",
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
-    _setup_cgroup(tmp_path, monkeypatch, "oc-seat-cutoff")
+    _setup_cgroup(tmp_path, monkeypatch, "oc-lifecycle")
 
     store = Store.memory()
     state_schema.ensure(store)
+    purge_schema.ensure(store)  # [ap:40QKKD] rev 5 §2.2: mark_stopped reads Room.purge
     try:
         with store.write("state") as tx:
             tx.execute(
-                "INSERT INTO sessions(id, engine, role, generation, seat, holds_seat, covered_seq, close_on_done, stopped_at, started_at, binding_sha256) "
-                "VALUES ('ses_inbox', 'claude', 'inbox', 1, 'role:inbox', 1, 0, 0, NULL, 100.0, ?)",
+                "INSERT INTO sessions(id, engine, role, generation, seat, holds_seat, covered_seq, close_on_done, stopped_at, started_at, live_state, binding_sha256) "
+                "VALUES ('ses_inbox', 'claude', 'inbox', 1, 'role:inbox', 1, 0, 0, NULL, 100.0, 'running', ?)",
                 (_sha256("inb"),),
             )
             tx.execute(
-                "INSERT INTO sessions(id, engine, role, generation, seat, holds_seat, covered_seq, close_on_done, started_at, binding_sha256) "
-                "VALUES ('ses_deskrun', 'claude', 'desk-run', 1, NULL, 0, 0, 0, 1000.0, ?)",
+                "INSERT INTO sessions(id, engine, role, generation, seat, holds_seat, covered_seq, close_on_done, started_at, live_state, binding_sha256) "
+                "VALUES ('ses_deskrun', 'claude', 'desk-run', 1, NULL, 0, 0, 0, 1000.0, 'running', ?)",
                 (_sha256("dr"),),
             )
             tx.execute(
@@ -392,48 +402,43 @@ def test_request_close_cohort_a_refuses_missing_x19_module_and_admits_close_writ
                 "VALUES ('inb-1', 'steer', 'ses_primary', 'role:inbox', 'work', 'now', 'steer', 100.0, 'passed', 1, 'ses_inbox', 1000.0, 1)"
             )
 
-        # Cohort A under store.write('state') omits X19's 'supervision' module -> missing_store_module.
+        # Cohort A under store.write('state') omits X19's 'supervision' module -> missing_store_module ([ap:40QKKD] rev 5 §3.3/§5.5).
         with pytest.raises(StateRefused) as err:
             with store.write("state") as tx:
-                state_sessions.request_close(
-                    tx,
-                    session="ses_inbox",
-                    attested_actor=True,
-                    seat_cutoff=True,
-                    env={},
-                    now=6000.0,
-                )
+                state_sessions.seat_cutoff_due(tx, "ses_inbox", 6000.0)
         assert err.value.code == "missing_store_module"
         assert "supervision" in err.value.details.get("missing_modules", [])
         assert _CALL_LOG == []
 
-        # Cohort A under store.write(close_write_modules()) includes ('state', 'supervision') -> succeeds and calls X19 + X6.
+        # Cohort A under store.write(close_write_modules()) includes ('state', 'supervision') -> seat_cutoff_due calls X19 and mark_stopped calls X22 ([ap:40QKKD] rev 5 §3.3/§4.1/§5.5).
         assert close_write_modules() == ("state", "supervision")
         with store.write(close_write_modules()) as tx:
-            res_a = state_sessions.request_close(
+            assert state_sessions.seat_cutoff_due(tx, "ses_inbox", 6000.0) is True
+            res_a = state_sessions.mark_stopped(
                 tx,
                 session="ses_inbox",
+                cause="act",
                 attested_actor=True,
-                seat_cutoff=True,
                 env={},
                 now=6000.0,
             )
-        assert res_a == {"close_requested_at": 6000.0, "changed": True}
-        assert [iface for iface, _ in _CALL_LOG] == ["X19", "X6"]
+        assert res_a == {"session": "ses_inbox", "changed": True, "status": "stopped"}
+        assert [iface for iface, _ in _CALL_LOG] == ["X19", "X22"]
 
-        # Cohort B (desk-run) does not invoke X19 -> succeeds under store.write('state') without 'supervision'.
+        # Cohort B (desk-run) does not invoke X19 -> succeeds under store.write('state') without 'supervision' ([ap:40QKKD] rev 5 §3.3/§4.1).
         _CALL_LOG.clear()
         with store.write("state") as tx:
-            res_b = state_sessions.request_close(
+            assert state_sessions.seat_cutoff_due(tx, "ses_deskrun", 6000.0) is True
+            res_b = state_sessions.mark_stopped(
                 tx,
                 session="ses_deskrun",
+                cause="act",
                 attested_actor=True,
-                seat_cutoff=True,
                 env={},
                 now=6000.0,
             )
-        assert res_b == {"close_requested_at": 6000.0, "changed": True}
-        assert [iface for iface, _ in _CALL_LOG] == ["X6"]
+        assert res_b == {"session": "ses_deskrun", "changed": True, "status": "stopped"}
+        assert [iface for iface, _ in _CALL_LOG] == ["X22"]
     finally:
         store.close()
 
