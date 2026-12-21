@@ -605,81 +605,55 @@ def _workflowy_inventory(status_path):
 
 
 def _latest_archive_daily_receipt(folder):
-    """Read Unit 7's newest archive-daily-receipt/1 JSON via loud _json; None only when no receipt exists."""
-    folder = Path(folder)
-    if not folder.is_dir():
-        return None
-    reports = sorted(folder.glob("daily-*.json"))
-    if not reports:
-        return None
-    path = reports[-1]
-    report = _json(path)
-    if report is None:
-        return None
-    if "schema" in report and report["schema"] != "archive-daily-receipt/1":
-        raise SourceError(f"json_unreadable: {path}: unexpected archive receipt schema {report['schema']!r}")
-    return report
+    """Adapt the archive owner's completed applied /2 reader to the census SourceError contract."""
+    from oc_archive_daily import DailyArchiveRefused, read_latest_daily_receipt
+    try:
+        return read_latest_daily_receipt(folder)
+    except DailyArchiveRefused as error:
+        raise SourceError(str(error)) from error
 
 
 def _receipt_releases(receipt):
-    """Extract per-program release booleans from Unit 7's archive-daily-receipt/1; unclear holds stay unknown."""
+    """Read current recorded /2 releases; an unreadable or unrecorded observation remains unknown."""
     if receipt is None:
         return None
     result = {}
-    unclear = {"freeze_unavailable", "freeze_facts_unread", "freeze_register_malformed"}
-    rows = receipt.get("programs")
+    rows = receipt.get("cuts")
     for row in (rows if isinstance(rows, list) else ()):
         if not isinstance(row, Mapping):
             continue
         handle = row.get("program")
         if not isinstance(handle, str) or not handle:
             continue
-        facts = row.get("freeze_facts")
-        facts = facts if isinstance(facts, Mapping) else {}
-        kinds = {hold.get("kind") for hold in (row.get("hold_records") or ()) if isinstance(hold, Mapping)}
-        if kinds & unclear:
-            continue
-        if "release" in facts:
-            result[handle] = bool(facts["release"])
+        if row.get("register_readable") is True and "release" in row:
+            result[handle] = bool(row["release"])
     return result
 
 
 def _receipt_holds(receipt):
-    """Extract held programs from Unit 7's archive-daily-receipt/1 hold_records."""
+    """Read /2 held roots and sealed holds with their recorded starts; skipped rows are no holds."""
     if receipt is None:
         return None
     holds = {}
-    rows = receipt.get("programs")
-    for row in (rows if isinstance(rows, list) else ()):
-        if not isinstance(row, Mapping):
-            continue
-        handle = row.get("program")
-        if not isinstance(handle, str) or not handle:
-            continue
-        hold_records = [h for h in (row.get("hold_records") or ()) if isinstance(h, Mapping)]
-        if not hold_records and row.get("outcome") != "held":
-            continue
-        first_held = row.get("first_held")
-        if epoch(first_held) is None:
-            candidates = []
-            for rec in hold_records:
-                raw_ts = rec.get("first_held") if rec.get("first_held") is not None else rec.get("since")
-                parsed = epoch(raw_ts)
-                if parsed is not None:
-                    candidates.append((parsed, raw_ts))
-            if candidates:
-                candidates.sort(key=lambda pair: pair[0])
-                first_held = candidates[0][1]
-            else:
-                first_held = None
-        reasons = [str(rec.get("detail") or rec.get("kind")) for rec in hold_records if rec.get("detail") or rec.get("kind")]
-        if not reasons and isinstance(row.get("holds"), list):
-            reasons = [str(h) for h in row["holds"] if h]
-        holds[handle] = {
-            "first_held": first_held,
-            "why": "; ".join(reasons) if reasons else None,
-            "hold_records": [dict(rec) for rec in hold_records],
-        }
+    for kind in ("cuts", "sealed"):
+        rows = receipt.get(kind)
+        for row in (rows if isinstance(rows, list) else ()):
+            if not isinstance(row, Mapping):
+                continue
+            handle = row.get("program")
+            if not isinstance(handle, str) or not handle:
+                continue
+            records = ([r for r in (row.get("held_roots") or ()) if isinstance(r, Mapping)]
+                       if kind == "cuts" else [row] if row.get("outcome") == "held" else [])
+            if not records and row.get("outcome") != "held":
+                continue
+            reasons = [str(rec.get("detail") or rec.get("reason")) for rec in records
+                       if rec.get("detail") or rec.get("reason")]
+            holds[handle] = {
+                "first_held": row.get("first_held"),
+                "why": "; ".join(reasons) if reasons else None,
+                "hold_records": [dict(rec) for rec in records],
+            }
     return holds
 
 
@@ -779,7 +753,7 @@ _FAILED = object()
 #   id=oc-census@measure,
 #   slice_labels=opc-stores,opc-backup,
 #   kind=ast,
-#   comment=Measure config/census.json with zero timeouts and zero silent default swallows: SQLite 100-byte headers (store:neon-index header + saved .db count only), hardlink-deduped folder walks, declared [nexus] state_dir for store:workflowy-daemon, process RSS via adapters.os_probes, journalctl disk usage, owners' JSON status records (loud SourceError on unreadable/malformed files), backup units/health, vitals, and core Room.programs + Room.seat('role:primary') + Unit 7 archive-daily-receipt/1 facts. Every loader or config error records a named source_error on the report and affected line.,
+#   comment=Measure config/census.json with zero timeouts and zero silent default swallows: SQLite 100-byte headers (store:neon-index header + saved .db count only), hardlink-deduped folder walks, declared [nexus] state_dir for store:workflowy-daemon, process RSS via adapters.os_probes, journalctl disk usage, owners' JSON status records (loud SourceError on unreadable/malformed files), backup units/health, vitals, and core Room.programs + Room.seat('role:primary') + Unit 7 archive-daily-receipt/2 recorded release and hold facts. Every loader or config error records a named source_error on the report and affected line.,
 # ]
 def measure(config, *, home=None, proc=None, now=None, sources=None, previous=None, repo=None,
             walk_ceiling=WALK_ENTRY_CEILING, room=None, store=None, pointers_path=None):

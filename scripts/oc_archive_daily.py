@@ -45,6 +45,7 @@ __all__ = [
     "format_receipt_body",
     "main",
     "prune_daily_reports",
+    "read_latest_daily_receipt",
     "read_sealed_retention_window",
     "report_dir",
     "run_daily",
@@ -53,6 +54,7 @@ __all__ = [
 ]
 
 DEFAULT_DAILY_REPORTS_KEEP = 30
+DAILY_RECEIPT_SCHEMA = "archive-daily-receipt/2"
 DEFAULT_ARCHIVE_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "archive.toml"
 VALID_PROGRAM_KINDS: frozenset[str] = frozenset({"full", "quick"})
 _SYSTEMD_PROPERTIES = (
@@ -78,6 +80,74 @@ def report_dir(base_dir: str | Path | None = None) -> Path:
     if base_dir is not None:
         return Path(base_dir)
     return cut.ledger_path().parent / "daily"
+
+
+# @beacon[
+#   id=oc-archive-daily@read_latest_daily_receipt,
+#   slice_labels=opc-archive,
+#   kind=ast,
+#   comment=Reads the newest completed applied /2 daily receipt for writer continuity and census; skips explicit previews or unfinished reports, distinguishes absence from read failure, and never falls back past an unreadable or unsupported candidate.,
+# ]
+def read_latest_daily_receipt(folder: str | Path) -> dict[str, Any] | None:
+    """Read the one writer's applied /2 snapshot; a failed candidate is not an empty predecessor."""
+    folder = Path(folder)
+    try:
+        if not folder.is_dir():
+            return None
+        paths = sorted(folder.glob("daily-*.json"), reverse=True)
+    except OSError as error:
+        raise DailyArchiveRefused("json_unreadable", f"{folder}: {error}") from error
+    for path in paths:
+        try:
+            with path.open(encoding="utf-8") as stream:
+                report = json.load(stream)
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise DailyArchiveRefused("json_unreadable", f"{path}: {error}") from error
+        if not isinstance(report, dict):
+            raise DailyArchiveRefused("json_unreadable", f"{path}: expected JSON object")
+        if report.get("schema") != DAILY_RECEIPT_SCHEMA:
+            raise DailyArchiveRefused(
+                "json_unreadable", f"{path}: unexpected archive receipt schema {report.get('schema')!r}",
+            )
+        if report.get("apply") is False:
+            continue
+        if report.get("apply") is not True:
+            raise DailyArchiveRefused("json_unreadable", f"{path}: applied receipt flag is not recorded")
+        if not report.get("finished"):
+            continue
+        if not all(isinstance(report.get(key), list) for key in ("cuts", "sealed")):
+            raise DailyArchiveRefused("json_unreadable", f"{path}: expected cuts and sealed arrays")
+        return report
+    return None
+
+
+def _recorded_hold_start(
+    previous: tuple[str, Mapping[str, Any]] | None,
+    *,
+    apply: bool,
+    now_fn: Callable[[], float],
+) -> Any:
+    """Copy a recorded held start, null included; only an owner exit or legacy first recording begins."""
+    if previous is None:
+        return None
+    kind, row = previous
+    held = bool(row.get("held_roots")) or row.get("outcome") == "held"
+    if held and "first_held" in row:
+        return row["first_held"]
+    no_hold = (
+        kind == "cuts"
+        and row.get("held_roots") == []
+        and row.get("outcome") in {"no_frozen_roots", "cut", "archived"}
+    ) or (
+        kind == "sealed"
+        and (
+            row.get("outcome") in {"archived", "already_archived"}
+            or (row.get("outcome") == "skipped" and row.get("reason") in {"keep", "not_due"})
+        )
+    )
+    if apply and (held or no_hold):
+        return datetime.fromtimestamp(float(now_fn()), tz=timezone.utc).isoformat()
+    return None
 
 
 def attest_daily_job(
@@ -355,10 +425,12 @@ def read_sealed_retention_window(
 
 
 def format_receipt_body(report: Mapping[str, Any]) -> str:
-    """Format exact facts read during the daily run; reports facts and judges nothing."""
+    """Format observed archive decisions and continuity errors; reports facts and judges nothing."""
     lines = [
         f"archive_daily · {'APPLY' if report.get('apply') else 'DRY RUN'} · started {report.get('started')}",
     ]
+    if report.get("continuity_error"):
+        lines.append(f"continuity_error: {report['continuity_error']}")
     ledger_hold = report.get("ledger_hold")
     if ledger_hold:
         lines.append(
@@ -466,6 +538,12 @@ def write_daily_report(
     return target, pruned
 
 
+# @beacon[
+#   id=oc-archive-daily@_plan_and_cut_open_program,
+#   slice_labels=opc-archive,opc-trim,
+#   kind=ast,
+#   comment=Plans and applies the existing frozen-root cuts and protections, recording the current readable release before early returns and the program's nullable episode start at its first actual hold decision, including partial cuts.,
+# ]
 async def _plan_and_cut_open_program(
     wf: Any,
     prog_row: Mapping[str, Any],
@@ -481,7 +559,9 @@ async def _plan_and_cut_open_program(
     ledger_hold: dict[str, Any] | None,
     cut_fn: Callable[..., Any],
     export_cut_fn: Callable[..., Any],
+    previous: tuple[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """Keep cut eligibility unchanged while recording current release and the first holding act."""
     prog_handle = str(prog_row["id"])
     row: dict[str, Any] = {
         "program": prog_handle,
@@ -491,34 +571,42 @@ async def _plan_and_cut_open_program(
         "moved_roots": [],
         "held_roots": [],
         "export": None,
+        "register_readable": False,
+        "release": None,
     }
+
+    def _hold(fact: dict[str, Any]) -> None:
+        if not row["held_roots"]:
+            row["first_held"] = _recorded_hold_start(previous, apply=apply, now_fn=now_fn)
+        row["held_roots"].append(fact)
 
     # Read logical-open sessions fail-closed; socket overlap applies even when process is not known.
     try:
         open_sessions = _room_open_sessions(room, prog_handle)
     except DailyArchiveRefused as error:
         row["outcome"] = "held"
-        row["held_roots"].append({"root": prog_handle, "reason": error.code, "detail": error.message})
+        _hold({"root": prog_handle, "reason": error.code, "detail": error.message})
         return row
 
     try:
         st = await oc_freeze.status(wf, prog_handle)
     except Exception as error:  # noqa: BLE001
         row["outcome"] = "held"
-        row["held_roots"].append({"root": prog_handle, "reason": "freeze_status_failed", "detail": str(error)[:200]})
+        _hold({"root": prog_handle, "reason": "freeze_status_failed", "detail": str(error)[:200]})
         return row
     if st.get("success") is not True:
         row["outcome"] = "held"
-        row["held_roots"].append({"root": prog_handle, "reason": "freeze_status_failed", "detail": str(st.get("error"))[:200]})
+        _hold({"root": prog_handle, "reason": "freeze_status_failed", "detail": str(st.get("error"))[:200]})
         return row
     reg = st.get("register")
     if reg is not None and (not isinstance(reg, dict) or reg.get("readable") is False):
         row["outcome"] = "held"
-        row["held_roots"].append({"root": prog_handle, "reason": "freeze_register_unreadable"})
+        _hold({"root": prog_handle, "reason": "freeze_register_unreadable"})
         return row
+    row.update(register_readable=True, release=st.get("release"))
     if st.get("registered_without_mark"):
         row["outcome"] = "held"
-        row["held_roots"].append({"root": prog_handle, "reason": "freeze_register_mismatch"})
+        _hold({"root": prog_handle, "reason": "freeze_register_mismatch"})
         return row
 
     raw_frozen = [r for r in (st.get("frozen_roots") or ()) if isinstance(r, dict) and (r.get("root") or r.get("handle"))]
@@ -570,7 +658,7 @@ async def _plan_and_cut_open_program(
             pin_ancestries.append((str(pid), {str(r["id"]) for r in p_rows}))
         except Exception:  # noqa: BLE001 — unreadable pin holds the program fail-closed
             row["outcome"] = "held"
-            row["held_roots"].append({"root": prog_handle, "reason": "pin_ancestry_unreadable", "detail": str(pid)})
+            _hold({"root": prog_handle, "reason": "pin_ancestry_unreadable", "detail": str(pid)})
             return row
 
     # Identify outer frozen roots (no enclosing frozen root) and check holds for each.
@@ -580,7 +668,7 @@ async def _plan_and_cut_open_program(
         try:
             r_rows = await status.ancestors_via_verb(wf, rid)
         except Exception as error:  # noqa: BLE001
-            row["held_roots"].append({"root": rid, "reason": "ancestry_unreadable", "detail": str(error)[:200]})
+            _hold({"root": rid, "reason": "ancestry_unreadable", "detail": str(error)[:200]})
             continue
         root_entries.append((rid, entry, {str(r["id"]) for r in r_rows}))
 
@@ -595,7 +683,7 @@ async def _plan_and_cut_open_program(
     for rid, entry, r_anc in outer_entries:
         if unresolved_sessions:
             first_unres = unresolved_sessions[0]
-            row["held_roots"].append({
+            _hold({
                 "root": rid,
                 "reason": "open_session",
                 "session_id": first_unres["session_id"],
@@ -612,7 +700,7 @@ async def _plan_and_cut_open_program(
                 holding_sess = s_info
                 break
         if holding_sess is not None:
-            row["held_roots"].append({
+            _hold({
                 "root": rid,
                 "reason": "open_session",
                 "session_id": holding_sess["session_id"],
@@ -623,21 +711,21 @@ async def _plan_and_cut_open_program(
 
         holding_pin = next((pid for pid, p_anc in pin_ancestries if rid in p_anc), None)
         if holding_pin is not None:
-            row["held_roots"].append({"root": rid, "reason": "pin", "detail": holding_pin})
+            _hold({"root": rid, "reason": "pin", "detail": holding_pin})
             continue
 
         if entry.get("contested"):
-            row["held_roots"].append({"root": rid, "reason": "contested_freeze"})
+            _hold({"root": rid, "reason": "contested_freeze"})
             continue
 
         try:
             await oc_freeze.check_frozen(wf, [rid])
         except oc_freeze.ArchiveRefused as error:
-            row["held_roots"].append({"root": rid, "reason": "contested_freeze", "detail": str(error)[:200]})
+            _hold({"root": rid, "reason": "contested_freeze", "detail": str(error)[:200]})
             continue
 
         if ledger_hold is not None:
-            row["held_roots"].append({
+            _hold({
                 "root": rid,
                 "reason": ledger_hold["code"],
                 "detail": f"offset {ledger_hold.get('offset')}",
@@ -655,7 +743,7 @@ async def _plan_and_cut_open_program(
     if target_err_code is not None:
         row["outcome"] = "held"
         for rid in eligible:
-            row["held_roots"].append({
+            _hold({
                 "root": rid,
                 "reason": target_err_code,
                 "detail": target_err_detail or "",
@@ -670,7 +758,7 @@ async def _plan_and_cut_open_program(
                 row["outcome"] = "held"
                 reason = getattr(error, "code", None) or "cache_refresh_failed"
                 for rid in eligible:
-                    row["held_roots"].append({
+                    _hold({
                         "root": rid,
                         "reason": str(reason),
                         "detail": str(error)[:200],
@@ -695,7 +783,7 @@ async def _plan_and_cut_open_program(
                 hold_detail = f"recorded target {cut_dock}: {target_state.get('detail')}"
             row["outcome"] = "held"
             for rid in eligible:
-                row["held_roots"].append({
+                _hold({
                     "root": rid,
                     "reason": hold_code,
                     "detail": hold_detail[:200],
@@ -795,7 +883,7 @@ async def _plan_and_cut_open_program(
         )
         for rid in eligible:
             refused = refusals.get(rid)
-            row["held_roots"].append({
+            _hold({
                 "root": rid,
                 "reason": refused["code"] if refused else "cut_stopped",
                 "detail": refused["message"] if refused else stopped_detail,
@@ -804,7 +892,7 @@ async def _plan_and_cut_open_program(
         row["outcome"] = "held"
         reason = getattr(error, "code", None) or "refused_delete"
         for rid in eligible:
-            row["held_roots"].append({"root": rid, "reason": str(reason), "detail": str(error)[:200]})
+            _hold({"root": rid, "reason": str(reason), "detail": str(error)[:200]})
     return row
 
 
@@ -812,7 +900,7 @@ async def _plan_and_cut_open_program(
 #   id=oc-archive-daily@run_daily,
 #   slice_labels=opc-archive,opc-trim,
 #   kind=ast,
-#   comment=Execute one daily archive step (open-program cuts using F8 Room.archive_target(P) verified live vs positively archived via oc_seal_status.read_root, reusing live targets, creating and recording the next acknowledged Dock via attested set_archive_target outside NEXUS I/O when absent or positively archived, and holding fail-closed on unreadable/transient targets -> due sealed archives reading archive_sealed_after_days[kind] from config/archive.toml at the act with zero code defaults, holding unrecorded/malformed kinds, and publishing confirmed-delete operations.program_archives as attested job:oc-archive-daily act archive_program outside NEXUS I/O -> direct oc_dev_artifacts.clean propagation -> one Mail.send receipt to role:inbox -> filename-order report retention).,
+#   comment=Executes protected open cuts -> configured due sealed archives -> dev clean -> Mail -> atomic /2 receipt and retention; records current release, first holding acts and Keep/not-due decisions, carries timestamp or null from one applied predecessor, and exposes continuity errors without changing F8 target or export/delete protections.,
 # ]
 async def run_daily(
     wf: Any,
@@ -837,7 +925,7 @@ async def run_daily(
     environ: Mapping[str, Any] | None = None,
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Execute one daily archive step: open-program cuts -> due sealed archives -> dev clean -> Mail receipt."""
+    """Execute the existing archive sequence and publish its observed release and durable hold episodes."""
     from engine.room import Room
     from engine.store import Store
 
@@ -859,7 +947,7 @@ async def run_daily(
     started_iso = started_dt.isoformat()
 
     report: dict[str, Any] = {
-        "schema": "archive-daily-receipt/2",
+        "schema": DAILY_RECEIPT_SCHEMA,
         "started": started_iso,
         "apply": bool(apply),
         "actor": actor,
@@ -869,6 +957,20 @@ async def run_daily(
         "dev_clean": [],
         "mail": None,
     }
+    folder = report_dir(daily_dir)
+    previous_rows: dict[str, tuple[str, Mapping[str, Any]]] = {}
+    try:
+        previous_receipt = read_latest_daily_receipt(folder)
+    except DailyArchiveRefused as error:
+        report["continuity_error"] = str(error)
+        previous_receipt = None
+    if previous_receipt is not None:
+        previous_rows = {
+            item["program"]: (kind, item)
+            for kind in ("cuts", "sealed")
+            for item in previous_receipt[kind]
+            if isinstance(item, Mapping) and isinstance(item.get("program"), str)
+        }
 
     # Check cuts.jsonl integrity up front (never write over damage; report exact offset in receipt).
     ledger_hold: dict[str, Any] | None = None
@@ -907,6 +1009,7 @@ async def run_daily(
                 ledger_hold=ledger_hold,
                 cut_fn=active_cut,
                 export_cut_fn=active_export_cut,
+                previous=previous_rows.get(str(prow["id"])),
             )
             report["cuts"].append(cut_row)
 
@@ -916,6 +1019,7 @@ async def run_daily(
                 continue
             prog_handle = str(prow["id"])
             if prog_handle in kept_programs:
+                report["sealed"].append({"program": prog_handle, "outcome": "skipped", "reason": "keep"})
                 continue
             sealed_at = prow.get("sealed_at")
             if not isinstance(sealed_at, (int, float)) or isinstance(sealed_at, bool):
@@ -930,9 +1034,13 @@ async def run_daily(
                     "outcome": "held",
                     "reason": hold_reason or f"sealed_retention_not_recorded:{prow.get('kind')}",
                     "detail": hold_detail or "",
+                    "first_held": _recorded_hold_start(
+                        previous_rows.get(prog_handle), apply=apply, now_fn=now_fn,
+                    ),
                 })
                 continue
             if (started_ts - float(sealed_at)) < window:
+                report["sealed"].append({"program": prog_handle, "outcome": "skipped", "reason": "not_due"})
                 continue
 
             try:
@@ -967,9 +1075,16 @@ async def run_daily(
                 err_code = getattr(error, "code", None)
                 if err_code:
                     held_entry["reason"] = str(err_code)
+                held_entry["first_held"] = _recorded_hold_start(
+                    previous_rows.get(prog_handle), apply=apply, now_fn=now_fn,
+                )
                 report["sealed"].append(held_entry)
                 continue
 
+            if sealed_res.get("outcome") == "held":
+                sealed_res["first_held"] = _recorded_hold_start(
+                    previous_rows.get(prog_handle), apply=apply, now_fn=now_fn,
+                )
             report["sealed"].append(sealed_res)
 
             # Step 3: dev_artifacts clean for each archived (or would-archive) sealed program.
@@ -1020,7 +1135,6 @@ async def run_daily(
     report["finished"] = datetime.fromtimestamp(float(now_fn()), tz=timezone.utc).isoformat()
 
     # Step 5: Write daily report atomically and enforce filename-order count retention.
-    folder = report_dir(daily_dir)
     report_path, pruned = write_daily_report(started_dt, report, folder=folder, keep=keep_reports)
     report["report_path"] = str(report_path)
     report["pruned_reports"] = pruned
@@ -1031,9 +1145,10 @@ async def run_daily(
 #   id=oc-archive-daily@main,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=CLI entrypoint for oc.sh archive_daily ([--apply] | --status): dry run by default, --apply attests job:oc-archive-daily and runs open-program cuts (a missing socket holds every outer frozen root except the current holder of program:{P}; a recorded socket holds only on ancestry overlap either way, including OpenCode process not known), due sealed program archiving from config/archive.toml with zero code defaults, dev_artifacts clean, one Mail.send receipt to role:inbox, and filename-order report retention; --status prints systemd's own facts for oc-archive-daily.{timer,service} only.,
+#   comment=CLI entrypoint for oc.sh archive_daily ([--apply] | --status): dry run by default, --apply attests job:oc-archive-daily and runs protected cuts, configured sealed archives, dev clean, one Mail receipt and report retention; only completed applied /2 receipts carry hold episodes and recorded Keep/not-due decisions, while previews remain observations; --status reads systemd facts only.,
 # ]
 def main(argv: Sequence[str] | None = None) -> int:
+    """Run the existing CLI; completed applied receipts alone carry episode transitions."""
     parser = argparse.ArgumentParser(
         prog="oc.sh archive_daily",
         description=__doc__,

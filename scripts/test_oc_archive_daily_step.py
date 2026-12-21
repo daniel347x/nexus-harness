@@ -380,12 +380,20 @@ def test_daily_receipt_read_failure_publishes_sticky_null_until_real_clear(tmp_p
     assert census.epoch(fresh["cuts"][0]["first_held"]) == clock[0]
 
 
-@pytest.mark.parametrize("case", ["no_roots", "mismatch", "failed", "unreadable"])
+@pytest.mark.parametrize("case", ["no_roots", "mismatch", "failed", "unreadable", "room_failure"])
 def test_daily_receipt_release_is_observed_before_early_returns(tmp_path, case):
     program = "[ap:RCPT04]"
     room = ReceiptRoom([{"id": program, "kind": "full", "lifecycle": "open", "stance": "done"}])
     clock = [1_800_000_000.0]
     state = {"roots": [], "release": None if case == "no_roots" else {"at": "2026-12-01T00:00:00Z"}}
+    if case in {"failed", "unreadable", "room_failure"}:
+        known = _run_receipt(tmp_path, room, _receipt_workflowy(program, state), clock)
+        assert known["cuts"][0]["release"] == state["release"]
+        clock[0] += 60
+    if case == "room_failure":
+        room.running_sessions = lambda **kwargs: {
+            "ok": False, "error": {"code": "room_unavailable", "message": "Fixture Room unavailable"},
+        }
     state.update(mismatch=case == "mismatch", failed=case == "failed", readable=case != "unreadable")
     report = _run_receipt(tmp_path, room, _receipt_workflowy(program, state), clock)
     observed = case in {"no_roots", "mismatch"}
@@ -397,6 +405,36 @@ def test_daily_receipt_release_is_observed_before_early_returns(tmp_path, case):
         assert releases[program] is (case == "mismatch")
     else:
         assert program not in releases
+
+
+@pytest.mark.parametrize("record", ["absent", "legacy", "null", "timestamp"])
+def test_daily_receipt_first_recording_reads_only_the_existing_clock_slot(tmp_path, record):
+    program = "[ap:RCPT05]"
+    room = ReceiptRoom([{"id": program, "kind": "full", "lifecycle": "open", "stance": "done"}])
+    clock = [1_800_000_000.0]
+    older_start = census.stamp(clock[0] - 4 * 86400)
+    if record != "absent":
+        old_row = {"program": program, "outcome": "held",
+                   "held_roots": [{"root": "u-held", "reason": "contested_freeze"}]}
+        if record != "legacy":
+            old_row["first_held"] = None if record == "null" else older_start
+        old = {"schema": "archive-daily-receipt/2", "apply": True,
+               "started": census.stamp(clock[0] - 60), "finished": census.stamp(clock[0] - 60),
+               "cuts": [old_row], "sealed": []}
+        D.write_daily_report(
+            datetime.fromtimestamp(clock[0] - 60, tz=timezone.utc),
+            old, folder=tmp_path / "daily",
+        )
+    state = {"roots": [{"root": "u-held", "contested": True}], "release": None}
+    report = _run_receipt(tmp_path, room, _receipt_workflowy(program, state), clock)
+    row = report["cuts"][0]
+    assert "first_held" in row
+    if record in {"absent", "null"}:
+        assert row["first_held"] is None
+    elif record == "legacy":
+        assert census.epoch(row["first_held"]) == clock[0]
+    else:
+        assert row["first_held"] == older_start
 
 
 def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(

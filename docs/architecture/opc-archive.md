@@ -1,6 +1,6 @@
 # Workflowy archiving: loud writer freeze, open-program refusal, cut, daily step, and carry-forward
 
-**Beacon tags:** `opc-archive`, `opc-workflowy-size`, `opc-history`.
+**Beacon tags:** `opc-archive`, `opc-trim`, `opc-workflowy-size`, `opc-history`.
 **Related diagrams:** [Workflowy size](opc-workflowy-size.md) (`opc-workflowy-size`), [trim and History](opc-trim.md) (`opc-history`, `opc-trim`), [program cards and reports](opc-cards-reports.md) (`opc-cards-reports`), [nexus-data export](opc-export.md) (`opc-export`).
 **Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_freeze.py`, `scripts/oc_archive_cut.py`, `scripts/oc_archive_daily.py`, `scripts/oc_archive_sealed.py`, `scripts/oc_carry_forward.py`, `scripts/oc_archive.py`, `scripts/engine/operations/{schema,store}.py`; `G1` `archive_program` / `program_archives`, `G2` `oc_archive.py` census without `CACHE_DIR`, `[ap:95BZJ7]`, NEXUS `node.delete.verified_export` v1, and Dan `[ap:ERM79I]` applied).
 
@@ -23,6 +23,11 @@ flowchart TD
     Refuse["REFUSE ArchiveRefused / SealedArchiveRefused / StateRefused<br/>program_still_open | nexus_unconditional_verified_export_required |<br/>frozen_target | pinned_target | freeze_register_mismatch | export_mismatch<br/>(zero deletion; live root & verified export kept)"]
     Delete["oc_freeze.archive_delete(export=required)<br/>NEXUS node.delete(verified_export=file)<br/>(uncertain reply keeps export file on disk, exit 1)"]
 
+    Daily["oc_archive_daily.run_daily<br/>current release + register_readable<br/>first_held at the holding act; recorded Keep/not-due skips"]
+    DailyFile[("archive/daily/daily-*.json · archive-daily-receipt/2<br/>atomic completed report + count retention<br/>timestamp or explicit null on each held program")]
+    Receipt["oc_archive_daily.read_latest_daily_receipt<br/>one newest completed applied /2 reader<br/>explicit previews excluded; read/schema errors are not older fallback"]
+    Census["oc_census receipt projections -> measure -> judge<br/>recorded release and hold start; skipped is not held<br/>unknown retains prior alarm causes"]
+
     Caller --> Room
     Caller -->|"set_archive_target (cut target & daily rotation)"| Ops
     Caller --> NexusLock
@@ -38,7 +43,19 @@ flowchart TD
     DelGate -- "verified" --> Delete
     Delete -->|"G1: record_program_archive (basis='confirmed_delete')"| Ops
     Caller -->|"G1: --record-receipt FILE --apply (basis='operator_observed')"| Ops
+    Caller --> Daily
+    Room --> Daily
+    NexusLock -->|"current freeze.status observation"| Daily
+    Daily -->|"existing protected cut and sealed paths"| Export
+    Daily --> DailyFile
+    DailyFile --> Receipt
+    Receipt -->|"prior recorded timestamp, null or owner no-hold decision"| Daily
+    Receipt --> Census
 ```
+
+`run_daily` records the current freeze-register `release` separately from `register_readable`; a failed read is unknown, never a previous-release fallback. It records `first_held` at the first actual holding decision, including partial cuts, and carries that recorded value through its own applied snapshots. A recorded null stays null while held. Only a recorded owner no-hold result permits a later fresh episode; the existing sealed Keep and valid not-due branches publish `outcome: skipped` with `reason: keep` or `reason: not_due`. These are decision rows, not successful archives.
+
+The shared archive reader selects completed applied `/2` reports in filename order, never reconstructing ages from history or file times. A readable original owner record can receive its first prospective clock recording; an already recorded null cannot re-enter that act. Missing or unreadable continuity leaves the start unknown and is reported without blocking ordinary archive work. Census adapts the same loader to `SourceError` and reads the stored facts without creating them. No state store or initialization flag is added; all export and delete protections above remain unchanged. Contract: [ap:0CIYSS] rev 5.
 
 ## 2. Operations archive facts (`scripts/engine/operations/{schema,store}.py` & `G1`)
 
