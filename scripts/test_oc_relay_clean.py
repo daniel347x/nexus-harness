@@ -657,8 +657,8 @@ def test_stage_attaches_only_m1_target_loser_closes_own(tmp_path, monkeypatch):
     now = time.time()
     with store.write("state") as tx:
         tx.execute(
-            "INSERT INTO sessions(id, engine, program, program_kind, role, holds_seat, covered_seq, close_on_done, generation, started_at) "
-            "VALUES (?, 'opencode', ?, 'program', 'relay-leg', 0, 0, 0, 1, ?)",
+            "INSERT INTO sessions(id, engine, program, program_kind, role, holds_seat, covered_seq, live_state, close_on_done, generation, started_at) "
+            "VALUES (?, 'opencode', ?, 'program', 'relay-leg', 0, 0, 'running', 0, 1, ?)",
             (loser_sid, PROGRAM, now),
         )
 
@@ -703,9 +703,13 @@ def test_stage_attaches_only_m1_target_loser_closes_own(tmp_path, monkeypatch):
     # Loser attached NOTHING to relay_legs.
     assert leg_after["session"] is None
     assert leg_after["m1_message_id"] is None
-    # Loser's own idle session was closed through real Core I-8 (close_requested_at set + interrupt invoked).
+    # Loser's own idle session was stopped through the rev 5 §4.1 stop door
+    # ([ap:40QKKD] rev 5 §2.1/§2.2/§4.1: close_requested_at retired from Room.session;
+    # live_state='stopped', ended_by_act=True, and engine interrupt invoked).
     loser_row = room.session(loser_sid, live=False)["data"]
-    assert loser_row["close_requested_at"] is not None
+    assert loser_row["live_state"] == "stopped"
+    assert loser_row["ended_by_act"] is True
+    assert "close_requested_at" not in loser_row
     assert loser_sid in interrupted
     store.close()
 

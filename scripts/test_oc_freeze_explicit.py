@@ -104,9 +104,11 @@ def _seed_session(
     engine: str = "claude",
     generation: int | None = 1,
     binding_secret: str | None = "sec-1",
-    close_requested_at: float | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
 ) -> None:
     binding_sha = hashlib.sha256(binding_secret.encode("utf-8")).hexdigest() if binding_secret else None
+    # [ap:40QKKD] rev 5 §2.1: close_requested_at/close_requested_by retired; seed live_state and stop_act_generation.
     with store.write("state") as tx:
         tx.execute(
             """INSERT INTO sessions (
@@ -116,7 +118,7 @@ def _seed_session(
                 spool, read_offset, seat, seat_number, holds_seat, seat_input,
                 covered_seq, stop_kind, stopped_at,
                 context_tokens, context_window, context_at,
-                started_at, started_by_job, close_requested_at, close_requested_by,
+                started_at, started_by_job, live_state, stop_act_generation,
                 engine_session_id, program_kind, transcript_path, run_dir, run_scope,
                 drained_generation, close_on_done, label, excluded_families, prompt_source
             ) VALUES (
@@ -126,7 +128,7 @@ def _seed_session(
                 NULL, NULL, NULL, NULL, 0, NULL,
                 0, NULL, NULL,
                 NULL, NULL, NULL,
-                100.0, NULL, ?, NULL,
+                100.0, NULL, ?, ?,
                 NULL, 'freestanding', NULL, ?, NULL,
                 NULL, 0, NULL, NULL, NULL
             )""",
@@ -136,7 +138,8 @@ def _seed_session(
                 generation,
                 "boot-1" if engine != "opencode" else None,
                 binding_sha,
-                close_requested_at,
+                live_state,
+                stop_act_generation,
                 "/tmp/run" if engine != "opencode" else None,
             ),
         )
@@ -436,14 +439,17 @@ def test_actor_from_identity_only(tmp_path):
         _seed_session(store, "ses_open", engine="opencode", generation=None, binding_secret=None)
         _seed_session(
             store,
-            "cc-closed",
+            "cc-stopped",
             engine="claude",
             generation=1,
-            binding_secret="closed-secret",
-            close_requested_at=200.0,
+            binding_secret="stopped-secret",
+            live_state="stopped",
+            stop_act_generation=1,
         )
 
         # Valid attested Claude, Neon, and OpenCode sessions succeed and supply exact actor as `by`.
+        # [ap:40QKKD] rev 5 §1.1 B C1 / §2.1 / §4.1: close_requested retired from check_caller;
+        # a stopped session with valid generation and binding remains an attested caller.
         wf = FakeWorkflowy({
             ("node", "freeze"): {"success": True, "detail": {"frozen": [], "refused": []}},
             ("node", "unfreeze"): {"success": True, "detail": {"thawed": [], "refused": []}},
@@ -462,14 +468,20 @@ def test_actor_from_identity_only(tmp_path):
             "AGY_CONTEXT_BINDING": "agy-secret",
         }
         oc_env = {"OPENCODE_SESSION_ID": "ses_open"}
+        stopped_env = {
+            "CC_CONTEXT_EXECUTION_ID": "cc-stopped",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": "stopped-secret",
+        }
 
         assert run(F.run(argparse.Namespace(command="freeze", handles=["[ap:A]"], basis="accepted", basis_ref=None), wf, store=store, env=cc_env)) == 0
         assert run(F.run(argparse.Namespace(command="unfreeze", handles=["[ap:A]"], reason="reopen"), wf, store=store, env=agy_env)) == 0
         assert run(F.run(argparse.Namespace(command="pin", handles=["[ap:A]"], reason="keep"), wf, store=store, env=oc_env)) == 0
         assert run(F.run(argparse.Namespace(command="unpin", handles=["[ap:A]"], reason="done"), wf, store=store, env=cc_env)) == 0
         assert run(F.run(argparse.Namespace(command="release", program="prog01", reason="parked", revoke=False, json=False), wf, store=store, env=agy_env)) == 0
+        assert run(F.run(argparse.Namespace(command="freeze", handles=["[ap:A]"], basis="accepted", basis_ref=None), wf, store=store, env=stopped_env)) == 0
 
-        assert [c[2]["by"] for c in wf.calls] == ["cc-open", "agy-open", "ses_open", "cc-open", "agy-open"]
+        assert [c[2]["by"] for c in wf.calls] == ["cc-open", "agy-open", "ses_open", "cc-open", "agy-open", "cc-stopped"]
         assert wf.calls[4][2]["program"] == PROG
 
         # Unattested callers refuse with ZERO NEXUS calls.
@@ -482,19 +494,6 @@ def test_actor_from_identity_only(tmp_path):
             run(F.run(args, wf_none, store=store, env={"CC_CONTEXT_EXECUTION_ID": "cc-open", "OPENCODE_SESSION_ID": "ses_open"}))
         with pytest.raises(StateRefused, match="no_session_row"):
             run(F.run(args, wf_none, store=store, env={"OPENCODE_SESSION_ID": "ses_missing"}))
-        with pytest.raises(StateRefused, match="close_requested"):
-            run(
-                F.run(
-                    args,
-                    wf_none,
-                    store=store,
-                    env={
-                        "CC_CONTEXT_EXECUTION_ID": "cc-closed",
-                        "CC_CONTEXT_GENERATION": "1",
-                        "CC_CONTEXT_BINDING": "closed-secret",
-                    },
-                )
-            )
         with pytest.raises(StateRefused, match="stale_generation"):
             run(
                 F.run(

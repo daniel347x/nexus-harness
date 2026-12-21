@@ -203,7 +203,8 @@ def test_at_pb05_v7_open_refuses_a_v6_ledger_and_migrate_v8_is_atomic_and_idempo
     for opener in (lambda: store.connect(v6_path), lambda: store.connect(v6_path, readonly=True)):
         with pytest.raises(store.UsageSchemaMismatchError) as refused:
             opener()
-        assert "expected user_version=8, found 6" in str(refused.value)
+        # [ap:40QKKD] rev 5 §2.3: usage store declared schema is user_version=9 (SCHEMA_VERSION=9).
+        assert "expected user_version=9, found 6" in str(refused.value)
 
     # 1. Atomicity: a crash after the breaking drops rolls the whole migration back.
     crash_path = tmp_path / "usage_crash.sqlite"
@@ -339,12 +340,13 @@ def test_at_pb05_readonly_connect_is_v7_only_and_never_writes(v6_ledger, tmp_pat
     finally:
         qconn.close()
 
-    # A brand-new file is created at v7 in one atomic transaction, and a second open is a plain read.
+    # A brand-new file is created at v9 in one atomic transaction ([ap:40QKKD] rev 5 §2.3),
+    # and a second open is a plain read.
     fresh = tmp_path / "fresh" / "usage.sqlite"
     fresh.parent.mkdir()
     db = store.connect(fresh)
     try:
-        assert _schema_version(db) == 8
+        assert _schema_version(db) == 9
         assert {"ingest_sessions", "ingest_files", "turns", "tool_calls"} <= {
             r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     finally:
