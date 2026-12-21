@@ -1,0 +1,16 @@
+[Unit]
+Description=OpenCode background service (opencode serve --service), started only by opencode_server.start_service
+After=network.target
+[Service]
+Type=notify
+NotifyAccess=main
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+WorkingDirectory=@HOME@
+Slice=engine-room.slice
+# The server's MCP children and any opencode-pty daemon it forks stay alive here.
+KillMode=process
+Restart=no
+TimeoutStartSec=infinity
+ExecStart=/bin/bash "@REPO@/scripts/restart_oc_server.sh" --unit-start

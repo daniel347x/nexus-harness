@@ -24,10 +24,10 @@ process in the affected group. It can pick a child or another command in that
 group, not necessarily the shell that started it. At the shared limit, a
 different agent's command may be the victim. This is not a session stop,
 automatic retry, or new tool timeout. The conversation can still receive a
-message. The hosts stay outside `engine-room-tools.slice`; at the exec boundary of
-host/daemon launchers, `scripts/memory_cap_host.py` escapes back into `/init.scope`
-(failing closed with `escape_failed` on any migration error), so host placement
-and warm handoff do not change.
+message. The hosts stay outside `engine-room-tools.slice`: the Claude host and
+OpenCode server start in their own systemd units under `engine-room.slice`.
+Only the proxy and Manager App retain `scripts/memory_cap_host.py`'s escape into
+`/init.scope` (failing closed with `escape_failed` on any migration error).
 
 ## One-time installation
 

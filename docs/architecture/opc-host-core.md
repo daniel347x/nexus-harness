@@ -60,7 +60,7 @@ flowchart TB
     HOST --> NEON
 ```
 
-The instance's kernel cgroup under `engine-room.slice` is independent of the caller's Neon scope, tools slice or `/init.scope`. The starter compares the one MainPID's kernel cgroup with that instance's systemd-reported `ControlGroup` from the same unit read, without constructing a slice path or scanning processes. `host_argv` and `escape_host` remain for non-Claude-host callers only. No production host `Popen`, ready pipe, per-start environment file or phase-based operation lookup remains; `spawn_fn` and the rig's pipe are test-only. A missing `health.operation_id` is a named refusal, not a phase lookup.
+The instance's kernel cgroup under `engine-room.slice` is independent of the caller's Neon scope, tools slice or `/init.scope`. The starter compares the one MainPID's kernel cgroup with that instance's systemd-reported `ControlGroup` from the same unit read, without constructing a slice path or scanning processes. `escape_host` remains for the proxy and Manager App only. No production host `Popen`, ready pipe, per-start environment file or phase-based operation lookup remains; `spawn_fn` and the rig's pipe are test-only. A missing `health.operation_id` is a named refusal, not a phase lookup.
 
 ## 3. Warm handoff: stop the host, not its native generations
 

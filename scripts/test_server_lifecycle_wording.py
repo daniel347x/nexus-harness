@@ -47,9 +47,10 @@ def test_no_handoff_default_path_keeps_the_offline_maintenance_stop_branch():
     )[0]
     for current in (
         "offline maintenance can also require the verified stop",
-        "`opencode service start`",
-        "no handoff and no stop is needed",
-        "`opencode service restart`",
+        "starts `oc-opencode.service` through `start_service`",
+        "no handoff or verified stop is selected",
+        "native `opencode service stop`",
+        "before settings and the same unit start",
         "not a certificate that every native turn",
     ):
         assert current in steps
@@ -74,4 +75,4 @@ def test_installer_step_does_not_teach_legacy_plugin_copying():
     assert "removes legacy copied companion plugins" in install
     assert "preserves foreign plugins" in install
     assert "agent_catalog.QUICK_WORKER_DIR/AGENTS.md" in install
-    assert "Phase A" in install
+    assert "quick directory is checked for existence and writability before installed mutations" in install

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bring every Engine Room service back after a reboot through its real owner, synchronously.
 # Starts systemd units (oc-engine.service, oc-manager-app.service, oc-payload-proxy.service),
-# OpenCode's native daemon (service start + one GET /api/info), the Claude host (claude_host.sh start,
+# OpenCode's unit owner (--start + one GET /api/info), the Claude host (claude_host.sh start,
 # synchronous on its ready pipe), one Windows Workflowy daemon start request under pwsh.exe, and
 # oc-standing-recover.service. Reports each answer and starts no Manager.
 # At Windows sign-in: scripts/windows/start_after_reboot_task.ps1 (-Install, -Enable).
@@ -31,19 +31,18 @@ else
   echo "Systemd services: systemctl start failed (exit $?)" >&2
 fi
 
-# 2. OpenCode native daemon: service start under service_env, then one GET /api/info.
+# 2. OpenCode native daemon: one start owner, then one GET /api/info.
 OPENCODE_BIN="$HOME/.opencode/bin/opencode"
 [ -x "$OPENCODE_BIN" ] || OPENCODE_BIN="$(command -v opencode || true)"
 if [ -n "$OPENCODE_BIN" ]; then
-  if python3 "$HERE/memory_cap_host.py" python3 "$HERE/service_env.py" --service opencode \
-      "$OPENCODE_BIN" service start; then
+  if bash "$HERE/restart_oc_server.sh" --start; then
     if OPENCODE_INFO="$(python3 -c 'import json, sys; sys.path.insert(0, sys.argv[1]); from oc_client import oc_info; print(json.dumps(oc_info(), ensure_ascii=False))' "$HERE")"; then
       echo "OpenCode service: started (/api/info: $OPENCODE_INFO)"
     else
       echo "OpenCode service: started, but GET /api/info failed (exit $?)" >&2
     fi
   else
-    echo "OpenCode service: '$OPENCODE_BIN service start' failed (exit $?)" >&2
+    echo "OpenCode service: 'restart_oc_server.sh --start' failed (exit $?)" >&2
   fi
 else
   echo "OpenCode service: no opencode binary at ~/.opencode/bin or on PATH" >&2

@@ -466,6 +466,14 @@ def test_replace_service_rotates_log_only_after_verified_stop_and_on_cold_c7_sta
     monkeypatch.setattr(server, "running_shell_jobs", lambda: set())
     monkeypatch.setattr(server, "ensure_service_settings", lambda: None)
     monkeypatch.setattr(server, "service_pid", lambda: 900)
+    monkeypatch.setattr(server, "_install_opencode_unit", lambda: None)
+    group = "/engine-room.slice/oc-opencode.service"
+    monkeypatch.setattr(server.oc_engine, "unit_state", lambda *_a, **_kw: {
+        "ok": True, "active_state": "active", "main_pid": 900, "result": "success",
+        "control_group": group, "exec_main_status": None,
+    })
+    monkeypatch.setattr(server.memory_cap_exec, "cgroup", lambda _pid: group)
+    unit_start = ["sudo", "-n", "systemctl", "start", "oc-opencode.service"]
 
     log_dir = tmp_path / ".local/share/opencode/log"
     log_dir.mkdir(parents=True)
@@ -473,7 +481,7 @@ def test_replace_service_rotates_log_only_after_verified_stop_and_on_cold_c7_sta
     prior = log_dir / "opencode.log.1"
 
     # Planned restart while running (warm=False, no handoff, no compact_store):
-    # presence of opencode.log forces stop_service_warm BEFORE rotation and opencode service start AFTER.
+    # presence of opencode.log forces stop_service_warm BEFORE rotation and the unit start AFTER.
     orig_maintain = server.maintain_stopped_store
     for warm in (False, True):
         current.write_text(f"payload warm={warm}\n", encoding="utf-8")
@@ -492,7 +500,7 @@ def test_replace_service_rotates_log_only_after_verified_stop_and_on_cold_c7_sta
         monkeypatch.setattr(server, "maintain_stopped_store", _track_maintain)
 
         def _fake_run(argv: list[str], **_kw: Any) -> Mock:
-            assert argv[-1] == "start", f"expected explicit start after offline rotation, got {argv}"
+            assert argv == unit_start, f"expected unit start after offline rotation, got {argv}"
             assert not current.exists() and prior.is_file()
             events.append("start")
             return Mock(returncode=0, stdout="ok", stderr="")
@@ -504,7 +512,7 @@ def test_replace_service_rotates_log_only_after_verified_stop_and_on_cold_c7_sta
         assert prior.read_text(encoding="utf-8") == f"payload warm={warm}\n"
 
     # Already-stopped OpenCode (old_pid=None, e.g. C7 stop -> restart_oc_server.sh):
-    # rotates offline BEFORE `opencode service start` without calling stop_service_warm.
+    # rotates offline BEFORE the unit start without calling stop_service_warm.
     current.write_text("pre-c7 log bytes\n", encoding="utf-8")
     events_cold: list[str] = []
     monkeypatch.setattr(
@@ -515,7 +523,7 @@ def test_replace_service_rotates_log_only_after_verified_stop_and_on_cold_c7_sta
     monkeypatch.setattr(server, "maintain_stopped_store", orig_maintain)
 
     def _cold_run(argv: list[str], **_kw: Any) -> Mock:
-        assert argv[-1] == "start"
+        assert argv == unit_start
         assert not current.exists() and prior.read_text(encoding="utf-8") == "pre-c7 log bytes\n"
         events_cold.append("start")
         return Mock(returncode=0, stdout="ok", stderr="")

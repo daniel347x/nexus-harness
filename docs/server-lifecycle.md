@@ -75,12 +75,15 @@ OpenCode process changes while workers run, or the default guarded restart when 
 wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh --warm"
 ```
 
-`--warm` runs the same throwaway-server probe and installer, asks the old service for a **PTY handoff**
+`--warm` runs the same throwaway-server probe and installer, installs `oc-opencode.service` before any stop,
+and asks the old service for a **PTY handoff**
 (`POST /api/experimental/persistent-pty/handoff`), then sends **SIGTERM** to the exact old service and waits for its
 exit, without a drain deadline or escalation. Only after it exits are service settings applied, the handoff ticket
 published where `opencode service start` reads it (`~/.local/state/opencode/service.json.pty-handoff`, OpenCode's
-own client format; after the settings, because `opencode service set` deletes it), and `opencode service start`
-called. Native `opencode service restart` can escalate to SIGKILL after about five seconds and never hands off; the
+own client format; after the settings, because `opencode service set` deletes it), and `start_service` starts
+`oc-opencode.service`. Its ExecStart runs native `service start` and sends `MAINPID` plus `READY=1`;
+the owner checks native pid/MainPID and kernel cgroup/ControlGroup equality once. Native `opencode service restart`
+can escalate to SIGKILL after about five seconds and never hands off; the
 warm route deliberately does not call it. The default guarded restart below hands shells over the same way.
 
 OpenCode 2 resumes interrupted turns itself at managed-server boot, usually within seconds, with a restart notice
@@ -328,16 +331,19 @@ The script:
    the explicit `--cwd` or the managed quick directory to the client as `location.directory`, without
    serializing managed lineage as native `parentID`. Caller arguments and installed files are
    not proof of effective native instruction loading; inspect the actual session separately.
+   It also installs the non-enabled `oc-opencode.service` before any old-server stop.
 5. Reloads the payload proxy via `systemctl reload oc-payload-proxy.service` when a provider routes through it (first:
    its drain has no deadline, a handoff ticket only 120 s).
 6. Asks the old service, when one runs, for a **PTY handoff**, as `--warm` does. A ticket selects the pidfd and I-9 verified SIGTERM
    stop and exact-exit wait. Without a ticket, offline maintenance can also require the verified stop: disabled
    snapshot cleanup, log rotation or `--compact-store`. After the stop, settings and any offline maintenance,
-   it attempts to publish any prepared ticket and invokes `opencode service start`. When an old service exists but
-   no handoff and no stop is needed, it applies the settings and invokes `opencode service restart`. With no old
-   service, it applies settings, performs applicable maintenance and starts one. The printed handoff path and later background-job
+   it attempts to publish any prepared ticket and starts `oc-opencode.service` through `start_service`.
+   When an old service exists but no handoff or verified stop is selected, it uses native `opencode service stop`
+   before settings and the same unit start. With no old service, it applies settings, performs applicable maintenance
+   and starts the unit. The printed handoff path and later background-job
    listing are not a certificate that every native turn or background task resumed, or that an idle owner was woken.
-7. Confirms the new server PID via one `GET /api/info`, verifies the loaded companion plugin RPC bundle, checks
+7. Requires the unit's MainPID to equal the native `GET /api/info` pid and its kernel cgroup to equal systemd's
+   actual `ControlGroup`, then confirms a new PID, verifies the loaded companion plugin RPC bundle, checks
    `/api/mcp` for a connected Workflowy MCP, and after a handoff reports whether the new server lists every handed
    background shell job. A disconnected Workflowy result returns `degraded` with exit 0 only when the
    initial remote-daemon check was unreachable; other disconnected cases raise. Successful degraded service startup
@@ -357,7 +363,7 @@ OpenCode; a changed tool catalog needs the affected client connection/catalog re
 
 ## The service's environment
 
-`opencode service start | restart` starts the new server with the environment the start builds for it, under the
+`oc-opencode.service` runs `--unit-start`, which builds the native `service start` environment, under the
 service's registered env (`opencode service get`; it wins), and every OpenCode shell, terminal and MCP child inherits
 the server's. Every restart (`--warm`, the guarded one, and `oc-opencode-restart.service`) runs its service commands on
 `service_env.service_environment("opencode")`: the systemd user manager's environment, less every name a runtime's
@@ -365,10 +371,10 @@ namespace claims, the names `config/native_surface.toml` declares for `opencode`
 copied from the calling shell, so no name of a calling session reaches the server, its shells or its MCP children,
 whatever a future version calls it. One names-only line records the build (counts and whether the manager had to be
 read from the starter). `start_after_reboot.sh` starts `oc-engine.service`, `oc-manager-app.service`,
-`oc-payload-proxy.service`, runs `opencode service start` through `memory_cap_host.py` and
-`service_env.py --service opencode`, starts the Claude host, requests the Windows Workflowy daemon, and starts
-`oc-standing-recover.service`. The upgrade smoke probe can also start a missing service, so it runs
-`service_env.py --service opencode` too. Nothing needs stripping by hand.
+`oc-payload-proxy.service`, calls `restart_oc_server.sh --start`, starts the Claude host, requests the Windows
+Workflowy daemon, and starts `oc-standing-recover.service`. Boot and replacement use one unit start owner,
+which checks native pid/MainPID and kernel cgroup/ControlGroup equality. The unit is never enabled.
+The upgrade smoke probe uses `oc_client.oc_info`, which never starts a missing service. Nothing needs stripping by hand.
 
 ## Claude host: a different warm boundary
 

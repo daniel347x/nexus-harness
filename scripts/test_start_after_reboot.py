@@ -39,18 +39,16 @@ elif name == "python3":
         assert "oc_info" in args[1]
         print('{"version":"2.5.1"}')
     else:
-        script_name = pathlib.Path(args[0]).name
-        assert script_name == "memory_cap_host.py", args
-        rest = args[1:]
-        assert rest[0] == "python3" and pathlib.Path(rest[1]).name == "service_env.py", args
-        assert rest[2:4] == ["--service", "opencode"], args
-        assert rest[5:] == ["service", "start"], args
-        record("opencode_service_start", rest[4:])
+        raise AssertionError(args)
 elif name == "bash":
     script_name = pathlib.Path(args[0]).name
-    assert script_name == "claude_host.sh", args
-    assert args[1:] == ["start"], args
-    print('{"schema":"claude-restart/1","operation_id":"op-boot","kind":"start","phase":"completed"}')
+    if script_name == "restart_oc_server.sh":
+        assert args[1:] == ["--start"], args
+        record("opencode_unit_owner", args)
+    else:
+        assert script_name == "claude_host.sh", args
+        assert args[1:] == ["start"], args
+        print('{"schema":"claude-restart/1","operation_id":"op-boot","kind":"start","phase":"completed"}')
 elif name == "wslpath":
     assert args[:1] == ["-w"], args
     print("Z:" + str(pathlib.Path(args[-1]).resolve()).replace("/", "\\"))
@@ -196,14 +194,14 @@ def test_boot_calls_standing_recover_unit_no_wait_ready_poll_or_pid_deletes(tmp_
         if name == "systemctl":
             assert wire[i - 1] == ["sudo", ["-n", "systemctl", *args]]
 
-    # OpenCode started once via service_env, followed by exactly one GET /api/info call.
-    assert sum(name == "opencode_service_start" for name, _ in wire) == 1
+    # OpenCode started once through its owner, followed by exactly one GET /api/info call.
+    assert sum(name == "opencode_unit_owner" for name, _ in wire) == 1
     assert sum(name == "python3" and args[:1] == ["-c"] and "oc_info" in args[1] for name, args in wire) == 1
 
     # Claude host started synchronously once (no health polling loop).
     bash_calls = [args for name, args in wire if name == "bash"]
-    assert len(bash_calls) == 1
-    assert Path(bash_calls[0][0]).name == "claude_host.sh" and bash_calls[0][1:] == ["start"]
+    assert len(bash_calls) == 2
+    assert Path(bash_calls[1][0]).name == "claude_host.sh" and bash_calls[1][1:] == ["start"]
 
     # Workflowy daemon invoked once synchronously with exact -File path.
     pwsh_calls = [args for name, args in wire if name == "pwsh.exe"]

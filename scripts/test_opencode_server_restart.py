@@ -59,7 +59,6 @@ def test_tracked_origin_drives_service_settings_and_pty_source(tmp_path, monkeyp
     routes.write_text(json.dumps({'schema': 'transport-routes/1', 'opencode_base': base}))
     monkeypatch.setattr(s.transport_routes, 'DATA_PATH', routes)
     monkeypatch.setattr(s, 'service_env', lambda: {})
-    monkeypatch.setattr(s, 'host_argv', lambda argv: argv)
     calls = []
 
     def run(argv, **kwargs):
@@ -152,7 +151,8 @@ def test_no_active_list_refusal_or_60s_sleep_poll(tmp_path, monkeypatch):
     assert "oc_status" not in source
     assert "/api/session/active" not in source
     # The one wait allowed: while_opencode_loads, the re-read while OpenCode 2.5.1 is still loading agents and plugins.
-    assert source.count("time.sleep") == 1 and "time.sleep(0.25)" in source.split("def while_opencode_loads", 1)[1].split("\ndef ", 1)[0]
+    assert source.count("time.sleep") == 2 and "time.sleep(0.25)" in source.split("def while_opencode_loads", 1)[1].split("\ndef ", 1)[0]
+    assert "sleep=time.sleep" in source.split("def read_mcp_states", 1)[1].split("\ndef ", 1)[0]
 
     # replace_service calls service_pid ONCE after opencode service start and raises immediately if PID did not change.
     monkeypatch.setattr(s, "HOME", tmp_path)
@@ -160,6 +160,11 @@ def test_no_active_list_refusal_or_60s_sleep_poll(tmp_path, monkeypatch):
     monkeypatch.setattr(s, "request_pty_handoff", lambda pid: (None, "no handoff"))
     monkeypatch.setattr(s, "stop_service_warm", lambda *a, **kw: None)
     monkeypatch.setattr(s, "ensure_service_settings", lambda: None)
+    monkeypatch.setattr(s, "_install_opencode_unit", lambda: None)
+    state = {'ok': True, 'active_state': 'active', 'result': 'success', 'main_pid': 900,
+             'control_group': '/fixture/unit', 'exec_main_status': None}
+    monkeypatch.setattr(s.oc_engine, "unit_state", lambda *a, **kw: state)
+    monkeypatch.setattr(s.memory_cap_exec, "cgroup", lambda pid: '/fixture/unit')
 
     calls: list[list[str]] = []
 
@@ -180,6 +185,7 @@ def test_no_active_list_refusal_or_60s_sleep_poll(tmp_path, monkeypatch):
     # If the single GET /api/info still returns old_pid, replace_service refuses immediately with no sleep retry.
     stale_calls = Mock(return_value=100)
     monkeypatch.setattr(s, "service_pid", stale_calls)
+    state['main_pid'] = 100
     with pytest.raises(RuntimeError, match="did not report a new server PID"):
         s.replace_service(100, warm=True, cfg={})
     assert stale_calls.call_count == 1
@@ -200,7 +206,8 @@ def test_no_plugin_source_or_mcp_poll_loops(tmp_path, monkeypatch):
     source = SERVER_PY.read_text(encoding="utf-8")
     sh_source = RESTART_SH.read_text(encoding="utf-8")
     # The one wait allowed: while_opencode_loads, the re-read while OpenCode 2.5.1 is still loading agents and plugins.
-    assert source.count("time.sleep") == 1 and "time.sleep(0.25)" in source.split("def while_opencode_loads", 1)[1].split("\ndef ", 1)[0]
+    assert source.count("time.sleep") == 2 and "time.sleep(0.25)" in source.split("def while_opencode_loads", 1)[1].split("\ndef ", 1)[0]
+    assert "sleep=time.sleep" in source.split("def read_mcp_states", 1)[1].split("\ndef ", 1)[0]
     assert "except Exception" not in source
     for removed in (
         "billing-identity",

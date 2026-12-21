@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import pytest
 from urllib.parse import urlparse
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from functools import wraps
@@ -35,6 +36,18 @@ EMPTY_BUILD = service_env_module.Built(env={}, record={
     'fallback': False, 'path_skipped': []})
 BUILT_RECORD = {'service': 'opencode', 'inventory': '3f9a1c0b7e21', 'manager': ['HOME', 'PATH'],
                 'starter': ['TERM'], 'built': ['PATH'], 'set': [], 'fallback': False, 'path_skipped': []}
+
+UNIT_START = ['sudo', '-n', 'systemctl', 'start', 'oc-opencode.service']
+
+
+@pytest.fixture(autouse=True)
+def contained_start_boundary(monkeypatch):
+    """These legacy lifecycle tests isolate installation; the unit proof tests the real installer and reader."""
+    monkeypatch.setattr(s, '_install_opencode_unit', lambda: None)
+    monkeypatch.setattr(s.oc_engine, 'unit_state', lambda *a, **kw: {
+        'ok': True, 'active_state': 'active', 'main_pid': 456, 'result': 'success',
+        'control_group': '/fixture/opencode', 'exec_main_status': None})
+    monkeypatch.setattr(s.memory_cap_exec, 'cgroup', lambda pid: '/fixture/opencode')
 
 
 def fixture_agent(name, body='fixture body'):
@@ -91,7 +104,7 @@ def test_restart_maintenance_runs_after_exact_stop_and_before_ticket_publication
         monkeypatch.setattr(s, 'service_pid', lambda: 456)
 
         def run(argv, **kwargs):
-            assert argv[-1] == 'start', 'Maintenance needs an explicit stopped interval, even without a ticket.'
+            assert argv == UNIT_START, 'Maintenance needs the unit start after its explicit stopped interval.'
             events.append('start')
             return Mock(returncode=0, stdout='ok', stderr='')
 
@@ -116,7 +129,7 @@ def test_a_maintenance_failure_still_starts_the_service(tmp_path, monkeypatch, c
     run = Mock(return_value=Mock(returncode=0, stdout='ok', stderr=''))
     monkeypatch.setattr(s.subprocess, 'run', run)
     assert s.replace_service(123, warm=True, cfg={}, compact_store=True)[0] == 456
-    assert run.call_args.args[0][-1] == 'start'
+    assert run.call_args.args[0] == UNIT_START
     assert 'maintenance failed' in capsys.readouterr().out
 
 
@@ -149,13 +162,9 @@ CALLER_CGROUPS = {
     True: ('/engine.slice/engine-room.slice/engine-room-tools.slice/'
            'engine-room-tools-opencode_ses_fixture.slice/oc-mem-00000000000000000000000000000000.scope'),
 }
-HOST_WRAPPER = Path(__file__).resolve().with_name('memory_cap_host.py')
-
-
 def expected_service_argv(verb, *args, capped):
     """Exact worktree command, independent of the implementation's argv builder."""
-    command = [str(s.BINARY), 'service', verb, *args]
-    return [sys.executable, str(HOST_WRAPPER), *command] if capped else command
+    return UNIT_START if verb == 'start' else [str(s.BINARY), 'service', verb, *args]
 
 
 class InstallTests(unittest.TestCase):
@@ -478,7 +487,7 @@ class CleanEnvironmentTests(unittest.TestCase):
         return out.getvalue()
 
     def test_every_service_and_proxy_command_runs_without_the_callers_session_identity(self):
-        for warm, ticket, last in ((False, False, 'restart'), (False, True, 'start'), (True, True, 'start'),
+        for warm, ticket, last in ((False, False, 'start'), (False, True, 'start'), (True, True, 'start'),
                                    (True, False, 'start')):
             for capped, group in CALLER_CGROUPS.items():
                 with self.subTest(warm=warm, ticket=ticket, capped=capped), \
@@ -487,7 +496,8 @@ class CleanEnvironmentTests(unittest.TestCase):
                     proxy_cmd = ['systemctl', 'reload', 'oc-payload-proxy.service']
                     origin = urlparse(s.transport_routes.opencode_base())
                     port = origin.port if origin.port is not None else {'http': 80, 'https': 443}[origin.scheme]
-                    expected = ([] if warm else [proxy_cmd]) + [
+                    expected = ([] if warm else [proxy_cmd]) + (
+                        [expected_service_argv('stop', capped=False)] if not warm and not ticket else []) + [
                         expected_service_argv('get', capped=False),
                         expected_service_argv('set', 'hostname', origin.hostname, capped=capped),
                         expected_service_argv('set', 'port', str(port), capped=capped),
@@ -497,7 +507,7 @@ class CleanEnvironmentTests(unittest.TestCase):
                     ]
                     self.assertEqual([cmd for cmd, _ in self.calls], expected)
                     for cmd, env in self.calls:
-                        if cmd[:1] == ['systemctl']:
+                        if cmd[:1] in (['systemctl'], ['sudo']):
                             self.assertIsNone(env, cmd)
                         else:
                             self.assertEqual(env, self.KEPT, cmd)
@@ -690,7 +700,7 @@ class LifecycleTests(unittest.TestCase):
         stop.side_effect = lambda pid, label: order.append(('stop', label))
         self.publish.side_effect = lambda rec: order.append(('publish', rec)) and None
         self.report.side_effect = lambda before: order.append(('report', before))
-        self.run.side_effect = lambda *a, **k: order.append(a[0][-1]) or Mock(returncode=0, stdout='ok', stderr='')
+        self.run.side_effect = lambda *a, **k: order.append('start' if a[0] == UNIT_START else a[0][-1]) or Mock(returncode=0, stdout='ok', stderr='')
         installed = s.install_files
         self.stack.enter_context(patch.object(s, 'install_files', side_effect=lambda: order.append('install') or installed()))
         self.stack.enter_context(patch.object(s, 'oc_info', return_value={'pid': 456, 'version': 'scratch'}))
@@ -704,16 +714,19 @@ class LifecycleTests(unittest.TestCase):
         return out.getvalue()
 
     def assert_service_argv(self, verb):
-        self.run.assert_called_once()
-        self.assertEqual(self.run.call_args.args[0], expected_service_argv(verb, capped=self.capped))
+        self.assertEqual(self.run.call_args.args[0], UNIT_START)
+        self.assertEqual(sum(call.args[0] == UNIT_START for call in self.run.call_args_list), 1)
+        self.assertTrue(all(call.args[0] in (UNIT_START, [str(s.BINARY), 'service', 'stop'])
+                            for call in self.run.call_args_list))
 
     @both_caller_placements
     def test_default_restart_without_a_handoff_keeps_todays_service_proxy_and_readiness_sequence(self):
         order = []
         stop = self.guarded_setup(order)
         out = self.invoke_out()
-        self.assertEqual(order, ['daemon', 'probe', 'install', 'proxy', ('handoff', 123), 'settings', 'restart'])
-        self.assert_service_argv('restart')
+        self.assertEqual(order, ['daemon', 'probe', 'install', 'proxy', ('handoff', 123), 'stop', 'settings', 'start'])
+        self.assert_service_argv('start')
+        self.assertEqual(self.run.call_args_list[0].args[0], [str(s.BINARY), 'service', 'stop'])
         stop.assert_not_called()
         self.assertIn('Restart path: no PTY handoff (scratch: no handoff route). Shell continuity was not established', out)
         self.assertNotIn('Warm', out)

@@ -129,3 +129,33 @@ sequenceDiagram
 | Stop-gated restart CLI | `restart_oc_server.sh` → `opencode_server.py` | `--after-stop --key KEY`, `--cancel-request ID --reason TEXT`, `--recover-run RUN_ID`, `--request-status [ID]`, `--drain-ready`, `--install-restart-unit` (`scripts/systemd/oc-opencode-restart.{service,timer}`). Read status exclusively via `Room.opencode_restart_request(s)`. |
 | ChatGPT account switch | `scripts/oc_chatgpt_accounts.py` | `use_account` / `_status_payload` over `Room` and OpenCode activation routes (zero private switch database). |
 | Probe cleanup safety | `oc_client.py::probe_delete` | Checks `_require_unrowed_in_room` before deleting a throwaway probe session so no managed `engine.sqlite3` session can be removed. |
+
+## 5. Where the OpenCode server is started, and its cgroup
+
+Companion-owned starts converge on `opencode_server.start_service` and one fixed `oc-opencode.service` under `engine-room.slice` (`[ap:7A95H3]` rev 1). The unit is installed before any old-server stop and is never enabled. OpenCode's own readiness runs inside its ExecStart; no caller-owned production starter remains.
+
+```mermaid
+flowchart TB
+    CALLERS["restart_oc_server.sh modes · oc_upgrade.sh · c7_rollback.sh<br/>oc-opencode-restart --drain-ready"]
+    BOOT["start_after_reboot.sh -> --start<br/>existing server: check only; absent: install and start"]
+    RS["replace_service · install unit first<br/>old stop: stop_service_warm or opencode service stop"]
+    OWN["start_service: sudo -n systemctl start oc-opencode.service<br/>one unit_state + one /api/info read<br/>MainPID == api pid and cgroup(MainPID) == ControlGroup"]
+    UNIT["oc-opencode.service · engine-room.slice<br/>Type=notify · KillMode=process · Restart=no"]
+    US["--unit-start: native service start (service_env, 120 s)<br/>MAINPID=api pid, READY=1"]
+    SRV["opencode serve --service + MCP children (+ pty daemon it forks)"]
+    CLIENT["raw native start or client autostart while absent<br/>manual bypass: owner reports a mismatch, never stops it"]
+    CALLERS --> RS --> OWN --> UNIT --> US --> SRV
+    BOOT --> OWN
+    CLIENT -.-> OWN
+```
+
+| Companion caller's cgroup | The new server's cgroup |
+|---|---|
+| `engine-room-tools.slice` or below | systemd's actual `ControlGroup` for `oc-opencode.service` |
+| an `oc-neon-*.scope` | the same OpenCode unit, never the Neon scope |
+| `oc-opencode-restart.service` (the drain) | the same OpenCode unit, outside the drain's `KillMode=control-group` |
+| `/non-systemd` or `/init.scope` | the same OpenCode unit |
+
+The kernel's `0::` membership must equal systemd's actual `ControlGroup`; no path is constructed. A failed or timed-out native start maps to the existing exceptions, and an incomplete read remains not known; nothing retries or stops a foreign server. `KillMode=process` preserves MCP children and a forked PTY daemon across main-process replacement. An already-existing PTY daemon stays where it was and is re-adopted through today's ticket (`opc-pty.md` §1).
+
+The supported manual start is `restart_oc_server.sh --start`. Raw native `service start|restart` and native client autostart while the server is absent remain upstream manual bypasses. The owner detects, but does not prevent or repair, that placement. Upgrade smoke reads use non-autostarting `oc_client.oc_info`; only the isolated handoff check supplies its own `start_fn`.
