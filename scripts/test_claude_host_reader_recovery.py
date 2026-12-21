@@ -372,6 +372,8 @@ def test_p2b_fatal_reader_error_is_visible_and_fails_pending_calls(
                 session.rpc("interrupt", {}, rpc_id="pending")
                 if neon else session.run_control("interrupt", {}, request_id="pending")
             )
+            if not neon:
+                session.one_shot_future = asyncio.get_running_loop().create_future()
             try:
                 await _wait(lambda: bool(session.pending if neon else session.controls_pending))
                 calls = []
@@ -394,6 +396,10 @@ def test_p2b_fatal_reader_error_is_visible_and_fails_pending_calls(
                 with pytest.raises(host_mod.SendBusy) as failed:
                     await asyncio.wait_for(pending, timeout=0.5)
                 assert failed.value.code == "reader_failed"
+                if not neon:
+                    with pytest.raises(host_mod.SendBusy) as writer_failed:
+                        await asyncio.wait_for(session.one_shot_future, timeout=0.5)
+                    assert writer_failed.value.code == "reader_failed"
                 if fault == "typed_non_lock":
                     assert len(calls) == 1, "SQLITE_ERROR must not retry even when its message says locked."
                     assert _row(store, session)["read_offset"] == 0
@@ -453,6 +459,15 @@ def test_p2c_real_store_lock_storm_needs_single_host_db_worker(
             await _wait(lambda: all(s.process.stdout.checkpoint > 0 for s in sessions_live))
             errors.clear()
             touches.clear()
+            hook_session = sessions_live[2]
+            artifact = Path(hook_session.run_dir)
+            tpath = artifact / "transcript_full.jsonl"
+            tpath.touch()
+            hook_payload = {
+                "hookEventName": "PreInvocation", "conversationId": hook_session.engine_session_id,
+                "artifactDirectoryPath": str(artifact), "transcriptPath": str(tpath),
+                "cwd": str(tmp_path), "stepIdx": 1,
+            }
             ready = threading.Event()
             release = threading.Event()
 
@@ -474,8 +489,12 @@ def test_p2c_real_store_lock_storm_needs_single_host_db_worker(
                 preflight = asyncio.create_task(host._resolve_claude_preflight(
                     mode="launch", role="worker", canonical_model="anthropic/claude-opus-4-6",
                 ))
+                hook = asyncio.create_task(host.antigravity._handle_hook(
+                    execution_id=hook_session.execution_id, generation=1,
+                    binding=hook_session.binding, raw=json.dumps(hook_payload),
+                ))
                 await asyncio.sleep(0.65)
-                await preflight
+                background_results = await asyncio.gather(preflight, hook, return_exceptions=True)
                 await _wait(lambda: all(
                     s.tasks[1].done() or s.process.stdout.checkpoint == Path(s.spool_path).stat().st_size
                     for s in sessions_live
@@ -484,6 +503,7 @@ def test_p2c_real_store_lock_storm_needs_single_host_db_worker(
                 release.set()
                 await asyncio.to_thread(holder.join)
             if workers == 1:
+                assert not any(isinstance(result, BaseException) for result in background_results)
                 assert not any(isinstance(exc, store_mod.StoreError) for exc in errors)
                 assert any(is_sqlite_locked(exc) for exc in errors)
                 assert host.health()["reader_errors"] == []
