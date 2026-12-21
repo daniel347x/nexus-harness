@@ -919,7 +919,7 @@ context at the run's first and last model response and its wall clock: phases ar
 does not classify. Forks start at their own launch message (or original launch time): copied base history contributes
 neither runs nor minutes. Their first context includes the inherited material already in memory; their growth and
 phases describe only their own work. Missing fork provenance keeps the legacy calculation. **A GPT session**
-(OpenCode, model `openai/…`/`…gpt…`, else a Sol/Astra agent name; `oc_telemetry.is_gpt`), whatever its role, has a
+(an OpenCode session whose recorded model is recognized by `oc_telemetry.is_gpt`), whatever its role, has a
 second line under each run: where that run's time went, `wall · wait 2.4m 7% · think 1.6m 5% · write 2.5m 8% · tools 1.4m 4% · helpers 24m 75%`
 (minutes, shares of wall: first-output wait, thinking, writing tool calls, own tool execution, helper waits).
 Helpers separate pure foreground seat waits and idle gaps tied by shell ID to a successful background seat-wait
@@ -931,21 +931,11 @@ the run's own `oc.sh telemetry --sid … --phases` totals (`oc_telemetry.pane_st
 the run's window; the hover/tap view adds the long form, step counts and the exact command). It spans from the moments'
 column (`.tele-phases`), wrapping between its parts. A step still running is not extrapolated; a matched background
 completion can add observed helper idle through its notification even after the last completed step, so a live
-run's line grows with each telemetry refresh. **A Claude session** has the same second line, measured from the host's
-retained stream records (`host.sqlite3`'s `events` and the `stdout.bin` byte ranges they name) over that run's own
-window, through the same `pane_stream_phases` funnel: **wait** is each attempt's own first output (`message_start`
-`ttft_ms`, retries kept apart), **think** is the native thinking window between a thinking block's open and close
-(narration blocks excluded, so it is a span and not pure compute), **write** is observed `tool_use` block start to
-input stop (a buffered burst can hide earlier generation, and is flagged rather than guessed), **tools** is
-permission-reply dispatch to result, with a flagged arguments-complete fallback when no dispatch witness exists—not
-tool-body-only. Helpers/idle/other and active time follow the GPT rules above. Where a clock is buffered, missing,
-collected (`stream_deltas_collected`: fragment stats unknown, boundary clocks and final tool-input
-classification preserved, cached by own-session `working_store` revision), or the native thinking
-duration disagrees with its host-arrival span, the hover/tap view names it rather
-than guessing, and a transcript-only run (no host recording) shows
-`phases unavailable · no host stream recording` in place of its line. Fork generations count only their own events;
-resume generations have individual phase lines even inside one job-context segment, each with its own CLI window.
-On **both** backends (and OpenCode helper rows on any model), tools retain their total and add
+run's line grows with each telemetry refresh. **A Claude session** receives `phases unavailable` for each
+run segment through `claude_pane_phases`, with its `oc.sh telemetry --sid SID --phases` command. This path reads
+no host-stream clocks and supplies no measured wait/thinking/writing/tool split. Native Claude token usage
+remains a separate report (`oc.sh claude_usage`).
+For entries with measured stream phases, tools retain their total and add
 `(tests …m; refresh …m; other …m)`: tests are blocking pure executed test-runner calls; refresh is blocking map
 refresh wrappers/direct launches/job-status calls. Only executed argv count; quoted mentions do not.
 Test/work mixtures stay wholly in other tools with `mixed_test_work`; refresh/work mixtures do too, with `mixed_refresh_work`.

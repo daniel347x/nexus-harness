@@ -1692,16 +1692,17 @@ A follow-up job in the same session shows `carried` context, never start-up. ⚑
 resting on shell parsing, or report writes before the last edit); `--full` shows each boundary's message index
 (`oc.sh peek --sid … --at N` checks it), the phase table, growth by activity, top 5 largest items (KB), helpers and every
 flag (bounded to the newest 10 job segments by default; `--all` uncaps). `--json` is the same data, one record per segment plus a roll-up (schema `oc-telemetry/1`, for the pane).
-Only implementers' job-context phases are classified in this default view. **The pane** shows it on every
-program-tree row (desktop sidebar and phone Programs) through `pane_program` / `pane_session`, the library entry it
-calls in-process: these same fields for implementer jobs, and for every other role only its context at each job
-segment's first and last response and its wall clock (transcription-pane README, History page). Roles come from the session title,
-the socket's title or its `session_role:` line. A quick worker's role is the role word there; one with no role word
-stays unclassified, and the pane shows its context and wall clock only, not an implementer phase split. Each flat RESULT leg is a job socket; leg/unit labels come from its
+Only implementers' job-context phases are classified in this default view. The App computes per-program or
+per-session entries through `pane_program` / `pane_session` in process, returning explicit read problems with
+the available entries. Implementer entries can carry job phases; other readable roles receive basic recorded
+context and time facts. Roles come from Room's recorded role and codebook row, not session titles or socket prose.
+A generic or missing role can be refined by its recorded row; with neither fact, the role stays unclassified.
+Each flat RESULT leg is a job socket; leg/unit labels come from its
 title, and same-session follow-ups remain separate jobs.
 `oc.sh telemetry` is always live and uncached (no local cache directory and no sweep verb; `--no-cache` is accepted as a
-compatibility no-op). `--pane-batch` serves the Manager App's batch child (JSON requests on stdin, JSON lines on
-stdout). Rules and evidence: the feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests:
+compatibility no-op). The separate `--pane-batch --json` interface accepts JSON requests on stdin and emits JSON
+lines on stdout. Current App requests call the pane computation functions directly. Rules and evidence:
+the feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests:
 `bash scripts/run_tests.sh scripts/test_oc_telemetry.py` (frozen golden sessions under `scripts/fixtures/telemetry/`).
 
 **Stream/tool timing, for any role on supported backends:** `oc.sh telemetry --sid SID --phases` reports wall-clock minutes and
