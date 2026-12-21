@@ -172,6 +172,17 @@ def _open_world(tmp_path: Path) -> tuple[Store, Room, Desk, dict[str, Any]]:
         )
         tx.execute("UPDATE sessions SET seat_input = ? WHERE id = 'ses_prog_open'", (int(cur.lastrowid),))
 
+    with store.write("state") as tx:
+        tx.execute(
+            "UPDATE sessions SET live_state=CASE WHEN close_requested_at IS NULL THEN 'running' ELSE 'stopped' END, "
+            "last_activity_at=100.0, close_requested_at=NULL, close_requested_by=NULL"
+        )
+    with store.write("purge") as tx:
+        for sid in ("ses_asker_closed", "ses_prog_closed"):
+            tx.execute(
+                "INSERT INTO purges(target, engine, state, plan_count, members_json) "
+                "VALUES (?, 'opencode', 'purged', 0, '[]')", (sid,),
+            )
     room = Room.over(store)
     desk = Desk(store, ensure_schema=False)
     desk.set_mode(
@@ -345,7 +356,7 @@ def test_desk_commit_ruling_answer_refuses_closed_ask_sender_without_bouncing(
                 now=310.0,
             )
 
-        assert exc_closed.value.code == "ask_sender_closed"
+        assert exc_closed.value.code == "ask_sender_deleted"
         assert "ses_asker_closed" in exc_closed.value.message
         assert "--deliver to-program" in exc_closed.value.message
         assert "--deliver to-manager" in exc_closed.value.message
@@ -353,7 +364,7 @@ def test_desk_commit_ruling_answer_refuses_closed_ask_sender_without_bouncing(
         assert exc_closed.value.details == {
             "root_message_id": ask_closed,
             "sender": "ses_asker_closed",
-            "sender_close_requested_at": 250.0,
+            "sender_purge_state": "purged",
             "sender_program": "[ap:PRGCLS]",
             "sender_seat": "program:[ap:PRGCLS]",
         }
@@ -391,7 +402,7 @@ def test_desk_commit_ruling_answer_refuses_closed_ask_sender_without_bouncing(
         )
         assert rc_plain == 1
         plain_cap = capsys.readouterr()
-        assert "REFUSED: ask_sender_closed:" in plain_cap.err
+        assert "REFUSED: ask_sender_deleted:" in plain_cap.err
         assert "ses_asker_closed" in plain_cap.err
         assert "[ap:PRGCLS]" in plain_cap.err
         assert "--deliver to-program" in plain_cap.err
@@ -419,14 +430,14 @@ def test_desk_commit_ruling_answer_refuses_closed_ask_sender_without_bouncing(
         assert rc_json == 1
         json_err = json.loads(capsys.readouterr().out)
         assert json_err["ok"] is False
-        assert json_err["error"]["code"] == "ask_sender_closed"
+        assert json_err["error"]["code"] == "ask_sender_deleted"
         assert json_err["error"]["details"]["sender"] == "ses_asker_closed"
         assert json_err["error"]["details"]["sender_program"] == "[ap:PRGCLS]"
         assert json_err["error"]["details"]["root_message_id"] == ask_closed
 
         # Verify parser --answer-found help documents closed-sender omission.
         rule_help = oc_desk.build_parser()._subparsers._group_actions[0].choices["rule"].format_help()
-        assert "closed" in rule_help.lower() and "--answer-found" in rule_help
+        assert "deleted" in rule_help.lower() and "--answer-found" in rule_help
 
         # (b) Unchanged open-sender deliver='answer' still succeeds cleanly.
         dr_open, ans_open, created_open = desk.commit_ruling(
@@ -481,9 +492,13 @@ def test_desk_commit_ruling_answer_refuses_closed_ask_sender_without_bouncing(
         desk.finish_run("DK-20261218-004102", caller=w2, env=_env(w2), now=340.0)
 
         # (d) Now close ses_asker_open and attempt a CQ-2 revision -> refuses ask_sender_closed before allocating DR id!
-        with store.write("state") as tx:
+        with store.write(("purge", "state")) as tx:
             tx.execute(
-                "UPDATE sessions SET close_requested_at = 345.0, close_requested_by = 'ses_primary' WHERE id = 'ses_asker_open'"
+                "UPDATE sessions SET live_state='stopped' WHERE id = 'ses_asker_open'"
+            )
+            tx.execute(
+                "INSERT INTO purges(target, engine, state, plan_count, members_json) "
+                "VALUES ('ses_asker_open', 'opencode', 'purged', 0, '[]')"
             )
         rel_closed_rev = desk.relay_from_primary(
             [ask_open],
@@ -514,9 +529,9 @@ def test_desk_commit_ruling_answer_refuses_closed_ask_sender_without_bouncing(
                 env=_env(w3),
                 now=360.0,
             )
-        assert exc_cq2_closed.value.code == "ask_sender_closed"
+        assert exc_cq2_closed.value.code == "ask_sender_deleted"
         assert exc_cq2_closed.value.details["sender"] == "ses_asker_open"
-        assert exc_cq2_closed.value.details["sender_close_requested_at"] == 345.0
+        assert exc_cq2_closed.value.details["sender_purge_state"] == "purged"
         assert _count_rows(store, "messages") == msgs_before_cq2
         assert _count_rows(store, "desk_rulings") == rulings_before_cq2
         assert _counter_value(store, "DR-19700101") == counter_before_cq2
@@ -656,7 +671,7 @@ def test_desk_commit_ruling_recorded_admits_closed_sender_ask_without_fake_answe
         assert ruling_a["found_answer_id"] is None
         assert ruling_a["ruling_message_id"] is None
         assert "sent" not in ruling_a
-        assert ruling_a.get("sender_closed") is True
+        assert ruling_a.get("sender_deleted") is True
 
         # Range 4A hydration parity & honest presentation preserved.
         stored_a = room.desk_ruling(ruling_a["id"])["data"]
@@ -678,7 +693,7 @@ def test_desk_commit_ruling_recorded_admits_closed_sender_ask_without_fake_answe
         assert retry_created_a is False
         assert retry_sent_a is None
         assert retry_a["id"] == ruling_a["id"]
-        assert retry_a.get("sender_closed") is True
+        assert retry_a.get("sender_deleted") is True
         assert _count_rows(store, "messages") == msgs_before_a
 
         # Mismatched retry (passing bogus answer_found or changed ruling) refuses ruling_payload_mismatch.
@@ -696,7 +711,7 @@ def test_desk_commit_ruling_recorded_admits_closed_sender_ask_without_fake_answe
         assert exc_retry_mis.value.code == "ruling_payload_mismatch"
 
         obl_a = room.ask_obligation(ask_closed_none)["data"]
-        assert obl_a["obligation_state"] == "recorded_sender_closed"
+        assert obl_a["obligation_state"] == "recorded_sender_deleted"
         assert obl_a["answer_id"] is None
         assert obl_a["recorded_ruling_id"] == ruling_a["id"]
 
@@ -742,13 +757,13 @@ def test_desk_commit_ruling_recorded_admits_closed_sender_ask_without_fake_answe
         assert out_b["deliver"] == "recorded"
         assert out_b["message_id"] is None
         assert out_b["created"] is True
-        assert out_b["sender_closed"] is True
+        assert out_b["sender_deleted"] is True
         assert _count_rows(store, "messages") == msgs_before_b
 
         # Tower B2 precedence: Priority 5 recorded_sender_closed wins over Priority 6 answer_returned,
         # while returned-answer evidence remains separately visible and ask leaves asks --unanswered.
         obl_b_after = room.ask_obligation(ask_closed_bounced)["data"]
-        assert obl_b_after["obligation_state"] == "recorded_sender_closed"
+        assert obl_b_after["obligation_state"] == "recorded_sender_deleted"
         assert obl_b_after["answer_id"] == bounced_ans_id
         assert obl_b_after["answer_state"] == "returned"
         assert obl_b_after["answer_returned_why"] == "session_closed"
@@ -812,7 +827,7 @@ def test_desk_commit_ruling_recorded_admits_closed_sender_ask_without_fake_answe
         )
         assert created_c is True and sent_c is None
         assert ruling_c["found_answer_id"] == active_ans_id
-        assert "sender_closed" not in ruling_c
+        assert "sender_deleted" not in ruling_c
         assert (
             f"Sent: recorded (existing answer M-{active_ans_id}; no Desk message sent)"
             in records.render_ruling_record(room.desk_ruling(ruling_c["id"])["data"])
@@ -1016,9 +1031,9 @@ def test_desk_commit_ruling_to_program_preserves_explicit_delivery_and_reports_d
         assert out_closed["deliver"] == "to-program"
         assert out_closed["recipient_disposition"]["target"] == "program:[ap:PRGCLS]"
         assert out_closed["recipient_disposition"]["delivery"] == "steer"
-        assert out_closed["recipient_disposition"]["disposition"] == "holder_closed"
+        assert out_closed["recipient_disposition"]["disposition"] == "target_deleted"
         assert out_closed["recipient_disposition"]["deliverable_now"] is False
-        assert out_closed["recipient_disposition"]["action_needed"] == "resume_required"
+        assert out_closed["recipient_disposition"]["action_needed"] == "none"
         assert out_closed["recipient_disposition"]["holder"] == "ses_prog_closed"
         assert room.active_answer_for(ask_to_closed)["code"] == "not_found"
         assert room.desk_relay_for_root(ask_to_closed)["data"]["transfer_kind"] == "ruling_to_program"

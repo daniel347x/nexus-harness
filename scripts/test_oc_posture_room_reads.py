@@ -676,6 +676,8 @@ def test_statements_program_reads_room_seat_and_session_with_requested_model():
     store = Store.memory()
     try:
         state_schema.ensure(store)
+        from engine.purge import ensure as ensure_purge
+        ensure_purge(store)
         alloc = Allocator(store)
         with store.write("state") as tx:
             tx.execute(
@@ -998,6 +1000,8 @@ def test_wo12_live_claude_readings_selected_logins_and_replay(tmp_path, monkeypa
     state_schema.ensure(store)
     alloc_schema.ensure(store)
     login_schema.ensure(store)
+    from engine.purge import ensure as ensure_purge
+    ensure_purge(store)
     with store.write("login") as tx:
         tx.execute(
             "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at) "

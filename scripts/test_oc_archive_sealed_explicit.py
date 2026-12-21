@@ -31,6 +31,8 @@ def run(coro):
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    from engine.purge import ensure as ensure_purge
+    ensure_purge(store)
     mark_schema.ensure(store)
     operations_schema.ensure(store)
     return store
@@ -321,6 +323,10 @@ def _seed_program_session(
             )""",
             (sid, engine, program, socket, close_requested_at),
         )
+        tx.execute(
+            "UPDATE sessions SET live_state=?, close_requested_at=NULL WHERE id=?",
+            ("stopped" if close_requested_at is not None else "running", sid),
+        )
 
 
 def test_sealed_export_refuses_open_sessions_including_opencode_not_known_and_room_error(
@@ -341,11 +347,11 @@ def test_sealed_export_refuses_open_sessions_including_opencode_not_known_and_ro
         room = Room.over(store)
 
         # Confirm the seeded OpenCode session is returned with process == "not known".
-        probe = room.open_sessions(program=PROG, live=False)
+        probe = room.running_sessions(program=PROG, live=False)
         assert probe["ok"] is True
         assert len(probe["items"]) == 1
         assert probe["items"][0]["process"] == "not known"
-        assert probe["items"][0]["close_requested_at"] is None
+        assert probe["items"][0]["live_state"] == "running"
 
         wf = FakeWF({})
         with pytest.raises(S.SealedArchiveRefused) as exc_open:
@@ -356,7 +362,7 @@ def test_sealed_export_refuses_open_sessions_including_opencode_not_known_and_ro
         # Closing the session clears the open_sessions hold.
         with store.write("state") as tx:
             tx.execute(
-                "UPDATE sessions SET close_requested_at = 250.0, close_requested_by = 'ses_mgr' WHERE id = ?",
+                "UPDATE sessions SET live_state = 'stopped' WHERE id = ?",
                 ("ses_oc_open_01",),
             )
         pdata = S._check_room_sealed_and_unkept(PROG, room=room)
@@ -370,7 +376,7 @@ def test_sealed_export_refuses_open_sessions_including_opencode_not_known_and_ro
             def marks(self, **kwargs):
                 return room.marks(**kwargs)
 
-            def open_sessions(self, **kwargs):
+            def running_sessions(self, **kwargs):
                 return {"ok": False, "code": "unknown_coverage", "message": "coverage unavailable"}
 
         with pytest.raises(S.SealedArchiveRefused) as exc_err:
@@ -378,7 +384,7 @@ def test_sealed_export_refuses_open_sessions_including_opencode_not_known_and_ro
         assert exc_err.value.code == "unknown_coverage"
         assert wf.calls == []
 
-        # Paginated Room.open_sessions pages to completion and catches an open session on page 2.
+        # Running inventory is one flat Room answer, not a historical keyset.
         seen_cursors: list[str | None] = []
 
         class PagedOpenSessionsRoom:
@@ -388,25 +394,23 @@ def test_sealed_export_refuses_open_sessions_including_opencode_not_known_and_ro
             def marks(self, **kwargs):
                 return room.marks(**kwargs)
 
-            def open_sessions(self, *, program=None, live=False, cursor=None):
+            def running_sessions(self, *, program=None, live=False, cursor=None):
                 seen_cursors.append(cursor)
-                if cursor is None:
-                    return {"ok": True, "items": [], "has_more": True, "next_cursor": "page-2"}
                 return {
                     "ok": True,
-                    "items": [{"id": "ses_oc_page2", "engine": "opencode", "process": "not known", "close_requested_at": None}],
+                    "items": [{"id": "ses_oc_page2", "engine": "opencode", "process": "not known", "live_state": "running"}],
                     "has_more": False,
                 }
 
         with pytest.raises(S.SealedArchiveRefused) as exc_paged:
             S._check_room_sealed_and_unkept(PROG, room=PagedOpenSessionsRoom())
         assert exc_paged.value.code == "program_has_open_sessions"
-        assert seen_cursors == [None, "page-2"]
+        assert seen_cursors == [None]
 
-        # has_more without advancing next_cursor refuses fail-closed.
+        # A malformed inventory still refuses before export.
         class BrokenCursorRoom(PagedOpenSessionsRoom):
-            def open_sessions(self, *, program=None, live=False, cursor=None):
-                return {"ok": True, "items": [], "has_more": True, "next_cursor": None}
+            def running_sessions(self, *, program=None, live=False, cursor=None):
+                return {"ok": True, "items": "invalid"}
 
         with pytest.raises(S.SealedArchiveRefused) as exc_bad_cursor:
             S._check_room_sealed_and_unkept(PROG, room=BrokenCursorRoom())

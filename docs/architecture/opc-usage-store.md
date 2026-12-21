@@ -1,4 +1,4 @@
-# Usage ledger (`usage.sqlite`): v8 ingest, `meter_builds` (`O4`), `Room.refusals` & `proxy_exchanges`, order-closed fold, and systemd units
+# Usage ledger (`usage.sqlite`): v9 lifecycle settlement, ingest, meter builds and readers
 
 **Beacon tag:** `opc-usage-store`.
 **Related diagrams:** [provider policy and billing](opc-provider-billing.md) (`opc-provider-billing`), [Neon usage](opc-neon-usage.md) (`opc-neon-usage`), [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [stores and retention](opc-stores.md) (`opc-stores`), [tripwire](opc-tripwire.md) (`opc-tripwire`).
@@ -7,6 +7,11 @@
 `usage.sqlite` aggregates billed and observed token, cost, login-observation, meter-build (`O4` N-5), and refusal analytics across all three engines from their own first-class records and `engine.sqlite3` (`Room`). Local start/admission/dispatch refusals arrive from F4 `refusals_events` (kept under O27 #9 with 30-day bounded retention), and upstream proxied refusals plus ChatGPT wire attribution arrive from H3 `proxy_exchanges`. Every folder scan, legacy host-receipt side read, per-call non-ChatGPT login-note JSONL reader (`[ap:HAOAN5]`), and unbounded fold tracking table is gone.
 
 ## 1. Units (`K1`/`J2`), first-class ingestors, `meter_builds` (`O4` N-5), order-closed fold, and readers
+
+The lifecycle delta is [ap:40QKKD] rev 3. Usage v9 is an explicit activation
+migration; this source view does not claim it ran on the live ledger. The
+concurrent usage-truth changes have their own integration and preserve their
+requested-effort and retired payer-attribution decisions.
 
 ```mermaid
 flowchart TB
@@ -24,10 +29,10 @@ flowchart TB
         CAT["Direct load_catalog exact-id pricing<br/>(zero snapshot TTL · zero memo · zero -fast strip)"]
     end
 
-    subgraph LEDGER["usage.sqlite · v8 Ingest, meter_builds (O4 N-5), Order-Closed Fold & Readers"]
+    subgraph LEDGER["usage.sqlite · v9 ingest, meter builds, order-closed fold and readers"]
         ING_T["usage_db_turns.py · usage_db_claude.py · usage_db_neon.py<br/>usage_db_login.py (chatgpt_login_observations from R11 proxy_exchanges + OpenCode API)<br/>usage_db_refusals.py (local Room.refusals cursor refusals:last_id +<br/>upstream Room.proxy_exchanges statuses 401/402/403/429/502/503/529)<br/>usage_db_store.record_meter_build / meter_builds_after (O4 N-5)"]
         FOLD["usage_db_horizon.py (build_lock · fold · prune_meter_builds · run_daily)<br/>order-closed fold with O(1) per-session fold_anchor_id +<br/>fail-closed config/usage.json meter_build_retention_days=30 (UsageConfigError)<br/>+ daily incremental vacuum (zero folded_rows table · zero time-ordered fold mark)"]
-        DB[("usage.sqlite (v8)<br/>calls · refusals · chatgpt_login_observations ·<br/>samples · meter_builds · folded summaries")]
+        DB[("usage.sqlite version 9<br/>calls · refusals · login observations · samples<br/>meter_builds · folded summaries · ingest generation marks")]
         READ["CLI readers and explicit SQL (query may write):<br/>oc.sh usage_db report | pace (display-only) | speed | rates | query<br/>oc.sh usage · oc_usage_ledger.py · allocator_telemetry.py (A2) ·<br/>oc_posture.py · Manager App analytics (9h) · oc_meter_check"]
     end
 
@@ -41,18 +46,23 @@ flowchart TB
     CAT --> ING_T
     ING_T --> FOLD --> DB --> READ
 ```
-Settlement beside the park (close spec `[ap:8A9S5O]` rev 14): `usage_db_sources`, not `sessions.park`, owns `ingest_sessions.parked_settled_generation` (usage store `user_version` 8; `oc.sh usage_db migrate` runs `usage_db_store.migrate_v8` once at activation).
+Lifecycle settlement belongs to `usage_db_sources`; Core stop acts never write
+the usage ledger. The existing column name `parked_settled_generation` is kept
+for its reversible per-generation mark, not as a second session state.
 
 ```mermaid
 flowchart LR
-    ROOM["Room.sessions_overlapping<br/>open_started_at still WHERE close_requested_at IS NULL"] --> SOURCES["usage_db_sources / settle_sessions"]
-    SOURCES -->|"g == parked_settled_generation: skip; never _finalize_open_rows"| INGEST["ingest_sessions"]
-    SOURCES -->|"generation g+1 is not that mark: read"| INGEST
-    INGEST -->|"flag set and process gone, OR purged"| SETTLED["settled_at permanent; nothing clears it"]
-    PARK["sessions.park"] -. "does not own parked_settled_generation" .-> SOURCES
+    ROOM["Room activity overlap, session and purge facts"] --> SOURCES["settle_sessions"]
+    SOURCES -->|"Claude or Neon stopped and process gone; one final read"| MARK["parked_settled_generation = g<br/>no finalization; no permanent settled_at"]
+    MARK -->|"same generation"| SKIP["skip already-read generation"]
+    MARK -->|"resume to g+1"| INGEST["read new native calls through existing file marks"]
+    SOURCES -->|"purged; all three engines"| SETTLED["finalize open rows; permanent settled_at"]
+    MIGRATE["oc.sh usage_db migrate -> migrate_v9(db, room)"] --> OLD{"close_and_gone row"}
+    OLD -->|"purged"| KEEP["leave terminal row unchanged"]
+    OLD -->|"not purged"| REOPEN["clear settled_at and reason<br/>mark current generation read through<br/>preserve finalized calls and incremental file marks"]
 ```
 
-- **Builder seams:** `settle_sessions` marks a parked Claude/Neon generation (`parked_generation == generation`, process `gone`) after one final read, as `parked_settled_generation = g`, without `_finalize_open_rows`; `parked_generation_settled` is the one skip predicate that `ingest_claude`, `ingest_neon` (each reporting `parked_skipped`) and `settle_sessions` apply. The permanent `settled_at` path (flag and gone, or purged) is unchanged and alone finalizes open rows.
+- **Builder seams:** `settle_sessions` reads `live_state == 'stopped'` and I-9 `gone` for either stop cause. `parked_generation_settled` remains the one ingest skip predicate. Only the `purged` path finalizes; `migrate_v9` reopens historical `close_and_gone` rows once without re-finalizing their old generation.
 
 
 ## 2. Retention (`O4` N-5, `C0`) and removed side inputs (`[ap:HAOAN5]`, `A3`/`A4`, O27 #9, H3)

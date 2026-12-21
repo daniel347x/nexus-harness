@@ -9,7 +9,7 @@ Admits ONLY declared writers per Unit 4 U4-P15 / O21 (Desk D-899 rev 1, packet-s
      forging stays on Design §6.5's same-user Tolerated line), or
   2. Kernel-attested `job:oc-upgrade-watch` (`engine.identity.attested_unit`).
 
-Checks subject `Room.session(subject_session, live=False).close_requested_at IS NULL` before capture
+Checks the subject's recorded purge and stop cause through Room before capture
 and again before `Mail.send` (skipping late side effects on closed sessions, never treating an
 unknown or missing subject as open). Zero broad exception swallows, zero receipt delivery status,
 zero env-based state-dir overrides, and zero birth-metadata arguments on Workflowy captures.
@@ -264,18 +264,12 @@ def _check_subject_open(
     store: Store,
     payload: Mapping[str, Any],
 ) -> tuple[str, Any]:
-    """Read subject session's close_requested_at strictly through Room (never treating unknown as open).
-
-    Returns (subject_session, close_requested_at):
-      - close_requested_at is None -> subject is positively known open.
-      - close_requested_at is not None -> subject is positively known closed (fence skips late effects).
-    Raises AlertRefused on missing/blank session id, missing session row (not_found), or Room error.
-    """
+    """Read only the subject's deletion and recorded act-stop cause through Room."""
     raw_subject = payload.get("session")
     if not isinstance(raw_subject, str) or not raw_subject.strip():
         raise AlertRefused(
             "subject_session_unknown",
-            "payload.session must be a non-empty session id to check close_requested_at",
+            "payload.session must be a non-empty session id to read the recorded stop cause",
         )
     subject_session = raw_subject.strip()
     ans = Room.over(store).session(subject_session, live=False)
@@ -286,14 +280,15 @@ def _check_subject_open(
             "subject_not_found" if code == "not_found" else code,
             f"subject session {subject_session!r}: {message}",
         )
-    return subject_session, ans["data"].get("close_requested_at")
+    data = ans["data"]
+    return subject_session, data.get("purge_state") == "purged" or data["ended_by_act"]
 
 
 # @beacon[
 #   id=opc-runon@publish_alert,
 #   slice_labels=opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Locked run-on alert publisher (U4-P15 / O21 Desk D-899 rev 1): validates repair_status verbatim, admits ONLY declared writers (I-3 session including OpenCode clean OPENCODE_SESSION_ID forwarding, or attested job:oc-upgrade-watch) before capture unless --no-notify or short joins only, checks subject Room.session(..., live=False).close_requested_at IS NULL before capture and again before Mail.send (skipping late effects on closed subjects and refusing unknown/missing subjects), pre-checks Room.message_by_key for Window B deduplication on --key, captures via WorkflowyHTTP with zero birth metadata, sends one keyed Mail.send notice to role:primary, and writes a fixed-path 7-key diagnostic receipt with zero delivery status or swallows.,
+#   comment=Publish a run-on alert through the declared writer and existing keyed Mail route. Check Room's deletion and ended_by_act facts before capture and send, preserving repair-status validation, key deduplication, Workflowy capture and diagnostic receipts without a retired close fence.,
 # ]
 async def publish_alert(
     payload: Mapping[str, Any],
@@ -337,15 +332,15 @@ async def publish_alert(
             except AlertRefused:
                 caller_id = None
 
-        # (3) Pre-capture subject close fence through the ONE Room path (never decide unknown as open).
-        subject_session, close_requested_at = _check_subject_open(cur_store, payload)
-        if close_requested_at is not None:
+        # The stored cause, not a reconciler's timing, decides late-generation effects.
+        subject_session, subject_ended = _check_subject_open(cur_store, payload)
+        if subject_ended:
             return {
                 "skipped": True,
-                "skip_reason": "subject_close_requested",
+                "skip_reason": "subject_ended",
                 "stage": "before_capture",
                 "subject_session": subject_session,
-                "close_requested_at": close_requested_at,
+                "subject_ended": subject_ended,
                 "alert_id": None,
                 "detected_at": None,
                 "source": dict(payload),
@@ -390,17 +385,17 @@ async def publish_alert(
         receipt_root = default_receipt_root() if root is None else Path(root)
         receipt_path = receipt_root / f"{alert_id}.json"
 
-        # (6) Re-check subject close fence immediately before Mail.send, then send notice when required.
+        # Re-read the same owner facts immediately before Mail.send.
         message_id: int | None = None
         if needs_notice:
-            subject_session, close_requested_at = _check_subject_open(cur_store, payload)
-            if close_requested_at is not None:
+            subject_session, subject_ended = _check_subject_open(cur_store, payload)
+            if subject_ended:
                 return {
                     "skipped": True,
-                    "skip_reason": "subject_close_requested",
+                    "skip_reason": "subject_ended",
                     "stage": "before_mail",
                     "subject_session": subject_session,
-                    "close_requested_at": close_requested_at,
+                    "subject_ended": subject_ended,
                     "alert_id": None,
                     "detected_at": None,
                     "source": dict(payload),

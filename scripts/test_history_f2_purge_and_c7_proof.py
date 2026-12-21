@@ -9,6 +9,7 @@ are ever touched.
 from __future__ import annotations
 
 import copy
+from dataclasses import asdict, replace
 import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -205,6 +206,17 @@ class _IsolatedEnv:
         supervision_schema.ensure(self.store)
         login_schema.ensure(self.store)
         self.room = Room.over(self.store)
+        self.settings = replace(oc_history_settings.load(), retention_days=1)
+        private_settings = asdict(self.settings)
+        for name, leaf in (
+            ('archive_path', 'archive.sqlite3'), ('export_dir', 'exports'),
+            ('originals_dir', 'originals'), ('library_dir', 'library'),
+            ('lock_dir', 'locks'), ('measure_dir', 'measure'),
+        ):
+            private_settings[name] = str(tmp_path / leaf)
+        settings_path = tmp_path / 'session-history.json'
+        settings_path.write_text(json.dumps(private_settings), encoding='utf-8')
+        monkeypatch.setattr(oc_history_settings, 'CONFIG_PATH', settings_path)
         self.settings = oc_history_settings.load()
         self.con = history.open_archive(self.settings.archive_path)
 
@@ -213,8 +225,8 @@ class _IsolatedEnv:
         with self.store.write('state') as tx:
             tx.execute(
                 'INSERT INTO sessions '
-                '(id, engine, role, generation, holds_seat, covered_seq, started_at, close_on_done) '
-                "VALUES (?, 'opencode', 'worker', 1, 0, 0, 100.0, 0)",
+                '(id, engine, role, generation, holds_seat, covered_seq, started_at, close_on_done, seat, live_state) '
+                "VALUES (?, 'opencode', 'manager', 1, 1, 0, 100.0, 0, 'role:primary', 'running')",
                 (self.caller_id,),
             )
 
@@ -303,13 +315,30 @@ class _IsolatedEnv:
                     stop_kind,
                 ),
             )
+            tx.execute(
+                "UPDATE sessions SET live_state=?, last_activity_at=100.0, "
+                "close_requested_at=NULL, close_requested_by=NULL WHERE id=?",
+                ('stopped' if close_requested_at is not None else 'running', sid),
+            )
 
     def close_via_x6(self, sid: str, *, now: float = 200.0) -> None:
         from engine import state as engine_state
         from engine.state import sessions as state_sessions
 
-        with self.store.write(engine_state.close_write_modules()) as tx:
-            state_sessions.request_close(tx, session=sid, by=self.caller_id, now=now)
+        with self.store.write(engine_state.park_write_modules()) as tx:
+            state_sessions.mark_stopped(
+                tx, session=sid, cause='act', by=self.caller_id,
+                env={'OPENCODE_SESSION_ID': self.caller_id}, now=now,
+            )
+        # Fixture for the existing pending-purge scenarios. Production now
+        # schedules this row in History Step 0, not in the stop hook.
+        with self.store.write('purge') as tx:
+            row = tx.execute("SELECT engine, engine_session_id FROM sessions WHERE id=?", (sid,)).fetchone()
+            tx.execute(
+                "INSERT INTO purges(target, engine, engine_session_id, state, plan_count) "
+                "VALUES (?, ?, ?, 'pending', 0) ON CONFLICT(target) DO NOTHING",
+                (sid, row['engine'], row['engine_session_id']),
+            )
 
     def mark_notice(self, key: str, state: str, *, returned_why: str | None = None) -> None:
         with self.store.write('state') as tx:
@@ -3405,10 +3434,10 @@ def test_sweep_purges_bounded_held_notice_preserves_stored_why_public_held_and_c
 
     real_eval = trim._eval_planning_predicate
 
-    def _hold_on_tx_recheck(reading, target, *, tx=None):
+    def _hold_on_tx_recheck(reading, target, *, tx=None, **kwargs):
         if target == recheck_sid and tx is not None:
             return ('tx_recheck_race:concurrent_hold', None)
-        return real_eval(reading, target, tx=tx)
+        return real_eval(reading, target, tx=tx, **kwargs)
 
     monkeypatch.setattr(trim, '_eval_planning_predicate', _hold_on_tx_recheck)
     sw_inline = trim.sweep_purges(**env.sweep_kwargs())

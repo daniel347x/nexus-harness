@@ -67,24 +67,30 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 [[extension_fillers]]
 piece = "F5"
 factory = "engine.supervision.hooks:build_f5_fillers"
-interfaces = ["X7", "X22"]
+interfaces = ["X1", "X2", "X3", "X5", "X7", "X13", "X19", "X20", "X22"]
 store_modules = ["supervision"]
 
 [[extension_fillers]]
 piece = "F8"
 factory = "engine.operations.fillers:build_f8_fillers"
-interfaces = ["X7"]
+interfaces = ["X1", "X5", "X7", "X21"]
 store_modules = ["operations"]
 
 [[extension_fillers]]
 piece = "F6"
 factory = "engine.desk.fillers:build_f6_fillers"
-interfaces = ["X18"]
+interfaces = ["X8", "X14", "X18"]
 store_modules = ["desk"]
 
 [[message_key_families]]
 piece = "F5"
 prefixes = ["deadline:", "base-gone:"]
+
+[[extension_fillers]]
+piece = "F4"
+factory = "engine.app.fillers:build_f4_fillers"
+interfaces = ["X14"]
+store_modules = []
 """,
         encoding="utf-8",
     )
@@ -126,6 +132,7 @@ def _seed_session(store: Store, sid: str, **changes: Any) -> None:
         "id": sid,
         "engine": "opencode",
         "role": "worker",
+        "parent": PRIMARY if sid != PRIMARY else None,
         "program_kind": "freestanding",
         "generation": 3,
         "drained_generation": 3,
@@ -212,7 +219,7 @@ def _message(store: Store, *, key: str, to: str, kind: str = "steer",
             'claims, passed_to, passed_seq, generation, passed_at) '
             'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (key, kind, sender, to, "Private lifecycle proof input.", wake,
-             "batch" if kind == "ring" else "steer", state, NOW - 10,
+             "steer", state, NOW - 10,
              1 if state == "passed" else 0, passed_to, passed_seq,
              3 if state == "passed" else None, NOW - 9 if state == "passed" else None),
         ).lastrowid)
@@ -570,7 +577,10 @@ def test_p12b_f5_act_stop_retires_its_base_ring_so_history_fact_three_passes(wor
         )
     assert room.trim_facts(sid)["data"]["has_waiting_ring"] is True
     with store.write(park_write_modules()) as tx:
-        sessions.mark_stopped(tx, session=sid, cause="act", actor=PRIMARY, now=NOW)
+        sessions.mark_stopped(
+            tx, session=sid, cause="act", actor=PRIMARY,
+            env={"OPENCODE_SESSION_ID": PRIMARY}, now=NOW,
+        )
     assert room.message(ring)["data"]["returned_why"] == "retired"
     facts = room.trim_facts(sid)
     assert facts["ok"] is True

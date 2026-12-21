@@ -265,19 +265,19 @@ def opencode_probe():
 
 
 def opencode_active_probe(room=None):
-    """Active OpenCode session count from Room.open_sessions(engine='opencode', live=False)."""
+    """Recorded running OpenCode session count from Room."""
     from engine.room import Room
     owned = room is None
     active_room = Room.open() if owned else room
     try:
-        ans = active_room.open_sessions(engine="opencode", live=False)
+        ans = active_room.running_sessions(engine="opencode", live=False)
         if not isinstance(ans, dict) or ans.get("ok") is not True:
             err = ans.get("error") if isinstance(ans, dict) else None
             msg = err.get("message") if isinstance(err, dict) else str(err or ans)
-            raise RuntimeError(f"Room.open_sessions(engine='opencode') failed: {msg}")
+            raise RuntimeError(f"Room.running_sessions(engine='opencode') failed: {msg}")
         items = ans.get("items")
         if not isinstance(items, list):
-            raise RuntimeError("Room.open_sessions(engine='opencode') returned no items list")
+            raise RuntimeError("Room.running_sessions(engine='opencode') returned no items list")
         return len(items)
     finally:
         if owned and hasattr(active_room, "close"):
@@ -769,7 +769,7 @@ def published_commit():
 #   id=oc-vitals@sample,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=The once-a-minute system telemetry sample (oc-vitals.timer): parallel probes (host health over claude_headless.host.SOCKET_PATH, OpenCode /api/info, Room.open_sessions(engine='opencode'), daemon control snapshot then tasklist, and one single-attempt MCP node.read via workflowy_endpoint), then /proc, deltas, and host health sub-records (slow_steps, observer, reader_fenced), one JSON line appended; zero per-probe timeouts (bounded by systemd TimeoutStartSec=).,
+#   comment=The existing minute telemetry sample probes host health, OpenCode info, Room running OpenCode sessions, daemon and system facts, then appends one JSON line with deltas and host health details; preserve the unit's existing timeout boundary.,
 # ]
 def sample(folder=None, slot=None, proc=PROC, *, room=None, config_path=None):
     """Take one sample and append it; one sampler at a time (a second exits at once)."""

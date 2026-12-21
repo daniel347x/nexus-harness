@@ -29,6 +29,7 @@ def _settings(tmp_path, **overrides):
     config = {
         'view_window_days': 7,
         'view_wide_window_days': 30,
+        'retention_days': 1,
         'export_grain': 'month',
         'export_dir': str(tmp_path / 'exports'),
         'originals_dir': str(tmp_path / 'originals'),
@@ -199,7 +200,8 @@ def _facts(**changes):
     data = {
         'id': 'ses-default',
         'holds_seat': False,
-        'close_requested_at': 10.0,
+        'live_state': 'stopped',
+        'last_activity_at': 10.0,
         'process': 'gone',
         'has_waiting_ring': False,
         'has_active_messages': False,
@@ -486,8 +488,8 @@ def test_native_claude_children_verify_under_the_recorded_parent_without_inventi
 
 
 @pytest.mark.parametrize('changes', [
-    {'holds_seat': True}, {'holds_seat': None}, {'close_requested_at': None},
-    {'close_requested_at': 'not known'}, {'process': 'alive'}, {'process': 'not known'},
+    {'holds_seat': True}, {'holds_seat': None}, {'live_state': 'running'},
+    {'live_state': None}, {'process': 'alive'}, {'process': 'not known'},
     {'has_waiting_ring': True}, {'has_waiting_ring': None}, {'marks': None},
 ])
 def test_unknown_or_holding_facts_cannot_become_eligible(tmp_path, changes):
@@ -560,9 +562,9 @@ def test_antigravity_purge_only_writes_no_original_and_waits_for_unit7_reduced_h
                 tx.execute(
                     "INSERT INTO sessions ("
                     "id, engine, role, generation, holds_seat, covered_seq, started_at, "
-                    "close_requested_at, program_kind, engine_session_id, transcript_path, "
-                    "boot_id, drained_generation, close_on_done"
-                    ") VALUES (?, 'antigravity', 'worker', 1, 0, 0, 100.0, 200.0, 'freestanding', NULL, NULL, 'prior-boot', 1, 0)",
+                    "live_state, program_kind, engine_session_id, transcript_path, "
+                    "boot_id, drained_generation, close_on_done, last_activity_at"
+                    ") VALUES (?, 'antigravity', 'worker', 1, 0, 0, 100.0, 'stopped', 'freestanding', NULL, NULL, 'prior-boot', 1, 0, 100.0)",
                     (ident,),
                 )
                 tx.execute(
@@ -673,7 +675,7 @@ def test_restore_precutover_antigravity_original_files_only_and_refuses_postcuto
     try:
         key, ident, host_uuid, native_id, record, path = _antigravity_original(settings, 31, with_run=True)
         _insert_session(con, key, 'antigravity', ident, created_at=CREATED, pruned_at=555)
-        room = FakeRoomSession({'ok': True, 'data': {'id': ident, 'close_requested_at': 123.0}})
+        room = FakeRoomSession({'ok': True, 'data': {'id': ident, 'live_state': 'stopped'}})
         host = FakeHost(state_root=host_state)
         sources = history.Sources(projects=projects)
         result = H.restore(key, con=con, settings=settings, sources=sources, host=host, room=room,
@@ -702,7 +704,7 @@ def test_restore_precutover_antigravity_original_files_only_and_refuses_postcuto
         # An original without run members needs no Host.health call at all.
         key2, ident2, host_uuid2, native_id2, _, _ = _antigravity_original(settings, 32, with_run=False)
         _insert_session(con, key2, 'antigravity', ident2, created_at=CREATED, pruned_at=556)
-        room2 = FakeRoomSession({'ok': True, 'data': {'id': ident2, 'close_requested_at': 9.0}})
+        room2 = FakeRoomSession({'ok': True, 'data': {'id': ident2, 'live_state': 'stopped'}})
         host2 = FakeHost(state_root=host_state)
         result2 = H.restore(key2, con=con, settings=settings, sources=sources, host=host2, room=room2,
                             antigravity_root=antigravity_root)
@@ -712,7 +714,7 @@ def test_restore_precutover_antigravity_original_files_only_and_refuses_postcuto
         # Open or unknown Room answers hold with zero writes.
         key3, ident3, _, native_id3, _, _ = _antigravity_original(settings, 33, with_run=False)
         _insert_session(con, key3, 'antigravity', ident3, created_at=CREATED, pruned_at=557)
-        open_room = FakeRoomSession({'ok': True, 'data': {'id': ident3, 'close_requested_at': None}})
+        open_room = FakeRoomSession({'ok': True, 'data': {'id': ident3, 'live_state': 'running'}})
         held = H.restore(key3, con=con, settings=settings, sources=sources, host=FakeHost(),
                          room=open_room, antigravity_root=antigravity_root)
         assert held['conversations'][0]['outcome'] == 'held'

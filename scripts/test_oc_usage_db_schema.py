@@ -9,12 +9,12 @@ import usage_db_horizon
 import usage_db_store
 
 
-def test_fresh_open_stamps_user_version_v8(tmp_path):
+def test_fresh_open_stamps_user_version_v9(tmp_path):
     db_path = tmp_path / "fresh.sqlite"
     with usage_db_store.connect(db_path) as db:
-        assert usage_db_store.schema_version(db) == 8
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
-        assert usage_db_store.state_get(db, usage_db_store.SCHEMA_VERSION_KEY) == 8
+        assert usage_db_store.schema_version(db) == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert usage_db_store.state_get(db, usage_db_store.SCHEMA_VERSION_KEY) == 9
         # Declared v7 tables present, programs.kind & session_lines.program_shape absent.
         prog_cols = [d[0] for d in db.execute("SELECT * FROM programs LIMIT 0").description]
         line_cols = [d[0] for d in db.execute("SELECT * FROM session_lines LIMIT 0").description]
@@ -38,7 +38,7 @@ def test_mismatched_user_version_refuses_usage_schema_mismatch(tmp_path):
         usage_db_store.connect(db_path, readonly=True)
 
 
-def test_migrate_v8_drops_programs_kind_and_session_lines_program_shape_atomically(tmp_path):
+def test_migrate_v9_preserves_the_existing_layout_migration_atomically(tmp_path):
     db_path = tmp_path / "pre_v7.sqlite"
     raw = sqlite3.connect(db_path)
     raw.executescript(
@@ -59,14 +59,19 @@ def test_migrate_v8_drops_programs_kind_and_session_lines_program_shape_atomical
     raw.commit()
     raw.close()
 
-    receipt = usage_db_store.migrate_v8(db_path)
+    # This old layout has no ingest rows, so the migration needs no session read.
+    class EmptyRoom:
+        def session(self, *_args, **_kwargs):
+            pytest.fail("The empty legacy ingest inventory must not invent a session.")
+
+    receipt = usage_db_store.migrate_v9(db_path, EmptyRoom())
     assert receipt["migrated"] is True
-    assert receipt["version"] == 8
+    assert receipt["version"] == 9
     # Second migration call is an idempotent no-op.
-    assert usage_db_store.migrate_v8(db_path) == {"version": 8, "migrated": False}
+    assert usage_db_store.migrate_v9(db_path, EmptyRoom()) == {"version": 9, "migrated": False}
 
     with usage_db_store.connect(db_path, readonly=True) as db:
-        assert usage_db_store.schema_version(db) == 8
+        assert usage_db_store.schema_version(db) == 9
         prog_cols = [d[0] for d in db.execute("SELECT * FROM programs LIMIT 0").description]
         line_cols = [d[0] for d in db.execute("SELECT * FROM session_lines LIMIT 0").description]
         sess_cols = [d[0] for d in db.execute("SELECT * FROM sessions LIMIT 0").description]

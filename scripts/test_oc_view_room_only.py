@@ -66,7 +66,7 @@ class _FakeRoom:
             items.append(dict(row))
         return {"ok": True, "items": items, "has_more": False}
 
-    def open_sessions(self, *, engine=None, role=None, program=None, socket=None) -> dict:
+    def running_sessions(self, *, engine=None, role=None, program=None, socket=None) -> dict:
         items = []
         for s in self._sessions.values():
             if engine and s.get("engine") != engine:
@@ -473,6 +473,7 @@ def _seed_card_owner_world():
             "VALUES (?, 'opencode', ?, 'conductor', ?, 3, 1, 0, 'halted', ?, ?, 0, 'Conductor -003')",
             (s3, p3, f"program:{p3}", now - 190_000, now - 199_000),
         )
+        tx.execute("UPDATE sessions SET live_state='running', last_activity_at=COALESCE(stopped_at, started_at)")
 
     reports.open_report(r1, caller=s1, title="Card Owner Report", home_program=p1, state="writing", now=now - 1500)
     reports.land_report(
@@ -867,6 +868,8 @@ def test_historical_cards_without_program_rows_across_view_routes_over_real_room
     now = 1_800_000_000.0
     store = Store.open(tmp_path / "view_orphans.sqlite3", create=True)
     state_schema.ensure(store)
+    from engine.purge import ensure as ensure_purge
+    ensure_purge(store)
     ensure_mark_schema(store)
     cards = CardsStore(store, clock=lambda: now)
     ensure_reports_schema(store)

@@ -564,8 +564,12 @@ def _eligibility_hold(row, facts, *, con, settings, sources, exports, verify, au
         if holds_seat is True:
             return 'holds_seat', 'session holds a seat', 'session:' + str(row['id'])
         return 'holds_seat', 'holds_seat is not known', None
-    if facts.get('close_requested_at') in (None, 'not recorded', 'not known', 'not_recorded', 'not_known'):
-        return 'not_closed', 'close_requested_at is not recorded', None
+    if facts.get('live_state') != 'stopped':
+        return 'not_stopped', 'session is not stopped', None
+    if automatic:
+        age_hold = _retention_hold(facts, settings.retention_days)
+        if age_hold:
+            return age_hold, age_hold.replace('_', ' '), None
     process = facts.get('process')
     if process != 'gone':
         if process == 'alive':
@@ -881,10 +885,28 @@ def _print_report(report, *, dry_run=True):
 # ------------------------------------------------------------------ F2 §3.9.2 store predicates
 
 
-def _eval_facts_1_to_5(facts, *, allow_unrecorded_program=False):
+def _retention_hold(facts, retention_days, now=None):
+    """The automatic purge's age rule; explicit purges do not call this."""
+    if retention_days is None:
+        return 'retention_days_not_set'
+    activity = facts.get('last_activity_at')
+    if activity is None:
+        return 'last_activity_not_recorded'
+    stamp = datetime.now(timezone.utc).timestamp() if now is None else float(now)
+    if stamp - activity < retention_days * 86400:
+        return 'retention_not_elapsed'
+    return None
+
+
+def _eval_facts_1_to_5(facts, *, allow_unrecorded_program=False, automatic=False,
+                       retention_days=None, now=None):
     """Evaluate §3.9.2 facts 1-5 on one Room.trim_facts payload; return None or holding fact."""
-    if facts.get('close_requested_at') in (None, 'not recorded', 'not known', 'not_recorded', 'not_known'):
-        return 'not_closed'
+    if facts.get('live_state') != 'stopped':
+        return 'not_stopped'
+    if automatic:
+        hold = _retention_hold(facts, retention_days, now)
+        if hold:
+            return hold
     holds_seat = facts.get('holds_seat')
     if holds_seat is not False:
         return 'holds_seat' if holds_seat is True else 'holds_seat_not_known'
@@ -955,13 +977,15 @@ def _cohort_owner_ids(room, engine, target, engine_session_id, *, tx=None):
     return sorted(set(ids))
 
 
-def _eval_planning_predicate(room, target, *, tx=None):
+def _eval_planning_predicate(room, target, *, tx=None, retention_days=None, now=None):
     """Evaluate §3.9.2 planning predicate ONLY (facts 1-5, fact 7 store half, fact 8)."""
     try:
         facts = _read_trim_facts(room, target, tx=tx)
     except PurgeHold as hold:
         return hold.reason, None
-    hold = _eval_facts_1_to_5(facts, allow_unrecorded_program=False)
+    hold = _eval_facts_1_to_5(
+        facts, allow_unrecorded_program=False, automatic=True, retention_days=retention_days, now=now,
+    )
     if hold is not None:
         return hold, facts
     engine = facts['engine']
@@ -980,7 +1004,9 @@ def _eval_planning_predicate(room, target, *, tx=None):
             sib_facts = _read_trim_facts(room, owner_id, tx=tx)
         except PurgeHold as err:
             return f'sibling_unreadable:{owner_id}:{err.reason}', facts
-        sib_hold = _eval_facts_1_to_5(sib_facts, allow_unrecorded_program=False)
+        sib_hold = _eval_facts_1_to_5(
+            sib_facts, allow_unrecorded_program=False, automatic=True, retention_days=retention_days, now=now,
+        )
         if sib_hold is not None:
             return f'sibling_held:{owner_id}:{sib_hold}', facts
     pn_ans = (
@@ -2287,6 +2313,8 @@ def _verify_all_9_facts_in_tx(
     con=None,
     opencode_descendants=(),
     verified_descendants=None,
+    retention_days=None,
+    now=None,
 ):
     """Re-read ALL §3.9.2 facts 1-9 inside BEGIN IMMEDIATE before CAS into 'deleting'."""
     purge_ans = room.purge(target, tx=tx)
@@ -2309,7 +2337,10 @@ def _verify_all_9_facts_in_tx(
             raise PurgeHold(f'plan_notice_state:{mstate}')
 
     facts = _read_trim_facts(room, target, tx=tx)
-    hold_15 = _eval_facts_1_to_5(facts, allow_unrecorded_program=not automatic)
+    hold_15 = _eval_facts_1_to_5(
+        facts, allow_unrecorded_program=not automatic, automatic=automatic,
+        retention_days=retention_days, now=now,
+    )
     if hold_15 is not None:
         raise PurgeHold(hold_15)
 
@@ -2329,7 +2360,10 @@ def _verify_all_9_facts_in_tx(
     for oid in owners:
         ofacts = facts if oid == target else _read_trim_facts(room, oid, tx=tx)
         if oid != target:
-            shold = _eval_facts_1_to_5(ofacts, allow_unrecorded_program=False)
+            shold = _eval_facts_1_to_5(
+                ofacts, allow_unrecorded_program=False, automatic=automatic,
+                retention_days=retention_days, now=now,
+            )
             if shold is not None:
                 raise PurgeHold(f'sibling_held:{oid}:{shold}')
         if engine in ('claude', 'antigravity'):
@@ -2365,7 +2399,10 @@ def _verify_all_9_facts_in_tx(
         desc_sess = room.session(desc_id, tx=tx, live=False)
         if isinstance(desc_sess, dict) and desc_sess.get('ok') is True:
             dfacts = _read_trim_facts(room, desc_id, tx=tx)
-            dhold = _eval_facts_1_to_5(dfacts, allow_unrecorded_program=not automatic)
+            dhold = _eval_facts_1_to_5(
+                dfacts, allow_unrecorded_program=not automatic, automatic=automatic,
+                retention_days=retention_days, now=now,
+            )
             if dhold is not None:
                 raise PurgeHold(f'descendant_held:{desc_id}:{dhold}')
             du_ans = room.purge_uses_active('opencode', desc_id, tx=tx)
@@ -2643,7 +2680,11 @@ def _execute_rowed_purge(
     cutover_boot = _cutover_boot_id(room)
 
     # Pre-archive / pre-lock checks
-    hold_15 = _eval_facts_1_to_5(facts, allow_unrecorded_program=not automatic)
+    hold_15 = _eval_facts_1_to_5(
+        facts, allow_unrecorded_program=not automatic, automatic=automatic,
+        retention_days=settings.retention_days,
+        now=datetime.fromisoformat(now_iso.replace('Z', '+00:00')).timestamp(),
+    )
     if hold_15 is not None:
         raise PurgeHold(hold_15)
 
@@ -2680,6 +2721,8 @@ def _execute_rowed_purge(
                 prow, _ = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=automatic, expected_states=expected_states,
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
+                    retention_days=settings.retention_days,
+                    now=datetime.fromisoformat(now_iso.replace('Z', '+00:00')).timestamp(),
                 )
                 cur = tx.execute(
                     "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, "
@@ -2742,6 +2785,8 @@ def _execute_rowed_purge(
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
                     opencode_descendants=parent_first,
                     verified_descendants=descendant_states,
+                    retention_days=settings.retention_days,
+                    now=datetime.fromisoformat(now_iso.replace('Z', '+00:00')).timestamp(),
                 )
                 cur = tx.execute(
                     "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, "
@@ -2874,6 +2919,8 @@ def _execute_rowed_purge(
                     room, target, tx=tx, automatic=automatic, expected_states=expected_states,
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
                     native_already_purged=True,
+                    retention_days=settings.retention_days,
+                    now=datetime.fromisoformat(now_iso.replace('Z', '+00:00')).timestamp(),
                 )
                 tx_esid = tx_facts.get('engine_session_id')
                 if tx_esid != esid:
@@ -2918,6 +2965,8 @@ def _execute_rowed_purge(
                     room, target, tx=tx, automatic=automatic, expected_states=expected_states,
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
                     require_history_capture=True, con=con,
+                    retention_days=settings.retention_days,
+                    now=datetime.fromisoformat(now_iso.replace('Z', '+00:00')).timestamp(),
                 )
                 tx_esid = tx_facts.get('engine_session_id')
                 if tx_esid != esid:
@@ -3400,59 +3449,32 @@ def _format_plan_notice_body(planned_entries, held_entries, *, actor='job:oc-his
 
 
 # @beacon[
-#   id=history-trim@_page_everyday_unclosed,
+#   id=history-trim@_page_retention_candidates,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=The sweep's parked-candidate selection (spec [ap:8A9S5O] rev 14): pages Room.parked_sessions(reason='everyday') to completion and keeps rows whose terminal close flag is still unset. Everyday only; idle-parked rows are never selected (that product question is escalated to the Manager).,
+#   comment=Page stopped sessions whose recorded activity has reached Dan's retention age, before the empty-purge return. This selects pending candidates without stopping sessions or interpreting retired park and close facts.,
 # ]
-def _page_everyday_unclosed(reading):
-    """Ids of everyday-parked sessions whose close flag is unset, from Room.parked_sessions (bounded keyset)."""
+def _page_retention_candidates(reading, inactive_before):
+    """Read every bounded stopped-session page at the retention cutoff."""
     found, cursor = [], None
     while True:
-        page = reading.parked_sessions(reason='everyday', limit=200, cursor=cursor, live=False)
+        page = reading.stopped_sessions(inactive_before=inactive_before, limit=200, cursor=cursor, live=False)
         if not isinstance(page, dict) or page.get('ok') is not True or not isinstance(page.get('items'), list):
-            raise RuntimeError('Room.parked_sessions refused: ' + history.compact(page))
-        found.extend(row['id'] for row in page['items'] if row['close_requested_at'] is None)
+            raise RuntimeError('Room.stopped_sessions refused: ' + history.compact(page))
+        found.extend(page['items'])
         if not page['has_more']:
             return found
         next_cursor = page['next_cursor']
         if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
-            raise RuntimeError('Room.parked_sessions returned has_more without an advancing next_cursor')
+            raise RuntimeError('Room.stopped_sessions returned has_more without an advancing next_cursor')
         cursor = next_cursor
-
-
-# @beacon[
-#   id=history-trim@_close_everyday_target,
-#   slice_labels=opc-history,opc-trim,
-#   kind=ast,
-#   comment=Explicit oc.sh history purge's terminal close (spec [ap:8A9S5O] rev 14): when the rowed target is everyday-parked with its flag unset, calls oc_seat.close_session(..., env=<the same session env>, attested_actor=False) so Core request_close revalidates check_caller in its own write transaction (X6 then inserts the pending purge row). Active and idle rows are left to the existing trim facts; refusals return a held reason, never a flag clear.,
-# ]
-def _close_everyday_target(target, *, store, room, env):
-    """Close an unflagged everyday-parked target as the explicit purge's I-3 session caller; None or a held reason."""
-    ans = room.session(target, live=False)
-    if not isinstance(ans, dict) or ans.get('ok') is not True:
-        if _room_error_code(ans) == 'not_found':
-            return None
-        return 'room_unreadable:' + _room_error_text(ans)
-    row = ans['data']
-    if row['parked_reason'] != 'everyday' or row['close_requested_at'] is not None:
-        return None
-    import oc_backend
-    import oc_seat
-    try:
-        oc_seat.close_session(target, store=store, room=room, env=env, attested_actor=False)
-    except oc_backend.SeatError as error:
-        return f'close_refused:{error.code or "close_refused"}'
-    except RuntimeError as error:
-        return f'engine_stop_failed:{error}'
-    return None
 
 
 # @beacon[
 #   id=history-trim@sweep_purges,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Simplified F2 3-step automatic purge sweep (§3.9.4, skipping foreign:*): attests I-13 job:oc-history-sweep (purge_sweep) or aligned I-3 session caller BEFORE Step 1 recovery and Step 2 deletions (never fabricating a job actor); first, BEFORE the empty-purges return, the attested systemd sweep terminally closes every unflagged everyday-parked row from Room.parked_sessions through oc_seat.close_session(..., attested_actor=True, purge_sweep=True) (everyday only; a session-caller sweep closes none; failures reported per target), then (1) finishes rowed deleting crash recovery, (2) acts on prior-planned rows checking plan_notice_key ('passed'/'returned'/'waiting') with W_this_run tracking, and (3) evaluates ONLY the planning predicate over pending/withdrawn rows, tracks committed purges.engine for bounded notice display while preserving unclipped result['held'] tuples and stored purges.why, and commits planned + content-keyed Mail.send notice to role:inbox in ONE ('purge','state') BEGIN IMMEDIATE transaction.,
+#   comment=F2 sweep selects stopped sessions at the configured retention age into pending rows without any stop act; unset retention plans nothing. Preserve deleting recovery, prior-plan execution and withdrawal, all nine purge facts, and atomic planning plus the existing keyed Mail notice. No new wake or deletion fence.,
 # ]
 def sweep_purges(
     *,
@@ -3482,7 +3504,7 @@ def sweep_purges(
     exports = exports or history.ExportIndex(settings)
     now_iso = _utc_iso(now)
     result = {
-        'parked_closed': [],
+        'retention': 'retention_days_not_set' if settings.retention_days is None else 'configured',
         'recovered': [],
         'purged': [],
         'withdrawn': [],
@@ -3518,30 +3540,23 @@ def sweep_purges(
 
         engine_store, reading = _open_store_and_room(stack, room=room, store=store)
 
-        # ---- Step 0: everyday parked candidates, BEFORE the empty-purges return. Only the attested systemd
-        # sweep holds Core's purge_sweep admission; its terminal close lets X6 insert the pending row that the
-        # steps below plan, announce and delete. Idle-parked rows are never selected.
-        everyday = _page_everyday_unclosed(reading)
-        if everyday:
-            engine_store = _ensure_store(stack, engine_store, room=reading)
-            if caller_id is None:
-                caller_id = history.attest_history_caller(
-                    'oc-history-sweep',
-                    'purge_sweep',
-                    store=engine_store,
-                    room=reading,
-                    env=env,
-                )
-            if caller_id == 'job:oc-history-sweep':
-                import oc_seat
-                for sid in everyday:
-                    try:
-                        oc_seat.close_session(
-                            sid, store=engine_store, room=reading, env=env, attested_actor=True, purge_sweep=True
+        # Step 0 selects by recorded stopped activity, never by a stop's cause.
+        now_epoch = datetime.fromisoformat(now_iso.replace('Z', '+00:00')).timestamp()
+        if settings.retention_days is not None:
+            candidates = _page_retention_candidates(reading, now_epoch - settings.retention_days * 86400)
+            if candidates:
+                engine_store = _ensure_store(stack, engine_store, room=reading)
+                if caller_id is None:
+                    caller_id = history.attest_history_caller(
+                        'oc-history-sweep', 'purge_sweep', store=engine_store, room=reading, env=env,
+                    )
+                with engine_store.write('purge') as tx:
+                    for row in candidates:
+                        tx.execute(
+                            "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                            "VALUES (?, ?, ?, 'pending', 0) ON CONFLICT(target) DO NOTHING",
+                            (row['id'], row['engine'], row.get('engine_session_id')),
                         )
-                        result['parked_closed'].append(sid)
-                    except Exception as error:
-                        result['failures'].append({'target': sid, 'step': 'parked_close', 'reason': str(error)})
 
         initial_active = _page_active_rowed_purges(reading)
         if not initial_active:
@@ -3684,7 +3699,9 @@ def sweep_purges(
             target = row['target']
             state = row['state']
             if state in ('pending', 'withdrawn') and target not in w_this_run:
-                hold_reason, facts = _eval_planning_predicate(reading, target)
+                hold_reason, facts = _eval_planning_predicate(
+                    reading, target, retention_days=settings.retention_days, now=now_epoch,
+                )
                 if hold_reason is None:
                     if row['engine'] == 'antigravity':
                         existing_esid = row.get('engine_session_id')
@@ -3725,7 +3742,9 @@ def sweep_purges(
                     prow = p_ans['data']
                     if prow['state'] not in ('pending', 'withdrawn'):
                         continue
-                    hold_reason, facts = _eval_planning_predicate(reading, target, tx=tx)
+                    hold_reason, facts = _eval_planning_predicate(
+                        reading, target, tx=tx, retention_days=settings.retention_days, now=now_epoch,
+                    )
                     if hold_reason is not None:
                         held_map[target] = hold_reason
                         held_engine[target] = prow['engine']
@@ -3797,7 +3816,7 @@ def sweep_purges(
 #   id=history-trim@purge_one,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Explicit single-target purge (--key --apply): attests I-3 caller when required, takes non-blocking history_lock, on that I-3 arm first closes an unflagged everyday-parked rowed target through _close_everyday_target (oc_seat.close_session, attested_actor=False), runs full F2 per-engine checks for rowed targets (bypassing planned/plan_notice_key and fact 4 on null program_kind/lifecycle) or plain delete / live API delete for foreign:* targets.,
+#   comment=Explicit purge attests its existing caller, stops a running row through the shared stop door, and inserts pending if absent before the unchanged nine-fact deletion check. A person-requested purge skips only retention age and automatic plan delivery; foreign targets retain their existing path.,
 # ]
 def purge_one(
     target,
@@ -3873,12 +3892,25 @@ def purge_one(
                 )
                 return {'ok': True, **res}
 
-            # Rowed target. The explicit purge's I-3 session caller first closes an unflagged everyday-parked
-            # target (purge still requires the flag); active and idle rows stay with the trim facts below.
-            if require_caller:
-                refusal = _close_everyday_target(norm_target, store=engine_store, room=reading, env=env)
-                if refusal is not None:
-                    return {'ok': False, 'target': norm_target, 'outcome': 'held', 'reason': refusal}
+            # Explicit deletion is the person's act, not a retention-age decision.
+            session_ans = reading.session(norm_target, live=False)
+            if session_ans.get('ok'):
+                row = session_ans['data']
+                if row['live_state'] == 'running':
+                    import oc_backend
+                    import oc_seat
+                    try:
+                        oc_seat.stop_session(norm_target, store=engine_store, room=reading, env=env,
+                                             attested_actor=False)
+                    except oc_backend.SeatError as error:
+                        return {'ok': False, 'target': norm_target, 'outcome': 'held',
+                                'reason': f'stop_refused:{error.code}'}
+                with engine_store.write('purge') as tx:
+                    tx.execute(
+                        "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                        "VALUES (?, ?, ?, 'pending', 0) ON CONFLICT(target) DO NOTHING",
+                        (norm_target, row['engine'], row.get('engine_session_id')),
+                    )
             p_ans = reading.purge(norm_target)
             if not isinstance(p_ans, dict) or p_ans.get('ok') is not True:
                 if _room_error_code(p_ans) == 'not_found':
@@ -4969,7 +5001,7 @@ def _restore_opencode_original(original, sources, item, *, import_session=None):
 #   id=history-trim@_restore_antigravity_original,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Restore an existing pre-cutover Antigravity execution original files-only: Room.session must show close_requested_at not None or the restore holds with nothing written, Host.health.state_root is read only when run members exist, only native and run members are linked no-replace while metadata is skipped, the outcome reports readable not resumable, and it returns no keys so purges.state='purged' and legacy archive metadata remain unchanged,
+#   comment=Restore a pre-cutover Antigravity original files-only when Room records the execution stopped. Preserve no-replace links, conditional host-path lookup and readable-not-resumable reporting; the purge state and legacy archive metadata stay unchanged.,
 # ]
 def _restore_antigravity_original(original, sources, host, item, *, room=None, antigravity_root=None):
     """Restore a pre-cutover Neon execution original's run and native files without replacing."""
@@ -4991,13 +5023,13 @@ def _restore_antigravity_original(original, sources, host, item, *, room=None, a
             item.update(outcome='held', code='room_unknown',
                         detail='Room.session did not answer ok: ' + history.compact(detail) + '; nothing written')
             return []
-        close_requested = answer['data'].get('close_requested_at')
+        live_state = answer['data'].get('live_state')
     finally:
         if owned_room and room is not None:
             room.store.close()
-    if close_requested is None:
+    if live_state != 'stopped':
         item.update(outcome='held', code='session_open',
-                    detail='Room.session shows close_requested_at is None; nothing written')
+                    detail='Room.session does not show stopped; nothing written')
         return []
     state_root = None
     if any(name.startswith('run/') for name in original['members']):

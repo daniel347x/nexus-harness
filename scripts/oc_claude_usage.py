@@ -4,7 +4,7 @@
 Run: bash scripts/oc.sh claude_usage [--hours 72] [--json]
 Reproduce a window with --since/--until ISO timestamps (timezone required).
 
-Reads Claude sessions strictly from Room (`Room.open_sessions(engine='claude')` and
+Reads Claude sessions strictly from Room (`Room.running_sessions(engine='claude')` and
 `Room.sessions_overlapping(since, until)` / `Room.sessions_born(since, until)`), opening
 each session's recorded `transcript_path` through `claude_records` plus that one session's
 own sibling subagent transcripts (`<transcript without .jsonl>/subagents/agent-*.jsonl`
@@ -94,9 +94,9 @@ def _collect_room_claude_sessions(room: Any, since: datetime, until: datetime) -
     """Read Claude sessions overlapping [since, until) strictly from Room."""
     by_id: dict[str, dict[str, Any]] = {}
 
-    ans_open = room.open_sessions(engine="claude", live=False)
+    ans_open = room.running_sessions(engine="claude", live=False)
     if not isinstance(ans_open, dict) or ans_open.get("ok") is False or ans_open.get("error"):
-        raise RuntimeError(f"Room.open_sessions(engine='claude') failed: {(ans_open or {}).get('error')}")
+        raise RuntimeError(f"Room.running_sessions(engine='claude') failed: {(ans_open or {}).get('error')}")
     for row in ans_open.get("items") or ():
         if isinstance(row, Mapping) and row.get("id"):
             by_id[str(row["id"])] = dict(row)

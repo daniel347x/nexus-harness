@@ -621,8 +621,8 @@ def _row_code_to_role(row_code: str | None) -> str | None:
 
 
 def session_is_live(s: dict[str, Any]) -> bool:
-    """Strictly derive live state from Room.session fields (process, close_requested_at, shows, turn)."""
-    if s.get("close_requested_at") is not None:
+    """Keep recorded running state distinct from the native process and turn observations."""
+    if s.get("live_state") != "running" or s.get("purge_state") == "purged":
         return False
     proc = s.get("process")
     if proc == "gone":
@@ -742,7 +742,9 @@ class Inventory:
             "transcript_path": data.get("transcript_path"),
             "engine_session_id": data.get("engine_session_id"),
             "run_dir": data.get("run_dir"),
-            "close_requested_at": data.get("close_requested_at"),
+            "live_state": data.get("live_state"),
+            "last_activity_at": data.get("last_activity_at"),
+            "purge_state": data.get("purge_state"),
             "process": data.get("process"),
             "shows": data.get("shows"),
             "turn": data.get("turn"),
@@ -864,16 +866,16 @@ class Inventory:
     #   id=oc-telemetry@Inventory.program,
     #   slice_labels=opc-basic,opc-room-api,
     #   kind=ast,
-    #   comment=List all sessions of a program strictly through Room (open_sessions plus sessions_born) enriched with Room.program_kind; zero legacy DB or sidecar reads.,
+    #   comment=List a program's sessions through Room running inventory and birth windows, enriched by its recorded program kind; no legacy database or sidecar reads.,
     # ]
     def program(self, prog: str) -> list[dict[str, Any]]:
         handle = f"[ap:{prog}]" if re.fullmatch(r"[0-9A-Z]{6}", prog.strip()) else norm_handle(prog)
         pkind = self.program_kind(handle)
         by_id: dict[str, dict[str, Any]] = {}
-        if hasattr(self.room, "open_sessions"):
+        if hasattr(self.room, "running_sessions"):
             for item in _unwrap_room_items(
-                self.room.open_sessions(program=handle, live=True),
-                f"Room.open_sessions(program={handle})",
+                self.room.running_sessions(program=handle, live=True),
+                f"Room.running_sessions(program={handle})",
             ):
                 by_id[item["id"]] = self._session_row(item, program_kind=pkind)
         if hasattr(self.room, "sessions_born"):
@@ -886,20 +888,20 @@ class Inventory:
     #   id=oc-telemetry@Inventory.by_socket,
     #   slice_labels=opc-basic,opc-room-api,
     #   kind=ast,
-    #   comment=List sessions on one or more socket handles strictly through Room (open_sessions plus sessions_born) with zero sidecar or fallback scans.,
+    #   comment=List socket sessions through Room running inventory and birth windows, with no sidecar or fallback scans.,
     # ]
     def by_socket(self, sockets: set[str]) -> list[dict[str, Any]]:
         wanted = {norm_handle(sock) for sock in sockets if sock}
         if not wanted:
             return []
         by_id: dict[str, dict[str, Any]] = {}
-        if hasattr(self.room, "open_sessions"):
+        if hasattr(self.room, "running_sessions"):
             for sock in sorted(wanted):
                 if not sock.startswith("[ap:"):
                     continue
                 for item in _unwrap_room_items(
-                    self.room.open_sessions(socket=sock, live=True),
-                    f"Room.open_sessions(socket={sock})",
+                    self.room.running_sessions(socket=sock, live=True),
+                    f"Room.running_sessions(socket={sock})",
                 ):
                     by_id[item["id"]] = self._session_row(item)
         if hasattr(self.room, "sessions_born"):
@@ -2188,7 +2190,7 @@ def pane_texts(r: dict) -> tuple[str | None, str | None]:
 
 def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict], phases: bool,
                steps: list[dict] | None = None) -> dict:
-    """One session for the pane; live state comes strictly from Room.session (process/close_requested_at/shows)."""
+    """One session for the pane; roster, process and shows facts come strictly from Room."""
     engine = s.get("engine") or s.get("backend")
     stream = pane_stream_phases(s, steps) if steps is not None and (
         is_gpt(s) or engine == "claude" or role == "HELPER" or listed_role(s) == "HELPER") else None

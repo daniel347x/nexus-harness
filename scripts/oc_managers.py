@@ -15,7 +15,7 @@ Every section is one authoritative owner's read:
     called directly once per listed Manager target (primary, its manager_sub and manager_fork
     children, and the caller's own parent for manager_sub/manager_fork callers; S1 self-send
     admitted; zero local rule).
-  - Open: Room.open_sessions grouped by (role, engine) with `oc.sh seat close <id>`.
+  - Running: Room.running_sessions grouped by role and engine with an explicit stop command.
   - Workflowy: oc_wfsize.status().
   - Stores: oc_census.status().
   - Archive: oc_archive_daily.systemd_status() + newest daily-*.json in oc_archive_daily.report_dir().
@@ -345,7 +345,7 @@ def read_standing_seats(room: Room, *, live: bool = True) -> dict[str, dict[str,
                 "latest_error": latest_error,
                 "engine": None,
                 "process": None,
-                "close_requested_at": None,
+                "live_state": None,
                 "deadline": None,
                 "stood_down": stand_down_active,
                 "stand_down": stand_down,
@@ -366,7 +366,7 @@ def read_standing_seats(room: Room, *, live: bool = True) -> dict[str, dict[str,
                 "latest_error": latest_error,
                 "engine": None,
                 "process": None,
-                "close_requested_at": None,
+                "live_state": None,
                 "deadline": None,
                 "stood_down": stand_down_active,
                 "stand_down": stand_down,
@@ -388,7 +388,7 @@ def read_standing_seats(room: Room, *, live: bool = True) -> dict[str, dict[str,
                 "latest_error": latest_error,
                 "engine": None,
                 "process": None,
-                "close_requested_at": None,
+                "live_state": None,
                 "deadline": None,
                 "stood_down": stand_down_active,
                 "stand_down": stand_down,
@@ -424,10 +424,10 @@ def read_standing_seats(room: Room, *, live: bool = True) -> dict[str, dict[str,
             else seat_data.get("engine")
         )
         process = sdata.get("process") if sdata is not None else session_error
-        close_requested_at = (
-            sdata.get("close_requested_at")
+        live_state = (
+            sdata.get("live_state")
             if sdata is not None
-            else seat_data.get("close_requested_at")
+            else seat_data.get("live_state")
         )
         out[role] = {
             "role": role,
@@ -439,7 +439,7 @@ def read_standing_seats(room: Room, *, live: bool = True) -> dict[str, dict[str,
             "latest_error": latest_error,
             "engine": engine or "not known",
             "process": process or "not known",
-            "close_requested_at": close_requested_at,
+            "live_state": live_state,
             "deadline": deadline,
             "stood_down": stand_down_active,
             "stand_down": stand_down,
@@ -482,7 +482,7 @@ def read_dan_waits(room: Room) -> dict[str, Any]:
 #   id=oc-managers@read_sub_sessions,
 #   slice_labels=opc-manager,
 #   kind=ast,
-#   comment=Read role:primary's open and closed manager_sub sub-sessions (items) and manager_fork quick forks (forks) by paging indexed Room.sessions_by_parent(primary_id, role='manager_sub') and Room.sessions_by_parent(primary_id, role='manager_fork') to exhaustion via has_more/next_cursor plus Room.deadline per row (D4-24 (b) / packet-so-r20 A1; accepting injectable sub_sessions_fn for tests; two role-filtered reads and no other read; zero SQL scan or Workflowy scrape).,
+#   comment=Page every primary-owned Manager sub-session and fork through the two role-filtered Room parent indexes. Report each row's recorded live state, independent process and deadline without a retired close fact, SQL scan or Workflowy scrape.,
 # ]
 def read_sub_sessions(
     room: Room,
@@ -555,7 +555,7 @@ def read_sub_sessions(
                     "socket": socket_ap,
                     "parent": row.get("parent"),
                     "process": row.get("process") or "not known",
-                    "close_requested_at": row.get("close_requested_at"),
+                    "live_state": row.get("live_state"),
                     "deadline": deadline,
                 }
             )
@@ -713,18 +713,18 @@ def read_you_may_steer(
 #   id=oc-managers@read_open_sessions,
 #   slice_labels=opc-manager,
 #   kind=ast,
-#   comment=Read every unclosed session from Room.open_sessions grouped deterministically by (role, engine) with Room.deadline and explicit `oc.sh seat close <id>` command per row (never counts alone; zero Meta reaping or Manager-private route).,
+#   comment=Read every recorded running session from Room.running_sessions, grouped by role and engine with its deadline and explicit stop command; no private roster or inferred liveness.,
 # ]
 def read_open_sessions(room: Room, *, live: bool = True) -> dict[str, Any]:
-    """List every unclosed session grouped deterministically by (role, engine) with close commands."""
+    """List recorded running sessions by role and engine with stop commands."""
     try:
-        ans = room.open_sessions(live=live)
+        ans = room.running_sessions(live=live)
         if not isinstance(ans, Mapping) or ans.get("ok") is not True:
             return {
                 "ok": False,
                 "groups": [],
                 "total": 0,
-                "error": _format_room_error(ans, label="Room.open_sessions"),
+                "error": _format_room_error(ans, label="Room.running_sessions"),
             }
 
         grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -1178,8 +1178,8 @@ def _format_seat_line(entry: Mapping[str, Any]) -> str:
             f"engine={entry.get('engine') or 'not known'}",
             f"process={entry.get('process') or 'not known'}",
         ]
-        if entry.get("close_requested_at") is not None:
-            bits.append(f"close_requested={_iso_utc(entry['close_requested_at'])}")
+        if entry.get("live_state") is not None:
+            bits.append(f"state={entry['live_state']}")
         dl = entry.get("deadline")
         dl_text = dl.get("text", "not known") if isinstance(dl, Mapping) else "not known"
         bits.append(f"deadline={dl_text}")
@@ -1232,14 +1232,14 @@ def render(view: Mapping[str, Any]) -> str:
             sock = row["socket"] if row.get("socket") is not None else "not known"
             dl = row.get("deadline")
             dl_text = dl.get("text", "not known") if isinstance(dl, Mapping) else "not known"
-            closed_part = (
-                f" · closed at {_iso_utc(row['close_requested_at'])}"
-                if row.get("close_requested_at") is not None
+            state_part = (
+                f" · {row['live_state']}"
+                if row.get("live_state") is not None
                 else ""
             )
             return (
                 f"{indent}{row['id']} · label={lbl} · socket={sock} · "
-                f"process={row.get('process') or 'not known'} · deadline={dl_text}{closed_part}"
+                f"process={row.get('process') or 'not known'} · deadline={dl_text}{state_part}"
             )
 
         if not sub_items and not fork_items:

@@ -3,7 +3,7 @@
 fork's result page prints its For the human child's text instead.
 
 Destination 2 (U9-P1): resolves programs strictly from Room.programs() / Room.program(), and fork result
-pages strictly from Room.open_sessions(role='manager_fork'), Room.sessions_born(...), Room.reports(),
+pages strictly from Room.running_sessions(role='manager_fork'), Room.sessions_born(...), Room.reports(),
 and History (labelled historical). Zero Workflowy program-root tag scans, zero sift disk caches, zero swallows,
 and zero per-call timeouts.
 """
@@ -115,10 +115,10 @@ def _room_programs(room: Any) -> list[dict[str, Any]]:
 
 
 def _room_fork_pages(room: Any) -> list[ForkPage]:
-    """Collect manager_fork result sockets from Room.open_sessions, Room.sessions_born, and Room.reports."""
+    """Collect Manager-fork result sockets from Room running sessions, birth windows and reports."""
     by_handle: dict[str, ForkPage] = {}
 
-    open_ans = _check_room_answer(room.open_sessions(role="manager_fork", live=False), "open_sessions")
+    open_ans = _check_room_answer(room.running_sessions(role="manager_fork", live=False), "running_sessions")
     for row in open_ans.get("items") or []:
         if not isinstance(row, dict):
             continue
@@ -371,7 +371,7 @@ def push_view(p: Program, value: dict) -> None:
 #   id=opc-human@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve one program strictly from Room.programs()/Room.program(), print its unnamed PROGRAMS parcel (modified asc), publish it to shared View Recent roots and optionally push the modal; fork result pages resolve strictly from Room.open_sessions(role='manager_fork'), Room.sessions_born, Room.reports, and labelled History with zero program-root tag scans, zero sift caches, and zero swallows.,
+#   comment=Resolve programs and fork result pages from Room program records, running Manager forks, birth windows and reports plus labelled History; publish the selected parcel without program-root scans, sift caches or swallowed reads.,
 # ]
 async def run(args, *, room: Any = None, history_db: Path | None = None) -> int:
     """Publish one program's human accounts; stdout is the parcel alone, diagnostics go to stderr. A fork's result

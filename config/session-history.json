@@ -1,4 +1,5 @@
 {
+  "retention_days": null,
   "view_window_days": 7,
   "view_wide_window_days": 30,
   "export_grain": "month",

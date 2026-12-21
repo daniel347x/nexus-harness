@@ -1224,8 +1224,8 @@ def check_program_room(r: Report, program: str, *, room: Room | None = None) -> 
             r.ok("program seat", "no active holder")
         elif sdata.get("status") == "held":
             detail = f"{sdata.get('holder')} · seat #{sdata.get('seat_number')} · engine={sdata.get('engine')}"
-            if sdata.get("close_requested_at") is not None:
-                detail += f" · close_requested_at={sdata.get('close_requested_at')}"
+            if sdata.get("live_state") == "stopped":
+                detail += " · stopped (wakes on mail)"
             r.note("program seat holder", detail)
         else:
             r.bad("program seat", f"unexpected status {sdata.get('status')!r}")

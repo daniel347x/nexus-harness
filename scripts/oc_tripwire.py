@@ -2044,9 +2044,9 @@ def peers_json(cfg: Config, *, store: Any = None, store_path: str | Path | None 
     owned = store is None
     target_store = Store.open(store_path) if owned else store
     try:
-        ans = Room(target_store).open_sessions(live=False)
+        ans = Room(target_store).running_sessions(live=False)
         if not ans.get('ok'):
-            raise RuntimeError(f"Room.open_sessions failed: {ans.get('code')}: {ans.get('message')}")
+            raise RuntimeError(f"Room.running_sessions failed: {ans.get('code')}: {ans.get('message')}")
         out: list[dict[str, Any]] = []
         for row in ans.get('items') or []:
             out.append({

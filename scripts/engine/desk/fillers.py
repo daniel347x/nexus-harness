@@ -248,7 +248,7 @@ def x18_answer_custodian(
 #   id=engine-desk-fillers@x8_start_run,
 #   slice_labels=opc-desk-rulings,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=F6 X8 dispatch filler run inside U2-P5 Tx2 ('desk','state'): no-op for non-desk-run roles; for desk-run attests caller holds role:desk or role:primary, validates open desk-run session W, re-derives exact unclaimed (root_id, source_id, prior_released_run_id) rejecting ring roots (_is_ring_root) and open-item collisions (item_claimed) and drift (batch_changed_before_dispatch), and inserts desk_runs(open) + desk_run_items(open).,
+#   comment=F6 X8 dispatch filler in Tx2: attest the Desk or primary holder, require a running unpurged desk-run child, and rederive exact unclaimed items before inserting the open run and items. Preserve ring-root, collision, parent and batch-drift checks.,
 # ]
 def x8_start_run(
     tx: Any,
@@ -298,8 +298,8 @@ def x8_start_run(
     if not w_res["ok"]:
         raise StateRefused(str(w_res["code"]), str(w_res["message"]))
     w_row = w_res["data"]
-    if w_row.get("close_requested_at") is not None:
-        raise StateRefused("session_not_open", f"desk-run session {session_id!r} already has close requested")
+    if w_row.get("live_state") != "running" or w_row.get("purge_state") == "purged":
+        raise StateRefused("session_not_running", f"desk-run session {session_id!r} is not running or is deleted")
     if w_row.get("role") != "desk-run":
         raise StateRefused(
             "invalid_session_role",

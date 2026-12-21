@@ -1,7 +1,7 @@
 """The boom's program search: `oc.sh view --find QUESTION` names zero, one or a few programs.
 
 Builds the search index strictly from Room (`Room.programs`, `ProgramCards.load`, `Room.marks`,
-`Room.open_sessions(role='manager_fork')`, `Room.sessions_born`) and History's archive (labelled
+`Room.running_sessions(role='manager_fork')`, `Room.sessions_born`) and History's archive (labelled
 historical), failing visibly on any Room, History, or Workflowy read error. Runs the finder seat
 via `oc_view_research.run_stage_seat` and prunes finished run receipts past the newest KEEP_RUNS
 by their recorded `finishedAt` (listing any finished run without `finishedAt`, never deleting it).
@@ -297,7 +297,7 @@ def room_programs(*, room: Any = None) -> tuple[dict[str, dict[str, Any]], dict[
 #   id=oc-view-find@room_fork_results,
 #   slice_labels=opc-boom,opc-room-api,
 #   kind=ast,
-#   comment=Read recorded manager_fork result sockets from Room.open_sessions(role='manager_fork') / Room.sessions_born and History (labelled historical), failing visibly on Room or History errors.,
+#   comment=Read recorded Manager-fork result sockets from Room running sessions and birth windows plus labelled History, failing visibly on either owner's read error.,
 # ]
 def room_fork_results(*, room: Any = None) -> dict[str, dict[str, Any]]:
     """Return core -> fork result record from Room manager_fork sessions and History (historical)."""
@@ -311,8 +311,8 @@ def room_fork_results(*, room: Any = None) -> dict[str, dict[str, Any]]:
     try:
         rows: list[dict[str, Any]] = []
         o_ans = _require_room_ok(
-            active_room.open_sessions(role="manager_fork"),
-            "Room.open_sessions(role='manager_fork')",
+            active_room.running_sessions(role="manager_fork"),
+            "Room.running_sessions(role='manager_fork')",
         )
         rows.extend(r for r in (o_ans.get("items") or ()) if isinstance(r, dict))
         if hasattr(active_room, "sessions_born"):

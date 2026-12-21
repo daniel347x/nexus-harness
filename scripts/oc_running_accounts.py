@@ -1,6 +1,6 @@
 """Which pool each open session sits on, and the running JSON envelope (`view --running --json`).
 
-Every session fact comes strictly from Room (`Room.open_sessions()` / `Room.session(S)`):
+Every session fact comes strictly from Room (`Room.running_sessions()` / `Room.session(S)`):
 - `engine` from the Room row (never inferred from a session id prefix);
 - Claude and Neon login from `Room.session(S).login` (`not recorded` when null; never a host selector fallback);
 - ChatGPT (`openai` provider) follows OpenCode's live active ChatGPT account label (no deadline);

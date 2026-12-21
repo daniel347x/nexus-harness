@@ -373,7 +373,7 @@ def parked_generation_settled(ingest_row, data: dict[str, Any]) -> bool:
 #   id=usage-db-sources@settle_sessions,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Settles ingest_sessions strictly on owner facts: the permanent settled_at for Claude/Neon only on close_requested_at + I-9 process=='gone' after one final read (never close alone), and for any engine (including OpenCode) on Room.purge=='purged'; nothing clears it. As the sole writer of parked_settled_generation (never sessions.park), it marks a parked Claude/Neon generation whose process is gone after one final read, without _finalize_open_rows (that runs only for the permanent mark), and skips a generation equal to that mark.,
+#   comment=Permanent usage settlement and finalization require Room.purge state purged on every engine. A stopped Claude or Neon generation with I-9 gone receives one final read and the reversible parked_settled_generation mark, never finalization; the next generation is ingestible again.,
 # ]
 def settle_sessions(
     db,
@@ -382,8 +382,7 @@ def settle_sessions(
     *,
     final_read: Callable[[str, str, dict[str, Any]], None] | None = None,
 ) -> dict:
-    """Settle unsettled sessions strictly on close_requested_at + gone (Claude/Neon) or purge (all engines), and mark
-    a parked Claude/Neon generation whose process is gone as read through (`parked_settled_generation`)."""
+    """Permanently settle only purged sessions; mark stopped, gone native generations read through."""
     settled_at = time.time() if now is None else float(now)
     rows = db.execute(
         "SELECT session_id, engine, parked_settled_generation FROM ingest_sessions WHERE settled_at IS NULL "
@@ -413,21 +412,9 @@ def settle_sessions(
                     continue
                 raise _room_error(resp, f"Room.session({sid})")
             data = resp["data"]
-            if data["close_requested_at"] is not None and data["process"] == "gone":
-                if final_read is not None:
-                    final_read(sid, engine, data)
-                with db:
-                    _finalize_open_rows(db, sid, call_reason="ended_incomplete", tool_reason="gone")
-                    db.execute(
-                        "UPDATE ingest_sessions SET settled_at=?, settlement_reason='close_and_gone' WHERE session_id=?",
-                        (settled_at, sid),
-                    )
-                settled["close_and_gone"] += 1
-                continue
             if parked_generation_settled(row, data):
                 continue
-            if (data["parked_reason"] is not None and data["parked_generation"] == data["generation"]
-                    and data["process"] == "gone"):
+            if data["live_state"] == "stopped" and data["process"] == "gone":
                 if final_read is not None:
                     final_read(sid, engine, data)
                 with db:
@@ -451,7 +438,7 @@ def settle_sessions(
 #   id=usage-db-sources@classify_sessions,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Populates ledger sessions and programs directly from Room; a program-less session gets a standing lane only from its exact first-class seat in the recoverable standing-role registry, never its title or ID.,
+#   comment=Copy current Room session and program metadata without retired close fields; a programless session gets a standing lane only from its declared first-class seat, never its title or id.,
 # ]
 def classify_sessions(db, room) -> dict:
     """Copy Room metadata and declared standing seats into the ledger; unknown ownership stays unattributed."""
@@ -506,7 +493,6 @@ def classify_sessions(db, room) -> dict:
             "native_id": data.get("engine_session_id"),
             "login": data.get("login"),
             "started_at": data.get("started_at"),
-            "close_requested_at": data.get("close_requested_at"),
             "attribution_kind": attribution_kind_of(program),
             "attribution_source": "room" if program else "unattributed",
             "attribution": "Room session.seat" if seat_lane is not None else (

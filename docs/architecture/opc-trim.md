@@ -6,10 +6,14 @@
 
 ## 1. F2 purge state machine, actual OS locks, and transaction seams (`§3.9`)
 
+Lifecycle After: [ap:40QKKD] rev 3, with state steps 14–16 and floors 16/16.
+Deletion state is unchanged. `retention_days` stays unset for Dan; an unset
+value reports `retention_days_not_set` and plans nothing automatically.
+
 ```mermaid
 flowchart TD
-    C0["close_requested_at (terminal close, seal, handoff, sweep purge_sweep of an everyday park,<br/>explicit purge's I-3 close) in one (state, purge) tx via core X6; park never writes it"] --> P0["purges: pending"]
-    X12["load / fork pre-effect tx via core X12<br/>refuses deleting; writes purge_uses: active"] -. "fact 8 holds until ended or reboot" .-> PL
+    C0["History Step 0 pages Room.stopped_sessions<br/>last_activity_at at least D days old; D explicitly configured<br/>insert pending on conflict do nothing; no stop hook"] --> P0["purges: pending"]
+    X12["existing purge_uses owner and session-seat fence<br/>no new message or wake fence"] -. "existing fact 8" .-> PL
     P0 --> PL{"step 3 planning predicate (rowed only)<br/>facts 1-5, fact 7 store half, fact 8<br/>selects pending & withdrawn;<br/>skips plan_returned, deleting & same-run withdrawals"}
     PL -- "P empty" --> NO["no Mail notice sent<br/>(held pairs returned in result['held'] only)"]
     PL -- "P non-empty" --> PN["ONE (purge, state) tx: planned (plan_count + 1)<br/>+ Mail.send purge-plan:&lt;hash&gt; to role:inbox<br/>(complete P; held display &lt; 4 KiB via &lt;=25 inline or &gt;25<br/>committed engine + reason-code groups + --list footer;<br/>stored purges.why &amp; public result['held'] unclipped)"]
@@ -18,7 +22,7 @@ flowchart TD
     N2 -- "returned" --> PR["plan_returned (sticky; no auto re-plan)<br/>explicit --replan -> pending | --apply"]
     N2 -- "passed" --> EN{"engine?<br/>(carried / unobserved-drain / null-run_scope<br/>Claude or Neon requires later boot_id)"}
     FO["explicit oc.sh history purge --key --apply on foreign:*<br/>OpenCode: live HTTP API<br/>Claude & Neon: plain delete (Dan [ap:HAOAN5])"] --> EN
-    EX["explicit oc.sh history purge --key --apply (rowed)"] --> EN
+    EX["explicit purge: stop a running target through stop_session<br/>insert pending if absent; skip age, not the nine facts"] --> EN
 
     EN -- "Claude & OpenCode<br/>(rowed & foreign:opencode:*)" --> AR["global history_lock (no per-key history_session_locks on purge)<br/>Claude rowed paths: recorded / --path / pre-C7 boot_id IS NULL carried only<br/>publish .tar.gz + fsync + SHA-256 readback<br/>check live in-use across target & siblings"]
     EN -- "Antigravity / Neon<br/>(purge-only; no .tar.gz, no restore)" --> NG["actual Neon purge locks: global history_lock -> _neon_ofd_locks (F_OFD_SETLK on closure *.db)<br/>calls capture_neon(under_purge_lock=True, _session_locked=True, allow_incomplete=False) -> short archive.sqlite3 tx<br/>[no per-key history_session_locks on purge; write_session takes per-key lock only when _session_locked=False;<br/>ordinary capture/archive uses global history_lock -> per-key history_session_locks, ZERO F_OFD_SETLK]<br/>reduce_antigravity requires committed_end &amp; incomplete_tail, physical-offset witness sort, raw_bytes = committed_end;<br/>final purge keeps strict allow_incomplete=False so incomplete parallel EOF holds capture_decode_failed:step_order_invalid;<br/>Room.purge sole purge-state gate; write_session raises ArchiveWriteRefused on older_capture,<br/>ignores legacy pruned_at &amp; advances archived_at past old pruned_at;<br/>all 7 NeonCaptureError catch sites preserve code:detail into PurgeHold;<br/>records history_captures in separate short engine.sqlite3 tx;<br/>sibling run_dir-only checks prior_purged + facts 1-8; compact-month holds bodies under history_lock until ALL owners purged"]
@@ -27,7 +31,7 @@ flowchart TD
     AR --> IU{"all facts 1-9, sibling drain,<br/>& live in-use hold?"}
     NG --> IU
     IU -- "no / failed or refused capture (code:detail) / not known" --> WD["withdrawn (why preserves code:detail)<br/>(later run may re-plan rowed)"]
-    IU -- "yes" --> TB["separate short engine.sqlite3 BEGIN IMMEDIATE tx (never nested with archive.sqlite3):<br/>_verify_all_9_facts_in_tx rechecks facts 1-9 + stored_turns readback + stale-manifest check<br/>-> CAS deleting (members_json; archive_path NULL on Neon)<br/>X12 refuses marks, rings, seating, reopen, load, fork"]
+    IU -- "yes" --> TB["separate short engine.sqlite3 BEGIN IMMEDIATE tx<br/>recheck stopped state, automatic age and all existing remaining facts<br/>stored-turn readback and manifest checks; CAS deleting<br/>no additional lifecycle fence"]
     TB -- "stale manifest (sibling already purged C)" --> WD
     TB --> LR{"last read before first delete"}
     LR -- "changed" --> WD
@@ -60,21 +64,20 @@ flowchart TD
     Restore --> Archive
     DevWork -. "F2 companion tables in engine.sqlite3" .-> DryPlan
 ```
-Parked capture, everyday-only retention and the two attested close doors (close spec `[ap:8A9S5O]` rev 14). Candidate selection precedes the empty-`purges` return and selects `everyday` only; whether the sweep should ever close idle-parked freestanding keep-open sessions stays escalated to the Manager, neither decided nor cut here.
+Capture, retention, resume and body deletion use distinct owner facts.
 
 ```mermaid
 flowchart LR
-    OPEN["logical-open Room.open_sessions"] & PARKED["Room.parked_sessions"] & ACTIVE["purges_active"] --> CAPTURE["History capture (set union)"]
-    PARKED -->|"everyday only; before empty-purges return"| SWEEP["sweep_purges candidate selection"]
-    SWEEPJOB["job:oc-history-sweep · purge_sweep"] -->|"explicit request_close admission; no started_by_job equality"| CLOSE["oc_seat.close_session"]
-    CLI["Manager oc.sh history purge<br/>I-3 session caller; attested_actor=False"] --> CLOSE
-    CLOSE --> X6["X6 pending"] --> NOTICE["existing notice"] --> DELETE["existing purge state machine"]
-    MEM["job:oc-mem-claims one-hour timeout"] -->|"direct close_session(attested_actor=True); adapt dict return"| CLOSE
-    CLAIMS["claims.py:946 / claims_store.py:807"] --> ROWCLOSED["Room.session_is_closed -> sessions.row_is_closed"]
-    DROP["messages.drop_body"] --> ROWCLOSED
+    RUNNING["Room.running_sessions"] & STOPPED["all Room.stopped_sessions pages"] & ACTIVE["purges_active plus PK session reads"] --> CAPTURE["Neon capture inventory union"]
+    STOPPED -->|"activity older than configured D"| PENDING["History inserts pending; no stop act"]
+    PENDING --> NOTICE["existing plan notice"] --> DELETE["unchanged purge state machine"]
+    MAIL["mail to pending or planned session"] --> RESUME["resume succeeds"]
+    RESUME --> WITHDRAW["next sweep finds running or active mail<br/>withdrawn; no unlink"]
+    PURGED["Room.purge state purged"] --> DROP["drop_body may release an uncovered passed direct-session body"]
+    STOPPED -. "resumable; keep owed bodies" .-> DROP
 ```
 
-- **Builder seams:** `history_trim._page_everyday_unclosed` pages `Room.parked_sessions(reason='everyday')` and keeps unflagged rows; the attested systemd sweep closes each through `oc_seat.close_session(..., attested_actor=True, purge_sweep=True)` (Core re-reads the stored `parked_reason == 'everyday'` inside `request_close`), records `result['parked_closed']` and per-target `parked_close` failures, and a session-caller sweep closes none. `history_trim._close_everyday_target` is the explicit purge's close (`purge_one(require_caller=True)`), leaving active and idle rows to the existing trim facts (`purge_row_not_found`). `oc_history._neon_inventory_from_room` adds every `Room.parked_sessions(engine='antigravity')` page to the logical-open and `purges_active` rows.
+- **Builder seams:** `_page_retention_candidates` consumes every stopped-activity page before the empty-purge return. The planning predicate and in-transaction deletion recheck require stopped state and automatic age. Facts 2–9, explicit caller attestation, capture receipts, archive verification, drain proofs and actual OS locks remain. A rare message overlapping unlink is not held; the engine returns its own error.
 
 
 ## 3. Store tables, as-built `[ap:AOSNVP]` 1A–1D state, and retired paths
@@ -84,7 +87,7 @@ flowchart LR
   1. **Item 1A (History capture visibility):** `oc_history._archive_body` collects post-C7 managed Neon rows (`boot_id IS NOT NULL`) with missing or blank `transcript_path` into `report['neon_without_transcript_path']` during ordinary capture (preserving explicit-target `capture_source_missing` failure), and `oc_history.capture_summary` projects the integer count plus up to 10 bounded IDs (`_summary_text(value, 48)`) into `meta['last_capture']`, `sweep_summary`, and CLI stdout.
   2. **Item 1B (Claude carried-path fence):** `history_trim._resolve_claude_rowed_paths` invokes `_claude_carried_archive_path` strictly when no transcript path is resolved and `facts.get('boot_id') is None` (pre-C7 carried Claude rows); post-C7 null-path Claude rows hold `PurgeHold('transcript_path_not_recorded')` with zero `projects/` scan while recorded and explicit `--path` routes keep their existing semantics.
   3. **Item 1C (R4 bounded held-purge notice display):** `history_trim._format_plan_notice_body` lists every planned entry completely and bounds the held section under 4,096 UTF-8 bytes using pure single-line whitespace collapse + UTF-8 byte clipping (`_clean_notice_token`, limits `48`/`16`/`80`/`64`), inline for `<= 25` rows and grouped by committed `(purges.engine, reason.partition(':')[0])` (`<= 25` groups + overflow) for `> 25` rows, always appending `Full held list: oc.sh history purge --list` when held rows exist; `sweep_purges` tracks committed `purges.engine` on both `fresh_active` and transaction-recheck paths while leaving stored `purges.why`, public `result['held']` `(target, reason)` tuples, and `P empty -> no notice` untouched.
-  4. **Item 1D (dead switch retirement):** `config/session-history.json` and `oc_history_settings.py` (`DEFAULTS`, `Settings`, `load`) hold the 12 active keys only, and `history_trim.plan()`, `oc_history.status()`, and Manager App Help (`ab-s-trim`) no longer expose the dead legacy switch.
+  4. **Item 1D (dead switch retirement):** the dead legacy switch stays removed. Lifecycle adds only `retention_days`, left unset for Dan and validated as a positive finite number when supplied.
 - **Pre-cutover Antigravity originals (`§7.4:186`):** existing pre-cutover `antigravity-agy-*.tar.gz` archives retain read-only files-only `os.link` restore (`_restore_antigravity_original`, readable not resumable, zero host rows) until they age out; post-C7 Neon sessions write zero `.tar.gz` originals and restore refuses `antigravity_not_archived`.
 - **Deleted mechanisms (`[ap:HAOAN5]`, `[ap:TNKX15]`, Unit 7 LOCK):** foreign-file quarantine folder and undo moves, host-assisted Neon native restore and `host.sqlite3` tombstones, 30-day file-time unnamed Neon sweeps, `history_host_prune.py`, `history_restore_proof.py`, `session_times` mtime/epoch-0 fallbacks, regex turn classifiers, and `history_trim.py` adapter class hierarchy (`ClaudeTrim`/`OpenCodeTrim`/`NeonTrim`).
 

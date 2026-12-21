@@ -58,6 +58,8 @@ def _checkpoint_row(step: int = 2, stamp: float = NOW - 50, **changes: Any) -> d
 def _make_neon_room(tmp_path: Path, native_path: Path, *, sid: str = "agy-host-1", native: str = "native-1") -> tuple[Store, Room]:
     store = Store.memory()
     ensure_state(store)
+    from engine.purge import ensure as ensure_purge
+    ensure_purge(store)
     with store.write("state") as tx:
         tx.execute(
             "INSERT INTO programs (id, kind, title, started_at) VALUES (?,?,?,?)",

@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-data-map`, `opc-engine`, `opc-room-api`.
 **Related diagrams:** [stores and retention](opc-stores.md) (`opc-stores`), [program core](opc-program-core.md) (`opc-program-core`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Desk rulings](opc-desk-rulings.md) (`opc-desk-rulings`), [seat allocator](opc-allocator.md) (`opc-allocator`), [host store](opc-host-store.md) (`opc-host-store`).
-**Status:** Carrier rev 3 After view ([ap:AZQ9CC]): state v13 adds only `away` to `messages.kind` through the Store-owned rebuild and named exclusive maintenance act. State retains 56 session columns and the Step 12 park semantics, with no other message column, index or row change. Context Split A live overlays, published Split B routing, Mail and unrelated ownership remain unchanged. The inventory's other subsystem counts retain their cited baseline; this source view is not live activation evidence.
+**Status:** Joined lifecycle After view, locked [ap:40QKKD] rev 3. The carrier's state step 13 is followed by lifecycle steps 14–16 and floors 16/16, as ruled in [ap:YO65YU]. This describes source, not publication, migration or resident activation.
 **WAL file-size policy:** `[ap:D6Q8XM]` rev 3 adds `Store.open`'s 64 MiB reset limit without changing the busy bound or SQLite's checkpoint ownership. This source view does not claim live activation.
 
 One SQLite file (`engine.sqlite3`, WAL, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `Store.open` F1 live-store refusals and U8-P9 shared or exclusive `<store>.maintenance.lock` flock) holds every managed-state table under single-module write authorization (`Store.write`). Write-lock waiting has one bound, `BUSY_SECONDS` = 30 s, on every engine connection. `Store.open` sets it through `sqlite3.connect(timeout=BUSY_SECONDS)` and `PRAGMA busy_timeout`, and then runs its WAL, `synchronous = FULL`, `journal_size_limit = WAL_LIMIT` (64 MiB) and `foreign_keys` pragmas. `Store.reader` sets it through `sqlite3.connect(timeout=BUSY_SECONDS)` alone and runs none of `Store.open`'s pragmas. `patience()` is a per-process override with no production caller. A `BEGIN IMMEDIATE` that cannot take the writer lock within that bound raises `database is locked`. Checkpointing is SQLite's automatic PASSIVE checkpoint (default `wal_autocheckpoint`, 1,000 pages), run after COMMIT by whichever connection committed. No engine code checkpoints the store; the reused WAL file is truncated to at most 64 MiB at each log reset. This is file-size policy, not a fairness guarantee. Every managed-state read flows through **one** read path (`scripts/engine/room.py` `Room`, `131` public methods, `I-4`). There is **zero** `records` table (`[ap:ERM79I]`), **zero** Switchboard or Docket table (`[ap:U2PV19]`), and **zero** removed `[ap:95BZJ7]` or `[ap:CDRNX9]` table.
@@ -15,11 +15,11 @@ flowchart TB
         OPEN["Store.open(path=None, create=False, exclusive=False) / Store.reader / Store.memory<br/>F1 live-store refusals (/mnt/, test process, unadmitted checkout)<br/>U8-P9 non-blocking flock on <store>.maintenance.lock<br/>shared by default (store_maintenance); exclusive=True (store_in_use)<br/>store_missing unless create=True; validates every engine_schema row vs static SCHEMA_CODE_VERSIONS<br/>(23 kept + 23 retired until C7 step 7c) -> StoreError | StaleBuildError<br/>one busy bound, 30 s on every connection: Store.open connect(timeout=BUSY_SECONDS) + PRAGMA busy_timeout;<br/>Store.reader connect(timeout=BUSY_SECONDS) only, none of Store.open's pragmas<br/>Store.open: WAL · synchronous=FULL · foreign_keys=ON · journal_size_limit = 64 MiB (WAL_LIMIT)"]
         WRITE["Store.write(module | composition) inside BEGIN IMMEDIATE<br/>20 write modules (MODULES) · 17 ALLOWED_MODULE_COMPOSITIONS<br/>(5 ALLOWED_MODULE_PAIRS: alloc+state · desk+state · operations+state ·<br/>purge+state · state+supervision; desk combines with state or close-filler modules; warm solo)<br/>exact-table or <module>_ prefix SQLite authorizer · post-COMMIT state.wake"]
         CKPT["SQLite automatic PASSIVE checkpoint (wal_autocheckpoint default 1000 pages)<br/>run after COMMIT by the committing connection, without the writer lock<br/>no engine checkpoint caller · WAL file truncated to 64 MiB at each log reset"]
-        FILL["7 Registered [[extension_fillers]] (config/field_ownership.toml)<br/>F1 login (X1,X3,X4,X13,X15) · F2 purge (X6,X12) · F3 alloc (X1,X7) ·<br/>F4 app (X14) · F5 supervision (X1,X2,X3,X5,X6,X13,X19,X20) ·<br/>F6 desk (X8,X14,X18) · F8 operations (X1,X5,X7,X21)"]
+        FILL["Registered fillers in config/field_ownership.toml<br/>F1 login · F2 purge X12 only · F3 allocation · F4 App<br/>F5 supervision: act-stop X22 and seal X7; no X6 routing close<br/>F6 Desk · F8 operations"]
     end
 
-    subgraph CORE["Core state Module (schema v13 · 4 tables · ZERO records table)"]
-        T_ST[("state v13 · programs (22 cols incl. export_opt_out)<br/>sessions (56 cols: + four additive park columns parked_reason/parked_generation/parked_at/idle_at)<br/>messages (36 cols incl. F4 provenance and ref; kind also admits away) · cutover (3 cols)<br/>logical-open general indexes; idx_sessions_daily_counted open arm active; overlap indexes unchanged; floors 13/13")]
+    subgraph CORE["Core state module · version 16 · four tables"]
+        T_ST[("programs · sessions · messages · cutover<br/>sessions: live_state, last_activity_at, stop_act_generation; six retired columns remain NULL<br/>running partial indexes; stopped activity and undrained indexes; program live-state index<br/>messages keep 36 columns, away, all ids and 12 indexes; floors 16/16")]
     end
 
     subgraph FEAT["Feature Modules in engine.sqlite3 (19 kept feature write modules / 22 kept schemas)"]
@@ -32,7 +32,7 @@ flowchart TB
     end
 
     subgraph READ["One Read Path · scripts/engine/room.py (I-4 · 131 public methods)"]
-        ROOM["Room.open / Room.over(store)<br/>bounded indexed queries ONLY · zero side tables<br/>three reads: Room.active_sessions · logical-open Room.open_sessions · keyset Room.parked_sessions<br/>plus Room.sessions_overlapping (un-flag-closed time window) and Room.session_is_closed (delegates to Core)<br/>Room.session projects the non-secret cols incl. the park columns; binding_sha256 excluded"]
+        ROOM["Room.open / Room.over(store)<br/>running_sessions · stopped_sessions · stopped_undrained_sessions · wake_candidates<br/>sessions_overlapping uses running or stopped activity overlap<br/>session projects live state, activity, ended_by_act and purge_state; no retired facts"]
         ROOM_LIVE["Single-session live (b) overlays (Context revision 5 · never stored in engine.sqlite3)<br/>Room.session(live=True) & Room.opencode_live_context (off-snapshot OpenCode HTTP)<br/>n=10 assistant + optional idle; executed model → exact oc_session → validated current location.directory<br/>only oc_models(directory=directory), native string unchanged; input + cache.read + cache.write<br/>same JSON and partial tokens/model/time on unavailable denominator; no Location mirror or fallback<br/>current Location is not historical assistant attribution; bulk gains zero per-session context HTTP<br/>independent last_turn_outcome (OpenCode idle/assistant error + Neon messages.reply_error)"]
     end
 
@@ -55,18 +55,17 @@ flowchart TB
     T_EDGE --> ROOM
 ```
 
-State step 12, the floor-12 activation boundary, the one close-semantics helper and the bound resume gates (close spec `[ap:8A9S5O]` rev 14). X22 sits beside `sessions.park`: the one new interface, filled only by F5.
+Lifecycle migration uses the carrier's existing rebuild owner, in one `Store.schema` transaction.
 
 ```mermaid
 flowchart TB
-    STEP12["state step 12 · one Store.schema tx<br/>add columns; DROP INDEX IF EXISTS + recreate six changed indexes<br/>idx_sessions_open_label UNIQUE, idx_sessions_open_engine_role, idx_sessions_open_parent_role,<br/>sessions_open_login_idx, sessions_open_pool_idx, idx_sessions_daily_counted<br/>keep idx_sessions_open_started_at and idx_sessions_close_requested_at unchanged"] --> FLOOR["min_reader_version=12; min_writer_version=12"]
-    V11["v11 oc-engine, Claude/Neon host, Manager App, oc-tripwire"] -->|"stop/quiesce"| STEP12
-    FLOOR -->|"start v12 residents only"| V12["coordinated activation boundary"]
-    CORE["sessions.row_is_closed(row)<br/>flag set OR parked_reason='everyday'"] --> ROOMCLOSED["Room.session_is_closed delegates"]
-    CORE --> WRITERS["sessions.seat · begin/complete model switch · messages.drop_body"]
-    F1["F1 claude_max_seats / max_live_manager_forks"] -. "X1 resume-from-parked" .-> UNPARK["sessions.unpark"]
-    F3["F3 pool_start_gate"] -. "X1 resume-from-parked" .-> UNPARK
-    PARK["sessions.park (sole park writer)"] -. "everyday, after the park columns change" .-> X22["X22 · everyday park · sole filler F5<br/>_routing_close: deadline_id/base_gone_id + Deadlines.after_recipient_close<br/>F2 declares no X22: no History purge-pending"]
+    BASE["carrier step 13; away kind retained"] --> ADD["step 14: nullable lifecycle columns"]
+    ADD --> REBUILD["step 15: Store-owned RebuildTable messages<br/>returned_why admits session_deleted; rang_on admits deleted<br/>same ids, allocation, 12 indexes and four inbound foreign keys"]
+    REBUILD --> BACKFILL["step 16: deterministic backfills; clear retired six columns<br/>rebuild running indexes; add stopped and program indexes; floors 16/16"]
+    BACKFILL --> ACTS["start / next_generation / mark_running / mark_stopped<br/>touch_activity and record_output activity_at"]
+    ACTS --> X22["act stop: F5 X22 retires base_gone_id only<br/>seal: F5 X7 retires member deadline_id and base_gone_id"]
+    ACTS --> CAPS["F1 / F3 count running; admitting resume runs X1<br/>observed reconcile runs no new cap admission"]
+    BACKFILL --> TIMER["job:oc-lifecycle replaces the park and seat-cutoff jobs"]
 ```
 
 The `messages` kind carrier (state v13, [ap:AZQ9CC] rev 3). The one Store-owned `RebuildTable` step replaces the unused `rebuild_table_drop_fk` helper and its allowlist; `_authorize` is unchanged. The maintenance hold proves quiet, and the durable schema readback is the activation verdict.
@@ -93,7 +92,7 @@ SQLite cannot change a `CHECK` in place, and foreign keys must be switched outsi
 | Write module (`MODULES`) | Kept schema key(s) & version | Owned tables (`_EXACT_MODULE_TABLES` or `<module>_*`) |
 |---|---|---|
 | `engine` | `engine` (11) | `engine_schema` (step 10 dropped `engine_once`, `engine_heartbeat`, `engine_events`, `engine_restore_receipts`) |
-| `state` | `state` (13) | `programs` (22 cols), `sessions` (56 cols: Step 12 adds nullable `parked_reason` (CHECK null/idle/everyday), `parked_generation`, `parked_at`, `idle_at`), `messages` (36 cols including `ref`), `cutover` (3 cols); Step 12 narrows six partial indexes and keeps the two overlap indexes; Step 13 adds only `away` to `messages.kind` through `RebuildTable`, preserving all 12 message indexes and raising floors to 13/13 |
+| `state` | `state` (16) | `programs`, `sessions`, `messages`, `cutover`; lifecycle steps 14–16 add three facts, clear six retired columns, widen message checks through the carrier rebuild owner, and set floors 16/16. Purge scheduling belongs to History retention, never a stop hook. |
 | `operations` | `operations` (1) | `opencode_restart_runs`, `opencode_restart_requests`, `standing_stand_downs`, `program_waits`, `delete_guard_mode`, `backup_deadlines`, `archive_targets`, `program_archives`, `halt_recovery_sessions` |
 | `desk` | `desk` (4) | `desk_runs`, `desk_run_items`, `desk_rulings`, `desk_ruling_{bodies,notes,evidence,fates}`, `desk_modes`, `desk_relays`, `desk_counters`, `desk_seq_log` |
 | `alloc` | `alloc` (4) | `alloc_program_policy`, `alloc_queue`, `alloc_holds`, `alloc_hold_blockers`, `alloc_spikes`, `alloc_spike_{programs,families}`, `alloc_ladders`, `alloc_ladder_rungs`, `alloc_directives`, `alloc_directive_seats` |

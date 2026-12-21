@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from pathlib import Path
 DEFAULTS = {
     'view_window_days': 7,
     'view_wide_window_days': 30,
+    'retention_days': None,
     'export_grain': 'month',
     'export_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary/history',
     'originals_dir': 'full-originals',
@@ -38,6 +40,7 @@ class Settings:
 
     view_window_days: int | float
     view_wide_window_days: int | float
+    retention_days: int | float | None
     export_grain: str
     export_dir: str
     originals_dir: str
@@ -54,7 +57,7 @@ class Settings:
 #   id=opc-history@oc_history_settings.load,
 #   slice_labels=opc-history,opc-app-surface,
 #   kind=ast,
-#   comment=Fail-closed flat settings reader over the 12 kept keys: reads CONFIG_PATH or an explicit path argument with zero ambient env override, raising loudly on missing/unreadable/malformed/non-object/unknown-key/wrong-type JSON with no range gates; expands paths against HOME at load and resolves relative originals_dir under export_dir.,
+#   comment=Fail-closed History settings reader with no ambient overrides: retention_days is unset until Dan chooses a positive finite number; every other key retains its declared type. Expand paths against HOME and resolve relative originals_dir under export_dir.,
 # ]
 def load(path: Path | str | None = None) -> Settings:
     """Load settings fail-closed without caching, printing, env overrides, or range gates.
@@ -73,6 +76,13 @@ def load(path: Path | str | None = None) -> Settings:
         raise ValueError(f"{target}: unknown setting key(s): {', '.join(extra)}")
     values = dict(DEFAULTS)
     for key, value in data.items():
+        if key == 'retention_days':
+            if value is not None and (
+                type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+            ):
+                raise ValueError(f'{target}: retention_days must be unset or a positive finite number')
+            values[key] = value
+            continue
         default = DEFAULTS[key]
         valid = type(value) in (int, float) if type(default) is int else type(value) is type(default)
         if not valid:

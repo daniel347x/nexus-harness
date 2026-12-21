@@ -107,10 +107,10 @@ def _lineage(record: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 # @beacon[
-#   id=opc@host_row_fields,
+#   id=opc@format_room_session,
 #   slice_labels=opc-history,opc-memory,
 #   kind=ast,
-#   comment=Pure Room-session display projection (id, engine, role, login, shows, lineage, socket, label) with no meta-rule imports, no prefix-to-engine inference, and no file or host reads.,
+#   comment=Pure Room-session display projection includes live state, activity and purge facts beside identity, process, shows and lineage, without meta rules, inferred engine identity or native reads.,
 # ]
 def format_room_session(record: Mapping[str, Any]) -> dict[str, Any]:
     """Format one Room.session row for display strictly from its recorded fields."""
@@ -134,7 +134,9 @@ def format_room_session(record: Mapping[str, Any]) -> dict[str, Any]:
         "process": row.get("process"),
         "login": login if isinstance(login, str) and login else "not recorded",
         "started_at": row.get("started_at"),
-        "close_requested_at": row.get("close_requested_at"),
+        "live_state": row.get("live_state"),
+        "last_activity_at": row.get("last_activity_at"),
+        "purge_state": row.get("purge_state"),
     }
     if isinstance(engine, str) and engine:
         fields["backend"] = engine

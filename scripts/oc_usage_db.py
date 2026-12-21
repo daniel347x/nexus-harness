@@ -57,7 +57,7 @@ from usage_db_store import (
     SCHEMA_VERSION,
     UsageSchemaMismatchError,
     connect,
-    migrate_v8,
+    migrate_v9,
     record_meter_build,
     schema_version,
     state_get,
@@ -486,7 +486,7 @@ EXIT_LOCKED = 75
 #   id=usage-db@main,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=The usage CLI shares one per-ledger lock between builds and applied horizon passes; migrate runs the one-shot usage_db_store.migrate_v8 (the activation step for user_version 8); fixed DEFAULT_DB (tests pass --db), read-only commands open readonly=True with zero DDL, pace uses pure display_pace, committed builds invoke oc_meter_check.after_build(args.db, through=build_id) directly and loudly, and SQLite lock errors return exit 75.,
+#   comment=The usage CLI shares the existing ledger lock for builds and applied horizon passes. Explicit migrate reads Room and runs usage v9 reopening before builds; read-only commands issue no DDL, pace remains pure, committed builds report meter checks, and SQLite lock errors return exit 75.,
 # ]
 def main(argv=None):
     """Dispatch usage ledger commands and invoke oc_meter_check.after_build(db, through=build_id) after committed builds."""
@@ -553,7 +553,8 @@ def main(argv=None):
     if args.command == "timers":
         return timers("install" if args.install else "uninstall" if args.uninstall else "status")
     if args.command == "migrate":
-        print(json.dumps(migrate_v8(args.db.expanduser()), indent=2))
+        with _open_room() as room:
+            print(json.dumps(migrate_v9(args.db.expanduser(), room), indent=2))
         return 0
     now = time.time()
     try:

@@ -5,7 +5,7 @@ Room alone supplies managed attribution. Native transcript files and OpenCode
 HTTP supply conversation bytes, not ownership or lifecycle. New bodies carry
 no inferred authorship; older V4 bodies and turn rows remain archival-legacy
 material. Post-C7 Antigravity (Neon) transcripts enumerate via Room's ordered
-open_sessions union parked_sessions union purges_active, capture reduced History via pure agy_records
+running_sessions union stopped_sessions union purges_active, capture reduced History via pure agy_records
 into archive.sqlite3 and history_captures, and purge purge-only via history_trim.
 """
 from __future__ import annotations
@@ -769,28 +769,28 @@ def _upsert_history_capture(
 #   id=opc-history@_neon_inventory_from_room,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=The exact post-C7 Neon capture inventory as a set union (spec [ap:8A9S5O] rev 14): logical-open Room.open_sessions first, then every Room.parked_sessions(engine='antigravity') page (idle and everyday rows, so an everyday-parked Neon row is never invisible before the sweep), then paginated Room.purges_active rowed targets via Room.session; every refused or non-advancing page fails loudly.,
+#   comment=Neon capture inventory is the union of Room.running_sessions, every stopped_sessions page and active purge targets via primary-key Room.session. Stopped resumable sessions stay visible, with no retired park facts; refused and non-advancing pages fail loudly.,
 # ]
 def _neon_inventory_from_room(reading):
-    """Exact post-C7 Neon capture inventory: logical-open, then parked, then purges_active (set union by id)."""
-    open_ans = reading.open_sessions(engine='antigravity', live=False)
+    """Neon capture inventory: running, stopped and active purges, deduplicated by id."""
+    open_ans = reading.running_sessions(engine='antigravity', live=False)
     if not isinstance(open_ans, dict) or open_ans.get('ok') is not True or not isinstance(open_ans.get('items'), list):
-        raise RuntimeError('Room.open_sessions(engine=antigravity) refused: ' + compact(open_ans))
+        raise RuntimeError('Room.running_sessions(engine=antigravity) refused: ' + compact(open_ans))
     by_id = {}
     for row in open_ans['items']:
         by_id[row['id']] = row
     cursor = None
     while True:
-        page = reading.parked_sessions(engine='antigravity', limit=200, cursor=cursor, live=False)
+        page = reading.stopped_sessions(engine='antigravity', limit=200, cursor=cursor, live=False)
         if not isinstance(page, dict) or page.get('ok') is not True or not isinstance(page.get('items'), list):
-            raise RuntimeError('Room.parked_sessions(engine=antigravity) refused: ' + compact(page))
+            raise RuntimeError('Room.stopped_sessions(engine=antigravity) refused: ' + compact(page))
         for row in page['items']:
             by_id.setdefault(row['id'], row)
         if not page['has_more']:
             break
         next_cursor = page['next_cursor']
         if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
-            raise RuntimeError('Room.parked_sessions returned has_more without an advancing next_cursor')
+            raise RuntimeError('Room.stopped_sessions returned has_more without an advancing next_cursor')
         cursor = next_cursor
     cursor = None
     while True:
@@ -1527,7 +1527,7 @@ def _archive_row(key, backend, ident, core, reduced, **fields):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Copy native conversation bytes with Room-only attribution and exact name marks under the unified history_lock when mutating; guards Claude/OpenCode writes against canonical Room.purge state (purged/deleting skipped on unscoped scan, refused on explicit --session; Room errors and ArchiveWriteRefused older_capture fail loudly); enumerates post-C7 Neon through _neon_inventory_from_room: logical-open Room.open_sessions, paginated Room.parked_sessions (idle and everyday), and paginated Room.purges_active + PK Room.session, capturing non-null transcript_path into archive.sqlite3 and history_captures with zero F_OFD_SETLK on ordinary live capture and reporting post-C7 missing/blank transcript_path rows in neon_without_transcript_path.,
+#   comment=Copy native conversations with Room attribution and exact marks under the existing history lock. Preserve capture's canonical purge checks and archive-write refusals; Neon inventory joins running sessions, all stopped pages and active purge targets, reporting missing transcript paths without a fallback or new lock.,
 # ]
 def archive(con, selection, *, sources=None, room=None, settings=None, engine_store=None,
             recorded_by=None, require_caller=False, env=None, _lock_held=False):
@@ -2238,7 +2238,7 @@ def export_archive(con, settings=None, *, month=None):
 #   id=opc-history@compact_month,
 #   slice_labels=opc-history,opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Explicit month-body compaction (§3.9.7): attests I-3 caller when required, takes history_lock(blocking=False) with zero F_OFD_SETLK, verifies the month's export image via ExportIndex, runs short read-only Room checks refusing to drop bodies while any owning session is open or any owning session or native purge row is not purged, then drops that month's bodies in one short archive.sqlite3 transaction.,
+#   comment=Explicit month-body compaction attests its caller, holds the existing History lock and verifies the export image. Room must report every owning session stopped and every owning native purge purged before the short archive-body transaction; no retired close facts or native OFD locks are used.,
 # ]
 def compact_month(
     month,
@@ -2329,7 +2329,7 @@ def compact_month(
                 continue
             if sess_ans.get('ok') is True:
                 sess_data = sess_ans['data']
-                if sess_data.get('close_requested_at') is None:
+                if sess_data.get('live_state') != 'stopped':
                     held.append({'key': key, 'reason': f'session_open:{sid}'})
                     continue
             elif (sess_ans.get('error') or {}).get('code') != 'not_found':
@@ -2366,7 +2366,7 @@ def compact_month(
                         if owner.get('engine') != 'antigravity':
                             continue
                         oid = owner['id']
-                        if owner.get('close_requested_at') is None:
+                        if owner.get('live_state') != 'stopped':
                             held.append({'key': key, 'reason': f'owner_open:{oid}'})
                             owner_held = True
                             break

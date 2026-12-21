@@ -100,6 +100,11 @@ def _seed_session(
             )""",
             (sid, engine, program, seat, seat_number, holds_seat, close_requested_at),
         )
+        tx.execute(
+            "UPDATE sessions SET live_state=?, last_activity_at=100.0, "
+            "close_requested_at=NULL WHERE id=?",
+            ("stopped" if close_requested_at is not None else "running", sid),
+        )
     return {"OPENCODE_SESSION_ID": sid}
 
 
@@ -574,9 +579,9 @@ def test_reopen_brings_nothing_back(tmp_path: Path) -> None:
         msg_row = store.read("SELECT state, returned_why FROM messages WHERE id = ?", (msg_id,))[0]
         assert (msg_row["state"], msg_row["returned_why"]) == ("returned", "sealed")
 
-        sess_row = store.read("SELECT holds_seat, close_requested_at FROM sessions WHERE id = ?", ("ses_lead",))[0]
+        sess_row = store.read("SELECT holds_seat, live_state FROM sessions WHERE id = ?", ("ses_lead",))[0]
         assert sess_row["holds_seat"] == 0
-        assert sess_row["close_requested_at"] is not None
+        assert sess_row["live_state"] == "stopped"
     finally:
         store.close()
 
@@ -854,7 +859,7 @@ def test_dry_run_reads_only_room_and_writes_nothing(tmp_path: Path) -> None:
         preview = asyncio.run(oc_seal.seal(program=PROG, dry_run=True, store=store, wf=wf))
         assert preview["dry_run"] is True
         assert preview["program"] == PROG
-        assert len(preview["open_sessions"]) == 1
+        assert len(preview["running_sessions"]) == 1
         assert wf.calls == []
         row = store.read("SELECT lifecycle FROM programs WHERE id = ?", (PROG,))[0]
         assert row["lifecycle"] == "open"
@@ -936,7 +941,7 @@ def test_rerun_refuses_and_lists_closed_sessions_not_gone(tmp_path: Path) -> Non
         with pytest.raises(oc_seal.Refusal) as exc:
             asyncio.run(oc_seal.seal(program=PROG, env=env, store=store))
         assert exc.value.cls == "already_sealed"
-        assert any(row["id"] == "ses_stuck" for row in exc.value.details["closed_sessions_not_gone"])
+        assert any(row["id"] == "ses_stuck" for row in exc.value.details["stopped_sessions_not_gone"])
     finally:
         store.close()
 
@@ -984,7 +989,7 @@ def test_room_seal_calls_oc_seal_seal(tmp_path: Path, monkeypatch: pytest.Monkey
         assert any((f, v) == ("anchor", "point.capture") for f, v, _p in wf.calls)
         assert all((f, v) not in {("node", "read"), ("node", "scry"), ("glimpse", "run")} for f, v, _p in wf.calls)
         assert room.program(PROG, live=False)["data"]["lifecycle"] == "sealed"
-        assert room.session("ses_lead", live=False)["data"]["close_requested_at"] is not None
+        assert room.session("ses_lead", live=False)["data"]["live_state"] == "stopped"
     finally:
         store.close()
 

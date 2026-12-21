@@ -678,7 +678,7 @@ async def finish(
 #   id=oc_seal@seal,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Single seal door for CLI, Manager App, and oc.sh room seal: --dry-run reads Room.program, the logical-open Room.open_sessions and the program's unflagged everyday rows from Room.parked_sessions (which the seal also closes) only; commits programs.seal inside Store.write(seal_write_modules()) (CH-W); refuses already_sealed listing Room.sessions(program=P, close_requested=True) not-gone rows; records landed writes immediately after commit before invoking oc_seal.finish once.,
+#   comment=One seal door for CLI, App and Room: preview the program's running and stopped members, commit Core seal with its F5 ring retirement and act stops, then record landed writes before the post-commit engine stops and account. Already-sealed readback uses stopped member pages, never retired facts.,
 # ]
 async def seal(
     *,
@@ -720,37 +720,35 @@ async def seal(
                     str(prog_res.get("code") or "unknown_coverage"),
                     str(prog_res.get("message") or f"Room.program refused for {prog_id}"),
                 )
-            open_res = active_room.open_sessions(program=prog_id, live=True)
+            open_res = active_room.running_sessions(program=prog_id, live=False)
             if not open_res.get("ok"):
                 raise Refusal(
                     str(open_res.get("code") or "unknown_coverage"),
-                    str(open_res.get("message") or f"Room.open_sessions refused for {prog_id}"),
+                    str(open_res.get("message") or f"Room.running_sessions refused for {prog_id}"),
                 )
-            # Everyday-parked rows are closed for routing, so they are not logically open, yet the seal still
-            # terminally closes them: the dry run lists them from the parked read beside the open ones.
-            parked_everyday: list[dict[str, Any]] = []
+            stopped_members: list[dict[str, Any]] = []
             cursor = None
             while True:
-                page = active_room.parked_sessions(reason="everyday", limit=200, cursor=cursor, live=False)
+                page = active_room.stopped_sessions(limit=200, cursor=cursor, live=False)
                 if not page.get("ok"):
                     raise Refusal(
                         str(page.get("code") or "unknown_coverage"),
-                        str(page.get("message") or "Room.parked_sessions refused"),
+                        str(page.get("message") or "Room.stopped_sessions refused"),
                     )
-                parked_everyday.extend(
-                    row for row in page["items"] if row["program"] == prog_id and row["close_requested_at"] is None
+                stopped_members.extend(
+                    row for row in page["items"] if row["program"] == prog_id
                 )
                 if not page["has_more"]:
                     break
                 if not page["next_cursor"] or page["next_cursor"] == cursor:
-                    raise Refusal("unknown_coverage", "Room.parked_sessions signalled has_more without an advancing cursor")
+                    raise Refusal("unknown_coverage", "Room.stopped_sessions signalled has_more without an advancing cursor")
                 cursor = page["next_cursor"]
             return {
                 "dry_run": True,
                 "program": prog_id,
                 "program_state": prog_res["data"],
-                "open_sessions": open_res["items"],
-                "parked_everyday_sessions": parked_everyday,
+                "running_sessions": open_res["items"],
+                "stopped_sessions": stopped_members,
             }
 
         resolved_caller = caller
@@ -783,18 +781,22 @@ async def seal(
         tenures_ended = answer["tenures_ended"]
 
         if already_sealed:
-            # Locked packet-u5e recovery list (CQ-U5-3): Room.sessions(program=P, close_requested=True).
-            sess_res = active_room.sessions(program=prog_id, close_requested=True)
-            if not sess_res.get("ok"):
-                raise Refusal(
-                    str(sess_res.get("code") or "unknown_coverage"),
-                    str(sess_res.get("message") or f"Room.sessions refused for {prog_id}"),
-                )
-            not_gone = [row for row in sess_res["items"] if row["process"] != "gone"]
+            not_gone, cursor = [], None
+            while True:
+                sess_res = active_room.sessions(program=prog_id, live_state="stopped", cursor=cursor)
+                if not sess_res.get("ok"):
+                    raise Refusal(
+                        str(sess_res.get("code") or "unknown_coverage"),
+                        str(sess_res.get("message") or f"Room.sessions refused for {prog_id}"),
+                    )
+                not_gone.extend(row for row in sess_res["items"] if row["process"] != "gone")
+                if not sess_res["has_more"]:
+                    break
+                cursor = sess_res["next_cursor"]
             raise Refusal(
                 "already_sealed",
-                f"{prog_id} is already sealed ({len(not_gone)} closed session(s) not gone)",
-                details={"program": prog_id, "closed_sessions_not_gone": not_gone},
+                f"{prog_id} is already sealed ({len(not_gone)} stopped session(s) not gone)",
+                details={"program": prog_id, "stopped_sessions_not_gone": not_gone},
             )
 
         _record_write(landed_writes, "programs.seal")
@@ -858,7 +860,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--board", help="Board note handle whose matching program row is removed via edit_note")
     ap.add_argument("--db", help="explicit engine store path")
     ap.add_argument("--json", action="store_true", help="one JSON object on stdout; transcript on stderr")
-    ap.add_argument("--dry-run", action="store_true", help="read Room.program and Room.open_sessions; write nothing")
+    ap.add_argument("--dry-run", action="store_true", help="read the program and its running and stopped members; write nothing")
     return ap
 
 
@@ -866,7 +868,7 @@ def parser() -> argparse.ArgumentParser:
 #   id=oc_seal@run,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=CLI runner for oc.sh seal: validates bracketed program handle, lazily reads optional --account prose, delegates to oc_seal.seal, and formats JSON or human reply.,
+#   comment=CLI seal runner validates the program handle, reads optional account prose, delegates to the single seal owner and presents running and stopped preview counts or the committed result honestly.,
 # ]
 async def run(
     args: argparse.Namespace,
@@ -913,8 +915,8 @@ async def run(
                 reply.data["dry_run"] = res
                 return reply.done(
                     "dry_run",
-                    f"DRY RUN · {prog_id} · {len(res['open_sessions'])} open session(s) and "
-                    f"{len(res['parked_everyday_sessions'])} everyday-parked session(s) to close; nothing written.",
+                    f"DRY RUN · {prog_id} · {len(res['running_sessions'])} running session(s) and "
+                    f"{len(res['stopped_sessions'])} stopped session(s); nothing written.",
                 )
             _record_write(reply.data["writes"], "programs.seal")
             if res.get("seal_ap"):

@@ -371,7 +371,7 @@ def _drain_null_title_programs(
 #   id=oc-program-titles@apply_titles,
 #   slice_labels=opc-program-core,opc-data-map,opc-room-api,
 #   kind=ast,
-#   comment=Stateless one-time Manager client for declaring missing programs.title values: drains Room.programs(include_sealed=True, live=False) keyset pages before I/O, fast-preflights role:primary on --apply, runs exactly one anchor.point.resolve per selected null-title root off-transaction, calls programs.declare_title per row, separates post-COMMIT StateWakeSignalError from pre-COMMIT StoreError, and never falls back to node.scry or legacy meta.,
+#   comment=Declare missing program titles through the current unpurged primary holder and the existing Core CAS. Drain Room program pages before external reads, resolve each selected root once, and preserve post-commit wake-error reporting without legacy metadata or a stopped-caller refusal.,
 # ]
 def apply_titles(
     *,
@@ -494,14 +494,14 @@ def apply_titles(
             if (
                 seat_data.get("status") != "held"
                 or seat_data.get("holder") != caller_id
-                or seat_data.get("close_requested_at") is not None
+                or seat_data.get("purge_state") == "purged"
             ):
                 return _error_envelope(
                     mode=mode,
                     as_of=as_of,
                     error="no_authority",
                     detail=(
-                        "only the open role:primary Manager may apply program titles; "
+                        "only the current role:primary Manager may apply program titles; "
                         f"caller={caller_id!r}, primary_holder={seat_data.get('holder')!r}"
                     ),
                     scanned_null_titles=0,

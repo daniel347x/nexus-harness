@@ -20,6 +20,8 @@ NOW = 1800000000.0
 def world(tmp_path):
     with Store.open(tmp_path / "engine.sqlite3", create=True) as store:
         schema.ensure(store)
+        from engine.purge import ensure as ensure_purge
+        ensure_purge(store)
         CardsStore(store)
         reports_schema(store)
         with store.write("state") as tx:

@@ -9,7 +9,7 @@
 
 All program membership, roles, seats, sockets, lifecycles, sealed timestamps, and recorded
 human-report links come strictly from Room (`Room.session`, `Room.session_chain`,
-`Room.open_sessions`, `Room.program`, `Room.programs`, `Room.seat`, `Room.reports`,
+`Room.running_sessions`, `Room.program`, `Room.programs`, `Room.seat`, `Room.reports`,
 `Room.dev_roots`, `Room.snapshots`, `Room.snapshot`).
 OpenCode `metadata` and `agent` fields are never read, Workflowy replies fail closed via
 `_require_wf_ok`, shelf peeks fail closed via `_shelf_rows`, git checks carry no local wait
@@ -545,7 +545,7 @@ def load_programs_from_room(
     live: bool = True,
 ) -> tuple[list[Program], list[dict[str, Any]], dict[str, str], dict[str, dict[str, Any]]]:
     """Group OpenCode sessions and open Room sessions strictly via PK Room.session, Room.session_chain,
-    Room.open_sessions(program=handle), Room.program, Room.seat, and Room.reports."""
+    Room.running_sessions(program=handle), Room.program, Room.seat, and Room.reports."""
     wants = list(dict.fromkeys(canonical_program(x) for x in (only_programs or ())))
     by_id: dict[str, dict[str, Any]] = {str(s["id"]): dict(s) for s in sessions if isinstance(s, Mapping) and s.get("id")}
 
@@ -627,11 +627,11 @@ def load_programs_from_room(
                 "number": sdata.get("seat_number"),
             }
 
-        open_ans = room.open_sessions(program=handle, live=live)
+        open_ans = room.running_sessions(program=handle, live=live)
         if not isinstance(open_ans, dict) or open_ans.get("ok") is not True:
             code = open_ans.get("code") if isinstance(open_ans, dict) else "unreadable"
             err = open_ans.get("error") if isinstance(open_ans, dict) else repr(open_ans)
-            raise SessionsReadError(f"Room.open_sessions({handle!r}) failed ({code}): {err}")
+            raise SessionsReadError(f"Room.running_sessions({handle!r}) failed ({code}): {err}")
 
         member_ids: list[str] = list(grouped.get(handle, ()))
         for item in open_ans.get("items") or ():

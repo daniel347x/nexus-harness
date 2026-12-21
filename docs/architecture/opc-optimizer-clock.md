@@ -26,7 +26,7 @@ flowchart TB
         AUTH["Core Authority & Waiter Owner · scripts/engine/state/sessions.py<br/>holds_program_authority(allow_desk_run=True, allow_role_desk=False) via Room.desk_open_run_for_session<br/>waiter_address_for(caller_row) (shared by oc_ring, oc_seat, oc_optimizer.resume_seat)"]
         WR["engine/optimizer/store.py · record_pass_event<br/>sole writer inside Store.write('optimizer')<br/>delegates to core sessions.holds_program_authority(allow_desk_run=True, allow_role_desk=False)<br/>(admits program:&lt;P&gt; | role:primary | attested open desk-run; excludes role:desk; keeps ANALYST.wallclock on done)"]
         TBL[("optimizer_passes (10 cols · 2 optimizer_passes_* indexes)<br/>id · program · kind (done | skip | skip_clear | release)<br/>session · hot_list · next_at · skip_until · why · at · by<br/>(zero scheduling copies · zero defaults · zero FKs)")]
-        ROOM["Room (I-4, engine.sqlite3)<br/>Room.optimizer_passes · Room.optimizer_program_summary · Room.desk_open_run_for_session<br/>Room.programs · Room.open_sessions · Room.sessions_overlapping<br/>Room.allocator · Room.allocator_ladders · Room.neon_gate · Room.seat · Room.session"]
+        ROOM["Room (I-4, engine.sqlite3)<br/>optimizer passes and program summaries; Desk authority<br/>programs · running_sessions · activity overlap<br/>allocator · ladders · Neon gate · seats · session and purge facts"]
     end
 
     subgraph SESSIONS["Bounded Optimizer Sessions (U2-P5 Act 5)"]
@@ -50,17 +50,20 @@ flowchart TB
     CLK & OO -->|"oc.sh card --done --close"| ROOM
     TV -->|"oc.sh card --done (warm) · oc.sh seat close when finished"| ROOM
 ```
-The hourly idle-park unit beside the optimizer, and the split between optimizer status and active cutoffs (close spec `[ap:8A9S5O]` rev 14):
+The joined lifecycle contract [ap:40QKKD] rev 3 replaces both closing timers.
+The optimizer's domain cutoff stays in its own existing start timer.
 
 ```mermaid
 flowchart LR
-    UNIT["oc-park.service · hourly<br/>actor job:oc-park · act idle_park<br/>required park.idle_s >= 3600; no guessed default"] -->|"phase 1; warm_bases(active_after=now) excluded"| ACTIVE["Room.active_sessions"]
-    UNIT -->|"phase 2"| PARKED["Room.parked_sessions(reason='idle')"]
-    ACTIVE -->|"idle_at eligible + bound exact idle-turn proof"| PARK["sessions.park"] --> STOP["existing stop"]
-    PARKED -->|"g alive or undrained; no park rewrite/flag clear"| RETRY["existing attested stop retry"] --> STOP
-    STATUS["oc_optimizer status + open inventories"] --> LOGICAL["Room.open_sessions logical-open"] --> TV["idle Tower/veto visible and warm-resumable"]
-    START["cmd_start / program_status / cmd_resume"] --> CLOSED["everyday treated like set close; idle not closed"]
-    CUTOFF["daily/seat/optimizer cutoffs and caps"] --> ACTIVE
+    UNIT["oc-lifecycle.timer · five minutes<br/>job:oc-lifecycle; all three engines"] --> RECON["reconcile engine reality both ways"]
+    RECON --> RULES["running rows: standing replacement, desk cutoff, role inactivity<br/>engine turn and retained warm-base exclusions"]
+    RULES --> STOP["one stop_session door; always stop engine"]
+    OO["optimizer once-over start timer"] -->|"one-hour owner cutoff"| NOTICE["optimizer-timed-out:S notice"]
+    NOTICE --> STOP
+    STATUS["optimizer status and inventories"] --> RUNNING["Room.running_sessions"]
+    RESUME["stopped Tower or veto receives a message"] --> WAKE["ordinary wake; no crash recovery gate"]
+    WAKE --> TV["same warm session, next generation"]
+    DAILY["daily and claims owner cutoffs retain their domain effects"] --> STOP
 ```
 
 
