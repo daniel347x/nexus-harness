@@ -26,6 +26,7 @@ import allocator_providers
 from . import identity
 from .msg.store import Mail
 from .msg.worker import DEFAULT_HALT_LOCK
+from .operations import schema as operations_schema
 from .room import Room
 from .state import CoreExtensions, FillerLoadError, StateRefused, process as state_process
 from .store import StaleBuildError, Store
@@ -171,7 +172,7 @@ class Keeper:
     #   id=engine@Keeper.run,
     #   slice_labels=opc-engine,opc-mail,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Main-thread loop for oc-engine.service (U4-P2 + [ap:2NMN5L] rev 3): arms capture, runs one finite F5 startup adoption (Deadlines.adopt_covered_reports via self.exts or load_extension_fillers -> context_for('F5'), propagating missing-binding/read failures) before sending READY=1 once, then runs the unchanged Mail.step pass cadence every PASS_SECONDS with main-thread WATCHDOG=1 on zero-error passes, no SIGTERM handler, and exit 75 on StaleBuildError.,
+    #   comment=Main-thread loop for oc-engine.service (U4-P2 + [ap:2NMN5L] rev 3 + [ap:0PMKJE] rev 2): arms capture, runs idempotent operations_schema.ensure(self.store) and one finite F5 startup adoption (Deadlines.adopt_covered_reports via self.exts or load_extension_fillers -> context_for('F5'), propagating missing-binding/read failures) before sending READY=1 once, then runs the unchanged Mail.step pass cadence every PASS_SECONDS with main-thread WATCHDOG=1 on zero-error passes, no SIGTERM handler, and exit 75 on StaleBuildError.,
     # ]
     def run(
         self,
@@ -181,12 +182,13 @@ class Keeper:
         out: Callable[[str], Any] | None = None,
         arm_capture: Callable[[], Any] | None = None,
     ) -> None:
-        """Run finite F5 startup adoption before `READY=1`, then `Mail.step` passes every `PASS_SECONDS`."""
+        """Run idempotent operations ensure and finite F5 startup adoption before `READY=1`, then `Mail.step` passes."""
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Keeper.run must execute on the main thread")
         try:
             if arm_capture is not None:
                 arm_capture()
+            operations_schema.ensure(self.store)
             if self.exts is not None:
                 startup_exts = self.exts
             else:

@@ -1,7 +1,7 @@
-"""Kept `operations` Store module DDL (F8, Unit 8 O0, Design §5.1 & §11.5; lifecycle rev 7 [ap:PA86LX]).
+"""Kept `operations` Store module DDL (F8, Unit 8 O0, Design §5.1 & §11.5; lifecycle rev 7 [ap:PA86LX]; flood guard [ap:0PMKJE] rev 2).
 
-Owns strictly the ten tables registered in `engine.store._EXACT_MODULE_TABLES["operations"]`
-and two declared secondary indexes:
+Owns strictly the eleven tables registered in `engine.store._EXACT_MODULE_TABLES["operations"]`
+and three declared secondary indexes:
 - `opencode_restart_runs` (+ `opencode_restart_runs_state`)
 - `opencode_restart_requests` (+ `opencode_restart_requests_state_id`)
 - `standing_stand_downs`
@@ -12,6 +12,7 @@ and two declared secondary indexes:
 - `program_archives`
 - `halt_recovery_sessions`
 - `lifecycle_dispositions` (additive step 2, floors 1/1)
+- `flood_holds` (+ `idx_flood_holds_state_target`, additive step 3, floors 1/1)
 
 Zero SQL defaults, zero triggers, zero WITHOUT ROWID tables.
 """
@@ -25,7 +26,7 @@ SCHEMA_NAME: str = "operations"
 #   id=engine.operations.schema@OPERATIONS_SCHEMA,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Kept operations v2 DDL (F8, Design §5.1 & §11.5; lifecycle rev 7 [ap:PA86LX]): step 1 creates the 9 locked tables and 2 secondary indexes; additive step 2 adds lifecycle_dispositions(session PK, generation NOT NULL >= 1, disposition settled|kept, reason non-blank, decided_by, decided_at) while preserving floors 1/1 with zero SQL defaults and zero triggers.,
+#   comment=Kept operations v3 DDL (F8, Design §5.1 & §11.5; lifecycle rev 7 [ap:PA86LX]; flood guard [ap:0PMKJE] rev 2): step 1 creates the 9 locked tables and 2 secondary indexes; step 2 adds lifecycle_dispositions; additive step 3 adds flood_holds + composite idx_flood_holds_state_target(state, target) (11 tables, 3 indexes) while preserving floors 1/1 with zero SQL defaults and zero triggers.,
 # ]
 OPERATIONS_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -106,6 +107,24 @@ OPERATIONS_SCHEMA: tuple[tuple[str, ...], ...] = (
             decided_at REAL NOT NULL
         )""",
     ),
+    (
+        """CREATE TABLE IF NOT EXISTS flood_holds (
+            target TEXT PRIMARY KEY NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('held', 'clear')),
+            episode INTEGER NOT NULL CHECK (episode >= 1),
+            held_at REAL,
+            trigger_count INTEGER CHECK (trigger_count IS NULL OR trigger_count >= 1),
+            notice_message_id INTEGER REFERENCES messages(id),
+            released_through INTEGER NOT NULL CHECK (released_through >= 0),
+            released_at REAL,
+            released_by TEXT REFERENCES sessions(id),
+            CHECK (
+                (state = 'held' AND held_at IS NOT NULL AND trigger_count IS NOT NULL AND notice_message_id IS NOT NULL)
+                OR (state = 'clear' AND released_at IS NOT NULL AND released_by IS NOT NULL)
+            )
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_flood_holds_state_target ON flood_holds(state, target)",
+    ),
 )
 
 
@@ -113,7 +132,7 @@ OPERATIONS_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.operations.schema@ensure,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Applies the kept operations v2 schema (SCHEMA_NAME='operations', OPERATIONS_SCHEMA) with min_writer_version=1 and min_reader_version=1 under Store.write('operations'); idempotent and a no-op when already current.,
+#   comment=Applies the kept operations v3 schema (SCHEMA_NAME='operations', OPERATIONS_SCHEMA, additive step 3 flood_holds + idx_flood_holds_state_target, 11 tables, 3 indexes) with min_writer_version=1 and min_reader_version=1 under Store.write('operations'); idempotent and a no-op when already current.,
 # ]
 def ensure(store: Store) -> int:
     """Apply `OPERATIONS_SCHEMA` to `store` under module `'operations'` with floors 1/1."""

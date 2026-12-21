@@ -150,6 +150,17 @@ _EXPECTED_TABLES: dict[str, list[str]] = {
         "decided_by",
         "decided_at",
     ],
+    "flood_holds": [
+        "target",
+        "state",
+        "episode",
+        "held_at",
+        "trigger_count",
+        "notice_message_id",
+        "released_through",
+        "released_at",
+        "released_by",
+    ],
 }
 
 _CATALOG: dict[str, Any] = {
@@ -322,18 +333,18 @@ def _setup_attested_unit(
 
 def test_schema_exact_nine_tables_indexes_constraints_and_exact_ownership(tmp_path: Path) -> None:
     assert SCHEMA_NAME == "operations"
-    assert len(OPERATIONS_SCHEMA) == 2
+    assert len(OPERATIONS_SCHEMA) == 3
     assert store_mod._EXACT_MODULE_TABLES["operations"] == frozenset(_EXPECTED_TABLES.keys())
-    assert store_mod.SCHEMA_CODE_VERSIONS["operations"] == (2, "kept")
+    assert store_mod.SCHEMA_CODE_VERSIONS["operations"] == (3, "kept")
 
     store = Store.memory()
     try:
         state_schema.ensure(store)
         v1 = operations_ensure(store)
         v2 = operations_ensure(store)
-        assert v1 == 2 and v2 == 2
+        assert v1 == 3 and v2 == 3
 
-        # Exact 9 tables, exact 45 columns, zero SQL defaults.
+        # Exact 11 tables, exact 60 columns, zero SQL defaults.
         for tbl, want_cols in _EXPECTED_TABLES.items():
             info = store.read(f"PRAGMA table_info({tbl})")
             assert [r["name"] for r in info] == want_cols, f"{tbl} column mismatch"
@@ -343,7 +354,7 @@ def test_schema_exact_nine_tables_indexes_constraints_and_exact_ownership(tmp_pa
             assert "DEFAULT" not in tsql.upper()
             assert "WITHOUT ROWID" not in tsql.upper()
 
-        # Exact 2 declared secondary indexes; zero triggers.
+        # Exact 3 declared secondary indexes; zero triggers.
         ops_indexes = {
             r["name"]
             for r in store.read(
@@ -355,6 +366,7 @@ def test_schema_exact_nine_tables_indexes_constraints_and_exact_ownership(tmp_pa
         assert ops_indexes == {
             "opencode_restart_runs_state",
             "opencode_restart_requests_state_id",
+            "idx_flood_holds_state_target",
         }
         assert store.read("SELECT name FROM sqlite_schema WHERE type = 'trigger'") == []
 
@@ -394,20 +406,48 @@ def test_schema_exact_nine_tables_indexes_constraints_and_exact_ownership(tmp_pa
             ("INSERT INTO delete_guard_mode VALUES (1, 'enforce', 0, 1.0, 'ses-chk')", ()),
             ("INSERT INTO backup_deadlines VALUES ('15m', 0, ?)", (mid,)),
             ("INSERT INTO program_archives VALUES ('[ap:CHK001]', '/a', '" + "a" * 64 + "', 'ses-chk', 1.0, 'bad')", ()),
+            # flood_holds CHECK constraints: state, episode, trigger_count, released_through, held/clear invariants.
+            ("INSERT INTO flood_holds VALUES ('role:desk', 'bad', 1, 10.0, 50, ?, 0, NULL, NULL)", (mid,)),
+            ("INSERT INTO flood_holds VALUES ('role:desk', 'held', 0, 10.0, 50, ?, 0, NULL, NULL)", (mid,)),
+            ("INSERT INTO flood_holds VALUES ('role:desk', 'held', 1, 10.0, 0, ?, 0, NULL, NULL)", (mid,)),
+            ("INSERT INTO flood_holds VALUES ('role:desk', 'held', 1, 10.0, 50, ?, -1, NULL, NULL)", (mid,)),
+            ("INSERT INTO flood_holds VALUES ('role:desk', 'held', 1, NULL, 50, ?, 0, NULL, NULL)", (mid,)),
+            ("INSERT INTO flood_holds VALUES ('role:desk', 'held', 1, 10.0, NULL, ?, 0, NULL, NULL)", (mid,)),
+            ("INSERT INTO flood_holds VALUES ('role:desk', 'held', 1, 10.0, 50, NULL, 0, NULL, NULL)", ()),
+            ("INSERT INTO flood_holds VALUES ('role:desk', 'clear', 1, 10.0, 50, ?, 0, NULL, 'ses-chk')", (mid,)),
+            ("INSERT INTO flood_holds VALUES ('role:desk', 'clear', 1, 10.0, 50, ?, 0, 20.0, NULL)", (mid,)),
         ]
         for sql, params in bad_inserts:
             with pytest.raises(sqlite3.IntegrityError):
                 with store.write("operations") as tx:
                     tx.execute(sql, params)
+        # Valid held and clear rows succeed and keep floors (3, 1, 1).
+        with store.write("operations") as tx:
+            tx.execute(
+                "INSERT INTO flood_holds VALUES ('role:desk', 'held', 1, 10.0, 50, ?, 0, NULL, NULL)",
+                (mid,),
+            )
+            tx.execute(
+                "INSERT INTO flood_holds VALUES ('global:*', 'clear', 1, 10.0, 5, ?, 12, 20.0, 'ses-chk')",
+                (mid,),
+            )
+        sch_row = store.read(
+            "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'operations'"
+        )[0]
+        assert (int(sch_row["version"]), int(sch_row["min_writer_version"]), int(sch_row["min_reader_version"])) == (
+            3,
+            1,
+            1,
+        )
     finally:
         store.close()
 
-    # cutover.apply_7a installs operations v2 idempotently on a file store.
+    # cutover.apply_7a installs operations v3 idempotently on a file store.
     db_path = tmp_path / "cutover_7a.sqlite3"
     r1 = cutover.apply_7a(db_path)
     r2 = cutover.apply_7a(db_path)
-    assert "operations" in r1["kept_schemas"] and r1["versions"]["operations"] == 2
-    assert "operations" in r2["kept_schemas"] and r2["versions"]["operations"] == 2
+    assert "operations" in r1["kept_schemas"] and r1["versions"]["operations"] == 3
+    assert "operations" in r2["kept_schemas"] and r2["versions"]["operations"] == 3
     s = Store.open(db_path)
     try:
         for tbl in _EXPECTED_TABLES:
@@ -1177,7 +1217,7 @@ def test_production_toml_f8_filler_and_45_fields_one_to_one() -> None:
 
     raw = tomllib.loads(identity.DEFAULT_OWNERSHIP_CONFIG.read_text(encoding="utf-8"))
     ops_fields = [r for r in raw["fields"] if r["block"].startswith("engine.operations.")]
-    assert len(ops_fields) == 51
+    assert len(ops_fields) == 60
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen_pairs: list[tuple[str, str]] = []

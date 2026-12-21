@@ -118,6 +118,7 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
         "program_archives",
         "halt_recovery_sessions",
         "lifecycle_dispositions",
+        "flood_holds",
     }),
     "dev_roots": frozenset({"dev_roots"}),
     "snapshots": frozenset({"snapshots"}),
@@ -129,7 +130,7 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One literal schema code-version table, including state 16 for the carrier followed by atomic lifecycle SQL/rebuild/SQL steps; keeps existing kept/retired membership and rejects unlisted schemas or exceeded writer/reader floors at Store.open, transactions and Room reads, without lazy imports or guessed versions.,
+#   comment=One literal schema code-version table, including state 16 for the carrier followed by atomic lifecycle SQL/rebuild/SQL steps and operations 3 (additive step 3 flood_holds, floors 1/1); keeps existing kept/retired membership and rejects unlisted schemas or exceeded writer/reader floors at Store.open, transactions and Room reads, without lazy imports or guessed versions.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     # Kept schemas (23 literal entries; unbuilt feature schemas land with their owning units)
@@ -153,7 +154,7 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     "login": (1, "kept"),
     "app": (1, "kept"),
     "refusals": (1, "kept"),
-    "operations": (2, "kept"),
+    "operations": (3, "kept"),
     "neon_gate": (1, "kept"),
     "proxy": (1, "kept"),
     # Retired schemas admitted at pin versions until cutover step 7c (23 literal entries; includes w4e fixtures)

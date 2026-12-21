@@ -1908,7 +1908,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
         if args.verb == "pass":
             from engine.keeper import Keeper, line
+            from engine.operations import schema as operations_schema
 
+            operations_schema.ensure(store)
             catalog = _load_provider_catalog()
             report = Keeper(store, catalog=catalog).run_pass()
             print(line(report))

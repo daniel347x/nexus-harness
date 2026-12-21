@@ -416,7 +416,7 @@ def test_retired_names_admitted_until_cutover(tmp_path):
     assert SCHEMA_CODE_VERSIONS["login"] == (1, "kept")
     assert SCHEMA_CODE_VERSIONS["app"] == (1, "kept")
     assert SCHEMA_CODE_VERSIONS["refusals"] == (1, "kept")
-    assert SCHEMA_CODE_VERSIONS["operations"] == (2, "kept")
+    assert SCHEMA_CODE_VERSIONS["operations"] == (3, "kept")
     assert SCHEMA_CODE_VERSIONS["neon_gate"] == (1, "kept")
     assert SCHEMA_CODE_VERSIONS["proxy"] == (1, "kept")
     assert SCHEMA_CODE_VERSIONS["prog.boom"] == (4, "kept")
@@ -499,7 +499,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         assert rows["login"][0] == 1
         assert rows["app"][0] == 1
         assert rows["refusals"][0] == 1
-        assert rows["operations"] == (2, 1, 1)
+        assert rows["operations"] == (3, 1, 1)
         assert rows["neon_gate"][0] == 1
         assert rows["proxy"][0] == 1
         for baton in cutover.BATON_TABLES:

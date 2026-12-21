@@ -4103,6 +4103,87 @@ column = "decided_at"
 owner_script = "engine.operations.store.record_lifecycle_disposition"
 moment = "epoch timestamp recorded inside Store.write('operations') when lifecycle_dispositions is written"
 
+[[fields]]
+block = "engine.operations.flood_holds"
+field = "target"
+plane = "managed"
+table = "flood_holds"
+column = "target"
+owner_script = "engine.msg.flood.FloodGuard.reconcile"
+moment = "primary key: 'global:*' for Level 2 global stop or canonical messages.'to' address for Level 1 per-recipient hold, upserted inside Store.write(('operations', 'state'))"
+
+[[fields]]
+block = "engine.operations.flood_holds"
+field = "state"
+plane = "managed"
+table = "flood_holds"
+column = "state"
+owner_script = "engine.msg.flood.FloodGuard.reconcile; engine.msg.flood.FloodGuard.release"
+moment = "'held' latched solely by FloodGuard.reconcile and durable until transitioned to 'clear' solely by attested role:primary FloodGuard.release"
+
+[[fields]]
+block = "engine.operations.flood_holds"
+field = "episode"
+plane = "managed"
+table = "flood_holds"
+column = "episode"
+owner_script = "engine.msg.flood.FloodGuard.reconcile"
+moment = "monotonic positive integer episode counter (>= 1) incremented each time target latches 'held', keying the one flood notice per episode"
+
+[[fields]]
+block = "engine.operations.flood_holds"
+field = "held_at"
+plane = "managed"
+table = "flood_holds"
+column = "held_at"
+owner_script = "engine.msg.flood.FloodGuard.reconcile"
+moment = "epoch timestamp recorded atomically when FloodGuard.reconcile latches state='held' (non-null while held)"
+
+[[fields]]
+block = "engine.operations.flood_holds"
+field = "trigger_count"
+plane = "managed"
+table = "flood_holds"
+column = "trigger_count"
+owner_script = "engine.msg.flood.FloodGuard.reconcile"
+moment = "eligible waiting count (Level 1) or distinct flooded recipient count (Level 2) recorded when FloodGuard.reconcile latches state='held'"
+
+[[fields]]
+block = "engine.operations.flood_holds"
+field = "notice_message_id"
+plane = "managed"
+table = "flood_holds"
+column = "notice_message_id"
+owner_script = "engine.msg.flood.FloodGuard.reconcile"
+moment = "messages.id FK of the one flood-hold:<target>:<E> or emergency:engine:flood-stop:<E> notice inserted atomically in the same transaction"
+
+[[fields]]
+block = "engine.operations.flood_holds"
+field = "released_through"
+plane = "managed"
+table = "flood_holds"
+column = "released_through"
+owner_script = "engine.msg.flood.FloodGuard.release"
+moment = "monotonic message id watermark (>= 0), initialized to 0 and advanced solely by FloodGuard.release(..., deliver_waiting=True, through=M-<id>) so inspected bursts drain without re-latching"
+
+[[fields]]
+block = "engine.operations.flood_holds"
+field = "released_at"
+plane = "managed"
+table = "flood_holds"
+column = "released_at"
+owner_script = "engine.msg.flood.FloodGuard.release"
+moment = "epoch timestamp recorded when attested role:primary FloodGuard.release transitions state to 'clear' (non-null while clear)"
+
+[[fields]]
+block = "engine.operations.flood_holds"
+field = "released_by"
+plane = "managed"
+table = "flood_holds"
+column = "released_by"
+owner_script = "engine.msg.flood.FloodGuard.release"
+moment = "attested role:primary sessions.id recorded when FloodGuard.release transitions state to 'clear' (non-null while clear)"
+
 # --- F3 neon_gate single-owner table (Design §3.11, Store.write("neon_gate")) ---
 
 [[fields]]
