@@ -14,6 +14,7 @@ cutoff_s = 3600
 [lifecycle.idle_s]
 worker = 900
 helper = 900
+catch-up = 900
 relay-leg = 900
 relay-auditor = 900
 desk-run = 900
