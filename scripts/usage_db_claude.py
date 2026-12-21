@@ -322,7 +322,7 @@ def _ingest_claude_file(
                         "usage_known": usage_known,
                         "file_path": path_str,
                         "message_id": mid,
-                        "call_kind": "assistant",
+                        "call_kind": "local_notice" if model == "<synthetic>" else "assistant",
                         "is_final": 1 if (is_final or (existing is not None and existing["is_final"] == 1)) else 0,
                         "order_closed": existing["order_closed"] if existing is not None else 0,
                         "final_reason": "stop_reason" if is_final else None,
@@ -484,7 +484,7 @@ def _ingest_claude_file(
 #   id=usage-db-claude@ingest_claude,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Ingests unsettled Claude transcripts and sibling subagents under per-file read marks for calls, record text and tools; supplies no billing keys, preserving recorded payers on repeated message ids. Skips a parked-settled generation until the generation advances.,
+#   comment=Ingests unsettled Claude transcripts and sibling subagents under per-file read marks for calls, record text and tools; types Claude synthetic placeholder records as call_kind='local_notice' instead of 'assistant'; supplies no billing keys, preserving recorded payers on repeated message ids. Skips a parked-settled generation until the generation advances.,
 # ]
 def ingest_claude(db, room) -> dict:
     """Ingest native Claude files without supplying billing keys or attributing calls to session logins."""

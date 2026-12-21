@@ -211,3 +211,135 @@ def test_meter_build_retention_reads_config_usage_json_and_fails_loudly_when_abs
         assert applied["pruned_meter_builds"] == 1
         remaining = [r[0] for r in db.execute("SELECT build_id FROM meter_builds ORDER BY build_id")]
         assert remaining == [2, 3]
+
+
+def test_build_prices_final_read_calls_before_inspect_meter_db(tmp_path: Path):
+    """Proof 1 ([ap:NNUWQ0] §1): oc_usage_db.build prices settle_sessions _final_read calls before inspect_meter_db."""
+    now = 1_800_000_000.0
+    db_path = tmp_path / "usage.sqlite"
+    reg_path = tmp_path / "subscriptions.json"
+    reg_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "accounts": [
+                    {
+                        "provider": "neon",
+                        "label": "test",
+                        "credentials": [{"kind": "local", "id": "test@example.invalid"}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    tp = tmp_path / "neon_transcript.jsonl"
+    step1 = {
+        "type": "PLANNER_RESPONSE",
+        "source": "MODEL",
+        "status": "DONE",
+        "step_index": 1,
+        "model": "gemini-4-neon-xhigh",
+        "created_at": now - 100.0,
+        "input_tokens": 100,
+        "cache_read_tokens": 900,
+        "output_tokens": 20,
+    }
+    step2 = {
+        "type": "PLANNER_RESPONSE",
+        "source": "MODEL",
+        "status": "DONE",
+        "step_index": 2,
+        "model": "gemini-4-neon-xhigh",
+        "created_at": now - 15.0,
+        "input_tokens": 500,
+        "cache_read_tokens": 1000,
+        "output_tokens": 100,
+    }
+    tp.write_text(json.dumps(step1) + "\n", encoding="utf-8")
+
+    session_row = {
+        "id": "agy-final-read-1",
+        "engine": "antigravity",
+        "started_at": now - 200.0,
+        "transcript_path": str(tp),
+        "engine_session_id": "nat-final-read-1",
+        "requested_model": "antigravity/gemini-4-neon",
+        "effort": "xhigh",
+        "close_requested_at": now - 10.0,
+        "process": "gone",
+        "parked_reason": None,
+        "parked_generation": None,
+        "generation": 1,
+        "role": "worker",
+        "program": None,
+        "seat": None,
+        "agent": None,
+        "parent": None,
+        "socket": None,
+        "login": None,
+        "label": "agy-final-read-1",
+    }
+
+    class _FixtureRoom:
+        def sessions_born(self, since, until, *, limit=200, cursor=None):
+            del limit, cursor
+            items = [dict(session_row)] if since <= session_row["started_at"] < until else []
+            return {
+                "ok": True,
+                "as_of": now,
+                "items": items,
+                "has_more": False,
+                "next_cursor": None,
+                "data": {"count": len(items), "items": items},
+                "error": None,
+            }
+
+        def session(self, sid, *, live=True):
+            del live
+            if sid == session_row["id"]:
+                return {"ok": True, "as_of": now, "data": dict(session_row), "error": None}
+            return {"ok": False, "error": {"code": "not_found", "message": sid}}
+
+        def purge(self, _sid):
+            return {"ok": False, "error": {"code": "not_found", "message": "not purged"}}
+
+        def proxy_exchanges(self, _sid):
+            return {"ok": True, "as_of": now, "items": [], "has_more": False, "next_cursor": None, "error": None}
+
+        def refusals(self, *, since_id=0, limit=200):
+            del since_id, limit
+            return {"ok": True, "as_of": now, "items": [], "has_more": False, "next_cursor": None, "error": None}
+
+    def _sampler_appends_step2(conn):
+        # Initial ingest_neon already ingested step 1; step 2 arrives before settle_sessions._final_read.
+        assert conn.execute("SELECT COUNT(*) FROM calls WHERE id='antigravity:nat-final-read-1:1'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM calls WHERE id='antigravity:nat-final-read-1:2'").fetchone()[0] == 0
+        with tp.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(step2) + "\n")
+        return {"ok": True}
+
+    args = type("Args", (), {"program": None, "tap": tmp_path / "tap.jsonl"})()
+    with usage_db_store.connect(db_path) as db:
+        receipt = oc_usage_db.build(
+            db,
+            args,
+            now - 300.0,
+            now,
+            room=_FixtureRoom(),
+            catalog_fetcher=lambda _url: {"antigravity": {"models": {}}},
+            sampler=_sampler_appends_step2,
+            registry_path=reg_path,
+        )
+        assert receipt["settlement"]["settled"] == 1
+        assert receipt["settlement"]["errors"] == []
+        c2 = db.execute("SELECT api_proxy_usd FROM calls WHERE id='antigravity:nat-final-read-1:2'").fetchone()
+        assert c2 is not None and c2["api_proxy_usd"] is not None and c2["api_proxy_usd"] > 0
+        mb = db.execute("SELECT gaps_json, changed FROM meter_builds WHERE build_id=?", (receipt["build_id"],)).fetchone()
+        assert json.loads(mb["gaps_json"]) == []
+        assert mb["changed"] == 0
+        assert receipt["meter_build"]["gaps"] == 0
+        assert receipt["meter_build"]["changed"] == 0
+        sess = db.execute("SELECT call_count FROM sessions WHERE id='agy-final-read-1'").fetchone()
+        assert sess["call_count"] == 2
+

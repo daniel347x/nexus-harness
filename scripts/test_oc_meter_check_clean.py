@@ -133,11 +133,11 @@ def test_notice_per_changed_build_gap_set(tmp_path: Path, monkeypatch: pytest.Mo
             cov = check.check_coverage(udb, [solo_reader, ledger_acct], since=0.0, until=200.0)
             by_kind = {g["kind"]: g for g in cov["gaps"]}
             assert cov["covered_calls"] == 1
-            assert set(by_kind) == {"missing_price", "unregistered_route", "unknown_usage"}
+            assert set(by_kind) == {"missing_price", "unregistered_route"}
             assert by_kind["missing_price"]["provider"] == "openai"
             assert all(gap["billing_account"] is None for gap in cov["gaps"])
-            assert "unknown_usage" in by_kind
-            assert by_kind["unknown_usage"]["calls"] == 1
+            assert "unknown_usage" not in by_kind
+            assert by_kind["unregistered_route"]["calls"] == 1
     finally:
         store.close()
 
@@ -270,6 +270,10 @@ def test_no_deleted_room_mail_get_uses_message_by_key():
         "local_duty",
         "manager_state",
         "run_manager",
+        "UNKNOWN_USAGE",
+        "unknown_usage",
+        "<synthetic>",
+        "api_proxy_usd IS NULL",
     )
     for tok in forbidden_tokens:
         assert tok not in source, f"forbidden token {tok!r} found in oc_meter_check.py"
@@ -289,3 +293,190 @@ def test_no_deleted_room_mail_get_uses_message_by_key():
     assert "subprocess" not in imported_mods
     assert "fcntl" not in imported_mods
     assert not (_SCRIPTS_DIR / "test_oc_meter_check.py").exists()
+
+
+def test_shared_unpriced_predicate_counts_glm_credits_and_keeps_genuine_gap(tmp_path: Path):
+    """Proof 2 ([ap:NNUWQ0] §2): one unpriced predicate in usage_db_store counts glm_credits as priced; glm-5.4 still reports."""
+    assert hasattr(usage_db_store, "call_unpriced_sql")
+    assert usage_db_store.call_unpriced_sql("c") in usage_db_store.LIVE_TOTAL_METRICS
+    assert usage_db_store.call_unpriced_sql() in check.UNPRICED
+
+    zai_acct = subs.Account("zai", "main", "zai:main", True, None, (), {}, "file")
+    caps = {"zai:main": {"read_usage": True, "quota_kind": "windows", "model_families": ["zai-coding-plan/"]}}
+    with usage_db_store.connect(tmp_path / "usage.sqlite") as db:
+        db.executemany(
+            """INSERT INTO calls(id, session_id, timestamp, provider, model, usage_known, api_proxy_usd, glm_credits, is_final)
+               VALUES (?, 's1', 100.0, 'zai-coding-plan', ?, 1, ?, ?, 1)""",
+            [
+                ("glm53", "glm-5.3", None, 12.5),
+                ("glm53f", "glm-5.3-flash", None, 4.0),
+                ("glm54", "glm-5.4", None, None),
+            ],
+        )
+        db.commit()
+        cov = check.check_coverage(db, [zai_acct], since=0.0, until=200.0, capabilities=caps)
+        assert cov["calls"] == 3 and cov["covered_calls"] == 3
+        assert len(cov["gaps"]) == 1
+        gap = cov["gaps"][0]
+        assert gap["kind"] == "missing_price"
+        assert gap["provider"] == "zai-coding-plan" and gap["model"] == "glm-5.4"
+        assert gap["calls"] == 1 and gap["priced_usd"] is None
+        totals = {
+            r["id"]: r["unpriced_calls"]
+            for r in db.execute("SELECT id, unpriced_calls FROM usage_totals").fetchall()
+        }
+        assert totals == {"glm53": 0, "glm53f": 0, "glm54": 1}
+
+
+def test_unknown_usage_retired_while_route_coverage_and_genuine_gap_remain(tmp_path: Path):
+    """Proof 3a ([ap:NNUWQ0] §3a): failed/open unknown_usage rows emit no gap; route coverage and glm-5.4 remain."""
+    assert not hasattr(check, "UNKNOWN_USAGE")
+    assert "unknown_usage" not in check.REASONS
+    chatgpt = subs.Account("chatgpt", "personal", "chatgpt:personal", True, None, (), {}, "file")
+    zai = subs.Account("zai", "main", "zai:main", True, None, (), {}, "file")
+    caps = {
+        "chatgpt:personal": {"read_usage": True, "quota_kind": "windows", "model_families": ["openai/"]},
+        "zai:main": {"read_usage": True, "quota_kind": "windows", "model_families": ["zai-coding-plan/"]},
+    }
+    with usage_db_store.connect(tmp_path / "usage.sqlite") as db:
+        db.executemany(
+            """INSERT INTO calls
+               (id, session_id, timestamp, provider, model, usage_known, finish, error_code, is_final, api_proxy_usd, glm_credits)
+               VALUES (?, 's1', 100.0, ?, ?, ?, ?, ?, ?, NULL, NULL)""",
+            [
+                ("err-covered", "openai", "gpt-6.1-sol", 0, "error", "provider.transport", 1),
+                ("open-covered", "openai", "gpt-6.1-sol", 0, None, None, 0),
+                ("err-uncovered", "mystery", "m1", 0, "error", "provider.transport", 1),
+                ("glm54", "zai-coding-plan", "glm-5.4", 1, "stop", None, 1),
+            ],
+        )
+        db.commit()
+        cov = check.check_coverage(db, [chatgpt, zai], since=0.0, until=200.0, capabilities=caps)
+        assert cov["calls"] == 4 and cov["covered_calls"] == 3
+        assert {(g["kind"], g["provider"], g["model"]) for g in cov["gaps"]} == {
+            ("unregistered_route", "mystery", "m1"),
+            ("missing_price", "zai-coding-plan", "glm-5.4"),
+        }
+
+
+def test_claude_synthetic_stored_as_local_notice_and_excluded_from_meter_check(tmp_path: Path):
+    """Proof 3b ([ap:NNUWQ0] §3b): Claude <synthetic> records store call_kind='local_notice' and emit no meter gap."""
+    import usage_db_claude
+
+    tp = tmp_path / "claude.jsonl"
+    rec = {
+        "type": "assistant",
+        "uuid": "u-syn-1",
+        "timestamp": "2026-12-20T22:00:00Z",
+        "isApiErrorMessage": False,
+        "message": {
+            "id": "msg-syn-1",
+            "model": "<synthetic>",
+            "role": "assistant",
+            "stop_reason": "stop_sequence",
+            "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+            },
+            "content": [{"type": "text", "text": "No response requested."}],
+        },
+    }
+    tp.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+
+    class _ClaudeRoom:
+        def session(self, sid, *, live=False):
+            del live
+            return {
+                "ok": True,
+                "data": {"id": sid, "transcript_path": str(tp), "generation": 1},
+            }
+
+    claude_acct = subs.Account("claude", "work", "claude:work", True, None, (), {}, "file")
+    caps = {"claude:work": {"read_usage": True, "quota_kind": "windows", "model_families": ["anthropic/"]}}
+    with usage_db_store.connect(tmp_path / "usage.sqlite") as db:
+        with db:
+            db.execute(
+                "INSERT INTO ingest_sessions(session_id, engine, discovered_at, transcript_path) VALUES ('cc-syn', 'claude', 100.0, ?)",
+                (str(tp),),
+            )
+        res = usage_db_claude.ingest_claude(db, _ClaudeRoom())
+        assert res["errors"] == []
+        row = db.execute("SELECT model, call_kind, usage_known FROM calls").fetchone()
+        assert (row["model"], row["call_kind"], row["usage_known"]) == ("<synthetic>", "local_notice", 1)
+
+        ts = db.execute("SELECT timestamp FROM calls").fetchone()[0]
+        cov = check.check_coverage(db, [claude_acct], since=ts - 10, until=ts + 10, capabilities=caps)
+        assert cov["gaps"] == []
+        assert cov["calls"] == 0 and cov["covered_calls"] == 0
+
+
+def test_neon_checkpoint_excluded_from_meter_check_while_real_null_model_stays_visible(tmp_path: Path):
+    """Proof 3c ([ap:NNUWQ0] §3b): Neon v7 and pre-v7 checkpoint rows emit no gap; real null-model planner row still reports."""
+    import usage_db_neon
+
+    now = 1_800_000_000.0
+    tp = tmp_path / "neon.jsonl"
+    ckpt = {
+        "type": "CHECKPOINT",
+        "source": "SYSTEM",
+        "status": "DONE",
+        "step_index": 2,
+        "created_at": now - 50.0,
+        "input_tokens": 500,
+        "cache_read_tokens": 200,
+        "output_tokens": 40,
+    }
+    tp.write_text(json.dumps(ckpt) + "\n", encoding="utf-8")
+
+    class _NeonRoom:
+        def session(self, sid, *, live=False):
+            del live
+            return {
+                "ok": True,
+                "data": {
+                    "id": sid,
+                    "transcript_path": str(tp),
+                    "engine_session_id": "nat-ckpt-1",
+                    "program": None,
+                    "role": "worker",
+                    "generation": 1,
+                },
+            }
+
+    neon_acct = subs.Account("neon", "test", "neon:test", True, None, (), {}, "file")
+    caps = {"neon:test": {"read_usage": True, "quota_kind": "windows", "model_families": ["antigravity/"]}}
+    with usage_db_store.connect(tmp_path / "usage.sqlite") as db:
+        with db:
+            db.execute(
+                "INSERT INTO ingest_sessions(session_id, engine, discovered_at, transcript_path, engine_session_id) "
+                "VALUES ('agy-ckpt', 'antigravity', ?, ?, 'nat-ckpt-1')",
+                (now - 100.0, str(tp)),
+            )
+        res = usage_db_neon.ingest_neon(db, _NeonRoom())
+        assert res["errors"] == []
+        # Also seed a pre-v7 checkpoint row (call_kind=NULL, finish='checkpoint', model=NULL).
+        with db:
+            db.execute(
+                """INSERT INTO calls(id, session_id, timestamp, provider, model, call_kind, finish, usage_known, api_proxy_usd)
+                   VALUES ('antigravity:legacy:1', 'agy-ckpt', ?, 'antigravity', NULL, NULL, 'checkpoint', 1, NULL)""",
+                (now - 40.0,),
+            )
+        cov = check.check_coverage(db, [neon_acct], since=now - 100.0, until=now, capabilities=caps)
+        assert cov["gaps"] == []
+        assert cov["calls"] == 0 and cov["covered_calls"] == 0
+
+        # A real planner row with an accidental NULL model is NOT hidden.
+        with db:
+            db.execute(
+                """INSERT INTO calls(id, session_id, timestamp, provider, model, call_kind, finish, usage_known, api_proxy_usd)
+                   VALUES ('antigravity:bug:3', 'agy-ckpt', ?, 'antigravity', NULL, 'planner', 'stop', 1, NULL)""",
+                (now - 20.0,),
+            )
+        cov2 = check.check_coverage(db, [neon_acct], since=now - 100.0, until=now, capabilities=caps)
+        assert cov2["calls"] == 1 and cov2["covered_calls"] == 1
+        assert [(g["kind"], g["provider"], g["model"]) for g in cov2["gaps"]] == [
+            ("missing_price", "antigravity", None),
+        ]
+

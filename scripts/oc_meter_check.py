@@ -21,16 +21,14 @@ import sys
 import time
 from typing import Any
 
-from usage_db_store import DEFAULT_DB, connect as connect_usage_db, meter_builds_after
+from usage_db_store import DEFAULT_DB, call_unpriced_sql, connect as connect_usage_db, meter_builds_after
 
 LOOKBACK = 14 * 86400
-UNPRICED = "api_proxy_usd IS NULL AND usage_known=1"
-UNKNOWN_USAGE = "api_proxy_usd IS NULL AND COALESCE(usage_known,0)!=1"
+UNPRICED = f"{call_unpriced_sql()} AND usage_known=1"
 REASONS = {
     "unregistered_route": "no registry account covers this provider and model; subscription or cash use is unknown",
     "no_meter": "enabled matching accounts declare no usage meter",
-    "missing_price": "usage is recorded but api_proxy_usd is null, so the ledger counts no dollars",
-    "unknown_usage": "api_proxy_usd and usage are unknown; a failed call is not proof of a missing price or charge",
+    "missing_price": "usage is recorded but neither api_proxy_usd nor glm_credits is set, so the ledger counts no price",
 }
 _CANONICAL_FIELDS = ("key", "kind", "account", "provider", "model", "billing_account", "reason")
 
@@ -43,7 +41,7 @@ def _key(kind, account, provider, model, billing) -> str:
 #   id=oc-meter-check@check_coverage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read one time-bounded call population grouped by provider and model; enabled non-ledger registry candidates determine coverage, while missing-price and unknown-usage predicates run independently for every group. No payer attribution; all-null prices remain null.,
+#   comment=Read one time-bounded model-call population (excluding typed local_notice and checkpoint records) grouped by provider and model; enabled non-ledger registry candidates determine coverage, while missing-price runs independently using usage_db_store.call_unpriced_sql and usage_known=1. No payer attribution; all-null prices remain null.,
 # ]
 def check_coverage(db, accounts, *, since, until, capabilities=None) -> dict[str, Any]:
     """Check route coverage and independent price gaps for since <= timestamp < until, without payer attribution."""
@@ -57,10 +55,11 @@ def check_coverage(db, accounts, *, since, until, capabilities=None) -> dict[str
     rows = db.execute(
         "SELECT provider, model, COUNT(*), "
         "SUM(api_proxy_usd), MIN(timestamp), MAX(timestamp), "
-        f"SUM({UNPRICED}), SUM({UNKNOWN_USAGE}), "
-        f"MIN(CASE WHEN {UNPRICED} THEN timestamp END), MAX(CASE WHEN {UNPRICED} THEN timestamp END), "
-        f"MIN(CASE WHEN {UNKNOWN_USAGE} THEN timestamp END), MAX(CASE WHEN {UNKNOWN_USAGE} THEN timestamp END) "
+        f"SUM({UNPRICED}), "
+        f"MIN(CASE WHEN {UNPRICED} THEN timestamp END), MAX(CASE WHEN {UNPRICED} THEN timestamp END) "
         "FROM calls WHERE timestamp>=:since AND timestamp<:until "
+        "AND COALESCE(call_kind,'') NOT IN ('local_notice','checkpoint') "
+        "AND COALESCE(finish,'')!='checkpoint' "
         "GROUP BY provider,model",
         {"since": since, "until": until},
     ).fetchall()
@@ -83,7 +82,7 @@ def check_coverage(db, accounts, *, since, until, capabilities=None) -> dict[str
             "reason": REASONS[kind],
         }
 
-    for provider, model, count, usd, first, latest, unpriced, unknown, pf, pl, uf, ul in rows:
+    for provider, model, count, usd, first, latest, unpriced, pf, pl in rows:
         total += count
         route = f"{provider or ''}/{model or ''}"
         candidates = [
@@ -99,8 +98,6 @@ def check_coverage(db, accounts, *, since, until, capabilities=None) -> dict[str
             add(kind, account, provider, model, count, usd, first, latest)
         if unpriced:
             add("missing_price", account, provider, model, unpriced, usd, pf, pl)
-        if unknown:
-            add("unknown_usage", account, provider, model, unknown, usd, uf, ul)
     ordered = sorted(gaps.values(), key=lambda g: g["key"])
     return {
         "schema": "meter-check/1",
@@ -201,7 +198,7 @@ def gap_line(gap: Mapping[str, Any]) -> str:
 
 
 def notice_text(build_id: int, gaps: list[Mapping[str, Any]], *, finished_at: float | None = None) -> str:
-    """Format retained per-build gaps for Mail.send, sorting unknown usage after the other findings."""
+    """Format retained per-build gaps for Mail.send, sorted deterministically by gap key."""
     when = (
         datetime.fromtimestamp(float(finished_at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if isinstance(finished_at, (int, float))
@@ -212,7 +209,7 @@ def notice_text(build_id: int, gaps: list[Mapping[str, Any]], *, finished_at: fl
         "\nThis check never switches accounts or changes policy. "
         "Read current coverage: oc.sh meter_check --json."
     )
-    rows = sorted(gaps, key=lambda g: (g.get("kind") == "unknown_usage", str(g.get("key", ""))))
+    rows = sorted(gaps, key=lambda g: str(g.get("key", "")))
     shown: list[str] = []
     for gap in rows:
         line = "- " + gap_line(gap)
