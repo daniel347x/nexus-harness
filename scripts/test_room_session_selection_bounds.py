@@ -127,3 +127,15 @@ def test_birth_role_engine_filters_compose_with_keyset_and_snapshot(session_worl
         assert set(ids) == populations["claude"] and len(ids) == 205
         assert len(room.sessions_born(0, 2, tx=tx, limit=10000)["items"]) == 5818
         assert room.sessions_born(0, 2, role="' OR 1=1 --", tx=tx)["items"] == []
+
+
+def test_exact_history_program_join_preserves_valid_non_six_character_handles(session_world, monkeypatch):
+    import oc_view_find
+    import oc_view_now
+    room, _ = session_world
+    with room.store.write("state") as tx:
+        tx.execute("INSERT INTO programs(id, kind, lifecycle, title) "
+                   "VALUES ('[ap:LONGCORE7]', 'full', 'open', 'An exact stored identity')")
+    monkeypatch.setattr(oc_view_find, "read_history", lambda: ({}, None))
+    _, roots, _ = oc_view_now.history_sources(room=room, cores=["[ap:LONGCORE7]"])
+    assert roots["LONGCORE7"]["title"] == "An exact stored identity"
