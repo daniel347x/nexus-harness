@@ -762,8 +762,7 @@ class ClaimsStore:
     ) -> dict[str, Any]:
         """Prune aged mem_claim_runs rows under U9H-3's exact end-fact predicate (zero code default).
 
-        A timed_out OpenCode run leaves retained_awaiting_drain once Room.session_is_closed holds for its writer."""
-        from engine.room import Room
+        A timed_out OpenCode run leaves retained_awaiting_drain once its writer is stopped."""
 
         total = int(self.db.execute("SELECT count(*) FROM mem_claim_runs").fetchone()[0])
         if keep_days is None:
@@ -814,8 +813,8 @@ class ClaimsStore:
                 engine = sdata.get("engine")
                 if engine in ("claude", "antigravity") and sdata.get("process") == "gone":
                     eligible.append(rid)
-                elif engine == "opencode" and Room.session_is_closed(sdata):
-                    # Core close semantics: the flag, or an everyday park; an idle-parked writer is still open.
+                elif engine == "opencode" and sdata.get("live_state") == "stopped":
+                    # OpenCode's stopped roster fact permits the existing timeout release.
                     eligible.append(rid)
                 else:
                     retained_awaiting_drain.append(rid)

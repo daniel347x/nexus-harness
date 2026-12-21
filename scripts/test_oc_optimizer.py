@@ -283,8 +283,8 @@ def test_legacy_choose_seat_removed_and_posture_chooser_used(tmp_path: Path, cap
         _ensure_all_schemas(st)
         with st.write("state") as tx:
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, program, seat, holds_seat, covered_seq, close_on_done, socket) "
-                "VALUES ('ses_mgr00000000001', 'opencode', 'manager', NULL, 'role:primary', 1, 0, 0, '[ap:MGR001]')"
+                "INSERT INTO sessions (id, engine, role, program, seat, holds_seat, covered_seq, close_on_done, socket, live_state) "
+                "VALUES ('ses_mgr00000000001', 'opencode', 'manager', NULL, 'role:primary', 1, 0, 0, '[ap:MGR001]', 'running')"
             )
         _commission_ladder(
             db_path,
@@ -441,9 +441,9 @@ def test_tower_and_veto_starts_leave_optimizer_passes_untouched(tmp_path: Path, 
                 (P, NOTES_AP),
             )
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, program, seat, holds_seat, covered_seq, close_on_done) VALUES "
-                "('ses_lead1111111111', 'opencode', 'conductor', ?, ?, 1, 0, 0), "
-                "('ses_mgr11111111111', 'opencode', 'manager', NULL, 'role:primary', 1, 0, 0)",
+                "INSERT INTO sessions (id, engine, role, program, seat, holds_seat, covered_seq, close_on_done, live_state) VALUES "
+                "('ses_lead1111111111', 'opencode', 'conductor', ?, ?, 1, 0, 0, 'running'), "
+                "('ses_mgr11111111111', 'opencode', 'manager', NULL, 'role:primary', 1, 0, 0, 'running')",
                 (P, f"program:{P}"),
             )
         _commission_ladder(
@@ -528,9 +528,9 @@ def test_clock_tower_and_once_over_use_single_background_policy_quick_twins_and_
                 (P, NOTES_AP, p2),
             )
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, program, seat, holds_seat, covered_seq, close_on_done, socket) VALUES "
-                "('ses_mgr_t6_000001', 'opencode', 'manager', NULL, 'role:primary', 1, 0, 0, '[ap:MGRT6]'), "
-                "('ses_lead_t6_00001', 'opencode', 'conductor', ?, ?, 1, 0, 0, '[ap:LEAD6]')",
+                "INSERT INTO sessions (id, engine, role, program, seat, holds_seat, covered_seq, close_on_done, socket, live_state) VALUES "
+                "('ses_mgr_t6_000001', 'opencode', 'manager', NULL, 'role:primary', 1, 0, 0, '[ap:MGRT6]', 'running'), "
+                "('ses_lead_t6_00001', 'opencode', 'conductor', ?, ?, 1, 0, 0, '[ap:LEAD6]', 'running')",
                 (P, f"program:{P}"),
             )
 
@@ -676,7 +676,7 @@ def test_clock_tower_and_once_over_use_single_background_policy_quick_twins_and_
         _attest_optimizer_unit(tmp_path, monkeypatch)
         assert O.cmd_once_over(store=st, now=NOW + 2, env={}, write=_fake_write_socket, host=birth_host, catalog=catalog) == 0
         assert socket_calls[-1]["title"].endswith(" · quick-sol61-xhigh")
-        oo_sids = [s["id"] for s in room.open_sessions(live=False)["items"] if s.get("started_by_job") == O.ONCE_OVER_JOB]
+        oo_sids = [s["id"] for s in room.running_sessions(live=False)["items"] if s.get("started_by_job") == O.ONCE_OVER_JOB]
         assert len(oo_sids) == 1
         oo_row = room.session(oo_sids[0], live=False)["data"]
         assert oo_row["engine"] == "opencode"
@@ -684,7 +684,7 @@ def test_clock_tower_and_once_over_use_single_background_policy_quick_twins_and_
         assert oo_row["requested_rung"] == "preferred:0"
         # Close that once-over session cleanly so subsequent subcases can launch fresh once-overs.
         with st.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = ? WHERE id = ?", (NOW + 3, oo_sids[0]))
+            tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = ?", (oo_sids[0],))
         capsys.readouterr()
 
         # (b) Neon-only wallclock_optimizers + live config/allocator-providers.json + neon_gate='open' on cmd_once_over:
@@ -693,7 +693,7 @@ def test_clock_tower_and_once_over_use_single_background_policy_quick_twins_and_
         capsys.readouterr()
         assert O.cmd_once_over(store=st, now=NOW + 4, env={}, write=_fake_write_socket, host=birth_host, catalog=catalog) == 0
         assert socket_calls[-1]["title"].endswith(" · quick-neon-xhigh")
-        oo_neon_sids = [s["id"] for s in room.open_sessions(live=False)["items"] if s.get("started_by_job") == O.ONCE_OVER_JOB]
+        oo_neon_sids = [s["id"] for s in room.running_sessions(live=False)["items"] if s.get("started_by_job") == O.ONCE_OVER_JOB]
         assert len(oo_neon_sids) == 1
         oo_neon = room.session(oo_neon_sids[0], live=False)["data"]
         assert birth_host.agents[oo_neon_sids[0]] == "quick-neon-xhigh"
@@ -701,7 +701,7 @@ def test_clock_tower_and_once_over_use_single_background_policy_quick_twins_and_
         assert oo_neon["requested_ladder"] == "global:*:wallclock_optimizers"
         assert oo_neon["requested_rung"] == "last_resort:0"
         with st.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = ? WHERE id = ?", (NOW + 5, oo_neon_sids[0]))
+            tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = ?", (oo_neon_sids[0],))
         capsys.readouterr()
 
         # (c) Same Neon-only wallclock_optimizers with neon_gate='closed' -> waiting exit 0 with zero socket written.

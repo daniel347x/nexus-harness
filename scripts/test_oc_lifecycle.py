@@ -214,11 +214,21 @@ def external(store, monkeypatch):
                 attested_actor=True, env=env, now=NOW,
             )
         state.stops.append(sid)
-        return {
+        answer = {
             **result, "ok": True, "code": 0, "session": sid,
-            "status": state.stop_status,
+            "status": "stopped" if result["changed"] else "already_stopped",
             "stop_result": {"status": state.stop_status, "detail": "Private stop-door receipt."},
         }
+        if state.stop_status in ("close_stuck", "scope_stop_failed", "not_known"):
+            from oc_lifecycle import escalate_unsettled
+
+            key = f"lifecycle-unsettled:{sid}:{state.before_stop[-1]['generation']}:stop_{state.stop_status}"
+            escalate_unsettled(
+                store, state.before_stop[-1], f"stop_{state.stop_status}",
+                detail=answer["stop_result"], env=env, now=NOW,
+            )
+            answer["desk_item"] = key
+        return answer
 
     def replace(role, *, replace_holder=None, actor=None, **kwargs):
         assert store._tx is None
@@ -275,13 +285,13 @@ def test_phase_one_does_not_scan_drained_or_gone_stopped_history(
     _seed(store, "cc-drained", child=child, live_state="stopped", act_stopped=True, drained=True)
     _seed(store, "cc-old-gone", child=child, live_state="stopped")
     calls = []
-    original = process_state.read_process
+    original = lifecycle.read_process
 
     def read(*args, **kwargs):
         calls.append(args)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(process_state, "read_process", read)
+    monkeypatch.setattr(lifecycle, "read_process", read)
     _pass(lifecycle, store)
     assert calls == []
     assert external.stops == []

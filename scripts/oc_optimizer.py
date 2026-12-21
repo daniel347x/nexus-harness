@@ -18,7 +18,7 @@ remediation revision being judged.
 
 Every declaration (`done`, `skip`, `skip_clear`, `release`) writes one row through
 `engine.optimizer.store.record_pass_event`. Every read uses `Room` (`program`, `programs`,
-`session`, `open_sessions`, `optimizer_passes`, `optimizer_program_summary`, `seat`,
+`session`, `running_sessions`, `optimizer_passes`, `optimizer_program_summary`, `seat`,
 `allocator`) and I-3 (`sessions.check_caller`, `sessions.holds`). A clock pass is identified
 strictly by `sessions.row == "ANALYST.wallclock"` on an open session minus direct `release`
 rows; Towers (`ANALYST.tower`) and vetoes (`ANALYST.veto`) never occupy the clock-pass slot.
@@ -525,12 +525,12 @@ def _meta_now(program: str, *, room: Any = None) -> str:
         if not isinstance(prog_ans, Mapping) or prog_ans.get("ok") is not True:
             return f"(unreadable: {_room_error(prog_ans if isinstance(prog_ans, Mapping) else {}, 'program unreadable')})"
         p = prog_ans["data"]
-        open_ans = active_room.open_sessions(program=program, live=False)
+        open_ans = active_room.running_sessions(program=program, live=False)
         open_items = open_ans.get("items") if isinstance(open_ans, Mapping) and open_ans.get("ok") else []
         lines = [
             f"{p.get('id')} · {p.get('kind') or 'not recorded'} · lifecycle={p.get('lifecycle') or 'not recorded'} · "
             f"lead={p.get('lead') or 'none'} · title={_title(p.get('title') or '') or '—'}",
-            f"open_sessions: {len(open_items)}",
+            f"Running sessions: {len(open_items)}",
         ]
         for s in open_items[:40]:
             lines.append(
@@ -1263,9 +1263,9 @@ def cmd_start(
 
         summary: dict[str, Any] = {}
         if mode == "clock":
-            open_ans = active_room.open_sessions(program=program, live=False)
+            open_ans = active_room.running_sessions(program=program, live=False)
             if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
-                print(f"❌ open sessions unreadable for {program} ({_room_error(open_ans, 'open_sessions failed')}); nothing started")
+                print(f"❌ Running sessions are unreadable for {program} ({_room_error(open_ans, 'running_sessions failed')}); nothing started.")
                 return 1
             clock_open = [s["id"] for s in open_ans.get("items") or () if s.get("row") == ROW]
             sum_ans = active_room.optimizer_program_summary(program, open_pass_sessions=clock_open)
@@ -1521,7 +1521,7 @@ def cmd_start(
 #   id=oc-optimizer@cmd_resume,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Resume an open Tower or side-channel veto seat on a newly captured socket: preflights via core sessions.check_program_authority_snapshot(allow_desk_run=True, allow_role_desk=False), verifies Room.session(S) matches program and mode row (ANALYST.tower or ANALYST.veto; historical pre-fix NULL rows stay honestly refused) and is unclosed (clock passes refused), resolves socket parent from --socket or Room.program(P).notes_ap, and calls resume_seat which enforces current core sessions.holds_program_authority inside ONE Store.write('state') tx before committing steer + completion ring via sessions.waiter_address_for and printing exact armed wake output.,
+#   comment=Resume a running or stopped Tower or veto seat, refusing only a purged target. Keep the Core authority preflight, exact program and mode checks, recorded capture-parent resolution, and the one-transaction authority-checked steer plus completion ring through sessions.waiter_address_for.,
 # ]
 def cmd_resume(
     program: str,
@@ -1578,11 +1578,8 @@ def cmd_resume(
         if sess.get("row") != expected_row:
             print(f"❌ wrong_row: session {session} has row {sess.get('row')!r}, expected {expected_row}")
             return 2
-        from engine.room import Room
-
-        if Room.session_is_closed(sess):
-            # An everyday park is a close like the flag; an idle park is not closed and stays warm-resumable.
-            print(f"❌ close_requested: session {session} is closed (close requested or everyday-parked); start a fresh seat")
+        if sess.get("purge_state") == "purged":
+            print(f"❌ Session {session} is deleted; start a fresh seat.")
             return 2
 
         try:
@@ -1880,7 +1877,7 @@ def open_programs(room: Any, *, include_sealed: bool = False) -> list[dict[str, 
 #   id=oc-optimizer@program_status,
 #   slice_labels=opc-optimizer-clock,opc-room-api,
 #   kind=ast,
-#   comment=Read one program's optimizer declarations and open clock/Tower/veto seats strictly via Room.open_sessions filtered by sessions.row == ANALYST.{wallclock,tower,veto} (historical pre-fix NULL rows stay honestly excluded).,
+#   comment=Read one program's optimizer declarations and running clock, Tower and veto seats through Room.running_sessions, filtered by their exact sessions.row. Historical rows without a row name stay excluded.,
 # ]
 def program_status(
     program: str,
@@ -1891,9 +1888,9 @@ def program_status(
 ) -> dict[str, Any]:
     """Read one program's optimizer declarations and open sessions strictly through Room."""
     prog = dict(prog_row) if prog_row is not None else _read_program(room, program)
-    open_ans = room.open_sessions(program=program, live=False)
+    open_ans = room.running_sessions(program=program, live=False)
     if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
-        raise RuntimeError(_room_error(open_ans if isinstance(open_ans, Mapping) else {}, f"open_sessions unreadable for {program}"))
+        raise RuntimeError(_room_error(open_ans if isinstance(open_ans, Mapping) else {}, f"Running sessions are unreadable for {program}."))
     open_items = open_ans.get("items") or []
     clock_all = [s for s in open_items if s.get("row") == ROW]
     clock_ids = [s["id"] for s in clock_all]
@@ -2001,7 +1998,7 @@ def render_status(row: Mapping[str, Any], now: float) -> list[str]:
 #   id=oc-optimizer@cmd_status,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer status ["[ap:ROOT]"] [--all] [--json]: reads strictly Room.programs (open programs by default), Room.open_sessions(program=P), Room.optimizer_program_summary, and Room.optimizer_passes; displays declarations (last done, skip/skip_clear, open unreleased clock passes, open Towers/vetoes, recent releases) without scheduling or side files.,
+#   comment=Read optimizer status through Room programs, running sessions, optimizer summaries and pass declarations. Display the last done declaration, skips, unreleased running clock passes, Towers, vetoes and releases without scheduling or side files.,
 # ]
 def cmd_status(
     program: str | None,
@@ -2179,40 +2176,6 @@ def _resolve_manager_dock(room: Any) -> tuple[str | None, str | None]:
     return _handle(dock), None
 
 
-def _stop_closed_session(
-    store: Any,
-    session_id: str,
-    engine: str,
-    *,
-    generation: int | None = None,
-    host: Any = None,
-) -> None:
-    """Core I-8 close engine step after sessions.request_close (matching oc_seat.cmd_close)."""
-    from engine.state import sessions as state_sessions
-
-    state_sessions.wait_for_no_passing(store, session=session_id)
-    if engine == "opencode":
-        import oc_client
-
-        oc_client.oc_interrupt(session_id)
-    elif engine == "claude":
-        if not isinstance(generation, int) or isinstance(generation, bool):
-            raise ValueError(f"generation_not_recorded: close_session for {session_id!r} requires exact generation")
-        import oc_backend
-
-        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-        conn.call("close_session", session_id=session_id, generation=generation)
-    elif engine == "antigravity":
-        if not isinstance(generation, int) or isinstance(generation, bool):
-            raise ValueError(f"generation_not_recorded: antigravity close for {session_id!r} requires exact generation")
-        import oc_backend
-
-        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-        conn.call("antigravity", operation="close", session_id=session_id, generation=generation)
-    else:
-        raise ValueError(f"unsupported_engine: cannot close session {session_id!r} with engine {engine!r}")
-
-
 def _default_send_notice(
     store: Any,
     *,
@@ -2238,7 +2201,7 @@ def _default_send_notice(
 #   id=oc-optimizer@cmd_once_over,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.active_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if active < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) inside active_store.write(close_write_modules()), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, chooses seat through oc_seat_posture.choose_seat(..., prefer_quick=True), and launches in-process via attested oc_seat.cmd_quick with agent=None and ladder=seat.get('ladder') or LADDER (exact resolved qualified SeatChoice.ladder).,
+#   comment=Run the optimizer's once-over owner. Running predecessor sessions below one hour hold the start; overdue predecessors use oc_seat.stop_session and retain optimizer-timed-out notices, including unsettled engine receipts. Otherwise retain the existing program-count, background policy, chooser and attested quick-start owners.,
 # ]
 def cmd_once_over(
     *,
@@ -2249,22 +2212,21 @@ def cmd_once_over(
     now: float | None = None,
     write: Any = None,
     quick_start: Any = None,
-    close_engine: Any = None,
     send_notice: Any = None,
     host: Any = None,
     catalog: Mapping[str, Any] | None = None,
 ) -> int:
-    """Run the once-over pass, using Room.active_sessions for the existing job and its one-hour cutoff."""
+    """Run the once-over owner with its existing cutoff through the shared stop door."""
+    import oc_backend
     from engine.msg.vocab import MailError
-    from engine.state import StateRefused, close_write_modules, sessions as state_sessions
+    from engine.state import StateRefused
 
     ts = _now() if now is None else float(now)
     active_store, active_room, owned = _open_store_and_room(store=store, room=room)
     try:
-        # The one-hour cutoff counts active rows (slot holders); parked rows hold no process (spec [ap:8A9S5O] rev 14).
-        open_ans = active_room.active_sessions(live=False)
+        open_ans = active_room.running_sessions(live=False)
         if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
-            print(f"❌ active_sessions unreadable: {_room_error(open_ans if isinstance(open_ans, Mapping) else {}, 'active_sessions failed')}")
+            print(f"❌ Running sessions are unreadable: {_room_error(open_ans if isinstance(open_ans, Mapping) else {}, 'running_sessions failed')}")
             return 1
         once_overs = [s for s in open_ans.get("items") or () if s.get("started_by_job") == ONCE_OVER_JOB]
         if once_overs:
@@ -2287,38 +2249,20 @@ def cmd_once_over(
                     engine = str(s.get("engine") or "")
                     age = ts - float(s["started_at"])
                     try:
-                        with active_store.write(close_write_modules()) as tx:
-                            state_sessions.request_close(tx, session=sid, attested_actor=True, env=env, now=ts)
-                            closed_ans = active_room.session(sid, tx=tx, live=False)
-                    except StateRefused as exc:
-                        print(f"❌ {exc.code}: {exc.message}")
+                        import oc_seat
+
+                        stopped = oc_seat.stop_session(
+                            sid, store=active_store, room=active_room, host=host,
+                            env=env, attested_actor=True,
+                        )
+                    except (StateRefused, oc_backend.SeatError) as exc:
+                        print(f"❌ The optimizer stop was refused for {sid}: {exc}")
                         return 2
-                    if (
-                        not isinstance(closed_ans, Mapping)
-                        or closed_ans.get("ok") is not True
-                        or not isinstance(closed_ans.get("data"), Mapping)
-                    ):
-                        err = closed_ans.get("error") if isinstance(closed_ans, Mapping) else {}
-                        code = (err or {}).get("code") or "no_session_row"
-                        msg = (err or {}).get("message") or f"session {sid!r} has no row after request_close"
-                        print(f"❌ {code}: {msg}")
-                        return 1
-                    generation = closed_ans["data"].get("generation")
-                    if engine in ("claude", "antigravity") and (not isinstance(generation, int) or isinstance(generation, bool)):
-                        print(f"❌ generation_not_recorded: closed session {sid!r} ({engine}) has no integer generation")
-                        return 1
-                    try:
-                        if close_engine is not None:
-                            close_engine(active_store, sid, engine, generation=generation)
-                        else:
-                            _stop_closed_session(active_store, sid, engine, generation=generation, host=host)
-                    except Exception as exc:  # noqa: BLE001 — close_requested_at is durable; surface stop error loudly
-                        print(f"❌ close engine step failed for {sid} ({type(exc).__name__}: {exc})")
-                        return 1
                     notice_key = f"optimizer-timed-out:{sid}"
                     notice_body = (
                         f"Wall-clock once-over session {sid} ({engine}) ran past Dan's 1-hour cutoff ([ap:MGS0KW]; "
-                        f"started {_iso(float(s['started_at']))}, age {_span(age)}) and was closed by {ONCE_OVER_JOB}."
+                        f"started {_iso(float(s['started_at']))}, age {_span(age)}). "
+                        f"Door answer: {stopped['status']}. Engine receipt: {json.dumps(stopped['stop_result'], default=str)}."
                     )
                     try:
                         (send_notice or _default_send_notice)(
