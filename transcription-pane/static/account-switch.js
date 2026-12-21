@@ -523,8 +523,9 @@
           body: JSON.stringify({ action: 'open' }),
         });
         status.textContent = result.ok
-          ? 'Opened · state: ' + result.body.state + ' · version: ' + result.body.version + ' · set_by: ' + result.body.set_by
-          : (result.body?.status || 'request_failed') + ': ' + (result.body?.error || 'Neon gate request failed');
+          ? (result.body.already_open === true ? 'Already open · ' : 'Opened · ') + 'state: ' + result.body.state + ' · version: ' + result.body.version + ' · set_by: ' + result.body.set_by
+          : (result.body?.status || 'request_failed') + ': ' + (result.body?.error || 'Neon gate request failed')
+            + (result.body?.details && Object.keys(result.body.details).length ? ' · ' + JSON.stringify(result.body.details) : '');
       } catch (error) {
         status.textContent = 'Reply not known: ' + error.message;
       }

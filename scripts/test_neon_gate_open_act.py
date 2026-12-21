@@ -185,6 +185,8 @@ def test_real_registry_and_native_login_are_fresh_per_press(store, tmp_path, mon
     text = oc_neon_switch._format_check({"ok": True})
     assert f"account: neon:work ({antigravity.login_account()['identity']})" in text
     assert len(contexts) == 2 and contexts[0] is not contexts[1]
+    with store.write("neon_gate") as tx:
+        tx.execute("UPDATE neon_gate SET state = 'closed', version = 8 WHERE id = 1")
     login_path.write_text(json.dumps({"id_token_email": "other@example.test"}), encoding="utf-8")
     refuses(store, "login_not_enrolled", expected_version=8)
     assert len(contexts) == 3 and contexts[2] is not contexts[0]
@@ -332,6 +334,8 @@ def test_fresh_status_and_context_per_press_before_any_gate_write(store, facts, 
     monkeypatch.setattr(store, "write", write)
     monkeypatch.setattr(subscriptions, "status", status)
     press(store)
+    with store.write("neon_gate") as tx:
+        tx.execute("UPDATE neon_gate SET state = 'closed', version = 8 WHERE id = 1")
     facts.rows = []
     refuses(store, "login_not_enrolled", expected_version=8)
     assert len(facts.contexts) == 2
@@ -489,6 +493,52 @@ def test_http_press_runs_real_writer(app, store):
     assert body["set_by"] == "app:oc-manager-app"
 
 
+@pytest.mark.parametrize("rows", [[ACTIVE], []], ids=["active_login", "no_login_row"])
+def test_http_already_open_answers_before_either_fact(app, store, facts, monkeypatch, rows):
+    facts.rows = rows
+    with store.write("neon_gate") as tx:
+        tx.execute("UPDATE neon_gate SET state = 'open', set_at = '2026-12-20T01:00:00Z', "
+                   "set_by = 'ses_cli_fixture', version = 11 WHERE id = 1")
+    seed_neon(store)
+    monkeypatch.setattr(room_module, "read_process", lambda *a: "alive")
+    real_read = Room.running_sessions
+    session_reads = []
+
+    def read(self, **kwargs):
+        session_reads.append(kwargs)
+        return real_read(self, **kwargs)
+
+    monkeypatch.setattr(Room, "running_sessions", read)
+    before = recorded(store)
+    code, body = app[1]({"action": "open"})
+    assert code == 200
+    assert body == {**before, "already_open": True}
+    assert recorded(store) == before
+    assert before["version"] == 11 and before["set_by"] == "ses_cli_fixture"
+    assert facts.contexts == []
+    assert session_reads == []
+    assert len(facts.attestations) == 1
+
+
+@pytest.mark.parametrize("refusal", ["neon_session_live", "login_not_enrolled", "login_ambiguous"])
+def test_http_refusal_keeps_details(app, store, facts, monkeypatch, refusal):
+    if refusal == "neon_session_live":
+        seed_neon(store)
+        monkeypatch.setattr(room_module, "read_process", lambda *a: "alive")
+        details = {"sessions": [{"id": "agy-fixture", "process": "alive"}]}
+    elif refusal == "login_not_enrolled":
+        facts.rows = [{**ACTIVE, "active": None}]
+        details = {"row_ids": ["neon:work"], "active_null_ids": ["neon:work"]}
+    else:
+        facts.rows = [dict(ACTIVE), {**ACTIVE, "id": "neon:duplicate"}]
+        details = {"row_ids": ["neon:work", "neon:duplicate"]}
+    before = recorded(store)
+    code, body = app[1]({"action": "open"})
+    assert (code, body["status"]) == (409, refusal)
+    assert body["details"] == details
+    assert recorded(store) == before
+
+
 def test_http_first_row_uses_zero(app):
     empty = Store.memory()
     try:
@@ -590,18 +640,30 @@ vm.runInThisContext(fs.readFileSync(process.argv[1], 'utf8'));
   for (const value of ['open', '8', 'app:oc-manager-app']) assert.ok(status.textContent.includes(value));
   global.fetch = async (url, options) => {
     calls.push({url, options});
-    return {ok:false, status:409, json:async () => ({status:'neon_session_live', error:'fixture session is alive'})};
+    return {ok:true, status:200, json:async () => ({state:'open', version:11,
+      set_by:'ses_cli_fixture', already_open:true})};
   };
   await handlers.click();
   assert.equal(calls.length, 2);
+  assert.match(status.textContent, /Already open/);
+  assert.doesNotMatch(status.textContent, /Opened/);
+  for (const value of ['open', '11', 'ses_cli_fixture']) assert.ok(status.textContent.includes(value));
+  global.fetch = async (url, options) => {
+    calls.push({url, options});
+    return {ok:false, status:409, json:async () => ({status:'neon_session_live', error:'fixture session is alive',
+      details:{sessions:[{id:'agy-fixture', process:'alive'}]}})};
+  };
+  await handlers.click();
+  assert.equal(calls.length, 3);
   assert.match(status.textContent, /neon_session_live/);
   assert.match(status.textContent, /fixture session is alive/);
+  assert.match(status.textContent, /agy-fixture/);
   global.fetch = async (url, options) => {
     calls.push({url, options});
     throw new Error('fixture connection lost');
   };
   await handlers.click();
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.match(status.textContent, /not known/);
   assert.match(status.textContent, /fixture connection lost/);
 })().catch(error => { console.error(error); process.exitCode = 1; });

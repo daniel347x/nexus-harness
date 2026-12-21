@@ -3947,7 +3947,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._route,
     #   slice_labels=opc-pane,opc-app-surface,
     #   kind=ast,
-    #   comment=The single HTTP entry verifies the credential door and exact write class, counts in-flight mutations, records per-request wall/CPU timing to pane_sampler, dispatches V2 in process, and maps ReaderError, ToolError, InvalidRecipient (400 invalid_target), InvalidEnvelope (400 invalid_argument), StateRefused, StaleBuildError, and record errors by name before falling through to HTTP 503 request_failed.,
+    #   comment=The single HTTP entry verifies the credential door and exact write class, counts in-flight mutations, records per-request wall/CPU timing to pane_sampler, dispatches V2 in process, and maps ReaderError, ToolError, InvalidRecipient (400 invalid_target), InvalidEnvelope (400 invalid_argument), StateRefused with its unchanged details, StaleBuildError, and record errors by name before falling through to HTTP 503 request_failed.,
     # ]
     def _route(self):
         started = time.monotonic()
@@ -3980,7 +3980,8 @@ class Handler(BaseHTTPRequestHandler):
                 "status": "invalid_argument", "error": str(error)})
         except StateRefused as error:
             return self._json(_state_refused_status(error.code),
-                              {"schemaVersion": 1, "ok": False, "status": error.code, "error": str(error)})
+                              {"schemaVersion": 1, "ok": False, "status": error.code,
+                               "error": str(error), "details": error.details})
         except StaleBuildError as error:
             return self._json(503, {"schemaVersion": 1, "ok": False, "status": "stale_build", "error": str(error)})
         except (claude_records.ClaudeRecordError, agy_records.AgyRecordError) as error:
