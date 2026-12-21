@@ -280,7 +280,7 @@ def _dedupe_unknown(entries: list[dict]) -> list[dict]:
 #   id=claude-headless@stop_generation,
 #   slice_labels=opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=Sole generation stop for reason='close' or 'replace', separate from warm-host drain: verify boot identity and hold frontend pidfd. For run_scope use only census.scope_emptied, SIGTERM the frontend, then escalate with one KillUnit of the recorded scope unit (final run_scope segment ending .scope) off the listener loop via asyncio.to_thread using sudo -n /usr/bin/busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager KillUnit ssi <unit> all 9, plus verified-pidfd SIGKILL of any remaining frontend; pidfd and cgroup.events waits yield via loop.add_reader with 10 s graces. After any KillUnit failure, never read busctl error text: census.scope_emptied on the recorded run_scope alone chooses the existing success path when emptied or the known refusal status=scope_stop_failed code=scope_kill_refused when populated or not_known. Unscoped Claude uses off-loop census.by_binding and verified population pidfds. Return the seven-key stop result without writing close intent, park, host.sqlite3 or drained_generation.,
+#   comment=Sole generation stop for reason='close' or 'replace', separate from warm-host drain: verify boot identity and hold frontend pidfd. For run_scope use only census.scope_emptied, SIGTERM the frontend, then escalate with one KillUnit of the recorded scope unit (final run_scope segment ending .scope) off the listener loop via asyncio.to_thread using sudo -n /usr/bin/busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager KillUnit ssi <unit> all 9, plus verified-pidfd SIGKILL of any remaining frontend; pidfd and cgroup.events waits yield via loop.add_reader with 10 s graces. After any KillUnit failure, never read busctl error text: census.scope_emptied on the recorded run_scope alone chooses the existing success path when emptied or the known refusal status=scope_stop_failed code=scope_kill_refused when populated or not_known. Unscoped Claude passes the captured witness pid_start and boot_id unchanged to both off-loop census.by_binding scans, which own the same-boot candidate floor; verified population pidfds stop exact binding members and remaining unreadable candidates yield not_known / proc_entries_unreadable. Return the seven-key stop result without writing close intent, park, host.sqlite3 or drained_generation.,
 # ]
 async def stop_generation(
     owner: Any,
@@ -297,7 +297,7 @@ async def stop_generation(
     boot_id_path: Path = BOOT_ID_PATH,
     cgroup_root: Path = _CGROUP_ROOT,
 ) -> dict:
-    """Stop one session generation via verified pidfd + KillUnit (when scoped) or own-UID identity population."""
+    """Stop via verified pidfd + KillUnit when scoped, else exact binding population with the same witness in both scans."""
     del owner  # Preserved per locked signature; stop_generation never mutates host state or stores records.
     if reason not in ("close", "replace"):
         raise ValueError(f"invalid stop_generation reason: {reason!r} (expected 'close' or 'replace')")
@@ -492,7 +492,14 @@ async def stop_generation(
             )
 
         # Step 2b: Claude identity-carrying population stop (run_scope is None).
-        scan = await asyncio.to_thread(census.by_binding, session_id, generation, proc=proc)
+        census_witness = {
+            "pid_start": witness.get("pid_start") if witness is not None else None,
+            "boot_id": witness.get("boot_id") if witness is not None else None,
+        }
+        scan = await asyncio.to_thread(
+            census.by_binding, session_id, generation, proc=proc,
+            boot_id_path=boot_id_path, **census_witness,
+        )
         unknown_entries: list[dict] = list(scan["unknown_proc_entries"])
         for member in scan["processes"]:
             mpid = int(member["pid"])
@@ -571,7 +578,10 @@ async def stop_generation(
                 kill_fds[pid] = fd
             still_alive = await _await_pidfds(kill_fds, kill_grace_s)
 
-        rescan = await asyncio.to_thread(census.by_binding, session_id, generation, proc=proc)
+        rescan = await asyncio.to_thread(
+            census.by_binding, session_id, generation, proc=proc,
+            boot_id_path=boot_id_path, **census_witness,
+        )
         unknown_entries = _dedupe_unknown(unknown_entries + list(rescan["unknown_proc_entries"]))
         for member in rescan["processes"]:
             still_alive.add(int(member["pid"]))

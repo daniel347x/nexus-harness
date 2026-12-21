@@ -174,7 +174,7 @@ def unexpected(error: Exception, reply: Reply) -> Refusal:
 
 
 # @beacon[
-#   id=oc_seal@SealClient,
+#   id=oc_seal@_seal_client_class,
 #   slice_labels=opc-basic,
 #   kind=ast,
 #   comment=Lazy PEP 562 builder for SealClient(WorkflowyHTTP) on a fresh HTTP connection per request with zero resends; preserves the public SealClient export without importing oc_common at module load.,
@@ -532,7 +532,7 @@ def compose_seal(
 #   id=oc_seal@finish,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Single post-commit executor for every seal door (oc.sh seal, App Seal press, oc.sh room seal, quick-lead --done): stops non-caller closed pairs via I-8 (an already-parked drained row's already_absent/orphans_ended receipt, or an OpenCode interrupt with no live turn, is success; process_not_known stays a failed receipt), performs one-way seal account capture plus optional board strip and MarkStore clear_star recording each landed write into landed_writes before step 3 and failures as named warnings, and stops caller's own pair last.,
+#   comment=Single post-commit seal executor: stop every non-caller pair, keep every stop exception (including transport and session-read failures) as a failed-receipt warning without skipping one-way account capture or requested board strip and star clear, then attempt the caller's stop last with the same receipt rule. BaseException propagates. The committed seal stands; already_sealed refuses before finish and is not a re-entry.,
 # ]
 async def finish(
     answer: Mapping[str, Any],
@@ -553,16 +553,26 @@ async def finish(
     out_meta: dict[str, Any] | None = None,
     landed_writes: list[str] | None = None,
 ) -> list[str]:
-    """Post-commit seal sequence: non-caller stops, one-way writes (warnings only), caller's own stop last."""
+    """Finish this fresh seal: stop exceptions warn, one-way writes run, and caller stop is last; no replay."""
     prog_id, core = _parse_program(program)
     closed_pairs = list(answer["closed"])
     others = [(sid, gen) for sid, gen in closed_pairs if sid != caller]
     own = [(sid, gen) for sid, gen in closed_pairs if sid == caller]
     warnings: list[str] = []
 
+    def _stop_pair(sid: str, gen: int | None) -> None:
+        try:
+            stop_session_engine(store, sid, gen, engine_stop=engine_stop, room=room)
+        except Exception as err:  # noqa: BLE001 — every failed stop receipt must leave the committed seal's writes reachable
+            warnings.append(
+                f"engine stop failed for {sid}: status={getattr(err, 'status', None)!r}, "
+                f"code={getattr(err, 'code', None)!r}, pids={getattr(err, 'pids', None)!r}, "
+                f"detail={getattr(err, 'detail', str(err))!r}; committed seal stands"
+            )
+
     # Step (1): I-8 engine stop for every closed cohort member except caller.
     for sid, gen in others:
-        stop_session_engine(store, sid, gen, engine_stop=engine_stop, room=room)
+        _stop_pair(sid, gen)
 
     # Step (2): one-way writes; operational failures become named warnings and never roll back the seal.
     active_room = room if room is not None else (Room.over(store) if store is not None else None)
@@ -659,7 +669,7 @@ async def finish(
 
     # Step (3): caller's own engine stop LAST (ends caller's own turn when caller is in the cohort).
     for sid, gen in own:
-        stop_session_engine(store, sid, gen, engine_stop=engine_stop, room=room)
+        _stop_pair(sid, gen)
 
     return warnings
 

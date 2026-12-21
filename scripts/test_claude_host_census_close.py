@@ -332,6 +332,122 @@ def test_by_binding_own_uid_only_unknown_entries_named(tmp_path: Path) -> None:
         env_303.chmod(0o600)
 
 
+def _unreadable_environ_entry(
+    proc_root: Path, monkeypatch: pytest.MonkeyPatch, *, start_ticks: int
+) -> list[Path]:
+    """One own-UID candidate with a readable stat and a deterministically unreadable environ."""
+    entry = proc_root / "756"
+    entry.mkdir(parents=True)
+    (entry / "stat").write_text(_make_stat_text(756, "S", 1, start_ticks), encoding="utf-8")
+    env_path = entry / "environ"
+    reads: list[Path] = []
+    real_read = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if path == env_path:
+            reads.append(path)
+            raise PermissionError(errno.EACCES, "fixture environ is unreadable", str(path))
+        return real_read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    return reads
+
+
+def test_older_unreadable_entry_is_not_a_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from oc_seat import _validate_native_stop_result
+
+    proc_root = tmp_path / "proc"
+    environ_reads = _unreadable_environ_entry(proc_root, monkeypatch, start_ticks=563)
+    current_boot = process_state._read_boot_id(process_state.BOOT_ID_PATH)
+    assert current_boot is not None
+    res = asyncio.run(close_task.stop_generation(
+        None, "cc-floor", 1,
+        witness={"pid": 99999999, "pid_start": 141817, "boot_id": current_boot},
+        run_scope=None, proc=proc_root,
+    ))
+    assert res["status"] == "already_absent"
+    assert res["unknown_proc_entries"] == []
+    assert environ_reads == []  # The stat floor applies before reading environ.
+    _validate_native_stop_result("claude", "cc-floor", res)
+
+
+@pytest.mark.parametrize("start_ticks", [141817, 141818])
+def test_unreadable_entry_not_older_than_floor_stays_not_known(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start_ticks: int
+) -> None:
+    from oc_seat import EngineStopFailed, _validate_native_stop_result
+
+    proc_root = tmp_path / "proc"
+    _unreadable_environ_entry(proc_root, monkeypatch, start_ticks=start_ticks)
+    current_boot = process_state._read_boot_id(process_state.BOOT_ID_PATH)
+    assert current_boot is not None
+    res = asyncio.run(close_task.stop_generation(
+        None, "cc-floor", 1,
+        witness={"pid": 99999999, "pid_start": 141817, "boot_id": current_boot},
+        run_scope=None, proc=proc_root,
+    ))
+    assert res["status"] == "not_known"
+    assert res["code"] == "proc_entries_unreadable"
+    assert [(row["pid"], row["step"]) for row in res["unknown_proc_entries"]] == [(756, "environ")]
+    with pytest.raises(EngineStopFailed) as exc:
+        _validate_native_stop_result("claude", "cc-floor", res)
+    assert exc.value.code == "proc_entries_unreadable"
+
+
+@pytest.mark.parametrize("pid_start, boot_id, kernel_boot", [
+    (None, "boot-A", "boot-A"),
+    ("141817", "boot-A", "boot-A"),
+    (True, "boot-A", "boot-A"),
+    (141817, None, "boot-A"),
+    (141817, "boot-B", "boot-A"),
+    (141817, "boot-A", None),
+])
+def test_by_binding_unusable_floor_excludes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pid_start, boot_id, kernel_boot
+) -> None:
+    proc_root = tmp_path / "proc"
+    _unreadable_environ_entry(proc_root, monkeypatch, start_ticks=563)
+    boot_file = tmp_path / "boot_id"
+    if kernel_boot is not None:
+        boot_file.write_text(kernel_boot + "\n", encoding="utf-8")
+    res = census.by_binding(
+        "cc-floor", 1, proc=proc_root, pid_start=pid_start, boot_id=boot_id, boot_id_path=boot_file,
+    )
+    assert res["processes"] == []
+    assert [(row["pid"], row["step"]) for row in res["unknown_proc_entries"]] == [(756, "environ")]
+
+
+def test_stop_forwards_witness_floor_to_both_scans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both real census calls get the captured witness, not recorded_boot_id or a replacement row."""
+    proc_root = tmp_path / "proc"
+    child = _spawn_sleeper(env={"CC_CONTEXT_EXECUTION_ID": "cc-two-scans", "CC_CONTEXT_GENERATION": "1"})
+    try:
+        witness = _mirror_live_child_proc(proc_root, child.pid)
+        _unreadable_environ_entry(proc_root, monkeypatch, start_ticks=563)
+        original_scan = census.by_binding
+        floors: list[tuple] = []
+
+        def scan(*args, **kwargs):
+            floors.append((kwargs.get("pid_start"), kwargs.get("boot_id")))
+            if len(floors) > 1:
+                _refresh_mirrored_stat(proc_root, child.pid)
+            return original_scan(*args, **kwargs)
+
+        monkeypatch.setattr(census, "by_binding", scan)
+        res = asyncio.run(close_task.stop_generation(
+            None, "cc-two-scans", 1, witness=witness, proc=proc_root,
+            stop_grace_s=2.0, kill_grace_s=1.0,
+        ))
+        assert floors == [(witness["pid_start"], witness["boot_id"])] * 2
+        assert res["status"] == "orphans_ended"
+        assert res["unknown_proc_entries"] == []
+        child.wait(timeout=5)
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+
+
 def test_close_stuck_after_bounded_waits_never_stored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """When a process survives STOP_GRACE_S and KILL_GRACE_S, close_stuck is returned synchronously and never stored."""
     proc_root = tmp_path / "proc"
