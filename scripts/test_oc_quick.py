@@ -525,7 +525,7 @@ def test_run_quick_fresh_pooled_birth_persists_pool_and_pool_read_and_emits_mete
             raise AssertionError(f"unexpected meter read: {name}")
 
         created_calls: list[dict[str, Any]] = []
-        created_ids = iter(["ses_qcond_pooled", "ses_qworker_pooled"])
+        created_ids = iter(["ses_qworker_pooled", "ses_qcond_pooled"])
 
         def fake_create_session(**kw):
             sid = next(created_ids)
@@ -644,7 +644,7 @@ def test_run_quick_fresh_walks_past_kimi_pool_at_limit_and_openrouter_below_mini
             }
 
         created_calls: list[dict[str, Any]] = []
-        created_ids = iter(["ses_qcond_walk", "ses_qworker_walk"])
+        created_ids = iter(["ses_qworker_walk", "ses_qcond_walk"])
 
         def fake_create_session(**kw):
             sid = next(created_ids)
@@ -686,9 +686,9 @@ def test_run_quick_fresh_walks_past_kimi_pool_at_limit_and_openrouter_below_mini
         assert payload["worker"]["session"] == "ses_qworker_walk"
         # OpenRouter preflight ran once (proving rung 1 reached F3 X1 after rung 0 Kimi pool_at_limit).
         assert len(preflight_calls) == 1
-        # Conductor + final rung-2 worker only (zero native Kimi/OpenRouter worker session created).
-        assert [c["sid"] for c in created_calls] == ["ses_qcond_walk", "ses_qworker_walk"]
-        assert created_calls[1]["agent"] == "quick-sol61-xhigh"
+        # Final rung-2 worker first, then Conductor (zero native Kimi/OpenRouter worker session created).
+        assert [c["sid"] for c in created_calls] == ["ses_qworker_walk", "ses_qcond_walk"]
+        assert created_calls[0]["agent"] == "quick-sol61-xhigh"
 
         wrow = store.read(
             "SELECT pool, requested_model, requested_ladder, requested_rung FROM sessions WHERE id = ?",
@@ -1278,7 +1278,7 @@ def test_r3_pooled_fresh_runs_provider_read_once_with_no_duplicate_notices(tmp_p
             choose_count += 1
             return orig_choose(*args, **kwargs)
 
-        created_ids = iter(["ses_qcond_once", "ses_qwk_once"])
+        created_ids = iter(["ses_qwk_once", "ses_qcond_once"])
         monkeypatch.setattr(oc_usage_api, "read_provider", fake_read_provider)
         monkeypatch.setattr(oc_seat_posture, "choose_seat", spy_choose)
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": next(created_ids)})
@@ -1308,5 +1308,305 @@ def test_r3_pooled_fresh_runs_provider_read_once_with_no_duplicate_notices(tmp_p
         assert len(notices) == 1
     finally:
         store.close()
+
+
+# ==============================================================================
+# [ap:H1K5DB] rev 2 · Worker-first on fresh/fork, one write_root before Conductor
+# ==============================================================================
+
+
+def test_run_quick_writes_root_before_conductor_and_aborts_conductor_on_write_root_failure(
+    tmp_path, monkeypatch, capsys
+):
+    """[ap:H1K5DB] rev 2 proof (red on 319114a2f, green after fix):
+
+    1. fresh & fork: create_home -> seed_program_birth -> worker dispatch -> ONE write_root
+       carrying worker_res['session'] and state='running' -> Conductor launch_seeded,
+       with single backend_for per role and Room already holding the running worker.
+    2. scouted & --full: create_home -> ONE write_root -> Conductor birth_program.
+    3. write_root failure: on scouted aborts all births; on fresh aborts Conductor birth
+       while reporting via oc_quick.main's existing SeatError path (stderr and --json).
+    4. Pre-effect Conductor X11 exclusion on fresh refuses before create_home/worker birth.
+    """
+    import json
+    import allocator_providers
+    import oc_common
+
+    job_file = tmp_path / "job_root_first.md"
+    job_file.write_text("# Job\nBounded task.\n", encoding="utf-8")
+    brief_file = tmp_path / "brief_root_first.md"
+    brief_file.write_text("Written by Manager, for the Conductor only.\n", encoding="utf-8")
+
+    real_catalog = allocator_providers.load_provider_data()
+    monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
+
+    def _run_case(
+        *,
+        mode: str,
+        root_ap: str,
+        job_ap: str,
+        brief_ap: str | None = None,
+        fail_edit: bool = False,
+        via_main: bool = False,
+        as_json: bool = False,
+        conductor_model: str = "openai/gpt-6.1-sol",
+        exclusions: str = "none",
+    ):
+        store, room = _setup_store()
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, role, model, effort, program_kind, close_on_done, holds_seat, covered_seq, started_at
+                ) VALUES (
+                    'ses_fork_base', 'opencode', 'manager', 'openai/gpt-6.1-sol', 'high',
+                    'freestanding', 0, 0, 0, 100.0
+                )"""
+            )
+
+        events: list[tuple[str, ...]] = []
+        wf_state: dict[str, Any] = {
+            "root_note": "",
+            "edit_calls": 0,
+            "root_note_at_conductor": None,
+            "worker_rows_at_conductor": None,
+        }
+        seq = {"worker": 0, "conductor": 0}
+        backend_calls: list[Any] = []
+        orig_backend_for = oc_backend.backend_for
+
+        def spy_backend_for(spec, **kw):
+            backend_calls.append(spec)
+            return orig_backend_for(spec, **kw)
+
+        class _FakeWorkflowy:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def call(self, family: str, verb: str, params: dict[str, Any]) -> str:
+                if (family, verb) == ("node", "resolve"):
+                    return json.dumps({"match_count": 1, "uuid": "private-parent-uuid", "ap_id": "[ap:PAR001]"})
+                if (family, verb) == ("anchor", "dock.create"):
+                    events.append(("wf", "dock.create"))
+                    wf_state["root_note"] = ""
+                    return json.dumps({"detail": {"root_node_ids": [f"uuid-{root_ap}"]}})
+                if (family, verb) == ("anchor", "point.assign_id"):
+                    events.append(("wf", "point.assign_id"))
+                    return json.dumps({"ap_id": root_ap})
+                if (family, verb) == ("anchor", "point.capture"):
+                    name = str(params.get("name") or "")
+                    is_brief = "Brief" in name
+                    events.append(("wf", "point.capture", "brief" if is_brief else "job"))
+                    return json.dumps({"ap_id": brief_ap if is_brief else job_ap})
+                if (family, verb) == ("node", "edit"):
+                    wf_state["edit_calls"] += 1
+                    events.append(("wf", "node.edit", str(params.get("node_handle"))))
+                    if fail_edit:
+                        return json.dumps(
+                            {"success": False, "error": {"code": "wf_refused", "message": "edit refused"}}
+                        )
+                    wf_state["root_note"] = str(params.get("note") or "")
+                    return json.dumps({"success": True})
+                raise AssertionError(f"unexpected wf call: {(family, verb, params)}")
+
+        def fake_create_session(**kw):
+            title = str(kw.get("title") or "")
+            if title.startswith(f"{root_ap}-001"):
+                seq["conductor"] += 1
+                sid = f"ses_cond_{mode}_{seq['conductor']}"
+                wf_state["root_note_at_conductor"] = wf_state["root_note"]
+                wf_state["worker_rows_at_conductor"] = [
+                    r["id"]
+                    for r in store.read(
+                        "SELECT id FROM sessions WHERE program = ? AND role = 'worker'", (root_ap,)
+                    )
+                ]
+                events.append(("conductor_create", sid))
+                return {"id": sid}
+            seq["worker"] += 1
+            sid = f"ses_work_{mode}_{seq['worker']}"
+            events.append(("worker_create", sid))
+            return {"id": sid}
+
+        def fake_fork(base_id: str, **kw):
+            seq["worker"] += 1
+            sid = f"ses_work_fork_{seq['worker']}"
+            events.append(("worker_fork", sid, base_id))
+            return {"id": sid}
+
+        monkeypatch.setattr(oc_backend, "backend_for", spy_backend_for)
+        monkeypatch.setattr(oc_common, "Workflowy", _FakeWorkflowy)
+        monkeypatch.setattr(oc_client, "oc_create_session", fake_create_session)
+        monkeypatch.setattr(oc_client, "oc_fork", fake_fork)
+
+        argv = [
+            "--parent", "[ap:PAR001]",
+            "--title", f"Root First {mode}",
+            "--job", str(job_file),
+            "--exclusions", exclusions,
+            "--authority", "[ap:AUTH01]",
+            "--model", conductor_model,
+            "--variant", "high",
+            "--no-map",
+            "--no-wait",
+        ]
+        if mode == "full":
+            argv += ["--full", "--brief-file", str(brief_file)]
+        else:
+            argv += ["--route", mode]
+            if mode == "fresh":
+                argv += ["--worker", "quick-sol61-fast-high", "--row", "IMPL.primary"]
+            elif mode == "fork":
+                argv += ["--fork-from", "ses_fork_base", "--before", "msg_cut", "--row", "IMPL.primary"]
+        if as_json:
+            argv += ["--json"]
+
+        env = {"OPENCODE_SESSION_ID": "ses_mgr"}
+        if via_main:
+            capsys.readouterr()
+            rc = oc_quick.main(argv, store=store, room=room, catalog=real_catalog, env=env)
+            captured = capsys.readouterr()
+            return store, room, rc, captured, events, wf_state, backend_calls
+
+        ap = oc_quick.build_parser()
+        args = ap.parse_args(argv)
+        rc, payload = oc_quick._run_quick(ap, args, store=store, room=room, catalog=real_catalog, env=env)
+        return store, room, rc, payload, events, wf_state, backend_calls
+
+    # 1a. fresh: create_home -> worker -> ONE write_root (running + worker_sid) -> Conductor
+    store, room, rc, payload, events, wf_state, backend_calls = _run_case(
+        mode="fresh", root_ap="[ap:RF0001]", job_ap="[ap:RFJ001]"
+    )
+    try:
+        assert rc == 0
+        wsid = payload["worker"]["session"]
+        csid = payload["conductor"]["session"]
+        assert wf_state["edit_calls"] == 1
+        assert events.index(("wf", "point.capture", "job")) < events.index(("worker_create", wsid))
+        assert events.index(("worker_create", wsid)) < events.index(("wf", "node.edit", "[ap:RF0001]"))
+        assert events.index(("wf", "node.edit", "[ap:RF0001]")) < events.index(("conductor_create", csid))
+        note_at_cond = wf_state["root_note_at_conductor"]
+        assert note_at_cond and "program_interface:" in note_at_cond and "quick_state:" in note_at_cond
+        assert 'state: "running"' in note_at_cond
+        assert f'worker_sessions: ["{wsid}"]' in note_at_cond
+        assert wf_state["worker_rows_at_conductor"] == [wsid]
+        assert room.session(wsid, live=False)["data"]["live_state"] == "running"
+        assert backend_calls.count("openai/gpt-6.1-sol") == 1
+    finally:
+        store.close()
+
+    # 1b. fork: create_home -> worker fork -> ONE write_root (running + worker_sid) -> Conductor
+    store, room, rc, payload, events, wf_state, backend_calls = _run_case(
+        mode="fork", root_ap="[ap:RF0002]", job_ap="[ap:RFJ002]"
+    )
+    try:
+        assert rc == 0
+        wsid = payload["worker"]["session"]
+        csid = payload["conductor"]["session"]
+        assert wf_state["edit_calls"] == 1
+        assert events.index(("worker_fork", wsid, "ses_fork_base")) < events.index(("wf", "node.edit", "[ap:RF0002]"))
+        assert events.index(("wf", "node.edit", "[ap:RF0002]")) < events.index(("conductor_create", csid))
+        note_at_cond = wf_state["root_note_at_conductor"]
+        assert note_at_cond and 'state: "running"' in note_at_cond
+        assert f'worker_sessions: ["{wsid}"]' in note_at_cond
+        assert wf_state["worker_rows_at_conductor"] == [wsid]
+        assert backend_calls == ["openai/gpt-6.1-sol"]
+    finally:
+        store.close()
+
+    # 2a. scouted: create_home -> ONE write_root (seeded + []) -> Conductor birth_program
+    store, room, rc, payload, events, wf_state, backend_calls = _run_case(
+        mode="scouted", root_ap="[ap:RF0003]", job_ap="[ap:RFJ003]"
+    )
+    try:
+        assert rc == 0
+        csid = payload["conductor"]["session"]
+        assert wf_state["edit_calls"] == 1
+        assert events.index(("wf", "point.capture", "job")) < events.index(("wf", "node.edit", "[ap:RF0003]"))
+        assert events.index(("wf", "node.edit", "[ap:RF0003]")) < events.index(("conductor_create", csid))
+        note_at_cond = wf_state["root_note_at_conductor"]
+        assert note_at_cond and 'state: "seeded"' in note_at_cond and "worker_sessions: []" in note_at_cond
+        assert backend_calls == ["openai/gpt-6.1-sol"]
+    finally:
+        store.close()
+
+    # 2b. --full: create_home (job + brief) -> ONE write_root -> Conductor birth_program
+    store, room, rc, payload, events, wf_state, backend_calls = _run_case(
+        mode="full", root_ap="[ap:RF0004]", job_ap="[ap:RFJ004]", brief_ap="[ap:RFB004]"
+    )
+    try:
+        assert rc == 0
+        csid = payload["conductor"]["session"]
+        assert wf_state["edit_calls"] == 1
+        assert events.index(("wf", "point.capture", "brief")) < events.index(("wf", "node.edit", "[ap:RF0004]"))
+        assert events.index(("wf", "node.edit", "[ap:RF0004]")) < events.index(("conductor_create", csid))
+        note_at_cond = wf_state["root_note_at_conductor"]
+        assert note_at_cond and "kind: job" in note_at_cond and "[ap:RFB004]" in note_at_cond
+        assert backend_calls == ["openai/gpt-6.1-sol"]
+    finally:
+        store.close()
+
+    # 3a. write_root failure on scouted (stderr + --json): zero programs row, zero sessions, zero messages
+    for as_json in (False, True):
+        root_ap = "[ap:RF0005]" if not as_json else "[ap:RF0006]"
+        store, room, rc, captured, events, wf_state, _ = _run_case(
+            mode="scouted", root_ap=root_ap, job_ap="[ap:RFJ005]", fail_edit=True, via_main=True, as_json=as_json
+        )
+        try:
+            assert rc == oc_backend.EXIT_ERROR
+            if as_json:
+                receipt = json.loads(captured.out)
+                assert receipt["outcome"] == "failed"
+                assert "node.edit failed" in receipt["error"]["message"]
+            else:
+                assert "node.edit failed" in captured.err
+            assert room.program(root_ap, live=False)["ok"] is False
+            assert store.read("SELECT id FROM sessions WHERE program = ?", (root_ap,)) == []
+            assert store.read("SELECT id FROM messages WHERE key LIKE ?", (f"%{root_ap}%",)) == []
+            assert not any(ev[0] == "conductor_create" for ev in events)
+        finally:
+            store.close()
+
+    # 3b. write_root failure on fresh (stderr + --json): Conductor is NEVER created or seated
+    for as_json in (False, True):
+        root_ap = "[ap:RF0007]" if not as_json else "[ap:RF0008]"
+        store, room, rc, captured, events, wf_state, _ = _run_case(
+            mode="fresh", root_ap=root_ap, job_ap="[ap:RFJ007]", fail_edit=True, via_main=True, as_json=as_json
+        )
+        try:
+            assert rc == oc_backend.EXIT_ERROR
+            if as_json:
+                receipt = json.loads(captured.out)
+                assert receipt["outcome"] == "failed"
+                assert "node.edit failed" in receipt["error"]["message"]
+            else:
+                assert "node.edit failed" in captured.err
+            assert not any(ev[0] == "conductor_create" for ev in events)
+            assert room.seat(f"program:{root_ap}")["data"]["holder"] is None
+            assert store.read("SELECT id FROM sessions WHERE program = ? AND role = 'conductor'", (root_ap,)) == []
+            worker_rows = store.read("SELECT id FROM sessions WHERE program = ? AND role = 'worker'", (root_ap,))
+            assert len(worker_rows) == 1
+        finally:
+            store.close()
+
+    # 4. Pre-effect Conductor X11 exclusion on fresh refuses BEFORE create_home, seed_program_birth, and worker birth
+    store, room, rc, captured, events, wf_state, _ = _run_case(
+        mode="fresh",
+        root_ap="[ap:RF0009]",
+        job_ap="[ap:RFJ009]",
+        via_main=True,
+        conductor_model="deepseek/deepseek-4.1",
+        exclusions="no-chinese",
+    )
+    try:
+        assert rc == oc_backend.EXIT_ERROR
+        assert events == []
+        assert room.program("[ap:RF0009]", live=False)["ok"] is False
+        assert store.read("SELECT id FROM sessions WHERE program = '[ap:RF0009]'") == []
+    finally:
+        store.close()
+
 
 

@@ -172,6 +172,28 @@ def _resolve_model_and_engine(
     return resolved_engine, choice, canonical_model, variant_str
 
 
+def _admit_conductor_exclusions(
+    excluded_families: Sequence[str],
+    *,
+    canonical_model: str,
+    catalog: Mapping[str, Any],
+) -> None:
+    """Enforce pre-effect Core X11 exclusion admission for a Conductor launch."""
+    if not excluded_families:
+        return
+    admit = state_sessions.x11_admit_request(
+        excluded_families,
+        requested_model=canonical_model,
+        catalog=catalog,
+    )
+    if not admit["proved"]:
+        raise oc_backend.SeatError(
+            f"❌ {admit['code']}: {admit['reason']}",
+            oc_backend.EXIT_ERROR,
+            code=admit["code"],
+        )
+
+
 # ------------------------------------------------------------------------------------ pure ignition composition
 
 
@@ -746,18 +768,7 @@ def birth_program(
     eff_catalog = oc_seat.load_provider_catalog() if catalog is None else catalog
 
     # Pre-effect Core X11 admission across all three engines before starting any session.
-    if excluded_families:
-        admit = state_sessions.x11_admit_request(
-            excluded_families,
-            requested_model=canonical_model,
-            catalog=eff_catalog,
-        )
-        if not admit["proved"]:
-            raise oc_backend.SeatError(
-                f"❌ {admit['code']}: {admit['reason']}",
-                oc_backend.EXIT_ERROR,
-                code=admit["code"],
-            )
+    _admit_conductor_exclusions(excluded_families, canonical_model=canonical_model, catalog=eff_catalog)
 
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
@@ -850,7 +861,7 @@ def birth_program(
 #   id=oc-launch@launch_seeded,
 #   slice_labels=opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Seat the first Conductor of a program whose row already exists (oc.sh launch --seeded): admits only when Room.program_kind equals the requested kind, the lifecycle is open and exclusions are recorded (X11 checked), then _seat_first_conductor with M1 seeded:P:S, then the caller's M1 delivery watch. Writes no programs row and leaves errors unchanged.,
+#   comment=Seat the first Conductor of a program whose row already exists (oc.sh launch --seeded and oc_quick fresh/fork worker-first seating): admits only when Room.program_kind equals the requested kind, the lifecycle is open and exclusions are recorded (shared X11 check), accepts optional caller-routed engine for RB-3 single backend_for, then _seat_first_conductor with M1 seeded:P:S, then the caller's M1 delivery watch. Writes no programs row and leaves errors unchanged.,
 # ]
 def launch_seeded(
     *,
@@ -865,6 +876,7 @@ def launch_seeded(
     target: float | None = None,
     allow_gpt62: bool = False,
     no_wait: bool = False,
+    engine: str | None = None,
     queue_act: Callable[[Any], Any] | None = None,
     store: Store | None = None,
     room: Room | None = None,
@@ -889,7 +901,7 @@ def launch_seeded(
         )
     caller_id = _attest_caller_id(env)
     engine, choice, canonical_model, variant_str = _resolve_model_and_engine(
-        model, variant, allow_gpt62=allow_gpt62
+        model, variant, allow_gpt62=allow_gpt62, engine=engine
     )
     eff_catalog = oc_seat.load_provider_catalog() if catalog is None else catalog
 
@@ -936,18 +948,7 @@ def launch_seeded(
                 oc_backend.EXIT_ERROR,
                 code="not_recorded",
             )
-        if excluded_families:
-            admit = state_sessions.x11_admit_request(
-                excluded_families,
-                requested_model=canonical_model,
-                catalog=eff_catalog,
-            )
-            if not admit["proved"]:
-                raise oc_backend.SeatError(
-                    f"❌ {admit['code']}: {admit['reason']}",
-                    oc_backend.EXIT_ERROR,
-                    code=admit["code"],
-                )
+        _admit_conductor_exclusions(excluded_families, canonical_model=canonical_model, catalog=eff_catalog)
 
         short = title or prog_row.get("title") or prog_id
         session_title = f"{prog_id}-001 · {short}"
@@ -1079,18 +1080,7 @@ def resume_program(
                 oc_backend.EXIT_ERROR,
                 code="not_recorded",
             )
-        if excluded_families:
-            admit = state_sessions.x11_admit_request(
-                excluded_families,
-                requested_model=canonical_model,
-                catalog=eff_catalog,
-            )
-            if not admit["proved"]:
-                raise oc_backend.SeatError(
-                    f"❌ {admit['code']}: {admit['reason']}",
-                    oc_backend.EXIT_ERROR,
-                    code=admit["code"],
-                )
+        _admit_conductor_exclusions(excluded_families, canonical_model=canonical_model, catalog=eff_catalog)
 
         seat_ans = target_room.seat(f"program:{prog_id}")
         if not isinstance(seat_ans, dict) or seat_ans.get("ok") is not True:

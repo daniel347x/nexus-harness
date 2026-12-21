@@ -90,6 +90,8 @@ def location_world(tmp_path, monkeypatch):
             if (family, verb) == ("node", "resolve"):
                 data = {"match_count": 1, "uuid": "private-parent", "ap_id": "[ap:R4PARN]"}
             elif (family, verb) == ("anchor", "dock.create"):
+                if world.mutate_worker_at_birth:
+                    monkeypatch.setattr(oc_seat, "QUICK_DIR", tmp_path / "Later worker choice")
                 data = {"detail": {"root_node_ids": ["private-root"]}}
             elif (family, verb) == ("anchor", "point.assign_id"):
                 data = {"ap_id": "[ap:R4ROOT]"}
@@ -121,8 +123,6 @@ def location_world(tmp_path, monkeypatch):
             return _Response({"location": {"directory": directory or "/private/default"}, "data": data})
         if method == "POST" and path == "/api/session":
             count = sum(c[0:2] == ("POST", "/api/session") for c in calls)
-            if count == 1 and world.mutate_worker_at_birth:
-                monkeypatch.setattr(oc_seat, "QUICK_DIR", tmp_path / "Later worker choice")
             return _Response({"location": body["location"], "data": {"id": f"ses_r4_{count}"}})
         if method == "POST" and path.endswith("/fork"):
             return _Response({"location": {"directory": "/private/inherited"}, "data": {"id": "ses_r4_fork"}})
@@ -185,11 +185,11 @@ def _assert_births(world, out):
         ("/api/model", world.worker_directory),
     ]
     assert [p["location"]["directory"] for p in posts] == [
-        world.conductor_directory, world.worker_directory,
+        world.worker_directory, world.conductor_directory,
     ]
     assert all("parentID" not in p for p in posts)
-    assert posts[0]["model"] == {**_model(CONDUCTOR_MODEL), "variant": "xhigh"}
-    assert posts[1]["model"] == {**_model(WORKER_MODEL), "variant": "high"}
+    assert posts[0]["model"] == {**_model(WORKER_MODEL), "variant": "high"}
+    assert posts[1]["model"] == {**_model(CONDUCTOR_MODEL), "variant": "xhigh"}
     for role in ("conductor", "worker"):
         child = world.room.session(out[role]["session"], live=False)["data"]
         assert child["cwd"] is None and child["parent"] == "ses_primary"
@@ -376,7 +376,7 @@ def test_model_ref_variant_and_native_paths_are_unchanged(location_world, case, 
         rc, _ = w.run(variant="max")
         assert rc == 0
         posts = [c[3] for c in w.calls if c[0:2] == ("POST", "/api/session")]
-        assert posts[0]["model"] == {**_model(CONDUCTOR_MODEL), "variant": "max"}
+        assert posts[1]["model"] == {**_model(CONDUCTOR_MODEL), "variant": "max"}
     elif case == "guard":
         import gpt62_launch_guard
         if gpt62_launch_guard.WARNING_ONLY:
@@ -410,6 +410,6 @@ def test_model_ref_variant_and_native_paths_are_unchanged(location_world, case, 
             ("/api/model", w.worker_directory),
         ]
         posts = [c[3] for c in w.calls if c[0:2] == ("POST", "/api/session")]
-        assert posts[-1]["agent"] == "quick-sol61-xhigh"
-        assert posts[-1]["model"] == {**_model(CONDUCTOR_MODEL), "variant": "xhigh"}
-        assert out["worker"]["session"] == "ses_r4_2"
+        assert posts[0]["agent"] == "quick-sol61-xhigh"
+        assert posts[0]["model"] == {**_model(CONDUCTOR_MODEL), "variant": "xhigh"}
+        assert out["worker"]["session"] == "ses_r4_1"

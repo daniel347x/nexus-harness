@@ -336,8 +336,8 @@ class TestPhaseB:
         monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **kw: {"ok": True})
         rc, out = oc_quick._run_quick(parser, args, store=store, room=room, env=env)
         assert rc == 0
-        assert calls[-1][2]["location"] == {"directory": str(agent_catalog.QUICK_WORKER_DIR)}
-        assert "parentID" not in calls[-1][2]
+        assert calls[0][2]["location"] == {"directory": str(agent_catalog.QUICK_WORKER_DIR)}
+        assert "parentID" not in calls[0][2]
         worker = out["worker"]
         body = room.message(worker["message_id"])["data"]["body"]
         assert "oc.sh card --done --covers M-" in body and "--close" in body

@@ -597,7 +597,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=oc-quick@_run_quick,
 #   slice_labels=opc-basic,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate quick/full flags and exclusions with one backend decision per start; preserve Neon/background policy strictly above existing preflight and truthful dry-run fork deferral/checks. Read Conductor and worker owner destinations before that preflight and reuse captured worker_directory at fresh OpenCode create. Preserve pre-birth fork admission or one chooser with refusal/meter/stderr effects before Workflowy root/job and Core birth plus Conductor seating, initial_choice consumed once in the allocator walk with shared effect deduplication and F3 pool/preflight forwarding, closing-stop worker M1s, typed receipts and genuine native forks.,
+#   comment=Validate quick/full flags and exclusions with one backend decision per start; preserve Neon/background policy strictly above existing preflight and truthful dry-run fork deferral/checks. Read Conductor and worker owner destinations before that preflight and reuse captured worker_directory at fresh OpenCode create. Preserve pre-birth fork admission or one chooser with refusal/meter/stderr effects and pre-write Conductor caller/X11 admission before Workflowy root/job creation. On fresh/fork, commit seed_program_birth and dispatch the worker first, write and acknowledge the Workflowy root note once with worker_res['session'] and state='running', then seat the Conductor via oc_launch.launch_seeded; on scouted/--full, write and acknowledge the root note once before oc_launch.birth_program.,
 # ]
 def _run_quick(
     ap: argparse.ArgumentParser,
@@ -830,36 +830,35 @@ def _run_quick(
                     sent_meter_keys=sent_meter_keys,
                 )
 
-        root, root_uuid, job = asyncio.run(create_home(a, job_text))
-        birth_res = oc_launch.birth_program(
-            program=root,
-            kind="full" if a.full else "quick",
-            exclusions=excluded_families,
-            model=a.model,
-            variant=a.variant,
-            title=a.title,
-            briefs=[a.brief_handle] if a.brief_handle else (),
-            job=None if a.full else job,
-            skyview=skyview,
-            brief_ap=a.brief_handle,
-            project_map=map_handles[0] if map_handles else None,
-            allow_gpt62=a.allow_gpt62,
-            no_wait=a.no_wait,
-            engine=conductor_backend,
-            queue_act=queue_act,
-            store=target_store,
-            room=target_room,
-            host=host,
-            catalog=catalog,
-            env=env,
-        )
-
         worker_res: dict[str, Any] | None = None
-        worker_sid: str | None = None
-        worker_record: str | None = None
-        state = "seeded"
         if need_worker:
             assert target_store is not None and target_room is not None
+            caller_id = oc_launch._attest_caller_id(env)
+            _, _, cond_canonical_model, _ = oc_launch._resolve_model_and_engine(
+                a.model,
+                a.variant,
+                allow_gpt62=a.allow_gpt62,
+                engine=conductor_backend,
+            )
+            eff_catalog = oc_seat.load_provider_catalog() if catalog is None else catalog
+            oc_launch._admit_conductor_exclusions(
+                excluded_families,
+                canonical_model=cond_canonical_model,
+                catalog=eff_catalog,
+            )
+
+            root, root_uuid, job = asyncio.run(create_home(a, job_text))
+            seed_program_birth(
+                root,
+                full=False,
+                excluded_families=excluded_families,
+                title=a.title,
+                started_by=caller_id,
+                skyview_ap=skyview,
+                project_map_ap=map_handles[0] if map_handles else None,
+                store=target_store,
+                env=env,
+            )
             if a.route == "fork":
                 assert fork_base_row is not None
                 base_row = fork_base_row
@@ -895,7 +894,7 @@ def _run_quick(
                     close_on_done=1,
                     no_wait=a.no_wait,
                     env=env,
-                    catalog=catalog,
+                    catalog=eff_catalog,
                     host=host,
                     fork_base=a.fork_from,
                     before=a.before,
@@ -942,7 +941,7 @@ def _run_quick(
                         close_on_done=1,
                         no_wait=a.no_wait,
                         env=env,
-                        catalog=catalog,
+                        catalog=eff_catalog,
                         host=host,
                         cwd=eff_cwd,
                         system_prompt=eff_prompt,
@@ -964,7 +963,7 @@ def _run_quick(
                     variant=None,
                     neon_allowed=bg_neon_allowed,
                     concurrent_neon_allowed=bool(a.allow_concurrent_neon),
-                    catalog=catalog,
+                    catalog=eff_catalog,
                     env=env,
                     provider_data_path=provider_data_path,
                     initial_choice=initial_choice,
@@ -972,34 +971,97 @@ def _run_quick(
                     sent_meter_keys=sent_meter_keys,
                     start_fn=_attempt_fresh_worker,
                 )
+
             worker_sid = worker_res["session"]
-            state = "running"
+            day, now = datetime.now().strftime("%Y-%m-%d"), datetime.now().strftime("%Y-%m-%d %H:%M")
+            note = root_note_text(
+                root=root,
+                job=job,
+                parent=parent_uuid,
+                route=a.route,
+                map_handles=map_handles,
+                worker=a.worker,
+                fork_from=a.fork_from,
+                before=a.before,
+                authority=a.authority,
+                state="running",
+                worker_sid=worker_sid,
+                record=None,
+                now=now,
+                day=day,
+                row=a.row,
+                skyview=skyview,
+                full=False,
+                brief=None,
+            )
+            asyncio.run(write_root(root, note))
+            birth_res = oc_launch.launch_seeded(
+                program=root,
+                kind="quick",
+                model=a.model,
+                variant=a.variant,
+                title=a.title,
+                job=job,
+                allow_gpt62=a.allow_gpt62,
+                no_wait=a.no_wait,
+                engine=conductor_backend,
+                queue_act=queue_act,
+                store=target_store,
+                room=target_room,
+                host=host,
+                catalog=eff_catalog,
+                env=env,
+            )
+        else:
+            root, root_uuid, job = asyncio.run(create_home(a, job_text))
+            day, now = datetime.now().strftime("%Y-%m-%d"), datetime.now().strftime("%Y-%m-%d %H:%M")
+            note = root_note_text(
+                root=root,
+                job=job,
+                parent=parent_uuid,
+                route=a.route,
+                map_handles=map_handles,
+                worker=a.worker,
+                fork_from=a.fork_from,
+                before=a.before,
+                authority=a.authority,
+                state="seeded",
+                worker_sid=None,
+                record=None,
+                now=now,
+                day=day,
+                row=a.row,
+                skyview=skyview,
+                full=a.full,
+                brief=a.brief_handle,
+            )
+            asyncio.run(write_root(root, note))
+            birth_res = oc_launch.birth_program(
+                program=root,
+                kind="full" if a.full else "quick",
+                exclusions=excluded_families,
+                model=a.model,
+                variant=a.variant,
+                title=a.title,
+                briefs=[a.brief_handle] if a.brief_handle else (),
+                job=None if a.full else job,
+                skyview=skyview,
+                brief_ap=a.brief_handle,
+                project_map=map_handles[0] if map_handles else None,
+                allow_gpt62=a.allow_gpt62,
+                no_wait=a.no_wait,
+                engine=conductor_backend,
+                queue_act=queue_act,
+                store=target_store,
+                room=target_room,
+                host=host,
+                catalog=catalog,
+                env=env,
+            )
     finally:
         if owned and target_store is not None:
             oc_launch._close_if_owned(target_store, owned)
 
-    day, now = datetime.now().strftime("%Y-%m-%d"), datetime.now().strftime("%Y-%m-%d %H:%M")
-    note = root_note_text(
-        root=root,
-        job=job,
-        parent=parent_uuid,
-        route=a.route,
-        map_handles=map_handles,
-        worker=a.worker,
-        fork_from=a.fork_from,
-        before=a.before,
-        authority=a.authority,
-        state=state,
-        worker_sid=worker_sid,
-        record=worker_record,
-        now=now,
-        day=day,
-        row=a.row,
-        skyview=skyview,
-        full=a.full,
-        brief=a.brief_handle,
-    )
-    asyncio.run(write_root(root, note))
     return 0, {
         "ok": True,
         "root": root,

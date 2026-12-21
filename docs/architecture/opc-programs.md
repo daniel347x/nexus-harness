@@ -37,19 +37,20 @@ flowchart LR
     ST & PRG & OPS --> ROOM --> MGRS
 ```
 
-### 1a. Conductor birth and `--seeded` seating: birth first, then shared seating
+### 1a. Conductor birth and `--seeded` seating: birth first, root before Conductor, then shared seating
 
-`oc_launch.birth_program` (called by `oc.sh quick` on every route and `--full`, and by `oc.sh launch --birth`) commits `programs.birth` in its own state transaction after pre-effect admission and **before any Conductor start**. The transactional duplicate refusal is the only duplicate guard. Both it and `launch_seeded` then use `_seat_first_conductor`: native start without input → protected proof → one transaction of [OpenCode `sessions.start` +] `sessions.seat(case 3, M1)` and optional `queue_act`. Claude's `Host.launch` and Neon's `Runtime.launch` commit their own `sessions.start` during the native start; on both doors, its program-row read now finds the committed row.
+`oc_launch.birth_program` (called by `oc.sh quick` on `--route scouted` and `--full` after `create_home` and acknowledged `write_root`, and by `oc.sh launch --birth`) commits `programs.birth` in its own state transaction after pre-effect admission and **before any Conductor start**. On `oc.sh quick --route fresh|fork`, after pre-effect worker and Conductor admission and `create_home`, `oc_quick._run_quick` commits `seed_program_birth`, dispatches the initial worker first (`oc_seat.dispatch_two_tx`), writes and acknowledges the Workflowy root note once with `worker_res["session"]` and `state: "running"` (`write_root`), and seats the Conductor through `oc_launch.launch_seeded(..., engine=conductor_backend)`. The transactional duplicate refusal is the only duplicate guard. Both `birth_program` and `launch_seeded` share `_seat_first_conductor`: native start without input → protected proof → one transaction of [OpenCode `sessions.start` +] `sessions.seat(case 3, M1)` and optional `queue_act`. Claude's `Host.launch` and Neon's `Runtime.launch` commit their own `sessions.start` during the native start; on both doors, its program-row read now finds the committed row.
 
 The shared helper returns committed session, seat number and M1 facts; it raises only before the seat transaction commits. Each caller then watches M1 delivery unless `--no-wait`. Only `birth_program` extends a helper `SeatError` with the fact that this launch birthed the program and seated no Conductor, preserving error metadata and leaving the current holder to Room. Raw exceptions and post-commit delivery errors pass unchanged. A born unseated program is durable: with no holder, `--seeded` seats it; an explicit `oc.sh room seal` ends it. There is no automatic retry or recovery phase.
 
 ```mermaid
 flowchart TB
-    Q["oc_quick._run_quick (quick routes | --full)<br/>checks · create_home: Workflowy root + job"]
+    QS["oc_quick._run_quick (scouted | --full)<br/>checks · create_home · write_root (once, acknowledged)"]
+    QW["oc_quick._run_quick (fresh | fork)<br/>checks + Conductor X11 · create_home · seed_program_birth<br/>-> worker dispatch_two_tx -> write_root (once: worker_sid + running)"]
     LB["oc_launch.main --birth"]
-    BP["oc_launch.birth_program<br/>pre-effect checks · X11 admission"]
+    BP["oc_launch.birth_program<br/>pre-effect checks · shared X11 admission"]
     BT["own Store.write(state):<br/>seed_program_birth -> programs.birth<br/>caller attestation · transactional duplicate refusal"]
-    LS["oc_launch.launch_seeded (--seeded)<br/>Room.program_kind == kind · lifecycle open<br/>exclusions recorded · X11 admission"]
+    LS["oc_launch.launch_seeded (--seeded | fresh/fork Conductor)<br/>Room.program_kind == kind · lifecycle open<br/>exclusions recorded · shared X11 admission · optional engine"]
     subgraph FIRST["_seat_first_conductor: program row already exists"]
         NS["_start_conductor_no_input: native start, no input"]
         OC["OpenCode: oc_client.oc_create_session<br/>native session only · no sessions row"]
@@ -61,7 +62,8 @@ flowchart TB
     end
     DW["caller: oc_seat.await_first_input_delivery<br/>(unless --no-wait), then payload"]
 
-    Q --> BP
+    QS --> BP
+    QW --> LS
     LB --> BP
     BP --> BT --> NS
     LS --> NS
@@ -106,7 +108,7 @@ flowchart TB
 
 | Boundary | Authoritative module(s) | Post-D2 invariant |
 |---|---|---|
-| Program birth & quick birth | `oc_launch.py`, `oc_quick.py`, `engine/state/programs.py` | `programs.birth` (own state tx) → native start → [OpenCode `sessions.start` +] `sessions.seat(case 3, M1)` in one `Store.write(birth_write_modules())` tx, shared with `--seeded` through `_seat_first_conductor`. Claude and Neon hosts commit their own `sessions.start`, which finds the program row on both doors. The caller then confirms M1 via `oc_seat.await_first_input_delivery` (§1a). |
+| Program birth & quick birth | `oc_launch.py`, `oc_quick.py`, `engine/state/programs.py` | On `scouted`/`--full`, `create_home` → acknowledged `write_root` → `birth_program` (`programs.birth` own state tx → native start → [OpenCode `sessions.start` +] `sessions.seat(case 3, M1)` in one `Store.write(birth_write_modules())` tx). On `fresh`/`fork`, pre-write Conductor X11 admission → `create_home` → `seed_program_birth` → worker `dispatch_two_tx` → acknowledged `write_root` (`worker_sid` + `state: "running"`) → `launch_seeded(..., engine=conductor_backend)`. Both Conductor paths share `_seat_first_conductor`, and the caller confirms M1 via `oc_seat.await_first_input_delivery` (§1a). |
 | Seal & pause & promote | `oc_seal.py`, `oc_pause.py`, `oc_promote.py` | Single-door `oc_seal.seal` commits lifecycle + `X7`/`X22` in one tx then runs `oc_seal.finish`; `oc_pause` writes `programs(paused_until, pause_why, pause_ref)` with non-fatal card sync. |
 | Archiving | `oc_archive_daily.py`, `oc_archive_sealed.py`, `engine/operations/store.py` | Writes `archive_targets` / `program_archives`; refuses open programs or programs with any `live_state = 'running'` (`Room.running_sessions`) session or active `keep` mark; verifies NEXUS export before delete. |
 | Standing seats & waits | `oc_standing.py` (6 kept verbs), `oc_managers.py` | `holder`, `hand-over`, `recover`, `stop`, `wait-on` (`operations.program_waits`), `check-in`; `oc.sh managers` reads Room directly. |
