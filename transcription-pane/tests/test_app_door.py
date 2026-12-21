@@ -266,11 +266,16 @@ def test_tailscale_and_host_headers_never_admit_or_record(app):
 
 
 def test_loopback_cannot_press_consequential_routes(app):
-    consequential = sorted(server.CLASS_A - {"/api/pairing/approve"})
+    away_controls = {"/api/away/set", "/api/away/retry"}
+    consequential = sorted(server.CLASS_A - {"/api/pairing/approve"} - away_controls)
     assert {"/api/session/close", "/api/note-writer", "/api/opencode/model", "/api/pairing/approve",
             "/api/pairing/revoke", "/api/program-seal", "/api/claude/control", "/api/claude/reconnect",
             "/api/launch-manager"} <= set(server.CLASS_A)
     local = app(room=RoomDouble())
+    assert away_controls <= set(server.CLASS_A)
+    for path in sorted(away_controls):
+        status, reply, _ = local.call("POST", path, {})
+        assert (status, reply["status"]) == (400, "schema"), (path, status, reply)
     for path in consequential:
         status, reply, _ = local.call("POST", path, {})
         assert (status, reply["status"]) == (403, "dan_door_required"), (path, status, reply)

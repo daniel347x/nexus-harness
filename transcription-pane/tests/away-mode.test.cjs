@@ -91,7 +91,7 @@ test('the shared reading presents Room counts without combining the active batch
 });
 test('the shared reading retains failed diagnostic envelopes and labels actual unit terminal PARTIAL', () => {
   const writers={ok:false,error:{code:'writer_scan_failed',message:'Fixture exact scan error'}};
-  const unit={ok:true,active_state:'failed',exec_main_code:1,exec_main_status:2};
+  const unit={ok:true,active_state:'failed',exec_main_code:'1',exec_main_status:'2'};
   const view=awayModule().readingView({ok:true,data:{mode:'catching_up',writers,unit,report_message:null}});
   assert.ok(view.diagnostics[1].includes(JSON.stringify(writers,null,2)));
   assert.ok(view.lines.includes('Unit exit status 2: terminal PARTIAL for this invocation.'));

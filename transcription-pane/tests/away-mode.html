@@ -57,7 +57,7 @@
       if(kind==='phone')check(kind+' '+width+': away status is outside the unchanged warning stack',
         !d.querySelector('[data-phone-warning-list]').contains(controller.box));
       fx.reading={ok:true,data:{mode:'catching_up',revision:2,report:null,operation:'00000000-0000-4000-8000-000000000008',member_count:11,through:38,arrived_since_release:3,pending_batch_aliases:2,
-        unit:{ok:true,active_state:'failed',exec_main_code:1,exec_main_status:2},writers:{ok:true,data:[{revision:2,chunk:0,
+        unit:{ok:true,active_state:'failed',exec_main_code:'1',exec_main_status:'2'},writers:{ok:true,data:[{revision:2,chunk:0,
           input_turn:{ok:true,data:{state:'turn_ended',source:'generation_drained',outcome:'ended_without_reply',error:null,reason:null}}}]},report_message:null}};
       await controller.poll();
       const reading=d.querySelector('[data-away-reading]').textContent;

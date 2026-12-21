@@ -83,8 +83,8 @@
       ['Writers · job:oc-catch-up', data.writers],
       ['Report · Mail state', data.report_message],
     ].map(([source, reading]) => source + '\n' + (reading == null ? 'Not recorded' : JSON.stringify(reading, null, 2)));
-    if (data.unit?.ok === true && [1, 'exited'].includes(data.unit.exec_main_code) &&
-        data.unit.exec_main_status === 2)
+    if (data.unit?.ok === true && data.unit.exec_main_code === '1' &&
+        data.unit.exec_main_status === '2')
       lines.push('Unit exit status 2: terminal PARTIAL for this invocation.');
     return {title, lines, diagnostics};
   }
