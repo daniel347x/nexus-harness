@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 import math
 import os
+import sqlite3
 import sys
 import time
 from typing import Any, Mapping, TextIO
@@ -18,6 +19,7 @@ from engine.room import _ENGINES, Room, _read_claude_turn
 from engine.state import StateRefused, close_write_modules, sessions
 from engine.state.process import read_process
 from engine.store import Store, StoreError
+import oc_backend
 import oc_client
 import seat_roles
 
@@ -97,37 +99,6 @@ def _data(answer: Mapping[str, Any]) -> dict[str, Any]:
     return answer["data"]
 
 
-# @beacon[
-#   id=oc-lifecycle@escalate_unsettled,
-#   slice_labels=opc-session-lifecycle,opc-desk-rulings,
-#   kind=ast,
-#   comment=Send one keyed lifecycle ask through the caller's existing Mail attestation. Preserve the session witness and exact failing result, offer the four existing manual actions, and never wait for the Desk.,
-# ]
-def escalate_unsettled(
-    store: Store, row: Mapping[str, Any], reason: str, *,
-    detail: Any = None, env: Mapping[str, Any] | None = None,
-    attested_actor: bool = True, now: float | None = None, key: str | None = None,
-) -> int:
-    """File the unsettled fact once; the unique Mail key owns deduplication."""
-    sid = row["id"]
-    witness = {field: row.get(field) for field in ("pid", "pid_start", "boot_id", "run_scope")}
-    body = (
-        f"Session {sid}; engine {row.get('engine')}; role {row.get('role')}; "
-        f"program {row.get('program')}; seat {row.get('seat')}.\n"
-        f"Witness: {json.dumps(witness, sort_keys=True)}.\n"
-        f"Failing check: {reason}.\nExact result: {json.dumps(detail, sort_keys=True, default=str)}.\n"
-        "Available actions: retry the stop, resume by hand, purge, or replace the holder."
-    )
-    kwargs = {"act": "desk_escalate"} if attested_actor else {}
-    item, _ = Mail(store).send(
-        kind="ask", to="role:desk",
-        key=key or f"lifecycle-unsettled:{sid}:{row.get('generation')}:{reason}",
-        body=body, delivery="steer", wake="now", attested_actor=attested_actor,
-        env=env, now=now, **kwargs,
-    )
-    return int(item["id"])
-
-
 def _recent_activity(message: Mapping[str, Any]) -> float | None:
     """Read the native message's millisecond times, not a transcript or receipt clock."""
     stamps = message.get("info", message).get("time", {})
@@ -143,7 +114,7 @@ def _recent_activity(message: Mapping[str, Any]) -> float | None:
 #   id=oc-lifecycle@run_pass,
 #   slice_labels=opc-session-lifecycle,opc-optimizer-clock,opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=The one five-minute lifecycle look for all three engines: validate role and per-engine idle configuration and actor, reconcile running plus act-stopped undrained host rows and one OpenCode active roster, then apply stuck-holder replacement, desk-run cutoff and engine-override/role inactivity in order. Read only stored host activity and engine turn reports, use the shared stop door, and hand unsettled facts to the Desk without blocking other rows. The stop door owns its own keyed stop-failure item.,
+#   comment=The one five-minute lifecycle look for all three engines: validate role and per-engine idle configuration and actor, reconcile running plus act-stopped undrained host rows and one OpenCode active roster, then apply stuck-holder replacement, desk-run cutoff and engine-override/role inactivity in order. Read only stored host activity and engine turn reports, call the shared stop door with per-row failure isolation (filing stop_not_known on stop-door raises while leaving store/config failures fatal), and hand all unsettled facts to the Desk through oc_seat.escalate_unsettled as job:oc-lifecycle.,
 # ]
 def run_pass(
     store: Store, *, env: Mapping[str, Any] | None = None,
@@ -160,9 +131,17 @@ def run_pass(
     room = Room(store, clock=lambda: ts)
     ledger: dict[str, Any] = {"code": 0, "reconciled": [], "stopped": [], "replaced": [], "desk": []}
 
-    def escalate(row, reason, detail=None, key=None):
-        mid = escalate_unsettled(store, row, reason, detail=detail, key=key, env=env, now=ts)
-        ledger["desk"].append(mid)
+    def escalate(row: Mapping[str, Any], reason: str, detail: Any = None) -> None:
+        key = oc_seat.escalate_unsettled(
+            row["id"],
+            reason,
+            store=store,
+            row=row,
+            detail=detail,
+            env=env,
+            attested_actor=True,
+        )
+        ledger["desk"].append(key)
 
     native: dict[str, dict[str, Any]] = {}
     for engine in HOST_ENGINES:
@@ -187,18 +166,18 @@ def run_pass(
             if row["live_state"] == "running":
                 native[sid] = row
 
-    server_row = {"id": "opencode-server", "engine": "opencode"}
-    server_key = (
-        "lifecycle-unsettled:opencode-server:"
-        f"{datetime.fromtimestamp(ts, timezone.utc).date().isoformat()}:unreachable"
-    )
+    server_row = {
+        "id": "opencode-server",
+        "engine": "opencode",
+        "generation": datetime.fromtimestamp(ts, timezone.utc).date().isoformat(),
+    }
     opencode: dict[str, dict[str, Any]] = {}
     active: set[str] = set()
     try:
         _, roster = oc_client.oc_status()
         active = set(roster)
     except (OSError, oc_client.OpenCodeError) as exc:
-        escalate(server_row, "unreachable", str(exc), server_key)
+        escalate(server_row, "unreachable", str(exc))
     else:
         opencode = {
             row["id"]: row for row in _items(room.running_sessions(engine="opencode", live=False))
@@ -257,10 +236,10 @@ def run_pass(
                         with store.write("state") as tx:
                             sessions.mark_stopped(tx, session=sid, cause="gone", actor=ACTOR, now=ts)
                     else:
-                        escalate(server_row, "unreachable", str(exc), server_key)
+                        escalate(server_row, "unreachable", str(exc))
                     continue
                 except OSError as exc:
-                    escalate(server_row, "unreachable", str(exc), server_key)
+                    escalate(server_row, "unreachable", str(exc))
                     continue
                 activity = _recent_activity(recent[0]) if recent else None
                 if activity is not None:
@@ -283,9 +262,19 @@ def run_pass(
                     continue
             if row["last_activity_at"] is None or ts - row["last_activity_at"] < idle_limit:
                 continue
-        result = oc_seat.stop_session(
-            sid, store=store, room=room, host=host, env=env, attested_actor=True,
-        )
+        try:
+            result = oc_seat.stop_session(
+                sid, store=store, room=room, host=host, env=env, attested_actor=True,
+            )
+        except (oc_backend.SeatError, RuntimeError, OSError, oc_client.OpenCodeError) as exc:
+            if isinstance(exc, oc_backend.SeatError) and exc.code in ("unknown_coverage", "room_unreadable"):
+                raise StoreError(str(exc)) from exc
+            escalate(
+                row,
+                "stop_not_known",
+                {"type": type(exc).__name__, "message": str(exc)},
+            )
+            continue
         ledger["stopped"].append({"session": sid, "result": result})
         if result.get("desk_item"):
             ledger["desk"].append(result["desk_item"])
@@ -316,7 +305,7 @@ def cmd_run(args: argparse.Namespace, *, store: Store | None = None, out: TextIO
                 file=out,
             )
         return 0
-    except (StoreError, StateRefused, seat_roles.InvalidSeatRolesConfig) as exc:
+    except (StoreError, sqlite3.Error, StateRefused, seat_roles.InvalidSeatRolesConfig) as exc:
         print(f"Lifecycle pass failed: {exc}", file=sys.stderr)
         return 1
     finally:
