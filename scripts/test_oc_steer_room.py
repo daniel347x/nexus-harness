@@ -2387,7 +2387,7 @@ def test_steer_passes_wake_none_so_f6_x14_schedules_inbox_and_desk(tmp_path: Pat
     import time
 
     src = Path(oc_steer.__file__).read_text(encoding="utf-8")
-    assert 'wake="now"' not in src
+    assert 'wake="now" if emergency else None' in src
     assert "wake='now'" not in src
 
     store = _open_store(tmp_path)

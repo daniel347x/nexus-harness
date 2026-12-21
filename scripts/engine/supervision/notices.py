@@ -437,7 +437,7 @@ class UnitNotices:
 
     @staticmethod
     def final_failure(tx: Any, fact: Mapping[str, Any]) -> dict[str, Any]:
-        """Publish an independent `unit-final:` notice to `role:primary`; NEVER reads or mutates `unit_notices`."""
+        """Publish ordinary held `unit-final:` Mail, not an emergency; never mutate `unit_notices`."""
         if not isinstance(fact, Mapping):
             raise StateRefused("invalid_argument", "final_failure fact must be a mapping")
         manager = _req_str(fact.get("manager"), "manager")

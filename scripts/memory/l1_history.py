@@ -138,10 +138,19 @@ def _parse_reply_segments(raw: Any) -> tuple[list[str], list[str]] | None:
     return dan_texts, quote_texts
 
 
+# @beacon[
+#   id=memory.l1_history@classify_message,
+#   slice_labels=opc-memory,opc-away,
+#   kind=ast,
+#   comment=Classify committed message provenance without text inference. Exclude away operational controls before App/Dan-door branches; ordinary Dan authorship and carry exclusions remain unchanged.,
+# ]
 def classify_message(msg: dict[str, Any]) -> MessageProvenance:
     """Decide L1 promotion strictly from first-class committed messages columns (zero text guessing)."""
     if not isinstance(msg, dict):
         return MessageProvenance(False, "author_not_recorded", "author_not_recorded")
+    # Explicit operational controls are never Dan prose, even on a verified Dan door.
+    if msg.get("kind") == "away":
+        return MessageProvenance(False, "away_control", "app_notice")
     if msg.get("carry_of") is not None:
         ak = msg.get("author_kind")
         return MessageProvenance(

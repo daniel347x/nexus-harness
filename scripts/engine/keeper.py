@@ -106,6 +106,12 @@ class Keeper:
         self.pass_started_at: float | None = None
         self.step_now: str | None = None
 
+    # @beacon[
+    #   id=engine@Keeper.run_pass,
+    #   slice_labels=opc-engine,opc-mail,opc-away,
+    #   kind=ast,
+    #   comment=Run Mail, then bounded oc_away.reconcile_catch_up outside SQLite transactions. Reconciliation alone owns the exact current-revision M1 start predicate; no rich status scan, native I/O, clock or counter is copied into Keeper. Any error suppresses the clean-pass watchdog.,
+    # ]
     def run_pass(self, now: float | None = None) -> dict[str, Any]:
         """Run one `Mail.step` pass without `sd_notify`; returns structured report with `errors`."""
         ts = float(self.clock()) if now is None else float(now)
@@ -127,6 +133,20 @@ class Keeper:
         finally:
             self.step_now = None
         errors = list(summary.get("errors") or [])
+        self.step_now = "catch-up reconciliation"
+        try:
+            from oc_away import reconcile_catch_up
+            catch_up = reconcile_catch_up(self.store, launch_unit=self.launch_unit)
+            if not catch_up["ok"]:
+                errors.append(f"catch-up reconciliation: {catch_up}")
+        except StaleBuildError:
+            raise
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            errors.append(f"catch-up reconciliation: {type(exc).__name__}: {exc}")
+            catch_up = {"ok": False, "error": str(exc)}
+        finally:
+            self.step_now = None
         ended_at = ts + (time.monotonic() - start)
         if not errors:
             notice_ans = Room(self.store).unit_notice("system", "oc-engine.service")
@@ -164,6 +184,7 @@ class Keeper:
             "started_at": ts,
             "ended_at": ended_at,
             "mail": summary,
+            "catch_up": catch_up,
             "errors": errors,
         }
 

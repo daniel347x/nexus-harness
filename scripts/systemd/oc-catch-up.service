@@ -1,0 +1,22 @@
+[Unit]
+Description=Produce one lossless held Manager Mail catch-up
+Documentation=file:@REPO@/docs/architecture/opc-return-loop.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+ConditionPathExists=!/var/lib/oc-tripwire/halt.lock
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash @OC_SH@ away run
+ExecStopPost=/bin/bash @OC_SH@ engine stopped
+TimeoutStartSec=3600
+# Transient retries belong to systemd, never a Keeper clock or counter.
+# Exit 2 is a visible terminal PARTIAL; the attested Retry act advances its revision.
+Restart=on-failure
+RestartSec=300
+RestartPreventExitStatus=2

@@ -292,6 +292,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="explicitly wait for the current turn to end instead of using the steering delivery default",
     )
+    ap.add_argument("--emergency", action="store_true", help="explicitly bypass only the Manager away hold")
     ap.add_argument(
         "--wait",
         action="store_true",
@@ -588,7 +589,7 @@ def _resolve_target(
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,opc-addressing,opc-mail,
 #   kind=ast,
-#   comment=Send one correlated kind='ask' message through Mail.send using its steer default unless --queue is explicit, with wake=None (so F6 X14 schedules role:inbox/role:desk and core defaults other targets to 'now') after I-3 caller resolution and Room.message_by_key pre-check, emitting Room.recipient_disposition and advisory program-holder context notes on commit and keyed retry, or re-attach read-only via --wait-on using Room.message and Room.active_answer_for; a recorded ask's record is oc_common.captured_ap's detail.ap_id.,
+#   comment=Send a correlated ask with existing admission, context and recording behavior. Explicit --emergency prechecks the attested caller's canonical emergency_key before capture and sends that same caller key with wake now; ordinary asks retain scheduled wakes. Read-only wait-on preserves answer custody.,
 # ]
 def ask(
     a: argparse.Namespace,
@@ -662,11 +663,17 @@ def ask(
         except (IdentityRefused, StateRefused) as err:
             raise Refused(f"{err.code}: {err.message}") from None
 
+        from engine.state.messages import emergency_key
+        emergency = bool(getattr(a, "emergency", False))
+        try:
+            caller_key = (
+                vocab.namespace_key("ask", caller_sid, a.key)
+                if a.key is not None else f"ask:{caller_sid}:{uuid.uuid4().hex}"
+            )
+            full_key = emergency_key(caller_sid, caller_key) if emergency else caller_key
+        except vocab.InvalidEnvelope as err:
+            raise Refused(f"invalid_argument: --key: {err}") from None
         if a.key is not None:
-            try:
-                full_key = vocab.namespace_key("ask", caller_sid, a.key)
-            except vocab.InvalidEnvelope as err:
-                raise Refused(f"invalid_argument: --key: {err}") from None
             hit = room.message_by_key(full_key)
             if hit["ok"]:
                 existing = hit["data"]
@@ -679,8 +686,6 @@ def ask(
                 return rc
             if hit.get("code") != "not_found":
                 raise Refused(f"{hit.get('code')}: {hit.get('message')}")
-        else:
-            full_key = f"ask:{caller_sid}:{uuid.uuid4().hex}"
 
         question = _read_question(a.file)
         to, target_sess = _resolve_target(a, room)
@@ -723,11 +728,12 @@ def ask(
             row, _created = Mail(cur_store).send(
                 kind="ask",
                 body=question,
-                key=full_key,
+                key=caller_key,
                 to=to,
                 delivery="queue" if a.queue else None,
                 record=record_ap,
-                wake=None,
+                wake="now" if emergency else None,
+                emergency=emergency,
                 env=env,
             )
         except (StateRefused, vocab.MailError) as err:

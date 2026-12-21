@@ -38,9 +38,9 @@ def _validate_reply_segments_json(raw: Any) -> str:
 
 # @beacon[
 #   id=engine.app.fillers@x14_record_door_and_provenance,
-#   slice_labels=opc-data-map,opc-engine,opc-pane,
+#   slice_labels=opc-data-map,opc-engine,opc-pane,opc-away,
 #   kind=ast,
-#   comment=F4 X14 sole writer (phase='record' only; phase='wake' no-op): nulls all four F4 columns on kind='carry', enforces declared App door validation (invalid_door) and exclusive Dan-door provenance (dan_app, original_text, validated reply_segments_json), derives app_notice/job/agent/author_not_recorded strictly from attested (sender, kind, door), and refuses spoofed provenance with invalid_argument.,
+#   comment=F4 X14 provenance owner: away controls and notices from App doors are app_notice with no Dan text, including loopback. Carries clear provenance; ordinary Dan-door sends retain validated Dan authorship and actual doors.,
 # ]
 def x14_record_door_and_provenance(
     tx: Any,
@@ -86,9 +86,9 @@ def x14_record_door_and_provenance(
                 "invalid_argument",
                 f"invalid author_kind for app sender {sender!r}: {author_kind!r}",
             )
-        if kind == "notice" or author_kind == "app_notice":
-            if kind == "notice" and author_kind == "dan_app":
-                raise StateRefused("invalid_argument", "kind='notice' cannot carry author_kind='dan_app'")
+        if kind in ("notice", "away") or author_kind == "app_notice":
+            if kind in ("notice", "away") and author_kind == "dan_app":
+                raise StateRefused("invalid_argument", f"kind={kind!r} cannot carry author_kind='dan_app'")
             if original_text is not None or reply_segments_json is not None:
                 raise StateRefused(
                     "invalid_argument",

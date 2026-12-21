@@ -15,13 +15,16 @@ flowchart LR
     S3["--manager primary · halted/failed notice<br/>emergency stop"] -- "Mail.send: wake now" --> PR["role:primary (the Manager)"]
 
     IN -- "Desk.record_inbox_relay (desk,state; _is_ring_root)<br/>default steer delivery (X14 at:T) + desk_relays(inbox_relay, seq=1)" --> DK
-    IN -- "Desk.record_inbox_relay --to primary<br/>steer + desk_relays(inbox_relay, seq=1)" --> PR
+    IN -- "Desk.record_inbox_relay --to primary [--emergency]<br/>shared emergency_key precheck + send_message mint<br/>same desk/state transaction and every custody row" --> PR
     IN -- "settles standing permission<br/>X18 x18_answer_custodian (unrelayed ask)" --> ANS["root.sender (answer)"]
 
     PC["oc_seat.prepare_launch_inputs() + _compose_system_prompt() + dispatch_two_tx()<br/>config/prompt_slots.toml (published snapshot) -> _start_engine_session() -> _resolve_prompt_source()<br/>config/claude-headless-roles.json: desk-run, desk-explain, desk-grill<br/>(zero sidecar body files; post-Tx1 body(sid) refusal leaves Tx2 uncommitted, bounded by 1h oc-seat-cutoff)"]
 
     DK -- "oc.sh desk run --from-messages M-... -> Desk.start_run (U2-P5 Tx1 + X8 x8_start_run in (desk,state) Tx2)<br/>cmd_run reads [ap:DGIFE2] verbatim + _room_ok(Room.message) for root &amp; distinct source<br/>shared _select_desk_feed (live &amp; --dry-run) + oc_desk.first_message (DESK_M1_MAX_BYTES = 176_000 UTF-8 B)<br/>reserves complete root+source minimal frame before bodies/previews; Header -> Desk Page -> Horizon -> Items -> Feed<br/>mode='desk-run' -> agy_desk_run / claude_desk_run (agents/memory/desk.md); OpenCode: system_prompt=None" --> PC
     PC -- "role=desk-run · row=MGR_TOOL.desk · M1 &lt;= 176,000 UTF-8 B<br/>every root &amp; distinct source present; omitted bodies set body=null, body_complete=false,<br/>body_preview + retrieve_body: oc.sh room mail M-&lt;id&gt; --body<br/>Neon: cwd=None + prompt_source · Claude: cwd=REPO + worker role_policy + prompt_source" --> W["fresh Desk run session W<br/>role=desk-run · sessions.prompt_source"]
+    AWAY["Fresh Room.manager_away snapshot<br/>mode · away_since · held/post-release counts · report state"] -->|"same live and dry-run Horizon"| PC
+    W --> ATTEST["_attest_restart_caller in the operation's own write tx<br/>active non-legacy Desk run, no seat, not purged<br/>holding and now strictly greater than away_since + 3600"]
+    ATTEST --> RESTART["Existing create_opencode_restart_request<br/>and recover_opencode_restart_run only<br/>existing restart owners and OS gates unchanged"]
 
     W -- "when body_complete=false or source_body_complete=false:<br/>oc.sh room mail M-&lt;id&gt; --body (canonical Room.message read)" --> ROOM["engine.sqlite3 via Room.message<br/>(sole complete Mail body store)"]
     W -- "more Manager turns if needed:<br/>oc.sh desk conversation" --> MT["manager_turns.desk_feed<br/>(Room + live/History)"]
@@ -45,6 +48,8 @@ flowchart LR
 ```
 
 ## 2. Shared launch-composition & provenance seam (`oc_seat.prepare_launch_inputs`)
+
+Every fresh run receives the actual `Room.manager_away` envelope in Horizon. This is an explicit Mail mode, not human presence. Missing readings stay unavailable. The primary retains its existing restart admission; standing Desk, exact 3600 seconds, catching up and not holding do not receive the Desk-run exception. Unrelated program-wait, backup, delete-guard and archive acts remain primary-only.
 
 All three v4 Desk fresh-launch callers (`scripts/engine/desk/store.py::Desk.start_run`, `scripts/oc_desk.py::cmd_ask_proxy`, and `scripts/oc_desk.py::cmd_explain`) route through `oc_seat.prepare_launch_inputs()` (over `_validate_engine_launch_choice`, `agent_catalog.require_agent`, and deepened `_compose_system_prompt`), forwarding `model`, `requested_model`, `variant`, `agent`, `cwd`, and `system_prompt` into `oc_seat.dispatch_two_tx()`. Fresh native `sessions.prompt_source` attestation remains solely in `oc_seat._start_engine_session()` → `_resolve_prompt_source()`.
 

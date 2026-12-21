@@ -478,6 +478,7 @@ def _m1_prefix_lines(
     *,
     desk_page: str,
     path: Path | None = None,
+    away: Mapping[str, Any] | None = None,
 ) -> list[str]:
     page_handle = (cfg.get("workflowy") or {}).get("desk_page")
     nexus_data = cfg.get("nexus_data")
@@ -507,6 +508,8 @@ def _m1_prefix_lines(
         "## End of the Desk page",
         "",
         horizon_line,
+        "Manager Mail Horizon (Room.manager_away; not a presence reading):",
+        json.dumps(away, ensure_ascii=False, sort_keys=True) if away is not None else "Away status unavailable",
     ]
     if items:
         batch_ids = ", ".join(f"M-{item['root_message_id']}" for item in items)
@@ -536,6 +539,7 @@ def _select_desk_feed(
     path: Path | None = None,
     conversation: Callable[[Mapping[str, Any], Sequence[str]], str] | None = None,
     max_bytes: int = DESK_M1_MAX_BYTES,
+    away: Mapping[str, Any] | None = None,
 ) -> str:
     """Shared feed-sizing pass for live _compose_m1 and --dry-run (exact UTF-8 enforcement stays in first_message)."""
     if conversation is not None:
@@ -546,7 +550,9 @@ def _select_desk_feed(
         return default_feed
 
     specs = [_prepare_item_spec(item, modes) for item in items]
-    prefix_lines = _m1_prefix_lines(run_id, desk_label, desk_session, items, cfg, desk_page=desk_page, path=path)
+    prefix_lines = _m1_prefix_lines(
+        run_id, desk_label, desk_session, items, cfg, desk_page=desk_page, path=path, away=away,
+    )
     minimal_blocks = [
         _render_desk_item(
             spec,
@@ -603,7 +609,7 @@ def _select_desk_feed(
 #   id=opc-memory@desk_first_message,
 #   slice_labels=opc-memory,opc-desk-delivery,
 #   kind=ast,
-#   comment=Composes every Desk v4 run's M1 within DESK_M1_MAX_BYTES (176,000 UTF-8 B, grounded in Neon's 192,000-byte converter cap) in order Header -> verbatim Desk Page -> Horizon -> Batch Items -> Feed: reserves complete minimal serialized frame for every root AND distinct non-empty source_message (omission metadata, warnings, oc.sh room mail retrieval pointers, actual JSON escaping) before admitting feed and smallest-first exact-UTF-8-delta root/source bodies and binary-searched previews, emits explicit non-silent feed pointer fallback (separate --program command), and fails closed m1_budget_exceeded on mandatory-frame overflow.,
+#   comment=Compose bounded Desk M1 with the fresh Room.manager_away snapshot in Horizon on both dry-run and live paths. Reserve every root and source frame before fitting bodies and feed; keep missing readings explicit and canonical retrieval pointers intact.,
 # ]
 def first_message(
     run_id: str,
@@ -617,11 +623,14 @@ def first_message(
     feed: str | None = None,
     path: Path | None = None,
     max_bytes: int = DESK_M1_MAX_BYTES,
+    away: Mapping[str, Any] | None = None,
 ) -> str:
     """Compose one bounded Desk v4 M1 prompt within max_bytes actual UTF-8 bytes."""
     page_handle = (cfg.get("workflowy") or {}).get("desk_page")
     specs = [_prepare_item_spec(item, modes) for item in items]
-    prefix_lines = _m1_prefix_lines(run_id, desk_label, desk_session, items, cfg, desk_page=desk_page, path=path)
+    prefix_lines = _m1_prefix_lines(
+        run_id, desk_label, desk_session, items, cfg, desk_page=desk_page, path=path, away=away,
+    )
 
     # Step 1: render & measure the COMPLETE mandatory minimal serialized frame (root + distinct source omission skeletons).
     root_inline_state = [not spec["has_nonempty_root"] for spec in specs]
@@ -864,6 +873,7 @@ def cmd_run(
         with _open_desk(cfg, read_only=bool(getattr(args, "dry_run", False)), desk=desk, engine_store=engine_store) as d:
             room = Room.over(d.store)
             modes = d.get_modes()
+            away = room.manager_away()
 
             if getattr(args, "dry_run", False):
                 preview_items = _preview_batch_items(room, d.store, msg_ids)
@@ -878,6 +888,7 @@ def cmd_run(
                     programs,
                     desk_page=desk_page,
                     path=None,
+                    away=away,
                     conversation=conversation,
                 )
                 text = first_message(
@@ -889,6 +900,7 @@ def cmd_run(
                     modes,
                     desk_page=desk_page,
                     feed=feed,
+                    away=away,
                 )
                 if getattr(args, "json", False):
                     emit({"dry_run": True, "items": preview_items, "message": text}, args)
@@ -932,6 +944,7 @@ def cmd_run(
                     programs,
                     desk_page=desk_page,
                     path=rdir,
+                    away=away,
                     conversation=conversation,
                 )
                 return first_message(
@@ -944,6 +957,7 @@ def cmd_run(
                     desk_page=desk_page,
                     feed=feed,
                     path=rdir,
+                    away=away,
                 )
 
             result = d.start_run(
