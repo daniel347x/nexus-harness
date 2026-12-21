@@ -1,12 +1,13 @@
 """The ONE offline OS probe adapter: /proc file holders, Chromium SingletonLocks, /proc/locks and process samples.
 
 Pure stdlib apart from `engine.state.process.capture_witness` (so a zombie, a reused PID, and a cross-boot
-witness all read through that one witness). Every probe fails closed on unreadable OS state by raising
-`OsProbeUnknown` ("not known (<reason>)"), never returning empty collections or False.
+witness all read through that one witness). Unreadable OS state raises `OsProbeUnknown`
+("not known (<reason>)"), except process samples retain individually denied fields as None with their
+OS errors. No probe invents an observed value when its source cannot be read.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import socket
@@ -64,11 +65,14 @@ class SingletonLockInfo:
 
 @dataclass(frozen=True)
 class ProcessSample:
+    """One own-UID observation; None fields carry their OS errors in field_errors."""
+
     pid: int
-    exe: str
-    argv: tuple[str, ...]
-    rss: int
-    comm: str
+    exe: str | None
+    argv: tuple[str, ...] | None
+    rss: int | None
+    comm: str | None
+    field_errors: dict[str, str] = field(default_factory=dict)
 
 
 def pid_is_alive(pid: int) -> bool:
@@ -270,10 +274,14 @@ def lock_held(path: Path, *, proc_locks_path: Path | None = None) -> bool:
 #   id=os-probes@list_processes,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Samples numeric /proc entries owned by os.geteuid() via os.lstat(entry).st_uid for the daily census: skips other-UID entries before reading exe and processes that exit mid-read (FileNotFoundError/ProcessLookupError), and raises OsProbeUnknown ("not known", subclass of RuntimeError) on unreadable proc_root, unreadable lstat, unreadable own-user entries, or malformed own-user statm.,
+#   comment=Samples own-UID numeric /proc entries for the daily census with independent exe/argv/rss/comm observations: denied fields and missing comm stay None with sample-local OS errors; skips other UIDs and exited entries, while unreadable root/lstat, unexpected OS errors and malformed statm still raise OsProbeUnknown.,
 # ]
 def list_processes(*, proc_root: Path | None = None) -> list[ProcessSample]:
-    """Sample numeric `/proc/<pid>` entries owned by `os.geteuid()`; skip other-UID and exited processes, raising OsProbeUnknown on unreadable own-user or root OS state."""
+    """Sample own-UID entries, preserving denied fields and missing comm as None with OS errors.
+
+    Other UIDs and mid-read exits are skipped. Root/ownership failures, unexpected field errors and
+    malformed statm raise OsProbeUnknown; observed empty values and zero RSS remain concrete.
+    """
     page_size = os.sysconf("SC_PAGE_SIZE")
     uid = os.geteuid()
     root = Path(PROC if proc_root is None else proc_root)
@@ -288,17 +296,32 @@ def list_processes(*, proc_root: Path | None = None) -> list[ProcessSample]:
         try:
             if os.lstat(entry).st_uid != uid:
                 continue
-            exe = os.readlink(entry / "exe").removesuffix(" (deleted)")
-            argv = tuple(part.decode("utf-8", "replace") for part in (entry / "cmdline").read_bytes().split(b"\0") if part)
-            statm_parts = (entry / "statm").read_text(encoding="utf-8").split()
-            rss = int(statm_parts[1]) * page_size
+            field_errors: dict[str, str] = {}
+            try:
+                exe = os.readlink(entry / "exe").removesuffix(" (deleted)")
+            except PermissionError as err:
+                exe = None
+                field_errors["exe"] = f"{type(err).__name__}: {err}"
+            try:
+                argv = tuple(part.decode("utf-8", "replace") for part in (entry / "cmdline").read_bytes().split(b"\0") if part)
+            except PermissionError as err:
+                argv = None
+                field_errors["argv"] = f"{type(err).__name__}: {err}"
+            try:
+                statm_parts = (entry / "statm").read_text(encoding="utf-8").split()
+                rss = int(statm_parts[1]) * page_size
+            except PermissionError as err:
+                rss = None
+                field_errors["rss"] = f"{type(err).__name__}: {err}"
             try:
                 comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
-            except (FileNotFoundError, ProcessLookupError):
-                comm = Path(exe).name
+            except (PermissionError, FileNotFoundError, ProcessLookupError) as err:
+                comm = None
+                field_errors["comm"] = f"{type(err).__name__}: {err}"
         except (FileNotFoundError, ProcessLookupError):
             continue
         except (OSError, ValueError, IndexError) as err:
             raise OsProbeUnknown(f"cannot inspect {entry}: {err}") from err
-        samples.append(ProcessSample(pid=int(entry.name), exe=exe, argv=argv, rss=rss, comm=comm))
+        samples.append(ProcessSample(pid=int(entry.name), exe=exe, argv=argv, rss=rss, comm=comm,
+                                     field_errors=field_errors))
     return samples

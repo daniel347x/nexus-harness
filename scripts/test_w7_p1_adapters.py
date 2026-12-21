@@ -539,6 +539,36 @@ def test_list_processes_fails_closed_on_unreadable_proc_root(tmp_path, monkeypat
         probes.list_processes(proc_root=proc)
 
 
+@pytest.mark.parametrize("filename", ["exe", "cmdline", "statm", "comm"])
+def test_list_processes_unexpected_field_os_error_still_fails_closed(tmp_path, monkeypatch, filename):
+    probes = production("adapters.os_probes")
+    proc = tmp_path / "proc"
+    entry = _write_proc_entry(proc, 42)
+    failed = entry / filename
+    real_readlink, real_read_bytes, real_read_text = os.readlink, Path.read_bytes, Path.read_text
+
+    def readlink(path, *args, **kwargs):
+        if Path(path) == failed:
+            raise OSError(5, "fixture I/O error", str(path))
+        return real_readlink(path, *args, **kwargs)
+
+    def read_bytes(path, *args, **kwargs):
+        if path == failed:
+            raise OSError(5, "fixture I/O error", str(path))
+        return real_read_bytes(path, *args, **kwargs)
+
+    def read_text(path, *args, **kwargs):
+        if path == failed:
+            raise OSError(5, "fixture I/O error", str(path))
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", readlink)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    with pytest.raises(probes.OsProbeUnknown, match="fixture I/O error"):
+        probes.list_processes(proc_root=proc)
+
+
 def test_list_processes_fails_closed_on_malformed_own_user_statm(tmp_path, monkeypatch):
     probes = production("adapters.os_probes")
     for label, bad_statm in (("empty", ""), ("nonint", "100 nope 0 0 0 0 0\n")):

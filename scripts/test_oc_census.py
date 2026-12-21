@@ -242,6 +242,7 @@ def _stat_with_other_uid(st: os.stat_result) -> os.stat_result:
 @pytest.mark.parametrize("denied_field, extra_target, unknown_line, extra_match", [
     pytest.param("exe", None, None, None, id="unrelated-exe"),
     pytest.param("exe", "memory:host", "memory:host", None, id="unresolved-exe"),
+    pytest.param("argv", "memory:opencode", "memory:opencode", None, id="unresolved-argv"),
     pytest.param("rss", "memory:host", "memory:host", "memory:host", id="matched-rss"),
     pytest.param("comm", "memory:host", "memory:host", None, id="required-comm"),
     pytest.param("comm", "memory:app", None, "memory:app", id="unused-comm"),
@@ -289,7 +290,7 @@ def test_census_process_lines_survive_unrelated_root_permission_denied_and_measu
     (extra / "cmdline").write_bytes(b"\0".join(arg.encode("utf-8") for arg in argv) + b"\0")
     (extra / "statm").write_text("46 23 0 0 0 0 0\n", encoding="utf-8")
     (extra / "comm").write_text(f"{comm}\n", encoding="utf-8")
-    denied_path = extra / {"exe": "exe", "rss": "statm", "comm": "comm"}[denied_field]
+    denied_path = extra / {"exe": "exe", "argv": "cmdline", "rss": "statm", "comm": "comm"}[denied_field]
     denial = PermissionError(13, "fixture census field denied", str(denied_path))
     real_readlink, real_read_bytes, real_read_text = os.readlink, Path.read_bytes, Path.read_text
     field_reads = []
@@ -302,6 +303,8 @@ def test_census_process_lines_survive_unrelated_root_permission_denied_and_measu
 
     def read_bytes(path, *args, **kwargs):
         field_reads.append(path)
+        if path == denied_path:
+            raise denial
         return real_read_bytes(path, *args, **kwargs)
 
     def read_text(path, *args, **kwargs):
@@ -397,6 +400,18 @@ def test_process_reading_observed_empty_values_and_zero_are_not_unknown(census, 
     source["args"] = ["run"]
     assert census._process_reading(source, [sample], tmp_path) == {
         "value": None, "pids": [], "missing": "no process matched the executable path"}
+
+
+def test_process_reading_ignores_unrequired_unknown_fields_but_not_rss(census, tmp_path):
+    source = {"executable_paths": ["/usr/bin/python3"]}
+    sample = {"pid": 10, "exe": "/usr/bin/python3", "argv": None, "comm": None, "rss": 123,
+              "field_errors": {"argv": "PermissionError: arguments denied", "comm": "PermissionError: name denied"}}
+    assert census._process_reading(source, [sample], tmp_path) == {"value": 123, "pids": [10]}
+    sample["rss"] = None
+    sample["field_errors"]["rss"] = "PermissionError: resident pages denied"
+    reading = census._process_reading(source, [sample], tmp_path)
+    assert reading["value"] is None and reading["pids"] == [10]
+    assert reading["missing"] == "PID 10 rss: PermissionError: resident pages denied"
 
 
 def test_census_completed_own_user_scan_with_no_match_remains_unknown_not_zero(

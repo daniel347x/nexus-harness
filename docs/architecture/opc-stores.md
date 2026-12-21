@@ -61,17 +61,17 @@ flowchart LR
 
 ## 3. Daily census process-memory route
 
-Process-memory sampling for the six daily census alarm lines lives in one adapter function (`scripts/adapters/os_probes.py::list_processes`), scoped by kernel UID ownership (`os.lstat(entry).st_uid == os.geteuid()`) so unprivileged `oc-census.service` runs skip other users' `/proc/<pid>` entries before reading `exe` while keeping fail-closed `OsProbeUnknown` semantics on unreadable root/lstat, unreadable own-user entries, and malformed own-user `statm`.
+Process-memory sampling for the six daily census alarm lines lives in one adapter function (`scripts/adapters/os_probes.py::list_processes`), scoped by kernel UID ownership (`os.lstat(entry).st_uid == os.geteuid()`). Other users' entries are skipped before reading fields. Each own-user `ProcessSample` preserves a denied `exe`, `argv`, `rss` or `comm` as `None` with its OS error in `field_errors`; the census applies its existing match predicates per field, so only genuinely unresolved totals become not known. Unreadable root/lstat, unexpected OS errors and malformed `statm` remain scan-wide `OsProbeUnknown`.
 
 ```mermaid
 flowchart LR
     UNIT["oc-census.service / .timer (daily 19:30 UTC)<br/>User=@USER@ (installed: daniel347x) · Group=@USER@<br/>ExecStart: source prune -> oc.sh census<br/>(Sundays: census --tables, census --weekly)"]
     CFG["config/census.json (rev P4-2.10-w7)<br/>6 kind=process, way=alarm, judged_from=now lines:<br/>memory:host (2 GiB) · memory:opencode (2 GiB)<br/>memory:app (3 GiB) · memory:keeper (2 GiB)<br/>memory:proxy (2 GiB) · pty (4 GiB)"]
     PROC[("/proc/&lt;pid&gt; (kernel procfs)<br/>other-UID entries (e.g. /proc/1) skipped by st_uid<br/>own-UID entries (st_uid == os.geteuid()) sampled")]
-    LP["adapters.os_probes.list_processes(proc_root=proc)<br/>sole production caller: oc_census.measure<br/>uid = os.geteuid(); skips st_uid != uid and ENOENT/ESRCH<br/>fail-closed OsProbeUnknown on bad proc_root, bad lstat,<br/>unreadable own-UID entry, or malformed own-UID statm"]
-    MATCH["oc_census.measure -> _process_reading(spec, rows, home)<br/>measure caches list in cache['processes'] on success<br/>_process_reading matches exe + optional comm/script/args; sums RSS<br/>0 matches -> value=None, missing='no process matched...'"]
+    LP["adapters.os_probes.list_processes(proc_root=proc)<br/>sole production caller: oc_census.measure<br/>uid = os.geteuid(); skips other UIDs and exited entries<br/>independent exe/argv/rss/comm; denied field or missing comm<br/>stays None with its OS error in field_errors"]
+    MATCH["oc_census.measure -> _process_reading(spec, rows, home)<br/>measure caches the sample list once, including nullable fields<br/>existing exe + optional comm/script/args predicates:<br/>any known mismatch excludes; otherwise missing required field is unresolved<br/>unresolved membership or unreadable matched RSS -> value=None + PID/field/error<br/>known matching PIDs retained; no subtotal; 0 matches stays unknown"]
     CATCH["oc_census.measure per-line RuntimeError catch<br/>(only on OsProbeUnknown; bypasses source() wrapper)<br/>sets value=None, missing='OsProbeUnknown: not known (...)'<br/>does NOT add to report['source_errors']"]
-    JUDGE["oc_census.judge<br/>matched -> clear / crossed against GiB limit<br/>value is None -> unknown (retains prior open causes)"]
+    JUDGE["oc_census.judge<br/>complete total -> clear / crossed against GiB limit<br/>value is None -> unknown (retains prior open causes)"]
     MAIN["oc_census.main<br/>exits 1 ONLY on source_errors or Mail failure"]
     RPT[("~/.local/state/opencode-companion/census/<br/>YYYY-MM-DD.json (60-day retention)<br/>written atomically by save_report")]
     MAIL["publish_items -> Mail.send<br/>(kind=notice, to=role:inbox, job:oc-census;<br/>skipped under --report-only)"]
@@ -82,8 +82,8 @@ flowchart LR
     CFG --> MAIN
     MAIN --> LP
     PROC --> LP
-    LP -- "own-user ProcessSample list" --> MATCH
-    LP -- "fail-closed OsProbeUnknown<br/>(unreadable root/lstat, own-UID err, bad statm)" --> CATCH
+    LP -- "own-user ProcessSample list<br/>(observed values + field-local unknowns)" --> MATCH
+    LP -- "scan-wide OsProbeUnknown<br/>(unreadable root/lstat, unexpected OS error, bad statm)" --> CATCH
     MATCH --> JUDGE
     CATCH --> JUDGE
     JUDGE --> RPT
@@ -105,7 +105,8 @@ flowchart LR
 
 ### Failure, boundary, and tolerated semantics
 
-- **Same-user kernel scoping:** `scripts/adapters/os_probes.py::list_processes` reads `uid = os.geteuid()` once per call and checks `os.lstat(entry).st_uid != uid` inside each numeric `/proc/<pid>` entry before reading `exe`, `cmdline`, `statm`, or `comm`. Other-UID entries and mid-read exits (`FileNotFoundError`/`ProcessLookupError`) are skipped cleanly.
-- **Fail-closed own-user and root errors:** Unreadable `proc_root`, unreadable `os.lstat(entry)`, unreadable own-user `exe`/`cmdline`/`statm`/`comm`, or malformed own-user `statm` (`ValueError`/`IndexError`) raise `OsProbeUnknown` (`"not known (<reason>)"`). `oc_census.measure` caches the sample list once in `cache["processes"]` on success; on `OsProbeUnknown` it leaves `cache["processes"]` unset and records `value: None` and `missing: "OsProbeUnknown: not known (...)"` without adding to `report["source_errors"]`. A completed scan matching zero processes yields `value: None`, `pids: []`, `missing: "no process matched the executable path"`, and `judgment: "unknown"` (never `0` or `"clear"`). `judge` retains prior open causes on `unknown`.
-- **Tolerated:** If an own-user `/proc/<pid>` entry ever carries `st_uid == os.geteuid()` yet denies reading `exe`/`cmdline`/`statm`/`comm`, `list_processes` fails closed with `OsProbeUnknown` rather than silently dropping it or adding a counter; any unobserved future harness process under a different UID stays outside this same-user population rather than being covered by a second sampler, PID registry, or cgroup/unit-memory fallback.
+- **Same-user kernel scoping:** `scripts/adapters/os_probes.py::list_processes` reads `uid = os.geteuid()` once per call and checks `os.lstat(entry).st_uid != uid` inside each numeric `/proc/<pid>` entry before reading `exe`, `cmdline`, `statm`, or `comm`. Other-UID entries and mid-read exits (`FileNotFoundError`/`ProcessLookupError` on ownership, `exe`, `cmdline` or `statm`) are skipped cleanly.
+- **Field-local unknowns:** A field's `PermissionError` (EACCES or EPERM) sets only that field to `None` and records its OS error in the sample's `field_errors`; remaining fields and processes are still read. A missing `comm` likewise stays not known, never an executable basename. Observed empty arguments, empty command names and zero RSS remain concrete values. There is no executable substitution, process-name exception or guessed RSS.
+- **Line-local completeness:** `_process_reading` uses only the fields required by each line's existing predicates. A known mismatch excludes the process even when another required field is unreadable. With no mismatch, missing required fields leave membership unresolved. An unresolved candidate or a known match with missing RSS makes that line's complete `value` `None`, retains known matching `pids`, and names the unresolved PID, field and OS error in `missing`; no known subtotal is published as the total. Unused denied fields do not invalidate a line. A completed scan matching zero processes still yields `value: None`, `pids: []`, `missing: "no process matched the executable path"`, and `judgment: "unknown"` (never `0` or `"clear"`). `judge` retains prior open causes on `unknown`.
+- **Scan-wide structural errors:** Unreadable `proc_root`, unreadable `os.lstat(entry)`, unexpected field OS errors, or malformed own-user `statm` (`ValueError`/`IndexError`) still raise `OsProbeUnknown` (`"not known (<reason>)"`). `oc_census.measure` caches a successful list, including nullable fields, once in `cache["processes"]`; on a scan exception it leaves that cache unset and records `value: None` and `missing: "OsProbeUnknown: not known (...)"` without adding to `report["source_errors"]`. Processes under a different UID remain outside this population, with no second sampler, PID registry or cgroup/unit-memory fallback.
 - **Separate boundaries:** `memory:available` (`vitals_memory`), `memory:trim` (`daily_record`), `backup:{unit}` (`systemctl show` `MemoryPeak`), and Room managed session lifecycle stay separate from these six `/proc` RSS lines. Sibling probes in `scripts/adapters/os_probes.py` (`scan_proc_fds` with `hidden_count`, `parse_singleton_lock`, `find_singleton_locks`, `lock_held`) keep their all-user fail-closed backup/delete-guard semantics untouched.

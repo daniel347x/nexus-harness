@@ -389,24 +389,61 @@ def _field(row, key):
     return getattr(row, key, None)
 
 
+# @beacon[
+#   id=oc-census@_process_reading,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Applies the existing process predicates per observed field: a known mismatch excludes a row despite other missing fields; unresolved membership or unreadable matched RSS makes only this line unknown with PID/field/error evidence, retaining known matching PIDs and never publishing a subtotal.,
+# ]
 def _process_reading(source, rows, home):
-    def matches(row):
-        argv = _field(row, "argv") or ()
-        if not any(fnmatch.fnmatchcase(str(_field(row, "exe") or ""), str(_path(p, home)))
-                   for p in source.get("executable_paths", [])):
-            return False
-        if source.get("comm_patterns") and not any(fnmatch.fnmatchcase(str(_field(row, "comm") or ""), p)
-                                                   for p in source["comm_patterns"]):
-            return False
-        if source.get("script_paths") and not any(fnmatch.fnmatchcase(arg, str(_path(p, home)))
-                                                  for p in source["script_paths"] for arg in argv[1:]):
-            return False
-        return all(arg in argv[1:] for arg in source.get("args", []))
+    """Sum known matches, or report an unknown total with the unresolved PID, field and OS error.
 
-    selected = [r for r in rows if matches(r)]
-    return {"value": sum(_field(r, "rss") or 0 for r in selected) if selected else None,
-            "pids": [_field(r, "pid") for r in selected],
-            **({} if selected else {"missing": "no process matched the executable path"})}
+    Predicates are conjunctive: any known mismatch excludes a process, while only missing required
+    fields leave membership unresolved. Missing RSS on a known match is not zero.
+    """
+    executable_paths = [str(_path(p, home)) for p in source.get("executable_paths", [])]
+    script_paths = [str(_path(p, home)) for p in source.get("script_paths", [])]
+    comm_patterns, required_args = source.get("comm_patterns", []), source.get("args", [])
+    selected, missing = [], []
+    total = 0
+    for row in rows:
+        unknown_fields = []
+        exe, comm, argv = (_field(row, name) for name in ("exe", "comm", "argv"))
+        if not executable_paths:
+            continue
+        if exe is None:
+            unknown_fields.append("exe")
+        elif not any(fnmatch.fnmatchcase(str(exe), p) for p in executable_paths):
+            continue
+        if comm_patterns:
+            if comm is None:
+                unknown_fields.append("comm")
+            elif not any(fnmatch.fnmatchcase(str(comm), p) for p in comm_patterns):
+                continue
+        if script_paths or required_args:
+            if argv is None:
+                unknown_fields.append("argv")
+            else:
+                if script_paths and not any(fnmatch.fnmatchcase(arg, p) for p in script_paths for arg in argv[1:]):
+                    continue
+                if not all(arg in argv[1:] for arg in required_args):
+                    continue
+        pid = _field(row, "pid")
+        if not unknown_fields:
+            selected.append(pid)
+            rss = _field(row, "rss")
+            if rss is None:
+                unknown_fields.append("rss")
+            else:
+                total += rss
+        field_errors = _field(row, "field_errors") or {}
+        missing.extend(f"PID {pid} {name}: {field_errors.get(name, 'not known')}" for name in unknown_fields)
+    out = {"value": total if selected and not missing else None, "pids": selected}
+    if missing:
+        out["missing"] = "; ".join(missing)
+    elif not selected:
+        out["missing"] = "no process matched the executable path"
+    return out
 
 
 def _vitals():
