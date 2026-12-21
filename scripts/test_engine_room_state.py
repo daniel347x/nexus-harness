@@ -31,6 +31,7 @@ SESSIONS_47 = frozenset({
     "covered_seq", "stop_kind", "stopped_at", "stop_note",
     "context_tokens", "context_window", "context_at",
     "started_at", "started_by_job", "live_state", "last_activity_at", "stop_act_generation", "ended_by_act",
+    "explicit_closed",
     "engine_session_id", "program_kind", "transcript_path", "run_dir", "cwd", "effort", "run_scope",
     "drained_generation", "close_on_done", "label", "excluded_families", "prompt_source",
     "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read", "app_act",
