@@ -964,20 +964,15 @@ own fields (`start-up 50.3 KT · edit@57.2 KT · … · 0/0/96/14 min · ⚑2`; 
 flags and notes. Each page's collapsed **list info · key to the telemetry** block (top of the list) holds a
 plain-words key to all of this (`TELE_KEY` in `sessions.js`). Viewport rows read `GET /api/telemetry?program=CORE` (one per program with a visible row) or `?sid=…`
 (one per freestanding tree, up to 40): again when the drawn rows' own stamps move, every 15 s while something in it is
-busy or waiting, 5 s after `computing`, 30 s after a failure (the last numbers stay). The server
-(`pane_telemetry.PaneTelemetry`) answers its last memo with `computedAt` immediately, or `computing` when cold;
-the answer path opens no file or database. One niced `oc.sh telemetry --pane-batch --json` child runs at most
-once a minute for programs and session groups asked within the last 120 s. It reads one inventory, probes and
-skips unchanged signatures, computes changed answers with the CLI's own rules and streams one JSON line per key.
-A child still running at 120 s gets SIGTERM, then SIGKILL 10 s later; finished lines remain published, old memos
-for unfinished keys carry the failure, and those keys lead the next run. No in-process computation remains.
-The App and its child use the same published snapshot, loaded at the App's next restart.
-
-The regenerable disk parses in `~/.local/state/opencode-companion/telemetry/` are collected silently on CLI
-startup and by the pane's batch child after its requested keys finish, at most once every six hours across processes.
-Superseded extractor versions, archived/removed sources and entries unused for seven days go; recent
-reads/publications and in-flight cache operations are spared. A miss reparses authoritative records.
-`bash scripts/oc.sh telemetry --sweep-cache` runs the same collection once without printing a success message.
+busy or waiting, 5 s after `computing`, 30 s after a failure (the last numbers stay). The server calls
+`pane_telemetry.program` or `pane_telemetry.sessions` for that request. Each call creates and closes one
+`oc_telemetry.Inventory`, selects recorded Room sessions and reads their engine records, then computes the
+CLI's pane entries in process. Responses carry those entries and explicit `problems`; a program answer also
+carries its roll-up. `asOf` and `computedAt` are response-time stamps, not the age of a retained measurement.
+The request path keeps no cross-request memo or local parse cache and launches no telemetry child.
+Handled reader failures can answer `503 telemetry_unavailable`; per-session failures remain named in
+`problems`, with a completely failed requested session group answering unavailable. A missing session row
+can leave no entry. Read the returned entries and problems rather than treating a response as complete coverage.
 
 **History sweep.** One more background thread (`history_sweep.HistorySweep`, started by `server.main`) runs the
 archiver: it waits `sweep_start_delay_minutes` after a pane start, then every `sweep_check_minutes` runs
