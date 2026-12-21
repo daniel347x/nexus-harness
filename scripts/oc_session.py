@@ -66,8 +66,8 @@ SUB_KINDS = {
 }
 TAG_ROLES = {
     WATCH_TAG: {
-        "line": "- **Watch:** this page carries `#mgr-watch`: the watch role is tracked in Room (`role:watch`)\n",
-        "print": "watch    : #mgr-watch on the page (`role:watch` in Room tracks the watch holder)",
+        "line": "- **Watch:** this page carries the `#mgr-watch` badge; the badge does not establish a managed watch or coverage.\n",
+        "print": "watch    : #mgr-watch is the page badge, not a managed watch or coverage receipt",
         "first": "runs the watch",
         "others": "stand down at their next wake",
     },
@@ -459,7 +459,7 @@ async def watch_tenure(action: str, sid: str, page: str, *, room: Any = None, en
 #   id=oc-session@cmd_sub,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create the sub-Dock and Residue/Board page with attested-identity guidance; an attested manager_sub declares its label and socket in one state transaction. Claim recorded only when both CAS calls return True; otherwise read Room's stored values, report each outcome and exit non-zero without extra locks or Workflowy rollback. Unattested and non-manager_sub calls still leave their pages and report not recorded; generated guidance never teaches a caller-supplied session stamp.,
+#   comment=Create the sub-Dock and Residue/Board page with attested-identity guidance; an attested manager_sub declares its label and socket in one state transaction. Claim recorded only when both CAS calls return True; otherwise read Room's stored values, report each outcome and exit non-zero without extra locks or Workflowy rollback. Unattested and non-manager_sub calls still leave their pages and report not recorded; generated guidance never teaches a caller-supplied session stamp, and a watch badge does not establish managed coverage.,
 # ]
 async def cmd_sub(
     ctx: Ctx,
@@ -765,7 +765,7 @@ async def cmd_checkpoint(ctx: Ctx, a: argparse.Namespace) -> int:
 #   id=oc-session@cmd_close,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Close the curated sub-session page and remove its kind tag (#mgr-watch), reporting Room role:watch status directly.,
+#   comment=Close the curated sub-session page and attempt to remove its kind tag (#mgr-watch), reporting removal failure and Room role:watch status directly. Page closure does not stop the native session or transfer watch coverage.,
 # ]
 async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
     inbox = ""
@@ -785,11 +785,11 @@ async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
             marks = " ".join(f"#{t}" for t in carried)
             try:
                 await jcall(wf, "tag", "remove", {"node_handle": p["uuid"], "tags": carried})
-                inbox = f" {marks} removed: " + "; ".join({WATCH_TAG: "the watch no longer runs here"}[t] for t in carried) + "."
+                inbox = f" {marks} removed: " + "; ".join({WATCH_TAG: "the watch badge is cleared from this page"}[t] for t in carried) + ". This does not stop the native session or transfer watch coverage."
             except SystemExit as e:
                 inbox = (
-                    f" ⚠️ {marks} NOT removed ({str(e.code)[:200]}); a closed page is never the watch, but take "
-                    "the tag off by hand (tag.remove on the page)."
+                    f" ⚠️ {marks} NOT removed ({str(e.code)[:200]}); the page is closed but its watch badge remains. Take "
+                    "the tag off by hand (tag.remove on the page). This does not stop the native session or transfer watch coverage."
                 )
     print(
         f"✅ {p['id']} closed (🟢 → 🔚).{inbox} The primary folds it at its next curation: merge the page's Residue "

@@ -83,3 +83,58 @@ def test_kind_topic_and_primary_stamp():
     assert sess.kind_topic(sess.SUB_KINDS["watch"], "the watch") == "the watch"
     assert sess._primary_manager_stamp(room=FakeRoom(primary_num=408)) == "408"
     assert sess._primary_manager_stamp(room=FakeRoom(primary_num=None)) is None
+
+
+@pytest.mark.parametrize("field", ["line", "print"])
+def test_watch_badge_guidance_does_not_claim_managed_coverage(field):
+    text = sess.TAG_ROLES[sess.WATCH_TAG][field]
+    assert "badge" in text
+    assert "not" in text and "coverage" in text
+    assert "Room tracks the watch holder" not in text
+    assert "watch role is tracked in Room" not in text
+
+
+@pytest.mark.parametrize("remove_succeeds", [True, False])
+def test_close_watch_page_reports_badge_not_engine_or_coverage_stop(monkeypatch, capsys, remove_succeeds):
+    from types import SimpleNamespace
+
+    calls = []
+
+    class Workflowy:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def call(self, family, verb, params):
+            calls.append((family, verb, params))
+            if family == "tag" and not remove_succeeds:
+                return '{"success": false, "error": "test removal failure"}'
+            return '{"success": true}'
+
+    async def page(wf, sid):
+        return {
+            "id": sid, "state": sess.LIVE, "uuid": "page-id", "sub_dock": "sub-dock",
+            "name": "🟢 Sub-session 408-a #mgr-watch",
+        }
+
+    async def tail(*args):
+        return "(empty)"
+
+    async def watch(*args):
+        return "Room watch status unchanged"
+
+    monkeypatch.setattr(sess, "_open_wf", Workflowy)
+    monkeypatch.setattr(sess, "_tail_text", tail)
+    monkeypatch.setattr(sess, "watch_tenure", watch)
+    assert asyncio.run(sess.cmd_close(SimpleNamespace(page=page), SimpleNamespace(id="408-a", force=False))) == 0
+    text = capsys.readouterr().out
+    assert "badge" in text
+    assert "does not stop the native session or transfer watch coverage" in text
+    assert "the watch no longer runs here" not in text
+    assert "a closed page is never the watch" not in text
+    assert ("NOT removed" in text) is not remove_succeeds
+    assert [(family, verb) for family, verb, _ in calls] == [
+        ("node", "update_emoji"), ("tag", "remove"),
+    ]
