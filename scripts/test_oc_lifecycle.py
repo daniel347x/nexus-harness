@@ -16,6 +16,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 from types import SimpleNamespace
 from typing import Any
@@ -29,12 +30,13 @@ from engine.login import schema as login_schema
 from engine.operations import schema as operations_schema
 from engine.purge import schema as purge_schema
 from engine.room import Room
-from engine.state import messages, park_write_modules, sessions
+from engine.state import StateRefused, messages, park_write_modules, sessions
 from engine.state import process as process_state
 from engine.state import schema as state_schema
-from engine.store import Store
+from engine.store import Store, StoreError
 from engine.supervision import schema as supervision_schema
 from engine.warm import schema as warm_schema
+import oc_backend
 import oc_client
 import oc_engine
 import oc_optimizer
@@ -215,6 +217,7 @@ def external(store, monkeypatch):
     state = SimpleNamespace(
         active={}, recent={}, active_calls=[], recent_calls=[], stops=[],
         before_stop=[], replacements=[], unreachable=False, stop_status="already_absent",
+        stop_raises={},
     )
 
     def get(path: str, *args, **kwargs):
@@ -237,6 +240,8 @@ def external(store, monkeypatch):
     def stop(sid: str, *, store=None, room=None, host=None, env=None, attested_actor=False):
         assert store is not None and store._tx is None
         assert attested_actor is True
+        if sid in state.stop_raises:
+            raise state.stop_raises[sid]
         state.before_stop.append(_row(store, sid))
         kind, name = identity.attested_unit(environ=env)
         assert kind == "job"
@@ -252,14 +257,15 @@ def external(store, monkeypatch):
             "stop_result": {"status": state.stop_status, "detail": "Private stop-door receipt."},
         }
         if state.stop_status in ("close_stuck", "scope_stop_failed", "not_known"):
-            from oc_lifecycle import escalate_unsettled
-
-            key = f"lifecycle-unsettled:{sid}:{state.before_stop[-1]['generation']}:stop_{state.stop_status}"
-            escalate_unsettled(
-                store, state.before_stop[-1], f"stop_{state.stop_status}",
-                detail=answer["stop_result"], env=env, now=NOW,
+            answer["desk_item"] = oc_seat.escalate_unsettled(
+                sid,
+                f"stop_{state.stop_status}",
+                store=store,
+                row=state.before_stop[-1],
+                detail=answer["stop_result"],
+                env=env,
+                attested_actor=True,
             )
-            answer["desk_item"] = key
         return answer
 
     def replace(role, *, replace_holder=None, actor=None, **kwargs):
@@ -798,3 +804,251 @@ def test_p10b_claims_timeout_keeps_domain_state_and_releases_only_when_gone(
             assert row["finished_at_ms"] == int(now.timestamp() * 1000)
     finally:
         db.close()
+
+
+def _assert_oc_seat_body_shape(
+    body: str, *, sid: str, generation: Any, reason: str, expected_facts: dict[str, Any],
+) -> None:
+    lines = body.splitlines()
+    assert len(lines) == 4, body
+    assert lines[0] == f"Session {sid}, generation {generation}: {reason}."
+    assert lines[1].startswith("Recorded facts: ")
+    facts = json.loads(lines[1][len("Recorded facts: "):])
+    assert set(facts) == {
+        "engine", "role", "program", "seat", "pid", "pid_start", "boot_id", "run_scope",
+    }
+    for key, value in expected_facts.items():
+        assert facts[key] == value
+    assert lines[2].startswith("Exact failure: ")
+    assert lines[3] == "Available actions: retry the stop, resume by hand, purge, or replace the holder."
+
+
+def test_j4_01_loop_uses_oc_seat_escalate_unsettled_with_no_second_helper(
+    lifecycle, store, external, child, monkeypatch,
+):
+    """J4-01 (§5.6): oc_lifecycle has no second escalate_unsettled helper and emits oc_seat's body shape."""
+    assert not hasattr(lifecycle, "escalate_unsettled")
+
+    calls: list[dict[str, Any]] = []
+    real_escalate = oc_seat.escalate_unsettled
+
+    def spy_escalate(sid, reason, **kwargs):
+        calls.append({"sid": sid, "reason": reason, "attested_actor": kwargs.get("attested_actor")})
+        return real_escalate(sid, reason, **kwargs)
+
+    monkeypatch.setattr(oc_seat, "escalate_unsettled", spy_escalate)
+
+    _seed(store, "cc-j4-turn", child=child, activity=NOW - 10_800)
+    _claude_status(child, "unrecognized")
+    _seed(store, "cc-j4-proc")
+    external.unreachable = True
+
+    ledger = _pass(lifecycle, store)
+    utc_date = datetime.fromtimestamp(NOW, timezone.utc).date().isoformat()
+    expected_keys = {
+        "lifecycle-unsettled:cc-j4-turn:3:turn_not_known",
+        "lifecycle-unsettled:cc-j4-proc:3:process_not_known",
+        f"lifecycle-unsettled:opencode-server:{utc_date}:unreachable",
+    }
+    assert set(ledger["desk"]) == expected_keys
+    assert {(c["sid"], c["reason"], c["attested_actor"]) for c in calls} == {
+        ("cc-j4-turn", "turn_not_known", True),
+        ("cc-j4-proc", "process_not_known", True),
+        ("opencode-server", "unreachable", True),
+    }
+
+    turn_rows = _desk_items(store, "lifecycle-unsettled:cc-j4-turn:3:turn_not_known")
+    assert len(turn_rows) == 1
+    assert (turn_rows[0]["sender"], turn_rows[0]["to"], turn_rows[0]["kind"]) == (
+        "job:oc-lifecycle", "role:desk", "ask",
+    )
+    _assert_oc_seat_body_shape(
+        turn_rows[0]["body"],
+        sid="cc-j4-turn",
+        generation=3,
+        reason="turn_not_known",
+        expected_facts={
+            "engine": "claude",
+            "role": "worker",
+            "pid": child.pid,
+            "pid_start": child.pid_start,
+            "boot_id": child.boot_id,
+        },
+    )
+
+    proc_rows = _desk_items(store, "lifecycle-unsettled:cc-j4-proc:3:process_not_known")
+    assert len(proc_rows) == 1
+    assert (proc_rows[0]["sender"], proc_rows[0]["to"], proc_rows[0]["kind"]) == (
+        "job:oc-lifecycle", "role:desk", "ask",
+    )
+    _assert_oc_seat_body_shape(
+        proc_rows[0]["body"],
+        sid="cc-j4-proc",
+        generation=3,
+        reason="process_not_known",
+        expected_facts={"engine": "claude", "role": "worker", "pid": None},
+    )
+
+    server_rows = _desk_items(store, f"lifecycle-unsettled:opencode-server:{utc_date}:unreachable")
+    assert len(server_rows) == 1
+    assert (server_rows[0]["sender"], server_rows[0]["to"], server_rows[0]["kind"]) == (
+        "job:oc-lifecycle", "role:desk", "ask",
+    )
+    _assert_oc_seat_body_shape(
+        server_rows[0]["body"],
+        sid="opencode-server",
+        generation=utc_date,
+        reason="unreachable",
+        expected_facts={"engine": "opencode", "pid": None},
+    )
+
+
+@pytest.mark.parametrize(
+    ("failing_sid", "engine", "expected_gen", "exc_factory", "expected_type", "expected_msg"),
+    [
+        (
+            "cc-host-down",
+            "claude",
+            3,
+            lambda: oc_backend.SeatError(
+                "❌ no Claude host at /tmp/host.sock (ConnectionRefusedError).",
+                oc_backend.EXIT_NO_HOST,
+            ),
+            "SeatError",
+            "no Claude host at /tmp/host.sock (ConnectionRefusedError)",
+        ),
+        (
+            "ses_abort_502",
+            "opencode",
+            None,
+            lambda: RuntimeError("OpenCode engine stop failed for ses_abort_502 (HTTP 502): bad gateway"),
+            "RuntimeError",
+            "HTTP 502): bad gateway",
+        ),
+        (
+            "cc-bad-reply",
+            "claude",
+            3,
+            lambda: oc_seat.EngineStopFailed(
+                "claude engine stop failed for cc-bad-reply (status='unexpected')",
+                status="unexpected",
+                code="malformed_close_reply",
+            ),
+            "EngineStopFailed",
+            "status='unexpected'",
+        ),
+    ],
+)
+def test_j4_02_stop_door_raise_files_stop_not_known_and_continues_to_next_row(
+    lifecycle, store, external, child, failing_sid, engine, expected_gen, exc_factory, expected_type, expected_msg,
+):
+    """J4-02 (§3.3): a stop-door raise is isolated per row, files one stop_not_known item, and continues."""
+    _seed(
+        store,
+        failing_sid,
+        engine=engine,
+        child=child if engine != "opencode" else None,
+        activity=NOW - 10_801,
+    )
+    _seed(store, "ses_next_after_raise", engine="opencode", activity=NOW - 901)
+    external.stop_raises[failing_sid] = exc_factory()
+
+    key = f"lifecycle-unsettled:{failing_sid}:{expected_gen}:stop_not_known"
+    for _ in range(2):
+        ledger = _pass(lifecycle, store)
+        assert key in ledger["desk"]
+
+    assert external.stops == ["ses_next_after_raise"]
+    assert _row(store, "ses_next_after_raise")["live_state"] == "stopped"
+
+    rows = _desk_items(store, key)
+    assert len(rows) == 1
+    assert (rows[0]["sender"], rows[0]["to"], rows[0]["kind"]) == (
+        "job:oc-lifecycle", "role:desk", "ask",
+    )
+    _assert_oc_seat_body_shape(
+        rows[0]["body"],
+        sid=failing_sid,
+        generation=expected_gen,
+        reason="stop_not_known",
+        expected_facts={
+            "engine": engine,
+            "role": "worker",
+            **({"pid": child.pid, "pid_start": child.pid_start, "boot_id": child.boot_id} if engine != "opencode" else {}),
+        },
+    )
+    assert expected_type in rows[0]["body"]
+    assert expected_msg in rows[0]["body"]
+
+
+def test_j4_02_real_stop_session_opencode_non_2xx_isolates_row_and_stops_next(
+    lifecycle, store, monkeypatch,
+):
+    """J4-02 end-to-end through the real oc_seat.stop_session and oc_seat.escalate_unsettled."""
+    _seed(store, "ses_oc_fail", engine="opencode", activity=NOW - 901)
+    _seed(store, "ses_oc_ok", engine="opencode", activity=NOW - 901)
+    interrupted: list[str] = []
+
+    monkeypatch.setattr(oc_client, "oc_get", lambda path, *a, **kw: {})
+    monkeypatch.setattr(oc_client, "oc_recent_messages", lambda sid, n=1, **kw: [])
+
+    def fake_interrupt(sid: str):
+        interrupted.append(sid)
+        if sid == "ses_oc_fail":
+            return (502, "bad gateway")
+        return (200, {"interrupted": False})
+
+    monkeypatch.setattr(oc_client, "oc_interrupt", fake_interrupt)
+
+    ledger = _pass(lifecycle, store)
+    assert interrupted == ["ses_oc_fail", "ses_oc_ok"]
+    assert [item["session"] for item in ledger["stopped"]] == ["ses_oc_ok"]
+    assert _row(store, "ses_oc_ok")["live_state"] == "stopped"
+
+    key = "lifecycle-unsettled:ses_oc_fail:None:stop_not_known"
+    assert key in ledger["desk"]
+    rows = _desk_items(store, key)
+    assert len(rows) == 1
+    assert (rows[0]["sender"], rows[0]["to"], rows[0]["kind"]) == (
+        "job:oc-lifecycle", "role:desk", "ask",
+    )
+    _assert_oc_seat_body_shape(
+        rows[0]["body"],
+        sid="ses_oc_fail",
+        generation=None,
+        reason="stop_not_known",
+        expected_facts={"engine": "opencode", "role": "worker"},
+    )
+    assert "RuntimeError" in rows[0]["body"]
+    assert "HTTP 502" in rows[0]["body"]
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_exc"),
+    [
+        (lambda: StoreError("database is locked"), StoreError),
+        (lambda: sqlite3.OperationalError("database is locked"), sqlite3.OperationalError),
+        (lambda: StateRefused("store_read_error", "Room read failed"), StateRefused),
+        (lambda: seat_roles.InvalidSeatRolesConfig("bad config"), seat_roles.InvalidSeatRolesConfig),
+        (
+            lambda: oc_backend.SeatError(
+                "❌ unknown_coverage: Room read failed", oc_backend.EXIT_ERROR, code="unknown_coverage",
+            ),
+            StoreError,
+        ),
+    ],
+)
+def test_j4_02_store_and_config_failures_from_stop_door_stay_fatal(
+    lifecycle, store, external, child, exc_factory, expected_exc,
+):
+    """J4-02 (§3.5): store and configuration failures during stop_session abort the pass fatally."""
+    _seed(store, "cc-fatal-stop", child=child, activity=NOW - 10_801)
+    _seed(store, "ses_never_reached", engine="opencode", activity=NOW - 901)
+    external.stop_raises["cc-fatal-stop"] = exc_factory()
+
+    with pytest.raises(expected_exc):
+        lifecycle.run_pass(store, env={}, now=NOW)
+
+    assert external.stops == []
+    assert _row(store, "ses_never_reached")["live_state"] == "running"
+    assert _desk_items(store, "lifecycle-unsettled:cc-fatal-stop:3:stop_not_known") == []
