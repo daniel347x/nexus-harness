@@ -1,12 +1,12 @@
-# Program Core: managed vs. unmanaged plane, `state` v10, `prog.*`, `Room` (130 methods), and `C0`/`C1`/`K1`/`K2`
+# Program Core: managed vs. unmanaged plane, `state` v16, `prog.*`, `Room`, and `C0`/`C1`/`K1`/`K2`
 
 **Beacon tags:** `opc-program-core`, `opc-room-api`.
 **Related diagrams:** [data map](opc-data-map.md) (`opc-data-map`), [program cards and reports](opc-cards-reports.md) (`opc-cards-reports`), [return loop](opc-return-loop.md) (`opc-mail`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Workflowy archiving](opc-archive.md) (`opc-archive`).
 **Status:** Updated in place for Authority Track 2 (`[ap:5PS34L]` rev 6, Pieces 2 & 5) over `state` v10 (`c6e0b45c9` `sessions.app_act`, 51 cols; `Room.session` 50 non-secret cols): adds indexed `Room.desk_open_run_for_session` (`UNIQUE desk_runs_open_session`), ONE core Desk-run/program authority owner (`sessions.{active_desk_run, holds_program_authority, check_program_authority_snapshot, caller_can_seat_program_case2}`) across `sessions.seat` program Case 2 + `handoff_close_outgoing` (Option 3A; standing `role:*` seats unchanged), `oc_launch.resume_program` pre-effect check, optimizer (`_require_holder`, `record_pass_event`, `resume_seat`), `CardsStore._authorize_write`, and `Allocator.commit_directive_and_notify`, plus ONE core wake-destination owner `sessions.waiter_address_for` shared by `oc_ring`, `oc_seat` (`dispatch_two_tx`, `_run_opencode_self_fork`, `_start_self_fork`), and `oc_optimizer.resume_seat`.
 
-By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (briefs, specs, working notes, results) remain **unmanaged** so programs run on their own; everything needed to **manage** programs externally has **one** ground truth in `engine.sqlite3` (`state` v10 + `prog` + feature modules) opened under U8-P9's shared `<store>.maintenance.lock` flock (`C0`) and read strictly through `Room` (`I-4`, `130` public methods). Per Dan `[ap:ERM79I]`, there is **zero** `records` table and **zero** record-type metadata parameter on Workflowy calls.
+By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (briefs, specs, working notes, results) remain **unmanaged** so programs run on their own; everything needed to **manage** programs externally has **one** ground truth in `engine.sqlite3` (`state` v16 + `prog` + feature modules) opened under U8-P9's shared `<store>.maintenance.lock` flock (`C0`) and read strictly through `Room` (`I-4`). Per Dan `[ap:ERM79I]`, there is **zero** `records` table and **zero** record-type metadata parameter on Workflowy calls.
 
-## 1. Core `state` v10 writers, `C0`/`C1`/`K1`/`K2` callers, `prog.*` stores, `G1` archiving, and `Room` (`I-4`)
+## 1. Core `state` v16 writers, `C0`/`C1`/`K1`/`K2` callers, `prog.*` stores, `G1` archiving, and `Room` (`I-4`)
 
 ```mermaid
 flowchart TB
@@ -17,11 +17,11 @@ flowchart TB
         CUT["One-Time C7 Cutover · scripts/engine/state/cutover.py<br/>apply_7a · apply_7b · apply_7c (count_remaining_baton_rows)"]
     end
 
-    subgraph CORE["Core state Module (v10 · C0 opener flock) · scripts/engine/state/{programs,sessions,messages}.py"]
+    subgraph CORE["Core state Module (v16 · C0 opener flock) · scripts/engine/state/{programs,sessions,messages}.py"]
         W_PROG["programs.py (I-11)<br/>birth · declare_kind · declare_title · promote · set_exclusions · set_pause ·<br/>declare_notes_ap · set_pointers · set_stance · seal · reopen · set_export_opt_out"]
-        W_SESS["sessions.py (I-3 / I-7 / I-8 / X11)<br/>check_caller · holds · active_desk_run · holds_program_authority · check_program_authority_snapshot ·<br/>caller_can_seat_program_case2 · waiter_address_for · owes_work · pre_effect_start · start ·<br/>seat (program:P case 2 & handoff_close_outgoing: role:primary | role:desk Option 3A | active open desk-run | allocator on gone/closing; role:* standing unchanged)<br/>declare_socket · declare_program_kind · declare_transcript_path (-> record_transcript_path) · declare_label · stop · request_close · recovery_work · next_generation · clear_run_scope_after_drain"]
+        W_SESS["sessions.py (I-3 / I-7 / I-8 / X11)<br/>check_caller · holds · active_desk_run · holds_program_authority · check_program_authority_snapshot ·<br/>caller_can_seat_program_case2 · waiter_address_for · owes_work · pre_effect_start · start ·<br/>seat (program:P case 2 & handoff_close_outgoing: role:primary | role:desk Option 3A | active open desk-run | allocator on gone/closing; role:* standing unchanged)<br/>declare_socket · declare_program_kind · declare_transcript_path (-> record_transcript_path) · declare_label · stop · mark_stopped · ended_by_act · recovery_work · next_generation · clear_run_scope_after_drain"]
         W_MSG["messages.py (I-5)<br/>insert_message · send_message · root_of · carry · notice ·<br/>mark_restored · drop_body · withdraw_waiting · resolve_not_known"]
-        T_CORE[("engine.sqlite3 · state tables (schema v10)<br/>programs (22 cols) · sessions (51 cols incl. pool, pool_read, app_act) · messages (36 cols incl. ref) · cutover (3 cols)<br/>additive indexes incl. idx_messages_to_wake_id, idx_messages_ref, idx_messages_sender_id,<br/>idx_sessions_parent_id & idx_sessions_daily_counted (ZERO records table [ap:ERM79I])")]
+        T_CORE[("engine.sqlite3 · state tables (schema v16)<br/>programs · sessions · messages · cutover<br/>session identity and attribution plus live_state, last_activity_at and stop_act_generation<br/>indexes include idx_messages_to_wake_id, idx_messages_ref, idx_messages_sender_id,<br/>idx_sessions_parent_id, idx_sessions_daily_counted and stopped-activity indexes (ZERO records table [ap:ERM79I])")]
     end
 
     subgraph PROG["Kept prog & operations Archive Modules"]
@@ -30,7 +30,7 @@ flowchart TB
     end
 
     subgraph READ["One Read Path & Unmanaged Workflowy Boundary"]
-        ROOM["Room (I-4 · scripts/engine/room.py · K1)<br/>Room.program · Room.program_kind · Room.programs · Room.seat_latest_number · Room.desk_open_run_for_session<br/>Room.session (50 non-secret cols incl. app_act) · Room.open_sessions · Room.seat · Room.seat_holders<br/>Room.prog_records · Room.card · Room.cards · Room.owed · Room.reports · Room.program_archive"]
+        ROOM["Room (I-4 · scripts/engine/room.py · K1)<br/>Room.program · Room.program_kind · Room.programs · Room.seat_latest_number · Room.desk_open_run_for_session<br/>Room.session (non-secret current facts) · Room.running_sessions · Room.stopped_sessions · Room.seat · Room.seat_holders<br/>Room.prog_records · Room.card · Room.cards · Room.owed · Room.reports · Room.program_archive"]
         WF["Workflowy (unmanaged program records · one-way card/report display)<br/>StageConfiguration · specs · briefs · results stay program-internal;<br/>managed state is NEVER scraped from Workflowy titles or tags"]
     end
 
@@ -85,7 +85,7 @@ flowchart TB
     end
 
     subgraph CONS["Single Read API (Room) & Consumers (After)"]
-        ROOM["Room._project_session_core -> Room.session / open_sessions / sessions + Room.messages<br/>projects all 50 non-secret cols INCLUDING row & app_act"]
+        ROOM["room._project_session_core -> Room._project_session_view<br/>Room.session / running_sessions / stopped_sessions / sessions + Room.messages<br/>non-secret current facts include row, app_act, live_state, last_activity_at and the cause helper"]
         OPT["oc_optimizer (cmd_start / cmd_resume / program_status) & optimizer/store.py<br/>enforce sessions.row == ANALYST.{wallclock,tower,veto}<br/>-> new Claude/OpenCode/Neon seats persist row; pre-fix NULL rows stay honestly refused"]
         CLI_INFO["oc_seat.cmd_info (projects row beside role)<br/>oc_room / oc_telemetry / background_seat_policy / F1 X1/X3/X4/X15 (all via Room)"]
     end
