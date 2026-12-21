@@ -83,3 +83,15 @@ def test_boom_summary_display_names_readiness_hints_not_socket_waits():
     assert "socket wait" not in teaching
     assert "readiness hints" in teaching
     assert "Rerun the same view to check readiness (or use --wait)" in source
+
+
+def test_relay_prescreen_distinguishes_retained_process_rows_from_fresh_scans():
+    guide = _text("docs/relay.md")
+    prescreen = guide.split("- **Pre-screen:**", 1)[1].split(
+        "```yaml", 1
+    )[0]
+    assert "Process and effort rows project retained evaluation evidence" in prescreen
+    assert "not a fresh process scan" in prescreen
+    assert "Complete timing, attribution and observation coverage remains required" in prescreen
+    source = _text("scripts/oc_relay.py")
+    assert 'context.ledger = Evidence("n/a", detail="Legacy session telemetry is retired")' in source

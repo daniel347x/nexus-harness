@@ -353,8 +353,12 @@ The full authoring forms are on the operating pages above.
   small stable entry points.
 - **Pre-screen:** its note opens with the fixed block below, then the done-when
   trace, base tests, test integrity and acceptance baseline recordings, what
-  ran after edits, departures, and process and effort evidence. The cap's held
-  causes go to the audit in the pre-screen. Review items are left to the
+  ran after edits, departures, and process and effort evidence.
+  Process and effort rows project retained evaluation evidence, not a fresh process scan.
+  New evaluations mark the retired session-telemetry input `n/a`; missing retained
+  rows and failed reads keep their explicit unavailable status.
+  Complete timing, attribution and observation coverage remains required.
+  The cap's held causes go to the audit in the pre-screen. Review items are left to the
   auditor. Commands have no relay-added timeout. In stored format 2 the
   pre-screen is two sibling notes. The blind summary (where the
   `‹relay:prescreen›` token lands) opens with the `paths:` block, then the
