@@ -481,12 +481,12 @@ def _native_parent_chain(sid: str, by_id: Mapping[str, Mapping[str, Any]]) -> li
 
 
 def _paginate_room_programs(room: Any, *, live: bool = True) -> dict[str, dict[str, Any]]:
-    """Read every program row via paginated Room.programs(include_sealed=True); fail closed on error."""
+    """Page open program rows via Room.programs(lifecycle="open"); fail closed on error."""
     out: dict[str, dict[str, Any]] = {}
     cursor: str | None = None
     seen_cursors: set[str] = set()
     while True:
-        kwargs: dict[str, Any] = {"include_sealed": True, "limit": 100, "live": live}
+        kwargs: dict[str, Any] = {"lifecycle": "open", "limit": 100, "live": live}
         if cursor is not None:
             kwargs["cursor"] = cursor
         ans = room.programs(**kwargs)
@@ -545,7 +545,8 @@ def load_programs_from_room(
     live: bool = True,
 ) -> tuple[list[Program], list[dict[str, Any]], dict[str, str], dict[str, dict[str, Any]]]:
     """Group OpenCode sessions and open Room sessions strictly via PK Room.session, Room.session_chain,
-    Room.running_sessions(program=handle), Room.program, Room.seat, and Room.reports."""
+    Room.running_sessions(program=handle), Room.program, Room.seat, Room.programs(lifecycle="open"), and
+    Room.reports. Explicit only_programs define the population without reading the general program inventory."""
     wants = list(dict.fromkeys(canonical_program(x) for x in (only_programs or ())))
     by_id: dict[str, dict[str, Any]] = {str(s["id"]): dict(s) for s in sessions if isinstance(s, Mapping) and s.get("id")}
 
@@ -582,11 +583,12 @@ def load_programs_from_room(
         else:
             raise SessionsReadError(f"Room.session({sid!r}) failed ({ans.get('code')}): {ans.get('error')}")
 
-    # 2. Read Room's program inventory and choose the handles to project.
-    prog_index = _paginate_room_programs(room, live=live)
+    # 2. Select program handles: explicit handles define the population; otherwise use the open inventory
+    #    and union already known native-group handles.
     if wants:
         handles = wants
     else:
+        prog_index = _paginate_room_programs(room, live=live)
         open_handles = [pid for pid, row in prog_index.items() if row.get("lifecycle") == "open"]
         handles = list(dict.fromkeys([*open_handles, *grouped.keys()]))
 

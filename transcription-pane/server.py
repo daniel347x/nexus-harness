@@ -3238,7 +3238,7 @@ class Handler(BaseHTTPRequestHandler):
                                            "status": error.status, "error": str(error)})
 
     def _source(self, session):
-        """Choose this request's conversation copy once from Room and verified History facts."""
+        """Choose this request's conversation copy once from Room and verified History facts; Claude sender lookup selects native_id IS NOT NULL rows at Room."""
         from history_archive import select_copy
         if not isinstance(session, str) or not session:
             raise ReaderError(400, "schema", "exact session required")
@@ -3280,7 +3280,8 @@ class Handler(BaseHTTPRequestHandler):
                 # Room.messages(passed_to=) reads one state at a time; delivered messages carry their native_id
                 # in "passed" and "not known" (an unconfirmed delivery), returned ones in "returned".
                 sender_rows = [message for state in SENDER_MESSAGE_STATES
-                               for message in room_items(room, "messages", passed_to=sid, state=state, limit=200)
+                               for message in room_items(room, "messages", passed_to=sid, state=state,
+                                                         native_id_required="not_null", limit=200)
                                ] if engine == "claude" else []
                 by_native = {message["native_id"]: message["sender"] for message in sender_rows
                              if message.get("native_id") is not None}

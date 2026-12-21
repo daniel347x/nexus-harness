@@ -1395,32 +1395,54 @@ def _named_row(handle: str, *, room=None) -> Row:
             opened.store.close()
 
 
-def history_sources(*, room=None) -> tuple[dict, dict, str | None]:
-    """History's archived program units (labelled historical) and Room.programs() titles."""
+def _exact_program_roots(cores, *, room=None) -> dict[str, dict[str, Any]]:
+    """Resolve exact Room.program metadata only for requested program cores; preserve missing rows."""
     from engine.room import Room
-    from oc_view_find import read_history
-    history, problem = read_history()
+
+    wanted: list[str] = []
+    for core in cores:
+        key = _core_of(core)
+        if re.fullmatch(r"[A-Z0-9]{6}", key) and key not in wanted:
+            wanted.append(key)
+    if not wanted:
+        return {}
     owned = room is None
     opened = Room.open() if owned else room
     try:
-        prog_rows = _room_pages(
-            lambda cursor: opened.programs(include_sealed=True, limit=ROOM_PAGE, cursor=cursor),
-            "Room.programs",
-        )
-        roots = {
-            _core_of(r.get("program") or r.get("handle") or r.get("id")): {
-                "title": r.get("title") or r.get("name") or "",
-                "kind": r.get("kind"),
-                "lifecycle": r.get("lifecycle"),
-                "shows": r.get("shows"),
-                "paused_until": r.get("paused_until"),
-                "pause_why": r.get("pause_why"),
-            }
-            for r in prog_rows if (r.get("program") or r.get("handle") or r.get("id"))
-        }
+        roots: dict[str, dict[str, Any]] = {}
+        for core in wanted:
+            handle = f"[ap:{core}]"
+            ans = opened.program(handle, live=True)
+            if (
+                isinstance(ans, dict)
+                and ans.get("ok") is True
+                and ans.get("error") is None
+                and isinstance(ans.get("data"), dict)
+            ):
+                row = ans["data"]
+                roots[core] = {
+                    "title": row.get("title") or row.get("name") or "",
+                    "kind": row.get("kind"),
+                    "lifecycle": row.get("lifecycle"),
+                    "shows": row.get("shows"),
+                    "paused_until": row.get("paused_until"),
+                    "pause_why": row.get("pause_why"),
+                }
+            elif isinstance(ans, dict) and ans.get("ok") is False and _room_error_code(ans) == "not_found":
+                continue
+            else:
+                raise RuntimeError(f"Room.program({handle}): {_room_error(ans)}")
+        return roots
     finally:
         if owned:
             opened.store.close()
+
+
+def history_sources(*, room=None, cores=None) -> tuple[dict, dict, str | None]:
+    """History's archived program units (labelled historical) and Room metadata only for requested cores."""
+    from oc_view_find import read_history
+    history, problem = read_history()
+    roots = _exact_program_roots(cores, room=room) if cores else {}
     return history, roots, problem
 
 
@@ -1428,12 +1450,12 @@ def history_sources(*, room=None) -> tuple[dict, dict, str | None]:
 #   id=oc-view-now@history_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Apply History's archived program titles and trimmed rows using Room.programs() and ProgramCards.load() (open Owed only).,
+#   comment=Apply History's archived program titles and trimmed rows using exact Room.program metadata for listed and actually added programs plus ProgramCards.load() (open Owed only).,
 # ]
 def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, room=None) -> list[Row]:
-    """Apply History's names and trimmed programs in NOW order using Room facts only."""
+    """Apply History's names and trimmed programs in NOW order using exact selected Room program metadata."""
     from engine.room import Room
-    history, roots, problem = history_sources(room=room)
+    history, _, problem = history_sources()
     window.history = history or {}
     if problem:
         window.notes.append(problem)
@@ -1442,21 +1464,23 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, room=
         return rows
     added = [core for core, h in history.items() if cut_ms is not None and core not in listed
              and (h.get("last") or 0) >= cut_ms and h.get("conversations") and h.get("trimmed", 0) >= h["conversations"]]
-    for core, row in listed.items():
-        h = history.get(core) or {}
-        last = h.get("last") or 0
-        title = (roots.get(core) or {}).get("title") or h.get("title")
-        if row.title == "name unavailable" and title and title != "(untitled)":
-            row.title = title
-        started = [(s.get("time") or {}).get("created") or 0 for s in getattr(row.entry, "members", None) or []]
-        trimmed_all = bool(h.get("conversations") and h.get("trimmed", 0) >= h["conversations"])
-        row.trimmed = trimmed_all and not row.busy and all(at <= last + 60_000 for at in started)
-        row.updated = row.updated or last
-    if not added:
-        return rows
+    needed = list(dict.fromkeys([*listed.keys(), *added]))
     owned = room is None
-    opened = Room.open() if owned else room
+    opened = Room.open() if owned and needed else room
     try:
+        roots = _exact_program_roots(needed, room=opened) if needed else {}
+        for core, row in listed.items():
+            h = history.get(core) or {}
+            last = h.get("last") or 0
+            title = (roots.get(core) or {}).get("title") or h.get("title")
+            if row.title == "name unavailable" and title and title != "(untitled)":
+                row.title = title
+            started = [(s.get("time") or {}).get("created") or 0 for s in getattr(row.entry, "members", None) or []]
+            trimmed_all = bool(h.get("conversations") and h.get("trimmed", 0) >= h["conversations"])
+            row.trimmed = trimmed_all and not row.busy and all(at <= last + 60_000 for at in started)
+            row.updated = row.updated or last
+        if not added:
+            return rows
         extra_rows: list[Row] = []
         for core in added:
             handle = f"[ap:{core}]"
@@ -1472,10 +1496,10 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, room=
                 open_owed(card), sealed,
                 trimmed=True, program_kind=program_kind(card, held=(info or {}).get("kind")),
             ))
+        return sorted(rows + extra_rows, key=lambda r: (ORDER[r.group], -r.updated))
     finally:
-        if owned:
+        if owned and opened is not None:
             opened.store.close()
-    return sorted(rows + extra_rows, key=lambda r: (ORDER[r.group], -r.updated))
 
 
 # @beacon[

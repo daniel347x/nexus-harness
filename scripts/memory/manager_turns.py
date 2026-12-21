@@ -395,7 +395,7 @@ def turns(
 
 
 def session_messages_by_native_id(room, session_id: str) -> dict[str, dict[str, Any]]:
-    """Index committed Room messages passed to session_id by exact messages.native_id."""
+    """Index committed Room messages passed to session_id by exact messages.native_id (non-empty, non-carry selection at Room)."""
     if room is None:
         return {}
     by_native: dict[str, dict[str, Any]] = {}
@@ -405,6 +405,8 @@ def session_messages_by_native_id(room, session_id: str) -> dict[str, dict[str, 
             params: dict[str, Any] = {
                 "passed_to": session_id,
                 "state": state,
+                "native_id_required": "nonempty",
+                "is_carry": False,
                 "limit": 200,
             }
             if cursor is not None:

@@ -78,7 +78,7 @@ class _RoomDouble:
             return {"ok": False, "code": "not_found", "message": "no purge record"}
         return {"ok": True, "data": dict(row)}
 
-    def messages(self, *, passed_to=None, state=None, limit=200, cursor=None):
+    def messages(self, *, passed_to=None, state=None, native_id_required=None, is_carry=None, limit=200, cursor=None):
         if passed_to is not None and state is None:  # the real Room's own rule
             raise ValueError("messages(passed_to=...) requires state")
         return {"ok": True, "items": [], "has_more": False, "next_cursor": None}

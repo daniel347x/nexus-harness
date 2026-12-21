@@ -1733,7 +1733,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="", *, r
             if info.get("root_name"):
                 titles[canon] = info["root_name"]
         inventory = _RoomViewInventory(sessions, titles)
-        history_map, _, _ = history_sources(room=active_room) if programs else ({}, {}, None)
+        history_map, _, _ = history_sources() if programs else ({}, {}, None)
 
         records: dict[str, str] = {}
         record_notes: list[str] = []
