@@ -78,3 +78,29 @@ def test_cli_purge_list_replan_and_i3_caller_attestation(tmp_path, monkeypatch, 
     assert oc_history.main(['purge', '--key', 'ses_ret', '--replan']) == 0
     out = capsys.readouterr().out
     assert '"state":"pending"' in out
+
+
+def test_keyed_purge_preview_forwards_the_apply_options(monkeypatch, capsys):
+    """The CLI asks F2, not the retired archive-key planner, with identical explicit inputs."""
+    calls = []
+
+    def assess(target, **kwargs):
+        calls.append((target, kwargs))
+        return {'ok': True, 'dry_run': True, 'target': target, 'required_actions': [], 'failures': []}
+
+    def legacy(*args, **kwargs):
+        raise AssertionError('The keyed preview must not enter the legacy planner')
+
+    monkeypatch.setattr(trim, 'assess_purge', assess, raising=False)
+    monkeypatch.setattr(trim, 'trim_one', legacy)
+    assert oc_history.main([
+        'purge', '--key', 'agy_preview', '--path', '/recorded/run',
+        '--transcript-path', '/explicit/transcript.jsonl', '--no-transcript',
+    ]) == 0
+    assert len(calls) == 1
+    target, options = calls[0]
+    assert target == 'agy_preview'
+    assert options['paths'] == ['/recorded/run']
+    assert options['transcript_path'] == '/explicit/transcript.jsonl'
+    assert options['no_transcript'] is True
+    assert '"dry_run":true' in capsys.readouterr().out

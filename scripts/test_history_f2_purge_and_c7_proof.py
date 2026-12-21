@@ -1401,6 +1401,76 @@ def test_antigravity_honest_holds_explicit_transcript_path_no_transcript_and_nul
     assert env.room.purge(s4_a)['data']['why'] == 'run_dir_only'
 
 
+@pytest.mark.parametrize(
+    ('later_boot', 'recorded_path', 'reason'),
+    [(True, False, None), (False, False, 'carried_requires_reboot'),
+     (True, True, 'sibling_has_transcript_path')],
+)
+def test_keyed_purge_preview_and_apply_share_carried_neon_assessment(
+    env, later_boot, recorded_path, reason,
+):
+    """A first-time Room key needs no archive row; preview never performs apply preparation."""
+    cid, sid = _uuid(1301), 'agy-' + _uuid(1311)
+    files = env.create_neon_native(cid)
+    run_dir = env.host_state / 'antigravity' / _uuid(1311)
+    run_dir.mkdir(parents=True)
+    (run_dir / 'spool.bin').write_bytes(b'Fixture native spool')
+    env.set_cutover(BOOT_1)
+    env.set_boot_id(BOOT_2 if later_boot else BOOT_1)
+    env.insert_session(
+        sid, engine='antigravity', engine_session_id=cid,
+        transcript_path=str(files['transcript']) if recorded_path else None,
+        run_dir=str(run_dir), boot_id=None, pid=None, pid_start=None,
+        drained_generation=None, run_scope=None, close_requested_at=200.0,
+    )
+    assert env.room.purge(sid)['ok'] is False
+    assert env.room.history_capture(sid)['ok'] is False
+    assert env.con.execute('SELECT 1 FROM sessions WHERE id=?', (sid,)).fetchone() is None
+
+    def snapshots():
+        with env.store.read_snapshot() as snap:
+            engine = {
+                table: [dict(row) for row in snap.read('SELECT * FROM ' + table)]
+                for table in ('sessions', 'purges', 'purge_uses', 'history_captures')
+            }
+        native = {
+            str(path.relative_to(env.root)): path.read_bytes()
+            for root in (env.agy_root, env.host_state)
+            for path in root.rglob('*') if path.is_file()
+        }
+        return engine, tuple(env.con.iterdump()), native
+
+    before = snapshots()
+    preview = trim.trim_one(
+        sid, dry_run=True, print_report=False, no_transcript=True, **env.sweep_kwargs(),
+    )
+    assert preview['failures'] == []
+    assessment = preview['purge']
+    assert assessment['dry_run'] is True
+    assert assessment['target'] == sid and assessment['engine'] == 'antigravity'
+    assert assessment.get('reason') == reason
+    assert snapshots() == before
+    assert preview['deleted'] == []
+    if reason is None:
+        assert assessment['ok'] is True
+        actions = {item['action'] for item in assessment['required_actions']}
+        assert {'insert_pending', 'record_operator_waiver'} <= actions
+    else:
+        assert assessment['ok'] is False
+
+    applied = trim.purge_one(
+        sid, no_transcript=True, require_caller=True,
+        **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}),
+    )
+    if reason is None:
+        assert applied['ok'] is True and applied['outcome'] == 'purged'
+        assert env.room.history_capture(sid)['data']['status'] == 'operator_waived'
+        assert not files['db'].exists() and not run_dir.exists()
+    else:
+        assert applied['ok'] is False and applied['reason'] == reason
+        assert files['db'].exists() and run_dir.exists()
+
+
 # ------------------------------------------------------------------ 5. Real F_OFD_SETLK conflict, scope populated, failed capture
 
 
