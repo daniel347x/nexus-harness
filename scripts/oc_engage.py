@@ -473,7 +473,7 @@ def state_of(look: Mapping[str, Any], conductor: Mapping[str, Any]) -> dict[str,
 #   id=oc-engage@moves_of,
 #   slice_labels=opc-engage,
 #   kind=ast,
-#   comment=Evaluate engagement moves from Room lifecycle, Conductor disposition/liveness, the one G7 verdict and worker askability; closed context asks cite refusal_line without an invented zero. Busy asks use next-pause steering; preserve canonical launch, exclusions, reopen and quick templates.,
+#   comment=Evaluate engagement moves from Room lifecycle, Conductor disposition/liveness, the one G7 verdict and worker askability; closed context asks cite refusal_line without an invented zero. Agent asks and offers use direct correlated Mail with current-input waiting, not answer observers or ask rings; preserve Boom waits, canonical launch, exclusions, reopen and quick templates.,
 # ]
 def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     P = f'"{card["handle"]}"'
@@ -534,16 +534,22 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     if live and roomy:
         opened(
             "ask",
-            f"{OC_SH} ask {target} --wait --max 540",
-            "the question on stdin with a quoted heredoc"
+            f"{OC_SH} ask {target} --file -",
+            "the question on stdin with a quoted heredoc; agent callers send once without --wait / --wait-on "
+            "or a ring on the ask, cover their own actual current handled input with "
+            "`oc.sh card --waiting --covers M-‹current›`, and receive the recipient's "
+            "`oc.sh room answer M-‹ask› --file F` directly through Mail; interactive CLI observers remain supported"
             + ("; mid-turn: the ask reaches its next native pause" if status == "mid-turn" else "")
             + worker_note,
         )
     elif askable:
         opened(
             "ask",
-            f"{OC_SH} ask ‹a worker's id from workers:› --wait --max 540",
-            f"the question on stdin; {full_room if live else not_live}",
+            f"{OC_SH} ask ‹a worker's id from workers:› --file -",
+            "the question on stdin with a quoted heredoc; agent callers send once without --wait / --wait-on "
+            "or a ring on the ask, cover their own actual current handled input with "
+            "`oc.sh card --waiting --covers M-‹current›`, and receive the worker's "
+            f"`oc.sh room answer M-‹ask› --file F` directly through Mail; {full_room if live else not_live}",
         )
     else:
         closed("ask", full_room if live else f"{not_live}: the boom reads its history")
@@ -596,8 +602,11 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     else:
         opened(
             "offer",
-            f"{OC_SH} ask {P} --wait --max 540",
-            f"on stdin: Offer → TAKE/DECLINE to {who}",
+            f"{OC_SH} ask {P} --file -",
+            f"on stdin: Offer → TAKE/DECLINE to {who}; send once without --wait / --wait-on or a ring on the ask, "
+            "cover your own actual current handled input with `oc.sh card --waiting --covers M-‹current›`, "
+            "and receive its `oc.sh room answer M-‹ask› --file F` directly through Mail; an unanswered offer "
+            "has not been taken",
         )
 
     if seal_closed:

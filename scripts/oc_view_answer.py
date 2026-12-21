@@ -202,7 +202,7 @@ def waiting_paragraph(run: dict) -> str:
 
 def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) -> str:
     """Appendix C.2 of the specification: a boom agent's request that the Conductor pause a running agent, ask it and
-    resume it, in its own foreground. ‹id›, its row and title, why it is
+    resume it across its own covered turns, with direct correlated Mail for the questions. ‹id›, its row and title, why it is
     best placed and the question are the asking agent's to fill in. `waiting` (the session ids waiting_seats names)
     adds one line telling the Conductor to decline a pause of any of them, a second guard beside the brief's own."""
     program = _quoted(target)
@@ -216,16 +216,23 @@ def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) ->
         "pause it and ask? You decide.",
         *([">", guard] if held else []),
         ">",
-        f"> If yes, in your foreground: pause it with `bash {launcher} steer {program} --sid ‹id› --rules --file -` "
+        f"> If yes, pause it with `bash {launcher} steer {program} --sid ‹id› --rules --file -` "
         "saying *Pause: finish the tool call in hand, then end your turn with one line saying where you stopped; a "
         f"question comes next, then the word to continue*; wait for it to settle with "
-        f"`bash {launcher} ring --on M-‹n›` on that pause message id; "
-        f"ask it, `bash {launcher} ask ‹id› --wait --max 540` with the question in a heredoc; resume it with "
+        f"`bash {launcher} ring --on M-‹n›` on that pause message id, covering your own actual current handled "
+        "input with `oc.sh card --waiting --covers M-‹current›` before ending your turn. After that pause settles, "
+        f"ask it once with `bash {launcher} ask ‹id› --file -` and the question in a quoted heredoc, without "
+        "--wait / --wait-on or a ring on the ask. Cover your own actual current handled input with "
+        "`oc.sh card --waiting --covers M-‹current›`; the agent answers the actual ask with "
+        f"`bash {launcher} room answer M-‹ask› --file F`, and Mail delivers its answer directly into your next turn. "
+        "After receiving that answer, resume its work with "
         f"`bash {launcher} steer {program} --sid ‹id› --rules --file -` saying *Continue your task exactly "
-        f"where you stopped*, and arm `bash {launcher} ring --on M-‹n›` on its work as usual. Then reply here with its answer "
-        "verbatim, labelled as its words, and add anything you know.",
+        f"where you stopped*, and arm `bash {launcher} ring --on M-‹n›` on that work input as usual. Then answer "
+        f"this originating ask through `bash {launcher} room answer M-‹original ask› --file F`, with the agent's "
+        "answer verbatim, labelled as its words, and anything you know. Make your role-appropriate covering stop.",
         ">",
-        "> If not: say why, and answer what you can yourself.",
+        f"> If not: answer this originating ask through `bash {launcher} room answer M-‹original ask› --file F`, "
+        "saying why and what you can answer yourself, then make your role-appropriate covering stop.",
         ">",
         "> The question: ‹…›"])
 

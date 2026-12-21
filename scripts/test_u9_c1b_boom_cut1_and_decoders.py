@@ -876,7 +876,7 @@ def test_wo5_view_answer_and_research_briefs_parse_cleanly_with_zero_cut_or_reti
 
 
 def test_wo5_engage_moves_emit_valid_ask_and_steer_commands_and_keep_force_context() -> None:
-    """WO-5: oc_engage replaces --when-idle with queued delivery/--wait --max 540 while keeping --force-context."""
+    """The engage ask and offer commands use direct Mail, preserving current parsers and --force-context."""
     import oc_engage
 
     card_mid_turn = {
@@ -891,7 +891,7 @@ def test_wo5_engage_moves_emit_valid_ask_and_steer_commands_and_keep_force_conte
             "number": 7,
             "session": "cc-cond-7",
             "model": "claude-opus-5-5",
-            "room": {"past": False, "land_by": 0.9},
+            "room": {"past": False, "land_by": 0.9, "refusal_line": 0.9},
             "why": "mid-turn",
         },
         "workers": [{"session": "cc-wk-1", "askable": True, "status": "idle", "why": "idle"}],
@@ -910,7 +910,7 @@ def test_wo5_engage_moves_emit_valid_ask_and_steer_commands_and_keep_force_conte
         "conductor": {
             **card_mid_turn["conductor"],
             "status": "idle",
-            "room": {"past": True, "land_by": 0.9},
+            "room": {"past": True, "land_by": 0.9, "refusal_line": 0.9},
         },
     }
     moves_past = oc_engage.moves_of(card_past)
@@ -943,7 +943,7 @@ def test_wo5_oc_view_drops_check_model_and_result_page_hint_parses_cleanly(
     assert raised.value.code == 2
     assert "unrecognized arguments: --check-model" in capsys.readouterr().err
 
-    # Fork result page question advice emits accepted `oc.sh ask <fork> --wait --max 540` (zero --when-idle).
+    # Fork result page question advice emits an accepted direct ask with an explicit question file.
     import oc_view_find
 
     class _FakeResultWF:
@@ -974,7 +974,7 @@ def test_wo5_oc_view_drops_check_model_and_result_page_hint_parses_cleanly(
     assert rc == 0
     out = capsys.readouterr().out
     assert "--when-idle" not in out
-    assert "--wait --max 540" in out
+    assert "--file QUESTION_FILE" in out
     _assert_all_commands_parse(out, require_subcmds={"ask"})
 
 

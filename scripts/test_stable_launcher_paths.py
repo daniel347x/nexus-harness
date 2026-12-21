@@ -317,7 +317,7 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
     rc = asyncio.run(oc_view.run_result_pages(SimpleNamespace(hint="Why?", json=False), ["[ap:FRK001]"]))
     assert rc == 0
     view_out = capsys.readouterr().out
-    assert f"bash {expected_oc} ask ses_fork1 --wait --max 540" in view_out
+    assert f"bash {expected_oc} ask ses_fork1 --file QUESTION_FILE" in view_out
     assert str(snap) not in view_out
 
 

@@ -1422,7 +1422,7 @@ def last_words(sid: str | None, budget: int = 1500, *, room: Any = None) -> tupl
 #   id=oc-view@run_result_pages,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Render named manager_fork result pages from Workflowy, History dates, and Room-routed conversation history with visible named read errors; question-file hints identify recorded forks without claiming a live reader.,
+#   comment=Render named manager_fork result pages from Workflowy, History dates, and Room-routed conversation history with visible named read errors; question-file hints identify recorded forks without claiming a live reader and distinguish direct agent Q&A from supported interactive CLI observers.,
 # ]
 async def run_result_pages(args: argparse.Namespace, handles: list[str], *, room: Any = None) -> int:
     """Print named result views (or JSON) with recorded-identity hints; 0 when a page reads, otherwise 2."""
@@ -1527,7 +1527,10 @@ async def run_result_pages(args: argparse.Namespace, handles: list[str], *, room
                 f"A question about a fork result uses its recorded fork id, not the program boom; "
                 f"the page alone does not establish a current recipient. Question synopsis: "
                 f"bash {stable_entry('scripts/oc.sh', origin=__file__)} ask {fork} "
-                f"--file QUESTION_FILE --wait --max 540 (or supply the question on stdin)."
+                f"--file QUESTION_FILE (or supply the question on stdin). Agent callers send once without "
+                f"--wait / --wait-on or a ring on the ask, cover their own actual current handled input with "
+                f"`oc.sh card --waiting --covers M-‹current›`, and receive the fork's "
+                f"`oc.sh room answer M-‹ask› --file F` directly through Mail. Interactive CLI observers remain supported."
             )
     print("\n".join(lines))
     return 0 if any("error" not in v for v in views) else 2
