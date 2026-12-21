@@ -34,7 +34,14 @@ from test_u2_k2_start_client_and_births import (
 def test_quick_host_conductor_birth_precedes_real_sessions_start(tmp_path, monkeypatch, model, engine, prefix):
     """P1: the reported scouted path births its row before either host calls real sessions.start."""
     cfg = tmp_path / ".oc_config.json"
-    cfg.write_text(json.dumps({"claude_backend": "claude-code", "claude_max_seats": 10}), encoding="utf-8")
+    cfg.write_text(json.dumps({
+        "claude_backend": "claude-code",
+        "claude_max_seats": 10,
+        "claude_quota_seven_day": 0.97,
+        "max_live_manager_forks": 12,
+        "fork_context_limit": 0.65,
+        "openrouter_min_remaining_usd": 5.0,
+    }), encoding="utf-8")
     monkeypatch.setattr(oc_backend, "CONFIG_PATH", cfg)
     job = tmp_path / "job.md"
     job.write_text("# Job\nDo bounded work.\n", encoding="utf-8")
