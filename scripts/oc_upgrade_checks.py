@@ -2142,7 +2142,7 @@ def verify_sealed_writer_wire_body(
 #   id=oc-upgrade@check_claude_sealed_writer_wire,
 #   slice_labels=opc-basic,opc-runtime-compat,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Zero-network credential-free loopback wire-capture CLI upgrade guard for sealed_writer: launches the candidate Claude Code binary via real launch.build_launch(sealed_writer=True) against a local 127.0.0.1 mock /v1/messages endpoint, sends structured stream-json user blocks from format_one_shot_user_content, and verifies <=4 total breakpoints, verbatim caller cache_control preservation, and 1h TTL alignment.,
+#   comment=Zero-network credential-free loopback wire-capture CLI upgrade guard for sealed_writer: launches the candidate Claude Code binary via real launch.build_launch(sealed_writer=True) against a local 127.0.0.1 mock /v1/messages endpoint isolated through CLAUDE_CONFIG_DIR, XDG_* dirs, and TMPDIR (never assigning or exporting HOME), sends structured stream-json user blocks from format_one_shot_user_content, and verifies <=4 total breakpoints, verbatim caller cache_control preservation, and 1h TTL alignment.,
 # ]
 def check_claude_sealed_writer_wire(binary: Path, *, timeout_seconds: float = 45.0) -> dict:
     """Run an isolated loopback /v1/messages wire capture of `binary` under `build_launch(sealed_writer=True)`."""
@@ -2219,11 +2219,15 @@ def check_claude_sealed_writer_wire(binary: Path, *, timeout_seconds: float = 45
     tmp_root = Path(tempfile.mkdtemp(prefix="claude-wire-guard-"))
     try:
         root = tmp_root
-        home = root / "home"
         cfg = root / "config"
+        xdg_cfg = root / "xdg-config"
+        xdg_data = root / "xdg-data"
+        xdg_state = root / "xdg-state"
+        xdg_cache = root / "xdg-cache"
+        tmp_dir = root / "tmp"
         cwd = root / "cwd"
         run_dir = root / "run"
-        for d in (home, cfg, cwd, run_dir):
+        for d in (cfg, xdg_cfg, xdg_data, xdg_state, xdg_cache, tmp_dir, cwd, run_dir):
             d.mkdir(mode=0o700)
         spec = launch_mod.build_launch(
             run_dir,
@@ -2239,7 +2243,11 @@ def check_claude_sealed_writer_wire(binary: Path, *, timeout_seconds: float = 45
         argv = [str(bin_path), *spec["argv"][1:]]
         env = {
             **spec["env"],
-            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(xdg_cfg),
+            "XDG_DATA_HOME": str(xdg_data),
+            "XDG_STATE_HOME": str(xdg_state),
+            "XDG_CACHE_HOME": str(xdg_cache),
+            "TMPDIR": str(tmp_dir),
             "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
             "ANTHROPIC_API_KEY": "sk-ant-local-wire-guard-dummy",
             "DISABLE_TELEMETRY": "1",
@@ -2247,6 +2255,7 @@ def check_claude_sealed_writer_wire(binary: Path, *, timeout_seconds: float = 45
             "DISABLE_ERROR_REPORTING": "1",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         }
+        env.pop("HOME", None)
         proc = subprocess.Popen(
             argv,
             cwd=str(cwd),

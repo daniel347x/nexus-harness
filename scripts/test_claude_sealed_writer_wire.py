@@ -106,3 +106,37 @@ def test_installed_claude_cli_sealed_writer_wire_capture_guard() -> None:
     assert res["total_breakpoints"] <= 4
     assert res["user_breakpoints"] == 1
     assert all(ttl == "1h" for ttl in res["ttls"])
+
+
+def test_wire_capture_guard_never_assigns_or_exports_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standing rule: check_claude_sealed_writer_wire must isolate via CLAUDE_CONFIG_DIR/XDG/TMPDIR, never HOME."""
+    import subprocess
+
+    fake_bin = tmp_path / "fake-claude"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    captured_envs: list[dict[str, str]] = []
+
+    class _RecordingPopen:
+        def __init__(self, argv, *, cwd=None, env=None, stdin=None, stdout=None, stderr=None):
+            captured_envs.append(dict(env or {}))
+            raise RuntimeError("stop-after-env-capture")
+
+    monkeypatch.setattr(subprocess, "Popen", _RecordingPopen)
+    oc_upgrade_checks.check_claude_sealed_writer_wire(fake_bin)
+
+    assert len(captured_envs) == 1
+    child_env = captured_envs[0]
+    assert "HOME" not in child_env, f"forbidden HOME override in wire-capture child env: {child_env.get('HOME')!r}"
+    for key in (
+        "CLAUDE_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "TMPDIR",
+    ):
+        assert key in child_env and "claude-wire-guard-" in child_env[key], (key, child_env.get(key))
+    assert child_env.get("ANTHROPIC_BASE_URL", "").startswith("http://127.0.0.1:")
+    assert child_env.get("CLAUDE_CODE_PROMPT_CACHE_TTL") == "1h"
