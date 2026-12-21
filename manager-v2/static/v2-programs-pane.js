@@ -13,6 +13,8 @@
 
   const HOVER_DELAY_MS = 220;
   const HOLD_DELAY_MS = 450;
+  const DETAIL_SESSIONS_LIMIT = 300;
+  const DETAIL_REFRESH_MS = 60000;
   const SECTION_FOLDS_KEY = 'v2_programs_sections_v1';
 
   function waitingOnLines(prog) {
@@ -40,6 +42,97 @@
   function isClosedSession(sess) {
     if (!sess || typeof sess !== 'object') return false;
     return sess.live_state === 'stopped' || sess.state === 'closed' || sess.lifecycle === 'closed';
+  }
+
+  function sessionRecencyScore(sess) {
+    if (!sess || typeof sess !== 'object') return 0;
+    const raw = sess.last_activity_at ?? sess.stopped_at ?? sess.started_at ?? 0;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : 0;
+  }
+
+  function cmpForestSiblings(a, b) {
+    const aClosed = isClosedSession(a);
+    const bClosed = isClosedSession(b);
+    if (aClosed !== bClosed) return aClosed ? 1 : -1;
+    const diff = sessionRecencyScore(b) - sessionRecencyScore(a);
+    if (diff !== 0) return diff;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  }
+
+  function shortParentId(pid) {
+    if (typeof pid !== 'string') return '';
+    const trimmed = pid.trim();
+    return trimmed.length > 16 ? trimmed.slice(0, 12) + '…' : trimmed;
+  }
+
+  // Build a parent -> children forest strictly from each row's recorded `parent`.
+  // Any row whose parent is absent, self, or outside the returned set becomes a root
+  // (never guessed or fetched); a 4-line visited guard keeps cyclic data safe.
+  function buildSessionForest(sessions) {
+    const list = Array.isArray(sessions) ? sessions : [];
+    const byId = new Map();
+    for (const s of list) {
+      if (!s || typeof s.id !== 'string' || !s.id || byId.has(s.id)) continue;
+      byId.set(s.id, s);
+    }
+    const childrenByParent = new Map();
+    const rawRoots = [];
+    for (const s of byId.values()) {
+      const p = (typeof s.parent === 'string' && s.parent.trim()) ? s.parent.trim() : null;
+      if (p && p !== s.id && byId.has(p)) {
+        if (!childrenByParent.has(p)) childrenByParent.set(p, []);
+        childrenByParent.get(p).push(s);
+      } else {
+        rawRoots.push({ sess: s, externalParent: (p && p !== s.id) ? p : null });
+      }
+    }
+    rawRoots.sort((a, b) => cmpForestSiblings(a.sess, b.sess));
+    const visited = new Set();
+    const buildNode = (sess, externalParent) => {
+      visited.add(sess.id);
+      const kids = [...(childrenByParent.get(sess.id) || [])].sort(cmpForestSiblings);
+      const children = [];
+      for (const kid of kids) {
+        if (!visited.has(kid.id)) children.push(buildNode(kid, null));
+      }
+      return { sess, externalParent, children };
+    };
+    const roots = [];
+    for (const entry of rawRoots) {
+      if (!visited.has(entry.sess.id)) roots.push(buildNode(entry.sess, entry.externalParent));
+    }
+    if (visited.size < byId.size) {
+      const rest = [...byId.values()].filter(s => !visited.has(s.id)).sort(cmpForestSiblings);
+      for (const s of rest) {
+        if (!visited.has(s.id)) roots.push(buildNode(s, null));
+      }
+    }
+    return roots;
+  }
+
+  function detailCapNoticeText(dl) {
+    if (!dl || dl.status !== 'loaded') return '';
+    const lim = Number.isInteger(dl.limit) ? dl.limit : DETAIL_SESSIONS_LIMIT;
+    if (dl.mode === 'all') {
+      if (dl.closedNotLoaded && dl.openCapped) {
+        return `Showing the ${dl.openCount} newest open sessions (${lim}-session bound) — more open sessions exist in Room; closed history was not loaded.`;
+      }
+      if (dl.closedNotLoaded) {
+        return `Showing ${dl.openCount} open sessions (${lim}-session bound reached) — closed history was not loaded.`;
+      }
+      if (dl.closedCapped) {
+        return `Showing ${dl.openCount} open and the ${dl.closedCount} newest closed sessions (${lim}-session bound) — older closed sessions exist in Room.`;
+      }
+      if (dl.openCapped) {
+        return `Showing the ${dl.openCount} newest open and ${dl.closedCount} closed sessions (${lim}-session bound) — more open sessions exist in Room.`;
+      }
+      return '';
+    }
+    if (dl.openCapped || dl.hasMore) {
+      return `Showing the ${dl.openCount} newest open sessions (${lim}-session bound) — more open sessions exist in Room.`;
+    }
+    return '';
   }
 
   function fmtDuration(ms) {
@@ -356,7 +449,7 @@
   //   id=opc-v2@mountV2Programs,
   //   slice_labels=opc-v2,opc-v2-programs,opc-programs,opc-cards-reports,
   //   kind=ast,
-  //   comment=Shared desktop/phone/standalone Programs pane: 24h default with 1h/6h/7d and independent mark pills (no unbounded All) selecting bounded Room views on request, server-owned running-first activity order, full wrapping program titles with waiting-on lines beneath, Last active + open count row, bottom-row actions/reports/arrow, four persisted expandable sections (Running Programs, Running Seats, Recent Programs, Recent Seats) keeping (none) headers when empty, and honest visible cap notices when Room results are capped. Reads on opening, refresh, filter and relevant actions only (no polling timer); newest request owns publication. Preserve lazy closed paging, provenance, marks, reports and lifecycle controls.,
+  //   comment=Shared desktop/phone/standalone Programs pane: 24h default with 1h/6h/7d and independent mark pills (no unbounded All) selecting bounded Room views on request, server-owned running-first activity order, full wrapping program titles with waiting-on lines beneath, Last active + open count row, top-level open-root card preview (from existing seat_cards), bottom-row actions/reports/arrow, four persisted expandable sections keeping (none) headers when empty, and honest visible cap notices. Program detail performs one bounded program-specific Room read on open (open forest from recorded parent only), one bounded open-first combined forest read on Load closed (300 cap with honest cap/unloaded-closed notice), detail-only manual refresh, and a single-shot 60s refresh strictly while one detail view is visible (stopped on close, setVisible(false), doc.hidden, destroy, or stale sequence; zero list polling). Preserve provenance, closed-row mark adoption, reports, lifecycle controls and purged-session calm handling.,
   // ]
   function mountV2Programs(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Programs requires a host element');
@@ -405,8 +498,9 @@
       hoverCloseTimer: null,
       reportsEl: null,
       reportsAnchor: null,
-      closedLoadSeq: 0,
-      closedLoad: null, // { handle, status: 'idle'|'loading'|'loaded'|'error', sessions: [], pagesLoaded: 0, error: null, token }
+      detailReadSeq: 0,
+      detailRefreshTimer: null,
+      detailLoad: null, // { handle, mode: 'open'|'all', status: 'loading'|'loaded'|'error', sessions: [], openCount, closedCount, limit, hasMore, openCapped, closedCapped, closedNotLoaded, error, seq }
     };
 
     function saveSectionFolds() {
@@ -455,6 +549,12 @@
         });
         setStatus(res && res.status === 'already_stopped' ? `Session already stopped: ${sid}.` : `Stopped session ${sid}.`);
         void readPrograms(true);
+        if (state.activeProgramHandle) {
+          void readProgramDetail(state.activeProgramHandle, {
+            includeClosed: Boolean(state.detailLoad && state.detailLoad.handle === state.activeProgramHandle && state.detailLoad.mode === 'all'),
+            silent: true,
+          });
+        }
       } catch (err) {
         setStatus(describeDoorError('Session close', err));
       }
@@ -687,9 +787,15 @@
     detailRefreshBtn.type = 'button';
     detailRefreshBtn.className = 'v2-mini';
     detailRefreshBtn.textContent = '⟳';
-    detailRefreshBtn.title = 'Refresh';
+    detailRefreshBtn.title = 'Refresh program sessions';
     detailRefreshBtn.setAttribute('aria-label', 'Refresh program detail');
-    detailRefreshBtn.onclick = () => void readPrograms(true);
+    detailRefreshBtn.onclick = () => {
+      if (!state.activeProgramHandle) return;
+      const includeClosed = Boolean(
+        state.detailLoad && state.detailLoad.handle === state.activeProgramHandle && state.detailLoad.mode === 'all',
+      );
+      void readProgramDetail(state.activeProgramHandle, { includeClosed });
+    };
 
     detailNav.append(backBtn, detailHandleChip, detailSpacer, detailReportsBtn, detailRefreshBtn);
 
@@ -701,11 +807,15 @@
     const detailSessHead = doc.createElement('div');
     detailSessHead.className = 'v2-section-head';
     detailSessHead.textContent = 'Open sessions';
+    const detailCapNoticeEl = doc.createElement('div');
+    detailCapNoticeEl.className = 'v2-detail-cap-notice';
+    detailCapNoticeEl.setAttribute('role', 'status');
+    detailCapNoticeEl.hidden = true;
     const detailSessList = doc.createElement('div');
     detailSessList.className = 'v2-program-sessions-list';
     const detailClosedSection = doc.createElement('div');
     detailClosedSection.className = 'v2-closed-section';
-    detailScroll.append(detailSessHead, detailSessList, detailClosedSection);
+    detailScroll.append(detailSessHead, detailCapNoticeEl, detailSessList, detailClosedSection);
 
     detailView.append(detailNav, detailHeader, detailScroll);
 
@@ -736,12 +846,12 @@
       }
       if (subject.startsWith('session:')) {
         const sid = subject.slice('session:'.length);
+        const detailHit = ((state.detailLoad && state.detailLoad.sessions) || []).find(s => s.id === sid);
+        if (detailHit && detailHit.marks) return detailHit.marks.tags || [];
         for (const p of (state.programsData.programs || [])) {
           const hit = (p.sessions || []).find(s => s.id === sid);
           if (hit && hit.marks) return hit.marks.tags || [];
         }
-        const closedHit = ((state.closedLoad && state.closedLoad.sessions) || []).find(s => s.id === sid);
-        if (closedHit && closedHit.marks) return closedHit.marks.tags || [];
         const rec = (state.programsData.recent || []).find(s => s.id === sid);
         if (rec && rec.marks) return rec.marks.tags || [];
         const recClosed = (state.programsData.recent_seats || []).find(s => s.id === sid);
@@ -1146,11 +1256,13 @@
     //   id=opc-v2@buildSessionRow,
     //   slice_labels=opc-v2,opc-v2-programs,
     //   kind=ast,
-    //   comment=Render one program (open or lazy-loaded closed) or recent session row in the V2 Programs pane: displays displayName (name or label or id), rename/star/pin/tag/close actions (omitting close on closed rows), and a subline showing role, verbatim sessions.row when non-null, state, confirmed vs requested (req) model, effort, Room's shows word when it is exactly running / idle / prompt open / no prompt open (otherwise no turn word), and truthful session age / last_recorded basis, where a covering stop's stopped_at keeps its time under the neutral recorded prefix and is never labeled stopped.,
+    //   comment=Render one program (open or bounded closed in the unified forest) or recent session row in the V2 Programs pane: displays displayName (name or label or id), .v2-sess-closed styling on closed rows, rename/star/pin/tag/close actions (omitting close on closed/purged rows), a subline showing role, verbatim sessions.row when non-null, state, confirmed vs requested (req) model, effort, Room's shows word when it is exactly running / idle / prompt open / no prompt open (otherwise no turn word), truthful session age / last_recorded basis (never labeling stopped_at as stopped), and an optional plain-fact recorded parent id when a forest root's parent lies outside the returned set.,
     // ]
-    function buildSessionRow(sess) {
+    function buildSessionRow(sess, opts = {}) {
       const row = doc.createElement('div');
-      row.className = 'v2-sess-row' + (sess.id === state.activeSessionId ? ' selected' : '');
+      row.className = 'v2-sess-row'
+        + (isClosedSession(sess) ? ' v2-sess-closed' : '')
+        + (sess.id === state.activeSessionId ? ' selected' : '');
       row.dataset.sid = sess.id;
       row.tabIndex = 0;
       row.setAttribute('role', 'button');
@@ -1286,6 +1398,14 @@
       const subTip = [modelInfo.title, timeInfo.title].filter(Boolean).join(' · ');
       if (subTip) metaSpan.title = subTip;
       sub.append(metaSpan);
+      if (opts && typeof opts.externalParent === 'string' && opts.externalParent) {
+        const parentSpan = doc.createElement('span');
+        parentSpan.className = 'v2-parent-fact';
+        parentSpan.dataset.parentId = opts.externalParent;
+        parentSpan.textContent = `· parent ${shortParentId(opts.externalParent)}`;
+        parentSpan.title = `Recorded parent (outside view): ${opts.externalParent}`;
+        sub.append(parentSpan);
+      }
       if (sm.tags && sm.tags.length) {
         const pills = doc.createElement('span');
         pills.className = 'v2-tags-inline';
@@ -1313,12 +1433,58 @@
       }
     }
 
-    function clearClosedLoad() {
-      state.closedLoadSeq += 1;
-      state.closedLoad = null;
+    function renderSessionForestNodes(nodes, depth = 0) {
+      const frag = doc.createDocumentFragment();
+      for (const node of nodes) {
+        const wrap = doc.createElement('div');
+        wrap.className = 'v2-tree-node';
+        wrap.dataset.sid = node.sess.id;
+        wrap.dataset.depth = String(depth);
+        wrap.append(buildSessionRow(node.sess, { externalParent: node.externalParent }));
+        if (node.children && node.children.length) {
+          const kidsEl = doc.createElement('div');
+          kidsEl.className = 'v2-tree-children' + (depth >= 5 ? ' v2-tree-children-capped' : '');
+          kidsEl.dataset.depth = String(depth + 1);
+          kidsEl.append(renderSessionForestNodes(node.children, depth + 1));
+          wrap.append(kidsEl);
+        }
+        frag.append(wrap);
+      }
+      return frag;
     }
 
-    function applyMarksToClosedSession(sess, rawEntry) {
+    function stopDetailRefresh() {
+      if (state.detailRefreshTimer) {
+        clearTimeout(state.detailRefreshTimer);
+        state.detailRefreshTimer = null;
+      }
+    }
+
+    function canRefreshDetail() {
+      return Boolean(!state.destroyed && state.activeProgramHandle && state.visible && !doc.hidden && capabilities().program_sessions);
+    }
+
+    function scheduleDetailRefresh() {
+      stopDetailRefresh();
+      if (!canRefreshDetail()) return;
+      const handle = state.activeProgramHandle;
+      const includeClosed = Boolean(
+        state.detailLoad && state.detailLoad.handle === handle && state.detailLoad.mode === 'all',
+      );
+      state.detailRefreshTimer = setTimeout(() => {
+        state.detailRefreshTimer = null;
+        if (!canRefreshDetail() || state.activeProgramHandle !== handle) return;
+        void readProgramDetail(handle, { includeClosed, silent: true });
+      }, DETAIL_REFRESH_MS);
+    }
+
+    function clearDetailLoad() {
+      stopDetailRefresh();
+      state.detailReadSeq += 1;
+      state.detailLoad = null;
+    }
+
+    function applyMarksToDetailSession(sess, rawEntry) {
       const prevMarks = normalizeSessionMarks(sess.marks);
       const nextMarks = normalizeSessionMarks(rawEntry);
       const nextDisplayName = resolveSessionDisplayName(sess, nextMarks.name);
@@ -1342,137 +1508,171 @@
       };
     }
 
-    function adoptClosedMarksFromGlobal(sessionsMap) {
+    function adoptDetailMarksFromGlobal(sessionsMap) {
       if (!sessionsMap || typeof sessionsMap !== 'object' || Array.isArray(sessionsMap)) return false;
-      const cl = state.closedLoad;
-      if (!cl || cl.status !== 'loaded' || !Array.isArray(cl.sessions) || !cl.sessions.length) return false;
+      const dl = state.detailLoad;
+      if (!dl || dl.status !== 'loaded' || !Array.isArray(dl.sessions) || !dl.sessions.length) return false;
       let changed = false;
-      const nextSessions = cl.sessions.map(sess => {
+      const nextSessions = dl.sessions.map(sess => {
         if (!sess || !sess.id) return sess;
         const raw = Object.prototype.hasOwnProperty.call(sessionsMap, sess.id) ? sessionsMap[sess.id] : null;
-        const res = applyMarksToClosedSession(sess, raw);
+        const res = applyMarksToDetailSession(sess, raw);
         if (res.changed) changed = true;
         return res.sess;
       });
       if (!changed) return false;
-      state.closedLoad = { ...cl, sessions: nextSessions };
-      if (state.activeProgramHandle === cl.handle) {
+      state.detailLoad = { ...dl, sessions: nextSessions };
+      if (state.activeProgramHandle === dl.handle) {
         renderProgramDetail();
       }
       marksClient.refreshTagPopover();
       return true;
     }
 
-    function adoptClosedMarksForSession(sid, rawEntry) {
+    function adoptDetailMarksForSession(sid, rawEntry) {
       if (!sid || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) return false;
-      const cl = state.closedLoad;
-      if (!cl || cl.status !== 'loaded' || !Array.isArray(cl.sessions) || !cl.sessions.length) return false;
+      const dl = state.detailLoad;
+      if (!dl || dl.status !== 'loaded' || !Array.isArray(dl.sessions) || !dl.sessions.length) return false;
       let changed = false;
-      const nextSessions = cl.sessions.map(sess => {
+      const nextSessions = dl.sessions.map(sess => {
         if (!sess || sess.id !== sid) return sess;
-        const res = applyMarksToClosedSession(sess, rawEntry);
+        const res = applyMarksToDetailSession(sess, rawEntry);
         if (res.changed) changed = true;
         return res.sess;
       });
       if (!changed) return false;
-      state.closedLoad = { ...cl, sessions: nextSessions };
-      if (state.activeProgramHandle === cl.handle) {
+      state.detailLoad = { ...dl, sessions: nextSessions };
+      if (state.activeProgramHandle === dl.handle) {
         renderProgramDetail();
       }
       marksClient.refreshTagPopover();
       return true;
     }
 
-    async function loadClosedSessions(handle) {
+    async function readProgramDetail(handle, { includeClosed = false, silent = false } = {}) {
       if (state.destroyed || !handle) return;
+      stopDetailRefresh();
       const caps = capabilities();
-      const token = ++state.closedLoadSeq;
+      const seq = ++state.detailReadSeq;
+      const modeWanted = includeClosed ? 'all' : 'open';
       if (!caps.program_sessions) {
-        state.closedLoad = {
-          handle,
-          status: 'error',
-          sessions: [],
-          pagesLoaded: 0,
-          error: 'Closed session loading unavailable (running server does not advertise program_sessions).',
-          token,
-        };
-        if (state.activeProgramHandle === handle) renderProgramDetail();
+        if (includeClosed) {
+          state.detailLoad = {
+            handle,
+            mode: 'all',
+            status: 'error',
+            sessions: [],
+            openCount: 0,
+            closedCount: 0,
+            limit: DETAIL_SESSIONS_LIMIT,
+            hasMore: false,
+            openCapped: false,
+            closedCapped: false,
+            closedNotLoaded: false,
+            error: 'Closed session loading unavailable (running server does not advertise program_sessions).',
+            seq,
+          };
+          if (state.activeProgramHandle === handle) renderProgramDetail();
+        }
         return;
       }
-      state.closedLoad = {
-        handle,
-        status: 'loading',
-        sessions: [],
-        pagesLoaded: 0,
-        error: null,
-        token,
-      };
-      if (state.activeProgramHandle === handle) renderProgramDetail();
-
-      const byId = new Map();
-      const seenCursors = new Set();
-      let cursor = null;
-      let pagesLoaded = 0;
-      try {
-        while (true) {
-          const url = `/api/v2/programs/${encodeURIComponent(handle)}/sessions?scope=closed&limit=500`
-            + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
-          const res = await marksClient.fetchJson(url);
-          if (state.destroyed || !state.closedLoad || state.closedLoad.token !== token || state.activeProgramHandle !== handle) {
-            return;
-          }
-          if (!res || res.ok !== true || !Array.isArray(res.sessions)) {
-            throw new Error((res && res.error) || 'Invalid closed sessions response');
-          }
-          for (const item of res.sessions) {
-            if (item && item.id) byId.set(item.id, item);
-          }
-          pagesLoaded += 1;
-          state.closedLoad = {
-            ...state.closedLoad,
-            sessions: [...byId.values()],
-            pagesLoaded,
-          };
-          if (res.has_more) {
-            const nextCursor = res.next_cursor;
-            if (typeof nextCursor !== 'string' || !nextCursor || seenCursors.has(nextCursor)) {
-              throw new Error('Closed session pagination stopped: missing or repeated cursor');
-            }
-            seenCursors.add(nextCursor);
-            cursor = nextCursor;
-            renderProgramDetail();
-            continue;
-          }
-          const sorted = [...byId.values()].sort((a, b) => {
-            const tb = Number(b.last_activity_at || b.stopped_at || b.started_at || 0);
-            const ta = Number(a.last_activity_at || a.stopped_at || a.started_at || 0);
-            if (tb !== ta) return tb - ta;
-            return String(b.id || '').localeCompare(String(a.id || ''));
-          });
-          state.closedLoad = {
-            handle,
-            status: 'loaded',
-            sessions: sorted,
-            pagesLoaded,
-            error: null,
-            token,
-          };
-          renderProgramDetail();
-          return;
-        }
-      } catch (err) {
-        if (state.destroyed || !state.closedLoad || state.closedLoad.token !== token || state.activeProgramHandle !== handle) {
-          return;
-        }
-        state.closedLoad = {
+      const prev = (state.detailLoad && state.detailLoad.handle === handle) ? state.detailLoad : null;
+      if (!silent) {
+        state.detailLoad = {
           handle,
-          status: 'error',
-          sessions: [...byId.values()],
-          pagesLoaded,
-          error: err?.message || String(err),
-          token,
+          mode: modeWanted,
+          status: 'loading',
+          sessions: prev ? prev.sessions : [],
+          openCount: prev ? prev.openCount : 0,
+          closedCount: prev ? prev.closedCount : 0,
+          limit: DETAIL_SESSIONS_LIMIT,
+          hasMore: false,
+          openCapped: false,
+          closedCapped: false,
+          closedNotLoaded: false,
+          error: null,
+          seq,
+        };
+        if (state.activeProgramHandle === handle) renderProgramDetail();
+      }
+
+      const url = includeClosed
+        ? `/api/v2/programs/${encodeURIComponent(handle)}/sessions?scope=all&limit=${DETAIL_SESSIONS_LIMIT}`
+        : `/api/v2/programs/${encodeURIComponent(handle)}/sessions?scope=open&limit=${DETAIL_SESSIONS_LIMIT}&newest_first=1`;
+      try {
+        const res = await marksClient.fetchJson(url);
+        if (state.destroyed || seq !== state.detailReadSeq || state.activeProgramHandle !== handle) {
+          return;
+        }
+        if (!res || res.ok !== true || !Array.isArray(res.sessions)) {
+          throw new Error((res && res.error) || 'Invalid program sessions response');
+        }
+        const rows = res.sessions;
+        const limit = Number.isInteger(res.limit) ? res.limit : DETAIL_SESSIONS_LIMIT;
+        let openCount;
+        let closedCount;
+        let openCapped;
+        let closedCapped;
+        let closedNotLoaded;
+        let hasMore;
+        if (includeClosed) {
+          openCount = Number.isInteger(res.open_count) ? res.open_count : rows.filter(s => !isClosedSession(s)).length;
+          closedCount = Number.isInteger(res.closed_count) ? res.closed_count : rows.filter(s => isClosedSession(s)).length;
+          openCapped = res.open_capped === true;
+          closedCapped = res.closed_capped === true;
+          closedNotLoaded = res.closed_not_loaded === true;
+          hasMore = res.has_more === true || openCapped || closedCapped;
+        } else {
+          openCount = Number.isInteger(res.open_count) ? res.open_count : rows.length;
+          closedCount = 0;
+          openCapped = res.has_more === true || res.open_capped === true;
+          closedCapped = false;
+          closedNotLoaded = false;
+          hasMore = openCapped;
+        }
+        state.detailLoad = {
+          handle,
+          mode: modeWanted,
+          status: 'loaded',
+          sessions: rows,
+          openCount,
+          closedCount,
+          limit,
+          hasMore,
+          openCapped,
+          closedCapped,
+          closedNotLoaded,
+          error: null,
+          seq,
         };
         renderProgramDetail();
+        scheduleDetailRefresh();
+      } catch (err) {
+        if (state.destroyed || seq !== state.detailReadSeq || state.activeProgramHandle !== handle) {
+          return;
+        }
+        if (silent && prev && prev.status === 'loaded') {
+          setStatus('Program detail refresh failed: ' + (err?.message || String(err)));
+          scheduleDetailRefresh();
+          return;
+        }
+        state.detailLoad = {
+          handle,
+          mode: modeWanted,
+          status: 'error',
+          sessions: prev ? prev.sessions : [],
+          openCount: prev ? prev.openCount : 0,
+          closedCount: prev ? prev.closedCount : 0,
+          limit: DETAIL_SESSIONS_LIMIT,
+          hasMore: false,
+          openCapped: false,
+          closedCapped: false,
+          closedNotLoaded: false,
+          error: err?.message || String(err),
+          seq,
+        };
+        renderProgramDetail();
+        scheduleDetailRefresh();
       }
     }
 
@@ -1481,19 +1681,19 @@
       closeHoverCard();
       closeReportsPopover();
       marksClient.closeTagPopover();
-      if (state.activeProgramHandle !== handle) clearClosedLoad();
+      if (state.activeProgramHandle !== handle) clearDetailLoad();
       state.activeProgramHandle = handle;
       listView.hidden = true;
       detailView.hidden = false;
       renderProgramDetail();
-      if (loadClosed) void loadClosedSessions(handle);
+      void readProgramDetail(handle, { includeClosed: loadClosed });
     }
 
     function closeProgramDetail() {
       closeHoverCard();
       closeReportsPopover();
       marksClient.closeTagPopover();
-      clearClosedLoad();
+      clearDetailLoad();
       state.activeProgramHandle = null;
       detailView.hidden = true;
       listView.hidden = false;
@@ -1512,17 +1712,26 @@
         gone.className = 'v2-dim';
         gone.textContent = `Program ${handle} is no longer in the active list (sealed or archived).`;
         detailHeader.append(gone);
+        detailCapNoticeEl.textContent = '';
+        detailCapNoticeEl.hidden = true;
         detailSessList.replaceChildren();
+        detailClosedSection.replaceChildren();
         return;
       }
 
       const turnLive = prog.turn_live === true;
       const progStatus = String(prog.status || 'UNKNOWN');
       const pm = prog.marks || {};
-      const sessions = prog.sessions || [];
-      const openCount = Number.isInteger(prog.open_count) ? prog.open_count : sessions.length;
-      const cl = state.closedLoad && state.closedLoad.handle === handle ? state.closedLoad : null;
-      const closedLoaded = !!(cl && cl.status === 'loaded');
+      const dl = state.detailLoad && state.detailLoad.handle === handle ? state.detailLoad : null;
+      const detailLoaded = Boolean(dl && dl.status === 'loaded');
+      const combinedLoaded = Boolean(detailLoaded && dl.mode === 'all');
+      const displaySessions = (dl && Array.isArray(dl.sessions) && (detailLoaded || (dl.sessions.length > 0 && dl.status === 'loading')))
+        ? dl.sessions
+        : (prog.sessions || []);
+      const openCount = detailLoaded
+        ? dl.openCount
+        : (Number.isInteger(prog.open_count) ? prog.open_count : (prog.sessions || []).length);
+      const closedSessionsInView = combinedLoaded ? displaySessions.filter(isClosedSession) : null;
 
       detailHeader.dataset.turnLive = String(turnLive);
       detailHeader.replaceChildren();
@@ -1537,11 +1746,18 @@
       stChip.className = 'v2-prog-status v2-prog-status-' + progStatus.toLowerCase();
       stChip.textContent = progStatus;
       const countsSpan = doc.createElement('span');
-      countsSpan.textContent = (closedLoaded ? `${openCount} open · ${cl.sessions.length} closed` : `${openCount} open`)
-        + (turnLive ? ' · active turn right now' : '');
+      let countLabel;
+      if (combinedLoaded) {
+        countLabel = dl.closedNotLoaded
+          ? `${openCount} open · closed not loaded`
+          : `${openCount} open · ${dl.closedCount} closed`;
+      } else {
+        countLabel = `${openCount} open`;
+      }
+      countsSpan.textContent = countLabel + (turnLive ? ' · active turn right now' : '');
       meta.append(stChip, countsSpan);
 
-      const timeSpanInfo = computeProgramTimeSpan(prog, closedLoaded ? cl.sessions : null, M.fmtRelTime);
+      const timeSpanInfo = computeProgramTimeSpan(prog, closedSessionsInView, M.fmtRelTime);
       let timeRowEl = null;
       if (timeSpanInfo.text) {
         timeRowEl = doc.createElement('div');
@@ -1663,14 +1879,39 @@
       }
       detailHeader.append(lifecycleBar);
 
-      detailSessHead.textContent = `Open sessions (${sessions.length})`;
+      // ---- Session forest header & honest cap notice ----
+      if (combinedLoaded) {
+        if (dl.closedNotLoaded) {
+          detailSessHead.textContent = `Sessions (${dl.openCount} open · closed not loaded)`;
+        } else {
+          const cappedTag = (dl.closedCapped || dl.openCapped) ? ' · capped' : '';
+          detailSessHead.textContent = `Sessions (${dl.openCount} open · ${dl.closedCount} closed${cappedTag})`;
+        }
+      } else {
+        const openCapTag = (detailLoaded && dl.openCapped) ? ' · capped' : '';
+        detailSessHead.textContent = `Open sessions (${displaySessions.length}${openCapTag})`;
+      }
+
+      const capText = detailCapNoticeText(dl);
+      if (capText) {
+        detailCapNoticeEl.textContent = capText;
+        detailCapNoticeEl.hidden = false;
+      } else {
+        detailCapNoticeEl.textContent = '';
+        detailCapNoticeEl.hidden = true;
+      }
+
+      const forest = buildSessionForest(displaySessions);
       const frag = doc.createDocumentFragment();
-      for (const s of sessions) frag.append(buildSessionRow(s));
-      if (!sessions.length) {
+      if (forest.length) {
+        frag.append(renderSessionForestNodes(forest, 0));
+      } else {
         const empty = doc.createElement('div');
         empty.className = 'v2-dim';
         empty.style.padding = '8px 4px';
-        if (prog.conductor_id) {
+        if (combinedLoaded) {
+          empty.textContent = `No sessions recorded in Room for ${handle}.`;
+        } else if (prog.conductor_id) {
           empty.textContent = `No open sessions — click to open Conductor ${prog.conductor_id}`;
           empty.style.cursor = 'pointer';
           empty.onclick = () => selectSession(prog.conductor_id);
@@ -1681,9 +1922,9 @@
       }
       detailSessList.replaceChildren(frag);
 
-      // ---- On-demand closed sessions section ----
+      // ---- On-demand closed sessions controls & status ----
       detailClosedSection.replaceChildren();
-      if (!cl || cl.status === 'idle') {
+      if (!dl || (dl.mode === 'open' && dl.status !== 'error')) {
         const btnWrap = doc.createElement('div');
         btnWrap.className = 'v2-closed-controls';
         const loadBtn = doc.createElement('button');
@@ -1692,47 +1933,56 @@
         loadBtn.textContent = 'Load closed sessions';
         loadBtn.onclick = e => {
           e.stopPropagation();
-          void loadClosedSessions(handle);
+          void readProgramDetail(handle, { includeClosed: true });
         };
         btnWrap.append(loadBtn);
         detailClosedSection.append(btnWrap);
-      } else if (cl.status === 'loading') {
+      } else if (dl.status === 'loading') {
         const progEl = doc.createElement('div');
         progEl.className = 'v2-dim v2-closed-loading';
-        progEl.textContent = cl.sessions.length
-          ? `Loading closed sessions… (${cl.sessions.length} loaded)`
-          : 'Loading closed sessions…';
+        progEl.textContent = dl.mode === 'all'
+          ? 'Loading open and closed sessions…'
+          : 'Loading open sessions…';
         detailClosedSection.append(progEl);
-      } else if (cl.status === 'error') {
+      } else if (dl.status === 'error') {
         const errBox = doc.createElement('div');
         errBox.className = 'v2-closed-error';
         const errTxt = doc.createElement('span');
-        errTxt.textContent = `Closed sessions failed to load: ${cl.error || 'unknown error'}`;
+        errTxt.textContent = dl.mode === 'all'
+          ? `Closed sessions failed to load: ${dl.error || 'unknown error'}`
+          : `Program sessions failed to load: ${dl.error || 'unknown error'}`;
         const retryBtn = doc.createElement('button');
         retryBtn.type = 'button';
         retryBtn.className = 'v2-mini v2-closed-retry-btn';
         retryBtn.textContent = 'Retry';
         retryBtn.onclick = e => {
           e.stopPropagation();
-          void loadClosedSessions(handle);
+          void readProgramDetail(handle, { includeClosed: dl.mode === 'all' });
         };
         errBox.append(errTxt, retryBtn);
         detailClosedSection.append(errBox);
-      } else if (cl.status === 'loaded') {
+      } else if (dl.mode === 'all' && dl.status === 'loaded') {
         const headRow = doc.createElement('div');
-        headRow.className = 'v2-section-head v2-closed-head';
-        const headLbl = doc.createElement('span');
-        headLbl.textContent = `Closed sessions (${cl.sessions.length})`;
+        headRow.className = 'v2-closed-controls v2-closed-head';
         const reloadBtn = doc.createElement('button');
         reloadBtn.type = 'button';
         reloadBtn.className = 'v2-mini v2-reload-closed-btn';
         reloadBtn.textContent = '⟳ Reload closed';
-        reloadBtn.title = 'Re-read closed sessions from Room';
+        reloadBtn.title = 'Re-read open and closed sessions from Room';
         reloadBtn.onclick = e => {
           e.stopPropagation();
-          void loadClosedSessions(handle);
+          void readProgramDetail(handle, { includeClosed: true });
         };
-        headRow.append(headLbl, reloadBtn);
+        const openOnlyBtn = doc.createElement('button');
+        openOnlyBtn.type = 'button';
+        openOnlyBtn.className = 'v2-mini v2-open-only-btn';
+        openOnlyBtn.textContent = 'Open only';
+        openOnlyBtn.title = 'Show open sessions only';
+        openOnlyBtn.onclick = e => {
+          e.stopPropagation();
+          void readProgramDetail(handle, { includeClosed: false });
+        };
+        headRow.append(reloadBtn, openOnlyBtn);
         detailClosedSection.append(headRow);
         if (prog.lifecycle == null) {
           const histNote = doc.createElement('div');
@@ -1740,20 +1990,12 @@
           histNote.textContent = 'Showing Room-recorded sessions (pre-cutover OpenCode sessions live in History only).';
           detailClosedSection.append(histNote);
         }
-        const closedList = doc.createElement('div');
-        closedList.className = 'v2-closed-sessions-list';
-        if (!cl.sessions.length) {
+        if (dl.closedCount === 0 && !dl.closedNotLoaded) {
           const none = doc.createElement('div');
-          none.className = 'v2-dim';
-          none.style.padding = '6px 4px';
+          none.className = 'v2-dim v2-closed-note';
           none.textContent = `No closed sessions recorded in Room for ${handle}.`;
-          closedList.append(none);
-        } else {
-          const cFrag = doc.createDocumentFragment();
-          for (const s of cl.sessions) cFrag.append(buildSessionRow(s));
-          closedList.append(cFrag);
+          detailClosedSection.append(none);
         }
-        detailClosedSection.append(closedList);
       }
     }
 
@@ -2181,7 +2423,19 @@
       }
     };
     const onVisChange = () => {
-      if (!doc.hidden && state.visible) void readPrograms(false);
+      if (doc.hidden) {
+        stopDetailRefresh();
+        return;
+      }
+      if (!state.visible) return;
+      if (state.activeProgramHandle) {
+        const includeClosed = Boolean(
+          state.detailLoad && state.detailLoad.handle === state.activeProgramHandle && state.detailLoad.mode === 'all',
+        );
+        void readProgramDetail(state.activeProgramHandle, { includeClosed, silent: true });
+      } else {
+        void readPrograms(false);
+      }
     };
 
     doc.addEventListener('keydown', onKeyDown);
@@ -2192,14 +2446,14 @@
       if (state.destroyed || !ev) return;
       if (ev.type === 'global_marks') {
         if (ev.data && typeof ev.data.sessions === 'object') {
-          adoptClosedMarksFromGlobal(ev.data.sessions);
+          adoptDetailMarksFromGlobal(ev.data.sessions);
         }
         return;
       }
       if (ev.type === 'session_marks') {
         const sid = ev.sessionId || ev.data?.session_id || null;
         if (sid && ev.data && ev.data.session && typeof ev.data.session === 'object') {
-          adoptClosedMarksForSession(sid, ev.data.session);
+          adoptDetailMarksForSession(sid, ev.data.session);
         }
         return;
       }
@@ -2207,9 +2461,9 @@
         const res = ev.result;
         if (res && !res.snapshot_error) {
           if (res.marks && typeof res.marks.sessions === 'object') {
-            adoptClosedMarksFromGlobal(res.marks.sessions);
+            adoptDetailMarksFromGlobal(res.marks.sessions);
           } else if (res.session_marks && res.session_marks.session_id && res.session_marks.session) {
-            adoptClosedMarksForSession(res.session_marks.session_id, res.session_marks.session);
+            adoptDetailMarksForSession(res.session_marks.session_id, res.session_marks.session);
           }
         }
         void readPrograms(true);
@@ -2229,8 +2483,14 @@
         if (state.visible !== next) {
           state.visible = next;
           if (!next) {
+            stopDetailRefresh();
             closeHoverCard();
             closeReportsPopover();
+          } else if (state.activeProgramHandle) {
+            const includeClosed = Boolean(
+              state.detailLoad && state.detailLoad.handle === state.activeProgramHandle && state.detailLoad.mode === 'all',
+            );
+            void readProgramDetail(state.activeProgramHandle, { includeClosed, silent: true });
           } else {
             void readPrograms(true);
           }
@@ -2261,7 +2521,7 @@
       },
       destroy() {
         state.destroyed = true;
-        clearClosedLoad();
+        clearDetailLoad();
         closeHoverCard();
         closeReportsPopover();
         unsubMarks();
@@ -2275,6 +2535,7 @@
 
   globalThis.opcV2Programs = Object.freeze({
     mountV2Programs,
+    buildSessionForest,
     _fmtDuration: fmtDuration,
   });
 })();

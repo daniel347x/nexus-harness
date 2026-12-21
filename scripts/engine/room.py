@@ -3151,7 +3151,7 @@ class Room:
     #   id=engine-room@Room.sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Program-bounded session keyset page over idx_sessions_program_live_state, optionally filtered by running or stopped, ordered by immutable id with limit at most 500. Preserve each row's independent process projection and expose no retired close filter.,
+    #   comment=Program-bounded session keyset page over idx_sessions_program_live_state, optionally filtered by running or stopped, default ordered by immutable id ASC or opt-in newest_first (last_activity_at DESC, id DESC with NULLs last) with limit at most 500. Preserve each row's independent process projection, existing default ASC order/cursor, and expose no retired close filter.,
     # ]
     @_query
     def sessions(
@@ -3159,31 +3159,46 @@ class Room:
         *,
         program: str,
         live_state: str | None = None,
+        newest_first: bool = False,
         limit: int = 200,
         cursor: str | None = None,
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Program-bounded keyset page, optionally filtered by recorded live state."""
+        """Program-bounded keyset page, optionally filtered by recorded live state and opt-in newest_first order."""
         pid = _ap_handle(program)
         if live_state is not None and live_state not in ("running", "stopped"):
             raise ValueError("live_state must be running or stopped")
         limit = _limit(limit)
         if limit > 500:
             raise ValueError("limit must be at most 500")
-        after_id = self._text_cursor("sessions", cursor)
 
         where = ["program = ?"]
         args: list[Any] = [pid]
         if live_state is not None:
             where.append("live_state = ?")
             args.append(live_state)
-        if after_id is not None:
-            where.append("id > ?")
-            args.append(after_id)
+        if newest_first:
+            after = _uncursor("sessions_desc", cursor)
+            if after is not None:
+                if not isinstance(after, list) or len(after) != 2 or not isinstance(after[1], str):
+                    raise ValueError("invalid cursor for this question")
+                if after[0] is None:
+                    where.append("(last_activity_at IS NULL AND id < ?)")
+                    args.append(after[1])
+                else:
+                    where.append("(last_activity_at < ? OR (last_activity_at = ? AND id < ?) OR last_activity_at IS NULL)")
+                    args.extend([after[0], after[0], after[1]])
+            order_sql = "ORDER BY last_activity_at DESC, id DESC"
+        else:
+            after_id = self._text_cursor("sessions", cursor)
+            if after_id is not None:
+                where.append("id > ?")
+                args.append(after_id)
+            order_sql = "ORDER BY id ASC"
         sql = (
             "SELECT * FROM sessions INDEXED BY idx_sessions_program_live_state "
-            f"WHERE {' AND '.join(where)} ORDER BY id ASC LIMIT ?"
+            f"WHERE {' AND '.join(where)} {order_sql} LIMIT ?"
         )
         args.append(limit + 1)
 
@@ -3209,7 +3224,13 @@ class Room:
                 )
                 for row in page
             ]
-            next_cursor = _cursor("sessions", items[-1]["id"]) if (more and items) else None
+            if newest_first:
+                next_cursor = (
+                    _cursor("sessions_desc", [page[-1]["last_activity_at"], page[-1]["id"]])
+                    if (more and page) else None
+                )
+            else:
+                next_cursor = _cursor("sessions", items[-1]["id"]) if (more and items) else None
             return self._answer(items=items, more=more, cursor=next_cursor)
 
         if tx is not None:

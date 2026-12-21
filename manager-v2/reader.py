@@ -256,7 +256,7 @@ def _pick_recorded(candidates: list[tuple[str, Any]], *, pick: str = "max") -> t
 #   id=opc-v2@session_meta,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Project one Room session dict for /api/v2 endpoints (spec [ap:40QKKD] §2.2): carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), live_state, last_activity_at, stop_act_generation, ended_by_act, purge_state, state ('closed' when live_state == 'stopped' else 'open'), process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name; context comes from session_context through format_context_status with window_tokens as effective_window, recorded_window_tokens as the recorded size, supported_window_source, and no planning_reference.,
+#   comment=Project one Room session dict for /api/v2 endpoints (spec [ap:40QKKD] §2.2): carries id, runtime, parent/parent_id, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), live_state, last_activity_at, stop_act_generation, ended_by_act, purge_state, state ('closed' when live_state == 'stopped' else 'open'), process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name; context comes from session_context through format_context_status with window_tokens as effective_window, recorded_window_tokens as the recorded size, supported_window_source, and no planning_reference.,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
     """Project recorded Room facts for the App, with context projected through the one formatter."""
@@ -1104,11 +1104,30 @@ def _time_spark(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "seat_count": len(starts), "active_count": len(starts), "buckets": buckets}
 
 
+def _open_forest_roots(projected: list[dict[str, Any]], *, limit: int = 3) -> list[dict[str, Any]]:
+    """Top-level roots of a program's already-fetched open sessions, from recorded parent only (capped at limit)."""
+    if not projected:
+        return []
+    open_ids = {s["id"] for s in projected if isinstance(s.get("id"), str) and s["id"]}
+    roots = [
+        s for s in projected
+        if not (isinstance(s.get("parent"), str) and s["parent"] and s["parent"] != s.get("id") and s["parent"] in open_ids)
+    ]
+    # Defensive cycle fallback: never hide all open seats if recorded parents form a cycle.
+    candidates = roots if roots else list(projected)
+    candidates.sort(key=lambda s: (
+        s.get("last_activity_at") is None,
+        -(float(s["last_activity_at"]) if isinstance(s.get("last_activity_at"), (int, float)) else 0.0),
+        str(s.get("id") or ""),
+    ))
+    return candidates[:limit]
+
+
 # @beacon[
 #   id=opc-v2@programs_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,
 #   kind=ast,
-#   comment=Build the selected Programs view (1h/6h/24h/7d or starred/pinned/bookmarked; no unbounded all) through indexed Room selection including sealed programs with a local 1,000-program pager cap and one bounded newest-first Room.stopped_sessions read (200 cap, live=False) for closed freestanding seats in timed views. Restrict marks to returned programs and sessions; report programs_capped and recent_seats_capped/next_cursor honestly without global drains, per-program fan-out, cache or polling.,
+#   comment=Build the selected Programs view (1h/6h/24h/7d or starred/pinned/bookmarked; no unbounded all) through indexed Room selection including sealed programs with a local 1,000-program pager cap and one bounded newest-first Room.stopped_sessions read (200 cap, live=False) for closed freestanding seats in timed views. Derive seat_cards from the top-level roots (up to 3) of each program's already-fetched open sessions using recorded parent only (zero extra queries/fields). Restrict marks to returned programs and sessions; report programs_capped and recent_seats_capped/next_cursor honestly without global drains, per-program fan-out, cache or polling.,
 # ]
 def programs_payload(room: Room, *, view: str = "24h") -> dict[str, Any]:
     """Selected Room programs (incl. sealed, capped locally) and bounded closed freestanding seats for timed views."""
@@ -1208,7 +1227,7 @@ def programs_payload(room: Room, *, view: str = "24h") -> dict[str, Any]:
             "session_count": len(projected),
             "active_sessions": [row.get("id") for row in members],
             "sessions": projected,
-            "seat_cards": projected[:3],
+            "seat_cards": _open_forest_roots(projected, limit=3),
             "seat_count": len(projected),
             "time_spark": _time_spark(members),
             "token_spark": dict(TOKEN_SPARK),
@@ -1262,7 +1281,7 @@ def programs_payload(room: Room, *, view: str = "24h") -> dict[str, Any]:
 #   id=opc-v2@program_sessions_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,opc-session-lifecycle,
 #   kind=ast,
-#   comment=On-demand program session page verifies the exact program and reads its live-state keyset through Room. Select marks only for that returned page before session_meta; preserve cursor, limits, errors and every requested member without a global mark drain.,
+#   comment=On-demand program session page verifies the exact program and reads its program-bounded Room.sessions slice(s) (scope='open' live=True, scope='closed' live=False, or bounded open-first scope='all' with newest_first filling remaining budget from closed live=False without implying unqueried closed rows absent when open fills the bound). Select marks only for returned sessions before session_meta; preserve cursor, limits, errors and every requested member without a global mark drain.,
 # ]
 def program_sessions_payload(
     room: Room,
@@ -1271,12 +1290,15 @@ def program_sessions_payload(
     scope: str = "closed",
     limit: int = 500,
     cursor: str | None = None,
+    newest_first: bool = False,
 ) -> dict[str, Any]:
-    """`GET /api/v2/programs/<P>/sessions`: on-demand keyset-paged program sessions via Room."""
-    if scope not in ("closed", "open"):
-        raise MarkBridgeError(400, "schema", f"scope must be 'closed' or 'open', got {scope!r}")
+    """`GET /api/v2/programs/<P>/sessions`: on-demand bounded program sessions via Room."""
+    if scope not in ("closed", "open", "all"):
+        raise MarkBridgeError(400, "schema", f"scope must be 'closed', 'open', or 'all', got {scope!r}")
     if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 500):
         raise MarkBridgeError(400, "schema", f"limit must be an integer between 1 and 500, got {limit!r}")
+    if scope == "all" and cursor is not None:
+        raise MarkBridgeError(400, "schema", "cursor is not supported with scope='all'")
     program = room.program(handle, live=False)
     if not (isinstance(program, dict) and program.get("ok") is True):
         err_obj = program.get("error") if isinstance(program, dict) else None
@@ -1286,28 +1308,78 @@ def program_sessions_payload(
         raise _room_failure(program, "Room.program")
     if program.get("data") is None:
         raise MarkBridgeError(404, "not_found", f"program not found: {handle}")
-    try:
-        answer = room.sessions(
-            program=handle,
-            live_state=("stopped" if scope == "closed" else "running"),
-            limit=limit,
-            cursor=cursor,
-            live=True,
+
+    def _run_sessions(*, live_state: str, req_limit: int, req_cursor: str | None, req_nf: bool, live: bool) -> tuple[list[dict[str, Any]], bool, str | None]:
+        try:
+            answer = room.sessions(
+                program=handle,
+                live_state=live_state,
+                newest_first=req_nf,
+                limit=req_limit,
+                cursor=req_cursor,
+                live=live,
+            )
+        except ValueError as err:
+            raise MarkBridgeError(400, "schema", str(err)) from None
+        if not (isinstance(answer, dict) and answer.get("ok") is True):
+            err_obj = answer.get("error") if isinstance(answer, dict) else None
+            code = str((err_obj or {}).get("code") or (answer.get("code") if isinstance(answer, dict) else "") or "")
+            msg = str((err_obj or {}).get("message") or (answer.get("message") if isinstance(answer, dict) else "") or "Room.sessions failed")
+            if code == "invalid_argument":
+                raise MarkBridgeError(400, "schema", msg)
+            raise MarkBridgeError(503, code or "room_unavailable", msg)
+        items = answer.get("items")
+        if not isinstance(items, list):
+            raise MarkBridgeError(503, "room_unavailable", "Room.sessions returned non-list items")
+        more = bool(answer.get("has_more"))
+        next_cur = answer.get("next_cursor") if more else None
+        return items, more, next_cur
+
+    if scope == "all":
+        open_items, open_capped, _ = _run_sessions(
+            live_state="running", req_limit=limit, req_cursor=None, req_nf=True, live=True,
         )
-    except ValueError as err:
-        raise MarkBridgeError(400, "schema", str(err)) from None
-    if not (isinstance(answer, dict) and answer.get("ok") is True):
-        err_obj = answer.get("error") if isinstance(answer, dict) else None
-        code = str((err_obj or {}).get("code") or (answer.get("code") if isinstance(answer, dict) else "") or "")
-        msg = str((err_obj or {}).get("message") or (answer.get("message") if isinstance(answer, dict) else "") or "Room.sessions failed")
-        if code == "invalid_argument":
-            raise MarkBridgeError(400, "schema", msg)
-        raise MarkBridgeError(503, code or "room_unavailable", msg)
-    items = answer.get("items")
-    if not isinstance(items, list):
-        raise MarkBridgeError(503, "room_unavailable", "Room.sessions returned non-list items")
-    has_more = bool(answer.get("has_more"))
-    next_cursor = answer.get("next_cursor") if has_more else None
+        rem = limit - len(open_items)
+        if rem > 0:
+            closed_items, closed_capped, _ = _run_sessions(
+                live_state="stopped", req_limit=rem, req_cursor=None, req_nf=True, live=False,
+            )
+            closed_not_loaded = False
+        else:
+            closed_items = []
+            closed_capped = False
+            closed_not_loaded = True
+        items = open_items + closed_items
+        marks = marks_bridge.read_global_marks(
+            marks_bridge.USE_DEFAULT_ENGINE_DB, room=room,
+            program_ids=[], session_ids=[row["id"] for row in items],
+        )
+        session_marks = marks.get("sessions") or {}
+        projected = [session_meta(row, session_marks.get(row.get("id"))) for row in items]
+        return {
+            "ok": True,
+            "program": handle,
+            "scope": "all",
+            "sessions": projected,
+            "count": len(projected),
+            "open_count": len(open_items),
+            "closed_count": len(closed_items),
+            "limit": limit,
+            "has_more": bool(open_capped or closed_capped),
+            "open_capped": open_capped,
+            "closed_capped": closed_capped,
+            "closed_not_loaded": closed_not_loaded,
+            "next_cursor": None,
+            "as_of": time.time(),
+        }
+
+    items, has_more, next_cursor = _run_sessions(
+        live_state=("stopped" if scope == "closed" else "running"),
+        req_limit=limit,
+        req_cursor=cursor,
+        req_nf=bool(newest_first),
+        live=(scope == "open"),
+    )
     marks = marks_bridge.read_global_marks(
         marks_bridge.USE_DEFAULT_ENGINE_DB, room=room,
         program_ids=[], session_ids=[row["id"] for row in items],
@@ -1320,6 +1392,7 @@ def program_sessions_payload(
         "scope": scope,
         "sessions": projected,
         "count": len(projected),
+        "limit": limit,
         "has_more": has_more,
         "next_cursor": next_cursor,
         "as_of": time.time(),

@@ -348,6 +348,13 @@ def dispatch(handler: Any, path: str, query: Any = "") -> bool:
                 if limit is None or not (1 <= limit <= 500):
                     raise MarkBridgeError(400, "schema", f"limit must be between 1 and 500, got {limit!r}")
                 cursor = fields.get("cursor") or None
+                raw_nf = fields.get("newest_first")
+                if raw_nf in (None, "", "0", "false", "no"):
+                    newest_first = False
+                elif raw_nf in ("1", "true", "yes"):
+                    newest_first = True
+                else:
+                    raise MarkBridgeError(400, "schema", f"newest_first must be boolean, got {raw_nf!r}")
                 with _request_room(handler) as room:
                     payload = reader.program_sessions_payload(
                         room,
@@ -355,6 +362,7 @@ def dispatch(handler: Any, path: str, query: Any = "") -> bool:
                         scope=scope,
                         limit=limit,
                         cursor=cursor,
+                        newest_first=newest_first,
                     )
                 _json(handler, 200, payload)
                 return True

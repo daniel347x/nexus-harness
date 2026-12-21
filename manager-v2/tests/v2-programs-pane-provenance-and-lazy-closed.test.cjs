@@ -364,72 +364,71 @@ test('activity listing: a late previous-window answer cannot replace the current
 });
 
 for (const mode of ['desktop', 'phone']) {
-  test(`Programs pane (${mode}): unambiguous open counts, provenance chips, zero eager closed scan, complete 2-page lazy load & errors`, async () => {
+  test(`Programs pane (${mode}): unambiguous open counts, provenance chips, zero eager closed scan, bounded combined load & errors`, async () => {
     const nowSec = Math.floor(Date.now() / 1000);
-    let sessionCallMode = 'two-page';
+    let sessionCallMode = 'combined';
     const sessionCalls = [];
+    const basePayload = sampleProgramsPayload();
+    const openActSessions = basePayload.programs[0].sessions;
+    const closedActSessions = [
+      {
+        id: 'ses_closed_1', runtime: 'opencode', role: 'worker', row: 'AUDIT_IMPL.findings',
+        state: 'closed', model: null, requested_model: 'openai/gpt-6.1-sol', effort: 'high',
+        started_at: nowSec - 5000, started_ms: (nowSec - 5000) * 1000,
+        live_state: 'stopped', last_activity_at: nowSec - 4000, last_recorded_at: nowSec - 4000,
+        last_recorded_ms: (nowSec - 4000) * 1000, last_recorded_basis: 'last_activity_at',
+        display_name: 'Closed Auditor',
+        marks: { starred: false, pinned: false, name: 'Closed Auditor', tags: ['t1'] },
+      },
+      {
+        id: 'cc_closed_2', runtime: 'claude', role: 'worker', row: 'SPEC_AUTHOR.write',
+        state: 'closed', model: 'anthropic/claude-opus-5-5', requested_model: 'anthropic/claude-opus-5-5', effort: 'xhigh',
+        started_at: nowSec - 6000, started_ms: (nowSec - 6000) * 1000,
+        live_state: 'stopped', last_activity_at: nowSec - 5200, last_recorded_at: nowSec - 5200,
+        last_recorded_ms: (nowSec - 5200) * 1000, last_recorded_basis: 'last_activity_at',
+        display_name: 'Closed Author',
+        marks: { starred: false, pinned: false, name: 'Closed Author', tags: [] },
+      },
+    ];
 
     const h = buildHarness({
       mode,
-      programsPayload: sampleProgramsPayload(),
+      programsPayload: basePayload,
       sessionsHandler(parsed) {
-        const cursor = parsed.searchParams.get('cursor');
+        const scope = parsed.searchParams.get('scope');
         sessionCalls.push(parsed.pathname + parsed.search);
-        if (sessionCallMode === 'error-503') {
-          return { ok: false, status: 503, json: async () => ({ ok: false, error: 'Room unavailable' }) };
-        }
-        if (sessionCallMode === 'repeat-cursor') {
+        if (scope === 'open') {
+          const isPre = parsed.pathname.includes('PRE000');
+          const rows = isPre ? [] : openActSessions;
           return {
             ok: true, status: 200,
             json: async () => ({
-              ok: true, program: '[ap:ACT100]', scope: 'closed', count: 1,
-              has_more: true, next_cursor: 'cur-stuck',
-              sessions: [{
-                id: 'ses_c_stuck', runtime: 'opencode', role: 'worker', row: 'IMPL.primary',
-                state: 'closed', live_state: 'stopped', last_activity_at: nowSec - 500, started_at: nowSec - 800, started_ms: (nowSec - 800) * 1000,
-                display_name: 'Stuck', marks: { starred: false, pinned: false, name: null, tags: [] },
-              }],
+              ok: true, program: isPre ? '[ap:PRE000]' : '[ap:ACT100]', scope: 'open', count: rows.length,
+              limit: 300, has_more: false, next_cursor: null, sessions: rows,
             }),
           };
+        }
+        if (sessionCallMode === 'error-503') {
+          return { ok: false, status: 503, json: async () => ({ ok: false, error: 'Room unavailable' }) };
         }
         if (sessionCallMode === 'empty') {
           return {
             ok: true, status: 200,
-            json: async () => ({ ok: true, program: '[ap:PRE000]', scope: 'closed', count: 0, has_more: false, next_cursor: null, sessions: [] }),
-          };
-        }
-        if (!cursor) {
-          return {
-            ok: true, status: 200,
             json: async () => ({
-              ok: true, program: '[ap:ACT100]', scope: 'closed', count: 1,
-              has_more: true, next_cursor: 'cur-p2',
-              sessions: [{
-                id: 'ses_closed_1', runtime: 'opencode', role: 'worker', row: 'AUDIT_IMPL.findings',
-                state: 'closed', model: null, requested_model: 'openai/gpt-6.1-sol', effort: 'high',
-                started_at: nowSec - 5000, started_ms: (nowSec - 5000) * 1000,
-                live_state: 'stopped', last_activity_at: nowSec - 4000, last_recorded_at: nowSec - 4000,
-                last_recorded_ms: (nowSec - 4000) * 1000, last_recorded_basis: 'last_activity_at',
-                display_name: 'Closed Auditor',
-                marks: { starred: false, pinned: false, name: 'Closed Auditor', tags: ['t1'] },
-              }],
+              ok: true, program: '[ap:PRE000]', scope: 'all', count: 0, open_count: 0, closed_count: 0,
+              limit: 300, has_more: false, open_capped: false, closed_capped: false, closed_not_loaded: false,
+              next_cursor: null, sessions: [],
             }),
           };
         }
+        const combined = [...openActSessions, ...closedActSessions];
         return {
           ok: true, status: 200,
           json: async () => ({
-            ok: true, program: '[ap:ACT100]', scope: 'closed', count: 1,
-            has_more: false, next_cursor: null,
-            sessions: [{
-              id: 'cc_closed_2', runtime: 'claude', role: 'worker', row: 'SPEC_AUTHOR.write',
-              state: 'closed', model: 'anthropic/claude-opus-5-5', requested_model: 'anthropic/claude-opus-5-5', effort: 'xhigh',
-              started_at: nowSec - 6000, started_ms: (nowSec - 6000) * 1000,
-              live_state: 'stopped', last_activity_at: nowSec - 5200, last_recorded_at: nowSec - 5200,
-              last_recorded_ms: (nowSec - 5200) * 1000, last_recorded_basis: 'last_activity_at',
-              display_name: 'Closed Author',
-              marks: { starred: false, pinned: false, name: 'Closed Author', tags: [] },
-            }],
+            ok: true, program: '[ap:ACT100]', scope: 'all', count: combined.length,
+            open_count: openActSessions.length, closed_count: closedActSessions.length, limit: 300,
+            has_more: false, open_capped: false, closed_capped: false, closed_not_loaded: false,
+            next_cursor: null, sessions: combined,
           }),
         };
       },
@@ -460,33 +459,34 @@ for (const mode of ['desktop', 'phone']) {
     assert.match(seatLines[1].querySelector('.v2-seat-meta').textContent, /gemini-4-neon/);
     assert.doesNotMatch(seatLines[1].querySelector('.v2-seat-meta').textContent, /\(req\)/);
 
-    // 3. Zero eager closed-session fetch on pollPrograms OR openProgramDetail!
+    // 3. Zero eager closed-session fetch on pollPrograms OR openProgramDetail (open detail fetches scope=open only).
     assert.equal(sessionCalls.length, 0);
     actCard.onclick();
     await flush();
-    assert.equal(sessionCalls.length, 0, 'Opening program detail must NOT auto-fetch closed sessions');
+    await flush();
+    assert.equal(sessionCalls.length, 1, 'Opening program detail reads one bounded scope=open slice');
+    assert.match(sessionCalls[0], /scope=open&limit=300&newest_first=1/);
+    assert.equal(sessionCalls.filter(u => /scope=(?:closed|all)/.test(u)).length, 0, 'Opening detail must NOT auto-fetch closed sessions');
 
     // Detail header says '2 open' (NOT '0 sessions' or '2 active · 2 sessions').
     const detailHeader = h.host.querySelector('.v2-detail-header');
     assert.match(detailHeader.allText(), /\b2 open\b/);
     assert.doesNotMatch(detailHeader.allText(), /\b2 active\b/);
 
-    // 4. Explicit tap on Load closed sessions drains both pages completely.
+    // 4. Explicit tap on Load closed sessions makes ONE bounded scope=all read into ONE unified forest.
     const loadBtn = h.host.querySelector('.v2-load-closed-btn');
     assert.ok(loadBtn, 'Detail view must have Load closed sessions button');
     loadBtn.onclick({ stopPropagation() {} });
     await flush();
     await flush();
-    await flush();
 
-    assert.equal(sessionCalls.length, 2, 'Two-page pagination must drain all pages');
-    assert.match(sessionCalls[0], /scope=closed&limit=500/);
-    assert.match(sessionCalls[1], /cursor=cur-p2/);
+    assert.equal(sessionCalls.filter(u => /scope=all/.test(u)).length, 1, 'Load closed issues one bounded scope=all read');
+    assert.match(sessionCalls.at(-1), /scope=all&limit=300/);
     assert.match(detailHeader.allText(), /2 open · 2 closed/);
 
-    const closedListEl = h.host.querySelector('.v2-closed-sessions-list');
-    assert.ok(closedListEl, 'closed sessions list must be rendered');
-    const closedRows = closedListEl.querySelectorAll('.v2-sess-row');
+    const forestEl = h.host.querySelector('.v2-program-sessions-list');
+    assert.ok(forestEl, 'unified sessions forest must be rendered');
+    const closedRows = forestEl.querySelectorAll('.v2-sess-row').filter(r => r.classList.contains('v2-sess-closed'));
     assert.equal(closedRows.length, 2);
     // Closed rows have NO close (⏹) button!
     for (const r of closedRows) {
@@ -500,7 +500,7 @@ for (const mode of ['desktop', 'phone']) {
     // Subsequent pollPrograms does NOT auto-refetch closed sessions.
     await h.ctrl.refresh(true);
     await flush();
-    assert.equal(sessionCalls.length, 2, 'pollPrograms must NEVER auto-refetch closed sessions');
+    assert.equal(sessionCalls.filter(u => /scope=all/.test(u)).length, 1, 'pollPrograms must NEVER auto-refetch closed sessions');
 
     // 5. Navigating back clears closed state; card-level Closed tap opens detail & triggers load.
     h.ctrl.closeProgram();
@@ -514,20 +514,9 @@ for (const mode of ['desktop', 'phone']) {
     const errEl = h.host.querySelector('.v2-closed-error');
     assert.ok(errEl, 'HTTP 503 must render visible error banner');
     assert.match(errEl.allText(), /Room unavailable|503|failed/i);
+    assert.ok(h.host.querySelector('.v2-closed-retry-btn'), 'Error banner must provide Retry button');
 
-    // 6. Repeated cursor transitions to visible error (never infinite loop / silent truncation).
-    sessionCallMode = 'repeat-cursor';
-    const retryBtn = h.host.querySelector('.v2-closed-retry-btn');
-    assert.ok(retryBtn, 'Error banner must provide Retry button');
-    retryBtn.onclick({ stopPropagation() {} });
-    await flush();
-    await flush();
-    await flush();
-    const repeatErr = h.host.querySelector('.v2-closed-error');
-    assert.ok(repeatErr, 'Repeated cursor must show visible error');
-    assert.match(repeatErr.allText(), /cursor/i);
-
-    // 7. Pre-cutover program empty closed load shows honest empty state + History boundary note.
+    // 6. Pre-cutover program empty closed load shows honest empty state + History boundary note.
     h.ctrl.closeProgram();
     await flush();
     sessionCallMode = 'empty';
@@ -668,56 +657,82 @@ for (const mode of ['desktop', 'phone']) {
         programsPayload: holdProgramsPoll
           ? () => holdProgramsPoll(makePrograms)
           : makePrograms,
-        sessionsHandler() {
+        sessionsHandler(parsed) {
+          const scope = parsed.searchParams.get('scope');
+          const openRows = makePrograms().programs[0].sessions;
+          if (scope === 'open') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                program: '[ap:ACT100]',
+                scope: 'open',
+                count: openRows.length,
+                limit: 300,
+                has_more: false,
+                next_cursor: null,
+                sessions: openRows,
+              }),
+            };
+          }
           closedReads += 1;
+          const closedRows = [
+            {
+              id: witnessSid,
+              runtime: 'opencode',
+              role: 'worker',
+              row: 'IMPL.primary',
+              state: 'closed',
+              label: 'Original Worker Label',
+              title: 'Original Worker Label',
+              started_at: nowSec - 5000,
+              started_ms: (nowSec - 5000) * 1000,
+              live_state: 'stopped',
+              last_activity_at: nowSec - 4000,
+              last_recorded_at: nowSec - 4000,
+              last_recorded_ms: (nowSec - 4000) * 1000,
+              last_recorded_basis: 'last_activity_at',
+              display_name: 'Original Worker Label',
+              marks: backend.cloneEntry(witnessSid),
+            },
+            {
+              id: peerSid,
+              runtime: 'claude',
+              role: 'worker',
+              row: 'AUDIT_IMPL.findings',
+              state: 'closed',
+              label: 'Peer Raw',
+              title: 'Peer Raw',
+              started_at: nowSec - 6000,
+              started_ms: (nowSec - 6000) * 1000,
+              live_state: 'stopped',
+              last_activity_at: nowSec - 5000,
+              last_recorded_at: nowSec - 5000,
+              last_recorded_ms: (nowSec - 5000) * 1000,
+              last_recorded_basis: 'last_activity_at',
+              display_name: 'Peer Closed',
+              marks: backend.cloneEntry(peerSid),
+            },
+          ];
+          const combined = [...openRows, ...closedRows];
           return {
             ok: true,
             status: 200,
             json: async () => ({
               ok: true,
               program: '[ap:ACT100]',
-              scope: 'closed',
-              count: 2,
+              scope: 'all',
+              count: combined.length,
+              open_count: openRows.length,
+              closed_count: closedRows.length,
+              limit: 300,
               has_more: false,
+              open_capped: false,
+              closed_capped: false,
+              closed_not_loaded: false,
               next_cursor: null,
-              sessions: [
-                {
-                  id: witnessSid,
-                  runtime: 'opencode',
-                  role: 'worker',
-                  row: 'IMPL.primary',
-                  state: 'closed',
-                  label: 'Original Worker Label',
-                  title: 'Original Worker Label',
-                  started_at: nowSec - 5000,
-                  started_ms: (nowSec - 5000) * 1000,
-                  live_state: 'stopped',
-                  last_activity_at: nowSec - 4000,
-                  last_recorded_at: nowSec - 4000,
-                  last_recorded_ms: (nowSec - 4000) * 1000,
-                  last_recorded_basis: 'last_activity_at',
-                  display_name: 'Original Worker Label',
-                  marks: backend.cloneEntry(witnessSid),
-                },
-                {
-                  id: peerSid,
-                  runtime: 'claude',
-                  role: 'worker',
-                  row: 'AUDIT_IMPL.findings',
-                  state: 'closed',
-                  label: 'Peer Raw',
-                  title: 'Peer Raw',
-                  started_at: nowSec - 6000,
-                  started_ms: (nowSec - 6000) * 1000,
-                  live_state: 'stopped',
-                  last_activity_at: nowSec - 5000,
-                  last_recorded_at: nowSec - 5000,
-                  last_recorded_ms: (nowSec - 5000) * 1000,
-                  last_recorded_basis: 'last_activity_at',
-                  display_name: 'Peer Closed',
-                  marks: backend.cloneEntry(peerSid),
-                },
-              ],
+              sessions: combined,
             }),
           };
         },
@@ -746,7 +761,7 @@ for (const mode of ['desktop', 'phone']) {
       assert.equal(closedReads, 1, 'Closed sessions load once on explicit tap');
 
       const findClosedRow = sid => h.host
-        .querySelector('.v2-closed-sessions-list')
+        .querySelector('.v2-program-sessions-list')
         .querySelectorAll('.v2-sess-row')
         .find(r => r.dataset.sid === sid);
       const witnessRow = () => findClosedRow(witnessSid);
@@ -940,33 +955,59 @@ for (const mode of ['desktop', 'phone']) {
     const h = buildHarness({
       mode,
       programsPayload: makePrograms,
-      sessionsHandler() {
+      sessionsHandler(parsed) {
+        const scope = parsed.searchParams.get('scope');
+        const openRows = makePrograms().programs[0].sessions;
+        if (scope === 'open') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              program: '[ap:ACT100]',
+              scope: 'open',
+              count: openRows.length,
+              limit: 300,
+              has_more: false,
+              next_cursor: null,
+              sessions: openRows,
+            }),
+          };
+        }
         closedReads += 1;
+        const closedRowObj = {
+          id: closedSid,
+          runtime: 'opencode',
+          role: 'worker',
+          row: 'IMPL.primary',
+          state: 'closed',
+          label: 'Closed Error Witness',
+          title: 'Closed Error Witness',
+          started_at: nowSec - 5000,
+          started_ms: (nowSec - 5000) * 1000,
+          live_state: 'stopped',
+          last_activity_at: nowSec - 4000,
+          display_name: 'Closed Error Witness',
+          marks: backend.cloneEntry(closedSid),
+        };
+        const combined = [...openRows, closedRowObj];
         return {
           ok: true,
           status: 200,
           json: async () => ({
             ok: true,
             program: '[ap:ACT100]',
-            scope: 'closed',
-            count: 1,
+            scope: 'all',
+            count: combined.length,
+            open_count: openRows.length,
+            closed_count: 1,
+            limit: 300,
             has_more: false,
+            open_capped: false,
+            closed_capped: false,
+            closed_not_loaded: false,
             next_cursor: null,
-            sessions: [{
-              id: closedSid,
-              runtime: 'opencode',
-              role: 'worker',
-              row: 'IMPL.primary',
-              state: 'closed',
-              label: 'Closed Error Witness',
-              title: 'Closed Error Witness',
-              started_at: nowSec - 5000,
-              started_ms: (nowSec - 5000) * 1000,
-              live_state: 'stopped',
-              last_activity_at: nowSec - 4000,
-              display_name: 'Closed Error Witness',
-              marks: backend.cloneEntry(closedSid),
-            }],
+            sessions: combined,
           }),
         };
       },
@@ -1008,7 +1049,7 @@ for (const mode of ['desktop', 'phone']) {
       .querySelectorAll('.v2-sess-row')
       .find(r => r.dataset.sid === openSid);
     const closedRow = () => h.host
-      .querySelector('.v2-closed-sessions-list')
+      .querySelector('.v2-program-sessions-list')
       .querySelectorAll('.v2-sess-row')
       .find(r => r.dataset.sid === closedSid);
     const actionsOf = row => row.querySelector('.v2-sess-actions').children;
@@ -1189,20 +1230,35 @@ for (const mode of ['desktop', 'phone']) {
     const h = buildHarness({
       mode,
       programsPayload: payload,
-      sessionsHandler() {
+      sessionsHandler(parsed) {
+        const scope = parsed.searchParams.get('scope');
+        const openRows = payload.programs[0].sessions;
+        if (scope === 'open') {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              ok: true, program: '[ap:SHW100]', scope: 'open', count: openRows.length,
+              limit: 300, has_more: false, next_cursor: null, sessions: openRows,
+            }),
+          };
+        }
+        const closedRowObj = {
+          id: 'ses_sh_closed', runtime: 'opencode', role: 'worker', row: 'AUDIT_IMPL.findings',
+          state: 'closed', model: null, requested_model: 'openai/gpt-6.1-sol', effort: 'high',
+          started_at: nowSec - 5000, started_ms: (nowSec - 5000) * 1000,
+          live_state: 'stopped', last_activity_at: nowSec - 4000, last_recorded_at: nowSec - 4000,
+          last_recorded_ms: (nowSec - 4000) * 1000, last_recorded_basis: 'last_activity_at',
+          shows: null, turn: null, turn_live: null,
+          display_name: 'Closed Shows', marks: { starred: false, pinned: false, name: 'Closed Shows', tags: [] },
+        };
+        const combined = [...openRows, closedRowObj];
         return {
           ok: true, status: 200,
           json: async () => ({
-            ok: true, program: '[ap:SHW100]', scope: 'closed', count: 1, has_more: false, next_cursor: null,
-            sessions: [{
-              id: 'ses_sh_closed', runtime: 'opencode', role: 'worker', row: 'AUDIT_IMPL.findings',
-              state: 'closed', model: null, requested_model: 'openai/gpt-6.1-sol', effort: 'high',
-              started_at: nowSec - 5000, started_ms: (nowSec - 5000) * 1000,
-              live_state: 'stopped', last_activity_at: nowSec - 4000, last_recorded_at: nowSec - 4000,
-              last_recorded_ms: (nowSec - 4000) * 1000, last_recorded_basis: 'last_activity_at',
-              shows: null, turn: null, turn_live: null,
-              display_name: 'Closed Shows', marks: { starred: false, pinned: false, name: 'Closed Shows', tags: [] },
-            }],
+            ok: true, program: '[ap:SHW100]', scope: 'all', count: combined.length,
+            open_count: openRows.length, closed_count: 1, limit: 300,
+            has_more: false, open_capped: false, closed_capped: false, closed_not_loaded: false,
+            next_cursor: null, sessions: combined,
           }),
         };
       },
@@ -1334,7 +1390,7 @@ for (const mode of ['desktop', 'phone']) {
     assert.match(loadedTimes.title, /Last recorded \(stopped_at\): /);
 
     // A stopped row whose projection carries no shows gets no turn word; its activity basis label stays (§2.1 / §2.2).
-    const closedRow = h.host.querySelector('.v2-closed-sessions-list').querySelectorAll('.v2-sess-row')[0];
+    const closedRow = h.host.querySelector('.v2-program-sessions-list').querySelectorAll('.v2-sess-row').find(r => r.dataset.sid === 'ses_sh_closed');
     const closedText = closedRow.querySelector('.v2-sess-sub').querySelector('span').textContent;
     assert.match(closedText, /· high · started 1h · activity 1h$/);
     assert.doesNotMatch(closedText, /\b(running|idle|stopped|prompt open)\b/);

@@ -1751,8 +1751,47 @@
 .v2-programs-mount .v2-closed-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
+  flex-wrap: wrap;
   gap: 6px;
+}
+
+.v2-programs-mount .v2-detail-cap-notice {
+  margin: 4px 0 6px;
+  padding: 5px 8px;
+  font-size: 11px;
+  line-height: 1.35;
+  border-radius: 4px;
+  background: #2b2316;
+  color: #f3d59c;
+  border: 1px solid #6b5328;
+}
+
+.v2-programs-mount .v2-tree-node {
+  min-width: 0;
+}
+
+.v2-programs-mount .v2-tree-children {
+  margin-left: 10px;
+  padding-left: 8px;
+  border-left: 2px solid var(--v2-line);
+}
+
+.v2-programs-mount .v2-tree-children.v2-tree-children-capped {
+  margin-left: 0;
+  padding-left: 6px;
+  border-left-style: dotted;
+}
+
+.v2-programs-mount .v2-sess-row.v2-sess-closed {
+  opacity: 0.86;
+  border-style: dashed;
+}
+
+.v2-programs-mount .v2-parent-fact {
+  font-family: var(--v2-mono);
+  font-size: 10.5px;
+  color: var(--v2-dim);
 }
 
 .v2-programs-mount .v2-closed-loading,
