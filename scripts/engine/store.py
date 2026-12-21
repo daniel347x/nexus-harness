@@ -78,18 +78,18 @@ ALLOWED_MODULE_COMPOSITIONS: frozenset[tuple[str, ...]] = frozenset({
     ("operations", "state"),
     ("purge", "state"),
     ("state", "supervision"),
-    # 3-tuples (6 — non-empty subsets of {alloc, operations, purge, supervision} sorted with state)
+    # 3-tuples (7 — feature subsets with state, including the Desk close composition)
     ("alloc", "operations", "state"),
     ("alloc", "purge", "state"),
     ("alloc", "state", "supervision"),
+    ("desk", "state", "supervision"),
     ("operations", "purge", "state"),
     ("operations", "state", "supervision"),
     ("purge", "state", "supervision"),
-    # 4-tuples (5 — including Desk close with bound F2/F5 X6/X19 fillers)
+    # 4-tuples (4)
     ("alloc", "operations", "purge", "state"),
     ("alloc", "operations", "state", "supervision"),
     ("alloc", "purge", "state", "supervision"),
-    ("desk", "purge", "state", "supervision"),
     ("operations", "purge", "state", "supervision"),
     # 5-tuple (1)
     ("alloc", "operations", "purge", "state", "supervision"),

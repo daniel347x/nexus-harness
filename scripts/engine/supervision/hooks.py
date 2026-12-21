@@ -96,10 +96,10 @@ def _birth_default_auto_resume(
 #   id=engine.supervision.hooks@build_f5_fillers,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=F5 binds birth/resume, seating, claim, card, seal, host-read and recovery gates through its own pointers. Preserve deadline ownership, coverage re-arm, check-in gates and the one-shot crash ledger. X22 retires only base_gone_id on our act; X7 retires both heads at seal. No X6 routing-close or stopped-recipient re-issue remains.,
+#   comment=F5 preserves its own deadline, base-gone and crash-recovery pointers and gates. X22 retires the base ring on our act; X7 retires both heads at seal. Deletion reads use Room.purge and propagate coverage failures, with no private purge reader or recipient-close reissue.,
 # ]
 def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
-    """Build F5's 8 executable `CoreExtensions` hooks bound to `ctx`."""
+    """Build F5's bound Core hooks, using Room for deletion facts."""
 
     def x1_start_or_resume(
         tx: Any,
@@ -403,7 +403,12 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             "SELECT role, seat, started_by_job FROM sessions WHERE id = ?",
             (caller,),
         ).fetchone()
-        if srow is None or state_sessions._is_purged(tx, caller):
+        if srow is None:
+            return None
+        purge_ans = Room.over(tx.store).purge(caller, tx=tx)
+        if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+            raise StateRefused(purge_ans["code"], purge_ans["message"])
+        if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
             return None
 
         if owes_work:

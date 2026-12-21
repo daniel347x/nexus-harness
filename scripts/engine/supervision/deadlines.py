@@ -178,7 +178,7 @@ def _evaluate_adoption_candidate(
     session_id: str,
     expected_deadline_id: int,
 ) -> dict[str, Any] | None:
-    """Evaluate §2.8's complete current-head root/carry adoption predicate inside `tx` or snapshot."""
+    """Evaluate adoption inside the transaction or snapshot, with deletion read through Room.purge."""
     head = tx.execute(
         "SELECT * FROM session_supervision WHERE session = ?",
         (session_id,),
@@ -205,7 +205,12 @@ def _evaluate_adoption_candidate(
         return None
 
     # Condition 1: open, not automatically primary-exempt, and actually owes work.
-    if state_sessions._is_purged(tx, session_id):
+    from ..room import Room
+
+    purge_ans = Room.over(tx.store).purge(session_id, tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         return None
     if subject["seat"] == "role:primary":
         return None
@@ -292,7 +297,7 @@ def _evaluate_adoption_candidate(
 #   id=engine.supervision.deadlines@Deadlines,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Single F5 owner of deadline and base-gone pointers and check-in time. Preserve current-head recognition, coverage recurrence, supervisor routing, exact waiting heads and finite startup adoption. Stopped subjects still owe work and stopped recipients take mail; only purged subjects are excluded. No recipient-close recurrence remains.,
+#   comment=Single F5 owner of deadline and base-gone pointers and check-in time. Preserve recognition, coverage recurrence, routing and finite startup adoption. Read deletion through Room.purge with its coverage refusal; stopped subjects still owe work and stopped recipients take mail. No recipient-close recurrence remains.,
 # ]
 class Deadlines:
     """Single-owner writer of `session_supervision` deadline & base-gone rings (`supervision` + `state`)."""
@@ -498,7 +503,12 @@ class Deadlines:
                 continue
             seen_subjects.add(subject_id)
 
-            if state_sessions._is_purged(tx, subject_id):
+            from ..room import Room
+
+            purge_ans = Room.over(tx.store).purge(subject_id, tx=tx)
+            if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+                raise StateRefused(purge_ans["code"], purge_ans["message"])
+            if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
                 continue
             if subject["seat"] == "role:primary":
                 continue
