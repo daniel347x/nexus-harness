@@ -170,6 +170,7 @@ def test_effort_act_validates_and_fences_generation_and_engine(host_world):
 def test_proof_2_requested_choice_survives_neon_settlement_reread(tmp_path):
     store = Store.memory()
     schema.ensure(store)
+    purge_schema.ensure(store)  # Lifecycle §2.2 and M-26560: Room.session reads the real purge fact.
     db = usage_db_store.connect(tmp_path / "usage.sqlite")
     transcript = tmp_path / "transcript_full.jsonl"
     transcript.write_text(json.dumps({
