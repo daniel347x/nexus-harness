@@ -4,8 +4,7 @@
  * context or with the chosen provider, and Send posts one explicit target through POST /api/send (role:primary by
  * default, or role:inbox, role:desk or a named session). The Managers surface is the only surface; the session
  * frame on the right selects a Manager, and every press refreshes live Room state from GET /api/v2/sessions/<sid>
- * and GET /api/v2/managers. Pre-C7 delivery journal entries stay visible read-only in the recovery banner until
- * Dan dismisses them. Refine keeps the shared settings, prompts and caption; no client deadline ends a request.
+ * and GET /api/v2/managers. Refine keeps the shared settings, prompts and caption; no client deadline ends a request.
  */
 'use strict';
 
@@ -228,7 +227,6 @@ const state = {
   managerMove: null,
   roomSession: null, roomSessionError: null, roomManagers: null, roomManagersError: null,
   modelCatalog: null, modelCatalogError: null,
-  c7LegacyKeys: [],
   refineViewMode: undefined,
 };
 // Several drafts (drafts.js, mounted by wire()): the box shows the active one; each Refine and Send keeps the draft it
@@ -3606,7 +3604,7 @@ function wireNeonLoginChip() {
   return sync;
 }
 
-// ---------------------------------------------------------------- Destination 2 routes, Room state, models and C7 recovery
+// ---------------------------------------------------------------- Destination 2 routes, Room state and models
 function apiErrorText(e) {
   if (!e) return 'request failed';
   const message = e.message || String(e);
@@ -3723,40 +3721,6 @@ async function closeSession() {
     return null;
   }
 }
-// Pre-C7 legacy delivery keys are detected only by their recorded prefix families; unsent drafts and originals never match.
-function legacyDeliveryKeys() {
-  const keys = [];
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (typeof k !== 'string') continue;
-      if (k.startsWith('pane_claude_') && (k.includes('_journal_') || k.endsWith('_send_v1') || k.endsWith('_control_v1') || k.endsWith('_launch_v1') || k.endsWith('_account_switch_v1') || k.includes('_send_v1:') || k.includes('_control_v1:') || k.includes('_launch_v1:') || k.includes('_account_switch_v1:'))) keys.push(k);
-      else if (k.startsWith('pane_manager_v1:') && k.includes(':opencode:')) keys.push(k);
-      else if (k.startsWith('pane_m_v1:') && (k.includes(':send:') || k.includes(':control') || k.includes(':composer-launch') || k.includes(':composer-operations') || k.includes(':manager:opencode'))) keys.push(k);
-    }
-  } catch (e) { status('Pre-C7 recovery scan failed: ' + e.message, 'err'); }
-  return keys.sort();
-}
-function renderC7RecoveryBanner() {
-  const banner = $('c7-recovery-banner'), text = $('c7-recovery-text');
-  if (!banner || !text) return;
-  const keys = legacyDeliveryKeys();
-  state.c7LegacyKeys = keys;
-  if (!keys.length) { banner.hidden = true; text.textContent = ''; return; }
-  const rows = keys.map(k => k + '\n' + (ls.get(k) ?? ''));
-  text.textContent = 'These pre-C7 delivery entries stay read-only here until Dan clicks Dismiss; nothing is sent or resent, and unsent drafts and originals are never touched.\n\n' + rows.join('\n\n');
-  banner.hidden = false;
-}
-function dismissC7RecoveryBanner() {
-  const keys = Array.isArray(state.c7LegacyKeys) && state.c7LegacyKeys.length ? state.c7LegacyKeys.slice() : legacyDeliveryKeys();
-  try { for (const k of keys) localStorage.removeItem(k); }
-  catch (e) { return status('Pre-C7 recovery entries not removed: ' + e.message, 'err'); }
-  state.c7LegacyKeys = [];
-  const banner = $('c7-recovery-banner'), text = $('c7-recovery-text');
-  if (text) text.textContent = '';
-  if (banner) banner.hidden = true;
-  status(keys.length ? 'Removed ' + keys.length + ' pre-C7 delivery entr' + (keys.length === 1 ? 'y' : 'ies') + ' from this browser · drafts and originals untouched' : 'No pre-C7 delivery entries to remove','ok');
-}
 function claudeModelEntries(models) {
   const claude = models?.claude_max || {};
   const raw = Array.isArray(claude.note_writer?.options) && claude.note_writer.options.length ? claude.note_writer.options
@@ -3826,7 +3790,7 @@ async function loadAppModelCatalog() {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. Drafts read actual per-draft Refine jobs so storage sync preserves real work but not an orphaned mark. The header keeps Pair device, Neon login copy, its cached quota glow and independent on-click Neon and Claude counts with stale replies rejected. Reply keeps its Programs lookup and shortcuts while open; Reply delivery is one explicit POST /api/send. The pre-C7 recovery banner is wired read-only with Dismiss; main RA&S and dictation stay unchanged.,
+//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. Drafts read actual per-draft Refine jobs so storage sync preserves real work but not an orphaned mark. The header keeps Pair device, Neon login copy, its cached quota glow and independent on-click Neon and Claude counts with stale replies rejected. Reply keeps its Programs lookup and shortcuts while open; Reply delivery is one explicit POST /api/send. Main RA&S and dictation stay unchanged.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -3834,8 +3798,6 @@ function wire() {
     if (globalThis.opcPairing?.openPairingModal) globalThis.opcPairing.openPairingModal();
     else status('Pairing unavailable: pairing.js did not load','err');
   };
-  if ($('c7-recovery-dismiss')) $('c7-recovery-dismiss').onclick = dismissC7RecoveryBanner;
-  renderC7RecoveryBanner();
   box.value = ls.get(K.draft, ''); draftChanged();
   // The drafts: the old single draft becomes the first (yellow) one; the box shows the active draft as it was left.
   if (globalThis.opcDrafts && typeof document.createElement === 'function' && $('drafts')) {
@@ -4082,7 +4044,7 @@ function wire() {
 //   id=opc-pane@app_main,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Starts the desktop editor: wires controls and the read-only pre-C7 recovery banner, loads the one app metadata model catalog for the dynamic selectors (models not known shown visibly on failure), validates any saved target once, and focuses the main draft only if no Reply or note editor covers it and focus has not moved since startup. No polling interval, no browser lease, no journal and no client deadline.,
+//   comment=Starts the desktop editor: wires controls, loads the one app metadata model catalog for the dynamic selectors (models not known shown visibly on failure), validates any saved target once, and focuses the main draft only if no Reply or note editor covers it and focus has not moved since startup. No polling interval, no browser lease, no journal and no client deadline.,
 // ]
 async function main() {
   const focused = document.activeElement;

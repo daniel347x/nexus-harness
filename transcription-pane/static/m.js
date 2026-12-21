@@ -3727,36 +3727,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     refresh();
   }
 
-  // Pre-C7 delivery journal entries are shown read-only once at boot: only keys matching the retired delivery and
-  // journal prefixes are listed, and the scan never touches unsent drafts (pane_composer_v1, pane_draft,
-  // pane_drafts_v1, pane_manager_draft_v1, pane_originals_v1, pane_manager_original_v1:*, pane_last_sent),
-  // pane_m_v1:last_refine or pane_m_v1:replies:.
-  function preC7LegacyKeys() {
-    const keys=[];
-    for (let i=0;i<localStorage.length;i++) {
-      const k=localStorage.key(i); if (typeof k !== 'string' || !k) continue;
-      if (k.startsWith('pane_m_v1:') && (k.includes(':send:') || k.includes(':control') || k.includes(':composer-launch') || k.includes(':composer-operations') || k.includes(':manager:opencode'))) { keys.push(k); continue; }
-      if (k.startsWith('pane_claude_') && /(?:send|control|launch|journal|alerts|switch)/.test(k.slice('pane_claude_'.length))) keys.push(k);
-    }
-    return keys;
-  }
-  // @beacon[
-  //   id=opc-pane@scanPreC7Recovery,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=One-time boot scan of localStorage for pre-C7 shadow delivery journal keys by prefix pattern only (never a literal journal key in code), listing them read-only in #m-c7-recovery-banner with a Dismiss button that only hides the banner; unsent drafts, replies, originals and last-refine stay untouched.,
-  // ]
-  function scanPreC7Recovery() {
-    const banner=$('c7-recovery-banner'), box=$('c7-recovery-text'), dismiss=$('c7-recovery-dismiss');
-    if (!banner || !box) return;
-    let keys=[];
-    try { keys=preC7LegacyKeys(); }
-    catch (e) { box.textContent='Pre-C7 scan failed: '+e.message; banner.hidden=false; return; }
-    if (!keys.length) { banner.hidden=true; return; }
-    box.textContent=keys.length+' legacy '+(keys.length === 1 ? 'entry' : 'entries')+' in this browser (read-only; unsent drafts, replies and originals are untouched):\n'+keys.join('\n');
-    banner.hidden=false;
-    dismiss?.addEventListener('click',()=>{ banner.hidden=true; },{once:true});
-  }
   async function loadModelCatalog() {
     try {
       const metadata=globalThis.opcAppMetadata;
@@ -3778,7 +3748,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Start main and New Manager on one composer recorder and Send slot, mounting the shared V2 views and the one live Room read loop. The stored selection, draft and settings restore; the one metadata read fills the dynamic model lists and a one-time read-only C7 banner lists legacy journal keys; Reply delivers through the same explicit-target phone Send. Conversation and keyboard owners stay unchanged.,
+  //   comment=Start main and New Manager on one composer recorder and Send slot, mounting the shared V2 views and the one live Room read loop. The stored selection, draft and settings restore; the one metadata read fills the dynamic model lists; Reply delivers through the same explicit-target phone Send. Conversation and keyboard owners stay unchanged.,
   // ]
   async function phoneStart() {
     const problemCopy=globalThis.opcStatusToast?.copyControl(phoneFailureDiagnostics,document);
@@ -3795,7 +3765,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     } catch (e) { notice('Phone selection preferences unavailable: '+e.message,true); }
     $('drafts').hidden=false;
     mountMainComposer();
-    scanPreC7Recovery();
     showSetup(); fitDraft(); setMaximized(null);
     compactDraft.addEventListener('change',fitDraft);
     if (new URLSearchParams(location.search).get('thumbdebug') === '1') startStripLog();
