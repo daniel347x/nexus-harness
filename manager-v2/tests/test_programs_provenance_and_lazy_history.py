@@ -204,7 +204,7 @@ def test_programs_payload_zero_closed_scan_and_truthful_times(monkeypatch):
             return orig_sessions(*args, **kwargs)
 
         monkeypatch.setattr(room, "sessions", spy_sessions)
-        payload = reader.programs_payload(room)
+        payload = reader.programs_payload(room, view="all")
 
         assert closed_calls == [], "GET /api/v2/programs must NEVER call Room.sessions(close_requested=True)"
         assert payload["capabilities"]["program_sessions"] is True

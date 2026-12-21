@@ -11,7 +11,6 @@
 (() => {
   'use strict';
 
-  const DEFAULT_POLL_MS = 3000;
   const HOVER_DELAY_MS = 220;
   const HOLD_DELAY_MS = 450;
 
@@ -41,6 +40,15 @@
     } catch (_) {
       return '';
     }
+  }
+
+  function formatProgramActivity(prog, nowMs = Date.now()) {
+    const ms = toMs(prog.last_active_ms) || toMs(prog.last_active_at);
+    if (ms == null) return { text: 'Last active: not recorded', title: 'No session activity is recorded in Room.' };
+    const seconds = Math.max(0, Math.floor((nowMs - ms) / 1000));
+    const ago = seconds < 60 ? 'just now' : seconds < 3600 ? `${Math.floor(seconds / 60)} min ago`
+      : seconds < 86400 ? `${Math.floor(seconds / 3600)} h ago` : `${Math.floor(seconds / 86400)} d ago`;
+    return { text: `Last active: ${ago}`, title: `Last active: ${new Date(ms).toISOString().replace('T', ' ').replace('Z', ' UTC')}` };
   }
 
   function shortModel(raw) {
@@ -320,7 +328,7 @@
   //   id=opc-v2@mountV2Programs,
   //   slice_labels=opc-v2,opc-v2-programs,opc-programs,opc-cards-reports,
   //   kind=ast,
-  //   comment=Direct-mount shared V2 Programs pane mounted identically on desktop (#v2-programs-host), phone /m (#m-programs-host), and /v2/ over /api/v2/programs: renders unambiguous N open counts (upgrading to M open · N closed once closed sessions load on explicit tap via cursor-paged GET /api/v2/programs/<handle>/sessions?scope=closed), verbatim sessions.row, confirmed vs requested (req) model, effort, truthful recorded times with basis, display_name on inline/hover seat_cards, ephemeral per-view closed state that adopts authoritative marksClient responses without refetching closed history, visible error/retry/pre-C7 notes, zero eager closed polling, and all mark/lifecycle/report controls.,
+  //   comment=Shared desktop/phone/standalone Programs pane: 24h default with 1h/6h/7d/All and independent mark pills selecting Room views on request, server-owned running-first activity order, and last-active age with UTC hover. Reads on opening, refresh, filter and relevant actions only (no polling timer); newest request owns publication. Preserve lazy closed paging, provenance, marks, reports and lifecycle controls.,
   // ]
   function mountV2Programs(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Programs requires a host element');
@@ -332,7 +340,6 @@
     const marksClient = options.marksClient || M.createMarksClient({ doc });
     const mode = options.mode === 'phone' ? 'phone' : options.mode === 'standalone' ? 'standalone' : 'desktop';
     const callbacks = options.callbacks || {};
-    const pollMs = Number(options.pollMs) > 0 ? Number(options.pollMs) : DEFAULT_POLL_MS;
     const showPasteForm = options.showPasteForm !== undefined ? !!options.showPasteForm : mode === 'standalone';
     const showNewButtons = options.showNewButtons !== undefined ? !!options.showNewButtons : (typeof callbacks.onNewSession === 'function');
 
@@ -342,7 +349,8 @@
       activeSessionId: options.sessionId ? M.extractId(options.sessionId) : null,
       programsData: null,
       activeProgramHandle: null,
-      programFilter: 'all', // 'all' | 'starred' | 'pinned' | 'bookmarked'
+      programFilter: '24h', // Window or independent mark view, selected on the server.
+      programsReadSeq: 0,
       busy: false,
       destroyed: false,
       hoverEl: null,
@@ -382,7 +390,7 @@
           body: JSON.stringify({ program: handle, action, operationId: mkOpId() }),
         });
         setStatus(`${label} sent for ${handle}.`);
-        void pollPrograms(true);
+        void readPrograms(true);
       } catch (err) {
         setStatus(describeDoorError(label, err));
       }
@@ -396,7 +404,7 @@
           body: JSON.stringify({ targetRef: sid }),
         });
         setStatus(res && res.status === 'already_stopped' ? `Session already stopped: ${sid}.` : `Stopped session ${sid}.`);
-        void pollPrograms(true);
+        void readPrograms(true);
       } catch (err) {
         setStatus(describeDoorError('Session close', err));
       }
@@ -473,30 +481,35 @@
     refreshBtn.textContent = '⟳';
     refreshBtn.title = 'Refresh programs';
     refreshBtn.setAttribute('aria-label', 'Refresh programs');
-    refreshBtn.onclick = () => void pollPrograms(true);
+    refreshBtn.onclick = () => void readPrograms(true);
     metaActions.append(refreshBtn);
     sideMeta.append(statusEl, metaActions);
 
     const filterBar = doc.createElement('div');
     filterBar.className = 'v2-prog-filters';
     filterBar.setAttribute('role', 'group');
-    filterBar.setAttribute('aria-label', 'Filter programs by mark');
+    filterBar.setAttribute('aria-label', 'Filter programs by activity window or mark');
     const filterButtons = new Map();
     for (const [key, label, title] of [
-      ['all', 'All', 'All active programs'],
+      ['1h', '1 h', 'Active in the last hour, plus running programs'],
+      ['6h', '6 h', 'Active in the last six hours, plus running programs'],
+      ['24h', '24 h', 'Active in the last 24 hours, plus running programs (default)'],
+      ['7d', '1 week', 'Active in the last week, plus running programs'],
+      ['all', 'All', 'All programs in this listing, without an activity window'],
       ['starred', '★', 'Starred programs'],
       ['pinned', '📌', 'Pinned programs'],
       ['bookmarked', '🔖', 'Bookmarked programs'],
     ]) {
       const b = doc.createElement('button');
       b.type = 'button';
-      b.className = 'v2-filter-btn' + (key === 'all' ? ' active' : '');
+      b.className = 'v2-filter-btn' + (key === state.programFilter ? ' active' : '');
       b.dataset.filter = key;
       b.textContent = label;
       b.title = title;
       b.onclick = () => {
         state.programFilter = key;
-        if (state.programsData) renderPrograms(state.programsData);
+        updateFilterButtons();
+        return readPrograms(true);
       };
       filterButtons.set(key, b);
       filterBar.append(b);
@@ -572,7 +585,7 @@
     detailRefreshBtn.textContent = '⟳';
     detailRefreshBtn.title = 'Refresh';
     detailRefreshBtn.setAttribute('aria-label', 'Refresh program detail');
-    detailRefreshBtn.onclick = () => void pollPrograms(true);
+    detailRefreshBtn.onclick = () => void readPrograms(true);
 
     detailNav.append(backBtn, detailHandleChip, detailSpacer, detailReportsBtn, detailRefreshBtn);
 
@@ -1183,21 +1196,14 @@
     }
 
     function updateFilterButtons(programs) {
-      const counts = {
-        all: programs.length,
-        starred: programs.filter(p => p.marks && p.marks.starred).length,
-        pinned: programs.filter(p => p.marks && p.marks.pinned).length,
-        bookmarked: programs.filter(p => p.marks && p.marks.bookmarked).length,
-      };
       const labels = {
-        all: `All (${counts.all})`,
-        starred: `★ ${counts.starred}`,
-        pinned: `📌 ${counts.pinned}`,
-        bookmarked: `🔖 ${counts.bookmarked}`,
+        '1h': '1 h', '6h': '6 h', '24h': '24 h', '7d': '1 week',
+        all: 'All', starred: '★', pinned: '📌', bookmarked: '🔖',
       };
       for (const [key, btn] of filterButtons.entries()) {
-        btn.textContent = labels[key] || key;
+        btn.textContent = (labels[key] || key) + (programs && state.programFilter === key ? ` (${programs.length})` : '');
         btn.classList.toggle('active', state.programFilter === key);
+        btn.setAttribute('aria-pressed', String(state.programFilter === key));
       }
     }
 
@@ -1657,13 +1663,8 @@
       const caps = capabilities();
       updateFilterButtons(allPrograms);
 
-      const programs = allPrograms.filter(p => {
-        const pm = p.marks || {};
-        if (state.programFilter === 'starred') return !!pm.starred;
-        if (state.programFilter === 'pinned') return !!pm.pinned;
-        if (state.programFilter === 'bookmarked') return !!pm.bookmarked;
-        return true;
-      });
+      // Room selected this view; keep its running-first activity order without a browser sort.
+      const programs = allPrograms;
 
       setStatus(`${programs.length}${programs.length !== allPrograms.length ? '/' + allPrograms.length : ''} programs · ${recent.length} recent`);
 
@@ -1729,6 +1730,13 @@
         meta.append(stChip, cnt, closedBtn, reportsBtn, chev);
         top.append(name, meta);
         card.append(top);
+
+        const activity = formatProgramActivity(p);
+        const activityEl = doc.createElement('div');
+        activityEl.className = 'v2-prog-last-active v2-dim';
+        activityEl.textContent = activity.text;
+        activityEl.title = activity.title;
+        card.append(activityEl);
 
         const cardTimes = computeProgramTimeSpan(p, null, M.fmtRelTime);
         if (cardTimes.text) {
@@ -1937,20 +1945,22 @@
       recentListEl.replaceChildren(recFrag);
     }
 
-    async function pollPrograms(force = false) {
+    async function readPrograms(force = false) {
       if (state.destroyed) return;
       if (!force && (doc.hidden || !state.visible || state.busy)) return;
+      const seq = ++state.programsReadSeq;
+      const view = state.programFilter;
       state.busy = true;
       try {
-        const data = await marksClient.fetchJson('/api/v2/programs');
-        if (state.destroyed) return;
+        const data = await marksClient.fetchJson('/api/v2/programs?view=' + encodeURIComponent(view));
+        if (state.destroyed || seq !== state.programsReadSeq) return;
         renderPrograms(data);
       } catch (err) {
-        if (!state.destroyed) {
+        if (!state.destroyed && seq === state.programsReadSeq) {
           setStatus(err && err.unavailable ? M.UNAVAIL_MSG : ('V2 unavailable: ' + (err?.message || 'error')));
         }
       } finally {
-        state.busy = false;
+        if (seq === state.programsReadSeq) state.busy = false;
       }
     }
 
@@ -2003,7 +2013,7 @@
       }
     };
     const onVisChange = () => {
-      if (!doc.hidden && state.visible) void pollPrograms(false);
+      if (!doc.hidden && state.visible) void readPrograms(false);
     };
 
     doc.addEventListener('keydown', onKeyDown);
@@ -2034,12 +2044,11 @@
             adoptClosedMarksForSession(res.session_marks.session_id, res.session_marks.session);
           }
         }
-        void pollPrograms(true);
+        void readPrograms(true);
       }
     });
 
-    const timerId = win.setInterval(() => void pollPrograms(false), pollMs);
-    if (state.visible) void pollPrograms(true);
+    if (state.visible) void readPrograms(true);
 
     return {
       root,
@@ -2055,12 +2064,12 @@
             closeHoverCard();
             closeReportsPopover();
           } else {
-            void pollPrograms(true);
+            void readPrograms(true);
           }
         }
       },
       refresh(force = true) {
-        return pollPrograms(force);
+        return readPrograms(force);
       },
       openProgram(handle) {
         openProgramDetail(handle);
@@ -2085,7 +2094,6 @@
       destroy() {
         state.destroyed = true;
         clearClosedLoad();
-        win.clearInterval(timerId);
         closeHoverCard();
         closeReportsPopover();
         unsubMarks();

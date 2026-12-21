@@ -1052,12 +1052,23 @@ def _time_spark(rows: list[dict[str, Any]]) -> dict[str, Any]:
 #   id=opc-v2@programs_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,
 #   kind=ast,
-#   comment=Builds /api/v2/programs from one request's Room reads (zero stopped-session scan): every program page, the running sessions via Room.running_sessions (projected through session_meta with raw model/requested_model/effort/row/recorded times), truthful first_recorded_* and last_recorded_* program times with explicit basis, global marks, seat cards, start-time spark, and capabilities.program_sessions=True; the payload's fingerprint is the poll marker and nothing is stored.,
+#   comment=Builds the selected /api/v2/programs view (24h by default, 1h/6h/7d/all or program marks) through indexed Room.programs selection and page-batched activity facts. Orders running programs first then newest activity, preserves unknown activity and existing recorded-time provenance, and projects only running session bodies. No stopped-session inventory, per-program calls, cache or polling owner.,
 # ]
-def programs_payload(room: Room) -> dict[str, Any]:
-    """`GET /api/v2/programs`: Room programs, their running sessions, and the global marks beside them."""
-    programs = drain(room, "programs")
-    sessions = answer_items(room.running_sessions(), "Room.running_sessions")
+def programs_payload(room: Room, *, view: str = "24h") -> dict[str, Any]:
+    """Selected Room programs and their most recent session activity; mark views remain independent of windows."""
+    windows = {"1h": 3600, "6h": 6 * 3600, "24h": 24 * 3600, "7d": 7 * 86400}
+    mark_kinds = {"starred": "star", "pinned": "showcase", "bookmarked": "bookmark"}
+    if view not in windows and view not in mark_kinds and view != "all":
+        raise MarkBridgeError(400, "schema", f"unknown program view: {view!r}")
+    programs = drain(
+        room, "programs", with_activity=True,
+        activity_since=(float(room.clock()) - windows[view] if view in windows else None),
+        mark=mark_kinds.get(view),
+    )
+    sessions = answer_items(
+        room.running_sessions(programs=[None, *(program["id"] for program in programs)]),
+        "Room.running_sessions",
+    )
     marks = marks_bridge.read_global_marks(marks_bridge.USE_DEFAULT_ENGINE_DB, room=room)
     session_marks = marks.get("sessions") or {}
     program_marks = marks.get("programs") or {}
@@ -1107,6 +1118,9 @@ def programs_payload(room: Room) -> dict[str, Any]:
             "last_recorded_at": last_at,
             "last_recorded_ms": last_ms,
             "last_recorded_basis": last_basis,
+            "last_active_at": program["last_activity_at"],
+            "last_active_ms": _ms(program["last_activity_at"]),
+            "has_running_sessions": program["has_running_sessions"],
             "paused_until": program.get("paused_until"),
             "stance": program.get("stance"),
             "conductor_id": program.get("lead"),
@@ -1128,11 +1142,17 @@ def programs_payload(room: Room) -> dict[str, Any]:
                 "tags": list(entry_marks.get("tags") or []),
             },
         })
-    entries.sort(key=lambda item: (not bool(item["open_count"]), str(item.get("handle") or "")))
+    entries.sort(key=lambda item: (
+        not item["has_running_sessions"],
+        item["last_active_at"] is None,
+        -(item["last_active_at"] or 0),
+        item["handle"],
+    ))
     recent = [session_meta(row, session_marks.get(row.get("id"))) for row in sessions if not row.get("program")]
     recent.sort(key=lambda item: (-(item.get("created_at") or 0), str(item.get("id") or "")))
     payload = {
         "ok": True,
+        "view": view,
         "programs": entries,
         "recent": recent,
         "tag_defs": marks.get("tag_defs") or [],

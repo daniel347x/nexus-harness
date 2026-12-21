@@ -74,6 +74,20 @@ flowchart TB
 
 ## 2. Stateless Manager App `opc-programs` projection (`transcription-pane/`)
 
+The shared V2 Programs pane (desktop, `/m` and `/v2/`) requests
+`GET /api/v2/programs?view=24h` by default. The other views are `1h`, `6h`, `7d`, `all`,
+`starred`, `pinned` and `bookmarked`. Window views retain every program with a recorded
+running session; mark views select only that mark, independently of time. Room.programs
+selects membership through the existing running, stopped-activity and active-mark indexes,
+then batches `MAX(sessions.last_activity_at)` and running membership for each returned
+page of at most 500 programs via the program index. Only selected programs' running session
+bodies (plus freestanding rows) are projected. Stopped history bodies remain on demand.
+The server orders running programs first and each group by newest session activity; missing
+activity stays unknown, never replaced by birth, stance or context timestamps.
+The browser displays “Last active” with a UTC hover and keeps that order without sorting.
+Opening, refresh, filter changes and relevant actions read again; Programs installs no polling
+timer. This V2 path does not call the older V1 `universe.project` session display projection.
+
 ```mermaid
 flowchart TB
     REQ["Manager App (:9911) HTTP request<br/>(no follower thread · no RAM snapshot · no SealQueue)"]

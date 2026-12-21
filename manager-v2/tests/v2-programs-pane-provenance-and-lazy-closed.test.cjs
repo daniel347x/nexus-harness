@@ -140,7 +140,7 @@ function buildHarness({
     const parsed = new URL(urlStr, 'http://127.0.0.1:9911');
     const method = String(options.method || 'GET').toUpperCase();
     if (parsed.pathname === '/api/v2/programs') {
-      const payload = typeof programsPayload === 'function' ? programsPayload() : programsPayload;
+      const payload = typeof programsPayload === 'function' ? programsPayload(parsed) : programsPayload;
       return { ok: true, status: 200, json: async () => payload };
     }
     if (parsed.pathname === '/api/v2/marks' && method === 'POST' && markHandler) {
@@ -168,7 +168,7 @@ function buildHarness({
     document: doc, innerWidth: mode === 'phone' ? 390 : 1280, innerHeight: 900,
     setTimeout: (fn, ms) => { timers.push({ fn, ms, cleared: false }); return timers.length; },
     clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; },
-    setInterval: () => 1, clearInterval: () => {},
+    setInterval: (fn, ms) => { timers.push({ fn, ms, interval: true }); return timers.length; }, clearInterval: () => {},
     addEventListener: () => {}, removeEventListener: () => {},
     fetch: doFetch,
   };
@@ -315,6 +315,53 @@ function sampleProgramsPayload() {
     recent: [],
   };
 }
+
+for (const mode of ['desktop', 'phone', 'standalone']) {
+  test(`activity listing: recent default, request pills, UTC hover and no polling (${mode})`, async () => {
+    const payload = sampleProgramsPayload();
+    payload.programs[0].last_active_at = Date.now() / 1000 - 7200;
+    payload.programs[0].last_active_ms = payload.programs[0].last_active_at * 1000;
+    const h = buildHarness({ mode, programsPayload: parsed => ({ ...payload, view: parsed.searchParams.get('view') }) });
+    await flush();
+    await flush();
+    assert.equal(h.ctrl.getState().programFilter, '24h');
+    assert.equal(new URL(h.fetches[0], 'http://local').searchParams.get('view'), '24h');
+    assert.equal(h.timers.filter(t => t.interval).length, 0, 'Programs must not install a polling interval');
+    const line = h.host.querySelector('.v2-prog-last-active');
+    assert.match(line.textContent, /^Last active: 2 h ago$/);
+    assert.match(line.title, /UTC/);
+    const handles = h.host.querySelectorAll('.v2-prog-card').map(n => n.dataset.handle);
+    assert.deepEqual(handles, payload.programs.map(p => p.handle), 'Use the server order without another browser sort');
+    for (const view of ['1h', '6h', '24h', '7d', 'all', 'starred', 'pinned', 'bookmarked']) {
+      const button = h.host.querySelectorAll('.v2-filter-btn').find(b => b.dataset.filter === view);
+      assert.ok(button, `Missing ${view} pill`);
+      await button.onclick();
+      await flush();
+      await flush();
+      assert.equal(h.ctrl.getState().programFilter, view);
+      assert.equal(new URL(h.fetches.at(-1), 'http://local').searchParams.get('view'), view);
+    }
+    h.ctrl.destroy();
+  });
+}
+
+test('activity listing: a late previous-window answer cannot replace the current choice', async () => {
+  let release;
+  const h = buildHarness({ programsPayload: parsed => {
+    if (parsed.searchParams.get('view') === '24h') return new Promise(resolve => { release = resolve; });
+    return { ...sampleProgramsPayload(), view: parsed.searchParams.get('view') };
+  } });
+  await flush();
+  const all = h.host.querySelectorAll('.v2-filter-btn').find(b => b.dataset.filter === 'all');
+  await all.onclick();
+  await flush();
+  release({ ...sampleProgramsPayload(), view: '24h', programs: [] });
+  await flush();
+  await flush();
+  assert.equal(h.ctrl.getState().programFilter, 'all');
+  assert.equal(h.ctrl.getState().programsCount, sampleProgramsPayload().programs.length);
+  h.ctrl.destroy();
+});
 
 for (const mode of ['desktop', 'phone']) {
   test(`Programs pane (${mode}): unambiguous open counts, provenance chips, zero eager closed scan, complete 2-page lazy load & errors`, async () => {

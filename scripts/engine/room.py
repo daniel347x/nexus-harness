@@ -1743,7 +1743,7 @@ class Room:
     #   id=engine-room@Room.programs,
     #   slice_labels=opc-room-api,opc-data-map,opc-program-core,
     #   kind=ast,
-    #   comment=Keyset-paged listing over programs PK joined with held program: leads via idx_sessions_seat_held (at most one batched OpenCode active-list call per listing when live and tx is None). Supports lifecycle, kind, include_sealed, and strict running=True (open, not paused, lead shows running); lifecycle IS NULL never lists as open or running.,
+    #   comment=Keyset-paged programs PK listing with held leads and optional activity-window or active program-mark selection through existing indexes. with_activity batches MAX(last_activity_at) and recorded running membership for only the returned page (at most 500 programs), never projects stopped sessions or scans unrelated history. Preserve lifecycle, kind, include_sealed, strict running=True and at most one batched OpenCode active-list read.,
     # ]
     @_query
     def programs(
@@ -1753,13 +1753,22 @@ class Room:
         running: bool = False,
         kind: str | None = None,
         include_sealed: bool = False,
+        activity_since: float | None = None,
+        mark: str | None = None,
+        with_activity: bool = False,
         limit: int = 100,
         cursor: str | None = None,
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Keyset-paged program listing with batched leads, batched OpenCode active read, and §2.3 shows."""
+        """Keyset-paged programs; optionally select recent/running or marked programs and batch their activity."""
         limit = _limit(limit)
+        if with_activity and limit > 500:
+            raise ValueError("with_activity pages must contain at most 500 programs")
+        if activity_since is not None:
+            activity_since = _finite_number(activity_since, "activity_since")
+        if mark is not None and mark not in ("star", "showcase", "bookmark"):
+            raise ValueError("mark must be star, showcase or bookmark")
         if lifecycle is not None and lifecycle not in _PROGRAM_LIFECYCLES:
             raise ValueError(f"lifecycle must be one of {', '.join(_PROGRAM_LIFECYCLES)}")
         if kind is not None and kind not in _PROGRAM_KINDS:
@@ -1767,6 +1776,25 @@ class Room:
         after_id = self._text_cursor("programs", cursor)
         now = float(self.clock())
         live_enabled = bool(live and tx is None)
+        selection: list[str] = []
+        selection_args: list[Any] = []
+        if activity_since is not None:
+            selection.append(
+                "id IN ("
+                "SELECT program FROM sessions INDEXED BY idx_sessions_open_engine_role "
+                "WHERE live_state = 'running' AND engine >= '' AND program IS NOT NULL "
+                "UNION "
+                "SELECT program FROM sessions INDEXED BY idx_sessions_stopped_activity "
+                "WHERE live_state = 'stopped' AND last_activity_at >= ? AND program IS NOT NULL)"
+            )
+            selection_args.append(activity_since)
+        if mark is not None:
+            selection.append(
+                "id IN (SELECT substr(subject, 9) FROM mark_marks INDEXED BY mark_marks_kind_active "
+                "WHERE kind = ? AND cleared_at IS NULL AND subject >= 'program:' AND subject < 'program;')"
+            )
+            selection_args.append(mark)
+        selection_sql = "".join(f" AND {clause}" for clause in selection)
 
         def run(reader: Any) -> dict[str, Any]:
             lead_rows = self._sql_read(
@@ -1796,14 +1824,14 @@ class Room:
             while len(matched) <= limit:
                 if scan_after is None:
                     batch = self._sql_read(
-                        "SELECT * FROM programs WHERE id >= '' ORDER BY id ASC LIMIT ?",
-                        (batch_size,),
+                        f"SELECT * FROM programs WHERE id >= ''{selection_sql} ORDER BY id ASC LIMIT ?",
+                        (*selection_args, batch_size),
                         tx=reader,
                     )
                 else:
                     batch = self._sql_read(
-                        "SELECT * FROM programs WHERE id > ? ORDER BY id ASC LIMIT ?",
-                        (scan_after, batch_size),
+                        f"SELECT * FROM programs WHERE id > ?{selection_sql} ORDER BY id ASC LIMIT ?",
+                        (scan_after, *selection_args, batch_size),
                         tx=reader,
                     )
                 if not batch:
@@ -1838,6 +1866,22 @@ class Room:
 
             more = len(matched) > limit
             items = matched[:limit]
+            if with_activity and items:
+                # One program-index range batch, not one query or stopped-session projection per program.
+                ids = [item["id"] for item in items]
+                activity_rows = self._sql_read(
+                    "SELECT program, MAX(last_activity_at) AS last_activity_at, "
+                    "MAX(live_state = 'running') AS has_running_sessions "
+                    "FROM sessions INDEXED BY idx_sessions_program "
+                    f"WHERE program IN ({','.join('?' for _ in ids)}) GROUP BY program",
+                    ids,
+                    tx=reader,
+                )
+                activity = {row["program"]: row for row in activity_rows}
+                for item in items:
+                    facts = activity.get(item["id"])
+                    item["last_activity_at"] = facts["last_activity_at"] if facts is not None else None
+                    item["has_running_sessions"] = bool(facts["has_running_sessions"]) if facts is not None else False
             next_cursor = _cursor("programs", items[-1]["id"]) if (more and items) else None
             return self._answer(items=items, more=more, cursor=next_cursor)
 
@@ -2622,7 +2666,7 @@ class Room:
     #   id=engine-room@Room.running_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Read running session facts over the running partial indexes, with engine, role, parent, socket, program, prompt source, login and pool filters. Preserve live process and turn projections and one batched OpenCode active read; caps and inventories share this one predicate.,
+    #   comment=Read running session facts over the running partial indexes, with engine, role, parent, socket, program or a batched programs selection (None explicitly includes freestanding rows), prompt source, login and pool filters. Project only selected members while preserving one batched OpenCode active read; caps and inventories share this one predicate.,
     # ]
     @_query
     def running_sessions(
@@ -2633,17 +2677,18 @@ class Room:
         parent: str | None = None,
         socket: str | None = None,
         program: str | None = None,
+        programs: Sequence[str | None] | None = None,
         prompt_source: str | None = None,
         login: str | None = None,
         pool: str | None = None,
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Running rows with their independent engine process and turn observations."""
+        """Running rows with independent engine observations, optionally restricted to selected programs."""
         return self._unclosed_sessions(
             RUNNING_PREDICATE,
             engine=engine, role=role, parent=parent, socket=socket, program=program,
-            prompt_source=prompt_source, login=login, pool=pool, tx=tx, live=live,
+            prompt_source=prompt_source, login=login, pool=pool, tx=tx, live=live, programs=programs,
         )
 
     # @beacon[
@@ -2825,6 +2870,7 @@ class Room:
         pool: str | None,
         tx: Any,
         live: bool,
+        programs: Sequence[str | None] | None = None,
     ) -> dict[str, Any]:
         if engine is not None and engine not in _ENGINES:
             raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
@@ -2860,6 +2906,15 @@ class Room:
         if program is not None:
             where.append("program = ?")
             args.append(program)
+        if programs is not None:
+            if program is not None or isinstance(programs, (str, bytes)):
+                raise ValueError("programs must be a sequence, separate from program")
+            ids = list(dict.fromkeys(_ap_handle(p) for p in programs if p is not None))
+            parts = ["program IS NULL"] if None in programs else []
+            if ids:
+                parts.append(f"program IN ({','.join('?' for _ in ids)})")
+                args.extend(ids)
+            where.append("(" + " OR ".join(parts) + ")" if parts else "0")
         if prompt_source is not None:
             where.append("prompt_source = ?")
             args.append(prompt_source)

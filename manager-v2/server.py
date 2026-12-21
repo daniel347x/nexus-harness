@@ -291,7 +291,7 @@ def _sessions_route(handler: Any, tail: str, query: dict[str, str]) -> None:
 #   id=opc-v2@dispatch,
 #   slice_labels=opc-v2,opc-app-surface,
 #   kind=ast,
-#   comment=The V2 in-process dispatcher called from transcription-pane/server.py's route table: answers /v2, /v2/<asset> (the V2 page stamped and pinned through published_source.asset_document with the served plan, the one shared tag-filter core for tag-filter.js, the rest from manager-v2/static) and every /api/v2 route (including on-demand paginated /api/v2/programs/<handle>/sessions) through the main handler's own _json/_bounded_json/_send behind the door it already verified, and answers an unknown V2 path 404 not_found rather than silence.,
+#   comment=The V2 in-process dispatcher behind the main App handler's verified door: serves same-snapshot /v2 assets and Room-backed /api/v2 reads, including Programs view selection (24h default) and on-demand program session paging. Uses the existing response funnel and names unknown V2 paths with 404 not_found.,
 # ]
 def dispatch(handler: Any, path: str, query: Any = "") -> bool:
     """Answer one V2 request through the main handler; True when this namespace owns the path."""
@@ -324,7 +324,7 @@ def dispatch(handler: Any, path: str, query: Any = "") -> bool:
             return True
         if path == "/api/v2/programs":
             with _request_room(handler) as room:
-                payload = reader.programs_payload(room)
+                payload = reader.programs_payload(room, view=fields.get("view", "24h"))
             _json(handler, 200, payload)
             return True
         if path.startswith("/api/v2/programs/"):
