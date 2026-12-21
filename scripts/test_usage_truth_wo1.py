@@ -300,18 +300,16 @@ def meter_db(tmp_path):
         db.close()
 
 
-def test_proof_5_covered_route_still_reports_both_price_predicates(meter_db):
+def test_proof_5_covered_route_still_reports_missing_price_without_unknown_usage(meter_db):
     with meter_db:
         meter_db.execute("UPDATE calls SET billing_account='test'")
     report = _coverage(meter_db, _account())
     assert report["calls"] == 2 and report["covered_calls"] == 2
-    assert {gap["kind"] for gap in report["gaps"]} == {"missing_price", "unknown_usage"}
-    for gap in report["gaps"]:
-        assert gap["calls"] == 1 and gap["priced_usd"] is None
-        assert gap["billing_account"] is None and json.loads(gap["key"])[4] is None
-    assert {gap["kind"]: gap["first_call"] for gap in report["gaps"]} == {
-        "missing_price": 100, "unknown_usage": 199,
-    }
+    assert {gap["kind"] for gap in report["gaps"]} == {"missing_price"}
+    gap = report["gaps"][0]
+    assert gap["calls"] == 1 and gap["priced_usd"] is None
+    assert gap["billing_account"] is None and json.loads(gap["key"])[4] is None
+    assert gap["first_call"] == 100
 
 
 def test_coverage_grouping_ignores_different_recorded_payers(meter_db):
@@ -326,14 +324,14 @@ def test_proof_5_disabled_and_ledger_are_not_candidates(meter_db, account):
     report = _coverage(meter_db, account)
     assert report["covered_calls"] == 0
     assert {gap["kind"] for gap in report["gaps"]} == {
-        "unregistered_route", "missing_price", "unknown_usage",
+        "unregistered_route", "missing_price",
     }
     assert all(gap["account"] is None for gap in report["gaps"])
 
 
 def test_proof_5_meterless_candidate_and_null_price_sum(meter_db):
     report = _coverage(meter_db, _account(), metered=False)
-    assert {gap["kind"] for gap in report["gaps"]} == {"no_meter", "missing_price", "unknown_usage"}
+    assert {gap["kind"] for gap in report["gaps"]} == {"no_meter", "missing_price"}
     assert all(gap["priced_usd"] is None for gap in report["gaps"])
     with meter_db:
         meter_db.execute(
