@@ -328,7 +328,7 @@ def test_p2a_neon_hooks_separate_host_db_from_local_delivery(world, tmp_path, mo
     async def scenario():
         async with _running(world, tmp_path, engines=(True,)) as [(session, _)]:
             artifact = tmp_path / session.engine_session_id
-            artifact.mkdir()
+            artifact.mkdir(exist_ok=True)
             tpath = artifact / "transcript_full.jsonl"
             tpath.touch()
             common = {
