@@ -1772,3 +1772,250 @@ def test_carried_pre_c7_manager_resume_keeps_forward_subagent_text_with_lowercas
     assert "--agents" in resumed["argv"]
     assert "--forward-subagent-text" in resumed["argv"]
     assert (new / "agents.json").read_bytes() == carried_agents
+
+
+def _open_engine_store_for_role_policy_tests(tmp_path: Path):
+    """Open an isolated engine.sqlite3 with all registered extension schemas ensured."""
+    from engine import identity
+    from engine.room import Room
+    from engine.state import cutover, VALID_EXTENSION_INTERFACES
+    from engine.store import Store
+
+    store_path = tmp_path / "engine.sqlite3"
+    store = Store.open(store_path, create=True)
+    exts = identity.load_extension_fillers()
+    required_schemas = {"state", "login", "operations", "alloc"}
+    for iface in VALID_EXTENSION_INTERFACES:
+        for piece, _hook in exts.hooks_for(iface):
+            required_schemas.update(exts.store_modules_for(piece, iface))
+    for schema_name, ensure_fn in cutover.KEPT_SCHEMA_ENSURERS:
+        if schema_name in required_schemas:
+            ensure_fn(store)
+    return store, Room.over(store), store_path
+
+
+def test_all_fresh_claude_roles_declared_and_collectable_without_default_fallback(tmp_path):
+    """[ap:V4DB5M] rev 1: every fresh Claude launch role is explicitly declared, collectable, and default is gone."""
+    import seat_roles
+
+    roles_cfg = json.loads(launch.ROLE_POLICY_PATH.read_text(encoding="utf-8"))
+    assert "default" not in roles_cfg
+    expected_roles = (set(seat_roles.all_seat_roles()) - {"manager_fork"}) | {"seat"}
+    assert set(roles_cfg.keys()) == expected_roles
+
+    expected_tools = ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"]
+    replace_roles = {"manager", "manager_sub", "conductor"}
+    for role in sorted(expected_roles):
+        run_dir = tmp_path / f"role-{role}"
+        run_dir.mkdir()
+        result = build(run_dir, role=role)
+        policy = result["safe"]["role_policy"]
+        assert policy["system_prompt_mode"] == ("replace" if role in replace_roles else "append"), role
+        assert policy["tools"] == expected_tools, role
+        assert policy["disable_skills"] is True, role
+        assert "--disable-slash-commands" in result["argv"], role
+        envelope = result["safe"]["collector_envelope"]
+        assert envelope["eligible"] is True and envelope["reasons"] == [], (role, envelope["reasons"])
+
+
+def test_undeclared_role_refuses_in_role_policy_and_pre_effect_in_host_launch(tmp_path, monkeypatch):
+    """[ap:V4DB5M] rev 1: undeclared roles fail closed in role_policy and pre-effect in Host.launch."""
+    import asyncio
+    import sqlite3
+    from claude_headless import host as host_mod
+
+    for bad_role in ("inbox", "desk", "allocator", "Manager", "default", "undeclared", ""):
+        with pytest.raises(ValueError, match="undeclared native role policy"):
+            launch.role_policy(bad_role)
+
+    store, _room, store_path = _open_engine_store_for_role_policy_tests(tmp_path)
+    try:
+        oc_cfg = tmp_path / "oc_config.json"
+        oc_cfg.write_text(json.dumps({"claude_max_seats": 50, "claude_quota_seven_day": 0.97}), encoding="utf-8")
+        host_root = tmp_path / "host-root"
+        host_root.mkdir()
+        h = host_mod.Host(
+            root=host_root,
+            socket_path=tmp_path / "h.sock",
+            engine_store=store,
+            f1_config_path=oc_cfg,
+        )
+        assert h.launch_builder is None
+
+        preflight_calls = {"n": 0}
+        claude_cfg_dir = str(tmp_path / "claude-login-dir")
+
+        async def _spy_preflight(**_kw):
+            preflight_calls["n"] += 1
+            return (
+                {
+                    "label": "max1",
+                    "login": "acct-test",
+                    "login_dir": claude_cfg_dir,
+                    "login_scope": "acct-1/org-1",
+                    "observed_scope": "acct-1/org-1",
+                    "profile_ok": True,
+                    "usage": {"seven_day": {"utilization": 10.0}, "five_hour": {"utilization": 5.0}},
+                    "config_path": str(oc_cfg),
+                },
+                {"label": "max1", "config_dir": claude_cfg_dir, "identity": "acct-test", "epoch": 1},
+                None,
+            )
+
+        monkeypatch.setattr(h, "_resolve_claude_preflight", _spy_preflight)
+        cwd_dir = tmp_path / "cwd"
+        cwd_dir.mkdir()
+
+        with pytest.raises(ValueError, match="undeclared native role policy"):
+            asyncio.run(
+                h.launch(
+                    cwd=str(cwd_dir),
+                    model="anthropic/claude-haiku-5-5",
+                    effort="low",
+                    system_prompt=PROMPT,
+                    role="inbox",
+                )
+            )
+
+        # All three assertions fail if Host.launch's pre-effect role_policy guard is removed.
+        assert preflight_calls["n"] == 0
+        with sqlite3.connect(str(store_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+        assert list(host_root.iterdir()) == []
+    finally:
+        store.close()
+
+
+def test_cmd_quick_standing_role_emits_canonical_standing_role_and_normalized_seat(tmp_path, monkeypatch):
+    """[ap:V4DB5M] rev 1: oc_seat.cmd_quick --standing-role emits role='standing' and normalized seat='role:<name>'."""
+    import oc_client
+    import oc_seat
+    import oc_seat_posture
+
+    store, room, _store_path = _open_engine_store_for_role_policy_tests(tmp_path)
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, role, model, program_kind, close_on_done, seat, holds_seat, covered_seq, started_at
+                ) VALUES ('ses_mgr_stand', 'opencode', 'manager', 'openai/gpt-6.1-sol', 'freestanding', 0, 'role:primary', 1, 0, 100.0)"""
+            )
+
+        catalog = oc_seat.load_provider_catalog()
+        env = {"OPENCODE_SESSION_ID": "ses_mgr_stand"}
+        chosen_roles: list[str | None] = []
+        seq = {"n": 0}
+        host_calls: list[tuple[str, dict]] = []
+
+        def _fake_choose_seat(role, program, agent, model, variant, neon_allowed, **kw):
+            chosen_roles.append(role)
+            if model and str(model).startswith("anthropic/"):
+                return oc_seat_posture.SeatChoice(
+                    agent=agent or "quick-opus55-high",
+                    model=model,
+                    variant=variant or "high",
+                    pool=None,
+                    pool_read=None,
+                    passed_over=(),
+                    ladder=None,
+                    rung=None,
+                )
+            return oc_seat_posture.SeatChoice(
+                agent=agent or "quick-sol61-high",
+                model="openai/gpt-6.1-sol",
+                variant=variant or "high",
+                pool=None,
+                pool_read=None,
+                passed_over=(),
+                ladder=None,
+                rung=None,
+            )
+
+        monkeypatch.setattr(oc_seat_posture, "choose_seat", _fake_choose_seat)
+        monkeypatch.setattr(
+            oc_client,
+            "oc_create_session",
+            lambda **kw: {"id": f"ses_st_{(seq.__setitem__('n', seq['n'] + 1) or seq['n'])}"},
+        )
+
+        ap = oc_seat.build_parser()
+        # 1. Bare --standing-role inbox
+        a1 = ap.parse_args([
+            "quick", "--model", "openai/gpt-6.1-sol", "--variant", "high",
+            "--socket", "[ap:STK001]", "--standing-role", "inbox", "--no-wait",
+        ])
+        assert oc_seat.cmd_quick(a1, store=store, room=room, catalog=catalog, env=env) == 0
+        s1 = room.session("ses_st_1", live=False)["data"]
+        assert s1["role"] == "standing"
+        assert s1["seat"] == "role:inbox"
+        assert s1["close_on_done"] is False
+        assert chosen_roles[-1] == "inbox"
+
+        # 2. Prefixed --standing-role role:inbox (must never double-prefix role:role:inbox)
+        a2 = ap.parse_args([
+            "quick", "--model", "openai/gpt-6.1-sol", "--variant", "high",
+            "--socket", "[ap:STK002]", "--standing-role", "role:inbox", "--no-wait",
+        ])
+        assert oc_seat.cmd_quick(a2, store=store, room=room, catalog=catalog, env=env) == 0
+        s2 = room.session("ses_st_2", live=False)["data"]
+        assert s2["role"] == "standing"
+        assert s2["seat"] == "role:inbox"
+        assert s2["close_on_done"] is False
+        assert chosen_roles[-1] == "inbox"
+
+        # 3. Claude-routed --standing-role allocator: host launch receives canonical role="standing"
+        class _RecordingClaudeHost:
+            def call(self, method: str, **params):
+                host_calls.append((method, dict(params)))
+                sid = "cc-11111111-2222-3333-4444-555555555555"
+                with store.write("state") as tx:
+                    tx.execute(
+                        """INSERT INTO sessions (
+                            id, engine, role, model, requested_model, generation, boot_id, binding_sha256,
+                            run_dir, cwd, effort, program_kind, close_on_done, seat, holds_seat, covered_seq, started_at
+                        ) VALUES (?, 'claude', ?, ?, ?, 1, 'boot-1', 'sha-1', '/tmp/r', '/tmp/cwd', 'high', 'freestanding', 0, ?, 0, 0, 100.0)""",
+                        (sid, params["role"], params["model"], params["model"], params["seat"]),
+                    )
+                return {"session": sid, "execution_id": sid, "generation": 1}
+
+        a3 = ap.parse_args([
+            "quick", "--model", "anthropic/claude-opus-5-5", "--variant", "high",
+            "--socket", "[ap:STK003]", "--standing-role", "allocator", "--no-wait",
+        ])
+        assert oc_seat.cmd_quick(a3, store=store, room=room, host=_RecordingClaudeHost(), catalog=catalog, env=env) == 0
+        assert host_calls and host_calls[-1][0] == "launch"
+        rpc = host_calls[-1][1]
+        assert rpc["role"] == "standing"
+        assert rpc["seat"] == "role:allocator"
+        assert chosen_roles[-1] == "allocator"
+        assert launch.role_policy(rpc["role"])["disable_skills"] is True
+    finally:
+        store.close()
+
+
+def test_resume_of_pre_fix_default_tools_and_pre_policy_snapshots_still_succeeds(tmp_path):
+    """[ap:V4DB5M] rev 1: resuming pre-fix (Allocator #231 shape) and pre-policy snapshots keeps stored policy."""
+    old_prefix, new_prefix = tmp_path / "prefix-g1", tmp_path / "prefix-g2"
+    old_prefix.mkdir()
+    new_prefix.mkdir()
+    first = build(old_prefix, role="worker")
+    pre_fix_policy = {"system_prompt_mode": "append", "tools": "default", "disable_skills": False}
+    (old_prefix / "launch.json").write_text(
+        json.dumps({**first["safe"], "role_policy": pre_fix_policy}),
+        encoding="utf-8",
+    )
+    resumed = build(new_prefix, resume=True, snapshot_source=str(old_prefix), role="standing")
+    assert resumed["safe"]["role_policy"] == pre_fix_policy
+    assert pair(resumed["argv"], "--tools") == "default"
+    assert "--disable-slash-commands" not in resumed["argv"]
+
+    old_legacy, new_legacy = tmp_path / "legacy-g1", tmp_path / "legacy-g2"
+    old_legacy.mkdir()
+    new_legacy.mkdir()
+    first_legacy = build(old_legacy, role="worker")
+    legacy_safe = dict(first_legacy["safe"])
+    legacy_safe.pop("role_policy", None)
+    (old_legacy / "launch.json").write_text(json.dumps(legacy_safe), encoding="utf-8")
+    resumed_legacy = build(new_legacy, resume=True, snapshot_source=str(old_legacy), role="standing")
+    assert resumed_legacy["safe"]["role_policy"] == pre_fix_policy
+    assert pair(resumed_legacy["argv"], "--tools") == "default"
