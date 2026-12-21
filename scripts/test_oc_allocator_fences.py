@@ -13,6 +13,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from engine.alloc.store import Allocator  # noqa: E402
+from engine.purge import schema as purge_schema  # noqa: E402
 from engine.state import StateRefused  # noqa: E402
 from engine.state import schema as state_schema  # noqa: E402
 from engine.store import Store  # noqa: E402
@@ -23,6 +24,8 @@ import oc_allocator_statements  # noqa: E402
 def _setup_store() -> Store:
     store = Store.memory()
     state_schema.ensure(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.program / Room.session read purges for purge_state.
+    purge_schema.ensure(store)
     Allocator(store)
     with store.write("state") as tx:
         for pid in ("[ap:PROG01]", "[ap:OTHER1]"):
@@ -30,23 +33,24 @@ def _setup_store() -> Store:
                 "INSERT INTO programs (id, kind, title, lifecycle, excluded_families) VALUES (?, 'full', ?, 'open', '[]')",
                 (pid, f"Program {pid}"),
             )
+        # [ap:40QKKD] rev 5 §2.1: close_requested_at retired; seed live_state ('running' / 'stopped').
         sessions = [
-            ("ses_primary", "opencode", None, "manager", "role:primary", 1, None),
-            ("ses_alloc", "opencode", None, "allocator", "role:allocator", 1, None),
-            ("ses_cond1", "opencode", "[ap:PROG01]", "conductor", "program:[ap:PROG01]", 1, None),
-            ("ses_cond2", "opencode", "[ap:OTHER1]", "conductor", "program:[ap:OTHER1]", 1, None),
-            ("ses_unseated", "opencode", "[ap:PROG01]", "worker", None, 0, None),
-            ("ses_retired", "opencode", "[ap:PROG01]", "conductor", "program:[ap:PROG01]", 0, None),
-            ("ses_closed", "opencode", None, "manager", "role:primary", 0, 100.0),
+            ("ses_primary", "opencode", None, "manager", "role:primary", 1, "running"),
+            ("ses_alloc", "opencode", None, "allocator", "role:allocator", 1, "running"),
+            ("ses_cond1", "opencode", "[ap:PROG01]", "conductor", "program:[ap:PROG01]", 1, "running"),
+            ("ses_cond2", "opencode", "[ap:OTHER1]", "conductor", "program:[ap:OTHER1]", 1, "running"),
+            ("ses_unseated", "opencode", "[ap:PROG01]", "worker", None, 0, "running"),
+            ("ses_retired", "opencode", "[ap:PROG01]", "conductor", "program:[ap:PROG01]", 0, "running"),
+            ("ses_stopped", "opencode", None, "manager", "role:primary", 0, "stopped"),
         ]
-        for sid, engine, prog, role, seat, holds_seat, close_req in sessions:
+        for sid, engine, prog, role, seat, holds_seat, live_state in sessions:
             tx.execute(
                 """
                 INSERT INTO sessions
-                    (id, engine, program, role, seat, holds_seat, covered_seq, close_requested_at, close_on_done)
+                    (id, engine, program, role, seat, holds_seat, covered_seq, live_state, close_on_done)
                 VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0)
                 """,
-                (sid, engine, prog, role, seat, holds_seat, close_req),
+                (sid, engine, prog, role, seat, holds_seat, live_state),
             )
     return store
 
@@ -66,7 +70,9 @@ def test_every_mutator_needs_its_seat_in_transaction():
             )
         assert err.value.code == "no_identity"
 
-        # 2. Unknown session -> no_session_row; closed session -> close_requested
+        # 2. Unknown session -> no_session_row; env/caller disagreement -> identity_mismatch;
+        # stopped unseated session passes check_caller ([ap:40QKKD] rev 5 §1.1 B C1 / §2.1 / §4.1:
+        # close_requested retired) and refuses no_authority at the seat-hold check.
         with pytest.raises(StateRefused) as err:
             alloc.create_queue_entry(
                 row={"queue_key": "[ap:PROG01]", "program": "[ap:PROG01]", "class": "important", "care": "strict"},
@@ -78,10 +84,18 @@ def test_every_mutator_needs_its_seat_in_transaction():
         with pytest.raises(StateRefused) as err:
             alloc.create_queue_entry(
                 row={"queue_key": "[ap:PROG01]", "program": "[ap:PROG01]", "class": "important", "care": "strict"},
-                caller="ses_closed",
+                caller="ses_primary",
+                env={"OPENCODE_SESSION_ID": "ses_alloc"},
+            )
+        assert err.value.code == "identity_mismatch"
+
+        with pytest.raises(StateRefused) as err:
+            alloc.create_queue_entry(
+                row={"queue_key": "[ap:PROG01]", "program": "[ap:PROG01]", "class": "important", "care": "strict"},
+                caller="ses_stopped",
                 env=empty_env,
             )
-        assert err.value.code == "close_requested"
+        assert err.value.code == "no_authority"
 
         # 3. Unseated / retired / other-program conductor -> no_authority on create_queue_entry
         for bad_caller in ("ses_unseated", "ses_retired", "ses_cond2"):
@@ -609,13 +623,14 @@ def test_allocator_non_directive_mutators_remain_refused_for_active_desk_run():
         desk_schema.ensure(store)
         alloc = Allocator(store)
         with store.write("state") as tx:
+            # [ap:40QKKD] rev 5 §2.1/§5.2: active_desk_run requires live_state='running'.
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
-                "VALUES ('ses_desk_disp', 'opencode', 'desk', 'role:desk', 1, 1, 0, 0)"
+                "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, live_state, close_on_done) "
+                "VALUES ('ses_desk_disp', 'opencode', 'desk', 'role:desk', 1, 1, 0, 'running', 0)"
             )
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
-                "VALUES ('ses_dr_open', 'opencode', 'desk-run', 0, 0, 0)"
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, live_state, close_on_done) "
+                "VALUES ('ses_dr_open', 'opencode', 'desk-run', 0, 0, 'running', 0)"
             )
         with store.write("desk") as dtx:
             dtx.execute(

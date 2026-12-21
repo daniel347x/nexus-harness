@@ -53,7 +53,7 @@ def dan_message(**changes):
 
 
 class Room:
-    """Injected Room collaborator: open_sessions discovery and passed_to message pages."""
+    """Injected Room collaborator: running_sessions discovery ([ap:40QKKD] rev 5 §2.2) and passed_to message pages."""
 
     def __init__(self, sessions=(), messages=None, fail=None, pages=None):
         self.sessions = list(sessions)
@@ -62,8 +62,9 @@ class Room:
         self.fail = fail
         self.calls = []
 
-    def open_sessions(self, *, engine=None, role=None, live=True):
-        self.calls.append(("open_sessions", engine, role, live))
+    def running_sessions(self, *, engine=None, role=None, live=True):
+        # [ap:40QKKD] rev 5 §2.2: Room.running_sessions replaces deleted Room.open_sessions.
+        self.calls.append(("running_sessions", engine, role, live))
         if self.fail is not None:
             raise self.fail
         return {"ok": True, "items": [s for s in self.sessions if s.get("engine") == engine], "has_more": False, "next_cursor": None}
@@ -150,7 +151,8 @@ def test_conversations_list_room_managers_and_merge_the_archived_row(tmp_path):
     assert convs[1].copy == "historical" and convs[1].archived_at == NOW - HOUR
     assert convs[2].copy == "historical"                       # purged: never a live read
     assert convs[3].copy == "live" and convs[3].engine == "antigravity"
-    assert ("open_sessions", "claude", "manager", False) in room.calls
+    # [ap:40QKKD] rev 5 §2.2: Room.running_sessions replaces deleted Room.open_sessions.
+    assert ("running_sessions", "claude", "manager", False) in room.calls
 
 
 def test_conversations_raise_on_room_failure_without_a_history_fallback(tmp_path):

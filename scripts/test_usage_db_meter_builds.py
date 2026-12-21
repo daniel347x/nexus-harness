@@ -24,11 +24,12 @@ import usage_db_store
 
 
 def test_v7_schema_and_migrate_v8_create_meter_builds_and_partial_index(tmp_path: Path):
-    """Fresh connect() and migrate_v8() both create meter_builds and meter_builds_changed at SCHEMA_VERSION == 8."""
+    """Fresh connect() creates meter_builds at SCHEMA_VERSION == 9 ([ap:40QKKD] rev 5 §2.3); migrate_v8 + migrate_v9 migrate legacy v6."""
     fresh = tmp_path / "fresh.sqlite"
     with usage_db_store.connect(fresh) as db:
-        assert usage_db_store.SCHEMA_VERSION == 8
-        assert usage_db_store.schema_version(db) == 8
+        # [ap:40QKKD] rev 5 §2.3: usage store declared schema is user_version=9 (SCHEMA_VERSION=9).
+        assert usage_db_store.SCHEMA_VERSION == 9
+        assert usage_db_store.schema_version(db) == 9
         cols = [d[0] for d in db.execute("SELECT * FROM meter_builds LIMIT 0").description]
         assert cols == ["build_id", "gaps_json", "changed", "finished_at"]
         idx = db.execute(
@@ -50,7 +51,8 @@ def test_v7_schema_and_migrate_v8_create_meter_builds_and_partial_index(tmp_path
         )
         assert "meter_builds_changed" in plan
 
-    # migrate_v8 from v6 creates meter_builds & index atomically at version 7.
+    # migrate_v8 from v6 creates meter_builds & index atomically at version 8;
+    # [ap:40QKKD] rev 5 §2.3: migrate_v9 advances to declared version 9 before connect().
     legacy = tmp_path / "v6.sqlite"
     raw = sqlite3.connect(legacy)
     raw.execute("CREATE TABLE programs (id TEXT PRIMARY KEY, name TEXT, kind TEXT, attribution TEXT)")
@@ -59,6 +61,13 @@ def test_v7_schema_and_migrate_v8_create_meter_builds_and_partial_index(tmp_path
     raw.close()
     res = usage_db_store.migrate_v8(legacy)
     assert res["migrated"] is True and res["version"] == 8
+
+    class _EmptyRoom:
+        def session(self, *_args, **_kwargs):
+            pytest.fail("empty legacy ingest_sessions must not read Room.session")
+
+    res9 = usage_db_store.migrate_v9(legacy, _EmptyRoom())
+    assert res9["migrated"] is True and res9["version"] == 9
     with usage_db_store.connect(legacy, readonly=True) as db:
         assert db.execute("SELECT count(*) FROM meter_builds").fetchone()[0] == 0
 

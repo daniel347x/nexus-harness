@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from engine.mark import schema as mark_schema
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import schema as state_schema
 from engine.store import Store
@@ -27,6 +28,8 @@ def _open_real_store(*, with_state: bool = True) -> Store:
     st = Store.memory()
     if with_state:
         state_schema.ensure(st)
+        # [ap:40QKKD] rev 5 §2.2: Room.session projects purge_state via a PK read on purges.
+        purge_schema.ensure(st)
     mark_schema.ensure(st)
     with st.write("mark") as tx:
         tx.execute(

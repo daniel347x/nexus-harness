@@ -11,6 +11,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from engine.alloc.store import Allocator, CoverageError  # noqa: E402
+from engine.purge import schema as purge_schema  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused  # noqa: E402
 from engine.state import schema as state_schema  # noqa: E402
@@ -20,6 +21,8 @@ from engine.store import Store  # noqa: E402
 def _setup_store() -> Store:
     store = Store.memory()
     state_schema.ensure(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.program / Room.session read purges for purge_state.
+    purge_schema.ensure(store)
     Allocator(store)
     with store.write("state") as tx:
         for pid, lifecycle in (
