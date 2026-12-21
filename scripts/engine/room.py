@@ -340,7 +340,7 @@ def _opencode_live_not_known(
 #   id=engine-room@_read_opencode_live_state,
 #   slice_labels=opc-room-api,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Off-snapshot live OpenCode session read behind Room.session(live=True) and Room.opencode_live_context: fetches newest 10 assistant messages, optional n=1 type=idle for session-wide unanchored last_turn_outcome, and exact session Location plus scoped model limits; never reads inbox or correlates messages.native_id.,
+#   comment=Off-snapshot live OpenCode session read behind Room.session(live=True) and Room.opencode_live_context: fetches newest 10 assistant messages, optional n=1 type=idle for session-wide unanchored last_turn_outcome, and exact session Location plus scoped model limits; per-input messages.native_id turn correlation lives beside it in _read_opencode_input_turn / Room.opencode_input_turn.,
 # ]
 def _read_opencode_live_state(
     session_id: str,
@@ -642,6 +642,96 @@ def _read_opencode_live_state(
         "tokens": valid_tokens,
         "live_context": live_context,
         "last_turn_outcome": last_turn_outcome,
+    }
+
+
+# @beacon[
+#   id=engine-room@_read_opencode_input_turn,
+#   slice_labels=opc-room-api,opc-opencode-sessions,
+#   kind=ast,
+#   comment=Off-snapshot per-input OpenCode turn correlation for one native_id: checks oc_inbox first (in_inbox), then pages descending seq-ordered unfiltered /message stopping at user(id=native_id) to project turn_open, turn_ended(first idle after user), or fail-closed not_known.,
+# ]
+def _read_opencode_input_turn(session_id: str, native_id: str) -> dict[str, Any]:
+    """Read inbox membership, then the first durable turn boundary after this exact native input."""
+    import urllib.parse
+
+    import oc_client
+
+    unknown = {
+        "state": "not_known", "source": "opencode_live", "outcome": None,
+        "idle_id": None, "idle_at": None, "error": None, "reason": None,
+    }
+    try:
+        inbox_items = oc_client.oc_inbox(session_id)
+    except Exception as exc:  # noqa: BLE001
+        return {**unknown, "reason": f"oc_inbox failed: {exc}"}
+    for item in inbox_items:
+        if item.get("id") == native_id:
+            if item.get("type") not in (None, "user"):
+                return {
+                    **unknown,
+                    "reason": f"matched inbox native_id {native_id!r} with unexpected type {item.get('type')!r}",
+                }
+            return {**unknown, "state": "in_inbox", "source": "opencode_inbox"}
+
+    path = f"/api/session/{urllib.parse.quote(session_id, safe='')}/message"
+    params: dict[str, Any] = {"order": "desc", "limit": oc_client.PAGE}
+    seen_cursors: set[str] = set()
+    nearest_idle: dict[str, Any] | None = None
+    while True:
+        try:
+            status, parsed = oc_client.oc_raw("GET", path + "?" + urllib.parse.urlencode(params), None, None)
+        except Exception as exc:  # noqa: BLE001
+            return {**unknown, "reason": f"OpenCode message read failed: {exc}"}
+        if status >= 400:
+            return {**unknown, "reason": f"OpenCode message read failed: HTTP {status}: {parsed}"}
+        if not isinstance(parsed, dict):
+            return {**unknown, "reason": "OpenCode message payload is not an object"}
+        page = parsed.get("data")
+        if not isinstance(page, list) or any(not isinstance(raw, dict) for raw in page):
+            return {**unknown, "reason": "OpenCode message data is not a list of objects"}
+        for raw in page:
+            info = raw.get("info") if isinstance(raw.get("info"), dict) else raw
+            msg_id = info.get("id") or raw.get("id")
+            msg_type = info.get("type")
+            if msg_id == native_id:
+                if msg_type != "user":
+                    return {
+                        **unknown,
+                        "reason": f"matched native_id {native_id!r} with unexpected message type {msg_type!r}",
+                    }
+                if nearest_idle is None:
+                    return {**unknown, "state": "turn_open", "source": "opencode_message"}
+                outcome = nearest_idle.get("outcome")
+                if outcome not in ("succeeded", "failed", "interrupted"):
+                    return {**unknown, "reason": f"unexpected OpenCode idle outcome {outcome!r}"}
+                idle_id = nearest_idle.get("id")
+                time_obj = nearest_idle.get("time")
+                return {
+                    "state": "turn_ended", "source": "opencode_message", "outcome": outcome,
+                    "idle_id": idle_id if isinstance(idle_id, str) and idle_id else None,
+                    "idle_at": _epoch_seconds(time_obj.get("created")) if isinstance(time_obj, dict) else None,
+                    "error": _format_opencode_error(nearest_idle.get("error")), "reason": None,
+                }
+            if msg_type == "idle":
+                # Descending seq: replace newer boundaries with the nearest one
+                # before reaching the target user row, including across pages.
+                nearest_idle = info
+        cursor = parsed.get("cursor")
+        if cursor is not None and not isinstance(cursor, dict):
+            return {**unknown, "reason": "OpenCode message cursor is not an object"}
+        next_cursor = cursor.get("next") if cursor is not None else None
+        if next_cursor is not None and not isinstance(next_cursor, str):
+            return {**unknown, "reason": "OpenCode message next cursor is not a string"}
+        if next_cursor and next_cursor in seen_cursors:
+            return {**unknown, "reason": f"OpenCode message next cursor repeated: {next_cursor!r}"}
+        if not next_cursor or len(page) < oc_client.PAGE:
+            break
+        seen_cursors.add(next_cursor)
+        params = {"cursor": next_cursor, "limit": oc_client.PAGE}
+    return {
+        **unknown,
+        "reason": f"native_id {native_id!r} not found in OpenCode session inbox or message history",
     }
 
 
@@ -1825,6 +1915,46 @@ class Room:
             exclude_id = _non_empty_str(before, "before")
         state = _read_opencode_live_state(sid, exclude_message_id=exclude_id, include_idle=False)
         return self._answer(data=state["live_context"])
+
+    # @beacon[
+    #   id=engine-room@Room.opencode_input_turn,
+    #   slice_labels=opc-room-api,opc-opencode-sessions,opc-away,
+    #   kind=ast,
+    #   comment=Read-only single-input OpenCode turn state by message_id: reads messages/sessions PKs in one snapshot, refuses non-OpenCode engines, returns not_known for non-passed or missing native_id without HTTP, else delegates off-snapshot to _read_opencode_input_turn.,
+    # ]
+    @_query
+    def opencode_input_turn(self, message_id: int | str) -> dict[str, Any]:
+        """Read one input's native turn after closing its bounded managed-state snapshot."""
+        mid = _parse_message_id(message_id)
+        with self.store.read_snapshot() as snap:
+            rows = snap.read("SELECT * FROM messages WHERE id = ?", (mid,))
+            if not rows:
+                return self._answer(error=("not_found", f"message M-{mid} not found"))
+            row = rows[0]
+            sess_row = None
+            if row["passed_to"]:
+                sessions = snap.read("SELECT id, engine FROM sessions WHERE id = ?", (row["passed_to"],))
+                sess_row = sessions[0] if sessions else None
+        if sess_row is not None and sess_row["engine"] != "opencode":
+            return self._answer(error=(
+                "invalid_argument", f"message M-{mid} targets engine {sess_row['engine']!r}, not 'opencode'",
+            ))
+        data = {
+            "message_id": mid, "session_id": row["passed_to"], "native_id": row["native_id"],
+            "message_state": row["state"], "state": "not_known", "source": "message_state",
+            "outcome": None, "idle_id": None, "idle_at": None, "error": None, "reason": None,
+        }
+        if row["state"] != "passed":
+            data["reason"] = f"message state is {row['state']!r}, not 'passed'"
+        elif not row["passed_to"]:
+            data["reason"] = "message has no passed_to session"
+        elif sess_row is None:
+            data["reason"] = f"passed_to session {row['passed_to']!r} has no session row"
+        elif not row["native_id"]:
+            data["reason"] = "message has no native_id"
+        else:
+            data.update(_read_opencode_input_turn(row["passed_to"], row["native_id"]))
+        return self._answer(data=data)
 
     # @beacon[
     #   id=engine-room@Room.session,
@@ -3556,11 +3686,11 @@ class Room:
     #   id=engine-room@Room.manager_away,
     #   slice_labels=opc-room-api,opc-away,
     #   kind=ast,
-    #   comment=App/CLI status of the explicit hold: current mode, operation, away_since, held count, active descriptor and report by key, and counts of arrivals since release and pending aliases (omits control revision, id, sender and created_at); no presence or deliverability inference.,
+    #   comment=App/CLI status of the explicit hold: current mode, operation, away_since, held count, active descriptor and report by key, and counts of arrivals since release and pending aliases, including control revision, control_id, control_sender and control_created_at (None when never held); no presence or deliverability inference.,
     # ]
     @_query
     def manager_away(self, *, tx: Any = None) -> dict[str, Any]:
-        """Project explicit away facts through the one hold predicate, in one read snapshot."""
+        """Project explicit away and current control-revision facts through the one hold predicate, in one read snapshot."""
         from .msg.away import ManagerAway
 
         def run(reader):
@@ -3580,6 +3710,10 @@ class Room:
             members = ManagerAway._member_ids(reader)
             return self._answer(data={
                 "mode": mode, "operation": operation,
+                "revision": int(current["revision"]) if current is not None else None,
+                "control_id": int(current["id"]) if current is not None else None,
+                "control_sender": str(current["sender"]) if current is not None else None,
+                "control_created_at": float(current["created_at"]) if current is not None else None,
                 "away_since": current["away_since"] if current is not None else None,
                 "held_count": sum(hold == "away_held" for _, hold in holds),
                 "through": descriptor["through"] if descriptor is not None else None,

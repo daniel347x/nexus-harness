@@ -3,7 +3,7 @@
 **Beacon tags:** `opc-mail`, `opc-away`, `opc-engine`, `opc-basic`.
 **Related diagrams:** [fork lane](opc-fork-lane.md) (`opc-fork-lane`), [Desk flow](opc-desk.md) (`opc-desk-delivery`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [program core](opc-program-core.md) (`opc-program-core`), [data map](opc-data-map.md) (`opc-data-map`).
 **Status:** Updated against `d2/followup-mail-range-2b` (completing Range 2B of `[ap:TDTYRZ]` rev 4 over `007042a4c` in `scripts/engine/msg/store.py` beside published Range 2A `2c146eac8` in `scripts/engine/msg/worker.py`, `scripts/engine/room.py`, `scripts/oc_steer.py`, `scripts/oc_ask.py`, `scripts/oc_room.py`, `scripts/oc_engage.py`), preserving `M2`/`M3`/`O1`/`O5`, Wave 30 Unit 4 Chain 1 cuts, `[ap:SDBV8V]` `38d5b2e59` next-pause delivery, and the run-on safeguard.
-**Away seam Before (for `[ap:KAP9LR]`):** Ground truth at `d2/followup-carrier-integration` `d2f3e6e7c` (`[ap:H4SQYT]` rev 2 built and merged for `[ap:43KZNH]`; not yet on `main`, lands in the Floor-13 window). One shared passed transition and explicit hold owner exist below; `ManagerAway` exposes only `set_hold`, `begin_catch_up` and `insert_report` (no retry act), and `Room.manager_away` omits the current control's `revision`, `id`, `sender` and `created_at`. Product report production and user controls remain held.
+**Away seam After (`[ap:KAP9LR]` rev 1):** Built over Before `978a31df3` and carrier integration `d2f3e6e7c` (`[ap:H4SQYT]` rev 2). `ManagerAway.retry_catch_up(operation, expected_revision)` appends an attested retry revision on the existing carrier while the report is absent; `Room.manager_away` projects `revision`, `control_id`, `control_sender` and `control_created_at`. The immutable descriptor and shared passed transition are unchanged. Product report production and user controls remain separate work; publication follows the Floor-13 carrier.
 
 All message passing, worker-return wakes, timers, standing-seat check-ins, and Conductor handoffs run through **one** table (`state.messages`), **one** send/loop path (`Mail.send` + `Mail.step`, with `MailWorker.pass_one` / `settle_one` units and in-loop dead-claim settlement), **one** wake verb (`oc.sh ring`), and **one** page-blind Conductor dispatch step (`oc.sh step`). Switchboard, legacy bookkeeping, G-U10-12 automatic PAGE/COMMITMENT starts (`[ap:U2PV19]`), and Dan's Cuts 1/2/3/5/7 (`[ap:CDRNX9]`) are removed; the `fork_return` lane, Dan's 5-minute Desk intake flow, and the rebuilt run-on safeguard (`plugins/runon-safeguard.ts`, `runon_detector.py`, `oc_runon_alert.py`, `config/runon-vocabulary.json`) stay intact.
 
@@ -23,7 +23,7 @@ flowchart TB
 
     subgraph MAIL["Core Mail Engine · engine/msg/{vocab,store,worker}.py + oc_engine.py (M3)"]
         SEND["Mail.send (I-5 · Store.write('state'))<br/>public kinds: steer | ask | answer | ring | notice<br/>deliveries: steer | queue · existing wakes and F4/F6 gates<br/>emergency=True -> send_message -> emergency_key after attestation"]
-        AWAY["ManagerAway.set_hold · begin_catch_up · insert_report<br/>explicit attested acts -> state.messages sole INSERT<br/>kind away controls and descriptors; notice catch-up report"]
+        AWAY["ManagerAway.set_hold · begin_catch_up · retry_catch_up · insert_report<br/>explicit attested acts -> state.messages sole INSERT<br/>kind away controls and descriptors; notice catch-up report"]
         TBL[("engine.sqlite3 · state.messages (state v13)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
         LOOP["scripts/oc_engine.py (M3 · oc-engine.service · Type=notify WatchdogSec=3600 [ap:GFLHZS] · Range 2B)<br/>run | pass | pass-one | settle-one | stop-pass | stopped | alert | status | capture | daily<br/>Step 2: session-closed: returns &amp; snapshot-prechecked program-blocked: notices via resolve_sender_notice_target + inspect_recipient<br/>checks read_halt_lock + F8 X21 while halted -> spawns per-claim unit"]
         DUTIES["M3 Scheduled Units & Windows Duties (engine/windows_duties.py + config/windows_watch.toml)<br/>oc-seat-cutoff (pause, X19 1 h [ap:MGS0KW]) · oc-infra-watch (run, [[units]] registry)<br/>oc-access-heal (run, Tailscale fail-closed empty_serve_status_output) ·<br/>oc-workflowy-tab (run) · oc-windows-watch (run) · oc-standing-recover & oc-check-in (O1)"]
@@ -100,16 +100,16 @@ A recorded Neon reply may be successful or erroneous: this settlement still chec
 
 ```mermaid
 flowchart TB
-    ACT["Explicit acts: role:primary holder, or attested unit act away_control<br/>ManagerAway.set_hold · begin_catch_up · insert_report<br/>(no retry act; set_hold &amp; begin_catch_up are no-ops while catching_up)"] --> INS["state.messages._insert_message_impl (sole INSERT)<br/>reserved families away: · away-batch: · catch-up: · emergency:"]
+    ACT["Explicit acts: role:primary holder, or attested unit act away_control<br/>ManagerAway.set_hold · begin_catch_up · retry_catch_up(op, expected_revision) · insert_report"] --> INS["state.messages._insert_message_impl (sole INSERT)<br/>reserved families away: · away-batch: · catch-up: · emergency:"]
     SEND["Mail.send(…, emergency=True)<br/>send_message -> emergency_key after attestation, wake now"] --> INS
-    INS --> CTRL[("kind='away' control away:&lt;n&gt;<br/>supersedes chain; current = not superseded")]
+    INS --> CTRL[("kind='away' control away:&lt;n&gt;<br/>supersedes chain; current = not superseded<br/>retry_catch_up advances catching_up revision while report absent")]
     INS --> DESC[("kind='away' descriptor away-batch:&lt;op&gt;<br/>through + members[]; waiting, permanent")]
     INS --> REP[("notice catch-up:&lt;op&gt;; ref = report AP")]
     CTRL --> HOLD["ManagerAway.delivery_hold(tx, row)<br/>not current-primary · holder's seat_input · emergency:/catch-up: root -> none<br/>member or carry:&lt;id&gt; alias -> batch_alias_pending<br/>holding or catching_up -> away_held"]
     DESC --> HOLD
     HOLD --> CLAIM["check_claim_predicates<br/>kind away -> away_internal · existing gates · evaluate_wake<br/>hold -> manager_away / batch_alias_pending<br/>FIFO skips kind away; bypass candidates skip held rows"]
     HOLD --> RECOV["due_waiting_messages(exclude_away_held) &lt;- sessions.recovery_work"]
-    HOLD --> ROOM["Room.manager_away (mode, operation, away_since, held/batch/report counts;<br/>omits control revision, id, sender, created_at)<br/>Room.manager_away_batch"]
+    HOLD --> ROOM["Room.manager_away (+ revision, control_id, control_sender, control_created_at)<br/>Room.manager_away_batch"]
     REP --> CLAIM
     CLAIM --> PASS["pass_one -> _record_passed (§2)"]
     DESC --> PASS
@@ -121,7 +121,9 @@ Every `kind='away'` body is durable control or membership state, not delivered c
 
 `state.messages.emergency_key(sender, caller_key)` is the one canonical builder, including for dedupe prechecks ([ap:AMHI6K]). Emergency declaration bypasses only the away hold, never recipient, native, halt or wake gates. An uncertain bypass message gets an engine-minted emergency notice; an active catch-up report can be resent through existing uncertainty resolution but cannot be dropped while catching up.
 
-No presence, browser-local state, new delivery loop, raw-backlog fallback or retry owner is introduced. Report production, packet verification, emergency producer choices and App/CLI controls remain product work; controls stay unexposed until H4SQYT's activation order is satisfied.
+`retry_catch_up` admits the existing primary or attested `away_control` actor, then checks mode, operation, descriptor, report absence and expected revision in one state transaction. It appends `away:<rev+1>` in `catching_up` without changing the release population. Once the report exists, Mail owns delivery and uncertainty resolution; `_record_passed` completes the latest retry revision.
+
+No presence, browser-local state, new delivery loop or raw-backlog fallback is introduced. Report production, packet verification, emergency producer choices and App/CLI controls remain product work; controls stay unexposed until H4SQYT's activation order is satisfied.
 
 ## 4. Removals, kept features, and remaining final check (`2a578068a`)
 

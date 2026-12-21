@@ -541,3 +541,146 @@ def test_withdrawn_away_descriptor_keeps_body_and_is_not_a_retention_candidate(s
     assert _claim(store, later["id"])[0]
     _hold(store, OP2)
     assert _claim(store, later["id"])[1] == "manager_away"
+
+
+def test_retry_revision_and_room_projection_then_report_completes_latest_control(store):
+    """Proof A: one attested retry advances the carrier, not the immutable batch."""
+    owner = _owner(store, NOW + 10)
+    room = Room.over(store)
+    initial = room.manager_away()["data"]
+    for key in ("revision", "control_id", "control_sender", "control_created_at"):
+        assert initial[key] is None
+    _hold(store)
+    first = _insert(store, "retry-member-one")
+    second = _insert(store, "retry-member-two")
+    released = _release(store)
+    descriptor = dict(store.read("SELECT * FROM messages WHERE key=?", (f"away-batch:{OP}",))[0])
+    before = room.manager_away()["data"]
+    assert (before["mode"], before["revision"], before["control_id"],
+            before["control_sender"], before["control_created_at"]) == (
+        "catching_up", 2, released["id"], "ses-primary", NOW,
+    )
+
+    retried = owner.retry_catch_up(
+        OP, expected_revision=2, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+    )
+    assert (retried["key"], retried["kind"], retried["supersedes"], retried["sender"],
+            retried["to"], retried["state"], retried["wake"], retried["delivery"]) == (
+        "away:3", "away", released["id"], "ses-primary", "role:primary", "waiting", "now", "steer",
+    )
+    assert json.loads(retried["body"]) == {
+        "v": 1, "revision": 3, "operation": OP, "mode": "catching_up", "away_since": 1000.0,
+    }
+    after = room.manager_away()["data"]
+    revision_keys = {"revision", "control_id", "control_sender", "control_created_at"}
+    assert {key: value for key, value in after.items() if key not in revision_keys} == {
+        key: value for key, value in before.items() if key not in revision_keys
+    }
+    with store.read_snapshot() as snap:
+        from engine.room import _SnapshotTx
+        assert room.manager_away(tx=_SnapshotTx(snap))["data"] == after
+    assert (after["revision"], after["control_id"], after["control_created_at"]) == (3, retried["id"], NOW + 10)
+    assert _row(store, descriptor["id"]) == descriptor
+
+    count = store.read("SELECT COUNT(*) FROM messages")[0][0]
+    with pytest.raises(StateRefused) as caught:
+        owner.retry_catch_up(OP, 2, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
+    assert caught.value.code == "away_moved"
+    assert caught.value.message == "away control is at revision 3, not 2"
+    assert store.read("SELECT COUNT(*) FROM messages")[0][0] == count
+
+    report = _report(store)
+    with pytest.raises(StateRefused) as caught:
+        owner.retry_catch_up(OP, 3, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
+    assert caught.value.code == "report_already_exists"
+    assert caught.value.message == "catch-up report already exists; Mail owns its delivery"
+    _marked(store, report["id"])
+    with store.write("state") as tx:
+        assert worker._record_passed(
+            tx, row=report, passed_to="ses-primary",
+            cas=("state='passing' AND claim_pid=?", (WITNESS["pid"],)), now=NOW + 20,
+        ) is not None
+    rows = [_row(store, row["id"]) for row in (first, second, report)]
+    assert all(row["state"] == "passed" for row in rows)
+    assert [row["passed_seq"] for row in rows] == [2, 3, 4]
+    final = room.manager_away()["data"]
+    assert (final["mode"], final["revision"], final["control_sender"],
+            final["control_created_at"], final["away_since"]) == ("not_holding", 4, "engine", NOW + 20, None)
+    assert _row(store, final["control_id"])["supersedes"] == retried["id"]
+    assert _row(store, descriptor["id"]) == descriptor
+    assert not hasattr(owner, "retry")
+
+
+@pytest.mark.parametrize("mode", ["never_held", "holding", "not_holding"])
+def test_retry_refuses_wrong_mode_without_writing(store, mode):
+    if mode != "never_held":
+        _hold(store)
+    if mode == "not_holding":
+        _release(store)
+    before = [dict(row) for row in store.read("SELECT * FROM messages ORDER BY id")]
+    with pytest.raises(StateRefused) as caught:
+        _owner(store).retry_catch_up(OP, 1, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
+    assert (caught.value.code, caught.value.message) == ("not_catching_up", "there is no active catch-up")
+    assert [dict(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == before
+
+
+@pytest.mark.parametrize("operation,revision", [
+    ("not a UUID", 2), (OP, True), (OP, False), (OP, 0), (OP, -1), (OP, 2.0), (OP, "2"), (OP, None),
+])
+def test_retry_argument_checks_precede_transaction(store, monkeypatch, operation, revision):
+    def forbidden_write(*args, **kwargs):
+        raise AssertionError("Invalid arguments must be checked before opening a transaction")
+    monkeypatch.setattr(store, "write", forbidden_write)
+    with pytest.raises(StateRefused) as caught:
+        _owner(store).retry_catch_up(operation, revision)
+    assert caught.value.code == "invalid_argument"
+    if operation == OP:
+        assert caught.value.message == "expected_revision must be a positive integer"
+
+
+def test_retry_admission_operation_descriptor_and_unit_authority(store, monkeypatch, tmp_path):
+    _hold(store)
+    _insert(store, "retry-authority-member")
+    _release(store)
+    owner = _owner(store)
+
+    def refused(operation, revision, code, **kwargs):
+        before = [dict(row) for row in store.read("SELECT * FROM messages ORDER BY id")]
+        with pytest.raises(StateRefused) as caught:
+            owner.retry_catch_up(operation, revision, **kwargs)
+        assert caught.value.code == code
+        assert [dict(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == before
+
+    refused(OP2, 2, "no_authority", caller="ses-sender", env={"OPENCODE_SESSION_ID": "ses-sender"})
+    refused(OP2, 2, "operation_mismatch", caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
+    config = tmp_path / "retry-ownership.toml"
+    config.write_text(identity.DEFAULT_OWNERSHIP_CONFIG.read_text() + """
+[[non_session_actors]]
+id = "job:test-away-retry"
+kind = "job"
+unit = "test-away-retry.service"
+acts = ["mail"]
+""")
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", config)
+    monkeypatch.setattr(identity, "attested_unit", lambda **kw: ("job", "test-away-retry"))
+    refused(OP, 2, "act_not_listed", attested_actor=True, env={})
+    config.write_text(config.read_text().replace('acts = ["mail"]', 'acts = ["away_control"]'))
+    assert owner.retry_catch_up(OP, 2, attested_actor=True, env={})["sender"] == "job:test-away-retry"
+    with store.write("state") as tx:
+        tx.execute("DELETE FROM messages WHERE key=?", (f"away-batch:{OP}",))
+    refused(OP, 3, "not_catching_up", caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
+
+
+@pytest.mark.parametrize("state", ["waiting", "passing", "passed", "not known", "returned"])
+def test_retry_report_in_any_state_precedes_revision_cas(store, state):
+    _hold(store)
+    _insert(store, "retry-report-member")
+    _release(store)
+    report = _report(store)
+    with store.write("state") as tx:
+        tx.execute("UPDATE messages SET state=? WHERE id=?", (state, report["id"]))
+    before = [dict(row) for row in store.read("SELECT * FROM messages ORDER BY id")]
+    with pytest.raises(StateRefused) as caught:
+        _owner(store).retry_catch_up(OP, 1, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
+    assert caught.value.code == "report_already_exists"
+    assert [dict(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == before
