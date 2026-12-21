@@ -100,70 +100,116 @@ def test_history_guide_distinguishes_native_purge_locks_from_capture_locks():
                    and node.func.attr == "history_session_locks" for node in ast.walk(execute))
 
 
-def test_reference_daily_selection_names_logical_open_not_all_unclosed_rows():
+def test_reference_daily_selection_names_running_sessions_not_all_unclosed_rows():
+    # [ap:40QKKD] rev 5 §2.1/§2.2: Room.running_sessions (RUNNING_PREDICATE) replaces deleted
+    # Room.open_sessions / LOGICAL_OPEN_PREDICATE; stopped rows are outside the running inventory.
     section = _text("docs/REFERENCE.md").split("## Archive daily", 1)[1].split("**Surfacing comes first**", 1)[0]
-    assert "logical-open" in section
-    assert "active and idle-parked" in section
-    assert "everyday-parked rows are outside this inventory" in section
+    assert "Room.running_sessions" in section
+    assert "live_state = 'running'" in section
+    assert "stopped rows are outside this inventory" in section
     assert "every unclosed Room session" not in section
+    assert "logical-open" not in section
+    assert "Room.open_sessions" not in section
     source = ast.parse(_text("scripts/engine/room.py"))
-    method = next(node for node in ast.walk(source) if isinstance(node, ast.FunctionDef) and node.name == "open_sessions")
-    assert any(isinstance(node, ast.Name) and node.id == "LOGICAL_OPEN_PREDICATE" for node in ast.walk(method))
+    method = next(node for node in ast.walk(source) if isinstance(node, ast.FunctionDef) and node.name == "running_sessions")
+    assert any(isinstance(node, ast.Name) and node.id == "RUNNING_PREDICATE" for node in ast.walk(method))
 
 
 def test_programs_current_opening_uses_the_declared_state_schema():
+    # [ap:40QKKD] rev 5 §2.1 (and [ap:YO65YU] steps 14-16): STATE_SCHEMA appends lifecycle steps via AugAssign.
     diagram = _text("docs/architecture/opc-programs.md")
     opening = next(line for line in diagram.splitlines() if line.startswith("Managed program state has"))
     schema = ast.parse(_text("scripts/engine/state/schema.py"))
-    steps = next(node.value for node in schema.body if isinstance(node, ast.AnnAssign) and node.target.id == "STATE_SCHEMA")
-    assert f"core `state` v{len(steps.elts)}" in opening
+    total_steps = 0
+    for node in schema.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "STATE_SCHEMA":
+            assert isinstance(node.value, ast.Tuple)
+            total_steps += len(node.value.elts)
+        elif (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "STATE_SCHEMA"
+            and isinstance(node.op, ast.Add)
+        ):
+            assert isinstance(node.value, ast.Tuple)
+            total_steps += len(node.value.elts)
+    store_tree = ast.parse(_text("scripts/engine/store.py"))
+    code_versions = next(
+        ast.literal_eval(node.value)
+        for node in store_tree.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "SCHEMA_CODE_VERSIONS"
+    )
+    assert total_steps == code_versions["state"][0]
+    assert f"core `state` v{total_steps}" in opening
 
 
-def test_programs_store_label_keeps_park_columns_separate_from_history():
+def test_programs_store_label_keeps_lifecycle_columns_separate_from_history():
+    # [ap:40QKKD] rev 5 §2.1 (steps 14-16, floors 16/16): live_state / last_activity_at / stop_act_generation
+    # and running partial indexes replace v13 park columns and logical-open indexes.
     diagram = _text("docs/architecture/opc-programs.md")
     label = next(line for line in diagram.splitlines() if 'ST[("state' in line)
-    assert "state (v13" in label
-    assert "parked_reason / parked_generation / parked_at / idle_at" in label
-    assert "logical-open indexes" in label
+    assert "state (v16" in label
+    assert "live_state / last_activity_at / stop_act_generation" in label
+    assert "running partial indexes" in label
+    assert "floors 16/16" in label
+    assert "state (v13" not in label
+    assert "logical-open indexes" not in label
     assert "**Status:** Replaced whole against merged `2a578068a` source" in diagram
     assert "## 3. Key invariants verified on `2a578068a`" in diagram
 
 
-def test_history_archive_beacon_includes_the_parked_capture_inventory():
+def test_history_archive_beacon_includes_the_stopped_capture_inventory():
+    # [ap:40QKKD] rev 5 §2.2/§6.5: Neon capture inventory joins Room.running_sessions,
+    # all Room.stopped_sessions pages, and Room.purges_active (replacing open_sessions/parked_sessions).
     source = _text("scripts/oc_history.py")
     beacon = source.split("id=opc-history@archive,", 1)[1].split("def archive(", 1)[0]
-    assert "Room.parked_sessions" in beacon
-    assert "idle and everyday" in beacon
+    assert "running sessions" in beacon
+    assert "all stopped pages" in beacon
+    assert "active purge targets" in beacon
+    assert "Room.parked_sessions" not in beacon
     tree = ast.parse(source)
     inventory = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_neon_inventory_from_room")
     readers = {node.func.attr for node in ast.walk(inventory) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
-    assert {"open_sessions", "parked_sessions", "purges_active", "session"} <= readers
+    assert {"running_sessions", "stopped_sessions", "purges_active", "session"} <= readers
 
 
-def test_subscription_guide_counts_active_pool_rows_not_every_unclosed_row():
+def test_subscription_guide_counts_running_pool_rows_not_every_unclosed_row():
+    # [ap:40QKKD] rev 5 §2.2/§4.3: F3 Kimi R17 gate counts Room.running_sessions; stopped rows hold no slot.
     guide = _text("docs/subscription-providers.md")
     paragraph = next(line for line in guide.splitlines() if line.startswith("Kimi's R17 gate"))
-    assert "counts active OpenCode rows" in paragraph
-    assert "Both idle and everyday parks leave that count" in paragraph
+    assert "counts running OpenCode rows" in paragraph
+    assert "Room.running_sessions" in paragraph
+    assert "Stopped rows leave that count" in paragraph
     assert "not a count of busy model turns" in paragraph
+    assert "idle and everyday parks" not in paragraph
 
 
-def test_reference_pool_gate_preserves_the_active_inventory():
+def test_reference_pool_gate_preserves_the_running_inventory():
+    # [ap:40QKKD] rev 5 §2.2/§4.3: F3 Kimi R17 gate counts Room.running_sessions; stopped rows are excluded.
     section = _text("docs/REFERENCE.md").split("**Seat choice and posture display", 1)[1].split("Canonical procedure", 1)[0]
-    assert "counts active OpenCode rows" in section
-    assert "idle and everyday parks are excluded" in section
+    assert "counts running OpenCode rows" in section
+    assert "Room.running_sessions" in section
+    assert "stopped rows are excluded" in section
+    assert "idle and everyday parks" not in section
 
 
 def test_f3_documentation_distinguishes_gate_identifier_from_its_reader():
+    # [ap:40QKKD] rev 5 §2.2/§4.3: Room.running_sessions replaces deleted Room.active_sessions;
+    # the provider config gate identifier remains `unclosed_sessions`.
     source = _text("scripts/engine/alloc/fillers.py")
     tree = ast.parse(source)
-    assert "Room.active_sessions" in ast.get_docstring(tree)
-    assert "unclosed_sessions" in ast.get_docstring(tree)
-    beacon = source.split("id=engine.alloc.fillers@build_f3_fillers,", 1)[1].split("def _check_pool_start_gate(", 1)[0]
+    module_doc = ast.get_docstring(tree)
+    assert "Room.running_sessions" in module_doc
+    assert "Room.active_sessions" not in module_doc
+    assert "unclosed_sessions" in module_doc
+    beacon = source.split("id=engine.alloc.fillers@build_f3_fillers,", 1)[1].split("def build_f3_fillers(", 1)[0]
+    assert "Room.running_sessions" in beacon
     assert "unclosed-session count" not in beacon
     helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_check_pool_start_gate")
     assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-               and node.func.attr == "active_sessions" for node in ast.walk(helper))
+               and node.func.attr == "running_sessions" for node in ast.walk(helper))
 
 
 def test_pool_limit_message_names_the_rows_it_counted():

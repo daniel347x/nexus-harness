@@ -108,7 +108,7 @@ def build(
     sampler=None,
     registry_path=None,
 ):
-    """Build schema version 9 through native owners and normalized quota snapshots, with purge-only settlement and no billing backfill."""
+    """Build schema v9 through native owners and normalized quota snapshots, with purge-only settlement and no billing backfill."""
     from usage_db_claude import ingest_claude
     from usage_db_horizon import run_daily
     from usage_db_lines import label_lines
