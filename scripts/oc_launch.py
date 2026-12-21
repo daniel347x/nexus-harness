@@ -307,7 +307,15 @@ def _close_unseated_session(
             ) from exc
         return
     try:
-        oc_seat._stop_session_engine(engine, session_id, generation, host=host)
+        oc_seat._stop_session_engine(
+            engine,
+            session_id,
+            generation,
+            host=host,
+            store=store,
+            entry_point="oc_launch.unseated_cleanup",
+            requester={"kind": "verified_actor", "actor": caller_id} if caller_id else None,
+        )
     except Exception as exc:  # noqa: BLE001 — the durable close does not imply the engine stopped
         raise oc_backend.SeatError(
             f"❌ engine_stop_failed: stop of unseated session {session_id} failed: {exc}",

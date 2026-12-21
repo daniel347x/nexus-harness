@@ -1935,6 +1935,7 @@ class Desk:
                     by=caller_id,
                     expect_seat=None,
                     env=env,
+                    entry_point="desk.close_run",
                     now=ts,
                 )
 

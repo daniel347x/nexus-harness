@@ -690,14 +690,25 @@ def hand_over(
                         number=number,
                         handoff_close_outgoing=close_outgoing,
                         catalog=eff_catalog,
+                        entry_point="oc_standing.hand_over_outgoing",
                         now=ts,
                     )
             except StateRefused as err:
                 raise StandingError(err.code, err.message, exit_code=EXIT_REFUSED, details=err.details) from None
 
             if close_outgoing and expect_holder is not None and expect_holder_engine is not None:
-                state_sessions.wait_for_no_passing(target_store, session=expect_holder)
-                eff_stop_engine(expect_holder_engine, expect_holder, expect_holder_generation, host=host)
+                outgoing_receipt = seat_res.get("stop_receipt")
+                if outgoing_receipt is None or outgoing_receipt["finish_mode"] == "immediate":
+                    state_sessions.wait_for_no_passing(target_store, session=expect_holder)
+                eff_stop_engine(
+                    expect_holder_engine,
+                    expect_holder,
+                    expect_holder_generation,
+                    host=host,
+                    store=target_store,
+                    stop_receipt=outgoing_receipt,
+                    entry_point="oc_standing.hand_over_outgoing",
+                )
 
             return {
                 "dry_run": False,
@@ -844,6 +855,7 @@ def hand_over(
                     number=number,
                     handoff_close_outgoing=close_outgoing,
                     catalog=eff_catalog,
+                    entry_point="oc_standing.hand_over_outgoing",
                     now=ts,
                 )
         except StateRefused as err:
@@ -868,8 +880,18 @@ def hand_over(
             ) from None
 
         if close_outgoing and expect_holder is not None and expect_holder_engine is not None:
-            state_sessions.wait_for_no_passing(target_store, session=expect_holder)
-            eff_stop_engine(expect_holder_engine, expect_holder, expect_holder_generation, host=host)
+            outgoing_receipt = seat_res.get("stop_receipt")
+            if outgoing_receipt is None or outgoing_receipt["finish_mode"] == "immediate":
+                state_sessions.wait_for_no_passing(target_store, session=expect_holder)
+            eff_stop_engine(
+                expect_holder_engine,
+                expect_holder,
+                expect_holder_generation,
+                host=host,
+                store=target_store,
+                stop_receipt=outgoing_receipt,
+                entry_point="oc_standing.hand_over_outgoing",
+            )
 
         return {
             "dry_run": False,
@@ -1170,6 +1192,7 @@ def recover(
                         handoff_close_outgoing=replace_holder is not None,
                         env=env,
                         catalog=eff_catalog,
+                        entry_point="oc_standing.recover_handoff",
                         now=ts,
                     )
             except StateRefused as err:
@@ -1364,9 +1387,19 @@ def stop(
         engine = str(sess_data["engine"])
         generation = sess_data.get("generation")
 
-        state_sessions.wait_for_no_passing(target_store, session=holder_id)
+        close_receipt = sd_res["close"].get("stop_receipt")
+        if close_receipt is None or close_receipt["finish_mode"] == "immediate":
+            state_sessions.wait_for_no_passing(target_store, session=holder_id)
         eff_stop = stop_engine_fn or oc_seat._stop_session_engine
-        eff_stop(engine, holder_id, generation, host=host)
+        eff_stop(
+            engine,
+            holder_id,
+            generation,
+            host=host,
+            store=target_store,
+            stop_receipt=close_receipt,
+            entry_point="oc_standing.stop",
+        )
 
         return {
             "role": role,

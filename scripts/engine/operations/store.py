@@ -621,6 +621,7 @@ def stand_down_standing_seat(
             by=caller,
             env=env,
             expect_seat=seat,
+            entry_point="operations.stand_down_standing_seat",
             now=ts,
         )
         sd_row = record_standing_stand_down(

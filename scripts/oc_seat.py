@@ -1881,7 +1881,14 @@ def _start_engine_session(
                     failure = str(exc)
                 if failure is not None:
                     try:
-                        oc_client.oc_interrupt(new_id)
+                        _stop_session_engine(
+                            "opencode",
+                            new_id,
+                            None,
+                            store=store,
+                            entry_point="oc_seat.start_instruction_entry_failed",
+                            requester={"kind": "verified_actor", "actor": caller_id} if caller_id else None,
+                        )
                     except Exception:  # Best effort only; the native session has no managed row or M1.
                         pass
                     detail = (
@@ -1972,7 +1979,14 @@ def _start_engine_session(
                     detail=res.get("message"),
                 )
             try:
-                oc_client.oc_interrupt(new_id)
+                _stop_session_engine(
+                    "opencode",
+                    new_id,
+                    None,
+                    store=store,
+                    entry_point="oc_seat.start_refused",
+                    requester={"kind": "verified_actor", "actor": caller_id} if caller_id else None,
+                )
             except Exception:  # noqa: BLE001 — best-effort interrupt of refused OpenCode session
                 pass
             err = oc_backend.SeatError(
@@ -2200,6 +2214,8 @@ def _stop_session_engine(
     requester: Mapping[str, Any] | None = None,
 ) -> Any:
     """Carry immutable provenance to the native owner; OpenCode self-close never aborts."""
+    if engine not in ("opencode", "claude", "antigravity"):
+        raise RuntimeError(f"cannot stop session {sid}: unsupported engine {engine!r}")
     owned = store is None
     active_store = Store.open() if owned else store
     try:
@@ -2744,6 +2760,7 @@ def dispatch_two_tx(
                                 env=env,
                                 attested_actor=True,
                                 door=door,
+                                entry_point="oc_seat.dispatch_sealed_cleanup",
                                 now=now,
                             )
                         elif attested_job_start:
@@ -2753,6 +2770,7 @@ def dispatch_two_tx(
                                 session=sealed_sid,
                                 env=env,
                                 attested_actor=True,
+                                entry_point="oc_seat.dispatch_sealed_cleanup",
                                 now=now,
                             )
                         else:
@@ -2762,6 +2780,7 @@ def dispatch_two_tx(
                                 session=sealed_sid,
                                 by=caller_id,
                                 env=env,
+                                entry_point="oc_seat.dispatch_sealed_cleanup",
                                 now=now,
                             )
                 except StateRefused as close_exc:
@@ -3020,42 +3039,55 @@ def dispatch_two_tx(
     except StateRefused as exc:
         close_note = ""
         close_gen: int | None = None
+        close_receipt: Mapping[str, Any] | None = None
         try:
             with store.write(park_write_modules()) as close_tx:
                 if attested_app_start:
-                    state_sessions.mark_stopped(
+                    closed_res = state_sessions.mark_stopped(
                         close_tx,
                         cause="act",
                         session=sid,
                         env=env,
                         attested_actor=True,
                         door=door,
+                        entry_point="oc_seat.dispatch_tx2_refusal",
                         now=now,
                     )
                 elif attested_job_start:
-                    state_sessions.mark_stopped(
+                    closed_res = state_sessions.mark_stopped(
                         close_tx,
                         cause="act",
                         session=sid,
                         env=env,
                         attested_actor=True,
+                        entry_point="oc_seat.dispatch_tx2_refusal",
                         now=now,
                     )
                 else:
-                    state_sessions.mark_stopped(
+                    closed_res = state_sessions.mark_stopped(
                         close_tx,
                         cause="act",
                         session=sid,
                         by=caller_id,
                         env=env,
+                        entry_point="oc_seat.dispatch_tx2_refusal",
                         now=now,
                     )
+                close_receipt = closed_res.get("stop_receipt")
                 closed_ans = room.session(sid, tx=close_tx, live=False)
                 if not closed_ans["ok"]:
                     raise StateRefused(closed_ans["code"], closed_ans["message"])
                 close_gen = closed_ans["data"]["generation"]
             state_sessions.wait_for_no_passing(store, session=sid)
-            _stop_session_engine(engine, sid, close_gen, host=host)
+            _stop_session_engine(
+                engine,
+                sid,
+                close_gen,
+                host=host,
+                store=store,
+                stop_receipt=close_receipt,
+                entry_point="oc_seat.dispatch_tx2_refusal",
+            )
         except (StateRefused, oc_backend.SeatError) as close_exc:
             if getattr(close_exc, "code", None) != "already_closed":
                 msg_txt = getattr(close_exc, "message", str(close_exc))
@@ -3361,20 +3393,34 @@ def launch_manager_session(
                     env=env,
                     attested_actor=True,
                     door=door,
+                    entry_point="oc_seat.launch_manager_tx2_refusal",
                 )
             else:
                 close_gen: int | None = None
+                failed_rec: dict[str, Any] = {}
                 with store.write(park_write_modules()) as close_tx:
                     state_sessions.close_failed_start(
                         close_tx,
                         session=sid,
                         before_process_ran=False,
+                        entry_point="oc_seat.launch_manager_tx2_refusal",
+                        requester={"kind": "verified_actor", "actor": sender_actor} if sender_actor else None,
+                        receipt_out=failed_rec,
                         now=now,
                     )
                     closed_ans = room.session(sid, tx=close_tx, live=False)
                     if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
                         close_gen = (closed_ans.get("data") or {}).get("generation")
-                _stop_session_engine(engine, sid, close_gen, host=host)
+                _stop_session_engine(
+                    engine,
+                    sid,
+                    close_gen,
+                    host=host,
+                    store=store,
+                    stop_receipt=failed_rec.get("stop_receipt"),
+                    entry_point="oc_seat.launch_manager_tx2_refusal",
+                    requester={"kind": "verified_actor", "actor": sender_actor} if sender_actor else None,
+                )
         except (StateRefused, oc_backend.SeatError) as close_exc:
             if getattr(close_exc, "code", None) != "already_closed":
                 msg_txt = getattr(close_exc, "message", str(close_exc))
@@ -3817,6 +3863,7 @@ def _run_opencode_self_fork(
     }
     write_mod = state_pkg.start_write_modules()
     race_refused: dict[str, Any] | None = None
+    fork_stop_receipt: Mapping[str, Any] | None = None
     open_fork_ids: list[str] = []
     with store.write(write_mod) as tx:
         # Check Manager count race inside step 4 transaction as well as inside X1 fillers.
@@ -3854,14 +3901,30 @@ def _run_opencode_self_fork(
                 env=env,
             )
             if not res_closed.get("refused"):
-                state_sessions.close_failed_start(tx, session=new_id)
+                failed_fork: dict[str, Any] = {}
+                state_sessions.close_failed_start(
+                    tx,
+                    session=new_id,
+                    entry_point="oc_seat.self_fork_authority_lost",
+                    requester={"kind": "verified_actor", "actor": caller_id},
+                    receipt_out=failed_fork,
+                )
+                fork_stop_receipt = failed_fork.get("stop_receipt")
             race_refused = {"refused": True, "code": exc.code, "message": exc.message}
         else:
             if res.get("refused"):
                 race_refused = res
             elif count_exceeded:
                 # Close the newly inserted row in the same transaction so two concurrent Manager forks cannot both stay open.
-                state_sessions.mark_stopped(tx, session=new_id, cause="act", by=caller_id, env=env)
+                limit_res = state_sessions.mark_stopped(
+                    tx,
+                    session=new_id,
+                    cause="act",
+                    by=caller_id,
+                    env=env,
+                    entry_point="oc_seat.self_fork_limit",
+                )
+                fork_stop_receipt = limit_res.get("stop_receipt")
                 race_refused = {
                     "refused": True,
                     "code": "fork_limit",
@@ -3884,7 +3947,15 @@ def _run_opencode_self_fork(
             detail=race_refused.get("message"),
         )
         try:
-            oc_client.oc_interrupt(new_id)
+            _stop_session_engine(
+                "opencode",
+                new_id,
+                None,
+                store=store,
+                stop_receipt=fork_stop_receipt,
+                entry_point="oc_seat.self_fork_refused",
+                requester={"kind": "verified_actor", "actor": caller_id},
+            )
         except Exception:  # noqa: BLE001 — best-effort interrupt of refused native fork
             pass
         raise oc_backend.SeatError(
@@ -4956,7 +5027,20 @@ def cmd_quick(
         _close_if_owned(target_store, owned)
 
 
-def _stopped_stop_guard(sid: str, sess: Mapping[str, Any], conn: Any) -> None:
+# @beacon[
+#   id=oc-seat@_stopped_stop_guard,
+#   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Retry an alive stopped native generation once before resume with its own native_act receipt (oc_seat.resume_stop_guard origin and verified resume requester, never joining an arbitrary latest receipt). Preserve immediate drain enforcement and refusal semantics.,
+# ]
+def _stopped_stop_guard(
+    sid: str,
+    sess: Mapping[str, Any],
+    conn: Any,
+    *,
+    store: Store | None = None,
+    requester: Mapping[str, Any] | None = None,
+) -> None:
     """Preserve the native drain invariant: retry an alive stopped generation once before resume."""
     engine = sess["engine"]
     process = sess.get("process")
@@ -4968,7 +5052,15 @@ def _stopped_stop_guard(sid: str, sess: Mapping[str, Any], conn: Any) -> None:
             f"stopped session {sid!r} process is {process!r}; nothing retried or resumed",
         )
     try:
-        _stop_session_engine(engine, sid, sess.get("generation"), host=conn)
+        _stop_session_engine(
+            engine,
+            sid,
+            sess.get("generation"),
+            host=conn,
+            store=store,
+            entry_point="oc_seat.resume_stop_guard",
+            requester=requester,
+        )
     except RuntimeError as exc:
         raise StateRefused(
             "session_stopped",
@@ -5394,7 +5486,13 @@ def resume_session(
         exp_gen = sess.get("generation") if expect_generation is None else expect_generation
         conn = host if host is not None else oc_backend.connect(require_seats=(engine == "claude"), wait=True)
         if stopped:
-            _stopped_stop_guard(sid, sess, conn)
+            _stopped_stop_guard(
+                sid,
+                sess,
+                conn,
+                store=target_store,
+                requester={"kind": "verified_actor", "actor": caller_actor} if caller_actor else None,
+            )
         if engine == "claude":
             rpc_params: dict[str, Any] = {
                 "execution_id": sid,
