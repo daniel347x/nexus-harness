@@ -477,3 +477,67 @@ def test_passed_transition_is_owned_once_and_all_three_routes_call_it(store):
                     assert any(isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
                                and child.func.id == "_record_passed" for child in ast.walk(node))
     assert owners == ["_record_passed"]
+
+
+def test_restore_keeps_completed_away_records_waiting_without_uncertainty_notices(store, tmp_path):
+    """GKF-1(a): restore changes uncertain delivery rows, never message-backed away state."""
+    _hold(store)
+    _insert(store, "restore-batch-member")
+    _release(store)
+    report = _report(store)
+    assert _pass(store, report["id"], tmp_path)["outcome"] == "passed"
+    descriptor = Room.over(store).manager_away_batch(OP)["data"]["descriptor"]
+    with store.write("state") as tx:
+        current = _owner(store).current(tx)
+    internal = {
+        row["id"]: dict(row)
+        for row in store.read("SELECT * FROM messages WHERE kind='away'")
+    }
+    routine = _insert(store, "restore-ordinary-waiting", to="ses-sender")
+
+    with store.write("state") as tx:
+        assert messages.mark_restored(tx, now=NOW + 100) == 1
+
+    for mid in (descriptor["id"], current["id"]):
+        restored = _row(store, mid)
+        assert restored["state"] == "waiting"
+        assert restored["body"] == internal[mid]["body"]
+        assert store.read("SELECT id FROM messages WHERE key GLOB ?", (f"restored:{mid}:*",)) == []
+    assert {
+        row["id"]: dict(row)
+        for row in store.read("SELECT * FROM messages WHERE kind='away'")
+    } == internal
+    assert _row(store, routine["id"])["state"] == "not known"
+    assert store.read("SELECT id FROM messages WHERE key GLOB ?", (f"restored:{routine['id']}:*",))
+    assert Room.over(store).manager_away()["data"]["mode"] == "not_holding"
+
+
+def test_withdrawn_away_descriptor_keeps_body_and_is_not_a_retention_candidate(store, tmp_path, monkeypatch):
+    """GKF-1(b): hand withdrawal cannot erase membership or stall later primary Mail."""
+    _hold(store)
+    _insert(store, "withdraw-batch-member")
+    _release(store)
+    report = _report(store)
+    assert _pass(store, report["id"], tmp_path)["outcome"] == "passed"
+    descriptor = Room.over(store).manager_away_batch(OP)["data"]["descriptor"]
+    body = _row(store, descriptor["id"])["body"]
+    ordinary = _insert(store, "ordinary-returned-body")
+    with store.write("state") as tx:
+        for mid in (descriptor["id"], ordinary["id"]):
+            assert messages.withdraw_waiting(
+                tx, id=mid, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+            )
+    monkeypatch.setattr(identity, "attested_unit", lambda **kw: ("job", "oc-engine-retention"))
+    with store.write("state") as tx:
+        assert messages.drop_body(tx, id=descriptor["id"], env={}, now=NOW + 45 * 86400) is False
+    assert _row(store, descriptor["id"])["body"] == body
+    assert _row(store, descriptor["id"])["body_dropped_at"] is None
+    candidates = {row["id"] for row in Room.over(store).droppable_bodies(limit=100)["items"]}
+    assert descriptor["id"] not in candidates
+    assert ordinary["id"] in candidates
+    with store.write("state") as tx:
+        assert messages.drop_body(tx, id=ordinary["id"], env={}, now=NOW + 45 * 86400) is True
+    later = _insert(store, "routine-after-withdraw-and-retention")
+    assert _claim(store, later["id"])[0]
+    _hold(store, OP2)
+    assert _claim(store, later["id"])[1] == "manager_away"

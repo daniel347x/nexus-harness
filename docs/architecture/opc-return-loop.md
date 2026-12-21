@@ -117,6 +117,8 @@ flowchart TB
 
 The release fences `MAX(messages.id)` and records only due, non-superseded, away-held rows in one immutable descriptor. Future wakes remain intact; arrivals after release wait until the report outcome, then use ordinary Mail with no next batch. Member aliases use the existing deterministic `carry:<id>` chain and wait for the report carry. Exact former-primary addresses are never rewritten.
 
+Every `kind='away'` body is durable control or membership state, not delivered content: `drop_body` and `Room.droppable_bodies` exclude it even after withdrawal or supersession. `mark_restored` excludes away records from its uncertainty snapshot, so waiting internal rows stay waiting and receive no `restored:` notice. This is the owner clarification in [ap:7KTLPM]; ordinary Mail retention and restore treatment are unchanged.
+
 `state.messages.emergency_key(sender, caller_key)` is the one canonical builder, including for dedupe prechecks ([ap:AMHI6K]). Emergency declaration bypasses only the away hold, never recipient, native, halt or wake gates. An uncertain bypass message gets an engine-minted emergency notice; an active catch-up report can be resent through existing uncertainty resolution but cannot be dropped while catching up.
 
 No presence, browser-local state, new delivery loop, raw-backlog fallback or retry owner is introduced. Report production, packet verification, emergency producer choices and App/CLI controls remain product work; controls stay unexposed until H4SQYT's activation order is satisfied.

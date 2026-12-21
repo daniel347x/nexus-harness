@@ -3880,17 +3880,17 @@ class Room:
     #   id=engine-room@Room.droppable_bodies,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Keyset-ordered candidate batch over partial index idx_messages_drop_body (body IS NOT NULL AND state IN ('passed', 'returned') AND id > after_id) with required positive limit.,
+    #   comment=Keyset-ordered retention candidates over idx_messages_drop_body, excluding kind away in every state. Requires a positive limit and preserves the body-present, passed/returned and after_id predicates; internal control and membership bodies are never candidates.,
     # ]
     @_query
     def droppable_bodies(self, *, limit: int, after_id: int = 0, tx: Any = None) -> dict[str, Any]:
-        """Next batch of passed/returned messages still carrying bodies via idx_messages_drop_body."""
+        """Next batch of delivered-content bodies, excluding durable away state, via idx_messages_drop_body."""
         limit = _limit(limit)
         if isinstance(after_id, bool) or not isinstance(after_id, int) or after_id < 0:
             raise ValueError("after_id must be a non-negative integer")
         rows = self._sql_read(
             "SELECT * FROM messages INDEXED BY idx_messages_drop_body "
-            "WHERE body IS NOT NULL AND state IN ('passed', 'returned') AND id > ? "
+            "WHERE body IS NOT NULL AND state IN ('passed', 'returned') AND kind != 'away' AND id > ? "
             "ORDER BY id ASC LIMIT ?",
             (after_id, limit + 1),
             tx=tx,

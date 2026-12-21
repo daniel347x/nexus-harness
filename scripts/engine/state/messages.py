@@ -923,12 +923,12 @@ def covered_target_message_id(wake: Any) -> int | None:
 #   id=engine.state.messages@mark_restored,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Post-restore act: snapshots waiting/passing rows and waiting covered: ring targets via covered_target_message_id first, transitions snapshotted rows to not known, and emits deduped restore notices.,
+#   comment=Post-restore act: snapshots non-away waiting/passing rows and waiting covered: ring targets first, marks delivery uncertainty as not known and emits deduped restore notices. Internal kind away records are excluded: their state and bodies stay intact and receive no restored notice.,
 # ]
 def mark_restored(tx: Any, *, now: float | None = None) -> int:
-    """Mark every `waiting` and `passing` row `'not known'` after backup restore and emit §5.3 notices."""
+    """Mark non-away delivery uncertainty after restore; leave internal away records and their bodies intact."""
     snap = tx.execute(
-        "SELECT * FROM messages WHERE state IN ('waiting', 'passing') ORDER BY id"
+        "SELECT * FROM messages WHERE state IN ('waiting', 'passing') AND kind != 'away' ORDER BY id"
     ).fetchall()
     if not snap:
         return 0
@@ -1368,7 +1368,7 @@ def due_waiting_messages(
 #   id=engine.state.messages@drop_body,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Message-body retention act: requires kernel-attested job:oc-engine-retention listing drop_body, unconditionally excludes waiting/passing/not known, verifies 5 core no-reselect rules, and CAS-nulls body with body_dropped_at.,
+#   comment=Message-body retention act: requires the attested retention job and listed drop_body act, never drops kind away bodies in any state, excludes waiting/passing/not known delivery rows, preserves the five no-reselect rules and CAS-nulls only eligible delivered content.,
 # ]
 def drop_body(
     tx: Any,
@@ -1377,7 +1377,7 @@ def drop_body(
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> bool:
-    """Drop `messages.body` and record `body_dropped_at` for attested `job:oc-engine-retention`."""
+    """Drop eligible delivered content for the attested retention job, never internal away state."""
     try:
         unit_kind, bare_unit = identity.attested_unit(environ=env)
         actors = identity.load_non_session_actors()
@@ -1397,7 +1397,7 @@ def drop_body(
         )
 
     row = tx.execute("SELECT * FROM messages WHERE id = ?", (id,)).fetchone()
-    if row is None or row["body"] is None or row["state"] not in ("passed", "returned"):
+    if row is None or row["kind"] == "away" or row["body"] is None or row["state"] not in ("passed", "returned"):
         return False
 
     eligible = False
