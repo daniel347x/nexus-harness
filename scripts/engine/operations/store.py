@@ -227,7 +227,7 @@ def cancel_unrunnable_waiting_restart_requests(
     preflight_gone: Mapping[str, int] | None = None,
     now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Cancel waiting requests whose requester closed or matched a Claude/Neon preflight-gone generation."""
+    """Cancel on an act stop, Room-confirmed deletion or the recorded preflight-gone generation."""
     actor = _require_non_empty_str(cancelled_by, "cancelled_by")
     ts = _require_finite_ts(now)
     gone_map: dict[str, int] = {}
@@ -253,14 +253,20 @@ def cancel_unrunnable_waiting_restart_requests(
             if srow is None:
                 continue
             cancel_reason: str | None = None
-            if sessions.ended_by_act(srow) or sessions._is_purged(tx, requester):
+            if sessions.ended_by_act(srow):
                 cancel_reason = "requester_closed"
-            elif (
-                requester in gone_map
-                and srow["engine"] in ("claude", "antigravity")
-                and srow["generation"] == gone_map[requester]
-            ):
-                cancel_reason = "requester_gone"
+            else:
+                purge_ans = Room.over(store).purge(requester, tx=tx)
+                if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+                    raise StateRefused(purge_ans["code"], purge_ans["message"])
+                if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
+                    cancel_reason = "requester_closed"
+                elif (
+                    requester in gone_map
+                    and srow["engine"] in ("claude", "antigravity")
+                    and srow["generation"] == gone_map[requester]
+                ):
+                    cancel_reason = "requester_gone"
             if cancel_reason is None:
                 continue
             updated = tx.execute(

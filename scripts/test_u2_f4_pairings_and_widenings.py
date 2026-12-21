@@ -966,24 +966,19 @@ def test_memory_job_attestation_and_oc_seat_close_session_cmd_close(
 
         for sid in ("cc-claims-1", "agy-claims-1", "oc-claims-1"):
             closed = claims._close_claims_session(sid, store_handle=store, room=room, host=host, env={})
-            assert closed == {
-                "ok": True, "session": sid, "changed": True,
-                "close_requested_at": room.session(sid, live=False)["data"]["close_requested_at"],
-            }
+            assert closed["ok"] is True  # Locked §4.1: the owner uses the one real stop door.
             row = room.session(sid, live=False)["data"]
-            assert row["close_requested_at"] is not None
-            assert row["close_requested_by"] == "job:oc-mem-claims"
-            assert row["parked_reason"] is None
+            assert row["live_state"] == "stopped" and row["ended_by_act"]  # Locked §4.1.
         assert ("close_session", {"session_id": "cc-claims-1", "generation": 2}) in host_calls
         assert ("antigravity", {"operation": "close", "session_id": "agy-claims-1", "generation": 3}) in host_calls
         assert oc_interrupts == ["oc-claims-1"]
-        assert room.session("cc-claims-1", live=False)["data"]["close_requested_by"] == "job:oc-mem-claims"
+        assert room.session("cc-claims-1", live=False)["data"]["stop_act_generation"] == 2  # Locked §2.1.
 
         # Closing another job's session refuses no_authority.
         refused = claims._close_claims_session("cc-other-1", store_handle=store, room=room, host=host, env={})
         assert refused["ok"] is False and refused["code"] == "no_authority"
         other = room.session("cc-other-1", live=False)["data"]
-        assert other["close_requested_at"] is None and other["parked_reason"] is None
+        assert other["live_state"] == "running" and not other["ended_by_act"]  # Locked §4.1 authority.
 
         # 3. app:oc-manager-app close requires Dan door 1 or 2 (refuses loopback and None).
         cfg = _write_test_ownership(tmp_path)
@@ -991,10 +986,10 @@ def test_memory_job_attestation_and_oc_seat_close_session_cmd_close(
         _setup_cgroup(tmp_path, monkeypatch, "oc-manager-app")
         for bad_door in (None, "loopback"):
             with pytest.raises(oc_backend.SeatError) as exc_dd:
-                oc_seat.close_session("cc-other-1", store=store, room=room, host=host, env={}, attested_actor=True, door=bad_door)
+                oc_seat.stop_session("cc-other-1", store=store, room=room, host=host, env={}, attested_actor=True, door=bad_door)
             assert exc_dd.value.code == "dan_door_required"
 
-        res = oc_seat.close_session(
+        res = oc_seat.stop_session(
             "cc-other-1",
             store=store,
             room=room,
@@ -1004,7 +999,7 @@ def test_memory_job_attestation_and_oc_seat_close_session_cmd_close(
             door="paired:cred-9",
         )
         assert res["changed"] is True and res["engine"] == "claude" and res["generation"] == 1
-        assert room.session("cc-other-1", live=False)["data"]["close_requested_by"] == "app:oc-manager-app"
+        assert room.session("cc-other-1", live=False)["data"]["ended_by_act"]  # Locked §4.1 App stop.
     finally:
         store.close()
 
@@ -1141,8 +1136,7 @@ def test_oc_seat_dispatch_two_tx_app_mode_all_three_engines_and_rollback(
         assert exc_rb.value.code == "forced_tx2_fail"
         orphan_id = f"cc-app-{host.n}"
         orphan = room.session(orphan_id, live=False)["data"]
-        assert orphan["close_requested_at"] == 2010.0
-        assert orphan["close_requested_by"] == "app:oc-manager-app"
+        assert orphan["live_state"] == "stopped" and orphan["ended_by_act"]  # Locked §4.1 cleanup.
         assert ("close_session", {"session_id": orphan_id, "generation": 1}) in host_calls
     finally:
         store.close()
@@ -1228,7 +1222,7 @@ def test_oc_seat_launch_manager_session_all_three_engines_and_guards(
                 number=None, no_wait=True, attested_app_start=False, host=host, now=3000.0,
             )
         assert exc_nr.value.code == "number_required"
-        assert room.session("cc-mgr-1", live=False)["data"]["close_requested_by"] == "claude-host"
+        assert room.session("cc-mgr-1", live=False)["data"]["ended_by_act"]  # Locked §4.1 failed start.
         assert ("close_session", {"session_id": "cc-mgr-1", "generation": 1}) in host_calls
 
         # 1. Fresh Claude Manager seat via attested App start (seat_number=1).
@@ -1272,7 +1266,7 @@ def test_oc_seat_launch_manager_session_all_three_engines_and_guards(
         assert r_ho["seat"] == "role:primary" and r_ho["seat_number"] == 2 and r_ho["engine"] == "claude"
         assert room.seat("role:primary")["data"]["holder"] == r_ho["session"]
         outgoing = room.session(r1["session"], live=False)["data"]
-        assert outgoing["close_requested_at"] is None
+        assert outgoing["live_state"] == "running"  # Locked §4.3: no outgoing stop was requested.
         assert room.seat_by_number("role:primary", 1)["data"]["id"] == r1["session"]
         assert ("close_session", {"session_id": r1["session"], "generation": 1}) not in host_calls
 
