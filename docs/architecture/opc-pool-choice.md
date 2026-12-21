@@ -31,7 +31,7 @@ flowchart TD
 
     REF{"Confirmed pre-effect refusal?<br/>validate_after_refusal_error:<br/>AFTER_REFUSAL_TYPED_ERROR_TYPES |<br/>provider.* HTTP 402/429 |<br/>provider.* HTTP 400 structured code"}
     NEXT["At-most-once-per-rung move-on: retry choose_seat excluding refused pool<br/>(refuses after_refusal_not_confirmed on unconfirmed error;<br/>NEVER retries an ambiguous accepted start)"]
-    DONE["Session started on chosen pool<br/>read back via Room.open_sessions -> oc_running_accounts.py (A6)"]
+    DONE["Session started on chosen pool<br/>running-account display: oc_running.collect_running -> Room.running_sessions<br/>supplied rows -> oc_running_accounts.pool_map (A6)"]
 
     START --> BG --> FILT --> LIVE --> FAIL
     FAIL -- "yes" --> NK

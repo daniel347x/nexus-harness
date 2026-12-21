@@ -31,7 +31,7 @@ flowchart TB
     end
 
     subgraph DISP["Read-Only Displays, Running Accounts (A6) & Usage Ledger"]
-        OUT["Room.proxy_exchanges · Room.proxy_exchanges_by_account<br/>oc.sh posture · oc.sh usage · oc_usage_ledger.py (read-only usage.sqlite spend)<br/>oc_running_accounts.py (A6 Room.open_sessions -> pool_map) ·<br/>usage_db_login.py & usage_db_refusals.py -> usage.sqlite (opc-usage-store.md)"]
+        OUT["Room.proxy_exchanges · Room.proxy_exchanges_by_account<br/>oc.sh posture · oc.sh usage · oc_usage_ledger.py (read-only usage.sqlite spend)<br/>oc_running.collect_running -> Room.running_sessions; supplied rows -> oc_running_accounts.pool_map (A6) ·<br/>usage_db_login.py & usage_db_refusals.py -> usage.sqlite (opc-usage-store.md)"]
     end
 
     PROV --> METERS
