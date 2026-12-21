@@ -17,7 +17,7 @@ flowchart TD
     Shells["every OpenCode shell (bash tool, background jobs)<br/>stdout/stderr pipes held by the daemon"]
     Out["~/.local/share/opencode/shell/*/sh_‹id›.out<br/>(outlive session DELETE; removed after 7 days)"]
     Clean["shell-output-cleanup (upstream core/src/shell.ts)<br/>hourly in server: deletes .out past 7 days by mtime,<br/>pty.terminatePipe on finished shells past 7 days"]
-    Ours["opencode-companion: no unit, no config,<br/>no start, stop, signal, or recycle of the daemon"]
+    Ours["opencode-companion: server unit uses KillMode=process<br/>no daemon lifecycle owner, config, stop, signal or recycle"]
 
     Service --> PtySvc
     PtySvc -- "starts on first local shell" --> Daemon
@@ -30,7 +30,7 @@ flowchart TD
     Ours -.-> Service
 ```
 
-The daemon outlives every OpenCode restart: the restart signals only the service process, and the daemon is re-adopted by the next server through the handoff below.
+The daemon outlives a handed OpenCode restart: the restart signals only the service process, and the daemon is re-adopted by the next server through the handoff below. Newly forked daemons inherit `oc-opencode.service`; an existing daemon stays in its original cgroup.
 
 ## 2. The warm restart: one ticket, 120 seconds
 
@@ -41,7 +41,7 @@ sequenceDiagram
     participant F as service.json.pty-handoff
     participant N as new OpenCode service
     participant P as opencode-pty daemon
-    R->>R: service_env.service_environment('opencode')
+    R->>R: install oc-opencode.service before any stop
     R->>S: POST /api/experimental/persistent-pty/handoff (request_pty_handoff)
     S-->>R: {directory, instanceID, ticket, expiresAt} or null
     R->>S: GET /api/experimental/job?kind=shell (running_shell_jobs)
@@ -49,7 +49,7 @@ sequenceDiagram
     Note over S,P: handoffPrepared(): old server leaves shells running
     R->>R: ensure_service_settings (opencode service set ...)
     R->>F: publish_pty_handoff (0600, atomic, refuses expired ticket)
-    R->>N: opencode service start
+    R->>N: start_service -> oc-opencode.service -> native service start (service_env)
     N->>F: read ticket (OPENCODE_PTY_HANDOFF)
     N->>P: reattach with ticket + instanceID; shells keep running
     R->>N: report_handoff: handed jobs listed again (<= 30 s)

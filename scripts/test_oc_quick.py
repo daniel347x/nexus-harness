@@ -238,7 +238,7 @@ def test_check_runtimes_takes_single_backend_for_answer(monkeypatch):
 
 
 def test_run_quick_full_and_quick_single_tx_birth_and_delivery_watch(tmp_path, monkeypatch):
-    """End-to-end _run_quick calls backend_for once, commits birth+seat in one tx, and watches M1."""
+    """End-to-end _run_quick calls backend_for once, commits birth before first seating, and watches M1."""
     job_file = tmp_path / "job.md"
     job_file.write_text("# Job\nDo bounded work.\n", encoding="utf-8")
 

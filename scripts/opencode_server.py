@@ -3,7 +3,7 @@
 
 Run through restart_oc_server.sh from PowerShell or WSL. The service is OpenCode's own (`opencode service`,
 127.0.0.1:4096, password in ~/.config/opencode/service.json); this script installs the repo's files into
-~/.config/opencode and has the service restart itself:
+~/.config/opencode and replaces the service through oc-opencode.service:
 
   config/opencode.json → opencode.json (the previous copy kept as opencode.json.bak-prev-sync)
   prompt_composer     → ~/AGENTS.md, NOT into ~/.config/opencode (any copy left there is removed): worker
@@ -35,14 +35,15 @@ again before the final candidate judgment. A plugin of ours, a configuration dia
 still refuses; a later refusal does not undo an earlier move.
 The direct warm and default paths have no running-Manager or all-session-idle admission check.
 The primary's --after-stop --key KEY operation is a separate stop-gated request.
-Then (replace_service): the default path reloads the payload proxy via `systemctl reload oc-payload-proxy.service`
+Then (replace_service): install oc-opencode.service before any stop. The default path reloads the payload proxy via `systemctl reload oc-payload-proxy.service`
 when a provider routes through it; --warm leaves the proxy alone. An old service is asked for a PTY handoff.
 A ticket selects pidfd and I-9 verified SIGTERM and the exact-exit wait; offline maintenance can select the verified stop
 without a ticket too. After a stop, settings and maintenance, it attempts ticket publication and uses
-`opencode service start`. An existing service with no handoff and no required stop uses `opencode service restart`;
-with no old service, it applies settings and applicable maintenance and starts one. Every service command runs
+the unit's one start owner. An existing service with no handoff and no required verified stop uses `opencode service stop`;
+with no old service, it applies settings and applicable maintenance and starts the unit. Every native service command runs
 on an environment built from named sources (service_env.py), so no name of the calling session reaches the new server
-or its shells. After `opencode service start`/`restart` exits, one HTTP GET /api/info confirms the new server PID,
+or its shells. The unit's --unit-start runs OpenCode's own readiness and sends MAINPID plus READY=1. The start owner
+requires MainPID equal to the HTTP pid and its kernel cgroup equal to ControlGroup. The new-pid check follows,
 one plugin RPC read verifies the loaded bundle, and GET /api/mcp reports MCP status (asked again, for up to a minute,
 while the lazily booting location lists Workflowy's server not yet or as pending).
 
@@ -52,6 +53,8 @@ while the lazily booting location lists Workflowy's server not yet or as pending
                     proxy reload.
   --warm            probe/install, verified pidfd SIGTERM and wait for exit without escalation, then start. Proxy is
                     left alone.
+  --start           start through the unit if absent; check containment only if already running. No probe or stop.
+  --unit-start      unit ExecStart only: native readiness and MAINPID/READY notification; requires NOTIFY_SOCKET.
   --compact-store   on a planned warm or guarded restart, VACUUM opencode.db while the service is down.
   --port PORT       override the throwaway candidate-probe port (default 4098).
   --receipt-file P  write the Contract C v2 JSON receipt atomically to P.
@@ -105,6 +108,10 @@ RESTART_UNIT = 'oc-opencode-restart.service'
 RESTART_TIMER = 'oc-opencode-restart.timer'
 RESTART_UNITS = (RESTART_UNIT, RESTART_TIMER)
 RESTART_ACTOR_ID = 'job:oc-opencode-restart'
+SERVICE_UNIT = 'oc-opencode.service'
+SERVICE_START_PROPERTIES = (
+    'ActiveState', 'SubState', 'Result', 'MainPID', 'InvocationID', 'ControlGroup', 'ExecMainStatus',
+)
 SYSTEMD_UNIT_DIR = Path('/etc/systemd/system')
 BOOT_ID_PATH = Path('/proc/sys/kernel/random/boot_id')
 _ACTIVE_SYSTEMD_STATES = frozenset({'active', 'activating', 'deactivating'})
@@ -132,7 +139,8 @@ import published_source  # noqa: E402
 import transport_routes  # noqa: E402
 from oc_client import OpenCodeError, oc_call, oc_get, oc_info  # noqa: E402
 import service_env as service_env_module  # noqa: E402  — the one builder of a service's environment (P5 §3.4)
-from memory_cap_host import host_argv  # noqa: E402
+import memory_cap_exec  # noqa: E402
+import oc_engine  # noqa: E402
 
 COMPANION_LEGACY_PLUGIN_FILES = frozenset({
     'anthropic-cache-role.ts',
@@ -1012,7 +1020,7 @@ def ensure_service_settings() -> None:
             if current.get(key) == value:
                 continue
             args = [key, str(value)]
-        r = subprocess.run(host_argv([str(BINARY), 'service', 'set', *args]),
+        r = subprocess.run([str(BINARY), 'service', 'set', *args],
                            capture_output=True, text=True, timeout=30,
                            env=service_env())
         if r.returncode != 0:
@@ -1036,7 +1044,7 @@ def restart_proxy(cfg: dict) -> None:
 _NON_RESTART_MODES = frozenset({
     '--check', '--activate', '--after-stop', '--cancel-request',
     '--recover-run', '--request-status', '--drain-ready',
-    '--install-restart-unit', '-h', '--help',
+    '--install-restart-unit', '--unit-start', '--start', '-h', '--help',
 })
 _FALLBACK_POWERSHELL = '/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe'
 
@@ -1248,11 +1256,14 @@ def maintain_stopped_store(cfg: dict, *, compact_store: bool = False) -> dict[st
 #   id=oc-server@replace_service,
 #   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,opc-pty,opc-runtime-compat,
 #   kind=ast,
-#   comment=Replaces OpenCode with conditional proxy reload, HTTP-only handoff preparation, verified pidfd stop when selected, settings and offline maintenance, service start/restart and one PID read; printed preparation and job visibility do not certify native-turn or shell continuity.,
+#   comment=Installs the OpenCode unit before any stop, keeps conditional proxy reload, HTTP handoff, verified pidfd or native stop, settings and offline maintenance, then uses start_service; the isolated check alone supplies start_fn. Preparation and job visibility do not certify native-turn or shell continuity.,
 # ]
 def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
-                    compact_store: bool = False) -> tuple[int, set[str] | None]:
-    """Replace the service and confirm its PID, reporting handoff preparation rather than native continuity."""
+                    compact_store: bool = False,
+                    start_fn: Callable[[], int] | None = None) -> tuple[int, set[str] | None]:
+    """Install the unit, stop the old server, then use the one start owner; start_fn is for the isolated check only."""
+    if start_fn is None:
+        _install_opencode_unit()
     label = 'Warm' if warm else 'Restart'
     built = service_built()
     print(f"Environment: {service_env_module.summary_line(built.record)}", flush=True)
@@ -1272,6 +1283,11 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
     stopped = bool(old_pid) and (warm or handoff is not None or maintenance)
     if stopped:
         stop_service_warm(old_pid, label)
+    elif old_pid:
+        result = subprocess.run([str(BINARY), 'service', 'stop'],
+                                capture_output=True, text=True, env=service_env())
+        if result.returncode != 0:
+            raise RuntimeError(f'opencode service stop failed: {(result.stderr or result.stdout).strip()[:500]}')
     ensure_service_settings()
     if maintenance and (not old_pid or stopped):
         try:
@@ -1290,19 +1306,125 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
     else:
         print(f'{label} path: no PTY handoff ({why}). Shell continuity was not established; '
               'inspect actual job results before repeating work.', flush=True)
-    verb = 'restart' if old_pid and not stopped else 'start'
-    r = subprocess.run(host_argv([str(BINARY), 'service', verb]),
-                       capture_output=True, text=True, timeout=120, env=service_env())
-    if r.stderr.startswith("Command memory cap:"):
-        print(r.stderr.splitlines()[0], file=sys.stderr, flush=True)
-    if r.returncode != 0:
-        raise RuntimeError(f'opencode service {verb} failed: {(r.stderr or r.stdout).strip()[:500]}')
-    print(f'opencode service {verb}: {(r.stdout or r.stderr).strip()[:200] or "ok"}', flush=True)
-    pid = service_pid()
+    pid = (start_service if start_fn is None else start_fn)()
     if not pid or pid == old_pid:
-        raise RuntimeError(f'opencode service {verb} exited 0 but GET /api/info did not report a new server PID '
+        raise RuntimeError('OpenCode start exited 0 but GET /api/info did not report a new server PID '
                            f'(got {pid!r}, old {old_pid!r})')
     return pid, (handed if handoff else None)
+
+
+def _install_opencode_unit() -> None:
+    """Use the engine's selected, non-enabling install before any old-server stop."""
+    try:
+        text = oc_engine.unit_text(SERVICE_UNIT)
+        for command in oc_engine.install_commands(unit_names=(SERVICE_UNIT,)):
+            done = subprocess.run(command, input=text if command[2] == 'tee' else None,
+                                  capture_output=True, text=True)
+            if done.returncode != 0:
+                raise RuntimeError(f'{" ".join(command)}: {(done.stderr or done.stdout or "").strip()}')
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f'opencode_unit_install_failed: {exc}') from exc
+
+
+def _read_service_start(returncode: int | None, *, existing_pid: int | None = None) -> int:
+    """Read unit and native identity once, normalizing exit status for starts and already-running boot checks."""
+    state = oc_engine.unit_state(SERVICE_UNIT, properties=SERVICE_START_PROPERTIES)
+    pid = existing_pid
+    if pid is None:
+        try:
+            pid = service_pid()
+        except (OSError, ValueError, RuntimeError, OpenCodeError):
+            pid = None
+    if not state['ok']:
+        raise RestartOutcomeUncertainError('opencode_start_not_known: unit read failed')
+    if (existing_pid is None and state['active_state'] != 'active'
+            and not state['main_pid'] and state['result'] not in (None, 'success')):
+        if oc_engine._normalize_exit_status(state['exec_main_status']) == 124:
+            raise TimeoutError('opencode_start_timed_out')
+        raise RuntimeError('opencode_start_failed')
+    if pid and state['main_pid'] != pid:
+        raise RuntimeError('server_container_mismatch: MainPID does not equal the native server pid')
+    group = state['control_group']
+    if not pid or not group:
+        raise RestartOutcomeUncertainError('opencode_start_not_known: native pid or ControlGroup unavailable')
+    try:
+        actual = memory_cap_exec.cgroup(pid)
+    except OSError as exc:
+        raise RestartOutcomeUncertainError(f'opencode_start_not_known: {exc}') from exc
+    if not actual:
+        raise RestartOutcomeUncertainError('opencode_start_not_known: kernel cgroup unavailable')
+    if actual != group:
+        raise RuntimeError('server_container_mismatch: kernel cgroup does not equal ControlGroup')
+    if returncode != 0 or state['active_state'] != 'active':
+        raise RestartOutcomeUncertainError('opencode_start_not_known: unit start not confirmed active')
+    return pid
+
+
+# @beacon[
+#   id=oc-server@start_service,
+#   slice_labels=opc-opencode-sessions,opc-runtime-code,
+#   kind=ast,
+#   comment=The one production OpenCode start: sudo systemctl start with no timeout, then one unit_state and native pid read; requires MainPID and kernel cgroup equality with ControlGroup and maps outcomes onto existing restart exceptions without recovery.,
+# ]
+def start_service() -> int:
+    """Start only oc-opencode.service, then judge its one outcome without a recovery start."""
+    try:
+        result = subprocess.run(['sudo', '-n', 'systemctl', 'start', SERVICE_UNIT],
+                                capture_output=True, text=True)
+        returncode = result.returncode
+    except (OSError, subprocess.SubprocessError):
+        returncode = None
+    return _read_service_start(returncode)
+
+
+# @beacon[
+#   id=oc-server@unit_start,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Unit ExecStart main only: refuses without NOTIFY_SOCKET, runs OpenCode service start on service_env with the existing 120 s bound, reads the native pid, and sends one MAINPID plus READY datagram; no lock, install, probe or stop.,
+# ]
+def unit_start() -> int:
+    """Adapt OpenCode's own readiness to systemd; the child environment never carries NOTIFY_SOCKET."""
+    address = os.environ.get('NOTIFY_SOCKET')
+    if not address:
+        print('--unit-start requires NOTIFY_SOCKET', file=sys.stderr, flush=True)
+        return 2
+    try:
+        result = subprocess.run([str(BINARY), 'service', 'start'],
+                                capture_output=True, text=True, timeout=120, env=service_env())
+        if result.returncode != 0:
+            print((result.stderr or result.stdout).strip(), file=sys.stderr, flush=True)
+            return 1
+        pid = service_pid()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+            notify.sendto(f'MAINPID={pid}\nREADY=1'.encode(), '\0' + address[1:] if address.startswith('@') else address)
+    except subprocess.TimeoutExpired:
+        return 124
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, OpenCodeError) as exc:
+        print(f'OpenCode unit start failed: {exc}', file=sys.stderr, flush=True)
+        return 1
+    return 0
+
+
+def _start_if_absent() -> int:
+    """Boot uses the existing restart lock and the same containment comparison, with no probe or old stop."""
+    with open(f'/tmp/opencode-restart-{os.getuid()}.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            pid = service_pid()
+        except urllib.error.URLError as exc:
+            if not isinstance(exc.reason, ConnectionRefusedError):
+                raise
+            pid = None
+        except ConnectionRefusedError:
+            pid = None
+        if pid:
+            pid = _read_service_start(0, existing_pid=pid)
+        else:
+            _install_opencode_unit()
+            pid = start_service()
+        print(f'OpenCode service: running in {SERVICE_UNIT} (pid {pid}).', flush=True)
+    return 0
 
 
 def _receipt_mod():
@@ -1595,7 +1717,7 @@ def _list_waiting_restart_requests(room: Room) -> list[dict[str, Any]]:
 #   id=oc-server@drain_ready_opencode_restarts,
 #   slice_labels=opc-basic,opc-opencode-sessions,opc-engine,
 #   kind=ast,
-#   comment=Serial oc-opencode-restart.service executor (--drain-ready): marks prior started runs 'not known', cancels closed or I-9 preflight-gone waiting requesters without guessing 'not known', claims the ready cohort in one short tx, invokes warm restart strictly outside SQLite, records completed/refused/'not known', and fires one non-blocking topmost Windows pop-up on terminal outcome (never on noop).,
+#   comment=Serial oc-opencode-restart.service executor (--drain-ready): settles interrupted runs, cancels closed or witnessed-gone waiting requesters, claims the ready cohort in one short tx, and invokes warm restart outside SQLite; its server starts in oc-opencode.service, not this oneshot. Records completed/refused/not known and notifies once on terminal outcomes.,
 # ]
 def drain_ready_opencode_restarts(
     *,
@@ -2028,7 +2150,7 @@ def _run_service_operation(
 #   id=auto-beacon@main-o7pk,
 #   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Owns candidate probe, install, activate, warm, guarded OpenCode service replacement (with offline log rotation and terminal topmost Windows pop-up), and stop-gated restart request client (--after-stop, --cancel-request, --recover-run, --request-status, --drain-ready, --install-restart-unit) without active-list refusals, strand sweeps, or sleep/poll loops.,
+#   comment=Owns candidate probe, install, activate, warm and guarded replacement, unit-only readiness (--unit-start), non-replacing boot start (--start), and stop-gated restart request modes without active-list refusals, strand sweeps or recovery starts.,
 # ]
 def main(
     argv: list[str] | None = None,
@@ -2038,7 +2160,7 @@ def main(
     parser = argparse.ArgumentParser(prog='restart_oc_server.sh', description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
-    for flag in ('--check', '--activate', '--warm'):
+    for flag in ('--check', '--activate', '--warm', '--unit-start', '--start'):
         mode.add_argument(flag, action='store_true', help='see above')
     mode.add_argument('--after-stop', action='store_true',
                       help='queue a stop-gated restart request (primary-only; requires --key)')
@@ -2082,6 +2204,11 @@ def main(
         parser.error('--invocation-id is only valid with --drain-ready')
     if args.unit_dir is not None and not args.install_restart_unit:
         parser.error('--unit-dir is only valid with --install-restart-unit')
+
+    if args.unit_start:
+        return unit_start()
+    if args.start:
+        return _start_if_absent()
 
     if args.after_stop:
         res = request_restart_after_stop(key=args.key, store_path=args.store_path)

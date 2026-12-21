@@ -77,6 +77,7 @@ UNITS: tuple[str, ...] = (
     f"{WINDOWS_WATCH}.timer",
     NS_PIN_UNIT,
     "oc-claude-host@.service",
+    "oc-opencode.service",
 )
 UNIT_TIMERS: tuple[str, ...] = (
     f"{INFRA_WATCH}.timer",
@@ -258,7 +259,7 @@ def unit_text(
 #   id=oc-engine@install_commands,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Build installation commands for all 16 unit files, including the root boot pin and the non-enabled Claude host template, or only explicitly selected files with daemon-reload and no enable. Verify all 6 timers against config/field_ownership.toml [[units]] (system manager), with zero sudoers preflight. A full install runs enable --now on the pin immediately after daemon-reload (a no-op on an already-active oneshot), before enabling the engine service and timers; the install verb then reads the pin through engine.identity.pinned_init_cgroup_ns and exits 2 on refusal.,
+#   comment=Build installation commands for all 17 unit files, including the root boot pin, non-enabled Claude host template and non-enabled OpenCode unit, or only selected files with daemon-reload and no enable. Verify all 6 timers against the system registry with zero sudoers preflight; full installation enables the boot pin before the engine and timers and reads the pin back.,
 # ]
 def install_commands(
     unit_dir: Path = UNIT_DIR,
@@ -266,10 +267,10 @@ def install_commands(
     config_path: str | os.PathLike[str] | None = None,
     unit_names: Sequence[str] | None = None,
 ) -> list[list[str]]:
-    """Install all 16 unit files or an explicit selection after verifying timer rows in `[[units]]`.
+    """Install all 17 unit files or an explicit selection after verifying timer rows in `[[units]]`.
 
     Selected-only installation writes only the named files and runs daemon-reload, never enabling any unit.
-    A full install includes the Claude host template without enabling it and enables the root cgroup-namespace
+    A full install includes the Claude host template and OpenCode unit without enabling them and enables the root cgroup-namespace
     boot pin with `enable --now` immediately after daemon-reload, before enabling the engine service and timers.
     A fresh install writes the pin; an already-active oneshot is left as it is, so the pin never disappears
     during an install. The install verb then reads the pin back and exits 2 on refusal.

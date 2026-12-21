@@ -343,7 +343,15 @@ def main() -> int:
                 log(f'old server exited after {time.monotonic() - t0:.1f} s; shell alive: {witness_alive(shell_witness)}')
 
             server.request_pty_handoff, server.stop_service_warm = request, stopped
-            new_pid, handed = server.replace_service(old_pid, warm=not args.guarded, cfg={})
+            def start_throwaway():
+                """The isolated check's native starter, never the production unit."""
+                result = subprocess.run([binary, 'service', 'start'], capture_output=True, text=True,
+                                        timeout=120, env=server.service_env())
+                if result.returncode != 0:
+                    raise RuntimeError(f'throwaway service start failed: {(result.stderr or result.stdout).strip()}')
+                return server.service_pid()
+
+            new_pid, handed = server.replace_service(old_pid, warm=not args.guarded, cfg={}, start_fn=start_throwaway)
             log(f'new server pid {new_pid} after {time.monotonic() - t0:.1f} s; shell alive: {witness_alive(shell_witness)}')
             env_ok = clean_environment(new_pid, identity, keep, registered)
             if handed is not None:

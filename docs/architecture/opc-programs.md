@@ -2,16 +2,16 @@
 
 **Beacon tags:** `opc-programs`, `opc-room-api`, `opc-pane`.
 **Related diagrams:** [program core](opc-program-core.md) (`opc-program-core`), [data map](opc-data-map.md) (`opc-data-map`), [cards and reports](opc-cards-reports.md) (`opc-cards-reports`), [archive](opc-archive.md) (`opc-archive`), [App surface](opc-app-surface.md) (`opc-app-surface`), [Manager](opc-manager.md) (`opc-manager`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/state/{schema,programs}.py` v6, `scripts/engine/prog/{schema,store,cards,reports,boom}.py`, `scripts/engine/operations/{schema,store}.py`, `scripts/oc_{launch,quick,card,pause,seal,promote,archive,archive_daily,archive_sealed,room,managers,standing}.py`, and stateless App `opc-programs` adapters `transcription-pane/{app_room_hub,opencode_programs,pane_program_cards,pane_room,universe}.py`). Seam `pending final changed-dependency check`: `App consumer [ap:SSQI4H]` (`transcription-pane/app_metadata.py` and browser callers).
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/state/{schema,programs}.py` v6, `scripts/engine/prog/{schema,store,cards,reports,boom}.py`, `scripts/engine/operations/{schema,store}.py`, `scripts/oc_{launch,quick,card,pause,seal,promote,archive,archive_daily,archive_sealed,room,managers,standing}.py`, and stateless App `opc-programs` adapters `transcription-pane/{app_room_hub,opencode_programs,pane_program_cards,pane_room,universe}.py`). Seam `pending final changed-dependency check`: `App consumer [ap:SSQI4H]` (`transcription-pane/app_metadata.py` and browser callers). §1a and the §3 birth row describe birth-first launch and shared first seating, replacing the committed current-order baseline `35e5274ba` / `36659447d` in place.
 
-Managed program state has **one** database ground truth (`engine.sqlite3`: core `state` v12 `programs`, `prog` schemas, and `operations` v1) and **one** read path (`Room`). Every CLI lifecycle act writes its owned table inside a single attested `Store.write(...)` transaction; on the Manager App side (`transcription-pane/`), all former followers, RAM snapshots, `SnapshotBuilder`, and `SealQueue` are deleted — every request opens one short serialized read-only `Room` via `app_room_hub.open_room()`.
+Managed program state has **one** database ground truth (`engine.sqlite3`: core `state` v12 `programs`, `prog` schemas, and `operations` v1) and **one** read path (`Room`). Each core lifecycle act writes its owned table inside an attested `Store.write(...)` transaction; program birth and first seating are two acts (§1a). On the Manager App side (`transcription-pane/`), all former followers, RAM snapshots, `SnapshotBuilder`, and `SealQueue` are deleted — every request opens one short serialized read-only `Room` via `app_room_hub.open_room()`.
 
 ## 1. Program lifecycle writers, core/feature tables, and `Room`
 
 ```mermaid
 flowchart LR
     subgraph CLI["Attested CLI Program Lifecycle Writers (scripts/oc_*.py · I-3)"]
-        BIRTH["oc_launch.py (--birth / --seeded / --resume)<br/>oc_quick.py (--full | quick)<br/>programs.birth + Conductor sessions.seat(case 3, M1) in 1 tx"]
+        BIRTH["oc_launch.py (--birth / --seeded / --resume)<br/>oc_quick.py (--full | quick)<br/>programs.birth (own tx) -> native start -> [OpenCode sessions.start +] sessions.seat(case 3, M1) in 1 tx<br/>first seating shared with --seeded (§1a); --resume uses case 2"]
         STOP["oc_card.py (stop verb I-7 · card prose · Owed)<br/>sessions.stop() -> oc_seal.finish() or I-8 stops"]
         MUT["oc_pause.py (set_pause) · oc_promote.py (quick->full)<br/>oc_seal.py (single-door seal + X6/X7 + oc_seal.finish)<br/>oc_standing.py (holder · hand-over · recover · stop · wait-on · check-in)"]
         ARCH["oc_archive_daily.py (job:oc-archive-daily)<br/>oc_archive_sealed.py (verified NEXUS export + delete receipt)<br/>oc_archive.py (read-only measurement/census)"]
@@ -37,6 +37,41 @@ flowchart LR
     ST & PRG & OPS --> ROOM --> MGRS
 ```
 
+### 1a. Conductor birth and `--seeded` seating: birth first, then shared seating
+
+`oc_launch.birth_program` (called by `oc.sh quick` on every route and `--full`, and by `oc.sh launch --birth`) commits `programs.birth` in its own state transaction after pre-effect admission and **before any Conductor start**. The transactional duplicate refusal is the only duplicate guard. Both it and `launch_seeded` then use `_seat_first_conductor`: native start without input → protected proof → one transaction of [OpenCode `sessions.start` +] `sessions.seat(case 3, M1)` and optional `queue_act`. Claude's `Host.launch` and Neon's `Runtime.launch` commit their own `sessions.start` during the native start; on both doors, its program-row read now finds the committed row.
+
+The shared helper returns committed session, seat number and M1 facts; it raises only before the seat transaction commits. Each caller then watches M1 delivery unless `--no-wait`. Only `birth_program` extends a helper `SeatError` with the fact that this launch birthed the program and seated no Conductor, preserving error metadata and leaving the current holder to Room. Raw exceptions and post-commit delivery errors pass unchanged. A born unseated program is durable: with no holder, `--seeded` seats it; an explicit `oc.sh room seal` ends it. There is no automatic retry or recovery phase.
+
+```mermaid
+flowchart TB
+    Q["oc_quick._run_quick (quick routes | --full)<br/>checks · create_home: Workflowy root + job"]
+    LB["oc_launch.main --birth"]
+    BP["oc_launch.birth_program<br/>pre-effect checks · X11 admission"]
+    BT["own Store.write(state):<br/>seed_program_birth -> programs.birth<br/>caller attestation · transactional duplicate refusal"]
+    LS["oc_launch.launch_seeded (--seeded)<br/>Room.program_kind == kind · lifecycle open<br/>exclusions recorded · X11 admission"]
+    subgraph FIRST["_seat_first_conductor: program row already exists"]
+        NS["_start_conductor_no_input: native start, no input"]
+        OC["OpenCode: oc_client.oc_create_session<br/>native session only · no sessions row"]
+        HS["Claude Host.launch · Neon Runtime.launch<br/>own Store.write(start_write_modules()):<br/>sessions.start(core_row.program = P)<br/>reads existing row P: lifecycle · excluded_families"]
+        PP["_build_protected_proof<br/>(host reply on Claude/Neon · requested_model on OpenCode)"]
+        TX["one Store.write(birth_write_modules()):<br/>OpenCode only: sessions.start<br/>sessions.seat(case 3, expect_holder None, M1 birth:P:S or seeded:P:S)<br/>queue_act when given"]
+        CU["failure in proof or tx -> _close_unseated_session<br/>(row_committed = engine is not OpenCode)<br/>StateRefused -> SeatError; raw exceptions unchanged"]
+        FACTS["return session · seat_number · seat_input<br/>seat transaction committed"]
+    end
+    DW["caller: oc_seat.await_first_input_delivery<br/>(unless --no-wait), then payload"]
+
+    Q --> BP
+    LB --> BP
+    BP --> BT --> NS
+    LS --> NS
+    NS --> OC --> PP
+    NS --> HS --> PP
+    PP --> TX --> FACTS --> DW
+    PP -. refusal .-> CU
+    TX -. refusal .-> CU
+```
+
 ## 2. Stateless Manager App `opc-programs` projection (`transcription-pane/`)
 
 ```mermaid
@@ -57,7 +92,7 @@ flowchart TB
 
 | Boundary | Authoritative module(s) | Post-D2 invariant |
 |---|---|---|
-| Program birth & quick birth | `oc_launch.py`, `oc_quick.py`, `engine/state/programs.py` | Atomic `programs.birth` + Conductor `sessions.seat(case 3, M1)` in one `Store.write("state")` (or `("alloc", "state")`) tx; M1 confirmed via `oc_seat.await_first_input_delivery`. |
+| Program birth & quick birth | `oc_launch.py`, `oc_quick.py`, `engine/state/programs.py` | `programs.birth` (own state tx) → native start → [OpenCode `sessions.start` +] `sessions.seat(case 3, M1)` in one `Store.write(birth_write_modules())` tx, shared with `--seeded` through `_seat_first_conductor`. Claude and Neon hosts commit their own `sessions.start`, which finds the program row on both doors. The caller then confirms M1 via `oc_seat.await_first_input_delivery` (§1a). |
 | Seal & pause & promote | `oc_seal.py`, `oc_pause.py`, `oc_promote.py` | Single-door `oc_seal.seal` commits lifecycle + `X6`/`X7` in one tx then runs `oc_seal.finish`; `oc_pause` writes `programs(paused_until, pause_why, pause_ref)` with non-fatal card sync. |
 | Archiving | `oc_archive_daily.py`, `oc_archive_sealed.py`, `engine/operations/store.py` | Writes `archive_targets` / `program_archives`; refuses open programs or programs with any `close_requested_at IS NULL` session or active `keep` mark; verifies NEXUS export before delete. |
 | Standing seats & waits | `oc_standing.py` (6 kept verbs), `oc_managers.py` | `holder`, `hand-over`, `recover`, `stop`, `wait-on` (`operations.program_waits`), `check-in`; `oc.sh managers` reads Room directly. |

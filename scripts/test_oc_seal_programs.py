@@ -182,7 +182,7 @@ def _setup_app_cgroup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, includ
 # ----------------------------------------------------------------------------- executable green tests
 
 
-def test_opencode_stop_http_error_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_opencode_stop_http_error_surfaces_as_seal_warning(monkeypatch: pytest.MonkeyPatch) -> None:
     import oc_client
 
     body = {"_tag": "Conflict", "message": "stop refused"}
@@ -192,13 +192,13 @@ def test_opencode_stop_http_error_surfaces(monkeypatch: pytest.MonkeyPatch) -> N
         calls.append(sid)
         return 409, body
 
-    class StopRoom:
+    class StopRoom(_FinishRoomDouble):
         def session(self, sid: str, *, live: bool) -> dict[str, Any]:
             assert (sid, live) == ("ses_worker", False)
             return {"ok": True, "data": {"engine": "opencode"}}
 
     monkeypatch.setattr(oc_client, "oc_interrupt", interrupt)
-    room = StopRoom()
+    room = StopRoom(program_row={"id": PROG, "title": "Seal Target", "stance": "done"})
     pairs = [("ses_worker", 1)]
     message = f"OpenCode engine stop failed for ses_worker (HTTP 409): {body}"
 
@@ -206,18 +206,22 @@ def test_opencode_stop_http_error_surfaces(monkeypatch: pytest.MonkeyPatch) -> N
         oc_seal.stop_cohort(None, pairs, caller="ses_caller", room=room)
     assert str(cohort_error.value) == message
 
-    wf = _FakeWorkflowy()
-    with pytest.raises(RuntimeError) as seal_error:
-        asyncio.run(oc_seal.finish({"closed": pairs}, program=PROG, caller="ses_caller", wf=wf, room=room))
-    assert str(seal_error.value) == message
+    wf = _FakeWorkflowy({
+        ("anchor", "point.capture"): {"success": True, "detail": {"ap_id": "[ap:SEAL31]"}},
+    })
+    warnings = asyncio.run(oc_seal.finish(
+        {"closed": pairs, "returned": [], "tenures_ended": []},
+        program=PROG, caller="ses_caller", wf=wf, room=room,
+    ))
+    assert any(message in warning for warning in warnings)
     assert calls == ["ses_worker", "ses_worker"]
-    assert wf.calls == []
+    assert any(verb == "point.capture" for _family, verb, _params in wf.calls)
 
 
-def test_seal_run_records_landed_writes_before_finish_stop_errors(
+def test_seal_run_records_landed_writes_and_warns_on_finish_stop_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """WO-3: oc_seal.run records programs.seal (and landed step-2 writes) before finish() stops; rc==3 per [ap:1929W6]."""
+    """A committed seal and its one-way writes succeed while failed stops remain visible warnings."""
     import argparse
     import io
     import oc_client
@@ -277,18 +281,18 @@ def test_seal_run_records_landed_writes_before_finish_stop_errors(
                 store=store_a,
                 env=env_a,
                 room=_RunRoom(store_a),
-                wf=_FakeWorkflowy(),
+                wf=_FakeWorkflowy({
+                    ("anchor", "point.capture"): {"success": True, "detail": {"ap_id": "[ap:SEAL32]"}},
+                }),
                 out=buf_a,
             )
         )
         payload_a = json.loads(buf_a.getvalue())
-        assert rc_a == 3
-        assert payload_a["ok"] is False
-        assert payload_a["refusal"]["class"] == "uncertain"
-        assert "programs.seal" in payload_a["writes"]
-        assert "capture" not in payload_a["writes"]
-        assert "Nothing written" not in payload_a["message"]
-        assert "outcome is not known." in payload_a["message"]
+        assert rc_a == 0
+        assert payload_a["ok"] is True
+        assert payload_a["refusal"] is None
+        assert payload_a["writes"] == ["programs.seal", "capture"]
+        assert any("HTTP 409" in warning for warning in payload_a["warnings"])
         assert store_a.read("SELECT lifecycle FROM programs WHERE id = ?", (PROG,))[0]["lifecycle"] == "sealed"
     finally:
         store_a.close()
@@ -318,13 +322,11 @@ def test_seal_run_records_landed_writes_before_finish_stop_errors(
             )
         )
         payload_b = json.loads(buf_b.getvalue())
-        assert rc_b == 3
-        assert payload_b["ok"] is False
-        assert payload_b["refusal"]["class"] == "uncertain"
-        assert "programs.seal" in payload_b["writes"]
-        assert "capture" in payload_b["writes"]
-        assert "Nothing written" not in payload_b["message"]
-        assert "outcome is not known." in payload_b["message"]
+        assert rc_b == 0
+        assert payload_b["ok"] is True
+        assert payload_b["refusal"] is None
+        assert payload_b["writes"] == ["programs.seal", "capture"]
+        assert any("caller stop failed for ses_lead" in warning for warning in payload_b["warnings"])
     finally:
         store_b.close()
 
@@ -408,6 +410,131 @@ def test_finish_stops_only_the_cohort_own_last(tmp_path: Path) -> None:
         assert events == ["stop:ses_worker:1", "capture", "stop:cc-lead:2"]
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("failure", ["native", "transport", "row", "state"])
+def test_finish_not_known_still_writes(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Failed receipts do not skip later cohort stops, account, Board, star, or caller stop."""
+    import oc_backend
+    from engine.state import StateRefused
+
+    events: list[str] = []
+    board_note = f"## Board\n- {PROG} Seal Target\n- [ap:OTH002] Other"
+
+    class StopRoom(_FinishRoomDouble):
+        def session(self, sid: str, *, live: bool) -> dict[str, Any]:
+            events.append(f"read:{sid}")
+            if failure == "row" and sid == "cc-worker":
+                return {"ok": False, "code": "store_read_error", "message": "fixture row is unreadable"}
+            return {"ok": True, "data": {"engine": "claude"}}
+
+    class Host:
+        def call(self, method: str, *, session_id: str, generation: int | None) -> dict[str, Any]:
+            assert method == "close_session"
+            assert generation == (2 if session_id == "cc-caller" else 1)
+            events.append(f"stop:{session_id}")
+            if session_id in ("cc-worker", "cc-caller"):
+                if failure == "transport":
+                    raise oc_backend.SeatError("fixture host transport failed", lost=True)
+                return {
+                    "status": "not_known", "code": "proc_entries_unreadable",
+                    "pids": [], "detail": "unreadable candidate remains",
+                }
+            return {"status": "already_absent"}
+
+    def connect(*, require_seats: bool, wait: bool) -> Host:
+        assert require_seats is False and wait is True
+        return Host()
+
+    def wait_for_no_passing(store: Any, *, session: str) -> None:
+        events.append(f"wait:{session}")
+        if session in ("cc-worker", "cc-caller"):
+            raise StateRefused("store_read_error", "fixture stop preflight failed")
+
+    def capture(params: dict[str, Any]) -> dict[str, Any]:
+        events.append("capture")
+        return {"success": True, "detail": {"ap_id": "[ap:SEAL98]"}}
+
+    def edit(params: dict[str, Any]) -> dict[str, Any]:
+        nonlocal board_note
+        events.append("board")
+        assert params["note_search"] in board_note
+        board_note = board_note.replace(params["note_search"], params["note_replace"], 1)
+        return {"success": True, "edits_applied": 1, "edit_results": [{"ordinal": 1, "matched": True}]}
+
+    class Marks:
+        def clear_mark(self, subject: str, kind: str):
+            assert (subject, kind) == (f"program:{PROG}", "star")
+            events.append("star")
+            return MarkRow(
+                id=1, subject=subject, kind=kind, value="", meta={},
+                set_at=100.0, cleared_at=200.0, version=2,
+            )
+
+    monkeypatch.setattr(oc_backend, "connect", connect)
+    if failure == "state":
+        monkeypatch.setattr(oc_seal.sessions, "wait_for_no_passing", wait_for_no_passing)
+    room = StopRoom(program_row={"id": PROG, "title": "Seal Target", "stance": "done"})
+    wf = _FakeWorkflowy({
+        ("anchor", "point.capture"): capture,
+        ("node", "read"): lambda params: f"[name: not editable] Board\n\n{board_note}",
+        ("node", "edit"): edit,
+    })
+    writes: list[str] = []
+    warnings = asyncio.run(oc_seal.finish(
+        {
+            "sealed": True, "already_sealed": False, "returned": [], "tenures_ended": [],
+            "closed": [("cc-caller", 2), ("cc-worker", 1), ("cc-next", 1)],
+        },
+        program=PROG, caller="cc-caller", room=room, wf=wf,
+        store=object() if failure == "state" else None,
+        board=BOARD, clear_star=True, mark_store=Marks(), landed_writes=writes,
+    ))
+    if failure == "state":
+        assert events == [
+            "wait:cc-worker", "wait:cc-next", "read:cc-next", "stop:cc-next",
+            "capture", "board", "star", "wait:cc-caller",
+        ]
+    else:
+        assert events == [
+            "read:cc-worker", *([] if failure == "row" else ["stop:cc-worker"]),
+            "read:cc-next", "stop:cc-next", "capture", "board", "star",
+            "read:cc-caller", "stop:cc-caller",
+        ]
+    assert writes == ["capture", "board", "star"]
+    assert board_note == "## Board\n- [ap:OTH002] Other"
+    assert len(warnings) == 2
+    assert "cc-worker" in warnings[0] and "cc-caller" in warnings[1]
+    assert all("status=" in warning and "code=" in warning and "pids=" in warning and "detail=" in warning
+               for warning in warnings)
+    if failure == "native":
+        assert all("not_known" in warning and "proc_entries_unreadable" in warning and "pids=[]" in warning
+                   for warning in warnings)
+    if failure == "row":
+        assert "fixture row is unreadable" in warnings[0]
+    if failure == "transport":
+        assert all("fixture host transport failed" in warning for warning in warnings)
+    if failure == "state":
+        assert all("store_read_error" in warning and "fixture stop preflight failed" in warning
+                   for warning in warnings)
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit])
+def test_finish_does_not_swallow_base_exception(error_type: type[BaseException]) -> None:
+    """Process-level exits are not failed stop receipts."""
+    error = error_type("fixture process exit")
+
+    def stop(sid: str, generation: int | None) -> None:
+        raise error
+
+    wf = _FakeWorkflowy()
+    with pytest.raises(error_type) as caught:
+        asyncio.run(oc_seal.finish(
+            {"closed": [("cc-worker", 1)], "returned": [], "tenures_ended": []},
+            program=PROG, caller="cc-caller", wf=wf, engine_stop=stop,
+        ))
+    assert caught.value is error
+    assert wf.calls == []
 
 
 def test_reopen_brings_nothing_back(tmp_path: Path) -> None:

@@ -397,7 +397,7 @@
           4096
         ],
         "stop": "OpenCode (opencode service stop)",
-        "start": "opencode service start"
+        "start": "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh --start"
       }
     },
     "C": {

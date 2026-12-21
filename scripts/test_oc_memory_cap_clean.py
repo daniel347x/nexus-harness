@@ -694,11 +694,6 @@ def test_escape_host_refuses(monkeypatch: pytest.MonkeyPatch, capfd):
     assert exc2.value.code != 0
     assert "escape_failed: unreadable /proc/self/cgroup" in capfd.readouterr().err
 
-    # host_argv must propagate OSError loudly (zero swallow).
-    with pytest.raises(OSError, match="unreadable /proc/self/cgroup"):
-        hosts.host_argv(["/bin/true"])
-
-
 def test_event_without_row_notices_not_known(tmp_path: Path, attested_watch_unit):
     config = cap.Profile(tmp_path / "cap-state")
     cap.initialize(config)

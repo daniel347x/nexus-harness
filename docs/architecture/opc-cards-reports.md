@@ -27,7 +27,8 @@ flowchart LR
     AP -->|"Seal press (is_dan_door verified; door passed to seal account)"| SEAL
     RS["oc.sh room seal (Unit 2)"] --> SEAL
     SEAL -->|"Store.write(seal_write_modules()): lifecycle='sealed', return waiting,<br/>X6 purge pending, end tenures, F3 X7 Allocator.on_program_sealed,<br/>F8 X7 DELETE operations.program_waits iff caller is app:* or holds role:primary"| ST
-    SEAL -->|"oc_seal.finish: record landed writes, oc_seat._stop_session_engine<br/>for returned non-OpenCode cohort & OpenCode stop, own last"| ENG
+    SEAL --> FINISH["oc_seal.finish with the fresh SealAnswer<br/>step 1: every non-caller stop; failed stop or session-read receipts are warnings<br/>step 2: account, optional Board strip and star clear<br/>step 3: caller stop last; failed receipt is a warning<br/>committed seal stands; already_sealed refuses before finish"]
+    FINISH -->|"existing stop actuator; no widened seat-close success"| ENG
 
     S -->|"oc.sh promote [ap:P]"| OPR["oc_promote (U5-P5 · quick -> full)"]
     OPR -->|"I-11 promote"| ST
@@ -40,7 +41,7 @@ flowchart LR
     OH -->|"after commit: ProgramCards.sync (report lines from Room.reports)"| PC
     PC -. "card page: whole render, one way" .-> WF
     SEAL & OH -. "read_note + NEXUS search/replace on own region<br/>(report head, human line, board row); never derive retained facts from the note" .-> WF
-    SEAL -. "seal account: capture, one way" .-> WF
+    FINISH -. "same-call account and requested Board strip: one way despite failed stops" .-> WF
 
     RC["oc_records_check.py (U5-P6)<br/>YAML syntax of caller-named handles ONLY"] -.-> WF
     LDG["oc_ledger.py (pure)"] -. "read-only" .-> PR
@@ -50,6 +51,7 @@ flowchart LR
 
 - **Kept/rebuilt modules:** `scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_pause.py`, `scripts/oc_seal.py` (routes non-OpenCode `stop_session_engine` through `oc_seat._stop_session_engine`), `scripts/oc_promote.py`, `scripts/oc_html.py`, `scripts/oc_records_check.py`, `scripts/oc_ledger.py`, `scripts/engine/prog/{store,cards,reports}.py`, `scripts/oc_baton_publish.py` (one-time C7 7b publisher, deleted at C7 step 11).
 - **Door admission (`[ap:95BZJ7]` + `9h` UI):** `is_dan_door` (`cloudflare_access:<email>` | `paired:<credential_id>`) gates App Seal presses and passes `door` into `oc_seal.seal` / `oc_seal.finish` (display-only `close_door`/`sealed_door` columns stay removed).
+- **Same-call finish:** The fresh `SealAnswer` supplies the cohort. Every non-caller stop is attempted before account capture and requested Board strip / star clear; caller stop is last. Failed native stops, transport errors, and unreadable session rows remain failed-receipt warnings (session, status, code, pids, detail), not successful stops and not a rollback of the committed seal. A re-run refuses `already_sealed` before `finish`: no second capture, stop retry, account pointer, or Workflowy search. An already-dead finish, including `[ap:FT4PUG]`, has no clean recovery fact in this data model and is not completed by this repair.
 - **Unified single-owner Card/Owed write authority (`[ap:5PS34L]` rev 6, Piece 3):** ALL five `CardsStore` mutators (`commit_card`, `upsert_card`, `put_owed`, `close_owed`, `record_card_page(require_hold=True)`) enforce ONE in-transaction gate (`CardsStore._authorize_write` inside `Store.write('prog')`, backed by core `sessions.holds_program_authority` and `sessions.active_desk_run`). `oc.sh card` delegates preflight to `CardsStore.check_write_authority` (deleting `oc_card`'s duplicate snapshot hold check) and threads `env` through `ProgramCards.{write,set_card_page,_mirror,sync}`; `oc.sh room card set` and `owed put|close` invoke `CardsStore` directly with `caller=None, env=env` (closing the unauthenticated bypass). Under settled Option 2.1a (`DR-20261218-118`), an attested open non-legacy `desk-run` may close existing `manager`/`desk`-owned Owed items only (Dan-owned Owed, card prose, `upsert_card`, `put_owed`, `clear_open_owed`, and `record_card_page(require_hold=True)` refuse `no_authority`).
 - **Deleted whole:** legacy bookkeeping/rows/migration modules, `scripts/oc_seal_ledger.py`, `scripts/oc_policy.py`, `prog_cards.kind` / `CardsNotMigrated`, `prog_meta`, `last_rendered_sha256`, pause root-note mirrors, seal quiescence/archive spawns, HTML Workflowy tag/ancestor scrapes, and retired Workflowy type-label metadata (`[ap:ERM79I]`).
 

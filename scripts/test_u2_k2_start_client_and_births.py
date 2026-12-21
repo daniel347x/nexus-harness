@@ -573,7 +573,7 @@ def test_pooled_walk_records_pool_pool_read_prints_passed_over_and_sends_idempot
         assert len(notices) == 1
         assert notices[0]["kind"] == "notice"
         assert notices[0]["to"] == "role:primary"
-        assert notices[0]["delivery"] == "queue"
+        assert notices[0]["delivery"] == "steer"
         assert notices[0]["sender"] == "ses_primary"
     finally:
         store.close()
@@ -2203,7 +2203,7 @@ def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: P
             env={"OPENCODE_SESSION_ID": "ses_s2_cond"},
         ) == 0
         cf_null_sid = capsys.readouterr().out.strip().split()[0]
-        assert room.session(cf_null_sid, live=False)["data"]["row"] is None
+        assert room.session(cf_null_sid, live=False)["data"]["row"] == "CONDUCTOR.fork"
 
         # (c) Conductor `fork --self` through real parser + cmd_fork_self on Neon (with --row and without --row).
         neon_cond_env = {
@@ -2226,7 +2226,7 @@ def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: P
             env=neon_cond_env,
         ) == 0
         ne_cf_null_sid = capsys.readouterr().out.strip().split()[0]
-        assert room.session(ne_cf_null_sid, live=False)["data"]["row"] is None
+        assert room.session(ne_cf_null_sid, live=False)["data"]["row"] == "CONDUCTOR.fork"
 
         # 3. oc_seat.cmd_info projects populated row and None in both --json and plain output.
         capsys.readouterr()

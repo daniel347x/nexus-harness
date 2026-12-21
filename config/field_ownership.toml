@@ -326,6 +326,14 @@ acts = ["own_failure", "idle_park"]
 # per-operation template instances. Restart=no and run_restart own their lifetime; listing the
 # inactive template as continuous_service would create a false infrastructure failure.
 # No non_session_actors grant or Manager App admission is added for this template.
+# oc-opencode.service is installed without enable, but is one fixed continuous service.
+# Its native server is the main process after the unit's readiness handoff.
+[[units]]
+unit = "oc-opencode.service"
+owner_unit = "unit3"
+manager = "system"
+class = "continuous_service"
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
