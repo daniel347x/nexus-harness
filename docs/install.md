@@ -319,8 +319,9 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
       `config/seat_roles.toml`; engine overrides take precedence over role limits.
       See [Session lifecycle](architecture/opc-session-lifecycle.md).
     - `oc export run` creates the `nexus-data` repository ([nexus-data](nexus-data.md));
-      `oc export timer --install` writes `oc-export.{service,timer}` **off**
-      (enabled by `oc export timer --on` on Dan's word).
+      `oc export timer --install` writes/reloads `oc-export.{service,timer}`
+      without enabling or disabling the timer. Read its state with
+      `oc export timer --status`; `oc export timer --on` enables it on Dan's word.
     - `oc mem timers --install` writes `oc-mem-ingest.{service,timer}` and
       `oc-mem-claims.{service,timer}` (hourly at :30 UTC; one finished run a
       claims day, from 12:30 UTC) without enabling them. Verify
