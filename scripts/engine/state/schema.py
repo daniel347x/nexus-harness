@@ -419,6 +419,15 @@ STATE_SCHEMA += (
 
 STATE_SCHEMA += (
     (
+        "ALTER TABLE sessions ADD COLUMN explicit_closed INTEGER "
+        "CHECK (explicit_closed IS NULL OR "
+        "(typeof(explicit_closed) = 'integer' AND explicit_closed = 1))",
+    ),
+)
+
+
+STATE_SCHEMA += (
+    (
         """CREATE TABLE session_stop_receipts (
             stop_id TEXT PRIMARY KEY NOT NULL,
             session_id TEXT NOT NULL,
@@ -448,17 +457,6 @@ STATE_SCHEMA += (
         "AND finish_mode = 'after_turn' AND result_json IS NULL",
     ),
 )
-
-
-STATE_SCHEMA += (
-    (
-        "ALTER TABLE sessions ADD COLUMN explicit_closed INTEGER "
-        "CHECK (explicit_closed IS NULL OR "
-        "(typeof(explicit_closed) = 'integer' AND explicit_closed = 1))",
-    ),
-)
-
-
 # @beacon[
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
