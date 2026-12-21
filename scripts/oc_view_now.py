@@ -1396,13 +1396,13 @@ def _named_row(handle: str, *, room=None) -> Row:
 
 
 def _exact_program_roots(cores, *, room=None) -> dict[str, dict[str, Any]]:
-    """Resolve exact Room.program metadata only for requested program cores; preserve missing rows."""
+    """Resolve requested program identities at Room, without a second length rule; preserve missing rows."""
     from engine.room import Room
 
     wanted: list[str] = []
     for core in cores:
         key = _core_of(core)
-        if re.fullmatch(r"[A-Z0-9]{6}", key) and key not in wanted:
+        if key and key not in wanted:
             wanted.append(key)
     if not wanted:
         return {}

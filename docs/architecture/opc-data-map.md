@@ -94,6 +94,9 @@ Desk explanation readers pass the configured outcome-or-show-Dan selection befor
 uncovered-mail status combines exact recipient and passed-to predicates through the existing
 passed-to/state index. Empty explanation selection stays empty, without changing ruling or
 report authority.
+The Manager-memory sender join selects non-empty native ids and non-carries at Room. The V1
+History sender join keeps its weaker non-null native-id contract, including an empty string.
+Both preserve the existing stored sender facts rather than classifying message prose.
 Rev 6 changes no schema: F5 issues no further deadline rings for `ended_by_act`
 subjects, attested non-session lifecycle escalations are notices, and
 `Desk.commit_ruling(deliver='recorded')` admits stored non-session asks without

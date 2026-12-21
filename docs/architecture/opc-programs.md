@@ -95,6 +95,10 @@ Its seal readers ask Room for sealed programs; its card snapshot merges starred 
 the complete sealed inventory instead of projecting unstarred open program bodies. An exact
 card checks its exact program star subject. History names and pins use their actual subject
 namespaces, and the Boom bridge no longer requests run history that its reply discards.
+The sessions CLI omits the general program inventory for explicit handles; otherwise it unions
+open Room programs with its already known native groups. History reads its own labelled map,
+then joins exact Room metadata only for listed or actually added program identities, without
+a second Anchor Point length rule. A History-map-only caller performs no program inventory read.
 
 ```mermaid
 flowchart TB
