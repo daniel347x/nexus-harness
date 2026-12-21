@@ -721,15 +721,19 @@ def test_unassisted_dispatch_two_tx_sealed_writer_note_writer(
             wr = out["writer_result"]
             assert wr["text"] == "Polished note."
             assert wr["account"] == ID_A
+            # Lifecycle [ap:40QKKD] rev 5 §4.1/§5.3: the sealed one-shot writer is stopped by the App's own
+            # act (dispatch_two_tx's mark_stopped(cause='act') with the attested door); the row keeps the one
+            # cause fact, live_state='stopped' with stop_act_generation = generation, not a close flag.
             row = eng.read(
-                "SELECT login, login_dir, login_scope, drained_generation, close_requested_by FROM sessions WHERE id = ?",
+                "SELECT login, login_dir, login_scope, drained_generation, live_state, stop_act_generation, generation "
+                "FROM sessions WHERE id = ?",
                 (sid,),
             )[0]
             assert row["login"] == ID_A
             assert row["login_dir"] == str(login_a_dir)
             assert row["login_scope"] == SCOPE_A
             assert row["drained_generation"] == 1
-            assert row["close_requested_by"] == "app:oc-manager-app"
+            assert (row["live_state"], row["stop_act_generation"]) == ("stopped", row["generation"])
             rec = json.loads(rec_file.read_text(encoding="utf-8"))
             assert rec["claude_config_dir"] == str(login_a_dir)
             assert rec["max_output_tokens"] == "4096"

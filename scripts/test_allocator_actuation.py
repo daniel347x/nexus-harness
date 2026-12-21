@@ -14,6 +14,7 @@ if str(HERE) not in sys.path:
 
 import allocator_actuation  # noqa: E402
 from engine.alloc import Allocator, ConflictError  # noqa: E402
+from engine.purge import schema as purge_schema  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused, schema as state_schema  # noqa: E402
 from engine.store import Store  # noqa: E402
@@ -24,6 +25,9 @@ PROGRAM = "[ap:MDQ6N8]"
 
 def _seed_store(store: Store) -> None:
     state_schema.ensure(store)
+    # Lifecycle [ap:40QKKD] rev 5 §2.2: Room.session projects purge_state (one PK read on purges),
+    # so the real purge schema belongs beside the state schema in this private store.
+    purge_schema.ensure(store)
     Allocator(store)
     with store.write("state") as tx:
         tx.execute(

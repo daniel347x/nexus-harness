@@ -39,7 +39,8 @@ class FakeRoom:
     def resolve_boom_program(self, handle):
         return {"ok": False, "error": {"code": "not_found", "message": "not in boom"}}
 
-    def open_sessions(self, *, role=None, live=True):
+    # Lifecycle [ap:40QKKD] rev 5 §2.2: Room.running_sessions replaces the deleted open_sessions.
+    def running_sessions(self, *, role=None, live=True):
         if self._error:
             return {"ok": False, "error": self._error}
         return {"ok": True, "items": list(self._open_forks)}

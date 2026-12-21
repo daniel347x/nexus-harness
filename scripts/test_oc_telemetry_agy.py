@@ -19,6 +19,7 @@ import pytest
 
 import oc_optimizer as O
 import oc_telemetry as T
+from engine.purge.schema import ensure as ensure_purge
 from engine.room import Room
 from engine.state.schema import ensure as ensure_state
 from engine.store import Store
@@ -68,6 +69,9 @@ def _write_transcript(tmp_path: Path, rows=None) -> Path:
 def _room(transcript: Path) -> Store:
     store = Store.memory()
     ensure_state(store)
+    # Lifecycle [ap:40QKKD] rev 5 §2.2: Room.session projects purge_state (one PK read on purges),
+    # so the real purge schema belongs beside the state schema in this private store.
+    ensure_purge(store)
     with store.write("state") as tx:
         tx.execute("INSERT INTO programs (id, kind) VALUES ('[ap:PROGAA]', 'quick')")
         tx.execute(
@@ -215,6 +219,7 @@ def test_missing_neon_engine_session_id_raises_copy_unavailable_never_substitute
     transcript = _write_transcript(tmp_path)
     store = Store.memory()
     ensure_state(store)
+    ensure_purge(store)  # Lifecycle [ap:40QKKD] rev 5 §2.2: Room.session projects purge_state.
     with store.write("state") as tx:
         tx.execute("INSERT INTO programs (id, kind) VALUES ('[ap:PROGAA]', 'quick')")
         tx.execute(
