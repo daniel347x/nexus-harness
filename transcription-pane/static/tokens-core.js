@@ -344,7 +344,7 @@ const opcTokensCore = (() => {
   // knowing is not "unused"), no reset ahead, or a meter not read around that moment.
   function burnCold(index, w, at, size) {
     const burn = index.burn, e = Math.min(at, burn.asOf), h = Math.max(size, BURN_DAY);
-    if (!w.reading || !w.periods.length || e - h < burn.t0 || w.periods[0].from > e - h + burn.cell || e > w.reading.at + burn.staleAfter) return null;
+    if (!finite(w.reading?.at) || !w.periods.length || e - h < burn.t0 || w.periods[0].from > e - h + burn.cell || e > w.reading.at + burn.staleAfter) return null;
     const p = w.periods.find(q => q.from <= e && e < q.to);
     if (!p || !(finite(p.resetsAt) && p.resetsAt > e)) return null;
     const c0 = burnCell(burn, e - h), c1 = burnCell(burn, e, true), sum = v => v[0] + v[1] + v[2];
@@ -374,7 +374,7 @@ const opcTokensCore = (() => {
     const cold = pill.model ? null : burnCold(index, longest, to, to - from);
     const burning = judged.some(x => x.j.total.burn > 0) || usd > 0;
     if (!main) return {kind: 'window', window: longest, none: true, burning, over: false, cold, usd, stale: !!longest.reading?.stale};
-    const j = main.j, stale = !!main.w.reading && b > main.w.reading.at + burn.staleAfter;
+    const j = main.j, stale = !!main.w.reading && (!finite(main.w.reading.at) || b > main.w.reading.at + burn.staleAfter);
     return {kind: 'window', window: main.w, short: main.w !== longest, ...j, over: burnOver(j.lands, burn.over) && j.burn > 0, approx: j.burn > 0 && j.provisional > j.burn / 2,
       stale, cold, burning, usd, pending: main.w.pending || null};
   }
@@ -402,26 +402,32 @@ const opcTokensCore = (() => {
     if (j.lands === null) return {text: (j.approx ? '~' : '') + Math.round(j.share) + '% of a ' + windowName(j.window), mark};
     return {text: (j.short ? windowName(j.window) + ' ' : '') + (j.approx ? '~' : '') + fmtLands(j.lands), mark};
   }
-  const fmtPoints2 = n => (Math.abs(n) >= 10 ? n.toFixed(1) : n.toFixed(2));
+  const fmtPoints2 = n => (finite(n) ? (Math.abs(n) >= 10 ? n.toFixed(1) : n.toFixed(2)) : '—');
   // A pill's own explanation (its hover text): each window in words for the whole view (rest: pillJudge over it).
   function pillTitle(index, entry, from, to) {
     const burn = index.burn, pill = entry.pill, lines = [pill.name + (pill.plan ? ' · ' + pill.plan : '') + (pill.labels?.length > 1 ? ' · read as ' + pill.labels.join(' and ') : '')];
     const age = at => (burn.asOf - at < 90 ? 'at the view’s edge' : fmtDuration(burn.asOf - at) + ' before the view’s edge');
     if (pill.noMeter) lines.push(pill.noMeter.since ? 'No meter reading since ' + fmtClock(pill.noMeter.since) + ': list-price dollars only, never a percent.' : 'No meter reading: list-price dollars only, never a percent.');
     for (const w of entry.windows) {
-      const j = burnJudge(index, w, from, to), cold = pill.model ? null : burnCold(index, w, to, to - from), r = w.reading, bits = [];
-      bits.push((w.label || w.id) + (w.estimated ? ' (est.: our own calls at list prices)' : '') + ': ' + fmtPoints2(r.used) + '% used');
+      const j = burnJudge(index, w, from, to), cold = pill.model ? null : burnCold(index, w, to, to - from), r = w.reading || {}, bits = [];
+      const head = (w.label || w.id) + (w.estimated ? ' (est.: our own calls at list prices)' : '');
+      bits.push(head + ': ' + (finite(r.used) ? fmtPoints2(r.used) + '% used' : 'no meter reading in this view'));
       if (finite(r.resetsAt) && r.resetsAt > burn.asOf) bits.push('resets in ' + fmtDuration(r.resetsAt - burn.asOf));
       const apart = j ? [[j.total.outside, ' outside the ledger'], [j.total.provisional, ' provisional']].filter(x => x[0] > 0.005).map(x => fmtPoints2(x[0]) + x[1]) : [];
       if (j && j.total.burn > 0) bits.push('this view burned ' + fmtPoints2(j.total.burn) + ' points' + (apart.length ? ' (' + apart.join(', ') + ')' : '') + (j.lands !== null ? ', ' + fmtLands(j.lands) : j.share !== null ? ', ' + Math.round(j.share) + '% of one ' + windowName(w) : ''));
-      else bits.push('no burn in this view');
+      else if (finite(r.used)) bits.push('no burn in this view');
       if (cold) bits.push('the last day’s pace ' + fmtLands(cold.lands));
-      bits.push((r.stale ? 'meter last read ' : 'meter read ') + age(r.at));
+      if (finite(r.at)) bits.push((r.stale ? 'meter last read ' : 'meter read ') + age(r.at));
       if (finite(w.step)) bits.push('reports in steps of ' + (w.step >= 0.5 ? Math.round(w.step) : w.step.toFixed(2)));
       if (w.pending) bits.push(fmtInt(w.pending.trips) + ' call' + (w.pending.trips === 1 ? '' : 's') + ' not yet on the meter');
       lines.push(bits.join(' · '));
     }
-    if (entry.balance) { const r = entry.balance.reading; lines.push((entry.balance.label || 'balance') + ': ' + fmtUsd(r.remaining) + ' left · no window, so no percent and no shade: dollars an hour, and the days it lasts at that pace' + (r.stale ? ' · last read ' + age(r.at) : '')); }
+    if (entry.balance) {
+      const r = entry.balance.reading || {};
+      lines.push((entry.balance.label || 'balance') + ': ' + (finite(r.remaining) ? fmtUsd(r.remaining) + ' left' : 'no meter reading in this view')
+        + ' · no window, so no percent and no shade: dollars an hour, and the days it lasts at that pace'
+        + (r.stale && finite(r.at) ? ' · last read ' + age(r.at) : ''));
+    }
     if (pill.trips) lines.push(fmtInt(pill.trips) + ' round trip' + (pill.trips === 1 ? '' : 's') + ' in this view' + (pill.unpriced ? ' (' + fmtInt(pill.unpriced) + ' unpriced)' : ''));
     lines.push('→ N%: where the window lands if this pace keeps up to its reset. Over 100 it runs out early (▲); under ' + burn.cold + ' on the last day’s pace it is left unused (▼). Click: mute.');
     lines.push('The line under the pill is another thing: the meter itself, now.');
