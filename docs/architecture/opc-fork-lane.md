@@ -32,7 +32,7 @@ flowchart TB
         CLOSE["sessions.request_close + I-8<br/>Manager explicitly closes finished forks; covering a warm input does not close"]
         RING["MailWorker claims covered:M1 ring<br/>attaches receipt_ap, human_page_ap and non-empty current stop_note<br/>no note on gone, closed, returned or time"]
         SF[("seats.forks (scripts/engine/seats/forks.py)<br/>seats_fork_reports · seats_fork_programs<br/>sole writer: ForkReports.record (does NOT call sessions.stop)<br/>ring_mode ('now'|'at_end') stored/rendered only · ZERO live wake reader")]
-        ROOM["Room (I-4 · 135 public methods)<br/>Room.open_sessions · Room.open_forks_for_curation<br/>Room.fork_report · Room.fork_reports · Room.session"]
+        ROOM["Room (I-4)<br/>Room.running_sessions · Room.open_forks_for_curation<br/>Room.fork_report · Room.fork_reports · Room.session"]
     end
 
     MFORK --> CARR

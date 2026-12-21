@@ -37,7 +37,7 @@ flowchart TD
     B -- "no answer or missing identifier: quota is not known" --> R
     B -- "yes" --> R{"accounts.subscription_eligibility<br/>Manager conversations: subscription only, no percent line (MANAGER_SEVEN_DAY_LIMIT None)<br/>manager_fork and note_writer: strict 99%, subscription only<br/>ordinary work: configured line and existing extra-usage rules<br/>unknown quota: subscription-only refuses, ordinary follow-up warns"}
     R -- "refused: exit 6, named" --> N
-    R -- "admitted" --> T["ONE BEGIN IMMEDIATE tx (F1 X1 required filler, Rule 7):<br/>resume with expect_login: recorded login == expect_login, else login_moved;<br/>self-fork caller re-read (close, generation, binding, role);<br/>start or resume-from-parked: count Room.active_sessions concurrency_capped rows (cap 50)<br/>& caller's active manager_fork rows (limit 12); parked rows hold no slot<br/>limits from scripts/.oc_config.json read at act;<br/>write login, login_dir, admitted login_scope, row, context_target, birth-only app_act, binding_sha256"]
+    R -- "admitted" --> T["ONE BEGIN IMMEDIATE tx (F1 X1 required filler, Rule 7):<br/>resume with expect_login: recorded login == expect_login, else login_moved;<br/>self-fork parent deletion via Room.purge; generation, binding and role re-read;<br/>start or stopped resume: count Room.running_sessions concurrency_capped rows (cap 50)<br/>& caller's running manager_fork rows (limit 12); stopped rows hold no slot<br/>limits from scripts/.oc_config.json read at act;<br/>write login, login_dir, admitted login_scope, row, context_target, birth-only app_act, binding_sha256"]
     T -- "check fails, cap 50 (exit 7), or fork limit 12: named & listed" --> N
     T -- "committed" --> P["spawn (fork: whole-conversation fork);<br/>if exec call itself raises, host closes row"]
     P -- "Claude Code refreshes lapsed access on its own use<br/>(assumed by Dan M-24021)" --> RSA
@@ -73,15 +73,15 @@ flowchart TD
     P5A -- "no peer" --> NOPEER["notice login-recover:label:selection-failed:reason:vVERSION"]
     P5A -- "SeatError or StateRefused, read .code" --> SREF["selection_moved: keep newer selection, move nothing this pass<br/>otherwise notice login-recover:label:switch-refused:code:vVERSION"]
     TIER -- "soft" --> SOFT["selection switched by Pass 5a only; ZERO sessions moved"]
-    TIER -- "hard for a session" --> P5B["Pass 5b: Room.active_sessions(engine='claude', login=L, live=False)<br/>parked rows are never listed"]
+    TIER -- "hard for a session" --> P5B["Pass 5b: Room.running_sessions(engine='claude', login=L, live=False)<br/>recorded running rows only"]
     P5B -- "role in manager_conversation_roles" --> MGR["manager and manager_sub are never moved<br/>notice login-recover:label:managers:reason:sid@gen,..."]
     P5B --> ELIG{"ALL: I-9 process alive; not a superseded seat holder; not a Manager conversation;<br/>program open or none; hard for THIS session and (recovery_work owed/due,<br/>or stop_kind waiting/halted, or holder of role:inbox/desk/allocator)"}
     ELIG -- "fails" --> SKIP["skipped; gone rows stay with oc-session-recover / oc-standing-recover"]
     ELIG -- "subscription-only" --> SUB["re-check target under its own policy; select_peer(role, app_act)<br/>when needed; moves still require known subscription room"]
     ELIG -- "ordinary" --> RES
-    SUB --> RES["oc_seat.resume_session(expect_login, expect_generation,<br/>live_replacement=True, attested_actor=True): authority first; refuses session_parked"]
+    SUB --> RES["oc_seat.resume_session(expect_login, expect_generation,<br/>live_replacement=True, attested_actor=True): authority first; login-watch refuses session_stopped"]
     RES --> HR["Host.resume: selected-login preflight -> next_generation X1 and atomic carry rows<br/>-> D5 (lapsed -> ok_with_warning) -> spawn -> X4 -> transcript hook (same-file rule)"]
-    HR --> OUT["NO LOGIN_RECOVERY_TEXT, NO post-resume Mail: carries + Mail.step continue work<br/>login-recover:label:sid:gen:moved, or :failed:code<br/>login_moved / stale_generation / close_requested -> skipped, no failure notice"]
+    HR --> OUT["NO LOGIN_RECOVERY_TEXT, NO post-resume Mail: carries + Mail.step continue work<br/>login-recover:label:sid:gen:moved, or :failed:code<br/>login_moved / stale_generation / session_stopped / session_deleted -> skipped, no failure notice"]
 ```
 
 The watch reads first-class recovery work through `Room.recovery_work` and caches `Room.program` reads per pass. Signed-out and login-level hard notices use `Room.login_signins().signed_in_at`, or `enrolled`; Manager notices use sorted exact generations, selection failures use the CAS version, and moved and failed session keys are distinct. There is no day-based cycle or new notice store.
