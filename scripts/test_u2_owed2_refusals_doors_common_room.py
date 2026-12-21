@@ -142,12 +142,12 @@ def test_c1_field_ownership_toml_usage_db_and_refusals_rows_and_no_manager_app()
     assert "app:oc-manager-app" in actors_by_id  # landed by C0 per locked 06-s6:126
     assert actors_by_id["app:oc-manager-app"]["kind"] == "app"
     assert actors_by_id["app:oc-manager-app"]["unit"] == "oc-manager-app.service"
-    # [ap:40QKKD] rev 5 §5.6: the attested App unit files its unsettled-stop Desk item with act desk_escalate on its own row.
+    # Lifecycle retains desk_escalate; [ap:BIVE2U] rev 8 adds the App's explicit away_control act.
     assert actors_by_id["app:oc-manager-app"]["acts"] == [
         "own_failure", "mail", "close", "seal", "reopen", "pause", "pairing",
         "new_manager", "interrupt", "account_default", "account_switch",
         "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate",
-        "desk_escalate",
+        "desk_escalate", "away_control",
     ]
     for aid, unit_name in (
         ("job:usage-db-sample", "usage-db-sample.service"),

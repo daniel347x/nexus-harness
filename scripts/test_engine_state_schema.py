@@ -815,7 +815,8 @@ def test_field_rows_name_each_column_once():
     # + C0's app:oc-manager-app + Unit 3 H4's job:oc-opencode-restart
     # + Unit 8 O7's 6 wsl-backup-{15m,1h,6h,daily,library,weekly} jobs (backup_deadline act)
     # + K1's 4 Unit 9 system jobs (oc-census, oc-export, oc-vitals, oc-wfsize)
-    # (41 landed actors; oc-tripwire carries interrupt_all).
+    # + lifecycle's replacement job and [ap:BIVE2U] rev 8's on-demand catch-up job.
+    # (43 actors; oc-tripwire retains interrupt_all and the App adds away_control).
     expected_actors = {
         "oc-boom.service": ("job:oc-boom", ["own_failure", "notice", "scheduled_start", "close"]),
         "oc-allocator-loop.service": ("job:oc-allocator-loop", ["own_failure"]),
@@ -851,7 +852,7 @@ def test_field_rows_name_each_column_once():
             [
                 "own_failure", "mail", "close", "seal", "reopen", "pause", "pairing",
                 "new_manager", "interrupt", "account_default", "account_switch",
-                "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate", "desk_escalate",
+                "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate", "desk_escalate", "away_control",
             ],
         ),
         "oc-opencode-restart.service": ("job:oc-opencode-restart", ["own_failure", "notice", "opencode_restart"]),
@@ -866,11 +867,12 @@ def test_field_rows_name_each_column_once():
         "oc-vitals.service": ("job:oc-vitals", ["own_failure"]),
         "oc-wfsize.service": ("job:oc-wfsize", ["own_failure", "notice"]),
         "oc-lifecycle.service": ("job:oc-lifecycle", ["own_failure", "notice", "lifecycle_reconcile", "lifecycle_stop", "seat_cutoff_replace", "desk_escalate"]),
+        "oc-catch-up.service": ("job:oc-catch-up", ["own_failure", "scheduled_start", "mail", "away_control"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 42
+    assert isinstance(raw_actors, list) and len(raw_actors) == 43
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 42
+    assert len(loaded_actors) == 43
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-boom.service",

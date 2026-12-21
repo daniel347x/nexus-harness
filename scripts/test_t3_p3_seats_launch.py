@@ -40,10 +40,10 @@ def test_at_t3_07_seat_roles_identity_and_allocator_compile():
     import oc_backend
 
     assert oc_backend.SEAT_ROLES == seat_roles.SEAT_ROLES == (
-        "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork",
+        "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork", "catch-up",
     )
     assert oc_backend.LAUNCH_ROLES == seat_roles.LAUNCH_ROLES == (
-        "conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor",
+        "conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "catch-up",
     )
 
     # oc_allocator_compile delegates launch-mode normalization/resolution to seat_roles

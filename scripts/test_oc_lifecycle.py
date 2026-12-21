@@ -58,6 +58,15 @@ ENGINE_LIMITS = {"claude": 10800}
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_production_idle_config_covers_every_seat_role():
+    """A declared role must not break ordinary lifecycle loading before any engine read."""
+    lifecycle = importlib.import_module("oc_lifecycle")
+    role_limits, engine_limits = lifecycle._limits()
+    assert set(role_limits) == set(seat_roles.all_seat_roles()) | {"seat", "conductor_fork"}
+    assert all(math.isfinite(value) and value > 0 for value in role_limits.values())
+    assert engine_limits == ENGINE_LIMITS
+
+
 @pytest.fixture
 def lifecycle():
     # Deliberately no importorskip: missing lane code is the required red proof.
