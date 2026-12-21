@@ -1913,3 +1913,208 @@ def test_once_over_preserves_resolved_qualified_role_mapped_ladder(tmp_path: Pat
         assert oo_row["engine"] == "opencode"
     finally:
         ctx["store"].close()
+
+
+def test_multi_round_terminal_notice_and_truthful_waiting_ring(store: Store, tmp_path: Path):
+    """LOCKED [ap:E0312U] rev 1 ([ap:D77OPT]): Tower/veto terminal steer --writes, truthful wake/ring wording, and per-input covered:waiting."""
+    import prompt_composer
+    from engine.msg.store import Mail
+    from engine.msg.worker import pass_one
+    from engine.state import messages as state_messages, sessions as state_sessions
+
+    records = {
+        "name": f"{P} PROGRAM · Alpha",
+        "kind": "full",
+        "quick": False,
+        "plan": "[ap:BRF001]",
+        "skyview": "[ap:SKY001]",
+        "maps": ["[ap:MAP001]"],
+        "notes_ap": NOTES_AP,
+        "hot_list": {"handle": HOT_AP},
+    }
+
+    # 1. Prompt contract: Tower and veto compose_prompt require terminal steer "<program>" --writes; clock stays unchanged.
+    for mode in ("tower", "veto"):
+        prompt = O.compose_prompt(
+            program=P,
+            records=records,
+            allocator={"lines": 2},
+            closed=[],
+            note="check rev 1",
+            mode=mode,
+        )
+        assert f'steer "{P}" --writes' in prompt
+        assert "card --done --covers" in prompt
+        assert "card --waiting --covers" in prompt
+        assert "single-shot" in prompt
+
+    clock_prompt = O.compose_prompt(
+        program=P,
+        records=records,
+        since=NOW - 3600.0,
+        until=NOW,
+        digest_path="/tmp/digest.md",
+        previous=None,
+        allocator={"lines": 2},
+        closed=[],
+        note="routine pass",
+        mode="clock",
+    )
+    assert f'steer "{P}" --writes' not in clock_prompt
+    assert f'oc.sh optimizer done "{P}"' in clock_prompt
+
+    # 2. CLI wake wording: single-shot per-input wording (no "Completion wake"), plus multi-round steer notice guidance.
+    armed_multi = O.format_completion_wake(
+        "ses_tower111111111",
+        message_id=30598,
+        ring_id=30599,
+        ring_to=f"program:{P}",
+        multi_round=True,
+    )
+    assert "Completion wake" not in armed_multi
+    assert "🛎️ Input wake armed for ses_tower111111111: ring M-30599" in armed_multi
+    assert "single-shot on M-30598 cover, incl. covered:waiting" in armed_multi
+    assert "multi-round final Result arrives via oc.sh steer --writes" in armed_multi
+
+    armed_single = O.format_completion_wake(
+        "ses_clock111111111",
+        message_id=30600,
+        ring_id=30601,
+        ring_to=f"program:{P}",
+        multi_round=False,
+    )
+    assert "Completion wake" not in armed_single
+    assert "🛎️ Input wake armed for ses_clock111111111: ring M-30601" in armed_single
+    assert "single-shot on M-30600 cover, incl. covered:waiting" in armed_single
+    assert "multi-round final Result" not in armed_single
+
+    deduped_multi = O.format_completion_wake(
+        "ses_tower111111111",
+        message_id=30598,
+        ring_id=None,
+        ring_to=None,
+        multi_round=True,
+    )
+    assert "Completion wake" not in deduped_multi
+    assert "🛎️ Input wake for ses_tower111111111: oc.sh ring --on M-30598" in deduped_multi
+    assert "single-shot on M-30598 cover, incl. covered:waiting" in deduped_multi
+    assert "multi-round final Result arrives via oc.sh steer --writes" in deduped_multi
+
+    missing_mid = O.format_completion_wake(
+        "ses_tower111111111",
+        message_id=None,
+        ring_id=None,
+        ring_to=None,
+        multi_round=True,
+    )
+    assert "Completion wake" not in missing_mid
+    assert "🛎️ Input wake for ses_tower111111111:" in missing_mid
+
+    # 3. End-to-end [ap:IILZEM] multi-round sequence: resume_seat -> M1 covered:waiting -> pass_one -> M2 done.
+    lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
+    tower_env = {"OPENCODE_SESSION_ID": "ses_tower111111111"}
+    worker_env = {"OPENCODE_SESSION_ID": "ses_worker11111111"}
+
+    res = O.resume_seat(
+        "ses_tower111111111",
+        SOCK_AP,
+        program=P,
+        mode="tower",
+        store=store,
+        env=lead_env,
+    )
+    assert res["ok"] is True
+    m1_id = int(res["message_id"])
+    r1_id = int(res["ring_id"])
+
+    room = Room.over(store)
+    r1_row = room.message(r1_id)["data"]
+    assert "finished M-" not in (r1_row["body"] or "")
+    assert r1_row["body"] == f"session ses_tower111111111 wake on M-{m1_id}"
+
+    # Pass M1 to Tower, then Tower pauses on intermediate card --waiting --covers M1.
+    with store.write("state") as tx:
+        tx.execute(
+            "UPDATE messages SET state = 'passed', passed_to = 'ses_tower111111111', passed_at = ?, passed_seq = 1 WHERE id = ?",
+            (NOW + 1.0, m1_id),
+        )
+    state_sessions.stop(
+        store,
+        caller="ses_tower111111111",
+        covers=m1_id,
+        kind="waiting",
+        env=tower_env,
+        now=NOW + 2.0,
+    )
+
+    # evaluate_wake must STILL fire covered:waiting strictly per-input (preserving Grill Me).
+    with store.write("state") as tx:
+        r1_live = dict(tx.execute("SELECT * FROM messages WHERE id = ?", (r1_id,)).fetchone())
+        assert state_messages.evaluate_wake(tx, r1_live, now=NOW + 3.0) == (True, "covered:waiting", None)
+
+    delivered: list[tuple[str, str]] = []
+
+    def _fake_oc_prompt(sid: str, text: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+        delivered.append((sid, text))
+        return 200, {"id": "oc-msg-1"}
+
+    pass_res = pass_one(
+        store,
+        r1_id,
+        halt_lock_path=tmp_path / "no-halt.lock",
+        opencode_prompt=_fake_oc_prompt,
+        capture_self_witness=lambda _pid: {"pid": 1234, "pid_start": 5678, "boot_id": "boot-1"},
+        catalog={"providers": {}},
+        clock=lambda: NOW + 4.0,
+    )
+    assert pass_res["outcome"] == "passed"
+    assert len(delivered) == 1
+    target_sid, delivered_text = delivered[0]
+    assert target_sid == "ses_lead1111111111"
+    assert "finished M-" not in delivered_text
+    assert f"session ses_tower111111111 wake on M-{m1_id}" in delivered_text
+    assert (
+        "(rang_on: covered:waiting) "
+        "(intermediate stop; this single-shot ring is spent and will not fire again)"
+    ) in delivered_text
+
+    # Later answer M2 arrives and Tower finishes with card --done --covers M2; spent ring R1 stays passed.
+    m2_row, _ = Mail(store).send(
+        kind="steer",
+        to="ses_tower111111111",
+        delivery="steer",
+        key="answer:round-2",
+        body="author answer",
+        env=worker_env,
+        now=NOW + 5.0,
+    )
+    m2_id = int(m2_row["id"])
+    with store.write("state") as tx:
+        tx.execute(
+            "UPDATE messages SET state = 'passed', passed_to = 'ses_tower111111111', passed_at = ?, passed_seq = 2 WHERE id = ?",
+            (NOW + 6.0, m2_id),
+        )
+    state_sessions.stop(
+        store,
+        caller="ses_tower111111111",
+        covers=m2_id,
+        kind="done",
+        env=tower_env,
+        now=NOW + 7.0,
+    )
+    r1_after = room.message(r1_id)["data"]
+    assert r1_after["state"] == "passed"
+    assert r1_after["rang_on"] == "covered:waiting"
+
+    # 4. Repository doctrine and return-loop docs carry the single-shot / terminal steer --writes rule with zero slot drift.
+    assert prompt_composer.check_all_profiles() == []
+    for rel in (
+        "agents/prompts/quick_worker_doctrine.md",
+        "agents/prompts/worker_doctrine.md",
+        "agents/prompts/conductor.md",
+        "docs/conductor-return-loop.md",
+    ):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "single-shot" in text, rel
+        assert "--writes" in text, rel
+
