@@ -125,7 +125,7 @@ def test_usage_readings_do_not_build_discarded_engine_diagnostics(tmp_path, monk
         monkeypatch.setattr(subs, "_engine_answers", engine_answers)
         payload = subs.readings(provider="kimi")
         assert payload["accounts"][0]["id"] == "kimi:main"
-        assert payload["accounts"][0]["active"] is True
+        assert payload["accounts"][0]["account"]["active"] is True
         assert "engines" not in payload
         assert diagnostics == []
 
