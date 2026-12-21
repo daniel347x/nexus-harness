@@ -9,6 +9,7 @@ import pytest
 
 from engine.login import fillers as login_fillers
 from engine.operations.schema import ensure as ensure_operations
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import StateRefused
 from engine.state.schema import ensure as ensure_state
@@ -31,15 +32,19 @@ def _seed_claude_session(
     sid: str,
     *,
     role: str,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
 ) -> None:
+    """Seed one Claude row; live_state='stopped' is a row our own stop act ended (stop_act_generation = generation)."""
     now = time.time()
+    # [ap:40QKKD] rev 5 §2.1 14a/14c: live_state replaces the retired close_requested_at flag, and a Claude/Neon row
+    # our act stopped carries stop_act_generation = generation.
+    stop_act_generation = 1 if live_state == "stopped" else None
     with store.write("state") as tx:
         tx.execute(
             "INSERT INTO sessions("
-            "id, engine, role, holds_seat, covered_seq, close_on_done, generation, started_at, close_requested_at"
-            ") VALUES (?, 'claude', ?, 0, 0, 0, 1, ?, ?)",
-            (sid, role, now, close_requested_at),
+            "id, engine, role, holds_seat, covered_seq, close_on_done, generation, started_at, live_state, stop_act_generation"
+            ") VALUES (?, 'claude', ?, 0, 0, 0, 1, ?, ?, ?)",
+            (sid, role, now, live_state, stop_act_generation),
         )
 
 
@@ -60,15 +65,17 @@ def test_wo6_relay_roles_registered_and_capped_in_fillers_and_room(tmp_path: Pat
 
     store = Store.memory()
     ensure_state(store)
+    # [ap:40QKKD] rev 5 §2.2: the seat-cap count reads Room.running_sessions, whose rows project purge_state from purges.
+    purge_schema.ensure(store)
     cfg_path = _write_f1_config(tmp_path, claude_max_seats=2)
 
-    # Seed two open counted Claude sessions (one relay-leg, one relay-auditor) plus one uncounted manager.
+    # Seed two running counted Claude sessions (one relay-leg, one relay-auditor) plus one uncounted manager.
     _seed_claude_session(store, "cc-mgr-1", role="manager")
     _seed_claude_session(store, "cc-relay-leg-1", role="relay-leg")
     _seed_claude_session(store, "cc-relay-aud-1", role="relay-auditor")
-    _seed_claude_session(store, "cc-relay-closed-1", role="relay-leg", close_requested_at=time.time())
+    _seed_claude_session(store, "cc-relay-closed-1", role="relay-leg", live_state="stopped")
 
-    # Room.open_counted(engine="claude") counts both open relay roles and excludes manager/closed.
+    # Room.open_counted(engine="claude") counts both running relay roles and excludes manager/stopped.
     room = Room.over(store)
     counted_ans = room.open_counted(engine="claude")
     assert counted_ans["ok"] is True
@@ -93,7 +100,10 @@ def test_wo6_relay_roles_registered_and_capped_in_fillers_and_room(tmp_path: Pat
 
     # Closing one relay session drops below cap so a new relay-leg passes the seat-cap check (reaching D5 preflight gate).
     with store.write("state") as tx:
-        tx.execute("UPDATE sessions SET close_requested_at = ? WHERE id = 'cc-relay-aud-1'", (time.time(),))
+        # [ap:40QKKD] rev 5 §4.1: our stop act writes live_state='stopped' and stop_act_generation = generation.
+        tx.execute(
+            "UPDATE sessions SET live_state = 'stopped', stop_act_generation = generation WHERE id = 'cc-relay-aud-1'"
+        )
     with store.write("state") as tx:
         with pytest.raises(StateRefused) as exc_info:
             login_fillers._check_claude_gate(
@@ -113,7 +123,7 @@ def test_f29_manager_fork_is_counted_by_room_and_f1_from_registry() -> None:
     with Store.memory() as store:
         ensure_state(store)
         _seed_claude_session(store, "cc-fork-open", role="manager_fork")
-        _seed_claude_session(store, "cc-fork-closed", role="manager_fork", close_requested_at=time.time())
+        _seed_claude_session(store, "cc-fork-closed", role="manager_fork", live_state="stopped")
         _seed_claude_session(store, "cc-manager", role="manager")
         _seed_claude_session(store, "cc-conductor-fork", role="conductor_fork")
         answer = Room(store).open_counted("claude")

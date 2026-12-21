@@ -93,13 +93,15 @@ def _seed_session(
     eff_cwd = cwd if cwd is not None else ("/tmp/cwd" if is_host else None)
     eff_effort = effort if effort is not None else ("high" if is_host else None)
     with store.write("state") as tx:
+        # [ap:40QKKD] rev 5 §2.1/§2.2: an unflagged row is live_state='running' (14c.1); the Room reads the oc_seat
+        # commands use (Room.running_sessions) select live_state = 'running'.
         tx.execute(
             """
             INSERT INTO sessions (
                 id, engine, program, program_kind, socket, parent, role,
                 model, requested_model, seat, holds_seat, generation, binding_sha256,
-                cwd, effort, context_tokens, context_window, covered_seq, close_on_done, started_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1000.0)
+                cwd, effort, context_tokens, context_window, covered_seq, close_on_done, started_at, live_state
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1000.0, 'running')
             """,
             (
                 sid,
@@ -382,7 +384,9 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
         # The host's interrupt control takes execution_id and the recorded generation (Host.dispatch).
         assert host.calls == [("interrupt", {"execution_id": "ses_actually_claude", "generation": 3})]
 
-        # Close sets close_requested_at via I-8 and stops the engine from Room.session(S)['engine']
+        # Close marks live_state='stopped' through the one stop door ([ap:40QKKD] rev 5 §4.1: sessions.mark_stopped(cause='act'),
+        # which also sets stop_act_generation = generation on Claude/Neon, projected by Room.session as ended_by_act per §2.2)
+        # and stops the engine from Room.session(S)['engine']. The retired parked_reason='everyday' mark is replaced by that pair.
         interrupted.clear()
         host.calls.clear()
         env = {"CC_CONTEXT_EXECUTION_ID": "cc-caller-close", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "test-secret"}
@@ -394,7 +398,8 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
             env=env,
         ) == 0
         assert interrupted == ["cc-actually-opencode"]
-        assert room.session("cc-actually-opencode", live=False)["data"]["parked_reason"] == "everyday"
+        closed_opencode = room.session("cc-actually-opencode", live=False)["data"]
+        assert (closed_opencode["live_state"], closed_opencode["ended_by_act"]) == ("stopped", True)
 
         assert oc_seat.cmd_close(
             argparse.Namespace(sid="ses_actually_claude"),
@@ -404,7 +409,8 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
             env=env,
         ) == 0
         assert host.calls == [("close_session", {"session_id": "ses_actually_claude", "generation": 3})]
-        assert room.session("ses_actually_claude", live=False)["data"]["parked_reason"] == "everyday"
+        closed_claude = room.session("ses_actually_claude", live=False)["data"]
+        assert (closed_claude["live_state"], closed_claude["ended_by_act"]) == ("stopped", True)
 
         host.calls.clear()
         assert oc_seat.cmd_close(
@@ -415,7 +421,8 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
             env=env,
         ) == 0
         assert host.calls == [("antigravity", {"operation": "close", "session_id": "cc-actually-neon", "generation": 2})]
-        assert room.session("cc-actually-neon", live=False)["data"]["parked_reason"] == "everyday"
+        closed_neon = room.session("cc-actually-neon", live=False)["data"]
+        assert (closed_neon["live_state"], closed_neon["ended_by_act"]) == ("stopped", True)
     finally:
         store.close()
 

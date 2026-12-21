@@ -736,6 +736,8 @@ def test_oc_launch_resume_from_active_desk_run_and_pre_effect_refusal(monkeypatc
     try:
         desk_schema.ensure(store)
         prog = "[ap:LNC008]"
+        # [ap:40QKKD] rev 5 §2.1/§2.2: an unflagged row is live_state='running' (14c.1), and sessions.active_desk_run
+        # attests a desk-run caller only when its row is running.
         with store.write("state") as tx:
             tx.execute(
                 "INSERT INTO programs (id, kind, title, lifecycle, excluded_families, started_at, started_by) "
@@ -749,8 +751,8 @@ def test_oc_launch_resume_from_active_desk_run_and_pre_effect_refusal(monkeypatc
                 ("ses_worker_unauth", "worker", None, None, 0, prog),
             ):
                 tx.execute(
-                    "INSERT INTO sessions (id, engine, program, role, seat, seat_number, holds_seat, covered_seq, close_on_done, started_at) "
-                    "VALUES (?, 'opencode', ?, ?, ?, ?, ?, 0, 0, 100.0)",
+                    "INSERT INTO sessions (id, engine, program, role, seat, seat_number, holds_seat, covered_seq, close_on_done, started_at, live_state) "
+                    "VALUES (?, 'opencode', ?, ?, ?, ?, ?, 0, 0, 100.0, 'running')",
                     (sid, p_id, role, seat, snum, holds),
                 )
         with store.write("desk") as dtx:

@@ -16,6 +16,7 @@ if str(HERE) not in sys.path:
 import allocator_providers  # noqa: E402
 import background_seat_policy as policy  # noqa: E402
 from background_seat_policy import BackgroundSeatError, Classification  # noqa: E402
+from engine.purge import schema as purge_schema  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import schema as state_schema  # noqa: E402
 from engine.store import Store  # noqa: E402
@@ -212,6 +213,8 @@ def test_standing_adopt_uses_room_session_engine_not_agent_backend():
     store = Store.memory()
     try:
         state_schema.ensure(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session projects purge_state with one primary-key read on purges.
+        purge_schema.ensure(store)
         with store.write("state") as tx:
             tx.execute(
                 """

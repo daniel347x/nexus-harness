@@ -71,7 +71,7 @@ def _insert_room_session(
     engine_session_id: str | None = None,
     role: str = "worker",
     program: str | None = None,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
     login: str | None = None,
 ) -> None:
     cols = {
@@ -85,7 +85,8 @@ def _insert_room_session(
         "transcript_path": transcript_path,
         "engine_session_id": engine_session_id,
         "program": program,
-        "close_requested_at": close_requested_at,
+        # [ap:40QKKD] rev 5 §2.1 14c.1: an unflagged row is live_state='running'; the close flag column is retired.
+        "live_state": live_state,
         "login": login,
     }
     names = list(cols)
@@ -438,7 +439,9 @@ def test_unsettled_reread_upserts_final_row(tmp_path: Path) -> None:
 
 
 def test_settles_only_on_close_and_gone_or_purge(tmp_path: Path) -> None:
-    """Claude/Neon settle ONLY on close_requested_at + process=='gone' after final_read; OpenCode settles ONLY on purge."""
+    """Permanent settlement (settled_at + finalization) ONLY on Room.purge=='purged' on every engine; a Claude/Neon
+    generation that is live_state=='stopped' with process=='gone' takes one final_read and the reversible
+    parked_settled_generation mark, never finalization ([ap:40QKKD] rev 5 §6.4)."""
     db = store_mod.connect(tmp_path / "usage.sqlite")
     try:
         with db:
@@ -458,15 +461,22 @@ def test_settles_only_on_close_and_gone_or_purge(tmp_path: Path) -> None:
                 "provider": "anthropic", "model": "claude-opus-4-7", "source": "claude",
                 "is_final": 0, "order_closed": 0,
             })
+            store_mod.upsert_call(db, {
+                "id": "opencode:o-purged:m1", "session_id": "o-purged", "timestamp": BASE_TS,
+                "provider": "openai", "model": "gpt-6.1-sol", "source": "opencode",
+                "is_final": 0, "order_closed": 0,
+            })
 
+        # [ap:40QKKD] rev 5 §2.1/§6.4: live_state replaces the retired close_requested_at / parked_reason /
+        # parked_generation facts; a stopped Claude/Neon row is a generation our act ended or that crashed.
         room = _TestRoomDouble(
             sessions={
-                "c-close-only": {"id": "c-close-only", "engine": "claude", "close_requested_at": BASE_TS + 5, "process": "alive", "generation": 1, "parked_reason": None, "parked_generation": None},
-                "c-gone-only": {"id": "c-gone-only", "engine": "claude", "close_requested_at": None, "process": "gone", "generation": 1, "parked_reason": None, "parked_generation": None},
-                "c-both": {"id": "c-both", "engine": "claude", "close_requested_at": BASE_TS + 5, "process": "gone", "generation": 1, "parked_reason": None, "parked_generation": None},
-                "n-both": {"id": "n-both", "engine": "antigravity", "close_requested_at": BASE_TS + 5, "process": "gone", "generation": 1, "parked_reason": None, "parked_generation": None},
-                "o-closed-gone": {"id": "o-closed-gone", "engine": "opencode", "close_requested_at": BASE_TS + 5, "process": "gone", "generation": 1, "parked_reason": None, "parked_generation": None},
-                "o-purged": {"id": "o-purged", "engine": "opencode", "close_requested_at": None, "process": "alive", "generation": 1, "parked_reason": None, "parked_generation": None},
+                "c-close-only": {"id": "c-close-only", "engine": "claude", "live_state": "stopped", "process": "alive", "generation": 1},
+                "c-gone-only": {"id": "c-gone-only", "engine": "claude", "live_state": "running", "process": "gone", "generation": 1},
+                "c-both": {"id": "c-both", "engine": "claude", "live_state": "stopped", "process": "gone", "generation": 1},
+                "n-both": {"id": "n-both", "engine": "antigravity", "live_state": "stopped", "process": "gone", "generation": 1},
+                "o-closed-gone": {"id": "o-closed-gone", "engine": "opencode", "live_state": "stopped", "process": "gone", "generation": 1},
+                "o-purged": {"id": "o-purged", "engine": "opencode", "live_state": "running", "process": "alive", "generation": 1},
             },
             purged={"o-purged"},
         )
@@ -477,23 +487,28 @@ def test_settles_only_on_close_and_gone_or_purge(tmp_path: Path) -> None:
             now=BASE_TS + 100.0,
             final_read=lambda sid, eng, _data: final_reads.append((sid, eng)),
         )
-        assert res["settled"] == 3 and res["errors"] == [] and res["parked_marked"] == 0
+        assert res["settled"] == 1 and res["errors"] == [] and res["parked_marked"] == 2
         assert set(final_reads) == {("c-both", "claude"), ("n-both", "antigravity")}
 
         settled = {
-            r["session_id"]: (r["settled_at"], r["settlement_reason"])
-            for r in db.execute("SELECT session_id, settled_at, settlement_reason FROM ingest_sessions").fetchall()
+            r["session_id"]: (r["settled_at"], r["settlement_reason"], r["parked_settled_generation"])
+            for r in db.execute(
+                "SELECT session_id, settled_at, settlement_reason, parked_settled_generation FROM ingest_sessions"
+            ).fetchall()
         }
-        assert settled["c-close-only"][0] is None
-        assert settled["c-gone-only"][0] is None
-        assert settled["o-closed-gone"][0] is None
-        assert settled["c-both"][1] == "close_and_gone"
-        assert settled["n-both"][1] == "close_and_gone"
+        assert settled["c-close-only"] == (None, None, None)
+        assert settled["c-gone-only"] == (None, None, None)
+        assert settled["o-closed-gone"] == (None, None, None)
+        assert settled["c-both"] == (None, None, 1)
+        assert settled["n-both"] == (None, None, 1)
         assert settled["o-purged"][1] == "purged"
 
-        # Open row on c-both was finalized as ended_incomplete during settlement.
+        # Stopped + gone marks c-both's generation read through and leaves its open row open (never finalization).
         call_row = dict(db.execute("SELECT is_final, order_closed, final_reason FROM calls WHERE id='claude:c-both:f:m1'").fetchone())
-        assert call_row == {"is_final": 1, "order_closed": 1, "final_reason": "ended_incomplete"}
+        assert call_row == {"is_final": 0, "order_closed": 0, "final_reason": None}
+        # Open row on o-purged was finalized as purged during settlement.
+        purged_row = dict(db.execute("SELECT is_final, order_closed, final_reason FROM calls WHERE id='opencode:o-purged:m1'").fetchone())
+        assert purged_row == {"is_final": 1, "order_closed": 1, "final_reason": "purged"}
     finally:
         db.close()
 
@@ -673,7 +688,10 @@ def test_replaced_file_missing_last_id_reanchors_at_eof_no_zero_reread(tmp_path:
 
 
 def test_claude_row_final_and_order_closed_on_next_answer_or_gone(tmp_path: Path) -> None:
-    """Claude answer flips is_final on stop_reason, order_closed on a later message.id, and both on close+gone."""
+    """Claude answer flips is_final on stop_reason, order_closed on a later message.id, and both on purge.
+
+    [ap:40QKKD] rev 5 §6.4: a stopped generation with I-9 gone takes one final read and the reversible per-generation
+    mark, never finalization; the permanent settlement that order-closes an open answer is Room.purge=='purged'."""
     db = store_mod.connect(tmp_path / "usage.sqlite")
     tp = tmp_path / "order.jsonl"
     try:
@@ -683,7 +701,7 @@ def test_claude_row_final_and_order_closed_on_next_answer_or_gone(tmp_path: Path
                 "INSERT INTO ingest_sessions (session_id, engine, discovered_at, transcript_path) VALUES (?,?,?,?)",
                 ("s-ord", "claude", BASE_TS, str(tp)),
             )
-        room = _TestRoomDouble({"s-ord": {"id": "s-ord", "engine": "claude", "transcript_path": str(tp), "close_requested_at": None, "process": "alive"}})
+        room = _TestRoomDouble({"s-ord": {"id": "s-ord", "engine": "claude", "transcript_path": str(tp), "live_state": "running", "process": "alive", "generation": 1}})
         claude_mod.ingest_claude(db, room)
 
         m1 = dict(db.execute("SELECT is_final, order_closed FROM calls WHERE message_id='m1'").fetchone())
@@ -697,8 +715,15 @@ def test_claude_row_final_and_order_closed_on_next_answer_or_gone(tmp_path: Path
         assert m1_after == {"is_final": 1, "order_closed": 1}
         assert m2_after == {"is_final": 0, "order_closed": 0}
 
-        # close_requested_at + process=='gone' finalizes and order-closes m2.
-        room.sessions["s-ord"].update(close_requested_at=BASE_TS + 10, process="gone")
+        # Stopped + gone marks the generation read through and leaves m2 open.
+        room.sessions["s-ord"].update(live_state="stopped", process="gone")
+        sources_mod.settle_sessions(db, room, now=BASE_TS + 10)
+        m2_marked = dict(db.execute("SELECT is_final, order_closed FROM calls WHERE message_id='m2'").fetchone())
+        assert m2_marked == {"is_final": 0, "order_closed": 0}
+        assert db.execute("SELECT parked_settled_generation FROM ingest_sessions WHERE session_id='s-ord'").fetchone()[0] == 1
+
+        # Purge finalizes and order-closes m2.
+        room.purged.add("s-ord")
         sources_mod.settle_sessions(db, room, now=BASE_TS + 20)
         m2_settled = dict(db.execute("SELECT is_final, order_closed FROM calls WHERE message_id='m2'").fetchone())
         assert m2_settled == {"is_final": 1, "order_closed": 1}
@@ -932,7 +957,9 @@ def test_claude_turn_is_query_over_part_rows_three_populations(tmp_path: Path) -
 
 
 def test_tool_row_final_on_its_result_or_gone(tmp_path: Path) -> None:
-    """Claude tool_calls row stays open until matching tool_result arrives, or until close+gone settles it."""
+    """Claude tool_calls row stays open until matching tool_result arrives, or until purge settles it.
+
+    [ap:40QKKD] rev 5 §6.4: stopped + gone marks the generation read through without finalizing; only purge finalizes."""
     db = store_mod.connect(tmp_path / "usage.sqlite")
     tp = tmp_path / "tools.jsonl"
     try:
@@ -956,7 +983,7 @@ def test_tool_row_final_on_its_result_or_gone(tmp_path: Path) -> None:
                 "INSERT INTO ingest_sessions (session_id, engine, discovered_at, transcript_path) VALUES (?,?,?,?)",
                 ("s-tool", "claude", BASE_TS, str(tp)),
             )
-        room = _TestRoomDouble({"s-tool": {"id": "s-tool", "engine": "claude", "transcript_path": str(tp), "close_requested_at": None, "process": "alive"}})
+        room = _TestRoomDouble({"s-tool": {"id": "s-tool", "engine": "claude", "transcript_path": str(tp), "live_state": "running", "process": "alive", "generation": 1}})
         claude_mod.ingest_claude(db, room)
 
         rows = {r["call_id"]: dict(r) for r in db.execute("SELECT call_id, is_final, order_closed, final_reason FROM tool_calls").fetchall()}
@@ -969,11 +996,17 @@ def test_tool_row_final_on_its_result_or_gone(tmp_path: Path) -> None:
         assert rows["tu-ok"] == {"call_id": "tu-ok", "is_final": 1, "order_closed": 1, "final_reason": "tool_result"}
         assert rows["tu-hung"]["is_final"] == 0
 
-        # Session close + gone finalizes tu-hung as gone.
-        room.sessions["s-tool"].update(close_requested_at=BASE_TS + 5.0, process="gone")
+        # Stopped + gone takes its final read and marks the generation; tu-hung stays open.
+        room.sessions["s-tool"].update(live_state="stopped", process="gone")
+        sources_mod.settle_sessions(db, room, now=BASE_TS + 5.0)
+        hung_marked = dict(db.execute("SELECT is_final, order_closed FROM tool_calls WHERE call_id='tu-hung'").fetchone())
+        assert hung_marked == {"is_final": 0, "order_closed": 0}
+
+        # Purge finalizes tu-hung as purged.
+        room.purged.add("s-tool")
         sources_mod.settle_sessions(db, room, now=BASE_TS + 10.0)
         hung = dict(db.execute("SELECT is_final, order_closed, final_reason FROM tool_calls WHERE call_id='tu-hung'").fetchone())
-        assert hung == {"is_final": 1, "order_closed": 1, "final_reason": "gone"}
+        assert hung == {"is_final": 1, "order_closed": 1, "final_reason": "purged"}
     finally:
         db.close()
 
@@ -1150,7 +1183,9 @@ def test_neon_old_mark_final_read_settles_only_after_actual_usage_read(tmp_path:
         return st.st_dev, st.st_ino, st.st_size
 
     # 1. Healthy late transition: initial ingest holds on [221, 224, 225]; sampler appends 222, 223, 226;
-    #    real nested _final_read ingests 226 BEFORE close_and_gone settlement!
+    #    real nested _final_read ingests 226 BEFORE the generation mark is written!
+    #    [ap:40QKKD] rev 5 §6.4: stopped + gone Neon takes the final read and the reversible parked_settled_generation
+    #    mark, never settled_at (the retired close_and_gone settlement is purge-only now, §2.3).
     p221 = _neon_planner(221, BASE_TS - 100.0)
     tp_ok = tmp_path / "neon_ok.jsonl"
     _write_jsonl(tp_ok, [p221, _neon_generic(224, "INVALID", BASE_TS - 95.0), _neon_generic(225, "INVALID", BASE_TS - 94.0)])
@@ -1165,8 +1200,9 @@ def test_neon_old_mark_final_read_settles_only_after_actual_usage_read(tmp_path:
                     "started_at": BASE_TS - 200.0,
                     "transcript_path": str(tp_ok),
                     "engine_session_id": "nat-ok",
-                    "close_requested_at": BASE_TS - 10.0,
+                    "live_state": "stopped",
                     "process": "gone",
+                    "generation": 1,
                     "role": "worker",
                 }
             }
@@ -1193,18 +1229,25 @@ def test_neon_old_mark_final_read_settles_only_after_actual_usage_read(tmp_path:
         )
         assert sampler_ran == [True]
         assert r_ok["neon"]["calls"] == 0  # initial ingest held!
-        assert r_ok["settlement"]["settled"] == 1 and r_ok["settlement"]["errors"] == []
+        assert r_ok["settlement"]["settled"] == 0 and r_ok["settlement"]["parked_marked"] == 1
+        assert r_ok["settlement"]["errors"] == []
         c226 = dict(db_ok.execute("SELECT * FROM calls WHERE id='antigravity:nat-ok:226'").fetchone())
         assert c226["input_uncached"] == 333 and c226["output"] == 55
-        mark_ok = dict(db_ok.execute("SELECT byte_offset, last_step_index, settled_at, settlement_reason FROM ingest_sessions WHERE session_id='agy-ok'").fetchone())
+        mark_ok = dict(
+            db_ok.execute(
+                "SELECT byte_offset, last_step_index, settled_at, settlement_reason, parked_settled_generation "
+                "FROM ingest_sessions WHERE session_id='agy-ok'"
+            ).fetchone()
+        )
         assert mark_ok["byte_offset"] == tp_ok.stat().st_size
         assert mark_ok["last_step_index"] == 226
-        assert mark_ok["settled_at"] is not None and mark_ok["settlement_reason"] == "close_and_gone"
+        assert mark_ok["settled_at"] is None and mark_ok["settlement_reason"] is None
+        assert mark_ok["parked_settled_generation"] == 1
     finally:
         db_ok.close()
 
-    # 2. Actual source error injected at sampler -> real _final_read raises -> settled_at stays NULL, mark unchanged;
-    #    repairing the file lets the next ordinary build ingest 226 and settle with no reset!
+    # 2. Actual source error injected at sampler -> real _final_read raises -> no mark, settled_at stays NULL, read mark unchanged;
+    #    repairing the file lets the next ordinary build ingest 226 and mark the generation with no reset!
     tp_err = tmp_path / "neon_err.jsonl"
     _write_jsonl(tp_err, [p221, _neon_generic(224, "INVALID", BASE_TS - 95.0), _neon_generic(225, "INVALID", BASE_TS - 94.0)])
     db_err = store_mod.connect(tmp_path / "u_err.sqlite")
@@ -1218,8 +1261,9 @@ def test_neon_old_mark_final_read_settles_only_after_actual_usage_read(tmp_path:
                     "started_at": BASE_TS - 200.0,
                     "transcript_path": str(tp_err),
                     "engine_session_id": "nat-err",
-                    "close_requested_at": BASE_TS - 10.0,
+                    "live_state": "stopped",
                     "process": "gone",
+                    "generation": 1,
                     "role": "worker",
                 }
             }
@@ -1235,13 +1279,18 @@ def test_neon_old_mark_final_read_settles_only_after_actual_usage_read(tmp_path:
             catalog_fetcher=lambda _url: {"antigravity": {"models": {}}}, sampler=_sampler_corrupt, registry_path=reg_path,
         )
         assert r_err["neon"]["errors"] == []  # initial ingest saw valid held prefix!
-        assert r_err["settlement"]["settled"] == 0 and len(r_err["settlement"]["errors"]) == 1
+        assert r_err["settlement"]["settled"] == 0 and r_err["settlement"]["parked_marked"] == 0
+        assert len(r_err["settlement"]["errors"]) == 1
         assert r_err["settlement"]["errors"][0]["session_id"] == "agy-err"
-        mark_err = dict(db_err.execute("SELECT byte_offset, last_step_index, settled_at FROM ingest_sessions WHERE session_id='agy-err'").fetchone())
-        assert mark_err["settled_at"] is None
+        mark_err = dict(
+            db_err.execute(
+                "SELECT byte_offset, last_step_index, settled_at, parked_settled_generation FROM ingest_sessions WHERE session_id='agy-err'"
+            ).fetchone()
+        )
+        assert mark_err["settled_at"] is None and mark_err["parked_settled_generation"] is None
         assert (mark_err["byte_offset"], mark_err["last_step_index"]) == (end_225_err, 225)
 
-        # Correct the isolated file (replace with valid complete sequence) and run ordinary build -> ingests 226 & settles.
+        # Correct the isolated file (replace with valid complete sequence) and run ordinary build -> ingests 226 and marks the generation.
         tp_fixed = tmp_path / "neon_err.jsonl.fixed"
         _write_jsonl(
             tp_fixed,
@@ -1259,13 +1308,19 @@ def test_neon_old_mark_final_read_settles_only_after_actual_usage_read(tmp_path:
             db_err, args, BASE_TS - 300.0, BASE_TS + 10.0, room=room_err,
             catalog_fetcher=lambda _url: {"antigravity": {"models": {}}}, sampler=lambda _db: {"ok": True}, registry_path=reg_path,
         )
-        assert r_fix["settlement"]["settled"] == 1 and r_fix["settlement"]["errors"] == []
+        assert r_fix["settlement"]["settled"] == 0 and r_fix["settlement"]["parked_marked"] == 1
+        assert r_fix["settlement"]["errors"] == []
         assert db_err.execute("SELECT input_uncached FROM calls WHERE id='antigravity:nat-err:226'").fetchone()[0] == 777
-        assert db_err.execute("SELECT settled_at FROM ingest_sessions WHERE session_id='agy-err'").fetchone()[0] is not None
+        fixed_err = dict(
+            db_err.execute(
+                "SELECT settled_at, parked_settled_generation FROM ingest_sessions WHERE session_id='agy-err'"
+            ).fetchone()
+        )
+        assert fixed_err == {"settled_at": None, "parked_settled_generation": 1}
     finally:
         db_err.close()
 
-    # 3. Unlinked source at sampler + per-target isolation + valid held generic-only suffix settles without new refusal.
+    # 3. Unlinked source at sampler + per-target isolation + valid held generic-only suffix takes its mark without new refusal.
     tp_miss = tmp_path / "neon_miss.jsonl"
     tp_good = tmp_path / "neon_good.jsonl"
     tp_held = tmp_path / "neon_held_generic.jsonl"
@@ -1284,8 +1339,9 @@ def test_neon_old_mark_final_read_settles_only_after_actual_usage_read(tmp_path:
                     "started_at": BASE_TS - 200.0,
                     "transcript_path": str(tp),
                     "engine_session_id": nat,
-                    "close_requested_at": BASE_TS - 10.0,
+                    "live_state": "stopped",
                     "process": "gone",
+                    "generation": 1,
                     "role": "worker",
                 }
                 for sid, nat, tp in (
@@ -1308,16 +1364,18 @@ def test_neon_old_mark_final_read_settles_only_after_actual_usage_read(tmp_path:
             db_mix, args, BASE_TS - 300.0, BASE_TS, room=room_mix,
             catalog_fetcher=lambda _url: {"antigravity": {"models": {}}}, sampler=_sampler_mixed, registry_path=reg_path,
         )
-        # agy-good and agy-held settle; agy-miss stays unsettled with error!
-        assert r_mix["settlement"]["settled"] == 2
+        # agy-good and agy-held take their generation mark; agy-miss stays unmarked with error!
+        assert r_mix["settlement"]["settled"] == 0 and r_mix["settlement"]["parked_marked"] == 2
         assert [e["session_id"] for e in r_mix["settlement"]["errors"]] == ["agy-miss"]
         rows_mix = {
-            r["session_id"]: (r["settled_at"], r["byte_offset"], r["last_step_index"])
-            for r in db_mix.execute("SELECT session_id, settled_at, byte_offset, last_step_index FROM ingest_sessions").fetchall()
+            r["session_id"]: (r["settled_at"], r["parked_settled_generation"], r["byte_offset"], r["last_step_index"])
+            for r in db_mix.execute(
+                "SELECT session_id, settled_at, parked_settled_generation, byte_offset, last_step_index FROM ingest_sessions"
+            ).fetchall()
         }
-        assert rows_mix["agy-miss"] == (None, end_miss, 225)
-        assert rows_mix["agy-good"][0] is not None and rows_mix["agy-good"][2] == 226
-        assert rows_mix["agy-held"][0] is not None
+        assert rows_mix["agy-miss"] == (None, None, end_miss, 225)
+        assert rows_mix["agy-good"][:2] == (None, 1) and rows_mix["agy-good"][3] == 226
+        assert rows_mix["agy-held"][:2] == (None, 1)
         assert db_mix.execute("SELECT COUNT(*) FROM calls WHERE id='antigravity:nat-good:226'").fetchone()[0] == 1
     finally:
         db_mix.close()

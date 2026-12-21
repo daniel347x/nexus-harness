@@ -637,9 +637,11 @@ def test_emitted_start_walks_real_prose_writers_ladder_across_closures_exclusion
     # (c2) Kimi at pool_at_limit (4 open opencode kimi sessions) -> pre-create F3 refuses and walks to last_resort:0 quick-sol61-xhigh.
     with store.write('state') as tx:
         for i in range(1, 5):
+            # [ap:40QKKD] rev 5 §2.1/§2.2: a busy row is live_state='running'; the F3 pool gate counts Room.running_sessions
+            # (sessions_open_pool_idx predicates live_state = 'running', not the retired close_requested_at IS NULL).
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, pool, holds_seat, covered_seq, close_on_done) "
-                "VALUES (?, 'opencode', 'worker', 'kimi', 0, 0, 1)",
+                "INSERT INTO sessions (id, engine, role, pool, holds_seat, covered_seq, close_on_done, live_state) "
+                "VALUES (?, 'opencode', 'worker', 'kimi', 0, 0, 1, 'running')",
                 (f'ses_kimi_busy_{i}',),
             )
     oc_before_c2 = len(oc_calls)
