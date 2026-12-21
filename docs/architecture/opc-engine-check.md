@@ -4,7 +4,7 @@
 **Related diagrams:** [return loop](opc-return-loop.md) (`opc-return-loop`), [tripwire](opc-tripwire.md) (`opc-tripwire`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`), [data map](opc-data-map.md) (`opc-data-map`), [stores](opc-stores.md) (`opc-stores`).
 **Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_engine.py`, `scripts/engine/keeper.py`, `scripts/engine/supervision/{schema,notices,deadlines,hooks}.py`, `scripts/engine/windows_duties.py`, `scripts/oc_engine_retention.py`, `scripts/oc_standing.py`, `scripts/oc_tripwire.py`, `scripts/oc_memory_cap.py`, `config/field_ownership.toml`, `config/windows_watch.toml`, `scripts/systemd/*.{service,timer}`). Seam `pending final changed-dependency check`: `Unit 4 Chain 1 chunk 1 [ap:A8I9P0]` (remaining `oc_engine.py` / `keeper.py` / `windows_duties.py` / `supervision/deadlines.py` edits not yet merged in Wave 30).
 
-The minute-polling check timer, private `engine-check.json` state, and retired sweep/mail/strand units are gone. In Destination 2, **`oc-engine.service`** runs one single-job delivery loop (`Keeper`) under systemd's 1-hour `Type=notify` watchdog. `config/field_ownership.toml` declares watched units and non-session actors separately: 44 `[[units]]` rows and 42 `[[non_session_actors]]` rows. Stop reporting uses `ExecStopPost=oc.sh engine stopped`, engine failure uses `OnFailure=oc-engine-alert.service`, and `UnitNotices` publishes single-head notices into `engine.sqlite3:unit_notices` + `messages`.
+The minute-polling check timer, private `engine-check.json` state, and retired sweep/mail/strand units are gone. `oc-engine.service` runs the existing delivery loop (`Keeper`) under systemd's 1-hour `Type=notify` watchdog. Each pass now follows Mail work with bounded catch-up reconciliation. `config/field_ownership.toml` declares watched units and non-session actors separately. Stop reporting uses `ExecStopPost=oc.sh engine stopped`, engine failure uses `OnFailure=oc-engine-alert.service`, and `UnitNotices` publishes single-head notices into `engine.sqlite3:unit_notices` + `messages`.
 
 ## 1. Single-job engine loop, supervision hooks, and declared-unit watch topology
 
@@ -27,8 +27,8 @@ flowchart TB
     end
 
     subgraph JOBS["Unit 4 & Sister Scheduled Supervision Duties"]
-        DAILY["oc-engine-daily.{service,timer} (11:30 UTC) -> oc.sh engine daily<br/>act-5 seat via choose_seat + dispatch_two_tx<br/>Room.active_sessions(live=False) supplies cutoff candidates"]
-        CUT["oc-lifecycle.{service,timer} (5m) -> oc.sh lifecycle run<br/>Reconcile engine facts; route due standing-holder replacement<br/>Stop overdue unseated Desk runs; apply configured inactivity limits"]
+        DAILY["oc-engine-daily.{service,timer} (11:30 UTC) -> oc.sh engine daily<br/>act-5 seat via choose_seat + dispatch_two_tx<br/>Room.running_sessions(live=False) supplies candidates"]
+        CUT["oc-lifecycle.{service,timer} (5m) -> oc.sh lifecycle run<br/>Reconcile engine facts; route due standing-holder replacement<br/>Stop overdue unseated Desk runs; apply configured inactivity limits<br/>No product resume path"]
          WIN["scripts/engine/windows_duties.py (config/windows_watch.toml · halt_class='run')<br/>oc-access-heal (Tailscale/Serve 1-shot heal) · oc-workflowy-tab (1-attempt tab)<br/>oc-windows-watch (WSL HTTP/mounts, Tailscale, NEXUS, Task Scheduler)"]
          WSL["engine/wsl_integration.py + windows/wsl_integration_probe.ps1<br/>Parallel Windows/WSL App GETs (20 s) · Windows 4096 control<br/>Fresh and witnessed keeper C:/E: byte reads · no repair"]
          EVID["Engine captures/wsl-integration/<br/>First-fault JSON + SHA-256 · latest successful sample (diagnostics only)<br/>Same duty removes bundles older than 30 days"]

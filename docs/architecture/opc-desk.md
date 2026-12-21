@@ -1,10 +1,10 @@
-# The Desk: 5-minute intake flow, fresh run sessions, Grill Me, `oc-seat-cutoff`, and standing seats
+# The Desk: 5-minute intake flow, fresh runs, Grill Me, lifecycle, and away restart admission
 
 **Beacon tags:** `opc-desk-delivery`, `opc-memory`, `opc-desk-rulings`.
 **Related diagrams:** [agents and prompts](opc-agents-prompts.md) (`opc-agents-prompts`), [Desk rulings store](opc-desk-rulings.md) (`opc-desk-rulings`), [memory stores](opc-memory.md) (`opc-memory`), [return loop](opc-return-loop.md) (`opc-mail`), [addressing and identity](opc-addressing.md) (`opc-addressing`).
 **Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/desk/{schema,store,fillers}.py` v4, `scripts/oc_desk.py`, `scripts/oc_standing.py`, `scripts/oc_engine.py`, `scripts/systemd/oc-{seat-cutoff,standing-recover,check-in}.{service,timer}`, `config/seat_roles.toml`, `config/standing_roles.toml`; `M3` `job:oc-seat-cutoff`, `O1` `oc_standing.py`, `[ap:95BZJ7]`, and `[ap:U2PV19]` applied); §1–§2 updated for Desk prompt composition & source provenance (`[ap:9MIKSE]` rev 1: all three fresh Desk launch routes wired through `oc_seat.prepare_launch_inputs` + `_compose_system_prompt` + `_start_engine_session` → `_resolve_prompt_source`); §3 `wait-on` updated in place for Range 1 (`[ap:TDTYRZ]` rev 4 / `[ap:8YMOOA]` `F8 X5`/`X7` `program_waits` custody); §1 & §2.1 updated in place from `d2/followup-desk-size-build` (`[ap:S4URTW]` rev 2: bounded `DESK_M1_MAX_BYTES = 176_000` UTF-8 M1 composition with complete root+distinct-source minimal-frame reservation, fail-closed `_room_ok` root/source reads, shared live/`--dry-run` `_select_desk_feed`, and canonical `oc.sh room mail M-<id> --body` retrieval over `engine.sqlite3`, preserving `default steer delivery` edge on line 17); §1 `desk rule` edges updated in place for Range 4B (`[ap:TDTYRZ]` rev 4 §3.7: closed-sender `ask_sender_closed` refusal on `deliver='answer'`, non-bouncing `deliver='recorded'` with `NULL` answer/found IDs when no active answer exists and sender is closed, and read-only `Room.recipient_disposition(..., live=False, tx=tx)` on explicit `deliver='to-program'`).
 
-All Desk coordination runs through the one store (`engine.sqlite3`), the one read path (`Room`), and Dan's 5-minute `role:inbox -> role:desk -> role:primary` cadence (`[scheduled_seats]` in `config/seat_roles.toml`, `period_s = 300`). `role:desk` is a dispatcher only: every batch runs in a fresh `role=desk-run` session started through `U2-P5` + `X8`, bounded by `O22` deadline rings and landed `M3` `oc-seat-cutoff.{service,timer}` (Dan's 1-hour cutoff `[ap:MGS0KW]`). Answer revisions travel as ordinary messages with `supersedes`; removed retry rings, multi-hop revision chains, and stateful explanation lifecycles (`[ap:95BZJ7]`) do not exist.
+All Desk coordination runs through the one store (`engine.sqlite3`), the one read path (`Room`), and Dan's 5-minute `role:inbox -> role:desk -> role:primary` cadence (`[scheduled_seats]` in `config/seat_roles.toml`, `period_s = 300`). `role:desk` is a dispatcher only. Every batch runs in a fresh `role=desk-run` session through `U2-P5` + `X8`, with existing supervision and lifecycle owners. Answer revisions travel as ordinary messages with `supersedes`. Removed retry rings, multi-hop revision chains, and stateful explanation lifecycles (`[ap:95BZJ7]`) do not exist.
 
 ## 1. The 5-minute `role:inbox -> role:desk -> role:primary` Desk flow (`§5.4`, F6 v4, `M3`, `O1`)
 
@@ -44,7 +44,7 @@ flowchart LR
     PR -- "oc.sh desk fate -> Desk.record_fate (desk,state)<br/>close | confirm | overrule | wipe<br/>overrule/wipe sends superseding notice desk:fate:<id>:<rev>" --> PR
     PR -- "oc.sh desk relay -> Desk.relay_from_primary (desk,state)<br/>primary_relay | primary_revision steer (X14 at:T) + desk_relays(seq+1)" --> DK
 
-    SW["oc-seat-cutoff.{service,timer} (M3 landed · pause-class)<br/>job:oc-seat-cutoff -> oc_engine.seat_cutoff<br/>X19 · Dan [ap:MGS0KW] 1 h cutoff"] -- "1 h after started_at: close_requested_by=job:oc-seat-cutoff<br/>fires covered:M1 + notice seat-cutoff:W -> role:primary" --> W
+    SW["Existing lifecycle and supervision owners<br/>Room live_state, ended_by_act and purge_state<br/>ordinary Mail wakes stopped non-purged sessions"] --> W
 ```
 
 ## 2. Shared launch-composition & provenance seam (`oc_seat.prepare_launch_inputs`)
