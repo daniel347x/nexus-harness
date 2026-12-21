@@ -71,7 +71,7 @@ def test_wait_steer_reads_only_exact_message_identity(session_world, monkeypatch
         tx.execute('INSERT INTO messages(key, kind, sender, "to", wake, delivery, created_at, state, record, '
                    "returned_why, claims) VALUES ('target-message', 'steer', 'job:fixture', 'role:primary', 'now', "
                    "'steer', 1, 'returned', '[ap:STEER1]', 'dropped', 0)")
-    target = room.messages(kind="steer", newest=True, limit=1)["items"][0]["id"]
+    target = room._sql_read("SELECT id FROM messages WHERE key = 'target-message'")[0]["id"]
     projected = []
     project = room_module._project_message
 
