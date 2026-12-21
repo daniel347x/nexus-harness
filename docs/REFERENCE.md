@@ -993,8 +993,8 @@ The lean renderer does not fetch histories; proxy markers are separate observati
 runtime proof of complete named/recent visualization.
 
 The non-verbose `oc.sh view "[ap:PROG]"` loader reads Room program, kind, seat, report and collected tenure
-facts, not authored ConductorState fields. A declared Ledger handle can select a separate Workflowy Ledger
-read. Its report renderer declares the latest three collected tenure rows (`--conductors N`), without an
+facts, not authored ConductorState fields. Authored Ledger content stays at its own page; this loader does
+not read it from a Room Ledger field. Its report renderer declares the latest three collected tenure rows (`--conductors N`), without an
 always-shown -001 or ignition. The following describes that projection. The named/recent selector uses the
 actual `window.status_ok` fact; this is not complete visualization proof.
 An older conductor's final is the last assistant text of the turn spanning successor creation:
