@@ -3941,7 +3941,7 @@ class Room:
     #   id=engine-room@Room.messages,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Index-bounded message queries over the existing address, state, carry, supersession, ref and sender paths, with keyset paging and existing unbounded-query refusals. Pending projections exclude kind away; explicit hold facts are read through manager_away and manager_away_batch.,
+    #   comment=Index-bounded message queries over the existing address, state, carry, supersession, ref and sender paths. Optional native-id sets, presence and carry predicates select stored rows before paging and projection, without a total-result cap. Preserve existing unbounded-query refusals and pending away exclusions; explicit hold facts use their own Room reads.,
     # ]
     @_query
     def messages(
@@ -3960,12 +3960,15 @@ class Room:
         after_seq: int | None = None,
         after_id: int | str | None = None,
         created_after: float | None = None,
+        native_ids: Sequence[str] | None = None,
+        native_id_required: str | None = None,
+        is_carry: bool | None = None,
         newest: bool = False,
         limit: int | None = None,
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Bounded Mail reads excluding internal away records from pending projections."""
+        """Mail rows selected before projection, including exact native-turn joins without a bind-count cap."""
         if state is not None and state not in _MESSAGE_STATES:
             raise ValueError(f"state must be one of {', '.join(_MESSAGE_STATES)}")
         if kind is not None and kind not in _MESSAGE_KINDS:
@@ -3990,6 +3993,16 @@ class Room:
             raise ValueError("after_seq must be a non-negative integer")
         if created_after is not None:
             created_after = _finite_number(created_after, "created_after")
+        native_selection = None
+        if native_ids is not None:
+            if isinstance(native_ids, (str, bytes)):
+                raise ValueError("native_ids must be a sequence of non-empty strings")
+            selected_ids = list(dict.fromkeys(_non_empty_str(value, "native_id") for value in native_ids))
+            native_selection = json.dumps(selected_ids)
+        if native_id_required not in (None, "not_null", "nonempty"):
+            raise ValueError("native_id_required must be not_null or nonempty")
+        if is_carry is not None and not isinstance(is_carry, bool):
+            raise ValueError("is_carry must be bool or None")
         if limit is not None:
             limit = _limit(limit)
         if after_id is not None and cursor is not None:
@@ -4025,6 +4038,15 @@ class Room:
             if created_after is not None:
                 clauses.append("created_at > ?")
                 args.append(created_after)
+            if native_selection is not None:
+                clauses.append("native_id IN (SELECT value FROM json_each(?))")
+                args.append(native_selection)
+            if native_id_required is not None:
+                clauses.append("native_id IS NOT NULL")
+                if native_id_required == "nonempty":
+                    clauses.append("native_id != ''")
+            if is_carry is not None:
+                clauses.append("carry_of IS NOT NULL" if is_carry else "carry_of IS NULL")
             if after_mid is not None:
                 clauses.append("id > ?")
                 args.append(after_mid)
@@ -5443,7 +5465,7 @@ class Room:
     #   id=engine-room@Room.marks,
     #   slice_labels=opc-room-api,opc-marks,
     #   kind=ast,
-    #   comment=Read mark_marks directly (supporting optional tx= for in-transaction callers such as sessions.stop without opening nested snapshots), with limit, id keyset, kind, exact subject, literal prefix, include_cleared, and optional tag_defs; absent mark_* tables refuse unknown_coverage with zero migration probes.,
+    #   comment=Read mark_marks directly with id keysets and kind, exact subject, literal prefix or an exact subject set selected before hydration. Empty sets select no marks and unfiltered defaults stay complete; tag definitions and tx reads retain their existing contracts. No bind-count cap, cache or migration probe.,
     # ]
     @_query
     def marks(
@@ -5452,13 +5474,14 @@ class Room:
         kind: str | None = None,
         subject: str | None = None,
         subject_prefix: str | None = None,
+        subjects: Sequence[str] | None = None,
         include_cleared: bool = False,
         include_tag_defs: bool = False,
         limit: int = 20,
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Mark rows by kind, exact subject, or subject prefix; supports tx= for in-transaction reads."""
+        """Marks selected by stored subject predicates before paging; an empty subject set stays empty."""
         limit = _limit(limit)
         after = self._id_cursor("marks", cursor)
         where: list[str] = []
@@ -5471,6 +5494,12 @@ class Room:
         if subject is not None:
             where.append("subject=?")
             args.append(subject)
+        if subjects is not None:
+            if isinstance(subjects, (str, bytes)):
+                raise ValueError("subjects must be a sequence of non-empty strings")
+            selected_subjects = list(dict.fromkeys(_non_empty_str(value, "subject") for value in subjects))
+            where.append("subject IN (SELECT value FROM json_each(?))")
+            args.append(json.dumps(selected_subjects))
         if subject_prefix is not None:
             if not isinstance(subject_prefix, str) or not subject_prefix:
                 raise ValueError("subject_prefix must be a non-empty string")

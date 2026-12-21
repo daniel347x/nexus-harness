@@ -1482,25 +1482,30 @@ def _snapshot_from_readings(
 #   id=oc-subscriptions@snapshot,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Build the read-only normalized account snapshot directly at the act alongside each engine's own live answer; zero renewals, zero pace attachment, zero writes.,
+#   comment=Build the normalized account snapshot at the act; include each engine's live diagnostic answer by default, while usage-only callers omit that unconsumed fan-out. Required account active facts remain live, with zero renewals, pace attachment or writes.,
 # ]
-def snapshot(provider: str | None = None, *, path: str | Path | None = None, ctx: Context | None = None) -> dict:
+def snapshot(
+    provider: str | None = None, *, path: str | Path | None = None,
+    ctx: Context | None = None, include_engines: bool = True,
+) -> dict:
+    """Read selected accounts and only the engine diagnostics the caller consumes."""
     if provider is not None and provider not in ADAPTERS:
         raise RegistryError(f"unknown provider {provider!r}; built-in: {', '.join(PROVIDERS)}")
     registry = _current_registry(path)
     ctx = ctx or Context()
     readings = _read_selected(registry, provider, ctx=ctx)
-    return _snapshot_from_readings(registry, readings, time.time(), provider, engines=_engine_answers(ctx))
+    engines = _engine_answers(ctx) if include_engines else None
+    return _snapshot_from_readings(registry, readings, time.time(), provider, engines=engines)
 
 
 # @beacon[
 #   id=oc-subscriptions@readings,
 #   slice_labels=opc-provider-billing,opc-pane,
 #   kind=ast,
-#   comment=The one usage reply with live normalized readings and engine-owned active flags; attaches saved_readings once for not-ok accounts and reports SavedReadingsError as saved_error without dropping live accounts. RegistryError prevents reply construction and provider readers remain purely live.,
+#   comment=The one usage reply reads selected live accounts and their required active flags without building discarded engine diagnostics. Attach saved readings once for not-ok accounts and report saved errors without dropping live accounts; registry errors and provider semantics stay unchanged.,
 # ]
 def readings(*, provider=None, account=None, db=None) -> dict:
-    """Compose live quota and saved fallback once, without a second provider matcher."""
+    """Compose live quota and saved readings once, without unused engine diagnostics or a second matcher."""
     from usage_db_quota import SavedReadingsError, default_db, saved_readings
 
     if account is not None:
@@ -1509,7 +1514,7 @@ def readings(*, provider=None, account=None, db=None) -> dict:
         item = read_usage(account)
         result = _snapshot_from_readings(_current_registry(None), [item], time.time(), item["provider"])
     else:
-        result = snapshot(provider)
+        result = snapshot(provider, include_engines=False)
     result.pop("engines", None)
     result.update(backend="usage", saved_error=None)
     ids = [item["id"] for item in result["accounts"] if item["status"] != "ok"]

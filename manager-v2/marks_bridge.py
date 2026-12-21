@@ -16,7 +16,7 @@ import secrets
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 _HERE = Path(__file__).resolve().parent
 _SCRIPTS = _HERE.parent / "scripts"
@@ -274,6 +274,7 @@ def _drain_room_marks(
     kind: str | None = None,
     subject_prefix: str | None = None,
     subject: str | None = None,
+    subjects: Sequence[str] | None = None,
     include_cleared: bool = False,
     include_tag_defs: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -283,6 +284,7 @@ def _drain_room_marks(
     cursor: str | None = None
     first = True
     while True:
+        selection = {"subjects": subjects} if subjects is not None else {}
         answer = room.marks(
             kind=kind,
             subject_prefix=subject_prefix,
@@ -291,6 +293,7 @@ def _drain_room_marks(
             include_tag_defs=(include_tag_defs and first),
             limit=500,
             cursor=cursor,
+            **selection,
         )
         if first and include_tag_defs:
             raw_defs = (answer.get("data") or {}).get("tag_defs") if isinstance(answer, dict) else None
@@ -314,13 +317,16 @@ def _drain_room_marks(
         cursor = str(answer["next_cursor"])
 
 
-def _drain_room_notes(room: Room, *, subject_kind: str | None = None) -> list[dict[str, Any]]:
-    """Page Room.notes(live, non-empty) to completion for one request."""
+def _drain_room_notes(
+    room: Room, *, subject_kind: str | None = None, subject_prefix: str | None = None,
+) -> list[dict[str, Any]]:
+    """Page only the requested live, non-empty note subjects through the existing Room reader."""
     items: list[dict[str, Any]] = []
     cursor: str | None = None
     while True:
+        selection = {"subject_prefix": subject_prefix} if subject_prefix is not None else {}
         answer = room.notes(subject_kind=subject_kind, state="live", include_empty=False,
-                            include_parts=False, limit=500, cursor=cursor)
+                            include_parts=False, limit=500, cursor=cursor, **selection)
         items.extend(_answer_items(answer, "Room.notes"))
         if not answer.get("has_more") or not answer.get("next_cursor"):
             return items
@@ -366,17 +372,22 @@ def _fold_session_rows(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 #   id=opc-v2@read_global_marks,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads program and session marks (including kind=name), the shared tag definitions and the round-reads cursor strictly through Room.marks and Room.mark_revisions, one request each; an absent store refuses by name and a reader's page failure is never shown as an empty set.,
+#   comment=Read global marks or the caller's exact selected program/session subjects through the same Room marks reader before hydration. Preserve complete unfiltered defaults, empty selections, shared tag definitions and revision witnesses; an absent store or failed page never becomes an empty successful inventory.,
 # ]
 def read_global_marks(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB, *,
-                      room: Room | None = None) -> dict[str, Any]:
-    """All active program/session marks + tag definitions + round_reads_since through Room."""
+                      room: Room | None = None, program_ids: Sequence[str] | None = None,
+                      session_ids: Sequence[str] | None = None) -> dict[str, Any]:
+    """Active marks for the requested identities; None retains the complete family and [] selects none."""
     own = room is None
     if room is None:
         room = open_room(engine_db_path)
     try:
-        program_rows, tag_defs = _drain_room_marks(room, subject_prefix="program:", include_tag_defs=True)
-        session_rows, _ = _drain_room_marks(room, subject_prefix="session:")
+        program_subjects = [f"program:{pid}" for pid in program_ids] if program_ids is not None else None
+        session_subjects = [session_subject(sid) for sid in session_ids] if session_ids is not None else None
+        program_rows, tag_defs = _drain_room_marks(
+            room, subject_prefix="program:", subjects=program_subjects, include_tag_defs=True,
+        )
+        session_rows, _ = _drain_room_marks(room, subject_prefix="session:", subjects=session_subjects)
         since, revisions = _read_revisions(room)
     finally:
         if own:
@@ -421,19 +432,25 @@ def read_global_marks(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGI
 #   id=opc-v2@read_session_marks,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads one conversation's turn marks (read, stars, tags), its own session marks (star, pin, tags, name with its recorded manager_session), the shared tag definitions and the round-reads cursor strictly through Room.marks and Room.mark_revisions; a failed page refuses by name.,
+#   comment=Read one session's marks and, when requested, its turn marks through Room. Metadata and ordinary turns callers omit the unused turn-mark drain; conversation rounds and explicit mark reads retain it. Shared tag definitions, recorded names and revision/error semantics stay unchanged.,
 # ]
 def read_session_marks(engine_db_path: Path | str | None | Any, sid: str, *,
-                       room: Room | None = None) -> dict[str, Any]:
-    """One conversation's turn marks and its own session marks through Room."""
+                       room: Room | None = None, include_turns: bool = True) -> dict[str, Any]:
+    """One conversation's session marks, with turn marks only when the caller consumes them."""
     session_subject_value = session_subject(sid)
     clean_sid = session_subject_value[len("session:"):]
     own = room is None
     if room is None:
         room = open_room(engine_db_path)
     try:
-        turn_rows, tag_defs = _drain_room_marks(room, subject_prefix=f"turn:{clean_sid}@", include_tag_defs=True)
-        session_rows, _ = _drain_room_marks(room, subject=session_subject_value)
+        if include_turns:
+            turn_rows, tag_defs = _drain_room_marks(room, subject_prefix=f"turn:{clean_sid}@", include_tag_defs=True)
+            session_rows, _ = _drain_room_marks(room, subject=session_subject_value)
+        else:
+            turn_rows = []
+            session_rows, tag_defs = _drain_room_marks(
+                room, subject=session_subject_value, include_tag_defs=True,
+            )
         since, _revisions = _read_revisions(room)
     finally:
         if own:
@@ -470,25 +487,44 @@ def read_session_marks(engine_db_path: Path | str | None | Any, sid: str, *,
 #   id=opc-v2@read_turn_items,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads every active turn star, turn tag and live non-empty turn note strictly through Room.marks (include_cleared on stars keeps retained metadata without inventing a star), Room.notes and the recorded session names; one request, one Room, zero caches.,
+#   comment=Read all turn items or one conversation's exact turn-subject prefix through Room marks and notes before hydration. Retain cleared-star metadata without inventing stars and select names only for the actual resulting item sessions. One request and Room, with no cache or lost global inventory.,
 # ]
 def read_turn_items(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB, *,
-                    room: Room | None = None) -> dict[str, Any]:
-    """Starred, noted and tagged turn items across all conversations, strictly through Room."""
+                    room: Room | None = None, session_id: str | None = None) -> dict[str, Any]:
+    """Starred, noted and tagged turn items in the requested conversation scope, or all conversations."""
+    clean_sid = session_subject(session_id)[len("session:"):] if session_id is not None else None
+    turn_prefix = f"turn:{clean_sid}@" if clean_sid is not None else "turn:"
     own = room is None
     if room is None:
         room = open_room(engine_db_path)
     try:
-        star_rows, tag_defs = _drain_room_marks(room, kind="star", subject_prefix="turn:",
+        star_rows, tag_defs = _drain_room_marks(room, kind="star", subject_prefix=turn_prefix,
                                                include_cleared=True, include_tag_defs=True)
-        tag_rows, _ = _drain_room_marks(room, kind="tag", subject_prefix="turn:")
-        note_rows = _drain_room_notes(room, subject_kind="turn")
-        name_rows, _ = _drain_room_marks(room, kind="name", subject_prefix="session:")
+        tag_rows, _ = _drain_room_marks(room, kind="tag", subject_prefix=turn_prefix)
+        note_rows = _drain_room_notes(
+            room, subject_kind="turn", subject_prefix=turn_prefix if clean_sid is not None else None,
+        )
         since, revisions = _read_revisions(room)
+        items = _fold_turn_item_rows(star_rows, tag_rows, note_rows, tag_defs)
+        item_subjects = list(dict.fromkeys(session_subject(item["session_id"]) for item in items.values()))
+        name_rows, _ = _drain_room_marks(
+            room, kind="name", subject_prefix="session:", subjects=item_subjects,
+        )
     finally:
         if own:
             room.store.close()
-    witness = _witness(since, revisions)
+    return {
+        "available": True,
+        "tag_defs": tag_defs,
+        "round_reads_since": since,
+        "session_names": _fold_session_rows(name_rows),
+        "items": items,
+        "witness": _witness(since, revisions),
+    }
+
+
+def _fold_turn_item_rows(star_rows, tag_rows, note_rows, tag_defs) -> dict[str, dict[str, Any]]:
+    """Fold the existing retained item semantics before selecting the names those items actually use."""
     valid_tag_ids = {entry["tag_id"] for entry in tag_defs}
     items: dict[str, dict[str, Any]] = {}
     cleared_star_meta: dict[str, dict[str, Any]] = {}
@@ -555,14 +591,7 @@ def read_turn_items(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE
     for subject, entry in items.items():
         if not entry["meta"] and subject in cleared_star_meta:
             entry["meta"] = cleared_star_meta[subject]
-    return {
-        "available": True,
-        "tag_defs": tag_defs,
-        "round_reads_since": since,
-        "session_names": _fold_session_rows(name_rows),
-        "items": items,
-        "witness": witness,
-    }
+    return items
 
 
 def _extract_turn_meta(meta: Any) -> dict[str, Any]:

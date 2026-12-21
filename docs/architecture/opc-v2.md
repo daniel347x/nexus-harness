@@ -22,11 +22,11 @@ flowchart TB
 
     subgraph READ["Stateless Request-Scoped Readers & Marks Bridge (Zero Store · Zero Cache)"]
         RDR["manager-v2/reader.py (one live read per request)<br/>per-engine read positions:<br/>Claude -> last record uuid · Neon -> last step_index (include_tool_bodies=False on /turns; single-call read_tool_call on /tools/&lt;call_id&gt;) · OpenCode -> whole list<br/>(missing position -> 409 position_unknown; missing fact -> named refusal)"]
-        MBR["manager-v2/marks_bridge.py<br/>canonical V1 subjects: program:[ap:CORE] · session:‹sid› · turn:‹sid›@‹msg›<br/>Neon row UUIDv5 -> agy_records.agy_row_uuid()"]
+        MBR["manager-v2/marks_bridge.py<br/>canonical V1 subjects: program:[ap:CORE] · session:‹sid› · turn:‹sid›@‹msg›<br/>selected subject sets and conversation prefixes before hydration<br/>Neon row UUIDv5 -> agy_records.agy_row_uuid()"]
     end
 
     subgraph AUTH["Authoritative Data Sources"]
-        ROOM[("engine.sqlite3 · Room (I-4) & engine.mark.MarkStore<br/>programs · sessions · prog_* · mark_{marks,notes,meta} · desk_rulings")]
+        ROOM[("engine.sqlite3 · Room (I-4) & engine.mark.MarkStore<br/>programs · sessions · prog_* · mark_{marks,notes,meta} · desk_rulings<br/>marks(subjects) and messages(native_ids) select before projection")]
         DEC["Pure Engine Decoders (opc-v2-reader)<br/>scripts/claude_records.py · scripts/agy_records.py · scripts/opencode_records.py"]
         HIST["transcription-pane/history_archive.py::select_copy()<br/>labelled historical copy chosen strictly from recorded purge/close/archive facts"]
     end
@@ -37,6 +37,17 @@ flowchart TB
     MBR --> ROOM
     MBR -. "Neon UUIDv5" .-> DEC
 ```
+
+Programs, Manager lists, and program-session pages pass their selected identities to the same marks
+facade; the global marks endpoint keeps its complete default. Session metadata, turn capture, and
+ordinary turns polling read session marks without an unused turn-mark map. Conversation rounds
+select their exact turn-subject prefix for marks and notes, while All retains every real item.
+Session names are read only for resulting turn items.
+
+The existing engine decoder supplies the native ids for the returned user turns before the Mail
+sender join. A positioned empty slice performs no historical sender query; full/reset reads retain
+all required senders, authored metadata, and task-notification fallbacks. Exact subject/native-id
+sets are bound as JSON arrays in Room, so selection introduces no bind-count or total-result cap.
 
 ## 2. Live `opc-v2*` beacon inventory verified on `2a578068a`
 

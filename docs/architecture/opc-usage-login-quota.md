@@ -4,7 +4,11 @@
 **Related diagrams:** [provider policy and billing](opc-provider-billing.md), [usage store](opc-usage-store.md), [Neon usage](opc-neon-usage.md), [App surface](opc-app-surface.md), [Claude seats](opc-claude-seats.md), [Claude host sessions](opc-claude-host-sessions.md).
 **Status:** after architecture for usage truth revision 5, built by WO1 `dce6189a3` and WO2 `14909f939`, merged at `ecdfb30dc` on main `d3cfefa43`. Integration tidies accompany this document; no live activation is claimed.
 
-The subscription-reading owner supplies one reply to the CLI and every App quota surface. The saved-reading owner supplies every newest saved reading, preserving both clocks. Requested choices and active logins remain separate facts; call ingestion produces no payer attribution.
+The subscription-reading owner supplies one reply to the CLI and every App quota surface. Usage-only
+composition omits engine diagnostics that the reply does not expose; selected account adapters still
+read their required live active-login facts. The snapshot interface retains engine diagnostics by
+default. The saved-reading owner supplies every newest saved reading, preserving both clocks.
+Requested choices and active logins remain separate facts; call ingestion produces no payer attribution.
 
 ```mermaid
 flowchart TB
@@ -23,7 +27,7 @@ flowchart TB
         SAMPLE["usage_db_quota.sample(snapshot=...) from build and sample command<br/>account = registry id · observed_at kept · signed-out skipped"]
         QR[("quota_readings + quota_samples (unchanged schema)")]
         SAVED["usage_db_quota.saved_readings(db, ids, until)<br/>newest by last sample · both clocks · SavedReadingsError"]
-        READ["oc_subscriptions.readings: live; saved when not ok; saved_error"]
+        READ["oc_subscriptions.readings: selected live accounts; saved when not ok; saved_error<br/>no discarded engine-diagnostic fan-out"]
         PACE["display_pace (usage_db pace)"]
     end
     subgraph SURF["4 · Surfaces"]
