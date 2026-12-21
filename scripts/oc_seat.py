@@ -5398,7 +5398,7 @@ def resume_session(
 #   id=oc-seat@cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=CLI entry for generation resume: delegates to resume_session (D-3 & B2 narrow host resume / antigravity(operation='resume'), no --socket, no direct send) and fills Contract C receipt directly.,
+#   comment=CLI entry for resume_session: Claude/Neon start the admitted next generation while parked OpenCode sessions unpark without a generation; no --socket or input send, and Contract C receipt fields come directly from the result.,
 # ]
 def cmd_resume(
     a: argparse.Namespace,
@@ -5410,7 +5410,7 @@ def cmd_resume(
     env: Mapping[str, Any] | None = None,
     receipt: dict[str, Any] | None = None,
 ) -> int:
-    """Start next generation for session S with NO input."""
+    """Resume Claude/Neon or unpark OpenCode session S with NO input."""
     res = resume_session(
         a.sid,
         model=getattr(a, "model", None),
@@ -6083,10 +6083,10 @@ def cmd_rows(a: argparse.Namespace) -> int:
 #   id=oc-seat@parser,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the Destination 2 oc_seat CLI parser for create/dispatch/quick (with --after-refusal, zero --login per R15/CQ-1), fork (--base/--self with --before and --override-context), resume (--follow-up, no --socket), state, info, cancel, close, list, socket, forks, resolve, rows, and report.,
+#   comment=Build the Destination 2 oc_seat CLI parser for create/dispatch/quick (with --after-refusal, zero --login per R15/CQ-1), fork (--base/--self with --before and --override-context), engine-specific resume (--follow-up, no --socket or input), everyday close, state, info, cancel, list, socket, forks, resolve, rows, and report.,
 # ]
 def build_parser() -> argparse.ArgumentParser:
-    """Construct the Destination 2 seat CLI parser."""
+    """Construct the seat CLI parser with distinct everyday-close and engine-specific resume teaching."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -6183,7 +6183,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--json", action="store_true", help="emit trailing Contract C JSON receipt")
     d.set_defaults(fn=cmd_dispatch)
 
-    r = sub.add_parser("resume", help="start next generation for an open session (NO input sent)")
+    r = sub.add_parser("resume", help="resume Claude/Neon or unpark OpenCode (NO input sent)")
     r.add_argument("sid", help="exact session id")
     r.add_argument("--model", help="provider/model (defaults to current generation model; refuses if null)")
     r.add_argument("--variant", choices=VARIANTS, help="thinking level")
@@ -6207,7 +6207,7 @@ def build_parser() -> argparse.ArgumentParser:
     prose_flag(ca, "--note", required=True, help="reason for cancel (printed only)")
     ca.set_defaults(fn=cmd_cancel)
 
-    cl = sub.add_parser("close", help="close a session via Core I-8")
+    cl = sub.add_parser("close", help="park a session everyday and stop its engine")
     cl.add_argument("sid", help="exact session id")
     cl.set_defaults(fn=cmd_close)
 
