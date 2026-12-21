@@ -19,7 +19,7 @@ if _SCRIPTS not in sys.path:
 import _test_u3_host_fixture
 from claude_headless import antigravity, census, channels, host as host_mod
 from engine.room import Room
-from engine.state import close_write_modules, messages, sessions as session_writers
+from engine.state import park_write_modules, messages, sessions as session_writers
 from engine.store import Store as EngineStore
 
 
@@ -316,10 +316,10 @@ def test_committed_close_error_reply_leaves_passed_row_clean_and_emits_no_notice
             assert ans["status"] == "written"
             await _wait_until(lambda: prompt_open_marker.exists())
 
-            # Transition m1 to passed and commit close_requested_at before I-8 Runtime.close sends SIGTERM.
-            with eng.write(close_write_modules()) as tx:
+            # Lifecycle §§4.1 and 5.3: commit the act cause before I-8 sends SIGTERM.
+            with eng.write(park_write_modules()) as tx:
                 tx.execute("UPDATE messages SET state = 'passed', passed_seq = 1 WHERE id = ?", (m1,))
-                session_writers.request_close(tx, session=exec_id, by="ses_sender", env={}, now=time.time())
+                session_writers.mark_stopped(tx, session=exec_id, cause="act", by="ses_sender", env={}, now=time.time())
 
             offset_before = int(eng.read("SELECT read_offset FROM sessions WHERE id = ?", (exec_id,))[0]["read_offset"] or 0)
 
@@ -327,11 +327,11 @@ def test_committed_close_error_reply_leaves_passed_row_clean_and_emits_no_notice
             await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
 
             s_after = eng.read(
-                "SELECT close_requested_at, drained_generation, read_offset, context_tokens, context_window "
+                "SELECT live_state, stop_act_generation, drained_generation, read_offset, context_tokens, context_window "
                 "FROM sessions WHERE id = ?",
                 (exec_id,),
             )[0]
-            assert s_after["close_requested_at"] is not None
+            assert (s_after["live_state"], s_after["stop_act_generation"]) == ("stopped", 1)
             assert s_after["drained_generation"] == 1
             assert s_after["read_offset"] > offset_before
             assert s_after["context_tokens"] == 3210

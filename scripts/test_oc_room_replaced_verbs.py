@@ -388,7 +388,9 @@ def test_session_json_for_the_context_plugin(tmp_path: Path, capsys):
     for key in (
         "id", "engine", "role", "row", "program", "socket", "parent", "model",
         "generation", "login", "login_dir", "process", "turn", "context_tokens",
-        "context_window", "context_at", "shows", "close_requested_at", "stop_kind",
+        # Lifecycle §2.2: the projection replaces the retired close flag.
+        "context_window", "context_at", "shows", "live_state", "last_activity_at",
+        "stop_act_generation", "ended_by_act", "purge_state", "stop_kind",
         "stopped_at", "covered_seq",
     ):
         assert key in data, f"missing key {key!r}"

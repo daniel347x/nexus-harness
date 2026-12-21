@@ -24,6 +24,7 @@ import claude_manager_headless
 import oc_backend
 from claude_headless import accounts, antigravity, channels, host as host_mod
 from engine import identity
+from engine.purge import schema as purge_schema
 from engine.state import StateRefused, messages, process as proc_mod, schema as state_schema, sessions as session_writers
 from engine.store import Store as EngineStore
 
@@ -54,6 +55,7 @@ def _offline_claude_preflight(monkeypatch):
 def _open_engine(tmp_path: Path) -> EngineStore:
     store = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    purge_schema.ensure(store)  # Lifecycle §2.2: Room reads the real purge fact.
     from engine.login import schema as login_schema
     login_schema.ensure(store)
     with store.write("login") as tx:
@@ -517,7 +519,7 @@ def test_narrow_d3_resume_refuses_caller_cwd_system_prompt_and_missing_snapshot_
             assert resume_seen[-1]["model"] == "claude-opus-4-6"
             assert eng.read("SELECT effort, cwd FROM sessions WHERE id = ?", (c_exec,))[0]["effort"] == "low"
 
-            # Launch Neon g=1, stop & drain, clear close_requested_at so resume tests snapshot_missing.
+            # Lifecycle §4.3: stop and drain the generation; resume needs no retired flag clear.
             n_res = await h.antigravity.launch(
                 cwd=str(tmp_path),
                 model="antigravity/gemini-4-neon",
@@ -530,9 +532,6 @@ def test_narrow_d3_resume_refuses_caller_cwd_system_prompt_and_missing_snapshot_
             with eng.write("state") as tx:
                 session_writers.confirm_model(tx, session=n_exec, generation=1, model="antigravity/gemini-4-neon")
             await _close_neon_and_drain(h, n_exec, n_sid, 1)
-            with eng.write("state") as tx:
-                tx.execute("UPDATE sessions SET close_requested_at = NULL, close_requested_by = NULL WHERE id = ?", (n_exec,))
-
             sp_txt = Path(n_res["run_dir"]) / "system-prompt.txt"
             sp_txt.unlink()
             with pytest.raises(host_mod.SendBusy) as n_sm:
@@ -743,9 +742,9 @@ def test_b2b_claude_await_confirmation_x4_and_neon_sync_setup_acp_cleanup(
                 )
             assert x4_exc.value.code == "login_account_mismatch"
             assert any(c["phase"] == "initialize" and c["session"] == exec_fail for c in x4_calls)
-            fail_row = eng.read("SELECT model, pid, pid_start, boot_id, close_requested_at FROM sessions WHERE id = ?", (exec_fail,))[0]
+            fail_row = eng.read("SELECT model, pid, pid_start, boot_id, live_state, stop_act_generation FROM sessions WHERE id = ?", (exec_fail,))[0]
             assert fail_row["model"] is None
-            assert fail_row["close_requested_at"] is not None
+            assert (fail_row["live_state"], fail_row["stop_act_generation"]) == ("stopped", 1)  # Lifecycle §4.1.
             assert proc_mod.read_process(fail_row["pid"], fail_row["pid_start"], fail_row["boot_id"]) == "gone"
             assert not any(c.get("outcome") == "failed_start" for c in x12_calls)
             if uid_fail in h.sessions:
@@ -825,9 +824,9 @@ def test_b2b_claude_await_confirmation_x4_and_neon_sync_setup_acp_cleanup(
                     effort="xhigh",
                     system_prompt="neon fail",
                 )
-            n_row = eng.read("SELECT model, pid, pid_start, boot_id, close_requested_at FROM sessions WHERE id = ?", (n_exec,))[0]
+            n_row = eng.read("SELECT model, pid, pid_start, boot_id, live_state, stop_act_generation FROM sessions WHERE id = ?", (n_exec,))[0]
             assert n_row["model"] is None
-            assert n_row["close_requested_at"] is not None
+            assert (n_row["live_state"], n_row["stop_act_generation"]) == ("stopped", 1)  # Lifecycle §4.1.
             assert proc_mod.read_process(n_row["pid"], n_row["pid_start"], n_row["boot_id"]) == "gone"
             assert not any(c.get("outcome") == "failed_start" for c in x12_calls)
             if n_uid in h.antigravity.sessions:
@@ -884,8 +883,8 @@ def test_u1_pre_exec_vs_post_spawn_close_failed_start_and_drain_x12(
                     system_prompt="",
                     auto_initialize=False,
                 )
-            row1 = eng.read("SELECT close_requested_at, drained_generation FROM sessions WHERE id = ?", (f"cc-{uid1}",))[0]
-            assert row1["close_requested_at"] is not None
+            row1 = eng.read("SELECT live_state, stop_act_generation, drained_generation FROM sessions WHERE id = ?", (f"cc-{uid1}",))[0]
+            assert (row1["live_state"], row1["stop_act_generation"]) == ("stopped", 1)  # Lifecycle §4.1.
             assert any(
                 e["phase"] == "outcome" and e["outcome"] == "failed_start" and e["session"] == f"cc-{uid1}"
                 for e in x12_events
@@ -912,8 +911,8 @@ def test_u1_pre_exec_vs_post_spawn_close_failed_start_and_drain_x12(
                     system_prompt="",
                     auto_initialize=False,
                 )
-            row2 = eng.read("SELECT close_requested_at, drained_generation FROM sessions WHERE id = ?", (f"cc-{uid2}",))[0]
-            assert row2["close_requested_at"] is not None
+            row2 = eng.read("SELECT live_state, stop_act_generation, drained_generation FROM sessions WHERE id = ?", (f"cc-{uid2}",))[0]
+            assert (row2["live_state"], row2["stop_act_generation"]) == ("stopped", 1)  # Lifecycle §4.1.
             assert any(
                 e["phase"] == "outcome" and e["outcome"] == "failed_start" and e["session"] == f"cc-{uid2}"
                 for e in x12_events
@@ -948,8 +947,8 @@ def test_u1_pre_exec_vs_post_spawn_close_failed_start_and_drain_x12(
                     system_prompt="",
                     auto_initialize=False,
                 )
-            row3 = eng.read("SELECT close_requested_at, drained_generation FROM sessions WHERE id = ?", (f"cc-{uid3}",))[0]
-            assert row3["close_requested_at"] is not None
+            row3 = eng.read("SELECT live_state, stop_act_generation, drained_generation FROM sessions WHERE id = ?", (f"cc-{uid3}",))[0]
+            assert (row3["live_state"], row3["stop_act_generation"]) == ("stopped", 1)  # Lifecycle §4.1.
             assert row3["drained_generation"] is None
             assert not any(e["outcome"] == "failed_start" and e["session"] == f"cc-{uid3}" for e in x12_events)
         finally:
@@ -1005,8 +1004,8 @@ def test_u1_pre_exec_vs_post_spawn_close_failed_start_and_drain_x12(
                         effort="xhigh",
                         auto_setup=False,
                     )
-                nrow = eng.read("SELECT close_requested_at, drained_generation FROM sessions WHERE id = ?", (f"agy-{nuid}",))[0]
-                assert nrow["close_requested_at"] is not None
+                nrow = eng.read("SELECT live_state, stop_act_generation, drained_generation FROM sessions WHERE id = ?", (f"agy-{nuid}",))[0]
+                assert (nrow["live_state"], nrow["stop_act_generation"]) == ("stopped", 1)  # Lifecycle §4.1.
                 if use_gate:
                     assert any(
                         e["phase"] == "outcome" and e["outcome"] == "failed_start" and e["session"] == f"agy-{nuid}"

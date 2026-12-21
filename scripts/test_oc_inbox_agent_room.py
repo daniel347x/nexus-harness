@@ -52,7 +52,7 @@ def _seed_session(
     pid: int | None = None,
     pid_start: int | None = None,
     boot_id: str | None = None,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
 ) -> None:
     generation = None if engine == "opencode" else 1
     model = None if engine == "opencode" else (
@@ -67,7 +67,7 @@ def _seed_session(
                 seat, seat_number, holds_seat, seat_input,
                 covered_seq, stop_kind, stopped_at,
                 context_tokens, context_window, context_at,
-                started_at, started_by_job, close_requested_at, close_requested_by,
+                started_at, started_by_job, live_state, stop_act_generation,
                 engine_session_id, program_kind, transcript_path, run_dir, run_scope,
                 drained_generation, close_on_done, label, excluded_families, prompt_source
             ) VALUES (
@@ -94,7 +94,7 @@ def _seed_session(
                 seat,
                 seat_number,
                 holds_seat,
-                close_requested_at,
+                live_state,  # Lifecycle §2.2: seed the real lifecycle fact.
             ),
         )
 
@@ -230,18 +230,31 @@ def test_status_from_seat_holder_process(
         assert d_alive["process"] == "alive"
         assert d_alive["deadline"] == "not recorded"
 
-        # 3. Same live witness but close_requested_at set -> exit 4
+        # Lifecycle §5.4: an act-stopped holder remains resumable, not crashed.
         with store.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = 2000.0 WHERE id = 'cc_alive'")
+            tx.execute("UPDATE sessions SET live_state = 'stopped', stop_act_generation = 1 WHERE id = 'cc_alive'")
         rc_closing = oc_inbox_agent.main(["status"], store=store, live=False)
-        assert rc_closing == 4
+        assert rc_closing == 0
         text_closing = capsys.readouterr().out
-        assert "close_requested_at" in text_closing
+        assert "live_state stopped" in text_closing
+
+        # Lifecycle §5.4: purge still requires attention, even on that same witness.
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges(target, engine, state, members_json) "
+                "VALUES ('cc_alive', 'claude', 'purged', '[]')"
+            )
+        assert oc_inbox_agent.main(["status", "--json"], store=store, live=False) == oc_inbox_agent.EXIT_ATTENTION
+        capsys.readouterr()
+        assert Room.over(store).purge("cc_alive")["data"]["state"] == "purged"
 
         # 4. Dead witness (different boot_id -> I-9 reads 'gone') -> exit 4
+        with store.write("purge") as tx:
+            tx.execute("DELETE FROM purges WHERE target = 'cc_alive'")
         with store.write("state") as tx:
             tx.execute(
-                "UPDATE sessions SET close_requested_at = NULL, boot_id = 'dead-boot-id' WHERE id = 'cc_alive'"
+                "UPDATE sessions SET live_state = 'running', stop_act_generation = NULL, "
+                "boot_id = 'dead-boot-id' WHERE id = 'cc_alive'"
             )
         rc_gone = oc_inbox_agent.main(["status", "--json"], store=store, live=False)
         assert rc_gone == 4

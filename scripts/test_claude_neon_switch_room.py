@@ -16,6 +16,7 @@ if _SCRIPTS not in sys.path:
 
 from claude_headless import antigravity, census, client as host_client, host as host_mod  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
+from engine.purge.schema import ensure as ensure_purge  # noqa: E402
 from engine.state.schema import ensure as ensure_state  # noqa: E402
 from engine.store import Store  # noqa: E402
 import oc_neon_switch  # noqa: E402
@@ -30,6 +31,7 @@ def _insert_session(store: Store, sid: str, **cols: Any) -> None:
         "holds_seat": 0,
         "covered_seq": 0,
         "close_on_done": 0,
+        "live_state": "running",  # Lifecycle §2.2: the fixture records its running state.
         **cols,
     }
     names = list(row.keys())
@@ -345,6 +347,7 @@ def test_quiet_check_named_or_program_seats_only(
     store = Store.memory()
     try:
         ensure_state(store)
+        ensure_purge(store)  # Lifecycle §2.2: Room.session owns the purge projection.
         _insert_session(
             store,
             "agy-lead",

@@ -1402,8 +1402,8 @@ def test_handover_keeps_report_with_current_holder(tmp_path: Path) -> None:
         _deliver_oc(store, c4_boot, now=6011.0)
         _deliver_oc(store, c_mid_id, now=6012.0)
 
-        # 4) Handover WITH handoff_close_outgoing=True: tolerated X6 replacement preserves one current
-        # obligation at the ORIGINAL due time on program:[ap:A10PRG] for c5!
+        # Lifecycle §5.5: an outgoing act stop does not reissue the report.
+        # The existing carry preserves its original due time for the next holder.
         orig_wake = Room(store).message(r2)["data"]["wake"]
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
@@ -1417,14 +1417,23 @@ def test_handover_keeps_report_with_current_holder(tmp_path: Path) -> None:
                 caller="ses-primary", env=_env_oc("ses-primary"), handoff_close_outgoing=True, now=6025.0,
             )
         dl3 = Room(store).deadline("ses-w1")["data"]
-        assert dl3["deadline_n"] == 3
-        assert dl3["message"]["state"] == "waiting"
+        assert dl3["deadline_n"] == 2
+        assert dl3["deadline_id"] == r2
+        assert dl3["message"]["state"] == "passed"
         assert dl3["message"]["to"] == "program:[ap:A10PRG]"
         assert dl3["message"]["wake"] == orig_wake
-        assert dl3["message"]["supersedes"] == r2
+        assert dl3["message"]["supersedes"] == r1
+        assert len(rc5["carries"]) == 1
+        c_for_c5 = int(rc5["carries"][0]["id"])
+        assert rc5["carries"][0]["carry_of"] == c_mid_id
         _deliver_oc(store, rc5["seat_input"], now=6026.0)
-        _deliver_oc(store, dl3["deadline_id"], now=6027.0)
-        assert Room(store).message(dl3["deadline_id"])["data"]["passed_to"] == "ses-c5"
+        _deliver_oc(store, c_for_c5, now=6027.0)
+        assert Room(store).message(c_for_c5)["data"]["passed_to"] == "ses-c5"
+        # Real coverage still issues the next deadline; the stop alone never does.
+        state_sessions.stop(store, caller="ses-c5", covers=c_for_c5, kind="waiting",
+                            env=_env_oc("ses-c5"), now=6030.0)
+        dl4 = Room(store).deadline("ses-w1")["data"]
+        assert dl4["deadline_n"] == 3 and dl4["message"]["supersedes"] == r2
     finally:
         store.close()
 

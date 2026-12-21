@@ -24,7 +24,7 @@ from engine.msg.worker import pass_one
 from engine.operations import schema as operations_schema
 from engine.purge import schema as purge_schema
 from engine.room import Room
-from engine.state import StateRefused
+from engine.state import StateRefused, park_write_modules
 from engine.state import messages as state_messages
 from engine.state import programs as state_programs
 from engine.state import schema as state_schema
@@ -87,7 +87,8 @@ def _seed_session(
     pid_start: int | None = 7001,
     boot_id: str | None = "boot-ring-test-1",
     binding: str | None = "bind-secret",
-    close_requested_at: float | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
     started_at: float = 1000.0,
 ) -> None:
     if engine == "opencode":
@@ -111,7 +112,7 @@ def _seed_session(
                 seat, seat_number, holds_seat, seat_input,
                 covered_seq, stop_kind, stopped_at,
                 context_tokens, context_window, context_at,
-                started_at, started_by_job, close_requested_at, close_requested_by,
+                started_at, started_by_job, live_state, stop_act_generation,
                 engine_session_id, program_kind, transcript_path, run_dir, run_scope,
                 drained_generation, close_on_done, label, excluded_families, prompt_source
             ) VALUES (
@@ -121,7 +122,7 @@ def _seed_session(
                 ?, ?, ?, ?,
                 0, NULL, NULL,
                 NULL, NULL, NULL,
-                ?, NULL, ?, NULL,
+                ?, NULL, ?, ?,
                 NULL, ?, NULL, NULL, NULL,
                 NULL, 0, NULL, '[]', NULL
             )""",
@@ -142,7 +143,8 @@ def _seed_session(
                 holds_seat,
                 seat_input,
                 started_at,
-                close_requested_at,
+                live_state,  # Lifecycle §2.2: no retired close field in the fixture.
+                stop_act_generation,
                 "program" if program is not None else "freestanding",
             ),
         )
@@ -424,11 +426,23 @@ def test_ring_passes_on_cover_gone_close_returned(tmp_path: Path) -> None:
             env=_env_oc("ses_cov"),
             now=1510.0,
         )
-        # Trigger condition 3: target session has close_requested_at set.
-        with store.write("state") as tx:
+        # Lifecycle §5.3: our act stops a resumable target without satisfying its ring.
+        with store.write(park_write_modules()) as tx:
+            state_sessions.mark_stopped(
+                tx, session="ses_cls", cause="act", by="ses_waiter",
+                env=_env_oc("ses_waiter"), now=1511.0,
+            )
+        held = pass_one(
+            store, r_cls["id"], halt_lock_path=tmp_path / "no-halt.lock",
+            clock=lambda: 1512.0,
+        )
+        assert held["claimed"] is False and held["reason"] == "wake_not_due"
+        assert Room.over(store).message(r_cls["id"])["data"]["state"] == "waiting"
+        # Lifecycle §5.3: the stored purge fact, not a stop, makes the ring due.
+        with store.write("purge") as tx:
             tx.execute(
-                "UPDATE sessions SET close_requested_at = ?, close_requested_by = 'ses_waiter' WHERE id = 'ses_cls'",
-                (1511.0,),
+                "INSERT INTO purges(target, engine, state, members_json) "
+                "VALUES ('ses_cls', 'opencode', 'purged', '[]')"
             )
 
         delivered: list[tuple[str, str]] = []
@@ -447,7 +461,7 @@ def test_ring_passes_on_cover_gone_close_returned(tmp_path: Path) -> None:
         expected = (
             (r_cov["id"], "covered:done"),
             (r_gone["id"], "gone"),
-            (r_cls["id"], "closed"),
+            (r_cls["id"], "deleted"),
             (r_ret["id"], "returned"),
         )
         for ring_mid, want_rang_on in expected:
@@ -471,7 +485,7 @@ def test_ring_passes_on_cover_gone_close_returned(tmp_path: Path) -> None:
         assert "(rang_on: covered:done)" in delivered[0][1]
         assert "(rang_on: gone)" in delivered[1][1]
         assert "(process gone)" in delivered[1][1]
-        assert "(rang_on: closed)" in delivered[2][1]
+        assert "(rang_on: deleted)" in delivered[2][1]
         assert "(rang_on: returned)" in delivered[3][1]
     finally:
         store.close()

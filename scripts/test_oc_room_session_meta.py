@@ -58,7 +58,7 @@ def _seed_session(tx: Any, sid: str, **cols: Any) -> None:
         "program_kind": "freestanding",
         "close_on_done": 0,
         "socket": None,
-        "close_requested_at": None,
+        "live_state": "running",  # Lifecycle §2.2: seed the recorded running fact.
         "started_at": NOW - 600.0,
         **cols,
     }
@@ -131,7 +131,7 @@ def _make_store(tmp_path: Path, name: str = "session-meta.sqlite3") -> Path:
                 role="worker",
                 program="[ap:PRG001]",
                 program_kind="program",
-                close_requested_at=NOW - 10.0,
+                live_state="stopped",
                 socket=None,
             )
     return db_path
@@ -349,12 +349,14 @@ def test_session_meta_set_authority_and_attestation_matrix(
     )
     assert rc_agy_ok == 0 and json.loads(capsys.readouterr().out)["data"]["socket"] == "[ap:AGY001]"
 
-    # Closed caller -> exit 1, close_requested.
+    # Lifecycle §4.3 / §8.1: a stopped caller keeps its I-3 authority.
     rc_closed = oc_room.main(
         ["session-meta", "set", "ses_closed", "--socket", "[ap:CLS001]", "--db", str(db_path), "--json"],
         env={"OPENCODE_SESSION_ID": "ses_closed"},
     )
-    assert rc_closed == 1 and json.loads(capsys.readouterr().out)["error"]["code"] == "close_requested"
+    stopped_reply = json.loads(capsys.readouterr().out)
+    assert rc_closed == 0
+    assert stopped_reply["data"] == {"id": "ses_closed", "socket": "[ap:CLS001]", "declared": True}
 
     # Non-existent target -> exit 1, no_session_row.
     rc_missing = oc_room.main(

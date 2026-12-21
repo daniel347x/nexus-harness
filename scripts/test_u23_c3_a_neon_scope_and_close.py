@@ -19,7 +19,7 @@ from claude_headless import antigravity
 from engine import identity
 from engine.msg.store import Mail
 from engine.room import Room
-from engine.state import close_write_modules
+from engine.state import park_write_modules
 from engine.store import Store as EngineStore
 import oc_agy
 
@@ -629,6 +629,7 @@ def _seed_session(store: EngineStore, sid: str, **extra: Any) -> None:
         "holds_seat": 0,
         "covered_seq": 0,
         "close_on_done": 0,
+        "live_state": "running",  # Lifecycle §2.2: seed the recorded state.
         "program_kind": "freestanding",
         **extra,
     }
@@ -691,7 +692,7 @@ def real_union_world(tmp_path):
         store.close()
 
 
-def test_wo3_oc_agy_close_composes_x6_waits_for_passing_and_passes_integer_generation(
+def test_wo3_oc_agy_close_composes_x22_waits_for_passing_and_passes_integer_generation(
     real_union_world,
     monkeypatch,
 ):
@@ -699,12 +700,13 @@ def test_wo3_oc_agy_close_composes_x6_waits_for_passing_and_passes_integer_gener
     sid = oc_agy.new_execution_id()
     _seed_session(store, sid, generation=4, engine_session_id="native-conv-4")
 
-    # Verify repo config/field_ownership.toml X6 fillers are genuinely loaded.
+    # Lifecycle §5.5: the real act-stop selector binds F5 X22, with no X6 or purge write.
     exts = identity.load_extension_fillers()
-    assert exts.hooks_for("X6")
-    mods = close_write_modules()
+    assert not exts.hooks_for("X6")
+    assert [piece for piece, _hook in exts.hooks_for("X22")] == ["F5"]
+    mods = park_write_modules()
     assert set(mods) != {"state"}
-    assert "purge" in mods
+    assert "supervision" in mods and "purge" not in mods
 
     mail = Mail(store)
     msg, _ = mail.send(
@@ -750,10 +752,9 @@ def test_wo3_oc_agy_close_composes_x6_waits_for_passing_and_passes_integer_gener
     try:
         assert waiting.wait(timeout=5)
         assert not failures
-        # The everyday park MUST already be committed while wait_for_no_passing blocks; X22 retires routing and,
-        # unlike the terminal close's X6, writes no History purge-pending row (spec [ap:8A9S5O] rev 14).
+        # Lifecycle §§4.1 and 5.5: the act stop commits before waiting and writes no purge row.
         data = room.session(sid, live=False)["data"]
-        assert (data["parked_reason"], data["close_requested_at"]) == ("everyday", None)
+        assert data["live_state"] == "stopped" and data["ended_by_act"] is True
         assert store.read("SELECT target FROM purges WHERE target = ?", (sid,)) == []
         # Host stop MUST NOT have been called while the message is still 'passing'.
         assert host.calls == []
@@ -768,7 +769,8 @@ def test_wo3_oc_agy_close_composes_x6_waits_for_passing_and_passes_integer_gener
     assert not failures
     assert len(results) == 1
     assert results[0]["execution_id"] == sid
-    assert (results[0]["route"], results[0]["changed"], results[0]["stopped"]) == ("park", True, True)
+    assert results[0]["status"] == "stopped" and results[0]["changed"] is True  # Lifecycle §4.1.
+    assert results[0]["stop_result"] == host.reply
     assert host.calls == [("antigravity", {"operation": "close", "session_id": sid, "generation": 4})]
     assert type(host.calls[0][1]["generation"]) is int
 
@@ -788,10 +790,12 @@ def test_wo3_oc_agy_close_accepts_already_absent_and_orphans_ended(real_union_wo
 
     res = oc_agy.close(sid, store=store, host=host, env=ENV)
     assert res["execution_id"] == sid
-    assert (res["route"], res["changed"], res["parked_reason"]) == ("park", True, "everyday")
+    assert res["status"] == "stopped" and res["changed"] is True  # Lifecycle §4.1.
+    assert res["stop_result"] == reply
     assert host.calls == [("antigravity", {"operation": "close", "session_id": sid, "generation": 2})]
-    assert room.session(sid, live=False)["data"]["parked_reason"] == "everyday"
-    assert store.read("SELECT state FROM purges WHERE target = ?", (sid,)) == []  # X22, not X6: no purge-pending
+    row = room.session(sid, live=False)["data"]
+    assert row["live_state"] == "stopped" and row["ended_by_act"] is True
+    assert store.read("SELECT state FROM purges WHERE target = ?", (sid,)) == []  # Lifecycle §5.5.
 
 
 @pytest.mark.parametrize(
@@ -856,7 +860,7 @@ def test_wo3_oc_agy_close_accepts_already_absent_and_orphans_ended(real_union_wo
         ),
     ],
 )
-def test_wo3_oc_agy_close_refuses_not_known_close_stuck_and_malformed_replies(
+def test_wo3_oc_agy_close_preserves_unsettled_and_refuses_malformed_replies(
     real_union_world,
     reply,
     expected_code,
@@ -868,17 +872,26 @@ def test_wo3_oc_agy_close_refuses_not_known_close_stuck_and_malformed_replies(
     _seed_session(store, sid, generation=5)
     host = _FakeAgyHost(reply)
 
-    with pytest.raises(oc_agy.SeatError) as exc_info:
-        oc_agy.close(sid, store=store, host=host, env=ENV)
+    if isinstance(reply, dict) and reply.get("status") in {"not_known", "close_stuck", "scope_stop_failed"}:
+        # Lifecycle §4.1: an unsettled stop returns its unchanged receipt and one keyed Desk item.
+        res = oc_agy.close(sid, store=store, host=host, env=ENV)
+        assert res["status"] == "stopped" and res["stop_result"] == reply
+        key = f"lifecycle-unsettled:{sid}:5:stop_{reply['status']}"
+        assert res["desk_item"] == key
+        assert [row["to"] for row in store.read('SELECT "to" FROM messages WHERE key = ?', (key,))] == ["role:desk"]
+    else:
+        # Malformed engine replies retain their named failure and all original detail checks.
+        with pytest.raises(oc_agy.SeatError) as exc_info:
+            oc_agy.close(sid, store=store, host=host, env=ENV)
+        err = exc_info.value
+        assert err.exit_code == oc_agy.EXIT_ERROR
+        assert err.code == expected_code
+        assert err.pids == expected_pids
+        for token in expected_tokens:
+            assert token in str(err)
 
-    err = exc_info.value
-    assert err.exit_code == oc_agy.EXIT_ERROR
-    assert err.code == expected_code
-    assert err.pids == expected_pids
-    for token in expected_tokens:
-        assert token in str(err)
-
-    # The durable everyday park remains committed even when the engine stop fails; no purge-pending row (X22).
-    assert room.session(sid, live=False)["data"]["parked_reason"] == "everyday"
+    # Lifecycle §5.5: the durable act stop survives every receipt without scheduling purge.
+    row = room.session(sid, live=False)["data"]
+    assert row["live_state"] == "stopped" and row["ended_by_act"] is True
     assert store.read("SELECT state FROM purges WHERE target = ?", (sid,)) == []
     assert host.calls == [("antigravity", {"operation": "close", "session_id": sid, "generation": 5})]

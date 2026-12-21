@@ -61,22 +61,46 @@ def test_explicit_running_purge_uses_the_shared_stop_door(world, tmp_path, monke
 
 def test_claims_owner_cutoff_calls_stop_session_without_a_terminal_close_flag(monkeypatch):
     from memory import claims
+    from engine.msg.store import Mail
 
     calls = []
-    monkeypatch.setattr(
-        oc_seat, "stop_session",
-        lambda sid, **kw: calls.append((sid, kw))
-        or {"session": sid, "engine": "opencode", "generation": None,
-            "changed": True, "status": "stopped"},
-    )
-    result = claims._close_claims_session(
-        "ses_l3_claims", store_handle="private store", room="private room",
-        host="private host", env={"OPENCODE_SESSION_ID": PRIMARY},
-    )
-    assert result["ok"] is True
-    assert [sid for sid, _kwargs in calls] == ["ses_l3_claims"]
-    assert calls[0][1]["attested_actor"] is True
-    assert calls[0][1]["env"] == {"OPENCODE_SESSION_ID": PRIMARY}
+    desk_sends = []
+
+    def reject_second_send(*args, **kwargs):
+        desk_sends.append((args, kwargs))
+        raise AssertionError("The stop door, not claims, owns the Desk item.")
+
+    monkeypatch.setattr(Mail, "send", reject_second_send)
+    # Lifecycle §4.1, M-26411 and M-26805: forward the door's exact engine receipt.
+    for target, engine, generation, engine_result, desk_item in (
+        ("ses_l3_claims", "opencode", None, (200, {"interrupted": False}), None),
+        ("cc-l3-claims", "claude", 1,
+         {"status": "not_known", "code": "witness_unknown", "pids": [], "detail": "not known",
+          "unknown_proc_entries": [], "term_sent": [], "kill_sent": []},
+         "lifecycle-unsettled:cc-l3-claims:1:stop_not_known"),
+    ):
+        calls.clear()
+
+        def stop(sid, **kwargs):
+            calls.append((sid, kwargs))
+            receipt = {"session": sid, "engine": engine, "generation": generation,
+                       "changed": True, "status": "stopped", "stop_result": engine_result}
+            if desk_item is not None:
+                receipt["desk_item"] = desk_item
+            return receipt
+
+        monkeypatch.setattr(oc_seat, "stop_session", stop)
+        result = claims._close_claims_session(
+            target, store_handle="private store", room="private room",
+            host="private host", env={"OPENCODE_SESSION_ID": PRIMARY},
+        )
+        assert result["ok"] is True
+        assert result["stop_result"] is engine_result
+        assert result.get("desk_item") == desk_item
+        assert [sid for sid, _kwargs in calls] == [target]
+        assert calls[0][1]["attested_actor"] is True
+        assert calls[0][1]["env"] == {"OPENCODE_SESSION_ID": PRIMARY}
+        assert desk_sends == []
 
 
 class _PrivateWorkflowy:

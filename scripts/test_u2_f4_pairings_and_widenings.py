@@ -937,8 +937,7 @@ def test_memory_job_attestation_and_oc_seat_close_session_cmd_close(
         msg_app, _ = mail.send(kind="notice", body="app notice", key="prod-app-n1", to="role:primary", door="cloudflare_access:dan@example.com", act="mail", env={}, attested_actor=True)
         assert msg_app["sender"] == "app:oc-manager-app" and msg_app["author_kind"] == "app_notice" and msg_app["door"] == "cloudflare_access:dan@example.com"
 
-        # 2. [ap:8A9S5O] rev 14, "Claims and terminal cutoffs": the actual claims timeout calls
-        # close_session directly, never cmd_close (the everyday park door), and keeps its job authority.
+        # Lifecycle §§3.4 and 4.1: the real claims cutoff calls stop_session and keeps its job authority.
         _setup_cgroup(tmp_path, monkeypatch, "oc-mem-claims")
         _seed_session(store, "cc-claims-1", engine="claude", generation=2, started_by_job="job:oc-mem-claims")
         _seed_session(store, "agy-claims-1", engine="antigravity", generation=3, started_by_job="job:oc-mem-claims")
@@ -1294,8 +1293,8 @@ def test_oc_seat_launch_manager_session_all_three_engines_and_guards(
         m2 = room.message(r2["message_id"])["data"]
         assert m2["sender"] == "engine" and m2["author_kind"] == "job" and m2["door"] is None
 
-        # 3. Close Neon holder via close_session -> OpenCode replacement succeeds (seat_number=4).
-        oc_seat.close_session(r2["session"], store=store, room=room, host=host, env={}, attested_actor=True, door="paired:cred-1")
+        # Lifecycle §4.1: the shared stop door stops the Neon holder before explicit replacement.
+        oc_seat.stop_session(r2["session"], store=store, room=room, host=host, env={}, attested_actor=True, door="paired:cred-1")
         r3 = oc_seat.launch_manager_session(
             store=store, room=room, engine="opencode", body="manager 3 oc", m1_key="mgr-k3",
             requested_model="openai/gpt-5.4",

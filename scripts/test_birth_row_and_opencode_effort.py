@@ -928,7 +928,7 @@ def test_opencode_fork_variant_switch_failure_closes_interrupts_and_delivers_zer
         child = room.session("ses_child_swfail", live=False)["data"]
         assert child["requested_model"] is None
         assert child["effort"] is None
-        assert child["close_requested_at"] is not None
+        assert child["live_state"] == "stopped" and child["ended_by_act"] is True  # Lifecycle §4.1; M-26560.
         assert interrupted == ["ses_child_swfail"]
         # ZERO M1 message written for the failed child!
         m1_rows = store.read('SELECT * FROM messages WHERE "to" = ?', ("ses_child_swfail",))
