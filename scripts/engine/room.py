@@ -249,6 +249,15 @@ def _epoch_seconds(value: Any) -> float | None:
     return fval / 1000.0 if fval > 1e11 else fval
 
 
+def _format_neon_reply_error(reply_error: Any) -> dict[str, Any]:
+    return {
+        "type": "neon_reply_error",
+        "message": str(reply_error)[:500],
+        "status": None,
+        "retry_after_ms": None,
+    }
+
+
 def _format_opencode_error(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -1465,7 +1474,7 @@ class Room:
     #   id=engine-room@Room._neon_turn,
     #   slice_labels=opc-room-api,opc-neon-host,
     #   kind=ast,
-    #   comment=Derives Neon session turn (prompt open / no prompt open / not known) and neon_reply last_turn_outcome from current-generation messages.replied_at and reply_error written by sessions.record_output.,
+    #   comment=Derives Neon session-level turn (prompt open / no prompt open / not known) and neon_reply last_turn_outcome from current-generation messages.replied_at and reply_error written by sessions.record_output; per-input Neon turn reads live in Room.neon_input_turn.,
     # ]
     def _neon_turn(
         self,
@@ -1520,12 +1529,7 @@ class Room:
                 "outcome": "failed",
                 "id": mid,
                 "at": at,
-                "error": {
-                    "type": "neon_reply_error",
-                    "message": str(reply_error)[:500],
-                    "status": None,
-                    "retry_after_ms": None,
-                },
+                "error": _format_neon_reply_error(reply_error),
                 "reason": None,
             }
         else:
@@ -1908,10 +1912,108 @@ class Room:
         return self._answer(data=data)
 
     # @beacon[
+    #   id=engine-room@Room.neon_input_turn,
+    #   slice_labels=opc-room-api,opc-neon-host,opc-away,
+    #   kind=ast,
+    #   comment=Read-only single-input Neon turn state by message_id: reads messages/sessions PKs in one snapshot, refuses non-Neon engines, projects turn_ended from recorded replied_at/reply_error or monotonic drained_generation >= message.generation (including act-stopped mid-turn exits), else checks off-snapshot I-9 read_process for turn_open or fail-closed not_known.,
+    # ]
+    @_query
+    def neon_input_turn(self, message_id: int | str) -> dict[str, Any]:
+        """Read one Neon input's reply or drain fact, checking undrained liveness off-snapshot."""
+        mid = _parse_message_id(message_id)
+        sess_row = None
+        with self.store.read_snapshot() as snap:
+            rows = snap.read(
+                "SELECT id, state, passed_to, native_id, generation, replied_at, reply_error "
+                "FROM messages WHERE id = ?",
+                (mid,),
+            )
+            if not rows:
+                return self._answer(error=("not_found", f"message M-{mid} not found"))
+            row = rows[0]
+            if row["passed_to"]:
+                sess_rows = snap.read(
+                    "SELECT id, engine, generation, drained_generation, pid, pid_start, boot_id "
+                    "FROM sessions WHERE id = ?",
+                    (row["passed_to"],),
+                )
+                if sess_rows:
+                    sess_row = sess_rows[0]
+
+        if sess_row is not None and sess_row["engine"] != "antigravity":
+            return self._answer(error=(
+                "invalid_argument",
+                f"message M-{mid} targets engine {sess_row['engine']!r}, not 'antigravity'",
+            ))
+
+        data = {
+            "message_id": mid,
+            "session_id": row["passed_to"],
+            "native_id": row["native_id"],
+            "generation": row["generation"],
+            "message_state": row["state"],
+            "state": "not_known",
+            "source": "message_state",
+            "outcome": None,
+            "replied_at": None,
+            "error": None,
+            "reason": None,
+        }
+        if row["state"] != "passed":
+            data["reason"] = f"message state is {row['state']!r}, not 'passed'"
+        elif not row["passed_to"]:
+            data["reason"] = "message has no passed_to session"
+        elif sess_row is None:
+            data["reason"] = f"passed_to session {row['passed_to']!r} has no session row"
+        elif isinstance(row["generation"], bool) or not isinstance(row["generation"], int):
+            data["reason"] = "message has no generation"
+        elif not isinstance(row["native_id"], str) or not row["native_id"]:
+            data["reason"] = "message has no native_id"
+        if data["reason"] is not None:
+            return self._answer(data=data)
+
+        msg_gen = int(row["generation"])
+        raw_replied = row["replied_at"]
+        sess_gen = sess_row["generation"]
+        drained_gen = sess_row["drained_generation"]
+        if raw_replied is not None:
+            if (
+                isinstance(raw_replied, bool)
+                or not isinstance(raw_replied, (int, float))
+                or not math.isfinite(float(raw_replied))
+            ):
+                data["reason"] = f"message M-{mid} has malformed replied_at {raw_replied!r}"
+                return self._answer(data=data)
+            reply_error = row["reply_error"]
+            data.update(
+                state="turn_ended",
+                source="neon_reply",
+                outcome="failed" if reply_error is not None else "succeeded",
+                replied_at=float(raw_replied),
+                error=_format_neon_reply_error(reply_error) if reply_error is not None else None,
+            )
+        elif not isinstance(drained_gen, bool) and isinstance(drained_gen, int) and drained_gen >= msg_gen:
+            data.update(state="turn_ended", source="generation_drained", outcome="ended_without_reply")
+        else:
+            data["source"] = "neon_live"
+            if isinstance(sess_gen, bool) or not isinstance(sess_gen, int) or sess_gen != msg_gen:
+                data["reason"] = (
+                    f"generation {msg_gen} does not match current session generation "
+                    f"{sess_gen!r} without a recorded drain"
+                )
+            else:
+                proc_state = read_process(sess_row["pid"], sess_row["pid_start"], sess_row["boot_id"])
+                if proc_state == "alive":
+                    data["state"] = "turn_open"
+                else:
+                    data["reason"] = f"generation {msg_gen} process is {proc_state} without a recorded drain"
+        return self._answer(data=data)
+
+    # @beacon[
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,opc-opencode-sessions,
     #   kind=ast,
-    #   comment=Read one session by primary key with current non-secret lifecycle and birth facts, the cause helper and one purge-state primary-key read. Preserve three-value process, owed work, message overlays, session-wide OpenCode turn via _read_opencode_active (uncorrelated with messages.native_id), Neon turn via _neon_turn, and off-transaction OpenCode context without fabricated defaults or retired fields.,
+    #   comment=Read one session by primary key with current non-secret lifecycle and birth facts, the cause helper and one purge-state primary-key read. Preserve three-value process, owed work, message overlays, session-wide OpenCode turn via _read_opencode_active (uncorrelated with messages.native_id), Neon turn via _neon_turn, and off-transaction OpenCode context without fabricated defaults or retired fields; per-input Neon turn reads live in Room.neon_input_turn(message_id) while Room.session keeps session-level _neon_turn.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
@@ -3657,7 +3759,7 @@ class Room:
     #   id=engine-room@Room.message,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Read one message by PK messages(id) (accepting int or M-<n>), returning all 35 columns (31 core + 4 F4 door/provenance), or not_found when absent.,
+    #   comment=Read one message by PK messages(id) (accepting int or M-<n>), returning all 36 columns (31 core + 4 F4 door/provenance + 1 D4-12 ref), or not_found when absent.,
     # ]
     @_query
     def message(self, message_id: int | str, *, tx: Any = None) -> dict[str, Any]:

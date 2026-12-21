@@ -5,7 +5,7 @@
 **Status:** Replaced whole against `[ap:AOSNVP]` Item 1A + integrated Item 2 (`a60a642a0`) source (`scripts/engine/neon_gate/{schema,store}.py`, `scripts/oc_neon_switch.py`, `scripts/claude_headless/{antigravity,host,agy_hooks,agy_delivery,close_task}.py`, `config/native_surface.toml`, `scripts/engine/alloc/fillers.py` `X1`, `scripts/engine/state/sessions.py`, `scripts/agy_records.py`; `H2`, `H4 C2a/C2b`, `H7` delete-guard denial sender & `call_id`, Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, Cut 6 `[ap:CDRNX9]`, `[ap:AOSNVP]` Item 1A and Item 2 applied).
 **Lifecycle:** KCOMXG rev 5 replaces kill-file escalation with off-loop KillUnit and extends the sole population rule to ENODEV, on the accepted close baseline `01c60d583`. Context edges from `8dca464c6` are retained. This source diagram does not claim live activation.
 
-The current lifecycle contract is [ap:40QKKD] rev 3: state version 16, one
+The current lifecycle contract is [ap:40QKKD] rev 5: state version 16, one
 activity fact, one act-stop cause and resume on mail. Scope creation, stop
 actuation, successful reader EOF and drain ownership are unchanged.
 
@@ -55,14 +55,16 @@ thinking chunks, usage-only updates and replayed load frames are not activity.
 
 ```mermaid
 flowchart LR
-    LOOP["job:oc-lifecycle"] --> TURN["Room._neon_turn and stored last_activity_at"]
+    LOOP["job:oc-lifecycle"] --> TURN["Room._neon_turn (session-level) and stored last_activity_at"]
     TURN -->|"prompt open"| KEEP["keep running"]
     TURN -->|"unknown past role limit"| DESK["one keyed Desk ask"]
     TURN -->|"idle past role limit"| STOP["stop_session: act mark, then generation stop"]
-    STOP --> EXIT["Native.exited"] --> DRAIN["record_drained only after readers and scope proof"]
+    STOP --> EXIT["Native.exited"] --> DRAIN["sessions.record_drained: monotonic drained_generation after readers + pgrp + scope proof (wakes Room watch)"]
     RETRY["act-stopped undrained row observed alive"] --> RUN["reconcile running; preserve act cause"] --> LOOP
-    MAIL["due mail to stopped generation"] --> NEXT["next_generation: drain proof, X1 admission, running, clear cause"]
+    MAIL["due mail to stopped generation"] --> NEXT["next_generation: drain proof, X1 admission, running, clear cause (preserves drained_generation)"]
     PROCESS["record_process: spawn touches activity<br/>stop_requested = ended_by_act"] --> STOP
+    REP["sessions.record_output: messages.replied_at / reply_error<br/>(fences post-act-stop error frames on passed rows)"] --> INPUT["Room.neon_input_turn(message_id) (per-input, beside opencode_input_turn)<br/>1. replied_at -> turn_ended(succeeded|failed)<br/>2. drained_generation >= msg.generation -> turn_ended(ended_without_reply)<br/>3. undrained same gen -> off-snapshot read_process: turn_open | not_known"]
+    DRAIN --> INPUT
 ```
 
 
