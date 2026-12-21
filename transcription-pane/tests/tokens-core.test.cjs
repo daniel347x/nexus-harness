@@ -426,3 +426,69 @@ test('the line under a pill is the meter itself, now: what is used of its window
   assert.match(C.burnAbout(burn).join('\n'),/Under each pill: the meter itself, now\. .* It is the reading at the ledger’s edge, the same whatever window, stretch or bar is in view\. The pill’s → N% is where that window lands at a pace, and does change with them\./);
   const ix=C.burnIndex(burn);assert.match(C.pillTitle(ix,ix.pills[0],T0,B.day.window.to),/\nThe line under the pill is another thing: the meter itself, now\.$/);
 });
+
+test('C10 edge-only enrolled pills with empty in-span series format truthfully without crashing or borrowing pill.now; numeric zero stays a reading',()=>{
+  const asOf=T0+3*H,NOW=asOf+240,from=T0,to=asOf;
+  const edgeWindowPill={key:'neon:personal',family:'neon',account:'neon:personal',labels:['neon:personal','personal'],name:'Neon personal',model:null,plan:null,trips:0,unpriced:0,
+    windows:[
+      {id:'5h',label:'5h',seconds:18000,unit:'percent',limit:null,scope:null,model:null,estimated:false,
+        reading:{at:null,used:null,resetsAt:null,stale:true},step:null,rate:null,pending:null,periods:[]},
+      {id:'weekly',label:'weekly',seconds:WEEK,unit:'percent',limit:null,scope:null,model:null,estimated:false,
+        reading:{at:null,used:null,resetsAt:null,stale:true},step:null,rate:null,pending:null,periods:[]},
+    ],
+    now:{windows:[
+      {id:'5h',label:'5h',seconds:18000,unit:'percent',limit:null,model:null,estimated:false,used:16.4,resetsAt:NOW+3600,at:NOW-200,observedAt:null,lastSampledAt:NOW-200,saved:true,stale:true},
+      {id:'weekly',label:'weekly',seconds:WEEK,unit:'percent',limit:null,model:null,estimated:false,used:95.6,resetsAt:NOW+3*86400,at:NOW-200,observedAt:null,lastSampledAt:NOW-200,saved:true,stale:true},
+    ]}};
+  const edgeBalancePill={key:'openrouter:main',family:'openrouter',account:'openrouter:main',labels:['openrouter:main','main'],name:'OpenRouter',model:null,plan:null,trips:0,unpriced:0,
+    windows:[],
+    balance:{id:'credits',label:'prepaid credit',kind:'prepaid',unit:'usd',
+      reading:{at:null,remaining:null,stale:true},step:null,rate:null,pending:null,periods:[],topUps:[]},
+    now:{balance:{id:'credits',label:'prepaid credit',kind:'prepaid',remaining:238.66,at:NOW-200,observedAt:null,lastSampledAt:NOW-200,saved:true,stale:true}}};
+  const zeroWindowPill={key:'claude:zero',family:'claude',account:'claude:zero',labels:['zero'],name:'Claude zero',model:null,plan:null,trips:0,unpriced:0,
+    windows:[{id:'weekly',label:'weekly',seconds:WEEK,unit:'percent',limit:100,scope:null,model:null,estimated:false,
+      reading:{at:asOf,used:0,resetsAt:asOf+WEEK,stale:false},step:null,rate:null,pending:null,periods:[]}],
+    now:{windows:[{id:'weekly',label:'weekly',seconds:WEEK,unit:'percent',limit:100,model:null,estimated:false,used:0,resetsAt:asOf+WEEK,at:asOf,observedAt:asOf,lastSampledAt:asOf,saved:true,stale:false}]}};
+  const zeroBalancePill={key:'openrouter:zero',family:'openrouter',account:'openrouter:zero',labels:['zero'],name:'OpenRouter zero',model:null,plan:null,trips:0,unpriced:0,
+    windows:[],
+    balance:{id:'credits',label:'prepaid credit',kind:'prepaid',unit:'usd',
+      reading:{at:asOf,remaining:0,stale:false},step:null,rate:null,pending:null,periods:[],topUps:[]},
+    now:{balance:{id:'credits',label:'prepaid credit',kind:'prepaid',remaining:0,at:asOf,observedAt:asOf,lastSampledAt:asOf,saved:true,stale:false}}};
+  const burn={asOf,edge:asOf,cell:900,step:60,t0:T0-86400,count:108,lead:96,offset:-18000,over:100,cold:70,staleAfter:900,
+    pills:[edgeWindowPill,edgeBalancePill,zeroWindowPill,zeroBalancePill],unmatched:[],merged:[],skipped:[]};
+  const ix=C.burnIndex(burn),by=Object.fromEntries(ix.pills.map(e=>[e.pill.key,e]));
+
+  const winTitle=C.pillTitle(ix,by['neon:personal'],from,to);
+  assert.match(winTitle,/5h: no meter reading in this view/);
+  assert.match(winTitle,/weekly: no meter reading in this view/);
+  assert.doesNotMatch(winTitle,/—% used|before the view’s edge|no burn in this view|95\.6|16\.4/);
+  assert.match(winTitle,/\nThe line under the pill is another thing: the meter itself, now\.$/);
+
+  const balTitle=C.pillTitle(ix,by['openrouter:main'],from,to);
+  assert.match(balTitle,/prepaid credit: no meter reading in this view · no window, so no percent and no shade/);
+  assert.doesNotMatch(balTitle,/— left|before the view’s edge|238|239/);
+
+  const zeroWinTitle=C.pillTitle(ix,by['claude:zero'],from,to);
+  assert.match(zeroWinTitle,/weekly: 0\.00% used/);
+  assert.doesNotMatch(zeroWinTitle,/no meter reading in this view/);
+
+  const zeroBalTitle=C.pillTitle(ix,by['openrouter:zero'],from,to);
+  assert.match(zeroBalTitle,/prepaid credit: \$0\.0000 left/);
+  assert.doesNotMatch(zeroBalTitle,/no meter reading in this view/);
+
+  const winJudged=C.pillJudge(ix,by['neon:personal'],from,to);
+  assert.equal(winJudged.kind,'window');assert.equal(winJudged.none,true);assert.equal(winJudged.over,false);assert.equal(winJudged.cold,null);assert.equal(winJudged.stale,true);
+  assert.deepEqual(C.pillWords(winJudged),{text:'',mark:''});
+
+  const balJudged=C.pillJudge(ix,by['openrouter:main'],from,to);
+  assert.equal(balJudged.kind,'balance');assert.equal(balJudged.burning,false);assert.equal(balJudged.daysLeft,null);assert.equal(balJudged.stale,true);
+  assert.deepEqual(C.pillWords(balJudged),{text:'',mark:''});
+
+  const winMeter=C.meterWords(burn,edgeWindowPill,NOW,asOf);
+  assert.match(winMeter.text,/96% of the week.*saved/);assert.match(winMeter.title,/saved · sampled/);
+  assert.equal(edgeWindowPill.windows[1].reading.used,null);assert.deepEqual(edgeWindowPill.windows[1].periods,[]);
+
+  const balMeter=C.meterWords(burn,edgeBalancePill,NOW,asOf);
+  assert.match(balMeter.text,/\$239 left/);assert.match(balMeter.title,/saved · sampled/);
+  assert.equal(edgeBalancePill.balance.reading.remaining,null);assert.deepEqual(edgeBalancePill.balance.periods,[]);
+});

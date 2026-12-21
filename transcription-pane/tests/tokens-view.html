@@ -693,6 +693,44 @@
           fb.all('.tk-pill.tk-lit').length>=1);
         fc.dispatchEvent(new fw.PointerEvent('pointerleave',{pointerId:1}));}
       bandB.remove();
+      // ---- C10 edge-only enrolled pills (empty in-span periods, null reading, saved `now`): timeline & breakdown must still paint
+      {const edgeAnswer=JSON.parse(JSON.stringify(dayHydrated)),edgeAt=edgeAnswer.burn.asOf;
+        edgeAnswer.burn.pills.push(
+          {key:'neon:personal',family:'neon',account:'neon:personal',labels:['neon:personal','personal'],name:'Neon personal',model:null,plan:null,trips:0,unpriced:0,
+            windows:[
+              {id:'5h',label:'5h',seconds:18000,unit:'percent',limit:null,scope:null,model:null,estimated:false,
+                reading:{at:null,used:null,resetsAt:null,stale:true},step:null,rate:null,pending:null,periods:[]},
+              {id:'weekly',label:'weekly',seconds:604800,unit:'percent',limit:null,scope:null,model:null,estimated:false,
+                reading:{at:null,used:null,resetsAt:null,stale:true},step:null,rate:null,pending:null,periods:[]},
+            ],
+            now:{windows:[
+              {id:'5h',label:'5h',seconds:18000,unit:'percent',limit:null,model:null,estimated:false,used:16.4,resetsAt:NOW+3600,at:NOW-200,observedAt:null,lastSampledAt:NOW-200,saved:true,stale:true},
+              {id:'weekly',label:'weekly',seconds:604800,unit:'percent',limit:null,model:null,estimated:false,used:95.6,resetsAt:NOW+3*86400,at:NOW-200,observedAt:null,lastSampledAt:NOW-200,saved:true,stale:true},
+            ]}},
+          {key:'openrouter:edge',family:'openrouter',account:'openrouter:edge',labels:['openrouter:edge','edge'],name:'OpenRouter edge',model:null,plan:null,trips:0,unpriced:0,
+            windows:[],
+            balance:{id:'credits',label:'prepaid credit',kind:'prepaid',unit:'usd',
+              reading:{at:null,remaining:null,stale:true},step:null,rate:null,pending:null,periods:[],topUps:[]},
+            now:{balance:{id:'credits',label:'prepaid credit',kind:'prepaid',remaining:238.66,at:NOW-200,observedAt:null,lastSampledAt:NOW-200,saved:true,stale:true}}});
+        const edgeHost=document.createElement('div');edgeHost.style.width='1300px';document.body.append(edgeHost);
+        opcTokens.mount(edgeHost,{
+          transport:body=>Promise.resolve({status:200,data:{...(body.last===7776000?A.all:edgeAnswer),servedAt:NOW*1000,cacheHit:false,readSeconds:0.03}}),
+          clock:()=>NOW,storage:null});
+        await sleep(30);
+        const np=edgeHost.querySelector('.tk-pill[data-pill="neon:personal"]'),ns=edgeHost.querySelector('.tk-pstat[data-pill="neon:personal"]');
+        const op=edgeHost.querySelector('.tk-pill[data-pill="openrouter:edge"]'),os=edgeHost.querySelector('.tk-pstat[data-pill="openrouter:edge"]');
+        check('C10 edge-only pills with null in-span reading still paint the timeline bar chart, breakdown, and saved edge lines [ready='+edgeHost.dataset.ready+']',
+          edgeHost.dataset.ready==='true'&&painted(edgeHost.querySelector('canvas[data-chart="timeline-main"]'))&&
+          painted(edgeHost.querySelector('canvas[data-chart="bars"]'))&&edgeHost.querySelectorAll('.tk-table tr.tk-row').length===BU.day.rows.length&&
+          !!np&&np.classList.contains('tk-stale')&&np.classList.contains('tk-quiet')&&
+          /5h: no meter reading in this view/.test(np.title)&&/weekly: no meter reading in this view/.test(np.title)&&
+          !/—% used|before the view’s edge|95\.6|16\.4/.test(np.title)&&
+          !!ns&&/96% of the week.*saved/.test(ns.textContent)&&
+          !!op&&op.classList.contains('tk-stale')&&op.classList.contains('tk-quiet')&&
+          /prepaid credit: no meter reading in this view/.test(op.title)&&
+          !/— left|before the view’s edge|238|239/.test(op.title)&&
+          !!os&&/\$239 left/.test(os.textContent)&&edgeAt===BU.day.burn.asOf);
+        edgeHost.remove();}
       if(SHOT==='burn'){alone(deskB);return;}
       deskB.remove();}
   }catch(error){check('the fixture ran to its end ['+(error&&error.stack||error)+']',false);}
