@@ -1,15 +1,14 @@
-/* The order of Manager conversations wherever the pane lists them together: the desktop sidebar's Manager Sessions
-   (also the phone Programs pane, the same sessions.js) and the phone /m chip strip. Dan finds a Manager by its
+/* The display-name order used by the desktop sidebar's Manager Sessions and shared Programs view.
+   The phone /m chip strip instead preserves Room's selected population and returned order. Dan finds a Manager by its
    number, so the number orders the list, whatever the backend (Claude Code or OpenCode), model or liveness (the
    context gauge shows which are live; it never moves a row):
      1. by Manager-Session number, highest first;
-     2. a primary first, then its sub-sessions right after it, a first: 218, 218-a, 218-b, 218-c (on /m the newest
-        primary is always the leftmost chip, its sub-sessions to its right);
+     2. a primary first, then its sub-sessions right after it, a first: 218, 218-a, 218-b, 218-c;
      3. a name with no Manager-Session number at the bottom; ties (no number, or the same name on two backends)
         newest created first.
    The name only orders; it never makes a session a Manager (the pages decide membership by role).
    The same names also give ↳ New sub-session its next name (nextSub) and a launch's first message (opening), and
-   the /m strip its one-week cutoff (recent). */
+   a retained legacy recency utility (recent), which no longer selects the phone pills. */
 (() => {
   'use strict';
   // Real names: Manager-Session-218, Manager-Session-217-d, and the odd ones (xxx-Manager-Session-184,
@@ -30,7 +29,7 @@
   //   id=opc-pane@managerOrder,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one Manager-list comparator (desktop Manager Sessions, phone Programs, /m chips): Manager-Session number highest first, each primary before its sub-sessions (a first), unnumbered names last; ties newest created. Liveness (open/live gauge), backend and model never count, so the newest primary is always first.,
+  //   comment=Display-name comparator for Manager Sessions and shared Programs: number highest first, primary before its sub-sessions, unnumbered names last and creation-time ties. It does not select or reorder the phone pills; liveness, backend and model do not affect name order.,
   // ]
   function compare(a, b) {
     const x = parse(...(a.names || [])), y = parse(...(b.names || []));
@@ -50,7 +49,7 @@
   //   id=opc-pane@managerNextSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=↳ New sub-session's name: the newest primary is the highest Manager-Session number listed; its letter follows the highest letter that number already has (a when none; a skipped letter stays skipped). Null with no numbered Manager or after z (oc_session.py takes one letter).,
+  //   comment=Display-letter suggestion from supplied names, following the highest letter for the supplied primary number. Callers bind parent authority to Room's primary_seat_number and supply its explicit sibling labels; this helper owns naming only. Null with no numbered input or after z.,
   // ]
   function nextSub(rows) {
     const parsed = (rows || []).map(names => parse(...(Array.isArray(names) ? names : [names]))).filter(Boolean);
@@ -61,15 +60,15 @@
     const number = String(index).padStart(3, '0');  // oc_session.py's own NNN
     return {index, letter, id: number + '-' + letter, parent: 'Manager-Session-' + number, name: 'Manager-Session-' + number + '-' + letter};
   }
-  // The /m chip strip's cutoff, in days of last activity (Dan: "no more than a week in the past").
+  // Retained legacy cutoff, in days of last activity; no longer used for the /m pills.
   const STRIP_DAYS = 7;
   // rows: {names, lastActive (seconds; missing = unknown, never taken for old), open, keep}; returns the rows the
-  // strip shows, in their given order.
+  // legacy utility selects, in their given order.
   // @beacon[
   //   id=opc-pane@managerStripRecent,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The /m strip's one-week cutoff (STRIP_DAYS of last activity, not creation): an older Manager leaves the strip unless it is open, kept (the selected one), or carries the newest Manager-Session number (the newest primary and its sub-sessions). A closed recent one stays, so selecting it and pressing Send still reopens it. Order is untouched.,
+  //   comment=Retained legacy recency utility: selects recent, open, kept or highest-numbered rows without reordering. The current phone pills do not call it; their membership and order come from Room.manager_pills.,
   // ]
   function recent(rows, now = Date.now() / 1000, days = STRIP_DAYS) {
     const list = rows || [], parsed = list.map(row => parse(...(row.names || [])));
