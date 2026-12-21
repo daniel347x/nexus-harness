@@ -22,6 +22,7 @@ from engine.state import StateRefused, schema as state_schema
 from engine.store import Store
 import oc_archive_cut as C
 import oc_archive_daily as D
+import oc_census as census
 import oc_export
 import oc_freeze
 
@@ -141,6 +142,263 @@ class FakeMail:
         return {"id": len(self.sent), "key": kwargs["key"]}, True
 
 
+class ReceiptRoom:
+    """Isolated Room inputs for the real daily writer and census reader."""
+
+    def __init__(self, programs):
+        self.rows = programs
+        self.kept = set()
+
+    def programs(self, **kwargs):
+        return {"ok": True, "items": [dict(row) for row in self.rows],
+                "has_more": False, "next_cursor": None}
+
+    def marks(self, **kwargs):
+        return {"ok": True, "items": [{"subject": f"program:{p}"} for p in self.kept],
+                "has_more": False, "next_cursor": None}
+
+    def running_sessions(self, **kwargs):
+        return {"ok": True, "items": [], "has_more": False, "next_cursor": None}
+
+    def archive_target(self, program):
+        return {"ok": True, "data": {"dock": "u-archive"}}
+
+
+def _receipt_workflowy(program, state):
+    def freeze_status(params):
+        if state.get("failed"):
+            return {"success": False, "error": {"message": "Fixture register unavailable"}}
+        handle = params["handle"]
+        roots = state.get("roots", [])
+        return {
+            "success": True,
+            "register": {"readable": state.get("readable", True)},
+            "release": state.get("release"),
+            "enclosing_frozen_roots": [handle] if handle in {r["root"] for r in roots} else [],
+            "frozen_roots": [dict(r) for r in roots if handle in (program, r["root"])],
+            "registered_without_mark": ["u-anomaly"] if state.get("mismatch") else [],
+            "pins": [{"node": "u-pin"}] if state.get("pin") and handle != "u-free" else [],
+        }
+
+    def ancestors(params):
+        handle = params["node_handle"]
+        chain = ["u-root", "u-program"]
+        if handle == "u-pin":
+            chain.append("u-held")
+        return {"success": True, "rows": [{"id": uid} for uid in [*chain, handle]]}
+
+    return FakeWF({
+        ("system", "cache.refresh"): {"success": True, "deduplicated": False},
+        ("node", "freeze.status"): freeze_status,
+        ("node", "freeze.verify"): lambda p: {
+            "success": True,
+            "results": [{"root": rid, "answer": "equal"} for rid in p["handles"]],
+        },
+        ("node", "ancestors"): ancestors,
+        ("node", "scry"): {
+            "success": True,
+            "root": {"id": "u-archive", "name": "Earlier record", "note": "", "parent_id": "u-root"},
+        },
+    })
+
+
+def _run_receipt(tmp_path, room, wf, clock, *, apply=True, keep=30, cut_fn=None, sealed_fn=None):
+    async def no_live_cut(wf_, program, pages, **kwargs):
+        return {"dock": "u-archive", "moved": []}
+
+    async def no_live_export(wf_, dock, **kwargs):
+        return {"outcome": "archived", "dock": dock}
+
+    async def held_sealed(wf_, program, **kwargs):
+        raise D.sealed.SealedArchiveRefused(
+            "cache_refresh_deduplicated", "Fixture refresh was not confirmed",
+        )
+
+    return run(D.run_daily(
+        wf, apply=apply, room=room, mail=FakeMail(),
+        ledger=tmp_path / "cuts.jsonl", daily_dir=tmp_path / "daily",
+        keep_reports=keep, now_fn=lambda: clock[0],
+        cut_fn=cut_fn or no_live_cut, export_cut_fn=no_live_export,
+        export_sealed_fn=sealed_fn or held_sealed,
+        clean_dev_fn=lambda *args, **kwargs: {"ok": True},
+        attested_actor="job:oc-archive-daily" if apply else None,
+    ))
+
+
+def _receipt_census(tmp_path, room, now, *, previous=None):
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({
+        "programs": [{"handle": row["id"], "id": row["id"], "title": "Receipt fixture",
+                      "bytes": 4_000_001} for row in room.rows],
+        "manager_sessions": [],
+    }), encoding="utf-8")
+    status_path = tmp_path / "status.json"
+    status_path.write_text(json.dumps({"report": str(inventory)}), encoding="utf-8")
+    config = census.load_table()
+    lines = []
+    for original in config["lines"]:
+        if original["id"] in {"workflowy:finished", "workflowy:held"}:
+            line = {**original, "source": {**original["source"], "path": str(status_path),
+                                          "daily_path": str(tmp_path / "daily")}}
+            lines.append(line)
+    config = {**config, "roots": [], "lines": lines}
+    measured = census.measure(config, home=tmp_path, now=now, room=room)
+    assert measured["source_errors"] == {}
+    return census.judge(config, measured, now=now, previous=previous)
+
+
+def test_daily_receipt_roundtrip_release_partial_hold_preview_and_retention(tmp_path):
+    program = "[ap:RCPT01]"
+    room = ReceiptRoom([{"id": program, "kind": "full", "lifecycle": "open", "stance": "done"}])
+    state = {"roots": [], "release": None}
+    wf = _receipt_workflowy(program, state)
+    clock = [1_800_000_000.0]
+    initial = _run_receipt(tmp_path, room, wf, clock)
+    assert initial["cuts"][0]["register_readable"] is True
+    assert initial["cuts"][0]["release"] is None
+
+    async def partial_cut(wf_, prog, pages, **kwargs):
+        assert pages == ["u-free"]
+        clock[0] += 11  # Later work must not move the first holding act's timestamp.
+        return {"dock": "u-archive", "moved": list(pages)}
+
+    clock[0] += 60
+    first_start = clock[0]
+    state["roots"] = [{"root": "u-held", "contested": True}, {"root": "u-free"}]
+    first = _run_receipt(tmp_path, room, wf, clock, cut_fn=partial_cut)
+    cut = first["cuts"][0]
+    assert cut["outcome"] == "archived" and cut["moved_roots"] == ["u-free"]
+    assert cut["held_roots"][0]["reason"] == "contested_freeze"
+    assert census.epoch(cut["first_held"]) == first_start
+    first_path = Path(first["report_path"])
+
+    clock[0] = first_start + 100
+    state["roots"] = []
+    state["release"] = {"at": census.stamp(clock[0])}
+    preview = _run_receipt(tmp_path, room, wf, clock, apply=False)
+    assert preview["apply"] is False
+    selected = census._latest_archive_daily_receipt(tmp_path / "daily")
+    assert selected["started"] == first["started"], "A preview is not an applied predecessor"
+
+    clock[0] = first_start + 4 * 86400
+    state.update(roots=[{"root": "u-held"}, {"root": "u-free"}], pin=True, release=None)
+    continued = _run_receipt(tmp_path, room, wf, clock, keep=1, cut_fn=partial_cut)
+    assert continued["cuts"][0]["first_held"] == cut["first_held"]
+    assert continued["cuts"][0]["held_roots"][0]["reason"] == "pin"
+    assert not first_path.exists(), "Continuity must not depend on retaining the first report"
+    alarms = _receipt_census(tmp_path, room, clock[0])
+    assert {item["key"][0] for item in alarms["items"]} == {"workflowy:finished", "workflowy:held"}
+
+    clock[0] += 60
+    state.update(roots=[], pin=False, release={"at": census.stamp(clock[0])})
+    cleared = _run_receipt(tmp_path, room, wf, clock)
+    assert cleared["cuts"][0]["release"] == state["release"]
+    healthy = _receipt_census(tmp_path, room, clock[0], previous=alarms)
+    assert healthy["items"] == [] and len(healthy["cleared"]) == 2
+
+    clock[0] += 60
+    new_start = clock[0]
+    state.update(roots=[{"root": "u-held", "contested": True}], release=None)
+    restarted = _run_receipt(tmp_path, room, wf, clock)
+    assert census.epoch(restarted["cuts"][0]["first_held"]) == new_start
+
+
+def test_daily_receipt_sealed_keep_not_due_then_old_hold_raises_real_alarm(tmp_path):
+    program = "[ap:RCPT02]"
+    start = 1_800_000_000.0
+    room = ReceiptRoom([{"id": program, "kind": "full", "lifecycle": "sealed",
+                         "stance": "done", "sealed_at": start}])
+    room.kept.add(program)
+    clock = [start + 10]
+    kept = _run_receipt(tmp_path, room, FakeWF({}), clock)
+    assert kept["sealed"] == [{"program": program, "outcome": "skipped", "reason": "keep"}]
+    room.kept.clear()
+    clock[0] += 60
+    young = _run_receipt(tmp_path, room, FakeWF({}), clock)
+    assert young["sealed"] == [{"program": program, "outcome": "skipped", "reason": "not_due"}]
+
+    clock[0] = start + 86401
+    first_start = clock[0]
+    first = _run_receipt(tmp_path, room, FakeWF({}), clock)
+    held = first["sealed"][0]
+    assert held["outcome"] == "held" and held["reason"] == "cache_refresh_deduplicated"
+    assert census.epoch(held["first_held"]) == first_start
+    clock[0] = first_start + 3 * 86400 + 1
+    continued = _run_receipt(tmp_path, room, FakeWF({}), clock, keep=1)
+    assert continued["sealed"][0]["first_held"] == held["first_held"]
+    assert "hold_clock_initialized" not in continued
+    alarms = _receipt_census(tmp_path, room, clock[0])
+    assert {item["key"][0] for item in alarms["items"]} == {"workflowy:held"}
+
+
+def test_daily_receipt_read_failure_publishes_sticky_null_until_real_clear(tmp_path, monkeypatch):
+    program = "[ap:RCPT03]"
+    room = ReceiptRoom([{"id": program, "kind": "full", "lifecycle": "open", "stance": "done"}])
+    state = {"roots": [], "release": None}
+    wf = _receipt_workflowy(program, state)
+    clock = [1_800_000_000.0]
+    _run_receipt(tmp_path, room, wf, clock)
+    clock[0] += 60
+    state["roots"] = [{"root": "u-held", "contested": True}]
+    _run_receipt(tmp_path, room, wf, clock)
+    clock[0] += 4 * 86400
+    old = _run_receipt(tmp_path, room, wf, clock)
+    alarms = _receipt_census(tmp_path, room, clock[0])
+    old_path = Path(old["report_path"])
+    real_open = Path.open
+
+    def denied(path, *args, **kwargs):
+        if path == old_path:
+            raise PermissionError("Fixture applied receipt is unreadable")
+        return real_open(path, *args, **kwargs)
+
+    clock[0] += 60
+    with monkeypatch.context() as changes:
+        changes.setattr(Path, "open", denied)
+        with pytest.raises(census.SourceError, match="json_unreadable"):
+            census._latest_archive_daily_receipt(tmp_path / "daily")
+        failed = _run_receipt(tmp_path, room, wf, clock)
+    assert failed["continuity_error"]
+    assert failed["cuts"][0]["first_held"] is None
+    clock[0] += 60
+    next_day = _run_receipt(tmp_path, room, wf, clock)
+    assert "first_held" in next_day["cuts"][0]
+    assert next_day["cuts"][0]["first_held"] is None
+    unknown = _receipt_census(tmp_path, room, clock[0], previous=alarms)
+    assert next(line for line in unknown["lines"] if line["id"] == "workflowy:held")["judgment"] == "unknown"
+    assert ["workflowy:held", unknown["revision"], "over_line"] not in unknown["cleared"]
+    assert any(item["key"][0] == "workflowy:held" for item in unknown["items"])
+
+    clock[0] += 60
+    state["roots"] = []
+    _run_receipt(tmp_path, room, wf, clock)
+    healthy = _receipt_census(tmp_path, room, clock[0], previous=unknown)
+    assert not any(item["key"][0] == "workflowy:held" for item in healthy["items"])
+    clock[0] += 60
+    state["roots"] = [{"root": "u-held", "contested": True}]
+    fresh = _run_receipt(tmp_path, room, wf, clock)
+    assert census.epoch(fresh["cuts"][0]["first_held"]) == clock[0]
+
+
+@pytest.mark.parametrize("case", ["no_roots", "mismatch", "failed", "unreadable"])
+def test_daily_receipt_release_is_observed_before_early_returns(tmp_path, case):
+    program = "[ap:RCPT04]"
+    room = ReceiptRoom([{"id": program, "kind": "full", "lifecycle": "open", "stance": "done"}])
+    clock = [1_800_000_000.0]
+    state = {"roots": [], "release": None if case == "no_roots" else {"at": "2026-12-01T00:00:00Z"}}
+    state.update(mismatch=case == "mismatch", failed=case == "failed", readable=case != "unreadable")
+    report = _run_receipt(tmp_path, room, _receipt_workflowy(program, state), clock)
+    observed = case in {"no_roots", "mismatch"}
+    assert report["cuts"][0]["register_readable"] is observed
+    receipt = census._latest_archive_daily_receipt(tmp_path / "daily")
+    releases = census._receipt_releases(receipt)
+    if observed:
+        assert report["cuts"][0]["release"] == state["release"]
+        assert releases[program] is (case == "mismatch")
+    else:
+        assert program not in releases
+
+
 def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -225,7 +483,10 @@ def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(
         ))
         assert dry["apply"] is False
         assert dry["cuts"][0]["outcome"] == "would_cut"
-        assert [s["program"] for s in dry["sealed"]] == ["[ap:SEAL01]"]  # YONG01 not yet due
+        assert [s["program"] for s in dry["sealed"]] == ["[ap:SEAL01]", "[ap:YONG01]"]
+        assert dry["sealed"][1] == {
+            "program": "[ap:YONG01]", "outcome": "skipped", "reason": "not_due",
+        }
         assert dry["dev_clean"][0]["status"] == "would_clean"
         assert dry["dev_clean"][0]["result"]["would_remove"][0]["root_path"] == "/tmp/sc-1"
         assert mail.sent == []
@@ -782,7 +1043,9 @@ def test_sealed_retention_no_code_default_and_no_kind_coercion(tmp_path: Path) -
         ))
         assert archived_calls == []
         by_prog_1 = {row["program"]: row for row in res_not_due["sealed"]}
-        assert "[ap:FULL01]" not in by_prog_1
+        assert by_prog_1["[ap:FULL01]"] == {
+            "program": "[ap:FULL01]", "outcome": "skipped", "reason": "not_due",
+        }
         assert by_prog_1["[ap:NOKD01]"]["reason"] == "program_kind_not_recorded"
         assert by_prog_1["[ap:QCK001]"]["reason"] == "sealed_retention_not_recorded:quick"
 

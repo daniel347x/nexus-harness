@@ -130,16 +130,21 @@ def test_archive_daily_receipt_releases_holds_and_loud_errors(tmp_path):
     assert census._latest_archive_daily_receipt(tmp_path) is None
     path = tmp_path / "daily-20261211T190000Z.json"
     report = {
-        "schema": "archive-daily-receipt/1",
-        "programs": [
-            {"program": "[ap:W7C001]", "freeze_facts": {"release": {"at": 1000}}, "hold_records": []},
+        "schema": "archive-daily-receipt/2", "apply": True, "finished": census.stamp(NOW),
+        "cuts": [
+            {"program": "[ap:W7C001]", "register_readable": True, "release": {"at": 1000},
+             "outcome": "no_frozen_roots", "held_roots": []},
             {
                 "program": "[ap:W7C002]",
                 "outcome": "held",
                 "first_held": NOW - 4 * 86400,
-                "freeze_facts": {"release": None},
-                "hold_records": [{"kind": "freeze_facts_unread", "class": "error", "detail": "Unclear"}],
+                "register_readable": False, "release": None,
+                "held_roots": [{"root": "u-held", "reason": "freeze_status_failed", "detail": "Unclear"}],
             },
+        ],
+        "sealed": [
+            {"program": "[ap:W7C003]", "outcome": "skipped", "reason": "not_due"},
+            {"program": "[ap:W7C004]", "outcome": "held", "reason": "pin", "first_held": None},
         ],
     }
     path.write_text(json.dumps(report), encoding="utf-8")
@@ -149,6 +154,17 @@ def test_archive_daily_receipt_releases_holds_and_loud_errors(tmp_path):
     assert "[ap:W7C002]" not in releases
     holds = census._receipt_holds(receipt)
     assert "[ap:W7C002]" in holds and holds["[ap:W7C002]"]["why"] == "Unclear"
+    assert holds["[ap:W7C002]"]["first_held"] == NOW - 4 * 86400
+    assert "[ap:W7C003]" not in holds
+    assert holds["[ap:W7C004]"]["first_held"] is None
+    assert census._receipt_releases({"cuts": [{"program": "[ap:W7C001]", "release": None}]}) == {}
+
+    # Preview metadata is explicit; a corrupt possible applied receipt is never skipped.
+    (tmp_path / "daily-20261212T190000Z.json").write_text(
+        json.dumps({**report, "apply": False}), encoding="utf-8",
+    )
+    (tmp_path / "daily-20261210T190000Z.json").write_text(json.dumps(report), encoding="utf-8")
+    assert census._latest_archive_daily_receipt(tmp_path) == report
 
     # Wrong schema and malformed JSON fail loudly via SourceError (never returning None silently).
     path.write_text(json.dumps({**report, "schema": "archive-daily-receipt/99"}), encoding="utf-8")

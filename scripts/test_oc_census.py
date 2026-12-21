@@ -918,17 +918,19 @@ def test_workflowy_census_reads_the_existing_inventory_and_archive_files(census,
     daily = state / "archive/daily"
     daily.mkdir(parents=True)
     (daily / "daily-20261207T190000Z.json").write_text(json.dumps({
-        "schema": "archive-daily-receipt/1",
-        "programs": [
+        "schema": "archive-daily-receipt/2", "apply": True, "finished": census.stamp(NOW),
+        "cuts": [
             {
                 "program": "[ap:FULL01]",
                 "outcome": "held",
                 "first_held": NOW - (3 * DAY + 1),
-                "freeze_facts": {"release": None},
-                "hold_records": [{"kind": "contested", "detail": "A fixture archive hold"}],
+                "register_readable": True, "release": None,
+                "held_roots": [{"root": "u-held", "reason": "contested_freeze", "detail": "A fixture archive hold"}],
             },
-            {"program": "[ap:REL001]", "freeze_facts": {"release": {"at": census.stamp(NOW)}}, "hold_records": []},
+            {"program": "[ap:REL001]", "register_readable": True, "release": {"at": census.stamp(NOW)},
+             "outcome": "no_frozen_roots", "held_roots": []},
         ],
+        "sealed": [],
     }))
     sources = {key: value for key, value in workflowy_sources().items()
                if key in {"workflowy_statuses", "primary_manager"}}
@@ -1505,8 +1507,9 @@ def test_workflowy_finished_core_room_retains_open_alarm_when_program_state_unkn
         daily = state / "archive/daily"
         daily.mkdir(parents=True)
         (daily / "daily-20261211T190000Z.json").write_text(json.dumps({
-            "schema": "archive-daily-receipt/1",
-            "programs": [{"program": "[ap:W7UK01]", "freeze_facts": {"release": None}}]}), encoding="utf-8")
+            "schema": "archive-daily-receipt/2", "apply": True, "finished": census.stamp(NOW),
+            "cuts": [{"program": "[ap:W7UK01]", "register_readable": True, "release": None,
+                      "outcome": "no_frozen_roots", "held_roots": []}], "sealed": []}), encoding="utf-8")
         line["source"] = {**line["source"], "path": str(folder / "status.json"), "daily_path": str(daily)}
         finished_cfg = {**config, "roots": [], "lines": [line]}
         previous = census.judge(finished_cfg, {
