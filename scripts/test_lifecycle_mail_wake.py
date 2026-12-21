@@ -396,7 +396,7 @@ def test_p4a_act_stopped_owed_work_alone_does_not_wake(world):
     assert _row(world.store, "cc-owing")["generation"] == 1
 
 
-def test_p4b_crash_recovers_once_then_files_one_crash_loop_desk_ask(world):
+def test_p4b_crash_recovers_once_then_files_one_crash_loop_desk_notice(world):
     _seed(world.store, "cc-crash")
     with world.store.write("supervision") as tx:
         tx.execute(
@@ -421,7 +421,7 @@ def test_p4b_crash_recovers_once_then_files_one_crash_loop_desk_ask(world):
         ("lifecycle-unsettled:cc-crash:2:crash_loop",),
     )
     assert [tuple(row) for row in rows] == [
-        ("lifecycle-unsettled:cc-crash:2:crash_loop", "ask", "job:oc-session-recover", "role:desk"),
+        ("lifecycle-unsettled:cc-crash:2:crash_loop", "notice", "job:oc-session-recover", "role:desk"),
     ]
 
 
