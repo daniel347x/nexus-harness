@@ -658,6 +658,7 @@ def test_once_over_starts_in_process_via_attested_cmd_quick(
 
     # Exercise the real in-process oc_seat.cmd_quick(..., attested_job_start=True) path with real choose_seat.
     monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: (200, {"id": "ses_newonceover111"}))
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
     catalog = oc_seat.load_provider_catalog()
 
     rc = O.cmd_once_over(
@@ -1392,6 +1393,7 @@ def _open_real_veto_env(
         return (200, {"id": f"ses_real_oc_{oc_n[0]:06d}"})
 
     monkeypatch.setattr(oc_client, "oc_create_session", _fake_oc_create)
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
 
     socket_writes: list[dict[str, Any]] = []
     on_write_hook: list[Any] = [None]

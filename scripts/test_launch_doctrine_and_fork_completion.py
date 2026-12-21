@@ -7,10 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 import sys
-from unittest.mock import patch
 
 import pytest
 
@@ -24,9 +22,7 @@ from engine.room import Room  # noqa: E402
 from engine.state import schema as state_schema  # noqa: E402
 import engine.store as engine_store  # noqa: E402
 from engine.store import Store  # noqa: E402
-import oc_permission_preflight  # noqa: E402
 import oc_seat  # noqa: E402
-import opencode_server as s  # noqa: E402
 import prompt_composer  # noqa: E402
 
 
@@ -65,9 +61,9 @@ class TestPhaseB:
         import oc_upgrade_checks as checks
         calls = []
         monkeypatch.setattr(oc_client, "oc_request", lambda *a, **kw: (calls.append((a, kw)) or (204, None)))
-        assert oc_client.oc_put_instruction_entry("ses_1", "memory-doctrine", "Exact doctrine.") == (204, None)
+        assert oc_client.oc_put_instruction_entry("ses_1", "launch-doctrine", "Exact doctrine.") == (204, None)
         assert calls[0][0][:3] == (
-            "PUT", "/api/experimental/session/ses_1/instructions/entries/memory-doctrine",
+            "PUT", "/api/experimental/session/ses_1/instructions/entries/launch-doctrine",
             {"value": "Exact doctrine."},
         )
         for sid, key in [("", "key"), ("ses_1", ""), ("ses_1", "bad/key")]:
@@ -134,7 +130,7 @@ class TestPhaseB:
         assert calls[0][2]["location"] == {"directory": str(tmp_path)}
         assert "parentID" not in calls[0][2]
         assert calls[1][:2] == (
-            "PUT", f"/api/experimental/session/{out['session']}/instructions/entries/memory-doctrine"
+            "PUT", f"/api/experimental/session/{out['session']}/instructions/entries/launch-doctrine"
         )
         value = calls[1][2]["value"]
         assert value.startswith("This is a memory seat")
@@ -213,19 +209,27 @@ class TestPhaseB:
         assert calls[0][2]["location"] == {"directory": str(Path.home())}
         assert "parentID" not in calls[0][2]
 
-    @pytest.mark.parametrize("mode, expected", [
-        ("quick", "QUICK_DIR"), ("cast", "CAST_CWD"), ("desk-run", "REPO"), ("desk-grill", "REPO"),
+    @pytest.mark.parametrize("mode, expected, profile", [
+        ("quick", "QUICK_DIR", "opencode_quick_doctrine"),
+        ("cast", "CAST_CWD", "opencode_worker_doctrine"),
+        ("desk-run", "REPO", "opencode_desk_run"),
+        ("desk-grill", "REPO", "opencode_desk_grill"),
     ])
-    def test_opencode_launch_inputs_preserve_mode_directory(self, mode, expected, tmp_path):
+    def test_opencode_launch_inputs_preserve_mode_directory_and_role_doctrine(
+        self, mode, expected, profile, tmp_path
+    ):
         values = oc_seat.prepare_launch_inputs(
             "opencode", mode=mode, agent="quick-sol61-xhigh",
         )
         assert values["cwd"] == str(getattr(oc_seat, expected))
-        assert values["system_prompt"] is None
+        assert values["system_prompt"] == prompt_composer.compose(
+            profile, agent="quick-sol61-xhigh", strict=True,
+        )["text"]
         explicit = oc_seat.prepare_launch_inputs(
             "opencode", mode=mode, agent="quick-sol61-xhigh", cwd=str(tmp_path),
         )
         assert explicit["cwd"] == str(tmp_path)
+        assert explicit["system_prompt"] == values["system_prompt"]
 
     def test_opencode_manager_launch_preserves_manager_cwd(self, launch_world, tmp_path, monkeypatch):
         from claude_headless.manager import MANAGER_CWD
@@ -523,17 +527,6 @@ def _stage_install_world(tmp_path: Path) -> tuple[Path, Path, Path, dict[Path, b
     return repo, cfg_home, user_home, sentinels
 
 
-def _assert_sentinels_unchanged(
-    cfg_home: Path,
-    sentinels: dict[Path, bytes],
-) -> None:
-    for path, expected in sentinels.items():
-        assert path.is_file(), f"sentinel disappeared: {path}"
-        assert path.read_bytes() == expected, f"sentinel mutated on failed preflight: {path}"
-    assert not (cfg_home / "opencode.json.bak-prev-sync").exists()
-    assert not (cfg_home / "companion-install.json").exists()
-
-
 def _insert_minimal_session(tx, session_id: str, **overrides) -> None:
     row = {
         "id": session_id,
@@ -549,144 +542,10 @@ def _insert_minimal_session(tx, session_id: str, **overrides) -> None:
     tx.execute(f"INSERT INTO sessions({cols}) VALUES ({placeholders})", tuple(row.values()))
 
 
-def test_quick_worker_dir_is_outside_home_and_install_files_fails_loud_if_missing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Gate G1b: agent_catalog.QUICK_WORKER_DIR sits outside $HOME, launchers share it,
-    and opencode_server.install_files() preflights existence/writability before any mutation."""
-    # Confirm imports resolve inside this worktree, never another checkout.
-    assert Path(agent_catalog.__file__).resolve().parent == SCRIPTS_DIR
-    assert Path(s.__file__).resolve().parent == SCRIPTS_DIR
-
-    quick_dir = getattr(agent_catalog, "QUICK_WORKER_DIR", None)
-    assert quick_dir == Path("/var/lib/opencode-companion/quick-worker")
-    assert Path.home() not in quick_dir.parents
-    assert quick_dir != Path.home()
-
-    assert oc_seat.QUICK_DIR == quick_dir
-    assert agent_catalog.MANAGED_QUICK_WORKER_DOCTRINE == str(quick_dir / "AGENTS.md")
-    assert oc_permission_preflight.QUICK_LOCATION == str(quick_dir)
-
-    remedy = (
-        "sudo install -d -o daniel347x -g daniel347x -m 0755 "
-        "/var/lib/opencode-companion/quick-worker"
-    )
-
-    # 1. Missing directory -> fails loud before mutating any sentinel; never auto-creates or falls back.
-    repo, cfg_home, user_home, sentinels = _stage_install_world(tmp_path / "missing_case")
-    missing_dir = tmp_path / "missing_case" / "absent-quick-worker"
-    assert not missing_dir.exists()
-    monkeypatch.setattr(agent_catalog, "QUICK_WORKER_DIR", missing_dir)
-    with patch.object(s, "REPO", repo), patch.object(s, "CONFIG_HOME", cfg_home), patch.object(
-        s, "HOME", user_home
-    ), patch.object(s, "rendered_agent_bytes", return_value={"a1.md": _fixture_agent("a1")}):
-        with pytest.raises((OSError, RuntimeError)) as missing_exc:
-            s.install_files()
-    assert remedy in str(missing_exc.value)
-    assert not missing_dir.exists(), "install_files() must never auto-create missing QUICK_WORKER_DIR"
-    _assert_sentinels_unchanged(cfg_home, sentinels)
-
-    # 2. Non-directory file at target path -> fails loud before mutating any sentinel.
-    repo2, cfg_home2, user_home2, sentinels2 = _stage_install_world(tmp_path / "not_dir_case")
-    not_a_dir = tmp_path / "not_dir_case" / "regular-file"
-    not_a_dir.write_text("not a directory\n", encoding="utf-8")
-    monkeypatch.setattr(agent_catalog, "QUICK_WORKER_DIR", not_a_dir)
-    with patch.object(s, "REPO", repo2), patch.object(s, "CONFIG_HOME", cfg_home2), patch.object(
-        s, "HOME", user_home2
-    ), patch.object(s, "rendered_agent_bytes", return_value={"a1.md": _fixture_agent("a1")}):
-        with pytest.raises((OSError, RuntimeError)) as not_dir_exc:
-            s.install_files()
-    assert remedy in str(not_dir_exc.value)
-    _assert_sentinels_unchanged(cfg_home2, sentinels2)
-
-    # 3. Unwritable directory (0555) -> fails loud before mutating any sentinel and leaves zero remnants.
-    if os.geteuid() != 0:
-        repo3, cfg_home3, user_home3, sentinels3 = _stage_install_world(tmp_path / "unwritable_case")
-        unwritable_dir = tmp_path / "unwritable_case" / "ro-quick-worker"
-        unwritable_dir.mkdir(mode=0o755)
-        unwritable_dir.chmod(0o555)
-        try:
-            monkeypatch.setattr(agent_catalog, "QUICK_WORKER_DIR", unwritable_dir)
-            with patch.object(s, "REPO", repo3), patch.object(
-                s, "CONFIG_HOME", cfg_home3
-            ), patch.object(s, "HOME", user_home3), patch.object(
-                s, "rendered_agent_bytes", return_value={"a1.md": _fixture_agent("a1")}
-            ):
-                with pytest.raises((OSError, RuntimeError)) as ro_exc:
-                    s.install_files()
-            assert remedy in str(ro_exc.value)
-            _assert_sentinels_unchanged(cfg_home3, sentinels3)
-            assert list(unwritable_dir.iterdir()) == []
-        finally:
-            unwritable_dir.chmod(0o755)
-
-
-def test_phase_b_carrier_writes_exact_sha256_and_leaves_legacy_untouched(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The existing installer writes exact strict bytes to the new carrier, never the legacy file."""
-    repo, cfg_home, user_home, _ = _stage_install_world(tmp_path)
-    new_quick_dir = tmp_path / "staged-quick-worker"
-    new_quick_dir.mkdir(mode=0o755)
-
-    composed_worker = prompt_composer.compose("opencode_worker_doctrine", strict=True)
-    composed_quick = prompt_composer.compose("opencode_quick_doctrine", strict=True)
-    expected_worker_bytes = composed_worker["text"].encode("utf-8")
-    expected_quick_bytes = composed_quick["text"].encode("utf-8")
-    assert len(expected_quick_bytes) == composed_quick["bytes"]
-    assert hashlib.sha256(expected_quick_bytes).hexdigest() == composed_quick["prompt_sha256"]
-
-    monkeypatch.setattr(agent_catalog, "QUICK_WORKER_DIR", new_quick_dir)
-    with patch.object(s, "REPO", repo), patch.object(s, "CONFIG_HOME", cfg_home), patch.object(
-        s, "HOME", user_home
-    ), patch.object(s, "rendered_agent_bytes", return_value={"a1.md": _fixture_agent("a1")}):
-        assert s.install_files() is True
-        assert s.install_files() is False  # idempotent second activation
-
-    new_file = new_quick_dir / "AGENTS.md"
-    legacy_file = user_home / ".local" / "share" / "opencode-companion" / "quick-worker" / "AGENTS.md"
-    home_file = user_home / "AGENTS.md"
-
-    assert new_file.is_file()
-    assert legacy_file.is_file()
-    assert home_file.is_file()
-
-    new_bytes = new_file.read_bytes()
-    legacy_bytes = legacy_file.read_bytes()
-    home_bytes = home_file.read_bytes()
-
-    assert new_bytes == expected_quick_bytes
-    assert legacy_bytes == b"sentinel-legacy-quick-agents\n"
-    assert len(new_bytes) == composed_quick["bytes"]
-    assert hashlib.sha256(new_bytes).hexdigest() == composed_quick["prompt_sha256"]
-    assert home_bytes == expected_worker_bytes
-    assert hashlib.sha256(home_bytes).hexdigest() == composed_worker["prompt_sha256"]
-
-    # Zero leaked markers, zero sidecar manifest, zero hidden temp remnants.
-    for text in (new_bytes.decode("utf-8"), legacy_bytes.decode("utf-8"), home_bytes.decode("utf-8")):
-        assert "<!-- @slot:" not in text
-        assert "<!-- @end:" not in text
-    assert not (cfg_home / "companion-install.json").exists()
-    for folder in (new_quick_dir, legacy_file.parent, cfg_home / "agents"):
-        assert [p.name for p in folder.iterdir() if p.name.startswith(".")] == [], (
-            f"temporary remnant left in {folder}"
-        )
-    assert [p.name for p in user_home.iterdir() if p.name.startswith(".") and p.name != ".local"] == [], (
-        f"temporary remnant left in {user_home}"
-    )
-
-    # Config backup preserved and plugin directory bundle written properly.
-    installed_cfg = json.loads((cfg_home / "opencode.json").read_text(encoding="utf-8"))
-    assert installed_cfg["new"] is True
-    assert installed_cfg["plugins"] == [str((repo / "plugins").resolve())]
-
-
 def test_phase_a_prompt_and_manager_overlay_contracts_preserve_newer_additions() -> None:
     """Gate G1a: repo prompts and Manager runtime overlays teach auto-armed canonical Room rings,
     fork seat report + covering stop without --close, and explicit Manager fork close while
-    preserving all 16 strict composer profiles and newer overlay additions."""
+    preserving all 19 strict composer profiles and newer overlay additions."""
     assert prompt_composer.check_all_profiles() == []
 
     qwd = prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]

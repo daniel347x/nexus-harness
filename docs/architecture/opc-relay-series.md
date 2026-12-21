@@ -27,13 +27,21 @@ flowchart LR
         MRK["scripts/oc_relay_marker.py (pure formatter · O5)<br/>formats proxy-reported fields only (reply_kind · relay_marker · backoff_note ·<br/>observer_note · relay_footer · relay_count; zero latency thresholds or 600 s window)"]
     end
 
-    CLI -->|"U2-P5 start + one seat ring"| MAIL
+    RT["Runtime.start_stage<br/>Existing M1-key recovery and chooser"]
+    PREP["prepare_launch_inputs<br/>Role-matched cast profile on every engine"]
+    WD["Existing shared worker Location<br/>OpenCode default CAST_CWD alias"]
+    DISP["dispatch_two_tx -> _start_engine_session<br/>Existing program authority and explicit delivery owner"]
+
+    CLI -->|"start/step orchestration"| RT
+    RT -->|"chosen engine, cast mode and selected inputs"| PREP
+    WD --> PREP
+    PREP --> DISP
+    DISP --> LEG
     CLI -->|"RelayStore CAS"| REL
     CLI -->|"read-only status & roots"| ROOM
     CLI -->|"artifacts"| DEV
     CLI -->|"cancel -> I-8 close"| LEG
-    MAIL -->|"M1"| LEG
-    LEG -->|"stop verb + cover"| MAIL
+    LEG -->|"existing stop and ring contract"| MAIL
     MAIL -->|"ring (covered / gone / closed)"| COND
     LEG -. "ordinary bash kill" .-> GUARD
     GUARD -->|"I-15 parentID chain"| ROOM
@@ -44,3 +52,4 @@ flowchart LR
 
 - **Kept modules & schema v2:** `engine/relay/{__init__,schema,store}.py` (`RelayStore`, v2 floors 2/2 over the 16 `relay_*` tables), `scripts/oc_relay.py` (13 top-level verbs; `wait` records a ring on the active stage's M1 to `program:[ap:P]` and exits immediately), `scripts/oc_relay_marker.py` (pure display formatter), `scripts/relay_file_records.py` (fail-closed lock/I/O), `scripts/relay_piece_checks.py`, `oc.sh room relay roots`, and `plugins/relay-leg-guard.ts` (ordinary bash `kill` verified via `I-15`, no custom kill wrapper).
 - **Deleted whole:** `engine/relay/migrate.py`, `relay_meta` table and format 1–2 migrations (`O11`), legacy owner columns, `Runtime.stall`, `process_owners`, legacy `ledger` / `--owner` / polling wait loops, `start_with_fallback`, `stop_kind` release heuristics, `oc_relay_marker` threshold constants (`TEXT_REPLY_S`, `UNKNOWN_REPLY_S`, `TOOL_REPLY_S`, `ABNORMAL_S`), and all retired record-kind parameters on Workflowy calls (`[ap:ERM79I]`).
+- **Launch seam (`[ap:B4PRIO]` rev 2.1):** `Runtime.start_stage` prepares the cast launch through `oc_seat.prepare_launch_inputs` on every engine and forwards the prepared fields to `dispatch_two_tx -> _start_engine_session`; OpenCode's default `CAST_CWD` aliases the shared outside-home worker Location, and its worker doctrine arrives as one native `launch-doctrine` entry rather than a missing-prompt or cwd-derived carrier. Missing Claude `relay-leg` / `relay-auditor` role entries remain the separate sibling role-policy contract.

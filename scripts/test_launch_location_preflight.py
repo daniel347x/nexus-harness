@@ -22,6 +22,7 @@ import oc_common
 import oc_launch
 import oc_quick
 import oc_seat
+import prompt_composer
 from test_u2_k2_start_client_and_births import (
     _make_full_store,
     _seed_primary_and_programs,
@@ -126,6 +127,8 @@ def location_world(tmp_path, monkeypatch):
             return _Response({"location": body["location"], "data": {"id": f"ses_r4_{count}"}})
         if method == "POST" and path.endswith("/fork"):
             return _Response({"location": {"directory": "/private/inherited"}, "data": {"id": "ses_r4_fork"}})
+        if method == "PUT" and path.startswith("/api/experimental/session/") and "/instructions/entries/" in path:
+            return _Response(None, status=204)
         raise AssertionError((method, path, directory, body))
 
     monkeypatch.setattr(oc_common, "Workflowy", WorkflowyClient)
@@ -190,6 +193,14 @@ def _assert_births(world, out):
     assert all("parentID" not in p for p in posts)
     assert posts[0]["model"] == {**_model(WORKER_MODEL), "variant": "high"}
     assert posts[1]["model"] == {**_model(CONDUCTOR_MODEL), "variant": "xhigh"}
+    entries = [
+        (path, body) for method, path, _, body in world.calls
+        if method == "PUT" and "/instructions/entries/" in path
+    ]
+    assert entries == [(
+        f"/api/experimental/session/{out['worker']['session']}/instructions/entries/launch-doctrine",
+        {"value": prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]},
+    )]
     for role in ("conductor", "worker"):
         child = world.room.session(out[role]["session"], live=False)["data"]
         assert child["cwd"] is None and child["parent"] == "ses_primary"

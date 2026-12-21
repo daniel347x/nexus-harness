@@ -908,7 +908,7 @@ class Desk:
     #   id=engine-desk@Desk.start_run,
     #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,opc-desk-delivery,
     #   kind=ast,
-    #   comment=Starts one Desk batch run strictly through U2-P5 oc_seat.dispatch_two_tx (zero Desk-local Tx1/Tx2): Pre-Tx1 validates passed role:desk messages rejecting ring roots (_is_ring_root), exhausts desk_relays, skips done pairs (returning all_items_already_done), checks item_claimed, collects prior_released_run_id, enforces declarative background_seat_policy.check_launch (row='MGR_TOOL.desk', launcher='oc_desk.run', one-hop parent seat/row from Room.session), prepares per-engine launch inputs and composes mode='desk-run' (agy_desk_run/claude_desk_run carrying agents/memory/desk.md, or None on OpenCode) via oc_seat.prepare_launch_inputs so fresh native runs receive Desk doctrine and record published sessions.prompt_source, and delegates Tx1+Tx2 (row='MGR_TOOL.desk', M1, covered:M1 ring to role:desk, F6 X8 hook) to dispatch_two_tx.,
+    #   comment=Starts a Desk batch through the existing U2-P5 owner after passed-message, relay, claim and background-policy checks; prepare_launch_inputs supplies the role-matched Desk profile on every engine, including OpenCode entry delivery with NULL companion prompt-source attestation, while native host provenance, M1, covered-input ring and F6 X8 attachment remain with their existing owners.,
     # ]
     def start_run(
         self,

@@ -54,6 +54,12 @@ import oc_seat
 from oc_seat_posture import SeatChoice
 import oc_standing
 
+@pytest.fixture(autouse=True)
+def _offline_instruction_entries(monkeypatch):
+    """Keep the native PUT leaf private beside the existing native-create fakes."""
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 CONFIG_DIR = REPO_ROOT / "config"

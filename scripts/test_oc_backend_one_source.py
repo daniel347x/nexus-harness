@@ -78,6 +78,7 @@ def test_one_call_per_start(monkeypatch):
 
         monkeypatch.setattr(oc_backend, "backend_for", counting_backend_for)
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_worker_one"})
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
 
         args = argparse.Namespace(
             agent="sol61-high",

@@ -534,6 +534,7 @@ def test_run_quick_fresh_pooled_birth_persists_pool_and_pool_read_and_emits_mete
 
         monkeypatch.setattr(oc_usage_api, "read_provider", fake_read_provider)
         monkeypatch.setattr(oc_client, "oc_create_session", fake_create_session)
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
         monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
         _patch_quick_workflowy(monkeypatch, root="[ap:QPRG10]", job="[ap:QJOB10]")
 
@@ -652,6 +653,7 @@ def test_run_quick_fresh_walks_past_kimi_pool_at_limit_and_openrouter_below_mini
             return {"id": sid}
 
         monkeypatch.setattr(oc_client, "oc_create_session", fake_create_session)
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
         monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
         _patch_quick_workflowy(monkeypatch, root="[ap:QPRG11]", job="[ap:QJOB11]")
 
@@ -1282,6 +1284,7 @@ def test_r3_pooled_fresh_runs_provider_read_once_with_no_duplicate_notices(tmp_p
         monkeypatch.setattr(oc_usage_api, "read_provider", fake_read_provider)
         monkeypatch.setattr(oc_seat_posture, "choose_seat", spy_choose)
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": next(created_ids)})
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
         monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
         _patch_quick_workflowy(monkeypatch, root="[ap:QPRG19]", job="[ap:QJOB19]")
 
@@ -1439,6 +1442,7 @@ def test_run_quick_writes_root_before_conductor_and_aborts_conductor_on_write_ro
         monkeypatch.setattr(oc_backend, "backend_for", spy_backend_for)
         monkeypatch.setattr(oc_common, "Workflowy", _FakeWorkflowy)
         monkeypatch.setattr(oc_client, "oc_create_session", fake_create_session)
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
         monkeypatch.setattr(oc_client, "oc_fork", fake_fork)
 
         argv = [

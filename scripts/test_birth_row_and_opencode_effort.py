@@ -521,6 +521,7 @@ def test_class_a_seat_managers_base_self_fork_daily_grok_relay_and_note_writer(t
             "ses_grok_1",
         ])
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **_kw: (200, {"id": next(ids)}))
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
         monkeypatch.setattr(oc_seat, "_attest_app_dan_door", lambda *_a, **_kw: "app:oc-manager-app")
         monkeypatch.setattr(identity, "attested_unit", lambda *_a, **_kw: ("app", "oc-manager-app"))
         monkeypatch.setattr(oc_seat, "_validate_engine_launch_choice", lambda eng, **kw: {

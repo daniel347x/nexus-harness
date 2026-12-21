@@ -1053,10 +1053,16 @@ def test_selected_stage_reaches_dispatch_once(tmp_path, monkeypatch):
             return {"id": f"ses_selected_{len(created)}"}
 
         monkeypatch.setattr(oc_client, "oc_create_session", native_create)
-        monkeypatch.setattr(
-            oc_client, "oc_put_instruction_entry",
-            lambda *a, **k: pytest.fail("Ordinary OpenCode preparation returned no system prompt"),
-        )
+        import prompt_composer
+
+        entries = []
+
+        def native_entry(sid, key, value):
+            entries.append((sid, key, value))
+            return 204, None
+
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", native_entry)
+        expected_quick = prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]
         launch = {
             "agent": None, "model": "openai/gpt-6.1-sol", "variant": "high",
             "pool": None, "pool_read": None, "ladder": "selected-ladder", "rung": "selected-rung",
@@ -1068,6 +1074,7 @@ def test_selected_stage_reaches_dispatch_once(tmp_path, monkeypatch):
             exclusions=("rule:no_chinese",), producer_key="boom:selected:finder:1",
         )
         assert sid == "ses_selected_1" and len(created) == 1
+        assert entries == [("ses_selected_1", "launch-doctrine", expected_quick)]
         assert created[0]["directory"] == str(oc_seat.QUICK_DIR)
         assert created[0]["model"] == {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}
         row = room.session(sid, live=False)["data"]
@@ -1123,6 +1130,8 @@ def test_selected_stage_reaches_dispatch_once(tmp_path, monkeypatch):
         assert pooled_row["pool"] == "chatgpt"
         assert json.loads(pooled_row["pool_read"]) == pool_read
         assert len(created) == 4
+        assert [entry[0] for entry in entries] == [f"ses_selected_{n}" for n in (1, 2, 3, 4)]
+        assert all(entry[1:] == ("launch-doctrine", expected_quick) for entry in entries)
 
         # Deliberately losing either prepared operand must fail before any managed birth.
         import inspect
@@ -1200,10 +1209,15 @@ def question_native(world, monkeypatch):
         return {"id": f"ses_question_native_{len(created)}"}
 
     monkeypatch.setattr(oc_client, "oc_create_session", create)
-    monkeypatch.setattr(
-        oc_client, "oc_put_instruction_entry",
-        lambda *a, **k: pytest.fail("Normal quick inputs carry system_prompt=None"),
-    )
+    import prompt_composer
+
+    native_entries = []
+
+    def record_entry(sid, key, value):
+        native_entries.append((sid, key, value))
+        return 204, None
+
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", record_entry)
     actual_session = world.room.session
     actual_watch = world.room.open_state_watch
 
@@ -1226,6 +1240,8 @@ def question_native(world, monkeypatch):
     # Controlled native completion is projected by the actual Room, not returned as a fake envelope.
     monkeypatch.setattr(world.room, "session", observed_session)
     world.native_settings, world.native_created, world.native_picks = settings, created, picks
+    world.native_entries = native_entries
+    world.native_expected_doctrine = prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]
     return world
 
 
@@ -1286,6 +1302,9 @@ def test_single_answerer_uses_packet_toc_and_saved_history(question_native):
     assert result["state"] == "ready", result.get("error")
     assert len(world.native_created) == 1
     assert len(world.native_picks) == 1
+    assert world.native_entries == [
+        ("ses_question_native_1", "launch-doctrine", world.native_expected_doctrine)
+    ]
     assert b"\r" not in checked["packet"] and b"Whole source" in checked["packet"]
     assert "older-record" in checked["prompt"] and "--asked --all" in checked["prompt"]
     assert "An earlier permanent answer." not in checked["prompt"]
@@ -1337,6 +1356,10 @@ def test_one_attempt_never_starts_a_second_seat(question_native, output, refusal
     rows = run["seats"]["answerer"]
     assert len(rows) == 1 and rows[0]["attempt"] == 1
     assert len(world.native_created) == (0 if refusal else 1)
+    assert world.native_entries == (
+        [] if refusal
+        else [("ses_question_native_1", "launch-doctrine", world.native_expected_doctrine)]
+    )
     assert rows[0]["attemptKey"] == f"boom:{run['runId']}:answerer:1"
     assert len(world.native_picks) == 1
     if unchecked:

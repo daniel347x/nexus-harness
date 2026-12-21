@@ -179,21 +179,29 @@ def test_self_fork_reference_distinguishes_input_guidance_from_report_and_packet
     assert "Automatic collection, packet delivery, saving and retention" in reads
 
 
-def test_server_lifecycle_installs_quick_doctrine_only_at_its_managed_destination():
+def test_server_lifecycle_retires_known_quick_carrier_only():
     text = (ROOT / "docs" / "server-lifecycle.md").read_text(encoding="utf-8")
-    install = text.split("4. Installs `config/opencode.json`", 1)[1].split("\n5.", 1)[0]
+    install = " ".join(text.split("4. Installs `config/opencode.json`", 1)[1].split("\n5.", 1)[0].split())
     assert "also staged to the legacy" not in install
-    assert "existing legacy quick-worker file is left untouched" in install
+    assert "retires only the known managed quick-worker file at" in install
+    assert "`agent_catalog.QUICK_WORKER_DIR/AGENTS.md` (`/var/lib/opencode-companion/quick-worker`)" in install
+    assert "`unlink(missing_ok=True)`" in install
+    assert "absent is already retired, there is no quick-directory preflight, and the shared Location directory is not removed" in install
     assert "/var/lib/opencode-companion/quick-worker" in install
-    assert "before installed mutations" in install
+    assert "before installed mutations" not in install
 
 
-def test_server_lifecycle_separates_explicit_quick_location_from_effective_loading():
+def test_server_lifecycle_separates_shared_worker_location_from_effective_loading():
     text = (ROOT / "docs" / "server-lifecycle.md").read_text(encoding="utf-8")
-    install = text.split("4. Installs `config/opencode.json`", 1)[1].split("\n5.", 1)[0]
-    assert "every conductor, seat, helper and worker" not in " ".join(install.split())
-    for current in ("cmd_quick", "--cwd", "location.directory",
-                    "not proof of effective native instruction loading"):
+    install = " ".join(text.split("4. Installs `config/opencode.json`", 1)[1].split("\n5.", 1)[0].split())
+    assert "every conductor, seat, helper and worker" not in install
+    for current in (
+        "quick, cast, standing and daily sessions use the shared worker Location",
+        "`QUICK_DIR` = `CAST_CWD`",
+        "--cwd", "forwarded unchanged",
+        "`sessions.prompt_source` remains `NULL`",
+        "not proof of effective native instruction loading",
+    ):
         assert current in install
 
 

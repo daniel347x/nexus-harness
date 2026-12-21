@@ -645,6 +645,7 @@ def test_clock_tower_and_once_over_use_single_background_policy_quick_twins_and_
             return (200, {"id": f"ses_t6_oc_{oc_counter[0]:06d}"})
 
         monkeypatch.setattr(oc_client, "oc_create_session", _fake_oc_create)
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
         monkeypatch.setattr(
             O,
             "digest",

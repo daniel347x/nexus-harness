@@ -275,6 +275,7 @@ def _stub_opencode_leaf(monkeypatch):
         )
 
     monkeypatch.setattr(oc_client, "oc_create_session", fake_create_session)
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
     monkeypatch.setattr(oc_client, "oc_interrupt", fake_interrupt)
     monkeypatch.setattr(oc_seat_posture, "choose_seat", fake_choose_seat)
     return created, interrupted

@@ -112,6 +112,7 @@ def _stub_opencode_create(monkeypatch):
         return {"id": f"ses_worker_{len(calls)}"}
 
     monkeypatch.setattr(oc_client, "oc_create_session", fake_create)
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
     return calls
 
 

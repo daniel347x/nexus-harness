@@ -38,7 +38,6 @@ from engine.store import StaleBuildError, StoreError
 
 REPO = Path(__file__).resolve().parent.parent
 DESK_PERMISSION = "[ap:9CZAZP]"
-PROXY_AGENT_DOC = "agents/memory/proxy.md"
 DESK_M1_MAX_BYTES = 176_000
 DESK_ITEM_PREVIEW_BYTES = 2_000
 DESK_SOURCE_PREVIEW_BYTES = 1_500
@@ -494,7 +493,7 @@ def _m1_prefix_lines(
         f"Working pages for helper sockets: {(cfg.get('workflowy') or {}).get('working_parent')}",
         f"Permission page: {(cfg.get('workflowy') or {}).get('permission_page')}",
         f"Desk page: {page_handle} · Dan's standing instructions; read it before you decide anything",
-        f"Desk doctrine: {REPO / 'agents/memory/desk.md'}",
+        f"Loaded Desk doctrine source: {REPO / 'agents/memory/desk.md'}",
         "Open cards first: oc.sh desk cards --open --json",
         f"Rule: oc.sh desk rule --run {run_id} --root M-<id> --deliver answer|to-program|to-manager|recorded --file drafts/1.yaml",
         f"Grill Me: oc.sh desk ask-proxy --run {run_id} --round-file rounds/round-1.yaml",
@@ -2343,7 +2342,7 @@ def _find_grill_rounds(room: Room, run_id: str) -> list[tuple[int, dict[str, Any
 #   id=opc-memory@desk_ask_proxy,
 #   slice_labels=opc-memory,opc-desk-rulings,opc-desk-delivery,
 #   kind=ast,
-#   comment=Runs Grill Me rounds on U2-P5 (role='desk-grill', row='MGR_TOOL.desk') enforcing background_seat_policy.check_launch (row='MGR_TOOL.desk', launcher='oc_desk.grill', one-hop parent seat/row from Room.session), composing mode='desk-grill' (claude_desk_grill/agy_desk_grill carrying agents/memory/proxy.md, or None on OpenCode with published REPO/agents/memory/proxy.md M1 path) via oc_seat.prepare_launch_inputs before dispatch, correlated core Mail asks using its steering default (key='grill:<run_id>:<round>'), covered:<ask_id> rings, and bounded Room.answers_for collection (O26) with zero proxy tables and zero polling.,
+#   comment=Runs Grill Me through the existing U2-P5/background-policy and correlated Mail owners, preparing the role-matched Proxy profile on every engine through prepare_launch_inputs; OpenCode receives the native entry rather than an M1 file-read carrier, while round steering, covered-input rings and bounded answer collection remain unchanged.,
 # ]
 def cmd_ask_proxy(
     args: Any,
@@ -2530,7 +2529,7 @@ def cmd_ask_proxy(
 
                 m1_body = (
                     f"You are the Grill Me stand-in for Desk run {run_id} ({run_row.get('desk_label')}).\n"
-                    f"Follow {REPO / PROXY_AGENT_DOC}. Answer each round ask with `oc.sh room answer M-<id> --file F` "
+                    "Answer each round ask with `oc.sh room answer M-<id> --file F` "
                     "and close cleanly when finished."
                 )
                 try:

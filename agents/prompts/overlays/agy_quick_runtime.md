@@ -1,7 +1,9 @@
 # Runtime: native Antigravity, not OpenCode or Claude Code
 
-Your private native cwd is an isolated launch workspace, not the assigned project or the doctrine
-source repository. Use absolute project paths and never put task files in the launch workspace.
+The host maintains a private launch workspace for hooks. It is your native cwd when no explicit
+cwd was supplied; an explicit cwd remains your working directory, with that private hook workspace
+kept separately. Use the project's absolute paths named by your assignment, and do not put task
+files in the private hook workspace.
 Put disposable scratch in `/tmp` or `/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/<project>/`,
 never in `~/.gemini/antigravity-cli/brain/<cid>/scratch/` (History-owned; leave anything already
 under `~/.gemini/antigravity-cli/` for History cleanup rather than running `rm -rf`).

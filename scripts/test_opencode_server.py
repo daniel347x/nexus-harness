@@ -199,6 +199,7 @@ class InstallTests(unittest.TestCase):
             repo, home, user, quick_dir = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user'), Path(temp, 'quick-worker')
             user.mkdir()
             quick_dir.mkdir()
+            (quick_dir / 'AGENTS.md').write_text('retired quick carrier')
             for d in ('config', 'plugins'):
                 (repo / d).mkdir(parents=True)
             (repo / 'config/opencode.json').write_text('{"new": true}')
@@ -209,7 +210,6 @@ class InstallTests(unittest.TestCase):
             (home / 'plugins/openai-usage-tap.ts').write_text('legacy companion copy')
             (home / 'AGENTS.md').write_text('old global prompt')
             worker_doctrine = prompt_composer.compose('opencode_worker_doctrine', strict=True)['text']
-            quick_doctrine = prompt_composer.compose('opencode_quick_doctrine', strict=True)['text']
             with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user), \
                  patch.object(agent_catalog, 'QUICK_WORKER_DIR', quick_dir), \
                  patch.object(s, 'rendered_agent_bytes', return_value={'a1.md': fixture_agent('a1')}):
@@ -224,13 +224,13 @@ class InstallTests(unittest.TestCase):
             staged_quick = quick_dir / 'AGENTS.md'
             managed = user / '.local/share/opencode-companion/quick-worker/AGENTS.md'
             self.assertEqual((user / 'AGENTS.md').read_text(encoding='utf-8'), worker_doctrine)   # the home folder, not the config
-            self.assertEqual(staged_quick.read_text(encoding='utf-8'), quick_doctrine)
+            self.assertTrue(quick_dir.is_dir(), 'the shared worker Location directory must remain')
+            self.assertFalse(staged_quick.exists(), 'the known managed quick carrier must be retired')
             self.assertFalse(managed.exists())
-            for doctrine in (worker_doctrine, quick_doctrine):
-                self.assertNotIn('<!-- @slot:', doctrine)
-                self.assertNotIn('<!-- @end:', doctrine)
-                self.assertNotIn('<!-- opencode-only', doctrine)
-                self.assertNotIn('<!-- worker-only', doctrine)
+            self.assertNotIn('<!-- @slot:', worker_doctrine)
+            self.assertNotIn('<!-- @end:', worker_doctrine)
+            self.assertNotIn('<!-- opencode-only', worker_doctrine)
+            self.assertNotIn('<!-- worker-only', worker_doctrine)
             self.assertFalse((home / 'AGENTS.md').exists())                     # the global copy is removed
             self.assertTrue((home / 'agents/a1.md').is_file())
             self.assertFalse((home / 'agent').exists())
@@ -243,32 +243,6 @@ class InstallTests(unittest.TestCase):
             self.assertEqual([p.name for p in staged_quick.parent.iterdir() if p.name.startswith('.')], [],
                              'atomic writes must leave no temporary file behind')
             self.assertFalse(managed.parent.exists())
-
-    def test_install_files_preflights_quick_worker_dir_before_mutating_any_file(self):
-        with tempfile.TemporaryDirectory() as temp:
-            repo, home, user = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user')
-            missing_quick = Path(temp, 'absent-quick-worker')
-            user.mkdir()
-            for d in ('config', 'plugins'):
-                (repo / d).mkdir(parents=True)
-            (repo / 'config/opencode.json').write_text('{"new": true}')
-            (repo / 'plugins/index.ts').write_text('export default {}')
-            home.mkdir(parents=True)
-            (home / 'opencode.json').write_text('{"old": true}')
-            (user / 'AGENTS.md').write_text('untouched home agents')
-            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user), \
-                 patch.object(agent_catalog, 'QUICK_WORKER_DIR', missing_quick), \
-                 patch.object(s, 'rendered_agent_bytes', return_value={'a1.md': fixture_agent('a1')}):
-                with self.assertRaisesRegex(
-                    RuntimeError,
-                    r'sudo install -d -o daniel347x -g daniel347x -m 0755 /var/lib/opencode-companion/quick-worker',
-                ):
-                    s.install_files()
-            self.assertFalse(missing_quick.exists())
-            self.assertEqual((home / 'opencode.json').read_text(), '{"old": true}')
-            self.assertFalse((home / 'opencode.json.bak-prev-sync').exists())
-            self.assertEqual((user / 'AGENTS.md').read_text(), 'untouched home agents')
-            self.assertFalse((user / '.local/share/opencode-companion/quick-worker/AGENTS.md').exists())
 
     def test_d6_excluded_agents_are_never_installed_and_a_stale_copy_is_removed(self):
         """D6: an agent registered for Claude Code or Antigravity exists only in its native runtime, so OpenCode can
@@ -608,15 +582,14 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse((self.config / 'plugins/index.ts').exists())
         self.assertIn('new agent', (self.config / 'agents/test.md').read_text())
         worker_doctrine = prompt_composer.compose('opencode_worker_doctrine', strict=True)['text']
-        quick_doctrine = prompt_composer.compose('opencode_quick_doctrine', strict=True)['text']
         self.assertEqual((self.home / 'AGENTS.md').read_text(encoding='utf-8'), worker_doctrine)
-        self.assertEqual((self.quick_worker / 'AGENTS.md').read_text(encoding='utf-8'), quick_doctrine)
+        self.assertTrue(self.quick_worker.is_dir(), 'the shared worker Location directory must remain')
+        self.assertFalse((self.quick_worker / 'AGENTS.md').exists())
         self.assertFalse((self.home / '.local/share/opencode-companion/quick-worker/AGENTS.md').exists())
-        for doctrine in (worker_doctrine, quick_doctrine):
-            self.assertNotIn('<!-- @slot:', doctrine)
-            self.assertNotIn('<!-- @end:', doctrine)
-            self.assertNotIn('<!-- opencode-only', doctrine)
-            self.assertNotIn('<!-- worker-only', doctrine)
+        self.assertNotIn('<!-- @slot:', worker_doctrine)
+        self.assertNotIn('<!-- @end:', worker_doctrine)
+        self.assertNotIn('<!-- opencode-only', worker_doctrine)
+        self.assertNotIn('<!-- worker-only', worker_doctrine)
 
     def test_legacy_usage_tap_copy_is_deleted_on_activation_while_foreign_plugin_stays(self):
         (self.config / 'plugins').mkdir()

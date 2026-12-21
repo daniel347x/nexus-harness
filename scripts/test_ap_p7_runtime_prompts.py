@@ -3,7 +3,7 @@
 Effective contract: MigrationSpec §7.4 (`07-s7-EGKO75.md:245`, AT-AP12 structural replacement) and
 [ap:TYHEJP] rev 5 (planted-fault suite and AT-AP13).
 - AT-AP12:
-  1. Structural composition across ALL 14 declared routes: every route composes with `strict=True`,
+  1. Structural composition across ALL 19 declared profiles: every profile composes with `strict=True`,
      `prompt_composer.check_all_profiles() == []`, every declared required `@slot` span is present
      and filled, zero unresolved/leaked markers via `prompt_composer.LEAK_RE` (and zero unexpanded
      `{{OC_SEAT}}`/`{{OC_SH}}` tokens), required runtime overlays are included, zero `worker_only_*`
@@ -15,12 +15,13 @@ Effective contract: MigrationSpec §7.4 (`07-s7-EGKO75.md:245`, AT-AP12 structur
   3. Production-path planted-fault suite injecting all 8 structural fault classes + outer/inner/
      illegal-nesting faults directly into `seat_prompt` and `manager` composers under both
      `strict=False` and `strict=True`.
-- AT-AP13: `opencode_server.install_files()` writes marker-free `~/AGENTS.md` and managed
-  quick-worker `AGENTS.md`, `oc_backend.native_quick_worker(agent)["doctrine_source"]` switches
-  to the managed runtime file (`A4`) while preserving bare `"model": "gemini-4-neon"`,
-  `scripts/claude_manager_interim.sh` composes `opencode_manager` via `prompt_composer` with
-  ZERO leaked `@slot`/`@end` markers before appending `claude-runtime-wsl.md`, `agents/AGENTS.md`
-  does not exist, and `probe_candidate_config()` refuses broken `@slot` markers.
+- AT-AP13: `opencode_server.install_files()` writes marker-free `~/AGENTS.md` and retires the
+  managed quick-worker `AGENTS.md`, `oc_backend.native_quick_worker(agent)` keeps bare
+  `"model": "gemini-4-neon"` without the removed routing `doctrine_source` field (composer
+  metadata remains the doctrine provenance), `scripts/claude_manager_interim.sh` composes
+  `opencode_manager` via `prompt_composer` with ZERO leaked `@slot`/`@end` markers before
+  appending `claude-runtime-wsl.md`, `agents/AGENTS.md` does not exist, and
+  `probe_candidate_config()` refuses broken `@slot` markers.
 """
 from __future__ import annotations
 
@@ -45,12 +46,14 @@ LEAKED_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 UNEXPANDED_TOKEN_RE = re.compile(r"\{\{OC_(?:SEAT|SH)\}\}")
-ALL_12_ROUTES = (
+ALL_PROFILES = (
     "opencode_worker_doctrine",
     "opencode_quick_doctrine",
     "opencode_conductor",
     "opencode_manager",
     "opencode_manager_gpt",
+    "opencode_desk_run",
+    "opencode_desk_grill",
     "claude_quick_worker",
     "claude_cast_worker",
     "claude_conductor",
@@ -58,6 +61,7 @@ ALL_12_ROUTES = (
     "claude_desk_run",
     "claude_desk_grill",
     "agy_quick_worker",
+    "agy_cast_worker",
     "agy_conductor",
     "agy_manager",
     "agy_desk_run",
@@ -196,13 +200,13 @@ def _assert_route_structural(
 
 
 # ---------------------------------------------------------------------------
-# AT-AP12 · 14-Route Structural Composition & oc_pocock Isolation
+# AT-AP12 · 19-Profile Structural Composition & oc_pocock Isolation
 # ---------------------------------------------------------------------------
 
-def test_at_ap12_all_14_routes_structural_composition():
-    """AT-AP12: ALL 14 routes compose strictly with zero leaked markers, all required slots filled,
-    required overlays present, zero worker-only blocks in Conductor/Manager routes, valid contract
-    keys/ceilings, and oc_pocock.py isolated from seat_prompt."""
+def test_at_ap12_all_declared_profiles_structural_composition():
+    """AT-AP12: ALL 19 declared profiles compose strictly with zero leaked markers, all required slots
+    filled, required overlays present, zero worker-only blocks in Conductor/Manager profiles, valid
+    contract keys/ceilings, and oc_pocock.py isolated from seat_prompt."""
     pc, ac, mc = _import_h22_modules()
     assert not (REPO / "agents" / "AGENTS.md").exists(), "AP-P7 must delete agents/AGENTS.md"
     assert pc.check_all_profiles() == []
@@ -211,16 +215,18 @@ def test_at_ap12_all_14_routes_structural_composition():
     from claude_headless import seat_prompt as sp, manager as mg, antigravity as agy
 
     manifest = pc.load_manifest()
-    assert set(manifest.profiles) == set(ALL_12_ROUTES)
+    assert set(manifest.profiles) == set(ALL_PROFILES)
     worker_only_headings = _live_worker_only_headings()
     rendered_oc = s.rendered_agent_bytes()
 
-    # Compose all 12 surviving live routes strictly (manager-quick cut by Dan [ap:U2PV19])
+    # Compose all 19 declared profiles strictly (manager-quick cut by Dan [ap:U2PV19])
     r_oc_wd = pc.compose("opencode_worker_doctrine", strict=True)
     r_oc_qd = pc.compose("opencode_quick_doctrine", strict=True)
     r_oc_cd = pc.compose("opencode_conductor", strict=True)
     r_oc_mg = pc.compose("opencode_manager", strict=True)
     r_oc_mgg = pc.compose("opencode_manager_gpt", strict=True)
+    r_oc_dr = pc.compose("opencode_desk_run", strict=True)
+    r_oc_dg = pc.compose("opencode_desk_grill", strict=True)
     r_cc_qw = sp.compose_quick_worker_prompt("quick-opus55-high", strict=True)
     r_cc_cw = sp.compose_cast_worker_prompt("opus55", strict=True)
     r_cc_cd = sp.compose_conductor_prompt(strict=True)
@@ -228,6 +234,7 @@ def test_at_ap12_all_14_routes_structural_composition():
     r_cc_dr = pc.compose("claude_desk_run", strict=True)
     r_cc_dg = pc.compose("claude_desk_grill", strict=True)
     r_ag_qw = agy.compose_quick_worker_prompt("quick-neon-xhigh", strict=True)
+    r_ag_cw = pc.compose("agy_cast_worker", strict=True)
     r_ag_cd = sp.compose_agy_conductor_prompt(strict=True)
     r_ag_cd_via_agy = agy.compose_conductor_prompt(strict=True)
     r_ag_mg = mg.compose_agy_manager_prompt(strict=True)
@@ -240,6 +247,8 @@ def test_at_ap12_all_14_routes_structural_composition():
         "opencode_conductor": r_oc_cd,
         "opencode_manager": r_oc_mg,
         "opencode_manager_gpt": r_oc_mgg,
+        "opencode_desk_run": r_oc_dr,
+        "opencode_desk_grill": r_oc_dg,
         "claude_quick_worker": r_cc_qw,
         "claude_cast_worker": r_cc_cw,
         "claude_conductor": r_cc_cd,
@@ -247,12 +256,13 @@ def test_at_ap12_all_14_routes_structural_composition():
         "claude_desk_run": r_cc_dr,
         "claude_desk_grill": r_cc_dg,
         "agy_quick_worker": r_ag_qw,
+        "agy_cast_worker": r_ag_cw,
         "agy_conductor": r_ag_cd,
         "agy_manager": r_ag_mg,
         "agy_desk_run": r_ag_dr,
         "agy_desk_grill": r_ag_dg,
     }
-    for route in ALL_12_ROUTES:
+    for route in ALL_PROFILES:
         overlays = tuple(
             part["path"] for part in manifest.profiles[route]["parts"] if "path" in part
         )
@@ -280,7 +290,8 @@ def test_at_ap12_all_14_routes_structural_composition():
     # Contract keys & ceilings
     assert r_ag_cd["text"] == r_ag_cd_via_agy["text"]
     assert r_cc_cd["bytes"] <= 26_000 and r_ag_cd["bytes"] <= 26_000
-    assert r_ag_qw.get("doctrine_source") and r_ag_mg.get("doctrine_source")
+    assert r_ag_qw.get("doctrine_source") and r_ag_cw.get("doctrine_source")
+    assert r_ag_mg.get("doctrine_source")
 
     # oc_pocock.py isolation: zero import of seat_prompt
     pocock_src = (SCRIPTS / "oc_pocock.py").read_text(encoding="utf-8")
@@ -318,7 +329,7 @@ def test_agy_quick_worker_background_test_guidance():
 
     overlay = "agents/prompts/overlays/agy_quick_runtime.md"
     manifest = pc.load_manifest()
-    assert set(manifest.profiles) == set(ALL_12_ROUTES)
+    assert set(manifest.profiles) == set(ALL_PROFILES)
     assert sum(part.get("path") == overlay for part in manifest.profiles["agy_quick_worker"]["parts"]) == 1
     for composed in (direct, native):
         assert sum(Path(item["path"]).resolve() == (REPO / overlay).resolve()
@@ -534,21 +545,22 @@ def test_at_ap12_production_path_planted_fault_suite(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# AT-AP13 · OpenCode ~/AGENTS.md & managed quick-worker staging, claude_manager_interim.sh, A4 cutover
+# AT-AP13 · OpenCode ~/AGENTS.md & quick-carrier retirement, claude_manager_interim.sh, composer metadata
 # ---------------------------------------------------------------------------
 
-def test_at_ap13_opencode_staging_managed_doctrine_interim_sh_and_probe_refusal(tmp_path):
-    """AT-AP13: opencode_server.install_files() writes marker-free ~/AGENTS.md and managed
-    quick-worker AGENTS.md; oc_backend.native_quick_worker(agent)['doctrine_source'] points to
-    the managed runtime file while keeping bare 'gemini-4-neon'; claude_manager_interim.sh routes
-    via prompt_composer with zero leaked markers; probe_candidate_config() refuses broken @slot."""
-    pc, ac, _ = _import_h22_modules()
+def test_at_ap13_opencode_staging_quick_carrier_retirement_interim_sh_and_probe_refusal(tmp_path):
+    """AT-AP13: opencode_server.install_files() writes marker-free ~/AGENTS.md and retires the
+    known managed quick-worker AGENTS.md without removing its Location directory;
+    oc_backend.native_quick_worker(agent) keeps bare 'gemini-4-neon' and carries no removed
+    doctrine_source field, while prompt_composer metadata remains the doctrine provenance;
+    probe_candidate_config() refuses broken @slot."""
+    pc, _, _ = _import_h22_modules()
     import oc_backend
     import opencode_server as s
 
     assert not (REPO / "agents" / "AGENTS.md").exists(), "agents/AGENTS.md must be deleted in AP-P7"
 
-    # 1. Stage current carriers without creating a legacy quick-worker file.
+    # 1. Stage current carriers with an existing retired quick carrier and no legacy quick-worker file.
     home_cfg = tmp_path / "cfg"
     user_home = tmp_path / "home"
     quick_dir = tmp_path / "quick-worker"
@@ -556,6 +568,8 @@ def test_at_ap13_opencode_staging_managed_doctrine_interim_sh_and_probe_refusal(
     (home_cfg / "plugins").mkdir(parents=True)
     user_home.mkdir()
     quick_dir.mkdir()
+    retired_quick = quick_dir / "AGENTS.md"
+    retired_quick.write_text("Retired quick carrier.\n", encoding="utf-8")
     (home_cfg / "opencode.json").write_text("{}", encoding="utf-8")
 
     with patch.object(s, "CONFIG_HOME", home_cfg), patch.object(s, "HOME", user_home), patch.object(
@@ -564,25 +578,22 @@ def test_at_ap13_opencode_staging_managed_doctrine_interim_sh_and_probe_refusal(
         s.install_files()
 
     staged_wd = user_home / "AGENTS.md"
-    staged_new_qwd = quick_dir / "AGENTS.md"
     staged_qwd = user_home / ".local" / "share" / "opencode-companion" / "quick-worker" / "AGENTS.md"
     assert staged_wd.is_file(), f"install_files() did not stage {staged_wd}"
-    assert staged_new_qwd.is_file(), f"install_files() did not stage quick-worker doctrine {staged_new_qwd}"
+    assert quick_dir.is_dir(), "install_files() must not remove the shared worker Location directory"
+    assert not retired_quick.exists(), "install_files() did not retire the known managed quick-worker AGENTS.md"
     assert not staged_qwd.exists()
     wd_text = staged_wd.read_text(encoding="utf-8")
-    qwd_text = staged_new_qwd.read_text(encoding="utf-8")
     assert not LEAKED_MARKER_RE.search(wd_text)
-    assert not LEAKED_MARKER_RE.search(qwd_text)
     assert "# Global Agent Instructions" in wd_text
-    assert "# Quick Worker Instructions" in qwd_text
 
-    # 2. A4 cutover: native_quick_worker(agent)['doctrine_source'] -> managed runtime file, bare model preserved
+    # 2. Routing projection drops dead doctrine_source metadata; composer metadata keeps provenance.
     entry = oc_backend.native_quick_worker("quick-neon-xhigh")
     assert entry is not None
     assert entry["model"] == "gemini-4-neon", "bare model invariant must stay intact after H22"
-    assert entry["doctrine_source"] == str(ac.QUICK_WORKER_DIR / "AGENTS.md"), (
-        f"A4 H22 cutover: expected managed runtime quick-worker/AGENTS.md, got {entry['doctrine_source']!r}"
-    )
+    assert "doctrine_source" not in entry, "routing projection must not carry dead doctrine_source metadata"
+    quick_composed = pc.compose("agy_quick_worker", strict=True)
+    assert Path(quick_composed["doctrine_source"]) == (REPO / "agents" / "prompts" / "quick_worker_doctrine.md")
 
     # 3. probe_candidate_config() refuses when check_all_profiles() detects a broken @slot marker
     with patch.object(

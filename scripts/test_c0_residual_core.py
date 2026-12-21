@@ -917,6 +917,7 @@ def test_sessions_start_require_seat_atomic_tx1_and_oc_step(
             return {"id": f"ses_raced_{created_n}"}
 
         monkeypatch.setattr(oc_client, "oc_create_session", create_and_lose_seat)
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
         res = oc_step.run_step(
             "[ap:PRG1]",
             return_ap="[ap:RET1]",

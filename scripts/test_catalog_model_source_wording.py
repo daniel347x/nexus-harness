@@ -107,17 +107,22 @@ def test_retired_glm_descriptions_do_not_promise_old_name_launch_compatibility(n
     "quick-sol62-high", "quick-sol62-low", "quick-sol62-max",
     "quick-sol62-medium", "quick-sol62-xhigh",
 ])
-def test_opencode_quick_descriptions_separate_catalog_body_and_installed_doctrine(name):
+def test_opencode_quick_descriptions_separate_catalog_body_and_launch_doctrine(name):
     catalog = tomllib.loads((ROOT / "config/agents.toml").read_text(encoding="utf-8"))
     entry = catalog["agents"][name]
     text = entry["description"]
     assert "agents/prompts/quick_worker.md" in text
     for required in (
         "oc.sh seat quick", "agents/prompts/quick_worker_doctrine.md",
-        "opencode_quick_doctrine", "QUICK_WORKER_DIR/AGENTS.md",
-        "--cwd", "actual native Location and effective loading are separate",
+        "opencode_quick_doctrine",
+        "composed at launch and delivered through the native launch-doctrine entry",
+        "independent of cwd", "an explicit --cwd is forwarded unchanged",
+        "default Location QUICK_WORKER_DIR",
+        "actual native Location and effective loading are separate",
     ):
         assert required in text
+    assert "QUICK_WORKER_DIR/AGENTS.md" not in text
+    assert "installed at QUICK_WORKER_DIR" not in text
     assert "whole doctrine" not in text
     assert "never ~/AGENTS.md" not in text
     assert entry["backend"] == "opencode"

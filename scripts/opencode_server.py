@@ -12,9 +12,10 @@ Run through restart_oc_server.sh from PowerShell or WSL. The service is OpenCode
                          Manager profiles use the shared agents/prompts/manager.md source through their
                          declared assembly. Manager-Session-149 [ap:1UAPGC] remains historical source context,
                          not a current loading receipt.
-                        → /var/lib/opencode-companion/quick-worker/AGENTS.md (preflighted before any
-                          file mutation; quick doctrine is written only to this managed path,
-                          leaving the existing legacy quick-worker file untouched).
+                         → retires /var/lib/opencode-companion/quick-worker/AGENTS.md with missing_ok=True,
+                           leaving the existing legacy quick-worker file untouched. The shared worker
+                           Location is created by explicit setup, not by an installer or launch fallback.
+                           Fresh role doctrine is delivered as a native launch-doctrine entry.
   directory plugin     → rendered config references this repo's plugin bundle; the installer
                           removes legacy copied companion plugins and preserves foreign plugins.
   config/agents.toml   → agents/ (rendered in memory by agent_catalog from agents/prompts/). Claude Code and
@@ -891,55 +892,21 @@ def write_if_changed(data: bytes, dst: Path) -> bool:
     return True
 
 
-_QUICK_WORKER_DIR_REMEDY = (
-    'sudo install -d -o daniel347x -g daniel347x -m 0755 '
-    '/var/lib/opencode-companion/quick-worker'
-)
-
-
-def _preflight_quick_worker_dir(quick_dir: Path) -> None:
-    """Verify QUICK_WORKER_DIR exists and is writable before mutating any installed file."""
-    if not quick_dir.exists():
-        raise RuntimeError(
-            f'Quick-worker doctrine directory {quick_dir} does not exist '
-            f'(nothing was installed; no $HOME fallback). Create it once with: {_QUICK_WORKER_DIR_REMEDY}'
-        )
-    if not quick_dir.is_dir():
-        raise RuntimeError(
-            f'Quick-worker doctrine path {quick_dir} is not a directory '
-            f'(nothing was installed; no $HOME fallback). Fix it once with: {_QUICK_WORKER_DIR_REMEDY}'
-        )
-    probe = quick_dir / f'.AGENTS.md.preflight.{secrets.token_hex(8)}.tmp'
-    try:
-        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-    except OSError as err:
-        raise RuntimeError(
-            f'Quick-worker doctrine directory {quick_dir} is not writable ({err}) '
-            f'(nothing was installed; no $HOME fallback). Fix ownership/permissions once with: '
-            f'{_QUICK_WORKER_DIR_REMEDY}'
-        ) from err
-    finally:
-        probe.unlink(missing_ok=True)
-
-
 # @beacon[
 #   id=oc-server@install_files,
 #   slice_labels=opc-basic,opc-runtime-code,opc-agents-prompts,
 #   kind=ast,
-#   comment=Preflights agent_catalog.QUICK_WORKER_DIR existence and writability before installed mutations, failing loudly with the sudo install -d remedy and no home fallback; installs rendered config and agents and atomically writes strict composer outputs only to ~/AGENTS.md and QUICK_WORKER_DIR/AGENTS.md, leaving existing legacy quick doctrine untouched. Returns only whether opencode.json changed.,
+#   comment=Installs rendered config and agents and the retained home worker guidance, then retires only the known managed quick AGENTS file with missing_ok=True; leaves project/legacy instructions and explicit shared Location setup alone, with no quick-file preflight or mkdir fallback. Returns only whether opencode.json changed.,
 # ]
 def install_files() -> bool:
-    """Install rendered config, agents and marker-free composer-owned runtime doctrine files.
-    Preflights agent_catalog.QUICK_WORKER_DIR before mutating any installed file and writes
-    exact strict opencode_quick_doctrine bytes only to QUICK_WORKER_DIR/AGENTS.md, without
-    touching existing legacy quick doctrine or writing a sidecar. Deletes the legacy copied companion plugins
-    while preserving foreign plugins."""
-    quick_dir = Path(agent_catalog.QUICK_WORKER_DIR)
-    _preflight_quick_worker_dir(quick_dir)
+    """Install config, agents and home guidance; retire the managed quick carrier.
+
+    Shared worker Location creation remains the explicit setup act. This installer
+    never creates that Location, plants project instructions or writes a sidecar.
+    Legacy quick instructions and foreign plugins retain their existing ownership.
+    """
     data = rendered_opencode_config(REPO / 'plugins')
     worker_doctrine = prompt_composer.compose('opencode_worker_doctrine', strict=True)['text'].encode('utf-8')
-    quick_doctrine = prompt_composer.compose('opencode_quick_doctrine', strict=True)['text'].encode('utf-8')
     dest = CONFIG_HOME / 'opencode.json'
     config_changed = not dest.is_file() or dest.read_bytes() != data
     if not config_changed:
@@ -950,14 +917,11 @@ def install_files() -> bool:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
         print('Installed opencode.json (previous copy kept as opencode.json.bak-prev-sync).', flush=True)
-    new_quick_path = quick_dir / 'AGENTS.md'
-    doctrine_targets = [
-        ('~/AGENTS.md (the worker instructions)', worker_doctrine, HOME / 'AGENTS.md'),
-        (f'{new_quick_path} (quick-worker instructions)', quick_doctrine, new_quick_path),
-    ]
-    for label, payload, destination in doctrine_targets:
-        changed = write_if_changed(payload, destination)
-        print(f"Installed {label}: {'updated' if changed else 'already current'}.", flush=True)
+    changed = write_if_changed(worker_doctrine, HOME / 'AGENTS.md')
+    print(f"Installed ~/AGENTS.md (the worker instructions): {'updated' if changed else 'already current'}.", flush=True)
+    retired_quick = Path(agent_catalog.QUICK_WORKER_DIR) / 'AGENTS.md'
+    retired_quick.unlink(missing_ok=True)
+    print(f"Retired managed quick doctrine carrier: {retired_quick}.", flush=True)
     stale = CONFIG_HOME / 'AGENTS.md'
     if stale.is_file():
         stale.unlink()

@@ -46,6 +46,19 @@ import published_source
 import workflowy_endpoint
 
 
+@pytest.fixture(autouse=True)
+def instruction_entries(monkeypatch):
+    """Replace the native PUT leaf; preparation and private birth stay real."""
+    entries = {}
+
+    def put(sid, key, text):
+        entries[sid] = (key, text)
+        return 204, None
+
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", put)
+    return entries
+
+
 _CATALOG = {
     "models": {
         "anthropic/claude-opus-5-5": {"family": "claude"},
@@ -727,7 +740,7 @@ def test_claude_desk_explain_bare_string_writer_composes_quick_worker_not_desk_d
 
 
 def test_opencode_three_desk_routes_preserve_opencode_contract_and_resolve_bare_writer(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, instruction_entries
 ):
     store, room, desk, cfg = _open_world(tmp_path)
     try:
@@ -744,7 +757,7 @@ def test_opencode_three_desk_routes_preserve_opencode_contract_and_resolve_bare_
 
         monkeypatch.setattr(oc_client, "oc_create_session", _stub_create)
 
-        # (a) OpenCode desk-run via cmd_run -> first_message carries published Desk doctrine path after Desk page:
+        # (a) OpenCode desk-run carries the exact role doctrine as a native entry.
         oc_cfg = {
             **cfg,
             "seats": {
@@ -783,11 +796,14 @@ def test_opencode_three_desk_routes_preserve_opencode_contract_and_resolve_bare_
         m1_lines = m1_body.splitlines()
         perm_idx = m1_lines.index("Permission page: [ap:9CZAZP]")
         assert m1_lines[perm_idx + 1].startswith("Desk page: [ap:DGIFE2] ")
-        expected_desk_doc = f"Desk doctrine: {oc_desk.REPO / 'agents/memory/desk.md'}"
+        expected_desk_doc = f"Loaded Desk doctrine source: {oc_desk.REPO / 'agents/memory/desk.md'}"
         assert expected_desk_doc in m1_lines
         assert m1_lines.index(expected_desk_doc) > perm_idx + 1
+        assert instruction_entries[run_sid] == (
+            "launch-doctrine", prompt_composer.compose("opencode_desk_run")["text"],
+        )
 
-        # (b) OpenCode desk-grill via cmd_ask_proxy -> M1 carries absolute published proxy.md path, NULL prompt_source
+        # (b) Grill receives Proxy doctrine, not a second file-read carrier in M1.
         round_file = _write_round_file(tmp_path, "oc-round-1.yaml")
         rc_grill = oc_desk.cmd_ask_proxy(
             argparse.Namespace(
@@ -810,7 +826,10 @@ def test_opencode_three_desk_routes_preserve_opencode_contract_and_resolve_bare_
         proxy_sid = grill_out["proxy_session"]
         assert room.session(proxy_sid, live=False)["data"]["prompt_source"] is None
         grill_m1 = room.message_by_key("desk-grill:DK-20261218-090401")["data"]["body"]
-        assert str(oc_desk.REPO / "agents/memory/proxy.md") in grill_m1
+        assert str(oc_desk.REPO / "agents/memory/proxy.md") not in grill_m1
+        assert instruction_entries[proxy_sid] == (
+            "launch-doctrine", prompt_composer.compose("opencode_desk_grill")["text"],
+        )
 
         # (c) OpenCode desk-explain with bare-string writer="quick-sol61-xhigh" resolves model + variant xhigh!
         ruling, _, _ = desk.commit_ruling(
@@ -867,6 +886,9 @@ def test_opencode_three_desk_routes_preserve_opencode_contract_and_resolve_bare_
         exp_create = oc_calls[-1]
         assert exp_create["agent"] == "quick-sol61-xhigh"
         assert exp_create["model"] == {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}
+        assert instruction_entries[exp_sid] == (
+            "launch-doctrine", prompt_composer.compose("opencode_quick_doctrine")["text"],
+        )
 
         # (d) Unknown bare OpenCode writer refuses BEFORE _capture_explain_page (zero orphan Workflowy page).
         captures = {"n": 0}
@@ -889,11 +911,11 @@ def test_opencode_three_desk_routes_preserve_opencode_contract_and_resolve_bare_
 
 
 # ---------------------------------------------------------------------------
-# 6. Fail-closed mode checks, all 16 profiles strict-clean, Neon grill/explain admitted
+# 6. Existing mode checks, all 19 profiles strict-clean, Neon grill/explain admitted
 # ---------------------------------------------------------------------------
 
 
-def test_compose_system_prompt_refuses_unknown_mode_and_all_16_profiles_strict_clean(
+def test_compose_system_prompt_refuses_unknown_mode_and_all_19_profiles_strict_clean(
     tmp_path, monkeypatch, capsys
 ):
     for eng in ("opencode", "claude", "antigravity"):
@@ -902,8 +924,11 @@ def test_compose_system_prompt_refuses_unknown_mode_and_all_16_profiles_strict_c
         assert exc_info.value.code == "invalid_argument"
 
     manifest = prompt_composer.load_manifest()
-    assert len(manifest.profiles) == 16
-    for pid in ("claude_desk_run", "agy_desk_run", "claude_desk_grill", "agy_desk_grill"):
+    assert len(manifest.profiles) == 19
+    for pid in (
+        "claude_desk_run", "agy_desk_run", "claude_desk_grill", "agy_desk_grill",
+        "opencode_desk_run", "opencode_desk_grill", "agy_cast_worker",
+    ):
         assert pid in manifest.profiles
     assert prompt_composer.check_all_profiles() == []
 

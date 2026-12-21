@@ -124,6 +124,7 @@ def test_u2_receipt_populated_from_start_and_resume_acts(tmp_path, monkeypatch):
         receipt_quick = tmp_path / "quick_receipt.json"
         monkeypatch.setattr(oc_seat, "load_provider_catalog", lambda path=None: _CATALOG)
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_rcpt_1"})
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
         # Direct _open_store_and_room override pointing at our in-memory store/room for main()
         monkeypatch.setattr(oc_seat, "_open_store_and_room", lambda **kw: (store, room, False))
         monkeypatch.setenv("OC_RECEIPT_FILE", str(receipt_quick))
@@ -210,6 +211,7 @@ def test_close_on_done_keep_open_and_oc_quick_fork_effort(monkeypatch):
 
         seq = {"n": 0}
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": f"ses_oc_{(seq.__setitem__('n', seq['n'] + 1) or seq['n'])}"})
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
         env = {"OPENCODE_SESSION_ID": "ses_mgr_c"}
 
         # quick default -> close_on_done=1; quick --keep-open -> 0; quick --standing-role -> 0

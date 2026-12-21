@@ -284,7 +284,7 @@ def test_catalog_and_native_projection_load_without_a_second_context_authority()
     assert projection
     for row in projection.values():
         assert set(row) == {
-            "backend", "model", "effort", "family", "launch", "quota_note", "doctrine_source",
+            "backend", "model", "effort", "family", "launch", "quota_note",
         }
 
 

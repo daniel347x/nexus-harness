@@ -403,40 +403,6 @@ def _read_carry_source(carry_file: str) -> str:
         ) from None
 
 
-def _prepare_start_fields(engine: str, choice: Any) -> dict[str, Any]:
-    """Validate launch fields for the single RB-3 engine answer, matching oc_seat.py."""
-    if engine in ("claude", "antigravity"):
-        validated = oc_seat._validate_engine_launch_choice(
-            engine,
-            agent=choice.agent,
-            model=choice.model,
-            variant=choice.variant,
-        )
-        eff_agent = validated.get("agent") or choice.agent
-        return {
-            "model": validated["canonical_model"],
-            "requested_model": validated["canonical_model"],
-            "effort": validated["effort"],
-            "agent": eff_agent,
-            "cwd": str(REPO_ROOT),
-            "system_prompt": oc_seat._compose_system_prompt(engine, mode="quick", agent=eff_agent),
-        }
-    model = choice.model
-    canonical = (
-        oc_backend.canonical_model_id("opencode", model.split("#", 1)[0])
-        if (isinstance(model, str) and "/" in model)
-        else model
-    )
-    return {
-        "model": model,
-        "requested_model": canonical,
-        "effort": choice.variant,
-        "agent": choice.agent,
-        "cwd": None,
-        "system_prompt": None,
-    }
-
-
 def _attest_job_actor(
     *,
     expected_bare_unit: str,
@@ -578,6 +544,12 @@ def _format_holder_line(entry: Mapping[str, Any]) -> str:
 # ------------------------------------------------------------------ Verb 2: hand-over
 
 
+# @beacon[
+#   id=oc-standing@hand_over,
+#   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Adopt or launch and seat the next standing holder through existing authority and handoff acts; fresh starts use the quick chooser and shared prepare_launch_inputs fields while preserving tenure, carry, outgoing-stop and M1 ownership.,
+# ]
 def hand_over(
     role: str,
     *,
@@ -761,6 +733,7 @@ def hand_over(
                 ladder=eff_ladder,
                 room=target_room,
                 catalog=eff_catalog,
+                prefer_quick=True,
             )
         except SeatChoiceError as err:
             raise StandingError(err.code, str(err), exit_code=EXIT_REFUSED) from None
@@ -802,7 +775,10 @@ def hand_over(
             }
 
         try:
-            start_fields = _prepare_start_fields(engine, choice)
+            start_fields = oc_seat.prepare_launch_inputs(
+                engine, mode="quick", agent=choice.agent,
+                model=choice.model, variant=choice.variant,
+            )
         except oc_backend.SeatError as err:
             raise StandingError(err.code or "launch_choice_invalid", str(err), exit_code=EXIT_REFUSED) from None
 
@@ -819,7 +795,7 @@ def hand_over(
                 requested_model=start_fields["requested_model"],
                 requested_ladder=choice.ladder,
                 requested_rung=choice.rung,
-                variant=start_fields["effort"],
+                variant=start_fields["variant"],
                 title=f"{cfg.title}-{next_number:03d}",
                 agent=start_fields["agent"],
                 row=cfg.row,
@@ -919,7 +895,7 @@ def hand_over(
 #   id=oc-standing@recover,
 #   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=The standing replacement owner: preserve stand-down tenure, ordinary stopped holders and the crash path; the attested lifecycle act starts and seats its named stuck-holder replacement through Core's cutoff admission, then uses the stop door for the outgoing engine.,
+#   comment=The standing replacement owner: preserve tenure, ordinary stopped holders and the crash path; select quick aliases and use shared prepared launch inputs before the existing attested start/seating act and outgoing stop door, without a separate OpenCode input builder.,
 # ]
 def recover(
     role: str | None = None,
@@ -1095,6 +1071,7 @@ def recover(
                     ladder=cfg.ladder,
                     room=target_room,
                     catalog=eff_catalog,
+                    prefer_quick=True,
                 )
                 route_target = choice.agent or choice.model
                 if not route_target:
@@ -1104,7 +1081,10 @@ def recover(
                     backend=engine,
                     own=Classification(standing_role=seat, row=cfg.row, launcher="oc_standing.start"),
                 )
-                start_fields = _prepare_start_fields(engine, choice)
+                start_fields = oc_seat.prepare_launch_inputs(
+                    engine, mode="quick", agent=choice.agent,
+                    model=choice.model, variant=choice.variant,
+                )
                 # Tx 1 (U2-P5 seating start, NO M1): records started_by_job + F5 X1 deadline:<S_new>:1.
                 s_new = eff_start(
                     store=target_store,
@@ -1117,7 +1097,7 @@ def recover(
                     requested_model=start_fields["requested_model"],
                     requested_ladder=choice.ladder,
                     requested_rung=choice.rung,
-                    variant=start_fields["effort"],
+                    variant=start_fields["variant"],
                     title=f"{cfg.title}-{next_number:03d}",
                     agent=start_fields["agent"],
                     row=cfg.row,
