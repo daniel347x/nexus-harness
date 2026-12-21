@@ -275,10 +275,9 @@ def test_build_prices_final_read_calls_before_inspect_meter_db(tmp_path: Path):
         "engine_session_id": "nat-final-read-1",
         "requested_model": "antigravity/gemini-4-neon",
         "effort": "xhigh",
-        "close_requested_at": now - 10.0,
+        # [ap:40QKKD] rev 5 §2.3/§6.4: stopped + gone triggers reversible final-read settlement (parked_marked).
+        "live_state": "stopped",
         "process": "gone",
-        "parked_reason": None,
-        "parked_generation": None,
         "generation": 1,
         "role": "worker",
         "program": None,
@@ -340,7 +339,8 @@ def test_build_prices_final_read_calls_before_inspect_meter_db(tmp_path: Path):
             sampler=_sampler_appends_step2,
             registry_path=reg_path,
         )
-        assert receipt["settlement"]["settled"] == 1
+        assert receipt["settlement"]["settled"] == 0
+        assert receipt["settlement"]["parked_marked"] == 1
         assert receipt["settlement"]["errors"] == []
         c2 = db.execute("SELECT api_proxy_usd FROM calls WHERE id='antigravity:nat-final-read-1:2'").fetchone()
         assert c2 is not None and c2["api_proxy_usd"] is not None and c2["api_proxy_usd"] > 0

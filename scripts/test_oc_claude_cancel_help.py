@@ -1,4 +1,4 @@
-"""Keep native close teaching aligned with its everyday-close owner."""
+"""Keep native close teaching aligned with its one stop-door owner ([ap:40QKKD] rev 5 §4.1)."""
 from __future__ import annotations
 
 import argparse
@@ -11,12 +11,12 @@ import pytest
 @pytest.mark.parametrize(
     "surface, teaching",
     [
-        ("module", "`cancel` delegates to `oc_seat.park_session` for everyday close"),
-        ("command", "park a non-Manager Claude session everyday"),
-        ("neon-module", "`close` delegates to `oc_seat.park_session` for everyday close"),
+        ("module", "`cancel` delegates to `oc_seat.stop_session`, the one stop door"),
+        ("command", "stop one non-Manager Claude session through the stop door"),
+        ("neon-module", "`close` delegates to `oc_seat.stop_session`, the one act-stop door"),
     ],
 )
-def test_cancel_help_names_everyday_park(surface, teaching):
+def test_cancel_help_names_stop_door(surface, teaching):
     """Read the real parser declarations without importing the native host."""
     path = Path(__file__).with_name("oc_agy.py" if surface == "neon-module" else "oc_claude.py")
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -31,3 +31,4 @@ def test_cancel_help_names_everyday_park(surface, teaching):
     text = namespace["build_parser"]().format_help() if surface == "command" else description
     text = " ".join(text.split())
     assert teaching in text
+    assert "park_session" not in text
