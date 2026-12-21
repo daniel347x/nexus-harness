@@ -97,6 +97,8 @@ async def _run_db_step_with_lock_retry(
     delay = 0.5
     warned = False
     while True:
+        if host.stopping:
+            return False, None
         try:
             return True, await host.run_db(fn)
         except Exception as exc:
