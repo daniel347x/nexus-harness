@@ -824,8 +824,9 @@ gate is not a guarantee of another successful start. The selected row is carried
 attempt, including its actual agent, model, effort, pool, pool reading, ladder and rung. A selection rung
 is not an attempt counter.
 
-`run_stage_seat` observes `Room.session` through `Room.open_state_watch`. A recorded `stop_kind` supplies done
-or attention; otherwise Claude or Neon process disappearance, or OpenCode `close_requested_at`, supplies gone.
+`run_stage_seat` observes `Room.session` through `Room.open_state_watch`. A nonblank recorded `stop_kind`
+supplies done or attention first. Otherwise Claude or Neon process disappearance supplies gone;
+OpenCode `live_state = stopped` supplies the distinct stopped end category.
 No terminal fact means waiting for a Room state change, with no unknown-state deadline or prose-error classifier.
 After an end, the role checks only its recorded attempt-scoped deliverable: nonblank
 `answer.md` or parseable finder match/none lines. Usable output is retained with its recorded end category.
