@@ -10,24 +10,58 @@
     if(start<0)throw Error('Missing actual function '+name);
     return text.slice(start,text.indexOf('\n'+indent+'}',start)+indent.length+2);
   };
+  const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const until=async predicate=>{for(let n=0;n<200;n++){if(predicate())return;await pause(5);}throw Error('Away status fixture did not settle');};
   try {
     for(const [kind,width] of [['desktop',1200],['phone',390],['phone',320]]) {
       const html=await(await fetch(new URL(kind==='phone'?'m.html':'index.html',base))).text();
       const page=await(await fetch(new URL(kind==='phone'?'m.js':'app.js',base))).text();
+      const fx=window.awayFixture={reads:0,ticks:[],reading:{ok:true,data:{mode:'not_holding',revision:null,
+        unit:{ok:true,active_state:'inactive'},writers:{ok:true,data:[]},report_message:null}}};
+      const mock='<script>const fx=parent.awayFixture;window.fetch=async()=>{fx.reads++;return new Response(JSON.stringify(fx.reading),{status:fx.reading.ok?200:503,headers:{"Content-Type":"application/json"}});};window.setInterval=(fn,ms)=>{if(ms===60000)fx.ticks.push(fn);return 1;};<\/script>';
       const loaded=new Promise(resolve=>{frame.onload=resolve;});
       frame.style.width=width+'px';
       frame.srcdoc=html.replace('<head>','<head><base href="'+base.href+'">')
         .replace(/href="\/(?!\/)/g,'href="'+base.href)
         .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'')
-        .replace('</body>','<script src="'+new URL('away-mode.js',base)+'"><\/script></body>');
+        .replace('</body>',mock+'<script src="'+new URL('titlebar-item.js',base)+'"><\/script><script src="'+new URL('away-mode.js',base)+'"><\/script></body>');
       await loaded;
       const w=frame.contentWindow,d=w.document,choice=d.querySelector('[data-away-emergency]');
       check(kind+' '+width+': actual unchecked emergency choice and shared module',choice&&!choice.checked&&!!w.OCAwayMode);
+      await until(()=>d.querySelector('[data-away-reading]')?.textContent.includes('Not holding'));
+      const controller=w.OCAwayMode.mountAwayMode(d);
+      check(kind+' '+width+': one mount reader and one 60-second cadence',fx.reads===1&&fx.ticks.length===1);
+      fx.reading={ok:true,data:{mode:'holding',revision:1,held_count:7,unit:{ok:false,error:'Fixture unit unavailable'},writers:{ok:false,error:{code:'writer_scan_failed',message:'Fixture writer unavailable'}},report_message:null}};
+      await fx.ticks[0]();
+      check(kind+' '+width+': shared mount displays exact Room count and separate diagnostic failures',
+        d.querySelector('[data-away-reading]').textContent.includes('Holding · 7')&&d.querySelector('[data-away-reading]').textContent.includes('writer_scan_failed'));
+      if(kind==='phone')check(kind+' '+width+': away status is outside the unchanged warning stack',
+        !d.querySelector('[data-phone-warning-list]').contains(controller.box));
+      fx.reading={ok:true,data:{mode:'catching_up',revision:2,member_count:11,through:38,arrived_since_release:3,pending_batch_aliases:2,
+        unit:{ok:true,active_state:'failed',exec_main_code:1,exec_main_status:2},writers:{ok:true,data:[{revision:2,chunk:0,
+          input_turn:{ok:true,data:{state:'turn_ended',source:'generation_drained',outcome:'ended_without_reply',error:null,reason:null}}}]},report_message:null}};
+      await controller.poll();
+      const reading=d.querySelector('[data-away-reading]').textContent;
+      check(kind+' '+width+': batch and later arrivals stay separate and terminal PARTIAL retains its source',
+        reading.includes('Active batch: 11 messages through M-38')&&reading.includes('Arrivals since release: 3')&&reading.includes('terminal PARTIAL')&&reading.includes('generation_drained'));
+      fx.reading={ok:false,error:{code:'core_read_failed',message:'Fixture Room unavailable'}};
+      await controller.poll();
+      check(kind+' '+width+': failed reading is unavailable rather than stale Holding or an invented mode',
+        d.querySelector('[data-away-reading]').textContent.includes('Away status unavailable')&&d.querySelector('[data-away-reading]').textContent.includes('core_read_failed')&&!d.querySelector('[data-away-reading]').textContent.includes('Holding · 7'));
+      const hiddenReads=fx.reads;
+      Object.defineProperty(d,'hidden',{configurable:true,value:true});
+      await fx.ticks[0]();
+      check(kind+' '+width+': hidden-page cadence makes no request',fx.reads===hiddenReads);
+      Object.defineProperty(d,'hidden',{configurable:true,value:false});
+      d.dispatchEvent(new w.Event('visibilitychange'));
+      await until(()=>fx.reads===hiddenReads+1);
+      check(kind+' '+width+': becoming visible makes one fresh status request',fx.reads===hiddenReads+1);
       choice.scrollIntoView({block:'center'});
       const rect=choice.getBoundingClientRect();
       check(kind+' '+width+': checkbox is contained and hit-test reachable',rect.width>0&&rect.left>=0&&rect.right<=width+1&&d.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)===choice);
+      const reads=fx.reads;
       choice.click();
-      check(kind+' '+width+': deliberate tap enables emergency without a status request',w.OCAwayMode.captureEmergency(d)===true);
+      check(kind+' '+width+': checkbox click enables emergency without another status request',w.OCAwayMode.captureEmergency(d)===true&&fx.reads===reads);
       let body;
       if(kind==='desktop') {
         const post=w.eval('(async '+functionSource(page,'postSendBody')+')');

@@ -71,3 +71,33 @@ test('the actual desktop structure gate retains its press-time emergency choice 
   assert.equal(pressed.emergency,true);
   assert.equal(pressed.target,'role:primary');
 });
+
+function awayModule() {
+  const module={exports:{}};
+  vm.runInNewContext(source('away-mode.js'),{module});
+  return module.exports;
+}
+test('the shared reading presents Room counts without combining the active batch and later arrivals', () => {
+  const away=awayModule();
+  assert.equal(away.readingView({ok:true,data:{mode:'holding',held_count:7}}).title,'Holding · 7');
+  const view=away.readingView({ok:true,data:{mode:'catching_up',revision:4,
+    member_count:11,through:38,arrived_since_release:3,pending_batch_aliases:2}});
+  assert.equal(view.title,'Catching up');
+  assert.ok(view.lines.includes('Active batch: 11 messages through M-38'));
+  assert.ok(view.lines.includes('Arrivals since release: 3'));
+  assert.ok(view.lines.includes('Pending batch aliases: 2'));
+  assert.equal(away.readingView({ok:true,data:{mode:'not_holding'}}).title,'Not holding');
+});
+test('the shared reading retains failed diagnostic envelopes and labels actual unit terminal PARTIAL', () => {
+  const writers={ok:false,error:{code:'writer_scan_failed',message:'Fixture exact scan error'}};
+  const unit={ok:true,active_state:'failed',exec_main_code:1,exec_main_status:2};
+  const view=awayModule().readingView({ok:true,data:{mode:'catching_up',writers,unit,report_message:null}});
+  assert.ok(view.diagnostics[1].includes(JSON.stringify(writers,null,2)));
+  assert.ok(view.lines.includes('Unit exit status 2: terminal PARTIAL for this invocation.'));
+  assert.equal(awayModule().readingView({ok:true,data:{mode:'catching_up'}}).lines.some(s=>s.includes('PARTIAL')),false);
+});
+test('a failed base reading stays unavailable with its named error, never Not holding', () => {
+  assert.throws(()=>awayModule().readingView({ok:false,error:{code:'core_read_failed',message:'Fixture unavailable'}}),
+    /core_read_failed: Fixture unavailable/);
+  assert.throws(()=>awayModule().readingView({ok:true,data:{}}),/mode was not recorded/);
+});

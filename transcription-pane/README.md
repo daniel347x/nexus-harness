@@ -3374,17 +3374,27 @@ with that id and choice returns the same Mail row. Emergency bypasses only the a
 the selected native delivery, exact target, door/provenance, purge and lifecycle rules remain.
 It does **not** release the hold, prove delivery or prove that the Manager handled the message.
 
-This private implementation leg supplies the explicit emergency path only. Hold/Release/Retry,
-the Room-derived count and writer/unit diagnostics still await the product adapter and shared
-request-door correction. They are not represented as working or live by this section.
+The shared status display reads `GET /api/away/status`, which delegates to Line A's
+`oc_away.status(room)` through a fresh `app_room_hub.open_room()`. It shows **Not holding**,
+**Holding · N**, or **Catching up**, with the active batch and later arrivals kept separate.
+Source details retain the adapter's unit, writer and report envelopes, including unavailable
+reads, exact input-turn sources and terminal unit exit status 2. A failed base read replaces
+the mode with **Away status unavailable**, never a guessed mode. Reads happen on mount,
+visibility and one visible-page 60-second cadence. The phone status sits outside its unchanged
+warning stack.
+
+This is private source work. The status route still needs Line A's adapter to be integrated;
+its focused route tests substitute that unpublished owner boundary. Hold/Release/Retry and
+ordinary Send's release act still await the shared request-door correction. They are not
+represented as working or live by this section.
 After approved integration and activation, the Manager must run
 `transcription-pane/start.sh restart`, verify its running source, then reload desktop and `/m`.
 No local source commit or isolated browser fixture is a deployment receipt.
 
 Focused checks are `tests/test_manager_away.py`, `tests/away-mode.test.cjs`,
 `tests/composer-delivery.test.cjs` and the `away-mode` browser suite. The browser fixture
-uses actual page markup and actual body-builder functions with inert transport at desktop,
-390 px and 320 px widths. It is not a complete Hold/Release flow, live Mail delivery,
+uses actual page markup, the shared status mount and actual body-builder functions with inert
+transport at desktop, 390 px and 320 px widths. It is not a complete Hold/Release flow, live Mail delivery,
 physical iPhone or WebKit acceptance.
 
 ### Send integrity and evidence boundaries

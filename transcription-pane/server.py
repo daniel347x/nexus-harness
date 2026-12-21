@@ -2695,6 +2695,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
 
     # @beacon[
+    #   id=opc-pane@Handler._away_status_route,
+    #   slice_labels=opc-away,opc-app-surface,
+    #   kind=ast,
+    #   comment=Read-only GET /api/away/status delegates to the single oc_away.status adapter inside app_room_hub.open_room; preserve its base and diagnostic envelopes without counting, parsing writer keys or inventing a mode. A Room open/read failure is named away_status_unavailable.,
+    # ]
+    def _away_status_route(self, query):
+        if self.command != "GET":
+            raise ReaderError(405, "method", "away status is GET only")
+        import app_room_hub
+        import oc_away
+        try:
+            with app_room_hub.open_room() as room:
+                answer = oc_away.status(room)
+        except app_room_hub.RoomUnavailableError as error:
+            raise ReaderError(503, "away_status_unavailable", str(error)) from error
+        return self._json(200 if answer.get("ok") is True else 503, answer)
+
+    # @beacon[
     #   id=opc-pane@Handler._send_route,
     #   slice_labels=opc-pane,opc-app-surface,opc-mail,opc-session-lifecycle,opc-away,
     #   kind=ast,
@@ -3904,6 +3922,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/program-seal": self._program_seal_route, "/api/view/roots": self._view_roots_route,
             "/api/conversation/binding": self._conversation_binding,
             "/api/send": self._send_route, "/api/session/close": self._close_press,
+            "/api/away/status": self._away_status_route,
             "/api/opencode/model": self._opencode_model_route,
             "/api/usage": self._usage_route, "/api/telemetry": self._telemetry_route,
         }

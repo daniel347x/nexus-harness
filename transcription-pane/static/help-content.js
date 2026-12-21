@@ -1237,6 +1237,7 @@ window.opcHelpContent = {
         cards: [
           {cat: 'steer', title: 'Emergency Send in the main composer', lines: [
             'The unchecked Emergency Send choice beside the desktop or phone main Send explicitly bypasses only the away hold. It does not release the hold, change the chosen native delivery or bypass the target and lifecycle rules. The checkbox needs no successful away-status read. Mail acceptance is not proof that the Manager handled it.',
+            'The Mail hold status shows Not holding, Holding with the Room count, or Catching up. Its source details keep the active batch separate from later arrivals and show the actual unit, writer and report readings. Away status unavailable is a read failure, not a change of mode.',
           ]},
           {cat: 'steer', title: '📨 A steer: you tell an agent', lines: [
             'Into a program\'s Conductor, one of its workers, or a fork still at work. Labelled with its true sender: `Dan rules: …` only when it is your ruling, relayed. When the Manager adds its own reading, that follows your words in a block labelled `Manager-Session-NNN adds (its reading, not Dan\'s):`, and the conversation view shows the block inside the steer\'s body.',

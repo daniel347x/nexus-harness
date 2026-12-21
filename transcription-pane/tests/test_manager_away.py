@@ -5,6 +5,9 @@ No production store, native process, service invocation or credential is used.
 from __future__ import annotations
 
 import pytest
+from contextlib import contextmanager
+import sys
+from types import SimpleNamespace
 
 from test_app_send_and_operations import dan_door, verifier
 from test_send_http_mail_adapter import (
@@ -16,6 +19,8 @@ from test_send_http_mail_adapter import (
 from engine.msg.away import ManagerAway
 from engine.room import Room
 from engine.state.messages import emergency_key
+import app_room_hub
+import server
 
 
 OPERATION = "00000000-0000-4000-8000-000000000008"
@@ -73,3 +78,57 @@ def test_emergency_flag_requires_a_boolean_before_mail(app, tmp_path, monkeypatc
         assert Room.over(store).message_by_key("bad-emergency")["ok"] is False
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("base_ok", [False, True], ids=["failed_base", "diagnostic_failure"])
+def test_away_status_route_preserves_the_single_adapter_envelope(app, tmp_path, monkeypatch, base_ok):
+    """Only the unpublished product adapter is substituted; the Room open/read/close is real."""
+    store, _proc = _open_full_store(tmp_path, monkeypatch)
+    try:
+        calls = []
+        real_open = app_room_hub.open_room
+        @contextmanager
+        def scoped_room():
+            with real_open(store.path) as room:
+                calls.append(room)
+                yield room
+            calls.append("closed")
+        monkeypatch.setattr(app_room_hub, "open_room", scoped_room)
+        failure = {"ok": False, "error": {"code": "writer_read_failed", "message": "Fixture read unavailable"}}
+        def status(room):
+            assert isinstance(room, Room)
+            if not base_ok:
+                return failure
+            answer = room.manager_away()
+            answer["data"].update(unit={"ok":False,"error":"Fixture unit unavailable"},
+                                  writers=failure,report_message=None)
+            return answer
+        monkeypatch.setitem(sys.modules, "oc_away", SimpleNamespace(status=status))
+        srv = app(store=store)
+        code, answer = srv.call("GET", "/api/away/status")
+        assert code == (200 if base_ok else 503), answer
+        if base_ok:
+            assert answer["data"]["mode"] == "not_holding"
+            assert answer["data"]["revision"] is None
+            assert answer["data"]["writers"] == failure
+            assert answer["data"]["unit"] == {"ok":False,"error":"Fixture unit unavailable"}
+        else:
+            assert answer == failure
+        assert len(calls) == 2 and calls[-1] == "closed"
+        assert server.write_class("/api/away/status") is None
+        assert "/api/away/status" not in server.MUTATION_PATHS
+    finally:
+        store.close()
+
+
+def test_away_status_route_names_an_unavailable_room_without_a_mode(app, monkeypatch):
+    @contextmanager
+    def failed_room():
+        raise app_room_hub.RoomUnavailableError("Fixture Room cannot be opened")
+        yield
+    monkeypatch.setattr(app_room_hub, "open_room", failed_room)
+    monkeypatch.setitem(sys.modules, "oc_away", SimpleNamespace(status=lambda _room: pytest.fail("no fallback")))
+    code, answer = app().call("GET", "/api/away/status")
+    assert code == 503 and answer["status"] == "away_status_unavailable", answer
+    assert "Fixture Room cannot be opened" in answer["error"]
+    assert "data" not in answer
