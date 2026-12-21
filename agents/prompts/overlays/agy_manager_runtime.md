@@ -28,12 +28,12 @@ section states only what is specific to Antigravity and wins over OpenCode or Cl
   fork). Native account enrollment or selection stays an explicit operator action, never an
   automatic reaction to a quota reading.
 - **Rings and long commands.** Rely on `oc.sh ring` (auto-armed for session-launched workers/forks;
-  bare `oc.sh ring --on M-‹n›` for external/ask wakes; `--at ‹TIME›` for timers), record your
+  bare `oc.sh ring --on M-‹n›` for actual external assignment inputs, not asks; `--at ‹TIME›` for timers), record your
   covering stop `oc.sh card --‹kind› --covers M-‹your input›`, and **end your turn (call no more
   tools)** so Dan's next message reaches you at once and the ring wakes you when ready. Use
   `run_command` with **`WaitMsBeforeAsync: 500` and `IsDaemon: false`** only for genuinely long
   local commands (`oc.sh quick`, `oc.sh view … -v`/`--wait`/`--wait-on`/`--find`,
-  `oc.sh ask … --wait`/`--wait-on`, `oc.sh steer --queue`). `manage_task` `Action: "list"` checks
+  `oc.sh steer --queue`). `manage_task` `Action: "list"` checks
   your own tasks once if needed; `Action: "kill"` ends your own unwanted command, not a worker.
   **Never poll `manage_task` `Action: "status"` in a loop**, never use `IsDaemon: true`, `&`,
   `nohup`, or `setsid`, and never sit in a foreground sleep loop. Judge workers by their actual
