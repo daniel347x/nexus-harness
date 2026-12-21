@@ -400,7 +400,7 @@ def test_recover_eligible_unheld_closed_gone_holds_alive_not_known(
 
     # Act-stopped OpenCode inbox holder is NOT replaced (mail wakes it: noop/stopped, §5.4).
     with store.write("state") as tx:
-        tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = 'oc-inbox-1'")
+        tx.execute("UPDATE sessions SET live_state = 'stopped', stop_act_generation = 0 WHERE id = 'oc-inbox-1'")
     res_stopped = oc_standing.recover(
         role="inbox",
         store=store,
