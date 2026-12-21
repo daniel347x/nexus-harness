@@ -35,6 +35,9 @@ SPREAD_SITES = {
     "scripts/oc_seat.py:launch": "test_so20_sub_session_birth.py::test_app_style_launch_without_cwd_or_prompt_gets_the_manager_launch_spec",
     "scripts/oc_seat.py:antigravity": "test_so20_sub_session_birth.py::test_app_style_launch_without_cwd_or_prompt_gets_the_manager_launch_spec",
     "scripts/oc_seat.py:resume": "test_host_call_sites_contract.py::test_resume_params_fit_the_host",
+    "scripts/oc_seat.py:close_session": "test_host_call_sites_contract.py::test_stop_receipt_spread_params_fit_the_host",
+    "scripts/oc_handoff.py:close_session": "test_host_call_sites_contract.py::test_stop_receipt_spread_params_fit_the_host",
+    "scripts/oc_handoff.py:antigravity": "test_host_call_sites_contract.py::test_stop_receipt_spread_params_fit_the_host",
     "scripts/claude_manager_headless.py:launch": "test_host_call_sites_contract.py::test_cli_manager_launch_params_fit_the_host",
     "scripts/oc_claude.py:launch": "UNCOVERED: params built by build_launch_params-style dict; listed for the next pass",
     "scripts/oc_claude_accounts.py:use_account": "UNCOVERED: label/expected_version dict; listed for the next pass",
@@ -100,6 +103,33 @@ def test_literal_host_call_names_fit_the_host(rel, line, verb, node):
         return
     extra = {"peer_sock": None} if verb in ("use_account", "interrupt_all") else {}
     ipc_params_fit(HOST_TARGETS[verb], f"{rel}:{line} {verb}", params, **extra)
+
+
+@pytest.mark.parametrize("adapter", ["shared", "handoff"])
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+def test_stop_receipt_spread_params_fit_the_host(adapter, engine):
+    """Exercise each receipt-bearing spread through the real host and Neon dispatchers."""
+    import oc_handoff
+    import oc_seat
+    from host_contract import ContractHost
+
+    target = "cc-contract" if engine == "claude" else "agy-contract"
+    method = "stop_session" if engine == "claude" else "antigravity:close"
+    result = {"status": "already_absent"}
+    host = ContractHost({method: result})
+    receipt = {"stop_id": "contract-stop", "generation": 3, "finish_mode": "immediate"}
+    if adapter == "shared":
+        answer = oc_seat._stop_session_engine(engine, target, 3, host=host, stop_receipt=receipt)
+    else:
+        answer = oc_handoff._stop_engine_process(
+            target, engine, generation=3, host=host, stop_receipt=receipt,
+        )
+    assert answer == result
+    assert host.reached == [(method, {
+        "session_id": target, "generation": 3, "stop_id": "contract-stop",
+        "entry_point": "host.close_session" if engine == "claude" else "antigravity.close",
+        "requester": None,
+    })]
 
 
 def test_resume_params_fit_the_host():

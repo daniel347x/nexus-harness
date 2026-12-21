@@ -125,9 +125,9 @@ def test_p5_migrated_carrier_store_preserves_messages_and_resumes_parked_claude(
         )
         old_foreign_keys = inbound()
         assert len(old_foreign_keys) == 4
-        assert schema.ensure(store) == 17
+        assert schema.ensure(store) == 18
         floors = store.read("SELECT min_reader_version, min_writer_version FROM engine_schema WHERE name = 'state'")[0]
-        assert tuple(floors) == (17, 17)
+        assert tuple(floors) == (17, 18)
         assert [tuple(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == old_messages
         assert [tuple(row) for row in store.read(
             "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages' ORDER BY name"
@@ -380,17 +380,29 @@ def test_p24_explicit_close_retires_deadline_while_rule_c_keeps_single_shot_and_
                     (sid, head),
                 )
 
-        # 1. Explicit close by primary retires deadline_id immediately despite owes_work == True; repeat close changes 0 rows.
+        def expected_act(tx, result, sid, actor, at, changed):
+            receipt = Room.over(store).stop_receipt(result["stop_id"], tx=tx)["data"]
+            assert (receipt["session_id"], receipt["actor"], receipt["recorded_at"], receipt["finish_mode"]) == (
+                sid, actor, at, "immediate",
+            )
+            return {
+                "session": sid, "changed": changed, "status": "stopped" if changed else "already_stopped",
+                "explicit_closed": None, "explicit_close_recorded": False,
+                "stop_id": receipt["stop_id"], "finish_mode": "immediate", "stop_receipt": receipt,
+            }
+
+        # 1. Explicit close retires deadline_id despite owed work; a repeat adds only its new receipt.
         with store.write(park_write_modules()) as tx:
             assert sessions.owes_work(tx, "w-explicit") is True
             res1 = sessions.mark_stopped(tx, session="w-explicit", cause="act", by="ses-primary", env={}, now=30.0)
-            assert res1 == {"session": "w-explicit", "changed": True, "status": "stopped",
-                            "explicit_closed": None, "explicit_close_recorded": False}
+            assert res1 == expected_act(tx, res1, "w-explicit", "ses-primary", 30.0, True)
             changes_before = tx.execute("SELECT total_changes()").fetchone()[0]
+            session_before = dict(tx.execute("SELECT * FROM sessions WHERE id = 'w-explicit'").fetchone())
             res2 = sessions.mark_stopped(tx, session="w-explicit", cause="act", by="ses-primary", env={}, now=31.0)
-            assert res2 == {"session": "w-explicit", "changed": False, "status": "already_stopped",
-                            "explicit_closed": None, "explicit_close_recorded": False}
-            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_before
+            assert res2 == expected_act(tx, res2, "w-explicit", "ses-primary", 31.0, False)
+            assert res2["stop_id"] != res1["stop_id"]
+            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_before + 1
+            assert dict(tx.execute("SELECT * FROM sessions WHERE id = 'w-explicit'").fetchone()) == session_before
 
         # 2. Explicit close via attested App Close also retires deadline_id immediately despite owes_work == True.
         _setup_cgroup(tmp_path, monkeypatch, "oc-manager-app")
@@ -398,16 +410,14 @@ def test_p24_explicit_close_retires_deadline_while_rule_c_keeps_single_shot_and_
             res_app = sessions.mark_stopped(
                 tx, session="w-explicit-app", cause="act", actor="app:oc-manager-app", door="app:close", env={}, now=30.0
             )
-            assert res_app == {"session": "w-explicit-app", "changed": True, "status": "stopped",
-                               "explicit_closed": None, "explicit_close_recorded": False}
+            assert res_app == expected_act(tx, res_app, "w-explicit-app", "app:oc-manager-app", 30.0, True)
 
         # 3. Rule C idle stop via attested job:oc-lifecycle keeps single-shot deadline_id waiting while owes_work == True.
         _setup_cgroup(tmp_path, monkeypatch, "oc-lifecycle")
         with store.write(park_write_modules()) as tx:
             assert sessions.owes_work(tx, "w-rule-c") is True
             res_rc = sessions.mark_stopped(tx, session="w-rule-c", cause="act", actor="job:oc-lifecycle", env={}, now=35.0)
-            assert res_rc == {"session": "w-rule-c", "changed": True, "status": "stopped",
-                              "explicit_closed": None, "explicit_close_recorded": False}
+            assert res_rc == expected_act(tx, res_rc, "w-rule-c", "job:oc-lifecycle", 35.0, True)
 
         # 4. Crash reconciliation (cause='gone') keeps deadline_id waiting.
         with store.write("state") as tx:
@@ -420,16 +430,15 @@ def test_p24_explicit_close_retires_deadline_while_rule_c_keeps_single_shot_and_
         assert states[d_crash] == ("waiting", None)
 
         # 5. Later explicit close on already-Rule-C-stopped w-rule-c returns already_stopped AND retires waiting deadline_id,
-        #    and a subsequent repeat explicit close changes 0 rows.
+        #    and a subsequent repeat adds only its new receipt.
         with store.write(park_write_modules()) as tx:
             res_after = sessions.mark_stopped(tx, session="w-rule-c", cause="act", by="ses-primary", env={}, now=40.0)
-            assert res_after == {"session": "w-rule-c", "changed": False, "status": "already_stopped",
-                                 "explicit_closed": None, "explicit_close_recorded": False}
+            assert res_after == expected_act(tx, res_after, "w-rule-c", "ses-primary", 40.0, False)
             changes_after = tx.execute("SELECT total_changes()").fetchone()[0]
             res_repeat = sessions.mark_stopped(tx, session="w-rule-c", cause="act", by="ses-primary", env={}, now=41.0)
-            assert res_repeat == {"session": "w-rule-c", "changed": False, "status": "already_stopped",
-                                  "explicit_closed": None, "explicit_close_recorded": False}
-            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_after
+            assert res_repeat == expected_act(tx, res_repeat, "w-rule-c", "ses-primary", 41.0, False)
+            assert res_repeat["stop_id"] != res_after["stop_id"]
+            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_after + 1
 
         states2 = {row["id"]: (row["state"], row["returned_why"]) for row in store.read("SELECT * FROM messages")}
         assert states2[d_rc] == ("returned", "retired")
