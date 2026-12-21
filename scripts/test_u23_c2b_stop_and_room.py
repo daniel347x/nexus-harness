@@ -412,7 +412,7 @@ def test_wo4_sessions_stop_wakes_via_open_state_watch_with_zero_sleep(
         t.join(timeout=5.0)
         assert not t.is_alive()
 
-        assert res == {"covered_seq": 1, "changed": True, "closes": [], "seal": None}
+        assert res == {"covered_seq": 1, "changed": True, "closes": [], "seal": None, "stop_receipts": []}
         # Watch MUST be armed before the first Room.message read.
         assert events[0] == "open_state_watch"
         assert events.count("room.message") >= 2
@@ -453,7 +453,7 @@ def test_wo4_sessions_stop_in_memory_clear_vs_blocking_and_room_error(monkeypatc
 
         # 1. In-memory store when covers is already clear succeeds immediately.
         res = state_sessions.stop(store, caller="ses_mem", covers=m_passed["id"], kind="done", env={}, now=120.0)
-        assert res == {"covered_seq": 1, "changed": True, "closes": [], "seal": None}
+        assert res == {"covered_seq": 1, "changed": True, "closes": [], "seal": None, "stop_receipts": []}
 
         # 2. In-memory store when covers is not_found exits wait cleanly so tx raises normal covers_not_passed refusal.
         with pytest.raises(StateRefused) as exc_nf:

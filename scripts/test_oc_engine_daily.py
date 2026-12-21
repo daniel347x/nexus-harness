@@ -575,10 +575,14 @@ def test_daily_default_cutoff_delegates_to_shared_oc_seat_stop_checks_changed_an
         assert ("agy-daily-fail", True, False) in room_session_calls
 
         # Shared oc_seat._stop_session_engine called exact host IPC verbs with generation outside SQLite tx.
-        assert ("close_session", {"session_id": "cc-daily-g4", "generation": 4}, True) in host_calls
+        assert ("close_session", {
+            "session_id": "cc-daily-g4", "generation": 4,
+            "stop_id": Room.over(store).stop_receipts("cc-daily-g4")["items"][0]["stop_id"],
+        }, True) in host_calls
         assert (
             "antigravity",
-            {"operation": "close", "session_id": "agy-daily-fail", "generation": 2},
+            {"operation": "close", "session_id": "agy-daily-fail", "generation": 2,
+             "stop_id": Room.over(store).stop_receipts("agy-daily-fail")["items"][0]["stop_id"]},
             True,
         ) in host_calls
 

@@ -252,9 +252,10 @@ def external(store, monkeypatch):
             raise value
         return value
 
-    def stop(sid: str, *, store=None, room=None, host=None, env=None, attested_actor=False):
+    def stop(sid: str, *, store=None, room=None, host=None, env=None, attested_actor=False, entry_point):
         assert store is not None and store._tx is None
         assert attested_actor is True
+        assert entry_point in ("oc_lifecycle.rule_b", "oc_lifecycle.rule_c")
         if sid in state.stop_raises:
             raise state.stop_raises[sid]
         state.before_stop.append(_row(store, sid))
@@ -263,7 +264,7 @@ def external(store, monkeypatch):
         with store.write(park_write_modules()) as tx:
             result = sessions.mark_stopped(
                 tx, session=sid, cause="act", actor=f"job:{name}",
-                attested_actor=True, env=env, now=NOW,
+                attested_actor=True, env=env, now=NOW, entry_point=entry_point,
             )
         state.stops.append(sid)
         answer = {

@@ -302,17 +302,21 @@ def test_seal_run_records_landed_writes_and_warns_on_finish_stop_errors(
     finally:
         store_a.close()
 
-    # Case (b): programs.seal commits, capture lands in step (2), then step (3) caller's own engine stop raises.
+    # Case (b): an external member's stop fails; capture still lands and self-close never aborts.
     store_b = _open_full_seal_store("case_b")
     try:
         _seed_program(store_b, PROG, lifecycle="open")
         env_b = _seed_session(store_b, "ses_lead", program=PROG, seat=f"program:{PROG}", holds_seat=1, engine="opencode")
+        _seed_session(store_b, "ses_worker", program=PROG, engine="opencode")
         wf_b = _FakeWorkflowy({
             ("anchor", "point.capture"): {"success": True, "detail": {"ap_id": "[ap:SEAL33]"}},
         })
 
-        def failing_own_stop(sid: str, gen: int | None) -> None:
-            raise RuntimeError(f"caller stop failed for {sid}")
+        attempted = []
+
+        def failing_member_stop(sid: str, gen: int | None) -> None:
+            attempted.append((sid, gen))
+            raise RuntimeError(f"member stop failed for {sid}")
 
         buf_b = io.StringIO()
         rc_b = asyncio.run(
@@ -322,7 +326,7 @@ def test_seal_run_records_landed_writes_and_warns_on_finish_stop_errors(
                 env=env_b,
                 room=_RunRoom(store_b),
                 wf=wf_b,
-                engine_stop=failing_own_stop,
+                engine_stop=failing_member_stop,
                 out=buf_b,
             )
         )
@@ -331,7 +335,12 @@ def test_seal_run_records_landed_writes_and_warns_on_finish_stop_errors(
         assert payload_b["ok"] is True
         assert payload_b["refusal"] is None
         assert payload_b["writes"] == ["programs.seal", "capture"]
-        assert any("caller stop failed for ses_lead" in warning for warning in payload_b["warnings"])
+        assert any("member stop failed for ses_worker" in warning for warning in payload_b["warnings"])
+        assert attempted == [("ses_worker", 1)]
+        receipt = Room.over(store_b).stop_receipts("ses_lead")["items"][0]
+        assert (receipt["finish_mode"], receipt["result"]) == (
+            "after_turn", {"status": "no_abort", "engine": "opencode"},
+        )
     finally:
         store_b.close()
 

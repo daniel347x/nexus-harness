@@ -897,10 +897,13 @@ def test_failed_start_closes_its_own_row_and_calls_x6(tmp_path, monkeypatch):
             assert row["close_requested_by"] is None  # [ap:40QKKD] rev 5 §2.1
             assert x22_calls == [{"session": "cc-fail-1", "parker": "claude-host", "now": 700.0}]  # [ap:40QKKD] rev 5 §5.5
 
-            # Calling close_failed_start a second time is an idempotent no-op (no second X22; returns supplied now since close_requested_at is retired; [ap:40QKKD] rev 5 §2.1/§4.1).
+            # The state mark is idempotent; each actual act still runs X22 and retains its own receipt.
             again = sessions.close_failed_start(tx, session="cc-fail-1", now=750.0)
             assert again == 750.0
-            assert len(x22_calls) == 1
+            assert x22_calls == [
+                {"session": "cc-fail-1", "parker": "claude-host", "now": 700.0},
+                {"session": "cc-fail-1", "parker": "claude-host", "now": 750.0},
+            ]
 
             # Missing session refuses no_session_row.
             with pytest.raises(StateRefused) as exc:

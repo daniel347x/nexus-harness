@@ -17,6 +17,7 @@ import pytest
 
 from engine import identity
 from engine.identity import INIT_CGROUP_NS
+from engine.room import Room
 from engine.state import (
     CoreExtensions,
     FillerLoadError,
@@ -32,6 +33,15 @@ from engine.state import (
     sessions,
 )
 from engine.store import Store
+
+
+def _only_stop_receipt(store, sid, *, tx=None):
+    answer = Room.over(store).stop_receipts(sid, tx=tx)
+    assert answer["ok"], answer
+    assert len(answer["items"]) == 1
+    receipt = answer["items"][0]
+    assert receipt["session_id"] == sid and receipt["intent_kind"] == "core_act"
+    return receipt
 
 
 _CATALOG: dict[str, Any] = {
@@ -839,7 +849,7 @@ def test_stop_waits_on_passing_then_covers(tmp_path):
         res = sessions.stop(store, caller="ses_w1", covers=mid, kind="done", env={}, now=120.0, poll_interval=0.01)
         t.join(timeout=5.0)
 
-        assert res == {"covered_seq": 1, "changed": True, "closes": [], "seal": None}
+        assert res == {"covered_seq": 1, "changed": True, "closes": [], "seal": None, "stop_receipts": []}
         row = store.read("SELECT covered_seq, stop_kind, stopped_at FROM sessions WHERE id = 'ses_w1'")[0]
         assert row["covered_seq"] == 1
         assert row["stop_kind"] == "done"
@@ -906,7 +916,12 @@ def test_stop_close_parks_own_session_everyday_in_the_same_transaction(tmp_path,
             _mark_passed(tx, m1["id"], passed_to="ses_w1", passed_seq=1)
 
         res = sessions.stop(store, caller="ses_w1", covers=m1["id"], kind="partial", close=True, env={}, now=200.0)
-        assert res == {"covered_seq": 1, "changed": True, "closes": [("ses_w1", None)], "seal": None}
+        receipt = _only_stop_receipt(store, "ses_w1")
+        assert (receipt["actor"], receipt["finish_mode"]) == ("ses_w1", "after_turn")
+        assert res == {
+            "covered_seq": 1, "changed": True, "closes": [("ses_w1", None)], "seal": None,
+            "stop_receipts": [receipt],
+        }
         row = store.read("SELECT * FROM sessions WHERE id = 'ses_w1'")[0]
         assert row["covered_seq"] == 1
         assert row["stop_kind"] == "partial"
@@ -943,9 +958,13 @@ def test_request_close_once(tmp_path, monkeypatch):
 
             changes_after_first = tx.execute("SELECT total_changes()").fetchone()[0]
             r2 = sessions.mark_stopped(tx, session="ses_w1", cause="act", by="ses_mgr", env={}, now=400.0)
+            receipt = Room.over(store).stop_receipt(r2["stop_id"], tx=tx)["data"]
+            assert (receipt["actor"], receipt["recorded_at"], receipt["finish_mode"]) == ("ses_mgr", 400.0, "immediate")
+            assert r2["stop_id"] != r1["stop_id"]
             assert r2 == {"session": "ses_w1", "changed": False, "status": "already_stopped",
-                          "explicit_closed": None, "explicit_close_recorded": False}
-            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_after_first
+                          "explicit_closed": None, "explicit_close_recorded": False,
+                          "stop_id": receipt["stop_id"], "finish_mode": "immediate", "stop_receipt": receipt}
+            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_after_first + 1
             assert len(x22_calls) == 2 and x22_calls[1]["parker"] == "ses_mgr"
 
             # cause='gone' runs zero X22 hooks.
@@ -1042,6 +1061,7 @@ def test_seal_returns_waiting_messages():
                 "returned": [f"M-{m_prog['id']}", f"M-{m_sess['id']}"],
                 "closed": [("ses_w1", None)],
                 "tenures_ended": [],
+                "stop_receipts": [_only_stop_receipt(store, "ses_w1", tx=tx)],
             }
 
             for mid in (m_prog["id"], m_sess["id"]):
@@ -1767,7 +1787,7 @@ def test_stop_already_covered_input_is_total_noop(tmp_path, monkeypatch):
         res_new = sessions.stop(
             store, caller="ses_qlead", covers=m_new["id"], kind="waiting", stance_note="holding", env={}, now=200.0,
         )
-        assert res_new == {"covered_seq": 2, "changed": True, "closes": [], "seal": None}
+        assert res_new == {"covered_seq": 2, "changed": True, "closes": [], "seal": None, "stop_receipts": []}
         assert hook_hits == {"X5": 1, "X6": 0, "X7": 0}
 
         # Now an older --done + --close + stance stop covering seq=1 arrives -> TOTAL NO-OP FIRST!
@@ -1782,7 +1802,7 @@ def test_stop_already_covered_input_is_total_noop(tmp_path, monkeypatch):
             env={},
             now=250.0,
         )
-        assert res_old == {"covered_seq": 2, "changed": False, "closes": [], "seal": None}
+        assert res_old == {"covered_seq": 2, "changed": False, "closes": [], "seal": None, "stop_receipts": []}
         assert hook_hits == {"X5": 1, "X6": 0, "X7": 0}
 
         sess = store.read(
@@ -2017,6 +2037,9 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
             "returned": [f"M-{mq1_wait_prog['id']}", f"M-{mq1_wait_worker['id']}"],
             "closed": [("ses_q1_lead", None), ("ses_q1_worker", None)],
             "tenures_ended": ["program:[ap:QS0001]"],
+            "stop_receipts": [
+                _only_stop_receipt(store, "ses_q1_lead"), _only_stop_receipt(store, "ses_q1_worker"),
+            ],
         }
         p1 = store.read("SELECT lifecycle, sealed_at, sealed_by, stance FROM programs WHERE id = '[ap:QS0001]'")[0]
         assert p1["lifecycle"] == "sealed"
@@ -2049,6 +2072,7 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
             "returned": [],
             "closed": [("ses_q2_lead", None)],
             "tenures_ended": ["program:[ap:QS0002]"],
+            "stop_receipts": [_only_stop_receipt(store, "ses_q2_lead")],
         }
         p2 = store.read("SELECT lifecycle, sealed_by FROM programs WHERE id = '[ap:QS0002]'")[0]
         assert p2["lifecycle"] == "sealed" and p2["sealed_by"] == "ses_q2_lead"
@@ -2059,7 +2083,10 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         x6_calls.clear()
         x7_calls.clear()
         res_q3 = sessions.stop(store, caller="ses_q3_lead", covers=mq3_done["id"], kind="done", env={}, now=300.0)
-        assert res_q3 == {"covered_seq": 1, "changed": True, "closes": [("ses_q3_lead", None)], "seal": None}
+        assert res_q3 == {
+            "covered_seq": 1, "changed": True, "closes": [("ses_q3_lead", None)], "seal": None,
+            "stop_receipts": [_only_stop_receipt(store, "ses_q3_lead")],
+        }
         p3 = store.read("SELECT lifecycle, sealed_at, sealed_by, stance FROM programs WHERE id = '[ap:QS0003]'")[0]
         assert p3["lifecycle"] == "open"
         assert p3["sealed_at"] is None and p3["sealed_by"] is None
@@ -2078,7 +2105,7 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         x6_calls.clear()
         x7_calls.clear()
         res_f4 = sessions.stop(store, caller="ses_f4_lead", covers=mf4_done["id"], kind="done", env={}, now=350.0)
-        assert res_f4 == {"covered_seq": 1, "changed": True, "closes": [], "seal": None}
+        assert res_f4 == {"covered_seq": 1, "changed": True, "closes": [], "seal": None, "stop_receipts": []}
         p4 = store.read("SELECT lifecycle, sealed_at, stance FROM programs WHERE id = '[ap:FS0004]'")[0]
         assert p4["lifecycle"] == "open" and p4["sealed_at"] is None and p4["stance"] == "done"
         assert store.read("SELECT holds_seat, close_requested_at FROM sessions WHERE id = 'ses_f4_lead'")[0]["holds_seat"] == 1
@@ -2456,7 +2483,10 @@ def test_done_close_returns_program_gone_ring_and_keeps_paced_notice(engine, clo
             store, caller="notice_lead", covers=seated["seat_input"], kind="done",
             close=close, env=env, now=200.0,
         )
-        assert answer == {"covered_seq": 1, "changed": True, "closes": [("notice_lead", 1)], "seal": None}
+        assert answer == {
+            "covered_seq": 1, "changed": True, "closes": [("notice_lead", 1)], "seal": None,
+            "stop_receipts": [_only_stop_receipt(store, "notice_lead")],
+        }
         with store.write("state") as tx:
             ring = dict(tx.execute("SELECT * FROM messages WHERE id = ?", (seated["gone_ring_id"],)).fetchone())
             assert (ring["state"], ring["returned_why"]) == ("returned", "retired")
@@ -3057,7 +3087,7 @@ def test_host_output_commit_two_case_fence_and_post_drain_run_scope_clear(tmp_pa
                 neon_replies=[("rpc-1", 301.0, "quota_exceeded")],
                 now=302.0,
             )
-            assert ro_a == {"updated": True, "neon_replies_updated": 1, "owes_work": True}
+            assert ro_a == {"updated": True, "neon_replies_updated": 1, "owes_work": True, "ready_stops": []}
             assert tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m1["id"],)).fetchone()["reply_error"] == "quota_exceeded"
             assert tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m2["id"],)).fetchone()["reply_error"] is None
             err_notice = tx.execute("SELECT * FROM messages WHERE key = ?", (f"neon-reply-error:{m1['id']}:role:primary",)).fetchone()
@@ -3272,7 +3302,7 @@ def test_record_output_closed_passed_error_suppressed_while_progress_advances(tm
                 neon_replies=late_replies,
                 now=303.0,
             )
-            assert ro == {"updated": True, "neon_replies_updated": 0, "owes_work": False}
+            assert ro == {"updated": True, "neon_replies_updated": 0, "owes_work": False, "ready_stops": []}
 
             srow = dict(tx.execute("SELECT * FROM sessions WHERE id = 'agy_cp'").fetchone())
             assert srow["close_requested_at"] is None
@@ -3490,7 +3520,7 @@ def test_record_output_open_error_and_closed_normal_reply_unchanged(tmp_path, mo
                 neon_replies=[("rpc-open", 301.0, err_payload)],
                 now=302.0,
             )
-            assert ro_open == {"updated": True, "neon_replies_updated": 1, "owes_work": True}
+            assert ro_open == {"updated": True, "neon_replies_updated": 1, "owes_work": True, "ready_stops": []}
             row_open = tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m_open["id"],)).fetchone()
             assert row_open["replied_at"] == 301.0
             assert row_open["reply_error"] == err_payload
@@ -3517,7 +3547,7 @@ def test_record_output_open_error_and_closed_normal_reply_unchanged(tmp_path, mo
                 neon_replies=[("rpc-ok", 350.0, None)],
                 now=351.0,
             )
-            assert ro_ok == {"updated": True, "neon_replies_updated": 1, "owes_work": True}
+            assert ro_ok == {"updated": True, "neon_replies_updated": 1, "owes_work": True, "ready_stops": []}
             assert tx.execute("SELECT read_offset FROM sessions WHERE id = 'agy_closed_ok'").fetchone()["read_offset"] == 512
             row_ok = tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m_ok["id"],)).fetchone()
             assert row_ok["replied_at"] == 350.0
@@ -4009,7 +4039,7 @@ def test_neon_stop_guard_controls_exclusions_not_known_and_non_neon_engines(tmp_
             store, caller="agy_wait_ctrl", covers=m_wc1["id"], kind="done", close=True,
             env=_b2_caller_env("agy_wait_ctrl"), now=210.0,
         )
-        assert res_noop == {"covered_seq": 1, "changed": False, "closes": [], "seal": None}
+        assert res_noop == {"covered_seq": 1, "changed": False, "closes": [], "seal": None, "stop_receipts": []}
 
         # Current-gen not known -> self-close allowed; older-gen not known -> still guarded!
         res_nkc = sessions.stop(

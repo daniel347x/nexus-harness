@@ -437,8 +437,16 @@ def test_wo4_room_seal_delegates_to_oc_seal_stops_all_engines_and_refuses_rerun(
     assert out["data"]["sealed"] is True
     assert out["data"]["seal_ap"] == "[ap:SEAL88]"
     assert oc_stops == ["ses_oc_w"]
-    assert ("close_session", {"session_id": "cc-cl-w", "generation": 2}) in host_calls
-    assert ("antigravity", {"operation": "close", "session_id": "agy-ne-w", "generation": 3}) in host_calls
+    with _open_full_store(db_path) as store:
+        receipts = {
+            sid: Room.over(store).stop_receipts(sid)["items"][0] for sid in ("cc-cl-w", "agy-ne-w")
+        }
+    assert ("close_session", {
+        "session_id": "cc-cl-w", "generation": 2, "stop_id": receipts["cc-cl-w"]["stop_id"],
+    }) in host_calls
+    assert ("antigravity", {
+        "operation": "close", "session_id": "agy-ne-w", "generation": 3, "stop_id": receipts["agy-ne-w"]["stop_id"],
+    }) in host_calls
     assert any((f, v) == ("anchor", "point.capture") for f, v, _p in wf_calls)
 
     # Second seal refuses already_sealed with recovery cohort details.
@@ -534,7 +542,9 @@ def test_wo4_room_close_runs_full_i8_wait_for_no_passing_and_engine_stop(
     assert "session:cc-target · stopped · as of " in presented
     assert "close requested" not in presented
     assert order == ["wait_start", "settled", "wait_done", "host:close_session"]
-    assert stop_calls == [("close_session", {"session_id": "cc-target", "generation": 4})]
+    assert stop_calls == [("close_session", {
+        "session_id": "cc-target", "generation": 4, "stop_id": out["data"]["stop_id"],
+    })]
 
     # Text-mode idempotent repeat shows stopped/already_stopped cleanly without retired wording.
     rc2 = oc_room.main(["close", "cc-target", "--db", str(db_path)], env=mgr_env)
@@ -993,7 +1003,10 @@ def test_wo6_close_successor_on_failure_real_store_repo_x22_fillers(tmp_path: Pa
         assert succ_row["stop_act_generation"] == 3
         purge_rows = store.read("SELECT target, state FROM purges WHERE target = ?", ("cc-succ-direct",))
         assert purge_rows == []
-        assert direct_stops == [("close_session", {"session_id": "cc-succ-direct", "generation": 3})]
+        assert direct_stops == [("close_session", {
+            "session_id": "cc-succ-direct", "generation": 3,
+            "stop_id": Room.over(store).stop_receipts("cc-succ-direct")["items"][0]["stop_id"],
+        })]
 
         # Part B: end-to-end contended execute_handoff (seat holder flips before Step 4 -> holder_changed -> _close_successor_on_failure).
         contend_stops: list[tuple[str, dict[str, Any]]] = []
@@ -1047,4 +1060,7 @@ def test_wo6_close_successor_on_failure_real_store_repo_x22_fillers(tmp_path: Pa
         assert cont_row["stop_act_generation"] == 2
         cont_purges = store.read("SELECT target, state FROM purges WHERE target = ?", ("cc-succ-contended",))
         assert cont_purges == []
-        assert contend_stops == [("close_session", {"session_id": "cc-succ-contended", "generation": 2})]
+        assert contend_stops == [("close_session", {
+            "session_id": "cc-succ-contended", "generation": 2,
+            "stop_id": Room.over(store).stop_receipts("cc-succ-contended")["items"][0]["stop_id"],
+        })]

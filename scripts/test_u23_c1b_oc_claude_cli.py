@@ -225,7 +225,9 @@ def test_cancel_composes_x6_waits_for_passing_and_stops_integer_generation(world
         thread.join()
     assert not failures
     assert (result[0]["status"], result[0]["changed"]) == ("stopped", True)
-    assert host.calls == [("close_session", {"session_id": sid, "generation": 3})]
+    assert host.calls == [("close_session", {
+        "session_id": sid, "generation": 3, "stop_id": result[0]["stop_id"],
+    })]
     assert type(host.calls[0][1]["generation"]) is int
 
 

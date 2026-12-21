@@ -771,7 +771,9 @@ def test_wo3_oc_agy_close_composes_x22_waits_for_passing_and_passes_integer_gene
     assert results[0]["execution_id"] == sid
     assert results[0]["status"] == "stopped" and results[0]["changed"] is True  # Lifecycle §4.1.
     assert results[0]["stop_result"] == host.reply
-    assert host.calls == [("antigravity", {"operation": "close", "session_id": sid, "generation": 4})]
+    assert host.calls == [("antigravity", {
+        "operation": "close", "session_id": sid, "generation": 4, "stop_id": results[0]["stop_id"],
+    })]
     assert type(host.calls[0][1]["generation"]) is int
 
 
@@ -792,7 +794,9 @@ def test_wo3_oc_agy_close_accepts_already_absent_and_orphans_ended(real_union_wo
     assert res["execution_id"] == sid
     assert res["status"] == "stopped" and res["changed"] is True  # Lifecycle §4.1.
     assert res["stop_result"] == reply
-    assert host.calls == [("antigravity", {"operation": "close", "session_id": sid, "generation": 2})]
+    assert host.calls == [("antigravity", {
+        "operation": "close", "session_id": sid, "generation": 2, "stop_id": res["stop_id"],
+    })]
     row = room.session(sid, live=False)["data"]
     assert row["live_state"] == "stopped" and row["ended_by_act"] is True
     assert store.read("SELECT state FROM purges WHERE target = ?", (sid,)) == []  # Lifecycle §5.5.
@@ -894,4 +898,7 @@ def test_wo3_oc_agy_close_preserves_unsettled_and_refuses_malformed_replies(
     row = room.session(sid, live=False)["data"]
     assert row["live_state"] == "stopped" and row["ended_by_act"] is True
     assert store.read("SELECT state FROM purges WHERE target = ?", (sid,)) == []
-    assert host.calls == [("antigravity", {"operation": "close", "session_id": sid, "generation": 5})]
+    assert host.calls == [("antigravity", {
+        "operation": "close", "session_id": sid, "generation": 5,
+        "stop_id": room.stop_receipts(sid)["items"][0]["stop_id"],
+    })]

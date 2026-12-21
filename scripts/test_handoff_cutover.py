@@ -267,7 +267,9 @@ def test_stop_then_seat_with_carries_and_m1(monkeypatch):
         assert res["seat_number"] == 2
         assert len(res["carries"]) == 1
         assert res["carries"][0]["carry_of"] == 11
-        assert interrupted == ["ses_out_1"]
+        assert interrupted == []
+        receipt = room.stop_receipts("ses_out_1")["items"][0]
+        assert (receipt["finish_mode"], receipt["result"]) == ("after_turn", {"status": "no_abort", "engine": "opencode"})
 
         out_row = room.session("ses_out_1", live=False)["data"]
         assert out_row["stop_kind"] == "handoff"
@@ -334,7 +336,9 @@ def test_handoff_m1_body_authority_first_note_variants(monkeypatch, note_text, e
         assert res["seat_number"] == 2
         assert len(res["carries"]) == 1
         assert res["carries"][0]["carry_of"] == 11
-        assert interrupted == ["ses_out_1"]
+        assert interrupted == []
+        receipt = room.stop_receipts("ses_out_1")["items"][0]
+        assert (receipt["finish_mode"], receipt["result"]) == ("after_turn", {"status": "no_abort", "engine": "opencode"})
 
         out_row = room.session("ses_out_1", live=False)["data"]
         assert out_row["stop_kind"] == "handoff"
@@ -811,7 +815,10 @@ def test_exclusions_turning_not_empty_between_steps_3_and_4_refuses():
         assert succ["live_state"] == "stopped"
         assert succ["stop_act_generation"] == 1
         assert succ["ended_by_act"] is True
-        assert ("close_session", {"session_id": "cc-fliprace", "generation": 1}) in host.calls
+        assert ("close_session", {
+            "session_id": "cc-fliprace", "generation": 1,
+            "stop_id": room.stop_receipts("cc-fliprace")["items"][0]["stop_id"],
+        }) in host.calls
     finally:
         store.close()
 
@@ -831,7 +838,10 @@ def test_handoff_close_routes_claude_and_neon_with_closed_generation(monkeypatch
             no_wait=True, store=store_cc, room=room_cc, host=host_cc, catalog=_CATALOG, env=env_cc,
         )
         assert res_cc["ok"] is True
-        assert ("close_session", {"session_id": "cc-out-gen3", "generation": 3}) in host_cc.calls
+        assert ("close_session", {
+            "session_id": "cc-out-gen3", "generation": 3,
+            "stop_id": room_cc.stop_receipts("cc-out-gen3")["items"][0]["stop_id"],
+        }) in host_cc.calls
     finally:
         store_cc.close()
 
@@ -853,7 +863,8 @@ def test_handoff_close_routes_claude_and_neon_with_closed_generation(monkeypatch
         assert res_ag["ok"] is True
         assert (
             "antigravity",
-            {"operation": "close", "session_id": "agy-out-gen4", "generation": 4},
+            {"operation": "close", "session_id": "agy-out-gen4", "generation": 4,
+             "stop_id": room_ag.stop_receipts("agy-out-gen4")["items"][0]["stop_id"]},
         ) in host_ag.calls
     finally:
         store_ag.close()
@@ -913,6 +924,8 @@ def test_handoff_m1_delivery_watch_reports_passed_without_timer(monkeypatch):
             "native_id": "nat_h1",
             "passed_seq": 1,
         }
-        assert interrupted == ["ses_out_1"]
+        assert interrupted == []
+        receipt = room.stop_receipts("ses_out_1")["items"][0]
+        assert (receipt["finish_mode"], receipt["result"]) == ("after_turn", {"status": "no_abort", "engine": "opencode"})
     finally:
         store.close()

@@ -588,7 +588,9 @@ def test_once_over_overdue_claude_and_antigravity_close_with_exact_generation(
 
     rc = O.cmd_once_over(store=store, now=NOW, env={}, host=FakeHost())
     assert rc == 0
-    assert host_calls == [expected_call]
+    receipt = Room.over(store).stop_receipts(sid)["items"][0]
+    assert receipt["entry_point"] == "oc_optimizer.cmd_once_over"
+    assert host_calls == [(expected_call[0], {**expected_call[1], "stop_id": receipt["stop_id"]})]
     capsys.readouterr()
 
 
