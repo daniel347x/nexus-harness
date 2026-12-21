@@ -1636,7 +1636,7 @@ class Exporter:
     #   id=oc-export@folder_for,
     #   slice_labels=opc-export,opc-html-report,
     #   kind=ast,
-    #   comment=oc.sh export dir and the HTML door find an existing identifier folder first without a daemon call when token is given; otherwise walk ancestors innermost-first over ALL Room programs (stopping immediately to reports/yyyy/mm on export_opt_out) and Settings.docks. Nothing is committed here; identifier-named report folders are committed only by commit_artifact through html land.,
+    #   comment=oc.sh export dir finds an existing identifier folder first without a daemon call when token is given; otherwise walks ancestors innermost-first over ALL Room programs (stopping immediately to reports/yyyy/mm on export_opt_out) and Settings.docks. oc_html.open_report currently uses its separate _report_folder instead. Nothing is committed here; identifier-named report folders are committed only by commit_artifact through html land.,
     # ]
     async def folder_for(self, handle: str, *, token: str | None = None) -> Path:
         """oc.sh export dir: the folder for a page's artifacts, named by `token` when given, else its AP-ID/uuid8."""
