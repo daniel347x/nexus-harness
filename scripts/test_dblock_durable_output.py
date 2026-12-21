@@ -71,8 +71,8 @@ def _session(world, tmp_path, *, neon=False, pieces=(), observe=lambda: None):
     with store.write("state") as tx:
         tx.execute(
             "INSERT INTO sessions (id, engine, generation, spool, read_offset, model, "
-            "role, holds_seat, covered_seq, close_on_done) "
-            "VALUES (?, ?, 1, ?, 0, ?, 'worker', 0, 0, 0)",
+            "role, holds_seat, covered_seq, close_on_done, pid) "
+            "VALUES (?, ?, 1, ?, 0, ?, 'worker', 0, 0, 0, 123)",
             (sid, "antigravity" if neon else "claude", str(spool),
              "antigravity/gemini-4-neon" if neon else "anthropic/claude-opus-4-6"),
         )
