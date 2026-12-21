@@ -188,7 +188,7 @@ def add(
 #   id=oc_worktree@remove,
 #   slice_labels=opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Remove one tracked worktree via git -C repo_path worktree remove and mark its dev_roots row removed: verifies Room.dev_roots row, I-3 caller authorization (creator, program lead, or role:primary), git clean (no change/untracked/stash), and single OS /proc check (positive readable matches and unreadable /proc root hold fail-closed; unreadable per-PID entries reported honestly in proc_unreadable without holding, Desk D-744 rev 1).,
+#   comment=Remove one tracked worktree via git -C repo_path worktree remove and mark its dev_roots row removed: verifies Room.dev_roots row, I-3 caller authorization (creator, program lead, or role:primary), git clean (no change/untracked/stash), and the shared OS /proc scan (self and OS-proven ancestors skip cmdline only, not own-UID cwd checks; positive readable matches and unreadable /proc root hold; unreadable per-PID entries count in proc_unreadable without holding, Desk D-744 rev 1).,
 # ]
 def remove(
     path: str,
