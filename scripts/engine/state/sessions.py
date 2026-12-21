@@ -2588,7 +2588,7 @@ def recovery_work(
 #   id=engine.state.sessions@next_generation,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Advance a drained or boot-proved Claude/Neon generation with existing X11, cwd/effort and X1 caps. Read deletion and coverage through Room.purge. The stored cause selects ordinary wake versus X20 crash recovery; only crashes get the recovery ledger. Preserve carries, spool drain, running state and monotonic activity.,
+#   comment=Advance a drained or boot-proved Claude/Neon generation with existing X11, cwd/effort and X1 caps. Read deletion and coverage through Room.purge. The stored cause selects ordinary wake versus X20 crash recovery; only crashes get the recovery ledger. deaf_replacement=True (requires recovery=True and host-proved live_replacement=True) is the non-crash branch for a host-proved live deaf generation: no X20, no recovered_generations row, standing seats kept. Preserve carries, spool drain, running state and monotonic activity.,
 # ]
 def next_generation(
     tx: Any,
@@ -2603,6 +2603,7 @@ def next_generation(
     effort: str | None = None,
     prompt_source: str | None = None,
     live_replacement: bool = False,
+    deaf_replacement: bool = False,
     current_boot_id: str | None = None,
     preflight: Mapping[str, Any] | None = None,
     start_args: Mapping[str, Any] | None = None,
@@ -2643,13 +2644,19 @@ def next_generation(
         raise StateRefused("invalid_argument", "binding_sha256 must be a non-empty string")
 
     is_recovery = attested_peer == "job:oc-session-recover"
+    if deaf_replacement and not (is_recovery and live_replacement):
+        raise StateRefused(
+            "invalid_argument",
+            "deaf_replacement=True requires recovery=True and host-proved live_replacement=True",
+        )
     if is_recovery:
         if any(v is not None for v in (requested_model, requested_ladder, requested_rung, effort)):
             raise StateRefused(
                 "invalid_argument",
                 "recovery next_generation forbids requested_model, requested_ladder, requested_rung, and effort overrides",
             )
-        live_replacement = False
+        if not deaf_replacement:
+            live_replacement = False
 
     # Drain / unobserved-end kernel boot_id proof (Design §3.1:28, 37).
     effective_boot = boot_id if current_boot_id is None else current_boot_id
@@ -2667,12 +2674,12 @@ def next_generation(
 
     # Rule 7: F1 X1 required for every Claude resume; F5 X20 required for recovery after core CH-R checks.
     if is_recovery:
-        if not is_drained and not ended_on_later_boot:
+        if not live_replacement and not is_drained and not ended_on_later_boot:
             raise StateRefused(
                 "generation_end_not_known",
                 f"generation {expected_generation} of {session!r} is neither drained nor proved ended on a later boot",
             )
-        if row["seat"] in _RECOVERABLE_STANDING_SEATS and not ended_by_act(row):
+        if row["seat"] in _RECOVERABLE_STANDING_SEATS and not ended_by_act(row) and not deaf_replacement:
             raise StateRefused(
                 "standing_seat_excluded",
                 f"standing seat {row['seat']!r} is excluded from automatic session recovery",
@@ -2757,7 +2764,7 @@ def next_generation(
 
     # Crash-recovery mechanics (the X20 gate and X1-record recovered_generations) apply to unparked rows only: the
     # recovery job waking an idle park is the non-crash wake, not a crash recovery (spec [ap:8A9S5O] rev 14).
-    crash_peer = attested_peer if (is_recovery and not ended_by_act(row)) else None
+    crash_peer = attested_peer if (is_recovery and not ended_by_act(row) and not deaf_replacement) else None
 
     # Resume-from-parked gates while the row is still parked, then clears the park in this same transaction;
     # an ordinary resume of an unparked row keeps its existing X1 resume gate.

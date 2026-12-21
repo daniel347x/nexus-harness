@@ -167,6 +167,8 @@ class _RecordingClient:
 
     def request(self, method: str, **params: Any) -> Any:
         self.calls.append((method, dict(params)))
+        if method == "health":
+            return {"input_not_known": []}
         if self._handler is not None:
             return self._handler(method, params)
         return {"execution_id": params["execution_id"], "generation": params["expect_generation"] + 1}
@@ -218,6 +220,7 @@ def test_resumes_only_owed_work_never_standing_or_finished(tmp_path: Path) -> No
         )
         assert rc == 0
         assert client.calls == [
+            ("health", {}),
             ("antigravity", {"operation": "resume", "execution_id": "agy-due", "expect_generation": 2, "recovery": True}),
             ("resume", {"execution_id": "cc-owed", "expect_generation": 1, "recovery": True}),
         ]
@@ -252,7 +255,10 @@ def test_recovery_started_generation_dying_again_reported_not_resumed(
             store=eng, client=client, proc=fake_proc, boot_id_path=boot_file, env={}, out=buf
         )
         assert rc == 0
-        assert len(client.calls) == 1
+        assert client.calls == [
+            ("health", {}),
+            ("resume", {"execution_id": "cc-loop", "expect_generation": 2, "recovery": True}),
+        ]
         assert results == [
             {
                 "session": "cc-loop",
@@ -349,6 +355,7 @@ def test_never_resumes_manager_closed_or_sealed(tmp_path: Path, monkeypatch: pyt
         assert rc == 0
         # Closed and sealed never reached host; Manager was refused by X20 auto_resume_not_enabled!
         assert client.calls == [
+            ("health", {}),
             ("resume", {"execution_id": "cc-mgr", "expect_generation": 1, "recovery": True}),
         ]
         assert results == [{"session": "cc-mgr", "generation": 1, "status": "refused", "code": "auto_resume_not_enabled"}]
@@ -396,7 +403,7 @@ def test_not_known_process_held(tmp_path: Path) -> None:
             store=eng, client=client, proc=fake_proc, boot_id_path=missing_boot, out=buf
         )
         assert rc == 0
-        assert client.calls == []
+        assert client.calls == [("health", {})]
         assert results == [
             {"session": "cc-nk-boot", "generation": 1, "status": "held", "reason": "not known"},
             {"session": "cc-nk-pid", "generation": 1, "status": "held", "reason": "not known"},
@@ -469,7 +476,7 @@ def test_program_room_error_is_loud_and_stops_before_resume(tmp_path, monkeypatc
         client = _RecordingClient()
         output = io.StringIO()
         rc, results = oc_session_recover.run_once(store=eng, client=client, out=output)
-        assert rc == 1 and results == [] and client.calls == []
+        assert rc == 1 and results == [] and client.calls == [("health", {})]
         assert "unknown_coverage" in output.getvalue()
         assert "Private program read failed." in output.getvalue()
     finally:

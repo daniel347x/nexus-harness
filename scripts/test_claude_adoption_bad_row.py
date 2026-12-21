@@ -51,7 +51,7 @@ def _host(rows: list[dict[str, Any]]) -> Any:
         store=None,
         start_operation=None,
         own_witness=None,
-        warm={"adopted": [], "ended": [], "uncertain": []},
+        warm={"adopted": [], "input_not_known": [], "ended": [], "uncertain": []},
         sessions={},
         adopted_starts=[],
     )
@@ -75,7 +75,8 @@ def test_short_form_or_garbage_model_row_is_uncertain_and_good_rows_still_adopt(
     host = _host(rows)
     warm = adoption.adopt_all(host)
     assert sorted(warm["uncertain"]) == ["cc-aaaa", "cc-cccc"]
-    assert sorted(warm["adopted"]) == ["cc-bbbb", "cc-dddd"]
+    assert sorted(warm["input_not_known"]) == ["cc-bbbb", "cc-dddd"]
+    assert warm["adopted"] == []
     assert host.sessions["bbbb"].kwargs["applied_model"] == "claude-opus-5-5"
 
 
@@ -92,4 +93,5 @@ def test_unexpected_error_in_one_row_never_stops_adoption(tmp_path: Path, _alive
     host = _host(rows)
     warm = adoption.adopt_all(host)
     assert warm["uncertain"] == ["cc-eeee"]
-    assert warm["adopted"] == ["cc-ffff"]
+    assert warm["input_not_known"] == ["cc-ffff"]
+    assert warm["adopted"] == []

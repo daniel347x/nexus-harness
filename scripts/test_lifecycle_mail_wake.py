@@ -196,6 +196,8 @@ class _ResumeRPC:
         self.calls = []
 
     def request(self, method, **kwargs):
+        if method == "health":
+            return {"input_not_known": []}
         sid = kwargs["execution_id"]
         self.calls.append((method, dict(kwargs)))
         assert kwargs.get("recovery") is True

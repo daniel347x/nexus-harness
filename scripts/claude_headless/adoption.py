@@ -154,7 +154,7 @@ def takeover(
 #   id=opc@build,
 #   slice_labels=opc-claude-host-sessions,opc-claude-restart,
 #   kind=ast,
-#   comment=Attach channels at engine.sqlite3 read_offset and build a resident Claude NativeSession with a bare native applied-model witness or Neon Native with exact input_stream_known from restart_drained_streams, zero host.sqlite3 session copies, and no sleep/backoff loops.,
+#   comment=Attach channels at engine.sqlite3 read_offset and build a resident Claude NativeSession with a bare native applied-model witness or Neon Native with exact input_stream_known from restart_drained_streams, zero host.sqlite3 session copies, no sleep/backoff loops, and report live writable streams under warm.adopted and live deaf streams under warm.input_not_known.,
 # ]
 def build(
     host: Any,
@@ -246,7 +246,12 @@ def build(
         host.antigravity.sessions[sid] = session
 
     host.adopted_starts.append(session)
-    report(host, session_id, "adopted" if is_alive else "ended")
+    if is_alive and stream_known:
+        report(host, session_id, "adopted")
+    elif is_alive:
+        report(host, session_id, "input_not_known")
+    else:
+        report(host, session_id, "ended")
     return session
 
 

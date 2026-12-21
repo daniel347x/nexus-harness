@@ -11,7 +11,7 @@ Every seat start across **Claude Code**, **OpenCode**, and **Antigravity (Neon)*
 ```mermaid
 flowchart TB
     subgraph CLI["Seat Entrypoints (scripts/)"]
-        SEAT["oc_seat.py (K2 L1 + K2e)<br/>create (sessions.label) · fork · fork-self (R9/R22)<br/>dispatch · quick · resume · close · cancel<br/>state · info · list · socket · forks · resolve · report<br/>(+ K2e rowed one-shot sealed Claude writer passthrough)"]
+        SEAT["oc_seat.py (K2 L1 + K2e)<br/>create (sessions.label) · fork · fork-self (R9/R22)<br/>dispatch · quick · resume [--replace-live] · close · cancel<br/>state · info · list · socket · forks · resolve · report<br/>(+ K2e rowed one-shot sealed Claude writer passthrough)"]
         STAND["oc_standing.py (6 kept verbs)<br/>holder · hand-over · recover · stop · wait-on · check-in"]
         REL["oc_relay.py · oc_step.py · oc_launch.py · oc_quick.py"]
     end
@@ -48,9 +48,9 @@ Stopping and resuming use recorded live state and the independent purge fact.
 flowchart LR
     COVERED["restart preparation"] --> RUNNING["Room.running_sessions"] --> OWES["session_owes_work"]
     OWES -->|"false"| STOP["stop_session: mark_stopped cause act, then always stop engine"]
-    RESUME["explicit resume or due mail"] --> AUTH["existing caller authority"] --> DELETED{"purged?"}
+    RESUME["explicit resume [--replace-live], due mail, or oc-session-recover replace_deaf"] --> AUTH["existing caller authority (or SO_PEERPIDFD job:oc-session-recover + host-proved deaf)"] --> DELETED{"purged?"}
     DELETED -->|"yes"| REFUSE["session_deleted"]
-    DELETED -->|"no; Claude or Neon"| GUARD["drain proof and old live-process stop guard"] --> NEXT["next_generation: running, clear cause, touch activity"]
+    DELETED -->|"no; Claude or Neon"| GUARD["drain proof, old live-process stop guard, or host-verified live/deaf replacement"] --> NEXT["next_generation: running, clear cause, touch activity<br/>deaf_replacement=True: non-crash (no X20, standing seats kept)"]
     DELETED -->|"no; OpenCode"| MARK["mark_running admitting arm"] --> PROMPT["oc_prompt"]
     NEXT & MARK --> X1["X1 resume gate: F1 and F3 running caps"]
     STAND["standing stop records stand_down at the current seat_number"] --> STOP

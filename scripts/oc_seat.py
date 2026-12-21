@@ -5400,7 +5400,7 @@ def resume_session(
 #   id=oc-seat@cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=CLI entry for resume_session: Claude/Neon start the admitted next generation while stopped OpenCode sessions mark running without a generation; no --socket or input send, and Contract C receipt fields come directly from the result.,
+#   comment=CLI entry for resume_session: exposes --replace-live forwarding live_replacement=True to resume_session; Claude/Neon start the admitted next generation while stopped OpenCode sessions mark running without a generation; no --socket or input send, and Contract C receipt fields come directly from the result.,
 # ]
 def cmd_resume(
     a: argparse.Namespace,
@@ -5417,6 +5417,7 @@ def cmd_resume(
         a.sid,
         model=getattr(a, "model", None),
         variant=getattr(a, "variant", None),
+        live_replacement=bool(getattr(a, "replace_live", False)),
         follow_up=bool(getattr(a, "follow_up", False)),
         store=store,
         room=room,
@@ -6199,6 +6200,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("sid", help="exact session id")
     r.add_argument("--model", help="provider/model (defaults to current generation model; refuses if null)")
     r.add_argument("--variant", choices=VARIANTS, help="thinking level")
+    r.add_argument(
+        "--replace-live",
+        action="store_true",
+        help="atomically stop and drain a live generation (e.g., deaf or hung) before starting the next generation",
+    )
     r.add_argument("--follow-up", action="store_true", help="declare follow-up admission mode")
     r.add_argument("--json", action="store_true", help="emit trailing Contract C JSON receipt")
     r.set_defaults(fn=cmd_resume)

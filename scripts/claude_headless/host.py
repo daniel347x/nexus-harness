@@ -1675,7 +1675,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Initialize the two-table host restart store and Core engine store with one max_workers=1 host-db executor, shut down before closing Core. Preserve F1 reader DI, host.lock, C7 transfer, Runtime and metrics attachment, and signal-free I-9 adoption.,
+    #   comment=Initialize the two-table host restart store and Core engine store with one max_workers=1 host-db executor, shut down before closing Core. Preserve F1 reader DI, host.lock, C7 transfer, Runtime and metrics, and signal-free I-9 adoption. Startup warm buckets distinguish adopted writable streams from input_not_known deaf streams, ended and uncertain.,
     # ]
     def __init__(
         self,
@@ -1743,7 +1743,7 @@ class Host:
         self.channel_tail_task: asyncio.Task[Any] | None = None
         self.server: asyncio.AbstractServer | None = None
         self.launch_lock = asyncio.Lock()
-        self.warm: dict[str, list[str]] = {"adopted": [], "ended": [], "uncertain": []}
+        self.warm: dict[str, list[str]] = {"adopted": [], "input_not_known": [], "ended": [], "uncertain": []}
         self.adopted_starts: list[Any] = []
         self.health_parts: list[Callable[[], dict[str, Any]]] = []
         self.serve_parts: list[Any] = []
@@ -1805,7 +1805,23 @@ class Host:
         return holders
 
     def health(self) -> dict[str, Any]:
-        """Host process, build, implemented verbs matching Host.dispatch, and drain holders (no dropped tables)."""
+        """Host process, build, implemented verbs matching Host.dispatch, drain holders and live computed deaf residents (no dropped tables)."""
+        live_deaf: list[dict[str, Any]] = []
+        for engine, sessions in (("claude", self.sessions), ("antigravity", self.antigravity.sessions)):
+            for sess in sessions.values():
+                if (
+                    not sess.input_stream_known
+                    and sess.process is not None
+                    and sess.process.returncode is None
+                ):
+                    live_deaf.append(
+                        {
+                            "execution_id": sess.execution_id,
+                            "generation": sess.generation,
+                            "engine": engine,
+                        }
+                    )
+        live_deaf.sort(key=lambda item: item["execution_id"])
         answer: dict[str, Any] = {
             "protocol_version": 1,
             "host_pid": os.getpid(),
@@ -1820,6 +1836,7 @@ class Host:
             "stopping": self.stopping,
             "drain_holders": self._drain_holders(),
             "warm": {key: list(ids) for key, ids in self.warm.items()},
+            "input_not_known": live_deaf,
             "reader_errors": sorted(
                 (
                     {"execution_id": sess.execution_id, "generation": sess.generation,
@@ -2778,7 +2795,7 @@ class Host:
     #   id=opc@Host.resume,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Resume Claude with expected generation, verified birth snapshot and host-owned F1 preflight outside launch_lock and SQLite; preserve CH-R recovery attestation and next_generation ordering, require successful resident drain or replay every nonresident spool frame under R32-1 before record_drained releases X12, then spawn with the admitted account and initialize the new generation.,
+    #   comment=Resume Claude with expected generation, verified birth snapshot and host-owned F1 preflight outside launch_lock and SQLite; preserve CH-R recovery attestation and next_generation ordering, require successful resident drain or replay every nonresident spool frame under R32-1 before record_drained releases X12, then spawn with the admitted account and initialize the new generation. Host-verified replace_deaf=True (requires recovery=True and a resident live generation with input_stream_known=False) forwards deaf_replacement=True to sessions.next_generation.,
     # ]
     async def resume(
         self,
@@ -2789,6 +2806,7 @@ class Host:
         effort: str | None = None,
         live_replacement: bool = False,
         recovery: bool = False,
+        replace_deaf: bool = False,
         attested_peer: str | None = None,
         follow_up: bool = False,
         expect_login: str | None = None,
@@ -2810,6 +2828,8 @@ class Host:
             if model is not None or effort is not None:
                 raise SendBusy("invalid_argument", "recovery resume forbids model and effort overrides")
             live_replacement = False
+        if replace_deaf and not recovery:
+            raise SendBusy("invalid_argument", "replace_deaf=True requires recovery=True")
         if isinstance(expect_generation, bool) or not isinstance(expect_generation, int) or expect_generation < 1:
             raise SendBusy("invalid_generation", "expect_generation must be a positive integer")
 
@@ -2879,13 +2899,34 @@ class Host:
             pre_g_state = "gone"
         else:
             pre_g_state = "not known"
-        if pre_g_state == "not known" and not pre_ended_later:
-            raise SendBusy("frontend_not_known", f"generation {expect_generation} process state is not known")
-        if pre_g_state == "alive" and not live_replacement:
-            raise SendBusy("frontend_alive", f"generation {expect_generation} is still alive; live_replacement=True required")
         pre_old_session = self.sessions.get(sid)
         if pre_old_session is not None and pre_old_session.generation != expect_generation:
             pre_old_session = None
+        if replace_deaf and not (
+            pre_old_session is not None
+            and pre_old_session.generation == expect_generation
+            and not pre_old_session.input_stream_known
+            and pre_g_state == "alive"
+        ):
+            if (
+                pre_g_state == "alive"
+                and pre_old_session is not None
+                and pre_old_session.generation == expect_generation
+                and pre_old_session.input_stream_known
+            ):
+                raise SendBusy(
+                    "frontend_alive",
+                    f"generation {expect_generation} is live and writable; replace_deaf admits only a live deaf resident",
+                )
+            raise SendBusy(
+                "deaf_generation_not_live",
+                f"generation {expect_generation} is not a live deaf resident",
+            )
+        if not replace_deaf:
+            if pre_g_state == "not known" and not pre_ended_later:
+                raise SendBusy("frontend_not_known", f"generation {expect_generation} process state is not known")
+            if pre_g_state == "alive" and not live_replacement:
+                raise SendBusy("frontend_alive", f"generation {expect_generation} is still alive; live_replacement=True required")
         if pre_g_state == "gone" and pre_g_drained != expect_generation and not pre_ended_later and pre_old_session is None:
             raise SendBusy("generation_end_not_known", f"generation {expect_generation} is not drained on same boot")
 
@@ -2970,14 +3011,36 @@ class Host:
             else:
                 g_state = "not known"
 
-            if g_state == "not known" and not ended_on_later_boot:
-                raise SendBusy("frontend_not_known", f"generation {g} process state is not known")
-            if g_state == "alive" and not live_replacement:
-                raise SendBusy("frontend_alive", f"generation {g} is still alive; live_replacement=True required")
-
             old_session = self.sessions.get(sid)
             if old_session is not None and old_session.generation != g:
                 old_session = None
+
+            deaf_proved = False
+            if replace_deaf:
+                if not (
+                    old_session is not None
+                    and old_session.generation == g
+                    and not old_session.input_stream_known
+                    and g_state == "alive"
+                ):
+                    if (
+                        g_state == "alive"
+                        and old_session is not None
+                        and old_session.generation == g
+                        and old_session.input_stream_known
+                    ):
+                        raise SendBusy(
+                            "frontend_alive",
+                            f"generation {g} is live and writable; replace_deaf admits only a live deaf resident",
+                        )
+                    raise SendBusy("deaf_generation_not_live", f"generation {g} is not a live deaf resident")
+                live_replacement = True
+                deaf_proved = True
+            else:
+                if g_state == "not known" and not ended_on_later_boot:
+                    raise SendBusy("frontend_not_known", f"generation {g} process state is not known")
+                if g_state == "alive" and not live_replacement:
+                    raise SendBusy("frontend_alive", f"generation {g} is still alive; live_replacement=True required")
 
             if g_state == "gone" and g_drained != g and not ended_on_later_boot:
                 if old_session is not None:
@@ -3018,6 +3081,7 @@ class Host:
                     start_args=resume_start_args,
                     catalog=self.model_catalog,
                     attested_peer=attested_peer if recovery else None,
+                    deaf_replacement=deaf_proved,
                 )
 
             # Step 4: stop a live replaced generation and drain it without recording an act stop.

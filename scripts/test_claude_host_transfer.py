@@ -1021,8 +1021,10 @@ def test_carried_binding_always_null_and_no_unproved_fifo_readback(tmp_path: Pat
             assert c_row["read_offset"] == len(claude_line1.encode("utf-8"))
             assert n_row["read_offset"] == len(neon_line1.encode("utf-8"))
 
-            assert "cc-66666666-6666-4666-8666-666666666666" in h.warm["adopted"]
-            assert "agy-77777777-7777-4777-8777-777777777777" in h.warm["adopted"]
+            assert "cc-66666666-6666-4666-8666-666666666666" in h.warm["input_not_known"]
+            assert "agy-77777777-7777-4777-8777-777777777777" in h.warm["input_not_known"]
+            assert "cc-66666666-6666-4666-8666-666666666666" not in h.warm["adopted"]
+            assert "agy-77777777-7777-4777-8777-777777777777" not in h.warm["adopted"]
 
             c_sess = h.sessions["66666666-6666-4666-8666-666666666666"]
             n_sess = h.antigravity.sessions["77777777-7777-4777-8777-777777777777"]

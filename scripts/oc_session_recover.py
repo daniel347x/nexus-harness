@@ -208,8 +208,23 @@ def _check_process_state(
     return proc_mod.read_process(pid, pid_start, boot_id, **kw)
 
 
-def _send_resume_rpc(rpc_client: Any, engine: str, session_id: str, generation: int) -> Any:
+def _send_resume_rpc(
+    rpc_client: Any,
+    engine: str,
+    session_id: str,
+    generation: int,
+    *,
+    replace_deaf: bool = False,
+) -> Any:
     if engine == "claude":
+        if replace_deaf:
+            return rpc_client.request(
+                "resume",
+                execution_id=session_id,
+                expect_generation=generation,
+                recovery=True,
+                replace_deaf=True,
+            )
         return rpc_client.request(
             "resume",
             execution_id=session_id,
@@ -217,6 +232,15 @@ def _send_resume_rpc(rpc_client: Any, engine: str, session_id: str, generation: 
             recovery=True,
         )
     if engine == "antigravity":
+        if replace_deaf:
+            return rpc_client.request(
+                "antigravity",
+                operation="resume",
+                execution_id=session_id,
+                expect_generation=generation,
+                recovery=True,
+                replace_deaf=True,
+            )
         return rpc_client.request(
             "antigravity",
             operation="resume",
@@ -231,7 +255,7 @@ def _send_resume_rpc(rpc_client: Any, engine: str, session_id: str, generation: 
 #   id=oc-session-recover@run_once,
 #   slice_labels=opc-claude-host-sessions,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Read Room.wake_candidates, wake act-stopped sessions only for due non-away/non-flood-held mail (exclude_away_held=True, exclude_flood_held=True) and crash-recover gone sessions for owed or due work. Core owns cause, generation and X20; keyed unsettled asks use the recovery job's existing Mail attestation, without a retry or wait loop.,
+#   comment=Read live health().input_not_known once per pass and Room.wake_candidates: replace host-proved deaf generations carrying owed or due work with replace_deaf=True (standing seats kept, non-crash), wake act-stopped sessions only for due non-away/non-flood-held mail (exclude_away_held=True, exclude_flood_held=True) and crash-recover gone sessions for owed or due work. Core owns cause, generation and X20; keyed unsettled Desk notices use the recovery job's existing Mail attestation, without a retry or wait loop.,
 # ]
 def run_once(
     *,
@@ -243,7 +267,7 @@ def run_once(
     env: Mapping[str, str] | None = None,
     out: Any = None,
 ) -> tuple[int, list[dict[str, Any]]]:
-    """Wake mail-bounded Claude and Neon candidates, distinguishing our stop act from a crash."""
+    """Replace host-proved deaf generations and wake candidates without treating an act as a crash."""
     stream = sys.stdout if out is None else out
     owned_store: Store | None = None
     results: list[dict[str, Any]] = []
@@ -257,17 +281,145 @@ def run_once(
             active_store = store
 
         room = Room(active_store)
+        rpc_client = client if client is not None else host_client.Client(socket_path)
+        try:
+            health = rpc_client.request("health")
+        except (host_client.HostNotSent, host_client.HostReplyLost, OSError) as exc:
+            print(f"host_unreachable for deaf discovery: {exc}", file=stream)
+            health = {}
+        if not isinstance(health, Mapping):
+            health = {}
+        deaf_streams = health.get("input_not_known")
+        if not isinstance(deaf_streams, list):
+            deaf_streams = []
+
+        program_open_cache: dict[str, bool] = {}
+        replaced_sids: set[str] = set()
+
+        def _resume_one(
+            row_info: Mapping[str, Any],
+            engine: str,
+            sid: str,
+            gen: int,
+            *,
+            replace_deaf: bool = False,
+        ) -> bool:
+            nonlocal exit_code
+            try:
+                reply = _send_resume_rpc(rpc_client, engine, sid, gen, replace_deaf=replace_deaf)
+            except (host_client.HostNotSent, host_client.HostReplyLost, OSError) as exc:
+                print(f"{sid} g{gen}: host_unreachable ({exc})", file=stream)
+                results.append(
+                    {"session": sid, "generation": gen, "status": "host_unreachable", "detail": str(exc)}
+                )
+                exit_code = 1
+                return False
+            except host_client.HostError as exc:
+                code = exc.code or "refused"
+                print(f"{sid} g{gen}: refused {code}", file=stream)
+                entry: dict[str, Any] = {"session": sid, "generation": gen, "status": "refused", "code": code}
+                if code == "already_auto_recovered":
+                    reason = "crash_loop"
+                elif code == "old_generation_stop_stuck":
+                    reason = "stop_close_stuck"
+                else:
+                    reason = code
+                if reason in (
+                    "crash_loop",
+                    "snapshot_missing",
+                    "cwd_not_recorded",
+                    "effort_not_recorded",
+                    "stop_close_stuck",
+                ):
+                    from oc_seat import escalate_unsettled
+                    entry["desk_item"] = escalate_unsettled(
+                        sid, reason, store=active_store, row=row_info, detail=str(exc),
+                        attested_actor=True, env=env,
+                    )
+                results.append(entry)
+                return False
+
+            new_gen = reply.get("generation") if isinstance(reply, Mapping) else None
+            print(f"{sid} g{gen}: resumed -> g{new_gen}", file=stream)
+            results.append({"session": sid, "generation": gen, "status": "resumed", "new_generation": new_gen})
+            return True
+
+        for entry in deaf_streams:
+            if not isinstance(entry, Mapping):
+                continue
+            dsid = entry.get("execution_id")
+            dgen = entry.get("generation")
+            dengine = entry.get("engine")
+            if (
+                not isinstance(dsid, str)
+                or not dsid
+                or isinstance(dgen, bool)
+                or not isinstance(dgen, int)
+                or dgen < 1
+                or dengine not in ("claude", "antigravity")
+            ):
+                continue
+            sess_ans = room.session(dsid, live=False)
+            if sess_ans.get("ok") is not True:
+                if sess_ans.get("code") == "not_found":
+                    continue
+                err = sess_ans.get("error") or sess_ans
+                print(
+                    f"store_read_error: session({dsid}) -> {err.get('code')}: {err.get('message')}",
+                    file=stream,
+                )
+                return 1, results
+            drow = sess_ans["data"]
+            if drow.get("purge_state") == "purged":
+                continue
+            if drow.get("generation") != dgen:
+                continue
+            dprog = drow.get("program")
+            if dprog is not None:
+                if dprog not in program_open_cache:
+                    prog_ans = room.program(dprog)
+                    if prog_ans.get("ok") is not True:
+                        err = prog_ans.get("error") or prog_ans
+                        print(f"store_read_error: program({dprog}) -> {err.get('code')}: {err.get('message')}", file=stream)
+                        return 1, results
+                    program_open_cache[dprog] = prog_ans["data"].get("lifecycle") == "open"
+                if not program_open_cache[dprog]:
+                    continue
+            rw_ans = room.recovery_work(dsid)
+            if not rw_ans.get("ok"):
+                code = rw_ans.get("code") or "store_read_error"
+                print(f"store_read_error: recovery_work({dsid}) -> {code}", file=stream)
+                return 1, results
+            if rw_ans["data"].get("status") not in ("owed", "due"):
+                continue
+            if drow.get("ended_by_act"):
+                from engine.msg.store import _ReadOnlyTxView
+                from engine.state import messages as state_messages
+                with active_store.read_snapshot() as snapshot:
+                    tx = _ReadOnlyTxView(snapshot)
+                    addresses = [dsid]
+                    if drow.get("holds_seat") == 1 and drow.get("seat") and not room.stood_down(drow, tx=tx):
+                        addresses.append(drow["seat"])
+                    due = state_messages.due_waiting_messages(
+                        tx, addresses, now=time.time(), exclude_warm=True,
+                        exclude_away_held=True, limit=1,
+                    )
+                if not due:
+                    continue
+            if _resume_one(drow, dengine, dsid, dgen, replace_deaf=True):
+                replaced_sids.add(dsid)
+
         candidates = room.wake_candidates()
         if candidates.get("ok") is not True:
             err = candidates.get("error") or candidates
             print(f"store_read_error: wake_candidates -> {err.get('code')}: {err.get('message')}", file=stream)
             return 1, results
         rows = candidates["items"]
-        program_open_cache: dict[str, bool] = {}
-        rpc_client = client
 
         for row in rows:
             sid = str(row["id"])
+            if sid in replaced_sids:
+                continue
             engine = str(row["engine"])
             gen = row.get("generation")
             if row.get("purge_state") == "purged":
@@ -318,34 +470,7 @@ def run_once(
                 results.append({"session": sid, "generation": gen, "status": "held", "reason": "not known"})
                 continue
 
-            if rpc_client is None:
-                rpc_client = host_client.Client(socket_path)
-            try:
-                reply = _send_resume_rpc(rpc_client, engine, sid, gen)
-            except (host_client.HostNotSent, host_client.HostReplyLost, OSError) as exc:
-                print(f"{sid} g{gen}: host_unreachable ({exc})", file=stream)
-                results.append(
-                    {"session": sid, "generation": gen, "status": "host_unreachable", "detail": str(exc)}
-                )
-                exit_code = 1
-                continue
-            except host_client.HostError as exc:
-                code = exc.code or "refused"
-                print(f"{sid} g{gen}: refused {code}", file=stream)
-                entry: dict[str, Any] = {"session": sid, "generation": gen, "status": "refused", "code": code}
-                reason = "crash_loop" if code == "already_auto_recovered" else code
-                if reason in ("crash_loop", "snapshot_missing", "cwd_not_recorded", "effort_not_recorded"):
-                    from oc_seat import escalate_unsettled
-                    entry["desk_item"] = escalate_unsettled(
-                        sid, reason, store=active_store, row=row, detail=str(exc),
-                        attested_actor=True, env=env,
-                    )
-                results.append(entry)
-                continue
-
-            new_gen = reply.get("generation") if isinstance(reply, Mapping) else None
-            print(f"{sid} g{gen}: resumed -> g{new_gen}", file=stream)
-            results.append({"session": sid, "generation": gen, "status": "resumed", "new_generation": new_gen})
+            _resume_one(row, engine, sid, gen)
 
         return exit_code, results
     except Exception as exc:  # noqa: BLE001 — fail-closed store/unexpected error surfaced by name

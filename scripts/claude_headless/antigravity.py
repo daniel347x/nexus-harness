@@ -2907,7 +2907,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._attach,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Resume or load Neon through recorded generation, birth snapshot and native drain proof. Existing non-resident live replacement replays all unread frames with process=None and uses the shared _prove_neon_drain pgrp and scope predicate before record_drained. Preserve Room deletion, CH-R and F3 admission, post-drain scope-clear CAS, private hooks and ACP setup.,
+    #   comment=Resume or load Neon through recorded generation, birth snapshot and native drain proof. Host-verified replace_deaf requires recovery and a live resident with unknown input, forwarding deaf_replacement to Core. Existing non-resident live replacement replays all frames with process=None and shares _prove_neon_drain before record_drained. Preserve Room deletion, CH-R and F3 admission, post-drain scope-clear CAS, private hooks and ACP setup.,
     # ]
     async def _attach(
         self,
@@ -2919,6 +2919,7 @@ class Runtime:
         effort: str | None = None,
         live_replacement: bool = False,
         recovery: bool = False,
+        replace_deaf: bool = False,
         attested_peer: str | None = None,
         auto_setup: bool = True,
         stop_grace_s: float = close_task.STOP_GRACE_S,
@@ -2943,6 +2944,8 @@ class Runtime:
             if model is not None or effort is not None:
                 raise SendBusy("invalid_argument", "recovery resume forbids model and effort overrides")
             live_replacement = False
+        if replace_deaf and not recovery:
+            raise SendBusy("invalid_argument", "replace_deaf=True requires recovery=True")
 
         canonical_model: str | None = None
         if model is not None:
@@ -3006,8 +3009,39 @@ class Runtime:
                         proc=self.proc,
                         boot_id_path=self.boot_id_path,
                     )
-                if not check["ok"]:
+                if not check["ok"] and not replace_deaf:
                     raise SendBusy(check["code"] or "attach_blocked", check["detail"] or "Neon attach refused")
+
+            deaf_proved = False
+            if replace_deaf:
+                if not check["ok"] and check["code"] not in (
+                    "frontend_alive",
+                    "frontend_not_known",
+                    "generation_end_not_known",
+                ):
+                    raise SendBusy(check["code"] or "attach_blocked", check["detail"] or "Neon attach refused")
+                if not (
+                    old_session is not None
+                    and old_session.generation == expect_generation
+                    and not old_session.input_stream_known
+                    and check["g_state"] == "alive"
+                ):
+                    if (
+                        check["g_state"] == "alive"
+                        and old_session is not None
+                        and old_session.generation == expect_generation
+                        and old_session.input_stream_known
+                    ):
+                        raise SendBusy(
+                            "frontend_alive",
+                            f"generation {expect_generation} is live and writable; replace_deaf admits only a live deaf resident",
+                        )
+                    raise SendBusy(
+                        "deaf_generation_not_live",
+                        f"generation {expect_generation} is not a live deaf resident",
+                    )
+                live_replacement = True
+                deaf_proved = True
 
             # D-3: verify root birth snapshot directly under sessions.run_dir BEFORE advancing generation.
             raw_run_dir = row.get("run_dir")
@@ -3045,6 +3079,7 @@ class Runtime:
                     current_boot_id=current_boot,
                     catalog=self.host.model_catalog,
                     attested_peer=attested_peer if recovery else None,
+                    deaf_replacement=deaf_proved,
                 )
 
             # Step 4: stop a live replaced generation and drain it without recording an act stop.
