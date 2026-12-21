@@ -3819,7 +3819,7 @@ def windows_status(
 # ----------------------------------------------------------------------------------------------- place, kernel watches & status
 
 _FDINFO_INOTIFY_RE = re.compile(
-    r'^inotify\s+wd:(\d+)\s+ino:([0-9a-fA-F]+)\s+sdev:([0-9a-fA-F]+)(?:.*\bmask:([0-9a-fA-F]+))?'
+    r'^inotify\s+wd:([0-9a-fA-F]+)\s+ino:([0-9a-fA-F]+)\s+sdev:([0-9a-fA-F]+)(?:.*\bmask:([0-9a-fA-F]+))?'
 )
 
 
@@ -3851,7 +3851,7 @@ def read_linux_watches(pid: int, *, proc_root: str | Path = '/proc') -> list[dic
             m = _FDINFO_INOTIFY_RE.match(line.strip())
             if m:
                 watches.append({
-                    'wd': int(m.group(1)),
+                    'wd': int(m.group(1), 16),
                     'ino': int(m.group(2), 16),
                     'sdev': int(m.group(3), 16),
                     'mask': int(m.group(4), 16) if m.group(4) else 0,

@@ -6,6 +6,7 @@ kernel inotify /proc/<pid>/fdinfo, isolated python3 -I closure import) and ZERO 
 from __future__ import annotations
 
 import ast
+import base64
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import uuid
 
 import pytest
 
@@ -701,3 +703,232 @@ def test_wo9_drill_watcher_skips_freeze_and_thaw_scopes_never_touches_sys_fs_cgr
         assert thawed['errors'] == []
     finally:
         w.close()
+
+
+# -----------------------------------------------------------------------------------------------
+# Observation defect proofs (triage [ap:Z7K6U3] items 1 and 4; spec [ap:N9XCSJ])
+# -----------------------------------------------------------------------------------------------
+
+def test_read_linux_watches_and_status_parse_hex_wd(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Item 1: kernel /proc/<pid>/fdinfo writes inotify wd in hex (a-f, 10+); parse base 16 and keep (ino, sdev)."""
+    folders: list[Path] = []
+    for idx in range(10):
+        folder = tmp_path / f'watched_{idx:02d}'
+        folder.mkdir()
+        (folder / tw.SENTINEL_NAME).write_text(tw.SENTINEL_TEXT, encoding='utf-8')
+        folders.append(folder)
+
+    ino = tw.Inotify()
+    try:
+        expected_wds: dict[tuple[int, int], int] = {}
+        for folder in folders:
+            sentinel = folder / tw.SENTINEL_NAME
+            wd_f = ino.add(str(folder), tw.FOLDER_MASK)
+            wd_s = ino.add(str(sentinel), tw.SENTINEL_MASK)
+            fst = os.stat(folder)
+            sst = os.stat(sentinel)
+            expected_wds[(fst.st_ino, tw.kernel_dev_for_stat(fst))] = wd_f
+            expected_wds[(sst.st_ino, tw.kernel_dev_for_stat(sst))] = wd_s
+
+        assert len(expected_wds) == 20
+        assert max(expected_wds.values()) >= 20
+
+        raw_fdinfo = (Path('/proc') / str(os.getpid()) / 'fdinfo' / str(ino.fd)).read_text(encoding='utf-8')
+        assert 'inotify wd:a ' in raw_fdinfo
+        assert 'inotify wd:10 ' in raw_fdinfo
+
+        # Live read_linux_watches must retain hex-letter wds (a-f) and decode 10+ as base 16 (not decimal).
+        live_watches = tw.read_linux_watches(os.getpid())
+        parsed_by_key = {
+            (w['ino'], w['sdev']): w['wd']
+            for w in live_watches
+            if (w['ino'], w['sdev']) in expected_wds
+        }
+        assert parsed_by_key == expected_wds
+
+        cfg = _make_cfg(tmp_path, linux_folders=folders)
+        assert drill.linux_watches_armed(os.getpid(), cfg) is True
+
+        # Exercise production status() -> _query_linux_watches() -> read_linux_watches() with real kernel fdinfo text.
+        commit = 'd' * 40
+        pub_root = tmp_path / 'published'
+        for _rel_dst, rel_src in tw.CLOSURE_FILES:
+            dst = pub_root / rel_src
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO_ROOT / rel_src, dst)
+        (pub_root / '.published-source.json').write_text(
+            json.dumps({
+                'schema': 1,
+                'repository': 'opencode-companion',
+                'remote': 'origin',
+                'branch': 'main',
+                'commit': commit,
+                'tree': 'e' * 40,
+                'root': str(pub_root),
+                'checkout': str(pub_root),
+                'mode': 'published',
+            }),
+            encoding='utf-8',
+        )
+        install_dir = tmp_path / 'install'
+        commit_dir = install_dir / 'commits' / commit
+        for rel_dst, rel_src in tw.CLOSURE_FILES:
+            dst = commit_dir / rel_dst
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(pub_root / rel_src, dst)
+
+        watcher_pid = 4343
+        proc_root = tmp_path / 'proc'
+        pdir = proc_root / str(watcher_pid)
+        (pdir / 'fdinfo').mkdir(parents=True)
+        (pdir / 'fdinfo' / str(ino.fd)).write_text(raw_fdinfo, encoding='utf-8')
+        (pdir / 'stat').write_text(
+            f'{watcher_pid} (python3) S 1 {watcher_pid} {watcher_pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0 0\n',
+            encoding='utf-8',
+        )
+        (pdir / 'cmdline').write_bytes(
+            b'/usr/bin/python3\0-I\0'
+            + f'/usr/local/lib/oc-tripwire/commits/{commit}/oc_tripwire.py'.encode()
+            + b'\0--config\0/etc/oc-tripwire/sentinels.toml\0watch\0'
+        )
+        boot_id_path = tmp_path / 'boot_id'
+        boot_id_path.write_text('22222222-3333-4444-5555-666666666666\n', encoding='utf-8')
+
+        def fake_systemctl(_cfg: tw.Config, _scope: str, *args: str) -> subprocess.CompletedProcess:
+            if args[0] == 'is-active':
+                return _cp(stdout='active\n')
+            if args[0] == 'show' and 'MainPID' in args:
+                return _cp(stdout=f'{watcher_pid}\n')
+            raise AssertionError(f'unexpected systemctl args: {args}')
+
+        rc = tw.status(
+            cfg,
+            install_dir=install_dir,
+            proc_root=proc_root,
+            boot_id_path=boot_id_path,
+            source_root=pub_root,
+            run_systemctl=fake_systemctl,
+            linux_watches_fn=None,
+        )
+        out = capsys.readouterr().out
+        assert rc == 0, out
+        assert 'not armed' not in out, out
+        for folder in folders:
+            assert f'present · armed · {cfg.sentinel(str(folder))}' in out, out
+    finally:
+        ino.close()
+
+
+def test_e_pipe_drains_reply_before_disconnect(tmp_path: Path) -> None:
+    """Item 2: Start-ArmedPipeServer must WaitForPipeDrain before Disconnect, keeping normal client-disconnect handling."""
+    ps_bin = shutil.which('powershell.exe')
+    if ps_bin is None:
+        win_ps = Path('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe')
+        if win_ps.is_file():
+            ps_bin = str(win_ps)
+
+    if ps_bin is not None:
+        # Stage real oc_tripwire_watch.ps1 into tmp_path and convert paths for Windows PowerShell (zero live tasks/ProgramData).
+        staged_ps1 = tmp_path / PS1_PATH.name
+        shutil.copyfile(PS1_PATH, staged_ps1)
+        log_file = tmp_path / 'watch.log'
+        if os.name == 'nt':
+            ps1_win = str(staged_ps1.resolve())
+            log_win = str(log_file.resolve())
+        else:
+            ps1_win = subprocess.check_output(['wslpath', '-w', str(staged_ps1.resolve())], text=True).strip()
+            log_win = subprocess.check_output(['wslpath', '-w', str(log_file.resolve())], text=True).strip()
+
+        pipe_name = f'oc-tripwire-test-{uuid.uuid4().hex[:12]}'
+        prod_query = tw._build_pipe_query_ps(pipe_name)
+        prod_query_b64 = base64.b64encode(prod_query.encode('utf-8')).decode('ascii')
+
+        harness = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "$ProgressPreference = 'SilentlyContinue'\n"
+            f". '{ps1_win.replace(chr(39), chr(39) * 2)}'\n"
+            f"$pipeName = '{pipe_name}'\n"
+            f"$cfg = [pscustomobject]@{{ pipe = $pipeName; log = '{log_win.replace(chr(39), chr(39) * 2)}' }}\n"
+            "$armed = [string[]]@('E:\\dummy-a', 'E:\\dummy-b')\n"
+            f"$prodQuery = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prod_query_b64}'))\n"
+            "Start-ArmedPipeServer $cfg $armed | Out-Null\n"
+            "try {\n"
+            "    # 1. Drain proof (zero sleep): client 1 connects and holds unread; client 2 connects and starts ReadLineAsync.\n"
+            "    $cl1 = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::In)\n"
+            "    $cl1.Connect(0)\n"
+            "    $cl2 = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::In)\n"
+            "    $cl2.Connect(5000)\n"
+            "    $r2 = New-Object System.IO.StreamReader($cl2, [System.Text.Encoding]::UTF8)\n"
+            "    $r2Task = $r2.ReadLineAsync()\n"
+            "    $c2Early = $r2Task.Wait(200)\n"
+            "    $r1 = New-Object System.IO.StreamReader($cl1, [System.Text.Encoding]::UTF8)\n"
+            "    $line1 = $r1.ReadLine()\n"
+            "    $cl1.Dispose()\n"
+            "    $c2Done = $r2Task.Wait(5000)\n"
+            "    $line2 = if ($c2Done) { $r2Task.GetAwaiter().GetResult() } else { $null }\n"
+            "    $cl2.Dispose()\n"
+            "\n"
+            "    # 2. Early client disconnect without reading: server must catch IOException and keep serving.\n"
+            "    $cl3 = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::In)\n"
+            "    $cl3.Connect(0)\n"
+            "    $cl3.Dispose()\n"
+            "\n"
+            "    # 3. Post-disconnect continuity + next listening instance readiness.\n"
+            "    $cl4 = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::In)\n"
+            "    $cl4.Connect(5000)\n"
+            "    $r4 = New-Object System.IO.StreamReader($cl4, [System.Text.Encoding]::UTF8)\n"
+            "    $line4 = $r4.ReadLine()\n"
+            "    $cl4.Dispose()\n"
+            "\n"
+            "    # 4. Exact production _build_pipe_query_ps cross-process client check.\n"
+            "    $psExe = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'\n"
+            "    $prodOut = & $psExe -NoLogo -NoProfile -NonInteractive -Command $prodQuery 2>&1\n"
+            "    $prodExit = $LASTEXITCODE\n"
+            "    $prodLine = ($prodOut | Out-String).Trim()\n"
+            "\n"
+            "    $res = [ordered]@{\n"
+            "        pid = [int]$PID\n"
+            "        c2_early = [bool]$c2Early\n"
+            "        line1 = $line1\n"
+            "        line2 = $line2\n"
+            "        line4 = $line4\n"
+            "        prod_exit = [int]$prodExit\n"
+            "        prod_line = $prodLine\n"
+            "    }\n"
+            "    [Console]::Out.WriteLine('RESULT_JSON:' + ($res | ConvertTo-Json -Compress))\n"
+            "} finally {\n"
+            "    Stop-ArmedPipeServer\n"
+            "}\n"
+        )
+        encoded = base64.b64encode(harness.encode('utf-16-le')).decode('ascii')
+        completed = subprocess.run(
+            [ps_bin, '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert completed.returncode == 0, completed.stdout + '\n' + completed.stderr
+        json_lines = [ln[len('RESULT_JSON:'):] for ln in completed.stdout.splitlines() if ln.startswith('RESULT_JSON:')]
+        assert len(json_lines) == 1, completed.stdout + '\n' + completed.stderr
+        res = json.loads(json_lines[0])
+        expected_payload = {'pid': res['pid'], 'armed': ['E:\\dummy-a', 'E:\\dummy-b']}
+        assert res['c2_early'] is False, f'server moved to client 2 before client 1 drained: {res}'
+        assert res['line1'] is not None and json.loads(res['line1']) == expected_payload, res
+        assert res['line2'] is not None and json.loads(res['line2']) == expected_payload, res
+        assert res['line4'] is not None and json.loads(res['line4']) == expected_payload, res
+        assert res['prod_exit'] == 0, res
+        assert json.loads(res['prod_line']) == expected_payload, res
+
+    # Static contract check (runs even without powershell.exe): Write -> WaitForPipeDrain -> Disconnect, zero Flush().
+    ps1 = PS1_PATH.read_text(encoding='utf-8')
+    start_pipe = _extract_ps_function(ps1, 'Start-ArmedPipeServer')
+    idx_write = start_pipe.index('$connected.Write($payloadBytes, 0, $payloadBytes.Length)')
+    idx_drain = start_pipe.index('$connected.WaitForPipeDrain()')
+    idx_disc = start_pipe.index('$connected.Disconnect()')
+    assert idx_write < idx_drain < idx_disc
+    assert '$connected.Flush()' not in start_pipe
+    assert 'catch [System.IO.IOException]' in start_pipe
+    assert '$connected.Dispose()' in start_pipe

@@ -216,7 +216,7 @@ function Stop-ArmedPipeServer {
 #   id=oc-tripwire@Start-ArmedPipeServer,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Opens user-ACL-only named pipe \\.\pipe\<cfg.pipe> strictly after Arm-Watchers succeeds on every configured E: folder; serves one immutable UTF-8-without-BOM JSON line {pid, armed} per connection from a background Runspace with zero timeouts or sleeps.,
+#   comment=Opens user-ACL-only named pipe \\.\pipe\<cfg.pipe> strictly after Arm-Watchers succeeds on every configured E: folder; serves one immutable UTF-8-without-BOM JSON line {pid, armed} per connection from a background Runspace, draining each reply via WaitForPipeDrain before disconnecting, with zero timeouts or sleeps.,
 # ]
 function Start-ArmedPipeServer($cfg, [string[]]$armedFolders) {
     Stop-ArmedPipeServer
@@ -305,7 +305,7 @@ function Start-ArmedPipeServer($cfg, [string[]]$armedFolders) {
             }
             try {
                 $connected.Write($payloadBytes, 0, $payloadBytes.Length)
-                $connected.Flush()
+                $connected.WaitForPipeDrain()
                 if ($connected.IsConnected) { $connected.Disconnect() }
             } catch [System.IO.IOException] {
                 [Console]::Error.WriteLine("oc_tripwire_watch pipe client disconnected: $($_.Exception.Message)")
