@@ -361,10 +361,11 @@ def _qa_body(title: str, to: str, question: str, caller_sid: str) -> str:
 
 
 def _capture_workflowy_qa(parent_ap: str, title: str, body: str) -> str:
-    from oc_common import Workflowy
+    import oc_common
+    from workflowy_invocation import WorkflowyToolError
 
     async def _do() -> str:
-        async with Workflowy() as wf:
+        async with oc_common.Workflowy() as wf:
             return await wf.call(
                 "anchor",
                 "point.capture",
@@ -378,10 +379,10 @@ def _capture_workflowy_qa(parent_ap: str, title: str, body: str) -> str:
             )
 
     raw = asyncio.run(_do())
-    cites = anchor_ids.find_ap_citations(raw or "")
-    if not cites:
-        raise Refused(f"capture_failed: Workflowy capture did not return an Anchor Point handle ({raw!r})")
-    return cites[0]
+    try:
+        return oc_common.captured_ap(raw)
+    except WorkflowyToolError as exc:
+        raise Refused(f"capture_failed: {exc}") from None
 
 
 # @beacon[
@@ -587,7 +588,7 @@ def _resolve_target(
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,opc-addressing,opc-mail,
 #   kind=ast,
-#   comment=Send one correlated kind='ask' message through Mail.send using its steer default unless --queue is explicit, with wake=None (so F6 X14 schedules role:inbox/role:desk and core defaults other targets to 'now') after I-3 caller resolution and Room.message_by_key pre-check, emitting Room.recipient_disposition and advisory program-holder context notes on commit and keyed retry, or re-attach read-only via --wait-on using Room.message and Room.active_answer_for.,
+#   comment=Send one correlated kind='ask' message through Mail.send using its steer default unless --queue is explicit, with wake=None (so F6 X14 schedules role:inbox/role:desk and core defaults other targets to 'now') after I-3 caller resolution and Room.message_by_key pre-check, emitting Room.recipient_disposition and advisory program-holder context notes on commit and keyed retry, or re-attach read-only via --wait-on using Room.message and Room.active_answer_for; a recorded ask's record is oc_common.captured_ap's detail.ap_id.,
 # ]
 def ask(
     a: argparse.Namespace,

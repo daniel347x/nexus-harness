@@ -251,10 +251,10 @@ def _read_text(path_arg: str, label: str) -> str:
 
 
 def _capture_workflowy_steer(parent_ap: str, title: str, body: str) -> str:
-    from oc_common import Workflowy
+    import oc_common
 
     async def _do() -> str:
-        async with Workflowy() as wf:
+        async with oc_common.Workflowy() as wf:
             return await wf.call(
                 "anchor",
                 "point.capture",
@@ -267,11 +267,7 @@ def _capture_workflowy_steer(parent_ap: str, title: str, body: str) -> str:
                 },
             )
 
-    raw = asyncio.run(_do())
-    cites = anchor_ids.find_ap_citations(raw or "")
-    if not cites:
-        raise RuntimeError(f"Workflowy capture did not return an Anchor Point handle ({raw!r})")
-    return cites[0]
+    return oc_common.captured_ap(asyncio.run(_do()))
 
 
 def _freeze_workflowy_steer(record_ap: str, basis_ref: str, by: str) -> None:
@@ -1215,7 +1211,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single oc.sh steer path: resolve I-3 caller and explicit Room target, enforce speaker/Manager admission and direct-session G7, deduplicate before optional capture, and commit one correlated ask or steer through Mail.send with steer delivery unless --queue is explicit. Reports delivery-aware Room.recipient_disposition and advisory program-holder context (never refusing program steers) on commit and keyed retry; preserves --about, delegated rulings, recorded follow-ups, frozen record acknowledgements, F6 scheduled wakes, and --resend via Room mail-resolution.,
+#   comment=Single oc.sh steer path: resolve I-3 caller and explicit Room target, enforce speaker/Manager admission and direct-session G7, deduplicate before optional capture, and commit one correlated ask or steer through Mail.send with steer delivery unless --queue is explicit. Reports delivery-aware Room.recipient_disposition and advisory program-holder context (never refusing program steers) on commit and keyed retry; preserves --about, delegated rulings, recorded follow-ups, frozen record acknowledgements, F6 scheduled wakes, and --resend via Room mail-resolution; the record handle is oc_common.captured_ap's detail.ap_id, and only that page is frozen.,
 # ]
 def run(
     args: argparse.Namespace,
