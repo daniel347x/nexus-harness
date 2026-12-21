@@ -24,7 +24,7 @@ flowchart LR
         R_SNUM["Room.seat_by_number(seat, n)<br/>indexed by sessions(seat, seat_number)<br/>(for --manager NNN / NNN-x)"]
         R_SID["Room.session(S)<br/>exact PK sessions(id) ONLY<br/>projects 50 non-secret columns (incl. app_act; excludes binding_sha256),<br/>owes_work, live display & §3.3 shows"]
         R_PREF["Room.session_by_prefix(prefix)<br/>PK range seek<br/>ambiguous_prefix on > 1"]
-        R_OPEN["Room.open_sessions(...)<br/>filters by engine, role, parent (v6 idx_sessions_parent_id),<br/>socket, program, prompt_source"]
+        R_OPEN["Room.running_sessions(...)<br/>filters by engine, role, parent, socket, program,<br/>programs, prompt_source, login, pool"]
         R_CHAIN["Room.session_chain(ids) (I-15)<br/>OpenCode parentID chain -> first rowed<br/>{id, role, program, parent, socket} | no_row"]
     end
 
@@ -105,7 +105,7 @@ flowchart LR
         R_PROG["Room.program(ap, live=True)<br/>not_found -> {handle, error}"]
         R_KIND["Room.program_kind(ap)<br/>not_recorded | no_program -> 'not recorded'"]
         R_DISP["Room.recipient_disposition('program:<ap>', delivery='steer', live=True)<br/>not_found -> {handle, error}"]
-        R_SEAT["Room.seat('program:<ap>')<br/>Room.open_sessions(program=ap, live=True)"]
+        R_SEAT["Room.seat('program:<ap>')<br/>Room.running_sessions(program=ap, live=True)"]
         R_CRD["Room.card(ap) (not_found -> None)<br/>Room.owed(state='open') · Room.reports(include_briefs=True)"]
         R_MSG["Room.messages(to='program:<ap>' | lead, kind='ask', newest=True, limit=5)"]
         R_ANS["Room.active_answer_for(mid) (room.py:2504 · UNCHANGED)<br/>no answer row -> ok=False, code='not_found'"]
