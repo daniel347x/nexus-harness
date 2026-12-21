@@ -69,3 +69,17 @@ def test_relay_report_verdict_list_includes_no_go():
         and node.target.id == "VERDICTS"
     )
     assert ast.literal_eval(verdicts) == ("GO", "AMEND", "NO-GO")
+
+
+def test_boom_summary_display_names_readiness_hints_not_socket_waits():
+    source = _text("scripts/oc_view_summary.py")
+    tree = ast.parse(source)
+    display = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "summary_lines"
+    )
+    teaching = ast.get_docstring(display)
+    assert "socket wait" not in teaching
+    assert "readiness hints" in teaching
+    assert "Rerun the same view to check readiness (or use --wait)" in source

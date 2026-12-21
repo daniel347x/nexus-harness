@@ -347,7 +347,7 @@ def lost_reply_lines(retries, shown=3) -> list[str]:
 
 
 def summary_lines(result: dict) -> list[str]:
-    """Readable display with real account provenance, blank lines and a caller-owned socket wait when available.
+    """Readable display with real account provenance, update state and explicit readiness hints.
     A tool answer opens with its 🧰 header, or a confirmed stop notice above any previous answer."""
     from oc_view_now import clock
     from oc_view_run import update_wire
