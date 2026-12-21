@@ -63,6 +63,7 @@ from engine.room import Room  # noqa: E402
 from engine.state import (  # noqa: E402
     StateRefused,
     close_write_modules,
+    park_write_modules,
     programs,
     require_executable_filler,
     resume_write_modules,
@@ -247,7 +248,7 @@ def test_kimi_r17_unclosed_session_count_refuses_at_limit_and_admits_after_close
         }
         assert room.session("ses_kimi_5")["code"] == "not_found"
 
-        # (b) post_create_refusal_mode=True writes refused row already closed, never inflating open count.
+        # (b) post_create_refusal_mode=True writes refused row already stopped, never inflating open count ([ap:40QKKD] rev 5 §2.1).
         with store.write(start_write_modules()) as tx:
             refused = sessions.start(
                 tx,
@@ -258,12 +259,13 @@ def test_kimi_r17_unclosed_session_count_refuses_at_limit_and_admits_after_close
             )
         assert refused["refused"] is True
         assert refused["code"] == "pool_at_limit"
-        assert refused["close_requested_at"] == 206.0
+        assert refused["live_state"] == "stopped"  # [ap:40QKKD] rev 5 §2.1
         post_row = store.read(
-            "SELECT pool, close_requested_at FROM sessions WHERE id = ?",
+            "SELECT pool, live_state, close_requested_at FROM sessions WHERE id = ?",
             ("ses_kimi_5_post",),
         )[0]
-        assert post_row["close_requested_at"] == 206.0
+        assert post_row["live_state"] == "stopped"  # [ap:40QKKD] rev 5 §2.1
+        assert post_row["close_requested_at"] is None  # [ap:40QKKD] rev 5 §2.1
         assert post_row["pool"] is None
 
         # (c) pre_effect_start also blocks before native fork/load with pool_at_limit.
@@ -284,11 +286,12 @@ def test_kimi_r17_unclosed_session_count_refuses_at_limit_and_admits_after_close
         assert pre_err.value.code == "pool_at_limit"
         assert pre_err.value.details["sessions"] == kimi_ids
 
-        # Closing 1 Kimi session drops open count to 3 and admits the next Kimi start.
-        with store.write(close_write_modules()) as tx:
-            sessions.request_close(
+        # Stopping 1 Kimi session drops running count to 3 and admits the next Kimi start ([ap:40QKKD] rev 5 §2.1/§4.1/§5.5).
+        with store.write(park_write_modules()) as tx:
+            sessions.mark_stopped(
                 tx,
                 session="ses_kimi_1",
+                cause="act",
                 by="ses_primary",
                 env=caller_check["env"],
                 now=210.0,
@@ -345,11 +348,10 @@ def test_non_kimi_pools_do_not_count_against_kimi_and_undeclared_pool_is_null():
 def test_kimi_open_pool_query_uses_sessions_open_pool_idx_never_scan():
     store = _make_full_store()
     try:
-        # The exact active read F3 issues through Room.active_sessions(engine='opencode', pool=...).
+        # [ap:40QKKD] rev 5 §2.1/§2.2: Room.running_sessions(engine='opencode', pool=...) queries live_state = 'running' over sessions_open_pool_idx.
         sql = (
             "SELECT id FROM sessions "
-            "WHERE close_requested_at IS NULL AND (parked_reason IS NULL OR parked_reason = 'idle') "
-            "AND parked_reason IS NULL AND engine = 'opencode' AND pool = ?"
+            "WHERE live_state = 'running' AND engine = 'opencode' AND pool = ?"
         )
         plans = [r[3] for r in store.read("EXPLAIN QUERY PLAN " + sql, ("kimi",))]
         assert any("SEARCH sessions USING" in p and "sessions_open_pool_idx" in p for p in plans), plans

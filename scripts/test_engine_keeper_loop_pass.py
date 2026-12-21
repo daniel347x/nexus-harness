@@ -14,6 +14,7 @@ from engine import identity
 from engine.keeper import Keeper
 from engine.msg.store import Mail
 from engine.msg.worker import compose_delivered_text
+from engine.operations import ensure as operations_ensure
 from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import CoreExtensions, StateRefused
@@ -41,6 +42,7 @@ def _open_store(tmp_path: Path) -> Store:
     state_schema.ensure(store)
     supervision_schema.ensure(store)
     purge_schema.ensure(store)
+    operations_ensure(store)  # [ap:40QKKD] rev 5 §2.2/§5.1: inspect_recipient calls Room.stood_down -> standing_stand_downs
     return store
 
 
@@ -67,6 +69,15 @@ def _seed_program(
     )
 
 
+def _seed_purged(store: Store, sid: str, *, engine: str = "claude") -> None:
+    """Record a purged session in purges for Step 2 session_deleted proofs ([ap:40QKKD] rev 5 §2.1/§5.1)."""
+    with store.write("purge") as ptx:
+        ptx.execute(
+            "INSERT INTO purges (target, engine, state, members_json) VALUES (?, ?, 'purged', ?)",
+            (sid, engine, json.dumps([sid])),
+        )
+
+
 def _seed_session(
     tx: Any,
     sid: str,
@@ -84,7 +95,8 @@ def _seed_session(
     seat: str | None = None,
     holds_seat: int = 0,
     seat_input: int | None = None,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
     excluded_families: list[str] | None = None,
     binding: str | None = None,
 ) -> None:
@@ -102,7 +114,7 @@ def _seed_session(
             seat, seat_number, holds_seat, seat_input,
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
-            started_at, started_by_job, close_requested_at, close_requested_by,
+            started_at, started_by_job, live_state, stop_act_generation,
             engine_session_id, program_kind, transcript_path, run_dir, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
@@ -112,7 +124,7 @@ def _seed_session(
             ?, NULL, ?, ?,
             0, NULL, NULL,
             NULL, NULL, NULL,
-            1000.0, NULL, ?, NULL,
+            1000.0, NULL, ?, ?,
             NULL, ?, NULL, NULL, NULL,
             NULL, 0, NULL, ?, NULL
         )""",
@@ -132,7 +144,8 @@ def _seed_session(
             seat,
             holds_seat,
             seat_input,
-            close_requested_at,
+            live_state,
+            stop_act_generation,
             "program" if program else "freestanding",
             json.dumps(excluded_families) if excluded_families is not None else None,
         ),
@@ -636,8 +649,10 @@ def test_raise_in_any_pass_transaction_withholds_watchdog_and_is_journaled(
     try:
         with store.write("state") as tx:
             _seed_session(tx, "cc-mgr", role="manager")
-            _seed_session(tx, "cc-closed", engine="claude", close_requested_at=1001.0)
+            # [ap:40QKKD] rev 5 §2.1/§5.1: Step 2 returns waiting rows only on purged targets.
+            _seed_session(tx, "cc-closed", engine="claude", live_state="stopped", stop_act_generation=1)
             _insert_msg(tx, key="k-raise-tx", to="cc-closed")
+        _seed_purged(store, "cc-closed", engine="claude")
 
         real_write = store.write
 
@@ -675,10 +690,13 @@ def test_raising_transaction_rolls_back_alone_and_the_pass_goes_on(
     try:
         with store.write("state") as tx:
             _seed_session(tx, "cc-mgr", role="manager")
-            _seed_session(tx, "cc-closed-1", engine="claude", close_requested_at=1001.0)
-            _seed_session(tx, "cc-closed-2", engine="claude", close_requested_at=1001.0)
+            # [ap:40QKKD] rev 5 §2.1/§5.1: Step 2 returns waiting rows only on purged targets (session_deleted).
+            _seed_session(tx, "cc-closed-1", engine="claude", live_state="stopped", stop_act_generation=1)
+            _seed_session(tx, "cc-closed-2", engine="claude", live_state="stopped", stop_act_generation=1)
             m1 = _insert_msg(tx, key="k-c1", to="cc-closed-1")
             m2 = _insert_msg(tx, key="k-c2", to="cc-closed-2")
+        _seed_purged(store, "cc-closed-1", engine="claude")
+        _seed_purged(store, "cc-closed-2", engine="claude")
 
         real_write = store.write
         calls = {"n": 0}
@@ -710,7 +728,7 @@ def test_raising_transaction_rolls_back_alone_and_the_pass_goes_on(
         assert r1["state"] == "waiting"
         assert r1["refused_why"] is None
         assert r2["state"] == "returned"
-        assert r2["returned_why"] == "session_closed"
+        assert r2["returned_why"] == "session_deleted"  # [ap:40QKKD] rev 5 §2.1/§5.1
     finally:
         store.close()
 
@@ -723,8 +741,10 @@ def test_no_skip_list_retry_count_or_memory_for_a_raising_row(
     try:
         with store.write("state") as tx:
             _seed_session(tx, "cc-mgr", role="manager")
-            _seed_session(tx, "cc-closed", engine="claude", close_requested_at=1001.0)
+            # [ap:40QKKD] rev 5 §2.1/§5.1: Step 2 returns waiting rows only on purged targets.
+            _seed_session(tx, "cc-closed", engine="claude", live_state="stopped", stop_act_generation=1)
             _insert_msg(tx, key="k-repeat-fail", to="cc-closed")
+        _seed_purged(store, "cc-closed", engine="claude")
 
         attempts = {"n": 0}
 
@@ -1195,8 +1215,8 @@ def test_step2_session_closed_sender_target_resolution_and_exclusions(tmp_path: 
             _seed_program(tx, "[ap:R1OPEN]", lifecycle="open")
             _seed_program(tx, "[ap:R1SEAL]", lifecycle="sealed")
 
-            # Closed Neon recipient
-            _seed_session(tx, "agy-closed", engine="antigravity", role="worker", program="[ap:R1OPEN]", close_requested_at=900.0)
+            # Purged Neon recipient ([ap:40QKKD] rev 5 §2.1/§5.1: Step 2 returns waiting rows on purged targets only).
+            _seed_session(tx, "agy-closed", engine="antigravity", role="worker", program="[ap:R1OPEN]", live_state="stopped", stop_act_generation=1)
 
             # Senders covering every target-resolution branch:
             # 1. Open program seat holder -> program:[ap:R1OPEN]
@@ -1204,14 +1224,14 @@ def test_step2_session_closed_sender_target_resolution_and_exclusions(tmp_path: 
             # 2. Seated Conductor of sealed program -> role:primary
             _seed_session(tx, "cc-cond-seal", role="conductor", program="[ap:R1SEAL]", seat="program:[ap:R1SEAL]", holds_seat=1)
             # 3. Replaced standing role:desk holder -> role:desk (current holder)
-            _seed_session(tx, "cc-desk-old", role="desk", seat="role:desk", holds_seat=0, close_requested_at=850.0)
+            _seed_session(tx, "cc-desk-old", role="desk", seat="role:desk", holds_seat=0, live_state="stopped", stop_act_generation=1)
             _seed_session(tx, "cc-desk-cur", role="desk", seat="role:desk", holds_seat=1)
             # 4. Open unseated sender -> its session id
             _seed_session(tx, "cc-unseated-open", role="worker", program="[ap:R1OPEN]")
-            # 5. Closed unseated sender of open program -> program:[ap:R1OPEN]
-            _seed_session(tx, "cc-unseated-closed-open", role="worker", program="[ap:R1OPEN]", close_requested_at=860.0)
-            # 6. Closed unseated sender of sealed program -> role:primary
-            _seed_session(tx, "cc-unseated-closed-seal", role="worker", program="[ap:R1SEAL]", close_requested_at=870.0)
+            # 5. Purged unseated sender of open program -> program:[ap:R1OPEN] ([ap:40QKKD] rev 5 §5.1/§5.3)
+            _seed_session(tx, "cc-unseated-closed-open", role="worker", program="[ap:R1OPEN]", live_state="stopped", stop_act_generation=1)
+            # 6. Purged unseated sender of sealed program -> role:primary ([ap:40QKKD] rev 5 §5.1/§5.3)
+            _seed_session(tx, "cc-unseated-closed-seal", role="worker", program="[ap:R1SEAL]", live_state="stopped", stop_act_generation=1)
             # 7. Primary seat holder (needed so primary notices exist cleanly)
             _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1)
 
@@ -1255,6 +1275,11 @@ def test_step2_session_closed_sender_target_resolution_and_exclusions(tmp_path: 
                 (m_sup,),
             )
 
+        # [ap:40QKKD] rev 5 §2.1/§5.1/§5.3: purge target and purged unseated senders.
+        _seed_purged(store, "agy-closed", engine="antigravity")
+        _seed_purged(store, "cc-unseated-closed-open", engine="claude")
+        _seed_purged(store, "cc-unseated-closed-seal", engine="claude")
+
         res = Mail(store, clock=lambda: 1050.0).step(
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=lambda _cmd: None,
@@ -1264,21 +1289,22 @@ def test_step2_session_closed_sender_target_resolution_and_exclusions(tmp_path: 
         )
         assert res["errors"] == []
 
+        # [ap:40QKKD] rev 5 §5.1: Step 2 emits keyed session-deleted:<mid>:<target> notices with returned_why='session_deleted'.
         notices = store.read(
-            "SELECT key, sender, \"to\", body FROM messages WHERE key LIKE 'session-closed:%' ORDER BY id ASC"
+            "SELECT key, sender, \"to\", body FROM messages WHERE key LIKE 'session-deleted:%' ORDER BY id ASC"
         )
         by_key = {row["key"]: dict(row) for row in notices}
         expected = {
-            f"session-closed:{m1}:program:[ap:R1OPEN]": ("program:[ap:R1OPEN]", "steer"),
-            f"session-closed:{m2}:role:primary": ("role:primary", "ask"),
-            f"session-closed:{m3}:role:desk": ("role:desk", "steer"),
-            f"session-closed:{m4}:cc-unseated-open": ("cc-unseated-open", "steer"),
-            f"session-closed:{m5}:program:[ap:R1OPEN]": ("program:[ap:R1OPEN]", "steer"),
-            f"session-closed:{m6}:role:primary": ("role:primary", "steer"),
-            f"session-closed:{m7}:role:primary": ("role:primary", "steer"),
-            f"session-closed:{m8_ans}:cc-unseated-open": ("cc-unseated-open", "answer"),
-            # Closed unseated self-sender in open program resolves to its open program Conductor (never to closed agy-closed itself).
-            f"session-closed:{m_self}:program:[ap:R1OPEN]": ("program:[ap:R1OPEN]", "steer"),
+            f"session-deleted:{m1}:program:[ap:R1OPEN]": ("program:[ap:R1OPEN]", "steer"),
+            f"session-deleted:{m2}:role:primary": ("role:primary", "ask"),
+            f"session-deleted:{m3}:role:desk": ("role:desk", "steer"),
+            f"session-deleted:{m4}:cc-unseated-open": ("cc-unseated-open", "steer"),
+            f"session-deleted:{m5}:program:[ap:R1OPEN]": ("program:[ap:R1OPEN]", "steer"),
+            f"session-deleted:{m6}:role:primary": ("role:primary", "steer"),
+            f"session-deleted:{m7}:role:primary": ("role:primary", "steer"),
+            f"session-deleted:{m8_ans}:cc-unseated-open": ("cc-unseated-open", "answer"),
+            # Purged unseated self-sender in open program resolves to its open program Conductor (never to purged agy-closed itself).
+            f"session-deleted:{m_self}:program:[ap:R1OPEN]": ("program:[ap:R1OPEN]", "steer"),
         }
         assert set(by_key) == set(expected)
         for key, (exp_to, exp_kind) in expected.items():
@@ -1286,11 +1312,11 @@ def test_step2_session_closed_sender_target_resolution_and_exclusions(tmp_path: 
             assert row["sender"] == "engine"
             assert row["to"] == exp_to
             assert row["to"] != "agy-closed"
-            assert "session_closed" in row["body"]
+            assert "session_deleted" in row["body"]  # [ap:40QKKD] rev 5 §5.1
             assert exp_kind in row["body"]
 
         for excluded_mid in (m_warm, m_note, m_ring, m_sup):
-            assert not any(k.startswith(f"session-closed:{excluded_mid}:") for k in by_key)
+            assert not any(k.startswith(f"session-deleted:{excluded_mid}:") for k in by_key)
     finally:
         store.close()
 
@@ -1307,10 +1333,10 @@ def test_step2_session_closed_ring_dedup_ownership_and_multihop_carry_chain(tmp_
             _seed_program(tx, "[ap:R1PS]", lifecycle="sealed")
             _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1)
 
-            # Closed Neon workers
-            _seed_session(tx, "agy-c1", engine="antigravity", role="worker", program="[ap:R1P1]", close_requested_at=900.0)
-            _seed_session(tx, "agy-c2", engine="antigravity", role="worker", program="[ap:R1P1]", close_requested_at=900.0)
-            _seed_session(tx, "agy-c3", engine="antigravity", role="worker", program="[ap:R1P2]", close_requested_at=900.0)
+            # Purged Neon workers ([ap:40QKKD] rev 5 §2.1/§5.1)
+            _seed_session(tx, "agy-c1", engine="antigravity", role="worker", program="[ap:R1P1]", live_state="stopped", stop_act_generation=1)
+            _seed_session(tx, "agy-c2", engine="antigravity", role="worker", program="[ap:R1P1]", live_state="stopped", stop_act_generation=1)
+            _seed_session(tx, "agy-c3", engine="antigravity", role="worker", program="[ap:R1P2]", live_state="stopped", stop_act_generation=1)
 
             # Open seated Conductor (holds_seat=1) -> owns session-addressed ring (dispatch_two_tx pattern) AND seat-addressed ring
             _seed_session(tx, "cc-cond-1", role="conductor", program="[ap:R1P1]", seat="program:[ap:R1P1]", holds_seat=1)
@@ -1354,9 +1380,9 @@ def test_step2_session_closed_ring_dedup_ownership_and_multihop_carry_chain(tmp_
                 tx, key="r1-e-ring", kind="ring", sender="cc-cond-replaced", to="cc-cond-replaced", wake=f"covered:{m_replaced}", body="w"
             )
 
-            # Case F: Closed holder (close_requested_at IS NOT NULL) with session ring -> must NOT suppress successor's notice!
+            # Case F: Former stopped/purged holder (holds_seat=0) with session ring -> must NOT suppress successor's notice!
             _seed_session(
-                tx, "cc-desk-closed", role="desk", seat="role:desk", holds_seat=0, close_requested_at=800.0
+                tx, "cc-desk-closed", role="desk", seat="role:desk", holds_seat=0, live_state="stopped", stop_act_generation=1
             )
             _seed_session(tx, "cc-desk-live", role="desk", seat="role:desk", holds_seat=1)
             m_closed_sender = _insert_msg(tx, key="r1-f-msg", kind="steer", sender="cc-desk-closed", to="agy-c1", body="f")
@@ -1394,6 +1420,15 @@ def test_step2_session_closed_ring_dedup_ownership_and_multihop_carry_chain(tmp_
                 tx, key="r1-h-ring-m2", kind="ring", sender="cc-cond-1", to="cc-cond-1", wake=f"covered:{m_h2}", body="watch m2"
             )
 
+        # [ap:40QKKD] rev 5 §2.1/§5.1: Step 2 returns waiting rows only on purged targets.
+        for purged_sid, purged_eng in (
+            ("agy-c1", "antigravity"),
+            ("agy-c2", "antigravity"),
+            ("agy-c3", "antigravity"),
+            ("cc-desk-closed", "claude"),
+        ):
+            _seed_purged(store, purged_sid, engine=purged_eng)
+
         res = Mail(store, clock=lambda: 1050.0).step(
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=lambda _cmd: None,
@@ -1403,20 +1438,21 @@ def test_step2_session_closed_ring_dedup_ownership_and_multihop_carry_chain(tmp_
         )
         assert res["errors"] == []
 
-        notices = store.read("SELECT key, \"to\" FROM messages WHERE key LIKE 'session-closed:%'")
+        # [ap:40QKKD] rev 5 §5.1: Step 2 emits keyed session-deleted:<mid>:<target> notices.
+        notices = store.read("SELECT key, \"to\" FROM messages WHERE key LIKE 'session-deleted:%'")
         by_key = {row["key"]: row["to"] for row in notices}
 
         # Suppressed (open holder's own session ring, seat ring, and intermediate-hop carry ring):
-        assert not any(k.startswith(f"session-closed:{m_sess_ring}:") for k in by_key)
-        assert not any(k.startswith(f"session-closed:{m_seat_ring}:") for k in by_key)
-        assert not any(k.startswith(f"session-closed:{m_h3}:") for k in by_key)
+        assert not any(k.startswith(f"session-deleted:{m_sess_ring}:") for k in by_key)
+        assert not any(k.startswith(f"session-deleted:{m_seat_ring}:") for k in by_key)
+        assert not any(k.startswith(f"session-deleted:{m_h3}:") for k in by_key)
 
-        # Emitted (other watcher, superseded ring, replaced open holder, closed holder, sealed-program fallback):
-        assert by_key[f"session-closed:{m_other_watch}:program:[ap:R1P1]"] == "program:[ap:R1P1]"
-        assert by_key[f"session-closed:{m_sup_ring_msg}:program:[ap:R1P1]"] == "program:[ap:R1P1]"
-        assert by_key[f"session-closed:{m_replaced}:program:[ap:R1P2]"] == "program:[ap:R1P2]"
-        assert by_key[f"session-closed:{m_closed_sender}:role:desk"] == "role:desk"
-        assert by_key[f"session-closed:{m_sealed_fb}:role:primary"] == "role:primary"
+        # Emitted (other watcher, superseded ring, replaced open holder, former purged holder, sealed-program fallback):
+        assert by_key[f"session-deleted:{m_other_watch}:program:[ap:R1P1]"] == "program:[ap:R1P1]"
+        assert by_key[f"session-deleted:{m_sup_ring_msg}:program:[ap:R1P1]"] == "program:[ap:R1P1]"
+        assert by_key[f"session-deleted:{m_replaced}:program:[ap:R1P2]"] == "program:[ap:R1P2]"
+        assert by_key[f"session-deleted:{m_closed_sender}:role:desk"] == "role:desk"
+        assert by_key[f"session-deleted:{m_sealed_fb}:role:primary"] == "role:primary"
 
         # Verify actual evaluate_wake wakes every real ring once with rang_on='returned'.
         with store.read_snapshot() as snap:

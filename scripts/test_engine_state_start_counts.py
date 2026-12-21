@@ -709,7 +709,7 @@ def test_opencode_post_create_refusal_writes_closed_row_and_calls_x6(tmp_path, m
         )
         monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
 
-        # Rule 2: StateRefused under post_create_refusal_mode=True commits closed row + X6 + X12 outcome and returns refused dict.
+        # Rule 2: StateRefused under post_create_refusal_mode=True commits stopped row + X12 outcome (no retired close_requested_at or deleted X6; [ap:40QKKD] rev 5 §2.1/§4.1/§5.5).
         with store.write("state") as tx:
             res = sessions.start(
                 tx,
@@ -724,12 +724,16 @@ def test_opencode_post_create_refusal_writes_closed_row_and_calls_x6(tmp_path, m
             "refused": True,
             "code": "fork_limit_reached",
             "message": "limit 12 reached",
-            "close_requested_at": 500.0,
+            "live_state": "stopped",  # [ap:40QKKD] rev 5 §2.1
         }
-        stored = store.read("SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_oc_refused'")[0]
-        assert stored["close_requested_at"] == 500.0
-        assert stored["close_requested_by"] == "ses_parent"
-        assert x6_calls == [{"session": "ses_oc_refused", "closer": "ses_parent", "door": None, "now": 500.0}]
+        stored = store.read(
+            "SELECT live_state, last_activity_at, close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_oc_refused'"
+        )[0]
+        assert stored["live_state"] == "stopped"  # [ap:40QKKD] rev 5 §2.1
+        assert stored["last_activity_at"] == 500.0  # [ap:40QKKD] rev 5 §2.1
+        assert stored["close_requested_at"] is None  # [ap:40QKKD] rev 5 §2.1
+        assert stored["close_requested_by"] is None  # [ap:40QKKD] rev 5 §2.1
+        assert x6_calls == []  # [ap:40QKKD] rev 5 §5.5: X6 deleted
         assert x12_outcomes == ["refused:fork_limit_reached"]
 
         # Rule 3: unexpected non-StateRefused exception STILL rolls back (writes nothing, calls no X6).
@@ -833,15 +837,14 @@ def test_self_fork_caller_reread_refuses_a_closed_or_regenerated_caller(tmp_path
                 )
             assert exc.value.code == "stale_generation"
 
-            # Close manager -> closed caller refuses close_requested.
-            sessions.request_close(tx, session="cc-mgr", by="cc-mgr", env=mgr_env, now=600.0)
-            with pytest.raises(StateRefused) as exc:
-                sessions.start(
-                    tx,
-                    core_row=_base_core_row("cc-mf-closed", engine="claude", role="manager_fork", parent="cc-mgr"),
-                    caller_check={"caller": "cc-mgr", "env": mgr_env},
-                )
-            assert exc.value.code == "close_requested"
+            # Stop manager by act -> check_caller no longer refuses close_requested; matching generation & binding remain admitted ([ap:40QKKD] rev 5 §2.1/§4.1/§5.1/§8.1).
+            sessions.mark_stopped(tx, session="cc-mgr", cause="act", by="cc-mgr", env=mgr_env, now=600.0)
+            res_stopped = sessions.start(
+                tx,
+                core_row=_base_core_row("cc-mf-stopped", engine="claude", role="manager_fork", parent="cc-mgr"),
+                caller_check={"caller": "cc-mgr", "env": mgr_env},
+            )
+            assert res_stopped["refused"] is False  # [ap:40QKKD] rev 5 §2.1/§8.1
     finally:
         store.close()
 
@@ -850,15 +853,16 @@ def test_failed_start_closes_its_own_row_and_calls_x6(tmp_path, monkeypatch):
     store = _open_store()
     try:
         mod_name = "_test_2c_sc_failed_start"
-        x6_calls: list[dict[str, Any]] = []
+        x22_calls: list[dict[str, Any]] = []
         _register_filler_module(
             monkeypatch,
             mod_name,
             {
                 "make_f1": lambda ctx: {"X1": lambda tx, **kw: None},
-                "make_f2": lambda ctx: {
-                    "X6": lambda tx, *, session, closer, door, now: x6_calls.append(
-                        {"session": session, "closer": closer, "door": door, "now": now}
+                # [ap:40QKKD] rev 5 §4.1/§5.5: close_failed_start calls _mark_stopped_attested -> F5 X22 (X6 deleted).
+                "make_f5": lambda ctx: {
+                    "X22": lambda tx, *, session, parker, now: x22_calls.append(
+                        {"session": session, "parker": parker, "now": now}
                     )
                 },
             },
@@ -871,9 +875,9 @@ def test_failed_start_closes_its_own_row_and_calls_x6(tmp_path, monkeypatch):
                 f'factory = "{mod_name}:make_f1"\n'
                 f'interfaces = ["X1"]\n\n'
                 f'[[extension_fillers]]\n'
-                f'piece = "F2"\n'
-                f'factory = "{mod_name}:make_f2"\n'
-                f'interfaces = ["X6"]\n'
+                f'piece = "F5"\n'
+                f'factory = "{mod_name}:make_f5"\n'
+                f'interfaces = ["X22"]\n'
             ),
         )
         monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
@@ -885,16 +889,18 @@ def test_failed_start_closes_its_own_row_and_calls_x6(tmp_path, monkeypatch):
             assert isinstance(closed_at, float)
 
             row = tx.execute(
-                "SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'cc-fail-1'"
+                "SELECT live_state, stop_act_generation, close_requested_at, close_requested_by FROM sessions WHERE id = 'cc-fail-1'"
             ).fetchone()
-            assert row["close_requested_at"] == 700.0
-            assert row["close_requested_by"] == "claude-host"
-            assert x6_calls == [{"session": "cc-fail-1", "closer": "claude-host", "door": None, "now": 700.0}]
+            assert row["live_state"] == "stopped"  # [ap:40QKKD] rev 5 §2.1/§4.1
+            assert row["stop_act_generation"] == 1  # [ap:40QKKD] rev 5 §2.1/§4.1
+            assert row["close_requested_at"] is None  # [ap:40QKKD] rev 5 §2.1
+            assert row["close_requested_by"] is None  # [ap:40QKKD] rev 5 §2.1
+            assert x22_calls == [{"session": "cc-fail-1", "parker": "claude-host", "now": 700.0}]  # [ap:40QKKD] rev 5 §5.5
 
-            # Calling close_failed_start a second time is an idempotent no-op returning original timestamp, no second X6.
+            # Calling close_failed_start a second time is an idempotent no-op (no second X22; returns supplied now since close_requested_at is retired; [ap:40QKKD] rev 5 §2.1/§4.1).
             again = sessions.close_failed_start(tx, session="cc-fail-1", now=750.0)
-            assert again == 700.0
-            assert len(x6_calls) == 1
+            assert again == 750.0
+            assert len(x22_calls) == 1
 
             # Missing session refuses no_session_row.
             with pytest.raises(StateRefused) as exc:

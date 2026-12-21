@@ -98,9 +98,9 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "usage-db-build": ("job", ["own_failure", "notice"]),
         "oc-upgrade-watch": ("job", ["own_failure", "notice"]),
         "oc-base-warm": ("job", ["own_failure", "warm_prompt"]),
-        "oc-engine-daily": ("job", ["own_failure", "scheduled_start", "close"]),
-        "oc-mem-claims": ("job", ["own_failure", "notice", "scheduled_start", "close"]),
-        "oc-optimizer": ("job", ["own_failure", "notice", "scheduled_start", "close"]),
+        "oc-engine-daily": ("job", ["own_failure", "scheduled_start", "close", "desk_escalate"]),  # [ap:40QKKD] rev 5 §3.1/§5.6
+        "oc-mem-claims": ("job", ["own_failure", "notice", "scheduled_start", "close", "desk_escalate"]),  # [ap:40QKKD] rev 5 §3.1/§5.6
+        "oc-optimizer": ("job", ["own_failure", "notice", "scheduled_start", "close", "desk_escalate"]),  # [ap:40QKKD] rev 5 §3.1/§5.6
         "oc-engine-alert": ("job", ["own_failure", "notice"]),
         "oc-infra-watch": ("job", ["own_failure", "notice"]),
         "oc-history-sweep": ("job", ["own_failure", "notice", "purge_sweep"]),
@@ -109,7 +109,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "oc-archive-daily": ("job", ["own_failure", "notice", "dev_artifacts_clean", "archive_target", "archive_program"]),
         "oc-phone-links": ("job", ["own_failure"]),
         "oc-login-watch": ("job", ["own_failure", "notice", "login_resume", "use_account"]),
-        "oc-session-recover": ("job", ["own_failure", "notice", "session_recover"]),
+        "oc-session-recover": ("job", ["own_failure", "notice", "session_recover", "desk_escalate"]),  # [ap:40QKKD] rev 5 §3.1/§5.6
         "oc-mem-ingest": ("job", ["own_failure"]),
         "usage-db-sample": ("job", ["own_failure"]),
         "usage-db-backup": ("job", ["own_failure"]),
@@ -117,7 +117,6 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "oc-standing-recover": ("job", ["own_failure", "notice", "standing_recover", "close"]),
         "oc-check-in": ("job", ["own_failure", "notice"]),
         "oc-allocator-check-in": ("job", ["own_failure", "notice"]),
-        "oc-seat-cutoff": ("job", ["own_failure", "notice", "seat_cutoff_close"]),
         "oc-access-heal": ("job", ["own_failure", "notice", "access_heal"]),
         "oc-workflowy-tab": ("job", ["own_failure", "notice", "workflowy_tab"]),
         "oc-windows-watch": ("job", ["own_failure", "notice"]),
@@ -127,6 +126,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
                 "own_failure", "mail", "close", "seal", "reopen", "pause", "pairing",
                 "new_manager", "interrupt", "account_default", "account_switch",
                 "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate",
+                "desk_escalate",  # [ap:40QKKD] rev 5 §3.1/§5.6
             ],
         ),
         "oc-opencode-restart": ("job", ["own_failure", "notice", "opencode_restart"]),
@@ -140,10 +140,11 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "oc-export": ("job", ["own_failure", "notice"]),
         "oc-vitals": ("job", ["own_failure"]),
         "oc-wfsize": ("job", ["own_failure", "notice"]),
-        "oc-park": ("job", ["own_failure", "idle_park"]),
+        # [ap:40QKKD] rev 5 §3.1/§8.2: oc-lifecycle replaces retired oc-park and oc-seat-cutoff.
+        "oc-lifecycle": ("job", ["own_failure", "notice", "lifecycle_reconcile", "lifecycle_stop", "seat_cutoff_replace", "desk_escalate"]),
     }
     actors = load_non_session_actors()
-    assert len(raw_prod["non_session_actors"]) == 43
+    assert len(raw_prod["non_session_actors"]) == 42  # [ap:40QKKD] rev 5 §3.1/§8.2
     assert set(actors.keys()) == {f"{u}.service" for u in expected_actors}
     for bare, (kind, acts) in expected_actors.items():
         cg = _make_cgroup(tmp_path, f"0::/system.slice/{bare}.service\n", name=f"cg_{bare}")
@@ -288,9 +289,9 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     assert rw_params == {"self", "tx", "key", "why"}
     assert not ({"piece", "config_path", "extensions"} & rw_params)
 
-    # Production config/field_ownership.toml registers F6 (desk: X8/X14/X18), F2 (purge: X6/X12),
-    # F5 (supervision: X1/X2/X3/X5/X6/X13/X19/X20), F1 (login: X1/X3/X4/X13/X15), F4 (app: X14),
-    # F8 (operations: X1/X5/X7/X21), and F3 (alloc: X1/X7).
+    # Production config/field_ownership.toml registers F6 (desk: X8/X14/X18), F2 (purge: X12),
+    # F5 (supervision: X1/X2/X3/X5/X7/X13/X19/X20/X22), F1 (login: X1/X3/X4/X13/X15), F4 (app: X14),
+    # F8 (operations: X1/X5/X7/X21), and F3 (alloc: X1/X7) ([ap:40QKKD] rev 5 §5.5/§8.1).
     prod_exts = load_extension_fillers()
     assert isinstance(prod_exts, CoreExtensions)
     assert prod_exts.pieces == frozenset({"F1", "F2", "F3", "F4", "F5", "F6", "F8"})
@@ -299,8 +300,8 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     assert {p for p, _ in prod_exts.hooks_for("X3")} == {"F1", "F5"}
     assert {p for p, _ in prod_exts.hooks_for("X4")} == {"F1"}
     assert {p for p, _ in prod_exts.hooks_for("X5")} == {"F5", "F8"}
-    assert {p for p, _ in prod_exts.hooks_for("X6")} == {"F2", "F5"}
-    assert {p for p, _ in prod_exts.hooks_for("X7")} == {"F3", "F8"}
+    assert {p for p, _ in prod_exts.hooks_for("X6")} == set()  # [ap:40QKKD] rev 5 §5.5/§8.1: X6 deleted
+    assert {p for p, _ in prod_exts.hooks_for("X7")} == {"F3", "F5", "F8"}  # [ap:40QKKD] rev 5 §5.5: F5 X7 seal retire
     assert {p for p, _ in prod_exts.hooks_for("X8")} == {"F6"}
     assert {p for p, _ in prod_exts.hooks_for("X12")} == {"F2"}
     assert {p for p, _ in prod_exts.hooks_for("X13")} == {"F1", "F5"}
@@ -310,7 +311,8 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     assert {p for p, _ in prod_exts.hooks_for("X19")} == {"F5"}
     assert {p for p, _ in prod_exts.hooks_for("X20")} == {"F5"}
     assert {p for p, _ in prod_exts.hooks_for("X21")} == {"F8"}
-    assert seal_write_modules() == ("alloc", "operations", "purge", "state", "supervision")
+    assert {p for p, _ in prod_exts.hooks_for("X22")} == {"F5"}  # [ap:40QKKD] rev 5 §5.5: F5 X22 act-stop retire
+    assert seal_write_modules() == ("alloc", "operations", "state", "supervision")  # [ap:40QKKD] rev 5 §5.5: X7+X22 drops purge
     assert callable(require_executable_filler("F1", "X1"))
     assert callable(require_executable_filler("F3", "X1"))
     assert callable(require_executable_filler("F3", "X7"))
@@ -537,7 +539,9 @@ def _seed_session(
     role: str = "worker",
     generation: int | None = 1,
     binding_secret: str | None = "secret-tok",
-    close_requested_at: float | None = None,
+    # [ap:40QKKD] rev 5 §2.1: live_state and stop_act_generation replace retired close_requested_at.
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
     seat: str | None = None,
     holds_seat: int = 0,
 ) -> None:
@@ -550,7 +554,7 @@ def _seed_session(
             spool, read_offset, seat, seat_number, holds_seat, seat_input,
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
-            started_at, started_by_job, close_requested_at, close_requested_by,
+            started_at, started_by_job, live_state, stop_act_generation,
             engine_session_id, program_kind, transcript_path, run_dir, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
@@ -560,7 +564,7 @@ def _seed_session(
             NULL, NULL, ?, NULL, ?, NULL,
             0, NULL, NULL,
             NULL, NULL, NULL,
-            100.0, NULL, ?, NULL,
+            100.0, NULL, ?, ?,
             NULL, 'freestanding', NULL, ?, NULL,
             NULL, 0, NULL, NULL, NULL
         )""",
@@ -573,7 +577,8 @@ def _seed_session(
             binding_sha,
             seat,
             holds_seat,
-            close_requested_at,
+            live_state,
+            stop_act_generation,
             "/tmp/run" if engine != "opencode" else None,
         ),
     )
@@ -635,18 +640,30 @@ def test_generation_and_binding_checked():
         store.close()
 
 
-def test_close_requested_refused():
+def test_stopped_caller_admitted_with_matching_generation_and_binding():
+    """[ap:40QKKD] rev 5 §2.1/§8.1: check_caller retired close_requested/parked refusals; a stopped session with matching generation & binding still attests."""
     store = _open_state_store()
     try:
         with store.write("state") as tx:
-            _seed_session(tx, "cc-closed", engine="claude", generation=1, binding_secret="s", close_requested_at=500.0)
+            _seed_session(
+                tx, "cc-stopped", engine="claude", generation=1, binding_secret="s",
+                live_state="stopped", stop_act_generation=1,
+            )
+            row = sessions.check_caller(
+                tx,
+                "cc-stopped",
+                {"CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "s"},
+            )
+            assert row["id"] == "cc-stopped"
+            assert row["live_state"] == "stopped"
+            # Stale generation on the stopped row still refuses stale_generation.
             with pytest.raises(StateRefused) as exc_info:
                 sessions.check_caller(
                     tx,
-                    "cc-closed",
-                    {"CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "s"},
+                    "cc-stopped",
+                    {"CC_CONTEXT_GENERATION": "2", "CC_CONTEXT_BINDING": "s"},
                 )
-            assert exc_info.value.code == "close_requested"
+            assert exc_info.value.code == "stale_generation"
     finally:
         store.close()
 

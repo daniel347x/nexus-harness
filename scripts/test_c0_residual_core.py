@@ -79,17 +79,22 @@ def _seed_session(
     holds_seat: int = 0,
     covered_seq: int = 0,
     started_at: float = 100.0,
-    close_requested_at: float | None = None,
-    close_requested_by: str | None = None,
+    # [ap:40QKKD] rev 5 §2.1: live_state, stop_act_generation, and last_activity_at replace retired close_requested_*.
+    live_state: str = "running",
+    generation: int | None = None,
+    stop_act_generation: int | None = None,
+    last_activity_at: float | None = None,
 ) -> None:
+    if generation is None and engine in ("claude", "antigravity"):
+        generation = 1
     with store.write("state") as tx:
         tx.execute(
             """INSERT INTO sessions (
                 id, engine, program, socket, parent, role,
-                seat, seat_number, holds_seat, covered_seq, started_at,
-                close_requested_at, close_requested_by, program_kind,
+                generation, seat, seat_number, holds_seat, covered_seq, started_at,
+                live_state, stop_act_generation, last_activity_at, program_kind,
                 close_on_done, label
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
             (
                 sid,
                 engine,
@@ -97,13 +102,15 @@ def _seed_session(
                 socket,
                 parent,
                 role,
+                generation,
                 seat,
                 seat_number,
                 holds_seat,
                 covered_seq,
                 started_at,
-                close_requested_at,
-                close_requested_by,
+                live_state,
+                stop_act_generation,
+                started_at if last_activity_at is None else last_activity_at,
                 "program" if program is not None else "freestanding",
                 label,
             ),
@@ -199,7 +206,7 @@ def test_store_open_create_true_and_cutover_7a(tmp_path: Path) -> None:
     # cutover.apply_7a creates a fresh store via create=True; apply_7c refuses missing store.
     fresh_7a = tmp_path / "cutover_fresh" / "engine.sqlite3"
     res = cutover.apply_7a(fresh_7a)
-    assert res["versions"]["state"] == 13
+    assert res["versions"]["state"] == 16  # [ap:40QKKD] rev 5 §2.1: lifecycle state steps 14-16
     assert fresh_7a.exists()
 
     missing_7c = tmp_path / "missing_7c" / "engine.sqlite3"
@@ -310,8 +317,8 @@ def test_step6_indexes_and_room_messages_to_wake() -> None:
     store = Store.memory()
     try:
         ver = state_schema.ensure(store)
-        assert ver == 13
-        assert SCHEMA_CODE_VERSIONS["state"] == (13, "kept")
+        assert ver == 16  # [ap:40QKKD] rev 5 §2.1: lifecycle state steps 14-16
+        assert SCHEMA_CODE_VERSIONS["state"] == (16, "kept")  # [ap:40QKKD] rev 5 §2.1
 
         msg_indexes = {row["name"] for row in store.read("PRAGMA index_list(messages)")}
         sess_indexes = {row["name"] for row in store.read("PRAGMA index_list(sessions)")}
@@ -370,6 +377,7 @@ def test_room_sessions_by_parent_open_and_closed_indexed() -> None:
     store = Store.memory()
     try:
         state_schema.ensure(store)
+        purge_schema.ensure(store)  # [ap:40QKKD] rev 5 §2.2: Room.sessions_by_parent projects purge_state from purges
         _seed_session(store, "mgr-1", engine="claude", role="manager", seat="role:primary", holds_seat=1)
         _seed_session(
             store, "c-01", engine="claude", role="manager_fork", parent="mgr-1",
@@ -378,7 +386,8 @@ def test_room_sessions_by_parent_open_and_closed_indexed() -> None:
         _seed_session(
             store, "c-02", engine="claude", role="manager_fork", parent="mgr-1",
             socket="[ap:SCK002]", label="417-b", started_at=102.0,
-            close_requested_at=150.0, close_requested_by="mgr-1",
+            # [ap:40QKKD] rev 5 §2.1: stopped-by-act replaces retired close_requested_at/by
+            live_state="stopped", generation=1, stop_act_generation=1, last_activity_at=150.0,
         )
         _seed_session(
             store, "c-03", engine="opencode", role="worker", parent="mgr-1",
@@ -388,13 +397,16 @@ def test_room_sessions_by_parent_open_and_closed_indexed() -> None:
         _seed_session(store, "no-parent", engine="claude", role="manager_fork", parent=None, started_at=105.0)
 
         room = Room.over(store)
-        # All children (open AND closed), paged by id ASC.
+        # All children (running AND stopped), paged by id ASC.
         p1 = room.sessions_by_parent("mgr-1", limit=2, live=False)
         assert p1["ok"] is True
         assert [s["id"] for s in p1["items"]] == ["c-01", "c-02"]
         assert p1["items"][0]["label"] == "417-a"
         assert p1["items"][0]["socket"] == "[ap:SCK001]"
-        assert p1["items"][1]["close_requested_at"] == 150.0
+        assert p1["items"][0]["live_state"] == "running"  # [ap:40QKKD] rev 5 §2.2
+        assert p1["items"][1]["live_state"] == "stopped"  # [ap:40QKKD] rev 5 §2.2
+        assert p1["items"][1]["ended_by_act"] is True  # [ap:40QKKD] rev 5 §2.2
+        assert p1["items"][1]["last_activity_at"] == 150.0  # [ap:40QKKD] rev 5 §2.2
         assert p1["items"][1]["parent"] == "mgr-1"
         assert "process" in p1["items"][0]
         assert p1["has_more"] is True
@@ -951,6 +963,7 @@ def test_field_ownership_c0_registrations_and_halt_class() -> None:
             "resume",
             "note_writer",
             "open_neon_gate",
+            "desk_escalate",  # [ap:40QKKD] rev 5 §3.1/§5.6: App Close Desk escalation act
         ],
     }
     assert units["oc-manager-app.service"] == {

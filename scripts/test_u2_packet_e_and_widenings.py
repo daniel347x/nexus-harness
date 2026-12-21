@@ -483,14 +483,17 @@ def test_u1_close_failed_start_and_cq7i2_record_drained_and_start_key(tmp_path, 
 
     mod_name = "_test_u2_u1_x12"
     events: list[tuple[str, dict[str, Any]]] = []
+    # [ap:40QKKD] rev 5 §4.1/§5.5: F2 X6 deleted; close_failed_start invokes F5 X22 (and X12 only on before_process_ran=True).
     _register_filler_module(
         monkeypatch,
         mod_name,
         {
             "make_f1": lambda ctx: {"X1": lambda tx, **kw: events.append(("X1", kw))},
             "make_f2": lambda ctx: {
-                "X6": lambda tx, **kw: events.append(("X6", kw)),
                 "X12": lambda tx, **kw: events.append(("X12", kw)),
+            },
+            "make_f5": lambda ctx: {
+                "X22": lambda tx, **kw: events.append(("X22", kw)),
             },
         },
     )
@@ -498,13 +501,14 @@ def test_u1_close_failed_start_and_cq7i2_record_drained_and_start_key(tmp_path, 
     cfg.write_text(
         "message_key_families = []\nnon_session_actors = []\n\n"
         f'[[extension_fillers]]\npiece = "F1"\nfactory = "{mod_name}:make_f1"\ninterfaces = ["X1"]\nstore_modules = []\n\n'
-        f'[[extension_fillers]]\npiece = "F2"\nfactory = "{mod_name}:make_f2"\ninterfaces = ["X6", "X12"]\nstore_modules = ["purge"]\n',
+        f'[[extension_fillers]]\npiece = "F2"\nfactory = "{mod_name}:make_f2"\ninterfaces = ["X12"]\nstore_modules = ["purge"]\n\n'
+        f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_f5"\ninterfaces = ["X22"]\nstore_modules = ["supervision"]\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
 
     assert state_pkg.drain_write_modules() == ("purge", "state")
-    assert state_pkg.failed_start_write_modules() == ("purge", "state")
+    assert state_pkg.failed_start_write_modules() == ("purge", "state", "supervision")  # [ap:40QKKD] rev 5 §5.5: X22+X12
 
     store, _room = _open_store()
     try:
@@ -557,17 +561,17 @@ def test_u1_close_failed_start_and_cq7i2_record_drained_and_start_key(tmp_path, 
         x1_keys = [kw["start_key"] for name, kw in events if name == "X1"]
         assert x1_keys == ["sk-claude-1", "sk-claude-1", "sk-claude-2", "sk-claude-2"]
 
-        # 2. U1 fail-closed default before_process_ran=False: X6 only, ZERO X12 release (even though pid IS NULL!)
+        # 2. U1 fail-closed default before_process_ran=False: X22 only, ZERO X12 release (even though pid IS NULL!; [ap:40QKKD] rev 5 §4.1/§5.5)
         events.clear()
-        with store.write(state_pkg.close_write_modules()) as tx:
+        with store.write(state_pkg.park_write_modules()) as tx:
             assert tx.execute("SELECT pid FROM sessions WHERE id = 'cc-u1-post'").fetchone()["pid"] is None
             with pytest.raises(StateRefused) as exc_nonbool:
                 sessions.close_failed_start(tx, session="cc-u1-post", before_process_ran=1)  # type: ignore[arg-type]
             assert exc_nonbool.value.code == "invalid_argument"
             sessions.close_failed_start(tx, session="cc-u1-post", now=200.0)
-        assert [name for name, _ in events] == ["X6"]
+        assert [name for name, _ in events] == ["X22"]  # [ap:40QKKD] rev 5 §5.5
 
-        # 3. U1 explicit before_process_ran=True: enforces ("X6", "X12") modules and emits X12(outcome="failed_start") once
+        # 3. U1 explicit before_process_ran=True: enforces ("X22", "X12") modules and emits X12(outcome="failed_start") once ([ap:40QKKD] rev 5 §4.1/§5.5)
         events.clear()
         with store.write("state") as tx:
             with pytest.raises(StateRefused) as exc_mod:
@@ -576,9 +580,9 @@ def test_u1_close_failed_start_and_cq7i2_record_drained_and_start_key(tmp_path, 
 
         with store.write(state_pkg.failed_start_write_modules()) as tx:
             sessions.close_failed_start(tx, session="cc-u1-pre", before_process_ran=True, now=201.0)
-            # Repeat is idempotent no-op (zero second X6/X12)
+            # Repeat is idempotent no-op (zero second X22/X12)
             sessions.close_failed_start(tx, session="cc-u1-pre", before_process_ran=True, now=202.0)
-        assert [name for name, _ in events] == ["X6", "X12"]
+        assert [name for name, _ in events] == ["X22", "X12"]  # [ap:40QKKD] rev 5 §5.5
         assert events[1][1]["phase"] == "outcome"
         assert events[1][1]["outcome"] == "failed_start"
         assert events[1][1]["session"] == "cc-u1-pre"
@@ -696,13 +700,14 @@ def test_c3_programs_seal_locked_seal_answer_and_idempotent_repeat():
     store, _room = _open_store()
     try:
         with store.write(state_pkg.seal_write_modules()) as tx:
+            # [ap:40QKKD] rev 5 §2.1/§4.3: programs.seal stops live_state='running' members and leaves already-'stopped' members unchanged.
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
-                    seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                    seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, live_state, started_at
                 ) VALUES (
                     'cc-mgr-s', 'claude', 'manager', 'anthropic/claude-opus-5-5', 1, 'boot-1', ?, '/tmp/r', '/tmp/cwd', 'high',
-                    'role:primary', 1, 1, 0, 'freestanding', 0, 100.0
+                    'role:primary', 1, 1, 0, 'freestanding', 0, 'running', 100.0
                 )""",
                 (_sha256("sec-s"),),
             )
@@ -715,17 +720,16 @@ def test_c3_programs_seal_locked_seal_answer_and_idempotent_repeat():
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, program, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
-                    seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                    seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, live_state, started_at
                 ) VALUES
                     ('cc-lead-s', 'claude', '[ap:SEAL91]', 'conductor', 'anthropic/claude-opus-5-5', 3, 'boot-1', ?, '/tmp/r', '/tmp/cwd', 'high',
-                     'program:[ap:SEAL91]', 1, 1, 0, 'program', 0, 101.0),
+                     'program:[ap:SEAL91]', 1, 1, 0, 'program', 0, 'running', 101.0),
                     ('ses-wrk-s', 'opencode', '[ap:SEAL91]', 'worker', NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                     NULL, NULL, 0, 0, 'program', 1, 102.0),
+                     NULL, NULL, 0, 0, 'program', 1, 'running', 102.0),
                     ('ses-old-s', 'opencode', '[ap:SEAL91]', 'worker', NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                     NULL, NULL, 0, 0, 'program', 1, 103.0)""",
+                     NULL, NULL, 0, 0, 'program', 1, 'stopped', 103.0)""",
                 (_sha256("sec-l"),),
             )
-            tx.execute("UPDATE sessions SET close_requested_at = 104.0, close_requested_by = 'cc-mgr-s' WHERE id = 'ses-old-s'")
 
             m_gone, _ = messages.insert_message(
                 tx, key="gone:program:[ap:SEAL91]:cc-lead-s", kind="ring", sender="cc-mgr-s",
@@ -903,62 +907,63 @@ def test_c3_sessions_stop_locked_shape_done_notice_paused_lifecycle_and_x5_order
 
 
 def test_c3_room_sessions_bounded_keyset_pagination_and_index():
-    """C3 Unit 5 B7 [ap:Q1O3A5]: Room.sessions(program=P, close_requested=True|False) uses partial index, keyset cursor, limit 1..500, projects process."""
+    """C3 Unit 5 B7 [ap:Q1O3A5] / [ap:40QKKD] rev 5 §2.1/§2.2: Room.sessions(program=P, live_state='running'|'stopped') uses idx_sessions_program_live_state, keyset cursor, limit 1..500, projects process."""
     store, room = _open_store()
     try:
         with store.write("state") as tx:
             tx.execute("INSERT INTO programs(id, kind, lifecycle, excluded_families) VALUES ('[ap:RMS001]', 'full', 'sealed', '[]')")
             tx.execute("INSERT INTO programs(id, kind, lifecycle, excluded_families) VALUES ('[ap:RMS002]', 'full', 'open', '[]')")
-            for sid, prog, closed_at in (
-                ("s-c1", "[ap:RMS001]", 100.0),
-                ("s-c2", "[ap:RMS001]", 101.0),
-                ("s-c3", "[ap:RMS001]", 102.0),
-                ("s-open", "[ap:RMS001]", None),
-                ("s-other", "[ap:RMS002]", 103.0),
+            for sid, prog, live_state in (
+                ("s-c1", "[ap:RMS001]", "stopped"),
+                ("s-c2", "[ap:RMS001]", "stopped"),
+                ("s-c3", "[ap:RMS001]", "stopped"),
+                ("s-open", "[ap:RMS001]", "running"),
+                ("s-other", "[ap:RMS002]", "stopped"),
             ):
+                # [ap:40QKKD] rev 5 §2.1/§2.2: live_state replaces retired close_requested_at/by.
                 tx.execute(
                     """INSERT INTO sessions (
                         id, engine, program, role, holds_seat, covered_seq, program_kind, close_on_done,
-                        close_requested_at, close_requested_by, started_at
-                    ) VALUES (?, 'opencode', ?, 'worker', 0, 0, 'program', 0, ?, ?, 50.0)""",
-                    (sid, prog, closed_at, "ses_mgr" if closed_at is not None else None),
+                        live_state, started_at
+                    ) VALUES (?, 'opencode', ?, 'worker', 0, 0, 'program', 0, ?, 50.0)""",
+                    (sid, prog, live_state),
                 )
 
-        # Validation: bad handle, non-bool close_requested, limit out of 1..500
+        # Validation: bad handle, invalid live_state, limit out of 1..500 ([ap:40QKKD] rev 5 §2.2)
         assert room.sessions(program="bad-handle")["code"] == "invalid_argument"
-        assert room.sessions(program="[ap:RMS001]", close_requested="yes")["code"] == "invalid_argument"  # type: ignore[arg-type]
+        assert room.sessions(program="[ap:RMS001]", live_state="yes")["code"] == "invalid_argument"  # [ap:40QKKD] rev 5 §2.2
         assert room.sessions(program="[ap:RMS001]", limit=0)["code"] == "invalid_argument"
         assert room.sessions(program="[ap:RMS001]", limit=501)["code"] == "invalid_argument"
 
-        # Keyset pagination over close_requested=True
-        p1 = room.sessions(program="[ap:rms001]", close_requested=True, limit=2, live=False)
+        # Keyset pagination over live_state='stopped' ([ap:40QKKD] rev 5 §2.2)
+        p1 = room.sessions(program="[ap:rms001]", live_state="stopped", limit=2, live=False)
         assert p1["ok"] is True
         assert [r["id"] for r in p1["items"]] == ["s-c1", "s-c2"]
         assert p1["has_more"] is True
         assert p1["next_cursor"] is not None
         assert all("process" in r for r in p1["items"])
 
-        p2 = room.sessions(program="[ap:RMS001]", close_requested=True, limit=2, cursor=p1["next_cursor"], live=False)
+        p2 = room.sessions(program="[ap:RMS001]", live_state="stopped", limit=2, cursor=p1["next_cursor"], live=False)
         assert p2["ok"] is True
         assert [r["id"] for r in p2["items"]] == ["s-c3"]
         assert p2["has_more"] is False
         assert p2["next_cursor"] is None
 
-        # close_requested=False returns only open rows of that program
-        p_open = room.sessions(program="[ap:RMS001]", close_requested=False, live=False)
+        # live_state='running' returns only running rows of that program ([ap:40QKKD] rev 5 §2.2)
+        p_open = room.sessions(program="[ap:RMS001]", live_state="running", live=False)
         assert p_open["ok"] is True
         assert [r["id"] for r in p_open["items"]] == ["s-open"]
 
-        # Verify SQLite uses idx_sessions_program_close_requested (zero SCAN sessions)
-        plan_closed = [
+        # Verify SQLite uses idx_sessions_program_live_state (zero SCAN sessions; [ap:40QKKD] rev 5 §2.1)
+        plan_stopped = [
             r[3]
             for r in store.read(
-                "EXPLAIN QUERY PLAN SELECT * FROM sessions INDEXED BY idx_sessions_program_close_requested "
-                "WHERE program = '[ap:RMS001]' AND close_requested_at IS NOT NULL ORDER BY id ASC LIMIT 201"
+                "EXPLAIN QUERY PLAN SELECT * FROM sessions INDEXED BY idx_sessions_program_live_state "
+                "WHERE program = '[ap:RMS001]' AND live_state = 'stopped' ORDER BY id ASC LIMIT 201"
             )
         ]
-        assert any("idx_sessions_program_close_requested" in p for p in plan_closed)
-        assert all("SCAN sessions" not in p for p in plan_closed)
+        assert any("idx_sessions_program_live_state" in p for p in plan_stopped)
+        assert all("SCAN sessions" not in p for p in plan_stopped)
     finally:
         store.close()
 

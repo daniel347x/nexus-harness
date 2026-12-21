@@ -199,7 +199,9 @@ def _seed_session(
     seat_number: int | None = None,
     holds_seat: int = 0,
     generation: int | None = None,
-    close_requested_at: float | None = None,
+    # [ap:40QKKD] rev 5 §2.1: live_state and stop_act_generation replace retired close_requested_at.
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
     close_on_done: int = 0,
     model: str | None = "openai/gpt-6-sol",
     requested_model: str | None = "openai/gpt-6-sol",
@@ -231,7 +233,7 @@ def _seed_session(
             spool, read_offset, seat, seat_number, holds_seat, seat_input,
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
-            started_at, started_by_job, close_requested_at, close_requested_by,
+            started_at, started_by_job, live_state, stop_act_generation,
             engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
@@ -241,7 +243,7 @@ def _seed_session(
             NULL, NULL, ?, ?, ?, NULL,
             0, NULL, NULL,
             1000, 200000, 100.0,
-            100.0, NULL, ?, NULL,
+            100.0, NULL, ?, ?,
             NULL, ?, NULL, NULL, NULL, NULL, NULL,
             NULL, ?, NULL, '[]', NULL
         )""",
@@ -260,7 +262,8 @@ def _seed_session(
             seat,
             seat_number,
             holds_seat,
-            close_requested_at,
+            live_state,
+            stop_act_generation,
             "program" if program else "freestanding",
             close_on_done,
         ),
@@ -421,7 +424,8 @@ def test_opencode_restart_requests_and_runs_full_lifecycle() -> None:
             )
             _seed_session(tx, "mgr-oc", engine="opencode", role="manager")
             _seed_session(tx, "other-1", engine="claude", role="worker", generation=2, binding="bind-other")
-            _seed_session(tx, "closed-cc", engine="claude", role="worker", generation=4, close_requested_at=50.0)
+            # [ap:40QKKD] rev 5 §2.1/§5.3: cancel_unrunnable checks ended_by_act (stop_act_generation == generation).
+            _seed_session(tx, "closed-cc", engine="claude", role="worker", generation=4, live_state="stopped", stop_act_generation=4)
             _seed_session(tx, "gone-cc", engine="claude", role="worker", generation=5)
             _seed_session(tx, "moved-cc", engine="claude", role="worker", generation=6)
             m_mgr = tx.execute(
@@ -595,14 +599,17 @@ def test_standing_stand_down_atomic_close_x6_and_seat_number_scope() -> None:
             stand_down_standing_seat(store, seat="role:allocator", expected_holder="alloc-nonum", caller="mgr-1", env={}, now=200.0)
         assert exc_sn.value.code == "seat_number_not_recorded"
 
-        # Primary stands down role:inbox (seat_number=7): closes holder + triggers real F2 X6 purge + writes standing_stand_downs.
+        # Primary stands down role:inbox (seat_number=7): marks holder stopped by act + writes standing_stand_downs ([ap:40QKKD] rev 5 §2.1/§2.2/§4.3/§5.5).
         res = stand_down_standing_seat(store, seat="role:inbox", expected_holder="inbox-7", caller="mgr-1", env={}, now=210.0)
         assert res["seat_number"] == 7 and res["close"]["changed"] is True
         assert res["stand_down"]["stood_down_by"] == "mgr-1"
 
         s_closed = room.session("inbox-7", live=False)["data"]
-        assert s_closed["close_requested_at"] == 210.0 and s_closed["close_requested_by"] == "mgr-1"
-        assert room.purge("inbox-7")["ok"] is True  # proves real F2 X6 fired in same tx!
+        assert s_closed["live_state"] == "stopped"  # [ap:40QKKD] rev 5 §2.1/§2.2/§4.3
+        assert s_closed["ended_by_act"] is True  # [ap:40QKKD] rev 5 §2.2/§4.3
+        assert s_closed["purge_state"] is None  # [ap:40QKKD] rev 5 §5.5: F2 X6 deleted
+        assert room.purge("inbox-7")["code"] == "not_found"  # [ap:40QKKD] rev 5 §5.5: stand-down does not schedule purge
+        assert room.stood_down(s_closed) is True  # [ap:40QKKD] rev 5 §2.2/§4.3
         sd = room.standing_stand_down("role:inbox")["data"]
         assert sd == {"seat": "role:inbox", "seat_number": 7, "stood_down_at": 210.0, "stood_down_by": "mgr-1"}
 
@@ -838,8 +845,9 @@ def test_archive_targets_and_program_archives_open_refusal_and_bases(
             _seed_program(tx, "[ap:ARC004]", lifecycle="sealed")
             _seed_session(tx, "mgr-1", role="manager", seat="role:primary", holds_seat=1)
             _seed_session(tx, "lead-1", role="conductor", program="[ap:ARC001]", seat="program:[ap:ARC001]", holds_seat=1)
-            _seed_session(tx, "stray-open", role="worker", program="[ap:ARC002]", close_requested_at=None)
-            _seed_session(tx, "closed-3", role="worker", program="[ap:ARC003]", close_requested_at=120.0)
+            # [ap:40QKKD] rev 5 §2.1/§2.2: record_program_archive checks Room.running_sessions (live_state = 'running').
+            _seed_session(tx, "stray-open", role="worker", program="[ap:ARC002]", live_state="running")
+            _seed_session(tx, "closed-3", role="worker", program="[ap:ARC003]", live_state="stopped")
             _seed_session(tx, "other-w", role="worker")
 
         # set_archive_target: program holder and primary admitted; third party refused.

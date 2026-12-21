@@ -36,8 +36,8 @@ UNSEEDED = "[ap:NOPE01]"
 def _setup_store(*, with_seat_extensions: bool = False) -> Store:
     store = Store.memory()
     state_schema.ensure(store)
+    purge_schema.ensure(store)  # [ap:40QKKD] rev 5 §2.2: Room.program/Room.session reads purges
     if with_seat_extensions:
-        purge_schema.ensure(store)
         supervision_schema.ensure(store)
     Allocator(store)
     with store.write("state") as tx:
@@ -49,21 +49,22 @@ def _setup_store(*, with_seat_extensions: bool = False) -> Store:
                 """,
                 (pid, f"Program {pid}"),
             )
-        for sid, prog, role, seat, holds_seat, close_at in (
-            ("ses_alloc", None, "allocator", "role:allocator", 1, None),
-            ("ses_primary", None, "manager", "role:primary", 1, None),
-            ("ses_cond_1", PROG1, "conductor", f"program:{PROG1}", 1, None),
-            ("ses_unseated", PROG1, "worker", None, 0, None),
-            ("ses_closed_alloc", None, "allocator", None, 0, 50.0),
+        for sid, prog, role, seat, holds_seat, live_state in (
+            ("ses_alloc", None, "allocator", "role:allocator", 1, "running"),
+            ("ses_primary", None, "manager", "role:primary", 1, "running"),
+            ("ses_cond_1", PROG1, "conductor", f"program:{PROG1}", 1, "running"),
+            ("ses_unseated", PROG1, "worker", None, 0, "running"),
+            ("ses_closed_alloc", None, "allocator", None, 0, "stopped"),
         ):
+            # [ap:40QKKD] rev 5 §2.1: live_state replaces retired close_requested_at.
             tx.execute(
                 """
                 INSERT INTO sessions
                     (id, engine, program, role, seat, holds_seat, generation, covered_seq,
-                     close_on_done, close_requested_at, seat_number)
+                     close_on_done, live_state, seat_number)
                 VALUES (?, 'opencode', ?, ?, ?, ?, 1, 0, 0, ?, ?)
                 """,
-                (sid, prog, role, seat, holds_seat, close_at, 1 if holds_seat else None),
+                (sid, prog, role, seat, holds_seat, live_state, 1 if holds_seat else None),
             )
     return store
 
@@ -168,7 +169,7 @@ def test_caller_without_allocator_seat_refused():
             )
         assert err.value.code == "several_identities"
 
-        # Closed session -> close_requested.
+        # Stopped unseated session -> check_caller no longer refuses close_requested; seat hold refuses not_holder ([ap:40QKKD] rev 5 §2.1/§5.1).
         with pytest.raises(StateRefused) as err:
             alloc.commit_directive_and_notify(
                 program=PROG1,
@@ -178,7 +179,7 @@ def test_caller_without_allocator_seat_refused():
                 env={},
                 now=104.0,
             )
-        assert err.value.code == "close_requested"
+        assert err.value.code == "not_holder"  # [ap:40QKKD] rev 5 §2.1/§5.1
 
         # Unknown session -> no_session_row.
         with pytest.raises(StateRefused) as err:
@@ -714,14 +715,15 @@ def test_allocator_standing_powers_pause_resume_stop_halt_queue_and_ended_seat_b
         assert removed == 1
         assert store.read("SELECT * FROM alloc_queue WHERE queue_key=?", (PROG1,)) == []
 
-        # 3. Core sessions.seat case 2: role:allocator cannot replace a living open program holder,
-        #    but CAN bind a successor once the outgoing holder has close_requested_at set.
+        # 3. Core sessions.seat case 2 ([ap:40QKKD] rev 5 §4.1/§5.4): role:allocator cannot replace a running
+        #    OR merely stopped-by-act OpenCode program holder (mail wakes it), but CAN bind a successor once
+        #    the outgoing holder is purged (_holder_cannot_act).
         with store.write(("purge", "state", "supervision")) as tx:
             tx.execute(
                 """
                 INSERT INTO sessions
-                    (id, engine, program, role, seat, holds_seat, generation, covered_seq, close_on_done)
-                VALUES ('ses_cond_next', 'opencode', ?, 'conductor', NULL, 0, 1, 0, 0)
+                    (id, engine, program, role, seat, holds_seat, generation, covered_seq, close_on_done, live_state)
+                VALUES ('ses_cond_next', 'opencode', ?, 'conductor', NULL, 0, 1, 0, 0, 'running')
                 """,
                 (PROG1,),
             )
@@ -732,7 +734,7 @@ def test_allocator_standing_powers_pause_resume_stop_halt_queue_and_ended_seat_b
                 "body": "Resume program.",
                 "delivery": "steer",
             }
-            # Living open OpenCode holder -> refused no_authority.
+            # Living running OpenCode holder -> refused no_authority.
             with pytest.raises(StateRefused) as err:
                 state_sessions.seat(
                     tx,
@@ -747,8 +749,27 @@ def test_allocator_standing_powers_pause_resume_stop_halt_queue_and_ended_seat_b
                 )
             assert err.value.code == "no_authority"
 
-            # Close outgoing holder -> role:allocator binds successor cleanly (seat_number=2).
-            state_sessions.request_close(tx, session="ses_cond_1", by="ses_cond_1", env={}, now=2201.0)
+            # Stop outgoing holder by act -> still wakes on mail, so role:allocator still refused no_authority ([ap:40QKKD] rev 5 §4.1/§5.4).
+            state_sessions.mark_stopped(tx, session="ses_cond_1", cause="act", by="ses_cond_1", env={}, now=2201.0)
+            with pytest.raises(StateRefused) as err_stopped:
+                state_sessions.seat(
+                    tx,
+                    seat=f"program:{PROG1}",
+                    session="ses_cond_next",
+                    expect_holder="ses_cond_1",
+                    expect_holder_generation=1,
+                    first_input=first_in,
+                    caller="ses_alloc",
+                    env={},
+                    now=2201.5,
+                )
+            assert err_stopped.value.code == "no_authority"
+
+            # Purge outgoing holder -> cannot act, so role:allocator binds successor cleanly (seat_number=2; [ap:40QKKD] rev 5 §5.4).
+            tx.execute(
+                "INSERT INTO purges (target, engine, state, members_json) "
+                "VALUES ('ses_cond_1', 'opencode', 'purged', '[\"ses_cond_1\"]')"
+            )
             bound = state_sessions.seat(
                 tx,
                 seat=f"program:{PROG1}",
@@ -788,9 +809,10 @@ def test_commit_directive_and_notify_admits_active_desk_run_and_preserves_sender
                 ("ses_desk_disp", "desk", "role:desk", 1),
                 ("ses_dr_open", "desk-run", None, 0),
             ):
+                # [ap:40QKKD] rev 5 §2.1/§2.2: active_desk_run requires live_state='running'.
                 tx.execute(
-                    "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
-                    "VALUES (?, 'opencode', ?, ?, ?, ?, 0, 0)",
+                    "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done, live_state) "
+                    "VALUES (?, 'opencode', ?, ?, ?, ?, 0, 0, 'running')",
                     (sid, role, seat, 1 if holds else None, holds),
                 )
         with store.write("desk") as dtx:
@@ -876,9 +898,10 @@ def test_commit_directive_and_notify_enforces_dan_limits_and_desk_run_fault_matr
     try:
         alloc_nd = Allocator(store_no_desk)
         with store_no_desk.write("state") as tx:
+            # [ap:40QKKD] rev 5 §2.1/§2.2: active_desk_run requires live_state='running' before reading desk_runs.
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
-                "VALUES ('ses_dr_notbl', 'opencode', 'desk-run', 0, 0, 0)"
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, live_state) "
+                "VALUES ('ses_dr_notbl', 'opencode', 'desk-run', 0, 0, 0, 'running')"
             )
         p_ok, _, _ = alloc_nd.commit_directive_and_notify(
             program=PROG1, expected_version=0, directive=DirectiveRecord(verb="run", why="alloc ok"),
@@ -900,19 +923,20 @@ def test_commit_directive_and_notify_enforces_dan_limits_and_desk_run_fault_matr
         desk_schema.ensure(store)
         alloc = Allocator(store)
         with store.write("state") as tx:
-            for sid, role, seat, holds, close_at in (
-                ("ses_desk_disp", "desk", "role:desk", 1, None),
-                ("ses_dr_open", "desk-run", None, 0, None),
-                ("ses_dr_norow", "desk-run", None, 0, None),
-                ("ses_dr_fin", "desk-run", None, 0, None),
-                ("ses_dr_sup", "desk-run", None, 0, None),
-                ("ses_dr_leg", "desk-run", None, 0, None),
-                ("ses_dr_closed", "desk-run", None, 0, 50.0),
+            for sid, role, seat, holds, live_state in (
+                ("ses_desk_disp", "desk", "role:desk", 1, "running"),
+                ("ses_dr_open", "desk-run", None, 0, "running"),
+                ("ses_dr_norow", "desk-run", None, 0, "running"),
+                ("ses_dr_fin", "desk-run", None, 0, "running"),
+                ("ses_dr_sup", "desk-run", None, 0, "running"),
+                ("ses_dr_leg", "desk-run", None, 0, "running"),
+                ("ses_dr_closed", "desk-run", None, 0, "stopped"),
             ):
+                # [ap:40QKKD] rev 5 §2.1: live_state replaces retired close_requested_at.
                 tx.execute(
-                    "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done, close_requested_at) "
+                    "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done, live_state) "
                     "VALUES (?, 'opencode', ?, ?, ?, ?, 0, 0, ?)",
-                    (sid, role, seat, 1 if holds else None, holds, close_at),
+                    (sid, role, seat, 1 if holds else None, holds, live_state),
                 )
         with store.write("desk") as dtx:
             for rid, dsid, st_val, leg in (
@@ -955,7 +979,7 @@ def test_commit_directive_and_notify_enforces_dan_limits_and_desk_run_fault_matr
             )
         assert err.value.code == "no_authority"
 
-        # (c)-(f) role:desk, program:P, non-open/legacy/no-row desk-run -> not_holder; closed -> close_requested.
+        # (c)-(f) role:desk, program:P, non-open/legacy/no-row/stopped desk-run -> not_holder ([ap:40QKKD] rev 5 §2.1/§5.1: close_requested retired; stopped fails active_desk_run).
         for bad_sid, expect_code in (
             ("ses_desk_disp", "not_holder"),
             ("ses_cond_1", "not_holder"),
@@ -963,7 +987,7 @@ def test_commit_directive_and_notify_enforces_dan_limits_and_desk_run_fault_matr
             ("ses_dr_fin", "not_holder"),
             ("ses_dr_sup", "not_holder"),
             ("ses_dr_leg", "not_holder"),
-            ("ses_dr_closed", "close_requested"),
+            ("ses_dr_closed", "not_holder"),
         ):
             with pytest.raises(StateRefused) as err:
                 alloc.commit_directive_and_notify(
