@@ -301,8 +301,8 @@ def test_login_evidence_e2e_joins_real_proxy_extract_wire_account_and_separates_
         store.close()
 
 
-def test_login_evidence_paginates_past_200_rows_via_next_cursor_and_fails_loudly_on_missing_cursor(tmp_path):
-    """WO-7 F14: >200 completed rows on page 1 still find an older failed row on page 2 via next_cursor."""
+def test_login_evidence_selects_newest_completed_and_failed_with_limit_one_and_typed_room_errors(tmp_path):
+    """A35: >200 completed rows still yield the newest completed and failed rows via exact limit=1 queries."""
     reg = _write_registry(
         tmp_path,
         personal_id=None,
@@ -311,7 +311,7 @@ def test_login_evidence_paginates_past_200_rows_via_next_cursor_and_fails_loudly
     )
     store = Store.memory()
     proxy_schema.ensure(store)
-    # 1 older failed exchange (lands on page 2 after 205 newer completed rows)
+    # 1 older failed exchange beneath 205 newer completed rows
     ProxyStore.record_forwarded(
         store,
         exchange_id="ep_page:fail:1",
@@ -361,8 +361,32 @@ def test_login_evidence_paginates_past_200_rows_via_next_cursor_and_fails_loudly
     finally:
         store.close()
 
-    # Broken Room pagination envelope (has_more=True with missing next_cursor) fails loudly instead of truncating.
-    class _BrokenPaginationRoom:
+    # A35: account evidence asks each exact wire kind and state with limit=1, never paging history.
+    completed_row = {
+        "exchange_id": "ep_fake:newest:ok",
+        "state": "completed",
+        "http_status": 200,
+        "stream_outcome": "normal_end",
+        "requested_model": "openai/gpt-6.2-sol",
+        "response_model": "gpt-6.2-sol",
+        "ended_at": "2026-12-15T00:00:05.000000Z",
+        "wire_account_kind": "chatgpt_account_id",
+    }
+    failed_row = {
+        "exchange_id": "ep_fake:newest:failed",
+        "state": "failed",
+        "error_type": "ConnectionError",
+        "requested_model": "openai/gpt-6.2-sol",
+        "ended_at": "2026-12-15T00:00:01.000000Z",
+        "wire_account_kind": "chatgpt_account_id",
+    }
+
+    class _SelectedAccountRoom:
+        def __init__(self, rows_by_lookup, *, error=None):
+            self.rows_by_lookup = rows_by_lookup
+            self.error = error
+            self.calls = []
+
         def proxy_exchanges_by_account(
             self,
             wire_account_id: str,
@@ -373,27 +397,86 @@ def test_login_evidence_paginates_past_200_rows_via_next_cursor_and_fails_loudly
             cursor: str | None = None,
             tx: object = None,
         ):
-            del wire_account_id, limit, cursor, tx
-            row = {
-                "exchange_id": "ep:1:1",
-                "state": "completed",
-                "http_status": 200,
-                "stream_outcome": "normal_end",
-                "requested_model": "openai/gpt-6.2-sol",
-                "response_model": "gpt-6.2-sol",
-                "ended_at": "2026-12-15T00:00:00.000000Z",
-                "wire_account_kind": "chatgpt_account_id",
-            }
-            matches = (
-                (wire_account_kind is None or row["wire_account_kind"] == wire_account_kind)
-                and (states is None or row["state"] in set(states))
-            )
+            del tx
+            self.calls.append((wire_account_id, wire_account_kind, states, limit, cursor))
+            if self.error is not None:
+                code, message = self.error
+                return {
+                    "ok": False,
+                    "code": code,
+                    "message": message,
+                    "as_of": 1_800_000_000.0,
+                    "data": None,
+                    "items": None,
+                    "has_more": False,
+                    "next_cursor": None,
+                    "error": {"code": code, "message": message},
+                }
+            rows = [
+                dict(row)
+                for row in self.rows_by_lookup.get((wire_account_id, wire_account_kind), [])
+                if states is None or row.get("state") in set(states)
+            ]
             return {
                 "ok": True,
-                "items": [row] if matches else [],
+                "as_of": 1_800_000_000.0,
+                "items": rows,
+                # The consumer does not page history: a malformed history cursor is irrelevant.
                 "has_more": True,
                 "next_cursor": None,
+                "data": {"count": len(rows), "items": rows},
+                "error": None,
             }
 
-    with pytest.raises(RuntimeError, match="next_cursor"):
-        accounts.login_evidence(reg, get=LocalNativeStub("cred_work").get, room=_BrokenPaginationRoom())
+    expected_calls = [
+        ("acct_paged_work", "chatgpt_account_id", ("completed",), 1, None),
+        ("acct_paged_work", "chatgpt_account_id", ("failed",), 1, None),
+        ("cred_work", "opencode_credential_id", ("completed",), 1, None),
+        ("cred_work", "opencode_credential_id", ("failed",), 1, None),
+    ]
+
+    room = _SelectedAccountRoom({("acct_paged_work", "chatgpt_account_id"): [completed_row, failed_row]})
+    work = _by_label(accounts.login_evidence(reg, get=LocalNativeStub("cred_work").get, room=room))["work"]
+    assert room.calls == expected_calls
+    assert work["status"] == "ok" and work["reason"] is None
+    assert work["last_completed"] == {
+        "exchange_id": "ep_fake:newest:ok",
+        "http_status": 200,
+        "stream_outcome": "normal_end",
+        "requested_model": "openai/gpt-6.2-sol",
+        "response_model": "gpt-6.2-sol",
+        "ended_at": "2026-12-15T00:00:05.000000Z",
+        "wire_account_kind": "chatgpt_account_id",
+        "evidence_kind": "sent_and_answered",
+    }
+    assert work["last_failed"] == {
+        "exchange_id": "ep_fake:newest:failed",
+        "error_type": "ConnectionError",
+        "requested_model": "openai/gpt-6.2-sol",
+        "ended_at": "2026-12-15T00:00:01.000000Z",
+        "wire_account_kind": "chatgpt_account_id",
+        "evidence_kind": "sent_and_answered",
+    }
+
+    # A missing failed state is reported honestly as None, never invented from the completed row.
+    room_missing = _SelectedAccountRoom({("acct_paged_work", "chatgpt_account_id"): [completed_row]})
+    missing = _by_label(accounts.login_evidence(reg, get=LocalNativeStub("cred_work").get, room=room_missing))["work"]
+    assert room_missing.calls == expected_calls
+    assert missing["status"] == "ok"
+    assert missing["last_completed"]["exchange_id"] == "ep_fake:newest:ok"
+    assert missing["last_failed"] is None
+
+    # No rows at all remains an explicit missing-record answer.
+    room_empty = _SelectedAccountRoom({})
+    empty = _by_label(accounts.login_evidence(reg, get=LocalNativeStub("cred_work").get, room=room_empty))["work"]
+    assert room_empty.calls == expected_calls
+    assert empty["status"] == "not_known" and empty["reason"] == "no_proxy_exchanges_recorded"
+    assert empty["last_completed"] is None and empty["last_failed"] is None
+
+    # Actual not-ok Room answers still fail the evidence as not_known and stop reading.
+    room_error = _SelectedAccountRoom({}, error=("boom", "fixture failure"))
+    errored = _by_label(accounts.login_evidence(reg, get=LocalNativeStub("cred_work").get, room=room_error))["work"]
+    assert room_error.calls == [expected_calls[0]]
+    assert errored["status"] == "not_known"
+    assert errored["reason"] == "boom: fixture failure"
+    assert errored["last_completed"] is None and errored["last_failed"] is None
