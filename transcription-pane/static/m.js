@@ -2361,7 +2361,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneReconnect,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Explicit Reconnect press: one synchronous POST /api/claude/reconnect with the selected targetRef and recorded generation, then live Room reads from GET /api/v2/sessions/<sid> and GET /api/v2/managers. No confirmation dialog, browser polling or automatic retry; a refusal is surfaced visibly.,
+  //   comment=Explicit Reconnect press: a native confirm() names the selected Manager first (Reconnect sits beside Close session, and a phone tap gives no feedback), then one synchronous POST /api/claude/reconnect with the selected targetRef and recorded generation, then live Room reads from GET /api/v2/sessions/<sid> and GET /api/v2/managers. No browser polling or automatic retry; a refusal is surfaced visibly.,
   // ]
   async function phoneReconnect() {
     setMoreMenu(false);
@@ -2369,6 +2369,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (!t || !mid(t)) return notice('Choose a Manager to reconnect.',true);
     const ref=mid(t);
     if (!Number.isSafeInteger(t.generation)) return notice('Reconnect unavailable: the selected Manager names no recorded generation.',true);
+    if (!window.confirm('Reconnect '+(t.title || ref)+'?')) return;
     try {
       await apiJson('/api/claude/reconnect',{targetRef:ref,generation:t.generation});
       notice('Reconnect requested for '+(t.title || ref)+' · live Room state refreshed.');
@@ -2379,13 +2380,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneCloseSession,
   //   slice_labels=opc-pane,opc-session-lifecycle,
   //   kind=ast,
-  //   comment=Close session press (spec [ap:40QKKD] §4.1): one synchronous POST /api/session/close with the selected targetRef (no confirmation dialog), then live Room reads from GET /api/v2/sessions/<sid> and GET /api/v2/managers. Refusals and already_stopped answers surface visibly; no journal, poll or retry.,
+  //   comment=Close session press (spec [ap:40QKKD] §4.1): a native confirm() names the selected session first (Close sits beside Reconnect, and a phone tap gives no feedback), then one synchronous POST /api/session/close with the selected targetRef, then live Room reads from GET /api/v2/sessions/<sid> and GET /api/v2/managers. Refusals and already_stopped answers surface visibly; no journal, poll or retry.,
   // ]
   async function phoneCloseSession() {
     setMoreMenu(false);
     const t=state.target;
     if (!t || !mid(t)) return notice('Choose a Manager to close.',true);
     const ref=mid(t);
+    if (!window.confirm('Close session '+(t.title || ref)+'? This stops it.')) return;
     try {
       const data=await apiJson('/api/session/close',{targetRef:ref});
       notice((data.status === 'already_stopped' ? 'Session already stopped: ' : 'Stopped ')+(t.title || ref)+' · live Room state refreshed.');
