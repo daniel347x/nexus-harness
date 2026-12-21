@@ -326,14 +326,15 @@ test('phone ↳ supports the closed latest primary when no Manager is open', asy
 test('phone pills keep the Room population and order, without inserting an unlisted selection or touching its draft', async () => {
   const env = createPhoneEnv();
   env.managersPayload.managers = [
+    {...env.managersPayload.managers[1], state:'closed', manager_session:'Manager-Session-100-a',
+      title:'Manager-Session-100-a', display_name:'Manager-Session-100-a', recency:1, started_at:1},
     {...env.managersPayload.managers[0], manager_session:'Manager-Session-318', recency:2, started_at:1},
-    {...env.managersPayload.managers[1], state:'closed', manager_session:'Manager-Session-100-a', recency:1, started_at:1},
   ];
   env.api.state.selected = 'cc-unlisted-selected';
   env.byId.get('m-draft').value = 'Keep these unsent words.';
   await env.api.loadManagers();
-  assert.deepEqual(Array.from(env.api.state.managers, row => row.id), [CC_1, CC_SUB_EXISTING]);
-  assert.deepEqual(Array.from(env.byId.get('m-managers').children, el => el.dataset.executionId), [CC_1, CC_SUB_EXISTING]);
+  assert.deepEqual(Array.from(env.api.state.managers, row => row.id), [CC_SUB_EXISTING, CC_1]);
+  assert.deepEqual(Array.from(env.byId.get('m-managers').children, el => el.dataset.executionId), [CC_SUB_EXISTING, CC_1]);
   assert.equal(env.api.state.selected, 'cc-unlisted-selected');
   assert.equal(env.byId.get('m-draft').value, 'Keep these unsent words.');
   assert.ok(env.requests.some(row => row.url.includes('/api/v2/sessions/cc-unlisted-selected')));
