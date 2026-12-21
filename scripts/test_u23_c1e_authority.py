@@ -136,7 +136,8 @@ def test_tx2_refusal_closes_waits_and_stops_started_native_generation(tmp_path, 
         real_wait = sessions.wait_for_no_passing
 
         def wait(active_store, *, session):
-            assert room.session(session, live=False)["data"]["close_requested_at"] == 250.0
+            # [ap:40QKKD] rev 5 §2.2/§4.1: the act-stop commits before the wait.
+            assert room.session(session, live=False)["data"]["live_state"] == "stopped"
             real_wait(active_store, session=session)
             waited.append(session)
 
@@ -160,7 +161,8 @@ def test_tx2_refusal_closes_waits_and_stops_started_native_generation(tmp_path, 
         assert exc.value.code == "test_tx2_refusal"
         assert stopped == [("antigravity", "agy-k2-0001", 1)]
         closed = room.session("agy-k2-0001", live=False)["data"]
-        assert closed["close_requested_at"] == 250.0
+        # [ap:40QKKD] rev 5 §2.2/§4.1: Room exposes the stop mark and its cause.
+        assert closed["live_state"] == "stopped" and closed["ended_by_act"] is True
         assert room.message_by_key("test:tx2")["code"] == "not_found"
     finally:
         store.close()
@@ -247,6 +249,7 @@ def test_tx2_refusal_surfaces_real_native_stop_outcome(tmp_path, monkeypatch, en
             assert "engine stop of " not in msg
         expected_sid = "cc-k2-0001" if engine == "claude" else "agy-k2-0001"
         closed = room.session(expected_sid, live=False)["data"]
-        assert closed["close_requested_at"] == 250.0
+        # [ap:40QKKD] rev 5 §2.2/§4.1: native stop outcomes do not undo the act-stop.
+        assert closed["live_state"] == "stopped" and closed["ended_by_act"] is True
     finally:
         store.close()

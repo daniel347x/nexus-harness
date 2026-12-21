@@ -342,14 +342,19 @@ def test_unseated_conductor_composed_close_and_engine_stop(tmp_path, monkeypatch
     import oc_launch
     from test_oc_standing_seat import _seed_session_row
 
-    # Exercise the additional declared X6 operations module through the real registry and fillers.
-    # The base F2 registration needs purge; this private fixture also requires operations.
+    # [ap:40QKKD] rev 5 §4.1/§5.5: X22 replaces X6 on the stop act.
+    # Exercise its additional declared operations module through the real F5 registry and filler.
     ownership = identity.DEFAULT_OWNERSHIP_CONFIG.read_text(encoding="utf-8")
-    f2_modules = 'interfaces = ["X6", "X12"]\nstore_modules = ["purge"]'
-    assert ownership.count(f2_modules) == 1
+    f5_modules = (
+        'interfaces = ["X1", "X2", "X3", "X5", "X7", "X13", "X19", "X20", "X22"]\n'
+        'store_modules = ["supervision"]'
+    )
+    assert ownership.count(f5_modules) == 1
     test_ownership = tmp_path / "field_ownership.toml"
     test_ownership.write_text(
-        ownership.replace(f2_modules, 'interfaces = ["X6", "X12"]\nstore_modules = ["purge", "operations"]'),
+        ownership.replace(f5_modules, f5_modules.replace(
+            'store_modules = ["supervision"]', 'store_modules = ["supervision", "operations"]',
+        )),
         encoding="utf-8",
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", test_ownership)
@@ -359,13 +364,15 @@ def test_unseated_conductor_composed_close_and_engine_stop(tmp_path, monkeypatch
         _seed_session_row(store, "unseated-conductor", engine=engine, role="conductor", program="[ap:K2OPEN]")
         with store.write("state") as tx:
             tx.execute("UPDATE sessions SET parent='ses_primary' WHERE id='unseated-conductor'")
-        modules = state_pkg.close_write_modules()
-        assert {"purge", "operations", "state"}.issubset(modules)
+        # [ap:40QKKD] rev 5 §5.5: the stop door selects the bound X22 modules.
+        modules = state_pkg.park_write_modules()
+        assert {"supervision", "operations", "state"}.issubset(modules)
         events = []
         real_wait = state_sessions.wait_for_no_passing
 
         def wait(active_store, *, session):
-            assert room.session(session, live=False)["data"]["close_requested_at"] is not None
+            # [ap:40QKKD] rev 5 §2.2/§4.1: the act-stop commits before waiting.
+            assert room.session(session, live=False)["data"]["live_state"] == "stopped"
             real_wait(active_store, session=session)
             events.append("waited")
 
@@ -386,13 +393,16 @@ def test_unseated_conductor_composed_close_and_engine_stop(tmp_path, monkeypatch
                 oc_launch._close_unseated_session(
                     store, session_id="unseated-conductor", engine=engine, caller_id="ses_primary", env=env,
                 )
-            assert exc.value.code == "engine_stop_failed"
+            # [ap:40QKKD] rev 5 §4.1: an unstructured transport failure still refuses.
+            assert exc.value.code == "close_failed"
         else:
             oc_launch._close_unseated_session(
                 store, session_id="unseated-conductor", engine=engine, caller_id="ses_primary", env=env,
             )
         assert events == ["waited", "stop attempted"]
-        assert room.session("unseated-conductor", live=False)["data"]["close_requested_by"] == "ses_primary"
+        # [ap:40QKKD] rev 5 §2.2/§4.1: the cause fact replaces the retired closer column.
+        stopped = room.session("unseated-conductor", live=False)["data"]
+        assert stopped["live_state"] == "stopped" and stopped["ended_by_act"] is True
     finally:
         store.close()
 
@@ -441,7 +451,7 @@ def test_unseated_conductor_close_refusal_is_not_swallowed():
 def test_unseated_conductor_surfaces_real_native_stop_generation_outcome(
     tmp_path: Path, engine: str, reply: dict[str, Any], expect_ok: bool
 ):
-    """WO-1 forcing proof: oc_launch._close_unseated_session through real _stop_session_engine surfaces not_known/close_stuck."""
+    """Rev 5 §4.1/§5.6: unseated cleanup files unsettled native stop receipts with the Desk."""
     import oc_launch
     from test_oc_standing_seat import _seed_session_row
 
@@ -459,23 +469,23 @@ def test_unseated_conductor_surfaces_real_native_stop_generation_outcome(
             run_dir=tmp_path / "run",
             cwd=tmp_path,
         )
-        if expect_ok:
-            oc_launch._close_unseated_session(
-                store, session_id=sid, engine=engine, caller_id="ses_primary", env=env, host=host,
-            )
-        else:
-            with pytest.raises(oc_backend.SeatError) as exc:
-                oc_launch._close_unseated_session(
-                    store, session_id=sid, engine=engine, caller_id="ses_primary", env=env, host=host,
-                )
-            assert exc.value.code == "engine_stop_failed"
-            msg = str(exc.value)
+        # [ap:40QKKD] rev 5 §4.1/§5.6: a structured unsettled stop returns normally.
+        oc_launch._close_unseated_session(
+            store, session_id=sid, engine=engine, caller_id="ses_primary", env=env, host=host,
+        )
+        if not expect_ok:
+            key = f"lifecycle-unsettled:{sid}:1:stop_{reply['status']}"
+            item = room.message_by_key(key)["data"]
+            assert (item["kind"], item["to"], item["sender"]) == ("ask", "role:desk", "ses_primary")
+            msg = item["body"]
             assert reply["status"] in msg
             assert str(reply["code"]) in msg
             assert reply["detail"] in msg
             for pid in reply["pids"]:
                 assert str(pid) in msg
-        assert room.session(sid, live=False)["data"]["close_requested_by"] == "ses_primary"
+        # [ap:40QKKD] rev 5 §2.2/§4.1: the act-stop remains committed for every receipt.
+        stopped = room.session(sid, live=False)["data"]
+        assert stopped["live_state"] == "stopped" and stopped["ended_by_act"] is True
     finally:
         store.close()
 
@@ -697,14 +707,14 @@ def test_kimi_r17_refuses_pre_create_walks_ladder_refuses_explicit_and_handles_r
             ],
         )
 
-        # Seed 4 open Kimi sessions (at concurrency_limit = 4).
+        # [ap:40QKKD] rev 5 §2.1/§2.2: the cap counts 4 running Kimi sessions.
         with store.write("state") as tx:
             for i in range(1, 5):
                 tx.execute(
                     """INSERT INTO sessions (
                         id, engine, role, pool, requested_model, program_kind,
-                        close_on_done, holds_seat, covered_seq, started_at
-                    ) VALUES (?, 'opencode', 'worker', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 1, 0, 0, 110.0)""",
+                        close_on_done, holds_seat, covered_seq, started_at, live_state
+                    ) VALUES (?, 'opencode', 'worker', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 1, 0, 0, 110.0, 'running')""",
                     (f"ses_kimi_open_{i}",),
                 )
 
@@ -759,9 +769,9 @@ def test_kimi_r17_refuses_pre_create_walks_ladder_refuses_explicit_and_handles_r
         assert walk_row["requested_rung"] == "acceptable:1"
         assert "(pool=kimi): pool_at_limit" in capsys.readouterr().err
 
-        # (c) Concurrent race past precheck (3 open -> 4th inserted during oc_create_session) closes row + interrupts.
+        # [ap:40QKKD] rev 5 §2.1/§2.2: stopping one row frees a slot for the race.
         with store.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = 120.0, close_requested_by = 'ses_primary' WHERE id = 'ses_kimi_open_4'")
+            tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = 'ses_kimi_open_4'")
 
         interrupts: list[str] = []
         monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: interrupts.append(sid) or (200, {}))
@@ -771,8 +781,8 @@ def test_kimi_r17_refuses_pre_create_walks_ladder_refuses_explicit_and_handles_r
                 tx.execute(
                     """INSERT INTO sessions (
                         id, engine, role, pool, requested_model, program_kind,
-                        close_on_done, holds_seat, covered_seq, started_at
-                    ) VALUES ('ses_kimi_racer', 'opencode', 'worker', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 1, 0, 0, 121.0)"""
+                        close_on_done, holds_seat, covered_seq, started_at, live_state
+                    ) VALUES ('ses_kimi_racer', 'opencode', 'worker', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 1, 0, 0, 121.0, 'running')"""
                 )
             return (200, {"id": "ses_kimi_post_refused"})
 
@@ -795,7 +805,8 @@ def test_kimi_r17_refuses_pre_create_walks_ladder_refuses_explicit_and_handles_r
         assert exc_race.value.code == "pool_at_limit"
         assert interrupts == ["ses_kimi_post_refused"]
         refused_row = room.session("ses_kimi_post_refused", live=False)["data"]
-        assert refused_row["close_requested_at"] is not None
+        # [ap:40QKKD] rev 5 §2.2/§4.1: refused post-create rows are act-stopped.
+        assert refused_row["live_state"] == "stopped" and refused_row["ended_by_act"] is True
     finally:
         store.close()
 
@@ -986,11 +997,12 @@ def test_opencode_self_fork_carries_caller_pool_blocks_r17_before_fork_and_needs
         cfg.write_text(json.dumps({"fork_context_limit": 0.65, "max_live_manager_forks": 12}), encoding="utf-8")
 
         with store.write("state") as tx:
+            # [ap:40QKKD] rev 5 §2.1/§2.2: the caller participates in the running pool count.
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, pool, requested_model, program_kind,
-                    close_on_done, holds_seat, covered_seq, started_at
-                ) VALUES ('ses_mgr_kimi', 'opencode', 'manager', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 0, 0, 0, 110.0)"""
+                    close_on_done, holds_seat, covered_seq, started_at, live_state
+                ) VALUES ('ses_mgr_kimi', 'opencode', 'manager', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 0, 0, 0, 110.0, 'running')"""
             )
 
         monkeypatch.setattr(
@@ -1038,14 +1050,14 @@ def test_opencode_self_fork_carries_caller_pool_blocks_r17_before_fork_and_needs
         assert res["session"] == "ses_kimi_fork_1"
         assert room.session("ses_kimi_fork_1", live=False)["data"]["pool"] == "kimi"
 
-        # Fill remaining 2 slots so 4 open Kimi sessions exist (ses_mgr_kimi + ses_kimi_fork_1 + 2 more).
+        # [ap:40QKKD] rev 5 §2.1/§2.2: fill the remaining 2 running Kimi slots.
         with store.write("state") as tx:
             for i in (2, 3):
                 tx.execute(
                     """INSERT INTO sessions (
                         id, engine, role, pool, requested_model, program_kind,
-                        close_on_done, holds_seat, covered_seq, started_at
-                    ) VALUES (?, 'opencode', 'worker', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 1, 0, 0, 115.0)""",
+                        close_on_done, holds_seat, covered_seq, started_at, live_state
+                    ) VALUES (?, 'opencode', 'worker', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 1, 0, 0, 115.0, 'running')""",
                     (f"ses_kimi_pad_{i}",),
                 )
 
@@ -1471,11 +1483,11 @@ class _SealedWriterHost:
                 },
             )
         if self.mode == "pre_init_already_closed":
-            with self.store.write(state_pkg.close_write_modules()) as close_tx:
-                state_sessions.request_close(
+            # [ap:40QKKD] rev 5 §4.1/§5.5: a failed host start records an act-stop through X22.
+            with self.store.write(state_pkg.park_write_modules()) as close_tx:
+                state_sessions.close_failed_start(
                     close_tx,
                     session=sid,
-                    failed_start_by_host=True,
                     now=301.0 + self._seq,
                 )
             raise oc_backend.SeatError(
@@ -1582,15 +1594,15 @@ def test_k2e_sealed_writer_forwards_launch_args_skips_m1_and_closes_app_attested
         assert res["writer_result"]["account"] == "max1"
         assert res["writer_result"]["is_error"] is False
 
-        # Zero M1/dispatcher-ring rows inserted into messages (only F5 deadline:* from sessions.start, returned by request_close).
+        # [ap:40QKKD] rev 5 §5.5: X22 retires the unowed deadline; there is no M1 or dispatcher ring.
         non_deadline = store.read("SELECT id, kind, key FROM messages WHERE key NOT LIKE 'deadline:%'")
         assert non_deadline == []
         assert store.read("SELECT id FROM messages WHERE state = 'waiting'") == []
 
-        # Row closed cleanly in finally via App-attested request_close.
+        # [ap:40QKKD] rev 5 §2.2/§4.1: App-attested cleanup records a stop and its cause.
         row = room.session(sid, live=False)["data"]
-        assert row["close_requested_at"] is not None
-        assert row["close_requested_by"] == "app:oc-manager-app"
+        assert row["live_state"] == "stopped"
+        assert row["ended_by_act"] is True
 
         # Seat cap (1) is immediately freed so a second sealed call (defaulting app_act -> 'note_writer') succeeds.
         res2 = oc_seat.dispatch_two_tx(
@@ -1619,7 +1631,8 @@ def test_k2e_sealed_writer_forwards_launch_args_skips_m1_and_closes_app_attested
         )
         assert res2["session"] == "cc-k2e-0002"
         assert "output_tokens" not in host.calls[-1][1]
-        assert room.session("cc-k2e-0002", live=False)["data"]["close_requested_by"] == "app:oc-manager-app"
+        # [ap:40QKKD] rev 5 §2.2/§4.1: the second App cleanup is also an act-stop.
+        assert room.session("cc-k2e-0002", live=False)["data"]["ended_by_act"] is True
         assert store.read("SELECT id, kind, key FROM messages WHERE key NOT LIKE 'deadline:%'") == []
         assert store.read("SELECT id FROM messages WHERE state = 'waiting'") == []
     finally:
@@ -1756,12 +1769,13 @@ def test_k2e_sealed_writer_closes_row_on_host_error_and_enforces_attestation_and
             )
         assert exc_werr.value.code == "claude_writer_error"
         err_row = room.session("cc-k2e-0001", live=False)["data"]
-        assert err_row["close_requested_at"] is not None
-        assert err_row["close_requested_by"] == "app:oc-manager-app"
+        # [ap:40QKKD] rev 5 §2.2/§4.1: provider failure cleanup keeps the act-stop mark.
+        assert err_row["live_state"] == "stopped"
+        assert err_row["ended_by_act"] is True
         assert store.read("SELECT id, kind, key FROM messages WHERE key NOT LIKE 'deadline:%'") == []
         assert store.read("SELECT id FROM messages WHERE state = 'waiting'") == []
 
-        # (e) Pre-init failure already closed by claude-host: finally ignores already_closed and propagates initialize_failed.
+        # [ap:40QKKD] rev 5 §4.1: an already act-stopped pre-init failure stays stopped.
         host_pre = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="pre_init_already_closed")
         host_pre._seq = 5
         with pytest.raises(oc_backend.SeatError) as exc_init:
@@ -1788,7 +1802,8 @@ def test_k2e_sealed_writer_closes_row_on_host_error_and_enforces_attestation_and
                 now=415.0,
             )
         assert exc_init.value.code == "initialize_failed"
-        assert room.session("cc-k2e-0006", live=False)["data"]["close_requested_by"] == "claude-host"
+        # [ap:40QKKD] rev 5 §2.2/§4.1: the host's stopped generation is the cause fact.
+        assert room.session("cc-k2e-0006", live=False)["data"]["ended_by_act"] is True
 
         # (f) Legacy/broken host returning reply without writer_result: refuses loudly AND still closes row in finally.
         host_missing = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="missing_writer_result")
@@ -1817,7 +1832,8 @@ def test_k2e_sealed_writer_closes_row_on_host_error_and_enforces_attestation_and
                 now=420.0,
             )
         assert exc_missing.value.code == "host_missing_writer_result"
-        assert room.session("cc-k2e-0011", live=False)["data"]["close_requested_by"] == "app:oc-manager-app"
+        # [ap:40QKKD] rev 5 §2.2/§4.1: the missing result still leaves an act-stop.
+        assert room.session("cc-k2e-0011", live=False)["data"]["ended_by_act"] is True
 
         # (g) Pre-row-insert refusal (legacy host refusing sealed_writer kwarg): loud error, zero fallback, no close attempt.
         host_refuse = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="pre_row_refuse")
@@ -1999,7 +2015,8 @@ def test_k2e_start_engine_session_direct_session_caller_and_non_sealed_unchanged
             now=430.0,
         )
         assert host.calls[-1][1]["parent"] is None
-        assert room.session(sess_res["session"], live=False)["data"]["close_requested_by"] == "ses_primary"
+        # [ap:40QKKD] rev 5 §2.2/§4.1: session-attested cleanup has the same cause fact.
+        assert room.session(sess_res["session"], live=False)["data"]["ended_by_act"] is True
         assert store.read("SELECT id, kind, key FROM messages WHERE key NOT LIKE 'deadline:%'") == []
         assert (
             store.read(
@@ -2036,7 +2053,8 @@ def test_k2e_start_engine_session_direct_session_caller_and_non_sealed_unchanged
         assert ord_res["message_id"] is not None
         assert ord_res["ring_id"] is not None
         assert "writer_result" not in ord_res
-        assert room.session(ord_res["session"], live=False)["data"]["close_requested_at"] is None
+        # [ap:40QKKD] rev 5 §2.2/§4.3: ordinary dispatch stays running.
+        assert room.session(ord_res["session"], live=False)["data"]["live_state"] == "running"
     finally:
         store.close()
 
