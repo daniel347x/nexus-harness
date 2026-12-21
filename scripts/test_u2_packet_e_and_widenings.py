@@ -224,7 +224,10 @@ def test_close_on_done_keep_open_and_oc_quick_fork_effort(monkeypatch):
 
         a3 = ap.parse_args(["quick", "--model", "openai/gpt-6.1-sol", "--variant", "high", "--socket", "[ap:SKC003]", "--standing-role", "inbox", "--no-wait"])
         assert oc_seat.cmd_quick(a3, store=store, room=room, catalog=_CATALOG, env=env) == 0
-        assert room.session("ses_oc_3", live=False)["data"]["close_on_done"] is False
+        s3 = room.session("ses_oc_3", live=False)["data"]
+        assert s3["close_on_done"] is False
+        assert s3["role"] == "standing"
+        assert s3["seat"] == "role:inbox"
 
         # dispatch worker -> 1; dispatch --keep-open -> 0; dispatch --lead -> 0
         d1 = ap.parse_args(["dispatch", "--agent", "worker", "--model", "openai/gpt-6.1-sol", "--variant", "high", "--program", "[ap:COD001]", "--socket", "[ap:SKD001]", "--no-wait"])

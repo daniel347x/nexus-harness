@@ -1896,7 +1896,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Launch Claude generation 1 with host-owned bound preflight and atomic session birth: accept an explicit app_act only from the established peer-attested App, pass it through F1 X1 for immutable recording, and preserve caller checks, job starts, sealed writers, snapshots, FIFO spawn and initialization.,
+    #   comment=Launch Claude generation 1 with pre-effect role_policy validation (non-sealed launches when launch_builder is None), host-owned bound preflight and atomic session birth: accept an explicit app_act only from the established peer-attested App, pass it through F1 X1 for immutable recording, and preserve caller checks, job starts, sealed writers, snapshots, FIFO spawn and initialization.,
     # ]
     async def launch(
         self,
@@ -2012,6 +2012,8 @@ class Host:
         efforts = model_catalog.canonical_efforts()
         if not isinstance(effort, str) or effort not in efforts:
             raise ValueError(f"effort must be one of {', '.join(efforts)}: {effort!r}")
+        if not sealed_writer and self.launch_builder is None:
+            launch_mod.role_policy(role)
 
         eff_preflight, eff_account, _ = await self._resolve_claude_preflight(
             mode="launch",

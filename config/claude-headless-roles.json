@@ -1,5 +1,4 @@
 {
-  "default": {"system_prompt_mode": "append", "tools": "default", "disable_skills": false},
   "manager": {
     "system_prompt_mode": "replace",
     "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
@@ -30,6 +29,16 @@
     "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
     "disable_skills": true
   },
+  "seat": {
+    "system_prompt_mode": "append",
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
+    "disable_skills": true
+  },
+  "standing": {
+    "system_prompt_mode": "append",
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
+    "disable_skills": true
+  },
   "desk-run": {
     "system_prompt_mode": "append",
     "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
@@ -41,6 +50,16 @@
     "disable_skills": true
   },
   "desk-grill": {
+    "system_prompt_mode": "append",
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
+    "disable_skills": true
+  },
+  "relay-leg": {
+    "system_prompt_mode": "append",
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
+    "disable_skills": true
+  },
+  "relay-auditor": {
     "system_prompt_mode": "append",
     "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
     "disable_skills": true

@@ -44,8 +44,7 @@ def test_every_role_keeps_edit_and_web_tools_without_permission_preapproval(tmp_
 
 def test_policy_can_switch_back_per_role_and_resume_keeps_original(tmp_path, monkeypatch):
     config = tmp_path / 'roles.json'
-    config.write_text(json.dumps({'default': {
-        'system_prompt_mode': 'append', 'tools': 'default', 'disable_skills': False},
+    config.write_text(json.dumps({
         'manager': {'system_prompt_mode': 'replace', 'tools': ['Bash'], 'disable_skills': True}}))
     monkeypatch.setattr(launch, 'ROLE_POLICY_PATH', config)
     old, new, fresh = [tmp_path / name for name in ('old', 'new', 'fresh')]
@@ -53,8 +52,8 @@ def test_policy_can_switch_back_per_role_and_resume_keeps_original(tmp_path, mon
         p.mkdir()
     first = build(old, role='manager')
     (old / 'launch.json').write_text(json.dumps(first['safe']))
-    config.write_text(json.dumps({'default': {
-        'system_prompt_mode': 'append', 'tools': 'default', 'disable_skills': False}}))
+    config.write_text(json.dumps({
+        'manager': {'system_prompt_mode': 'append', 'tools': 'default', 'disable_skills': False}}))
     second = build(new, role='manager', resume=True, snapshot_source=str(old))
     assert second['safe']['role_policy'] == first['safe']['role_policy']
     assert '--system-prompt-file' in second['argv']
@@ -77,7 +76,7 @@ def test_pre_policy_resume_retains_append_default(tmp_path):
 ])
 def test_invalid_policy_refuses_before_snapshots(tmp_path, monkeypatch, policy):
     config = tmp_path / 'roles.json'
-    config.write_text(json.dumps({'default': policy}))
+    config.write_text(json.dumps({'manager': policy}))
     monkeypatch.setattr(launch, 'ROLE_POLICY_PATH', config)
     with pytest.raises(ValueError):
         build(tmp_path, role='manager')

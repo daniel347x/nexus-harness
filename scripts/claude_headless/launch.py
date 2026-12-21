@@ -74,7 +74,7 @@ ROLE_POLICY_PATH = PROFILE_PATH.with_name("claude-headless-roles.json")
 #   id=claude-headless@role_policy,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Single owner of Claude role-policy lookup from startup-pinned config/claude-headless-roles.json by exact canonical seat_roles.toml key (manager, manager_sub, conductor, worker, helper, base, desk-*) with zero case-folding or alias fallback (schema-coupled to collector_envelope); stored generations retain their original policy on resume.,
+#   comment=Single owner of Claude role-policy lookup from startup-pinned config/claude-headless-roles.json by exact declared fresh-launch key (manager, manager_sub, conductor, worker, helper, base, seat, standing, desk-*, relay-*) failing closed with ValueError on undeclared roles and zero default/case/alias fallback (schema-coupled to collector_envelope); source-backed resumes and forks retain source/launch.json role_policy.,
 # ]
 def role_policy(role: str, source: Path | None = None) -> dict:
     """Repository-owned tool/persona policy; resumes retain their original launch choices."""
@@ -85,7 +85,11 @@ def role_policy(role: str, source: Path | None = None) -> dict:
             'system_prompt_mode': 'append', 'tools': 'default', 'disable_skills': False})
     else:
         policies = json.loads(ROLE_POLICY_PATH.read_text(encoding='utf-8'))
-        policy = policies.get(role, policies['default'])
+        if not isinstance(policies, dict):
+            raise ValueError('invalid native role policy table')
+        if not isinstance(role, str) or role not in policies:
+            raise ValueError(f'undeclared native role policy: {role!r}')
+        policy = policies[role]
     if (not isinstance(policy, dict) or set(policy) !=
             {'system_prompt_mode', 'tools', 'disable_skills'}):
         raise ValueError('invalid native role policy fields')
@@ -1019,7 +1023,7 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and exact-key role_policy; recognizes Manager conversation roles via seat_roles.manager_conversation_roles() to reject Manager fork destinations and select MANAGER_REQUEST_ENV and carried pre-C7 --forward-subagent-text; supports sealed_writer=True (zero built-in tools, empty mcp.json, replace-mode system_prompt, disable_skills, skipping Workflowy endpoint/bearer resolution) and optional positive signed-64-bit output_tokens (materializing CLAUDE_CODE_MAX_OUTPUT_TOKENS into per-run settings.json env and child_env); applies is_route_variable across every surviving path, refuses annual credentials by name (annual_login_refused), and keeps stored snapshots byte-identical on resume/fork.,
+#   comment=Builds fixed native launches from bound settings and fail-closed exact-key role_policy; recognizes Manager conversation roles via seat_roles.manager_conversation_roles() to reject Manager fork destinations and select MANAGER_REQUEST_ENV and carried pre-C7 --forward-subagent-text; supports sealed_writer=True (zero built-in tools, empty mcp.json, replace-mode system_prompt, disable_skills, skipping Workflowy endpoint/bearer resolution) and optional positive signed-64-bit output_tokens (materializing CLAUDE_CODE_MAX_OUTPUT_TOKENS into per-run settings.json env and child_env); applies is_route_variable across every surviving path, refuses annual credentials by name (annual_login_refused), and keeps stored snapshots byte-identical on resume/fork.,
 # ]
 def build_launch(
     run_dir: Path,

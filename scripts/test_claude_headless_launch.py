@@ -1048,7 +1048,14 @@ def test_repository_seat_roles_are_explicit_and_collectable(tmp_path, manager_do
     """U1a: every non-Manager role names its tools, so the collector can close settled seats. Dan's
     all-or-nothing ruling: every seat role carries the same built-ins, WebFetch/WebSearch and Edit/Write included."""
     seat_tools = ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"]
-    expected = {role: seat_tools for role in ("worker", "helper", "base", "conductor")}
+    expected = {
+        role: seat_tools
+        for role in (
+            "worker", "helper", "base", "seat", "standing",
+            "desk-run", "desk-explain", "desk-grill",
+            "relay-leg", "relay-auditor", "conductor",
+        )
+    }
     for role, tools in expected.items():
         result = build(tmp_path, role=role)
         policy = result["safe"]["role_policy"]
@@ -1065,7 +1072,7 @@ def test_collector_envelope_refuses_default_tools_and_monitor(tmp_path, monkeypa
                                                               manager_doctrine):
     defaults = tmp_path / "roles-default.json"
     defaults.write_text(json.dumps({
-        "default": {"system_prompt_mode": "append", "tools": "default", "disable_skills": False}}),
+        "worker": {"system_prompt_mode": "append", "tools": "default", "disable_skills": False}}),
         encoding="utf-8")
     monkeypatch.setattr(launch, "ROLE_POLICY_PATH", defaults)
     worker = build(tmp_path, role="worker")["safe"]["collector_envelope"]
@@ -1751,7 +1758,8 @@ def test_claude_roles_json_canonical_keys_no_uppercase_manager_and_no_case_fallb
         assert policy["tools"] == expected_tools
         assert launch.role_policy(role) == policy
     assert "Manager" not in roles_cfg
-    assert launch.role_policy("Manager") != launch.role_policy("manager")
+    with pytest.raises(ValueError, match="undeclared native role policy"):
+        launch.role_policy("Manager")
 
 
 def test_carried_pre_c7_manager_resume_keeps_forward_subagent_text_with_lowercase_role(tmp_path):
@@ -1865,6 +1873,7 @@ def test_undeclared_role_refuses_in_role_policy_and_pre_effect_in_host_launch(tm
         monkeypatch.setattr(h, "_resolve_claude_preflight", _spy_preflight)
         cwd_dir = tmp_path / "cwd"
         cwd_dir.mkdir()
+        entries_before = {p.name for p in host_root.iterdir()}
 
         with pytest.raises(ValueError, match="undeclared native role policy"):
             asyncio.run(
@@ -1873,6 +1882,7 @@ def test_undeclared_role_refuses_in_role_policy_and_pre_effect_in_host_launch(tm
                     model="anthropic/claude-haiku-5-5",
                     effort="low",
                     system_prompt=PROMPT,
+                    native_uuid=SESSION_ID,
                     role="inbox",
                 )
             )
@@ -1881,7 +1891,8 @@ def test_undeclared_role_refuses_in_role_policy_and_pre_effect_in_host_launch(tm
         assert preflight_calls["n"] == 0
         with sqlite3.connect(str(store_path)) as conn:
             assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
-        assert list(host_root.iterdir()) == []
+        assert {p.name for p in host_root.iterdir()} == entries_before
+        assert not (host_root / SESSION_ID).exists()
     finally:
         store.close()
 

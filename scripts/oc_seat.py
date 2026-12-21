@@ -123,7 +123,7 @@ _AUTO_RESUME_ROLES = frozenset({
     "relay-auditor",
     "manager_fork",
 })
-_NO_AUTO_RESUME_ROLES = frozenset({"base", "desk", "inbox", "allocator"})
+_NO_AUTO_RESUME_ROLES = frozenset({"base", "standing"})
 
 
 # ------------------------------------------------------------------------------------ configuration & catalog helpers
@@ -2186,7 +2186,7 @@ def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host:
 #   id=oc-seat@dispatch_two_tx,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=Admitted two-transaction dispatch with I-3/X11 authority and explicit successfully attested app_act; _start_engine_session installs explicit OpenCode directory and InstructionEntry before Tx1/M1. Core sessions.waiter_address_for owns default auto-ring destination (held seat when seated, else raw caller id), with ring_to returned on every path. Optional OpenCode fork --base --variant override executes begin/complete_opencode_model_switch and shared oc_client.oc_switch_model inside try: after Tx1 and before M1, retaining close/interrupt cleanup on failure, standing binds, refusal cleanup, and sealed Claude writer passthrough and close.,
+#   comment=Admitted two-transaction dispatch with I-3/X11 authority and explicit successfully attested app_act; _start_engine_session installs explicit OpenCode directory and InstructionEntry before Tx1/M1. Normalizes standing_role via _normalize_standing_role_cli to exact role:<name> without double-prefixing. Core sessions.waiter_address_for owns default auto-ring destination (held seat when seated, else raw caller id), with ring_to returned on every path. Optional OpenCode fork --base --variant override executes begin/complete_opencode_model_switch and shared oc_client.oc_switch_model inside try: after Tx1 and before M1, retaining close/interrupt cleanup on failure, standing binds, refusal cleanup, and sealed Claude writer passthrough and close.,
 # ]
 def dispatch_two_tx(
     *,
@@ -2548,7 +2548,7 @@ def dispatch_two_tx(
                 code=admit["code"],
             )
 
-    seat_addr = f"role:{standing_role}" if standing_role else None
+    seat_addr = _normalize_standing_role_cli(standing_role)
     loaded_exts = None
     host_reply_meta: dict[str, Any] = {}
     if sealed_writer:
@@ -4636,7 +4636,7 @@ def cmd_dispatch(
 #   id=oc-seat@cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start a quick worker/helper, standing role, explicit OpenCode context fork or Manager self-fork through the existing chooser and F3 admission; keeps parent/row inheritance, typed message_id/ring_id/ring_to receipts and delivery watch. Fresh OpenCode and Claude receive QUICK_DIR, and fresh/fork M1 covering-stop guidance matches close_on_done so warm seats remain open.,
+#   comment=Start a quick worker/helper, standing role (emitting canonical role='standing' and normalized role:<name> seat while keeping the specific standing role for choose_seat ladder lookup), explicit OpenCode context fork or Manager self-fork through the existing chooser and F3 admission; keeps parent/row inheritance, typed message_id/ring_id/ring_to receipts and delivery watch. Fresh OpenCode and Claude receive QUICK_DIR, and fresh/fork M1 covering-stop guidance matches close_on_done so warm seats remain open.,
 # ]
 def cmd_quick(
     a: argparse.Namespace,
@@ -4706,8 +4706,8 @@ def cmd_quick(
             if norm_standing is not None
             else ("helper" if is_helper else "worker")
         )
-        role = standing_role if standing_role else ("helper" if is_helper else "worker")
-        eff_close_on_done = 0 if (standing_role or getattr(a, "keep_open", False)) else 1
+        role = "standing" if norm_standing is not None else ("helper" if is_helper else "worker")
+        eff_close_on_done = 0 if (norm_standing is not None or getattr(a, "keep_open", False)) else 1
 
         program = getattr(a, "program", None)
         parent_row = _require_room_session(target_room, parent_seat, live=False) if parent_seat else None
@@ -4844,7 +4844,7 @@ def cmd_quick(
                 agent=eff_agent,
                 row=getattr(a, "row", None),
                 target=getattr(a, "target", None),
-                standing_role=standing_role,
+                standing_role=norm_standing,
                 excluded_families=freestanding_exclusions,
                 no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
                 close_on_done=eff_close_on_done,
