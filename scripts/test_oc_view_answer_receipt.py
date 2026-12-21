@@ -11,7 +11,7 @@ import oc_view_answer as answering
 
 
 @pytest.mark.parametrize("unchecked", [None, "", "The phone check remains unchecked.\n"])
-@pytest.mark.parametrize("phase", ["done", "attention", "gone"])
+@pytest.mark.parametrize("phase", ["done", "attention", "gone", "stopped"])
 def test_a_recorded_answer_is_used_without_chat_or_usage_proof(tmp_path, monkeypatch, unchecked, phase):
     answer = tmp_path / "answer.md"
     answer.write_text("OK", encoding="utf-8")
@@ -60,6 +60,10 @@ def test_a_recorded_answer_is_used_without_chat_or_usage_proof(tmp_path, monkeyp
     assert result["usage"]["input"] is None
     header = answering.answerer_line(result["answerer"])
     assert "native usage unavailable" in header and "0 tool calls" not in header and "total input: 0" not in header
+    if phase != "done":
+        assert "· incomplete (native error)" in header
+    else:
+        assert "· incomplete" not in header
     assert run["seats"]["answerer"][0]["usable"] is True
     if unchecked is not None:
         assert result["answerer"]["partialReason"] == "unchecked"
@@ -68,3 +72,19 @@ def test_a_recorded_answer_is_used_without_chat_or_usage_proof(tmp_path, monkeyp
         assert result["answerer"]["partialReason"] == "native error"
     else:
         assert result["text"] == "OK" and "partialReason" not in result["answerer"]
+
+
+@pytest.mark.parametrize("category", ["closed", "stopped"])
+def test_answerer_line_marks_stopped_phase_categories_incomplete(category):
+    header = answering.answerer_line(
+        {
+            "model": "gemini-4-neon",
+            "effort": "xhigh",
+            "agent": "quick-neon-xhigh",
+            "backend": "antigravity",
+            "usageUnavailable": "unavailable",
+            "timing": "not known",
+            "end": {"phase": "stopped", "category": category},
+        }
+    )
+    assert f"· incomplete ({category})" in header

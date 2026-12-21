@@ -815,10 +815,11 @@ def _extract_oc_commands(text: str) -> list[tuple[str, list[str]]]:
         .replace("‹a worker's id from workers:›", "cc-worker-1")
         .replace("‹id›", "cc-worker-1")
         .replace("M-‹n›", "M-42")
+        .replace("M-‹current›", "M-42")
     )
     found: list[tuple[str, list[str]]] = []
     # Match `oc.sh <subcmd> ...` up to newline, backtick, semicolon, or heredoc/shell terminator.
-    pattern = re.compile(r"oc\.sh[\"']?\s+(ask|steer|ring)\b([^\n`';]*)")
+    pattern = re.compile(r"oc\.sh[\"']?\s+(ask|steer|ring|card)\b([^\n`';]*)")
     for match in pattern.finditer(normalized):
         subcmd = match.group(1)
         tail = match.group(2)
@@ -832,6 +833,7 @@ def _extract_oc_commands(text: str) -> list[tuple[str, list[str]]]:
 
 def _assert_all_commands_parse(text: str, *, require_subcmds: set[str]) -> list[tuple[str, list[str]]]:
     import oc_ask
+    import oc_card
     import oc_ring
     import oc_steer
 
@@ -840,17 +842,25 @@ def _assert_all_commands_parse(text: str, *, require_subcmds: set[str]) -> list[
         "steer": oc_steer.build_parser(),
         "ring": oc_ring.build_parser(),
     }
+    card_stop = oc_card.stop_parser()
+    card_prog = oc_card.parser()
     commands = _extract_oc_commands(text)
     seen = {sub for sub, _ in commands}
     assert require_subcmds <= seen, f"missing expected subcommands {require_subcmds - seen} in {commands!r}"
     for subcmd, argv in commands:
-        parsed = parsers[subcmd].parse_args(argv)
+        if subcmd == "card":
+            parser = card_stop if "--covers" in argv or any(tok.startswith("--") for tok in argv[:1]) else card_prog
+            parsed = parser.parse_args(argv)
+        else:
+            parsed = parsers[subcmd].parse_args(argv)
         assert parsed is not None
     return commands
 
 
 def test_wo5_view_answer_and_research_briefs_parse_cleanly_with_zero_cut_or_retired_flags(tmp_path: Path) -> None:
-    """The retained answering brief emits only currently accepted ask/steer/ring flags."""
+    """The retained answering brief emits direct correlated asks + card stops and zero cut/foreground-wait flags."""
+    import oc_ask
+    import oc_card
     from oc_view_cache import tool_numbers
 
     run = {
@@ -870,9 +880,42 @@ def test_wo5_view_answer_and_research_briefs_parse_cleanly_with_zero_cut_or_reti
     prepared_ans = answering.prepare_answer(run, "# Material\n## Dan's summary focus (JSON string)\n\"What changed?\"", clauses=[])
     brief_ans = prepared_ans["brief"]
 
-    for forbidden in ("--check-model", "--check-answer", "--when-idle", "seat wait", "--force "):
+    # Foreground --wait/--wait-on teaching is gone; negative explanatory guidance may still name --wait/--wait-on
+    # in prohibitions, so executable ask flags are verified via extracted parsed commands rather than whole-brief absence.
+    for forbidden in (
+        "--check-model",
+        "--check-answer",
+        "--when-idle",
+        "seat wait",
+        "--force ",
+        "--wait --max",
+        "on exit 2",
+        "in the foreground",
+    ):
         assert forbidden not in brief_ans, f"forbidden {forbidden!r} found in answer brief"
-    _assert_all_commands_parse(brief_ans, require_subcmds={"ask", "steer", "ring"})
+
+    commands = _assert_all_commands_parse(brief_ans, require_subcmds={"ask", "steer", "ring", "card"})
+
+    ask_parser = oc_ask.build_parser()
+    ask_commands = [argv for subcmd, argv in commands if subcmd == "ask"]
+    assert len(ask_commands) >= 2
+    for argv in ask_commands:
+        assert "--wait" not in argv and "--wait-on" not in argv and "--max" not in argv, (
+            f"executable ask command still carries foreground wait flag: {argv!r}"
+        )
+        parsed = ask_parser.parse_args(argv)
+        assert parsed.wait is False
+        assert parsed.wait_on is None
+        assert parsed.file == "-"
+
+    card_parser = oc_card.stop_parser()
+    card_parsed = [card_parser.parse_args(argv) for subcmd, argv in commands if subcmd == "card"]
+    assert any(c.stop_kind == "waiting" and c.covers == "M-42" and not c.close for c in card_parsed), (
+        f"missing card --waiting --covers in {commands!r}"
+    )
+    assert any(c.stop_kind == "done" and c.covers == "M-42" for c in card_parsed), (
+        f"missing card --done --covers in {commands!r}"
+    )
 
 
 def test_wo5_engage_moves_emit_valid_ask_and_steer_commands_and_keep_force_context() -> None:
