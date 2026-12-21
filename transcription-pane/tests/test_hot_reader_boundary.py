@@ -48,7 +48,7 @@ def private_readers(tmp_path, monkeypatch):
                 tx.execute("INSERT INTO sessions(id, engine, role, live_state, started_at, last_activity_at, "
                            "holds_seat, covered_seq, close_on_done) "
                            "VALUES (?, 'opencode', 'manager', 'stopped', 1, ?, 0, 0, 0)",
-                           (f"manager-{number}", number))
+                           (f"ses_pillsboundary0000{number}", number))
     return default_path()
 
 
@@ -92,8 +92,8 @@ def test_owned_hot_doors_use_serialized_operations_and_leave_native_work_unlocke
                 barrier.wait(10)
                 room.store.db.execute("SELECT operation_probe(), id FROM sessions LIMIT 7").fetchall()
                 assert len(reader.managers_payload(room)["managers"]) == 5
-                reader.turns_payload(room, "manager-5")
-                reader.rounds_payload(room, scope="conversation", session_id="manager-5")
+                reader.turns_payload(room, "ses_pillsboundary00005")
+                reader.rounds_payload(room, scope="conversation", session_id="ses_pillsboundary00005")
                 reader.programs_payload(room, view="all")
                 # Exercise the real usage route at its existing inert provider-reader seam.
                 def provider_read(_args):
