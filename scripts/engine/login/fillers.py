@@ -17,7 +17,6 @@ import seat_roles
 from ..room import Room, _SnapshotTx
 from ..state import BoundFillerContext, StateRefused
 from ..state import messages as state_messages
-from ..state import sessions as state_sessions
 
 HELD_TO_SUBSCRIPTION_ROOM_ROWS: frozenset[str] = frozenset({"RESEARCH.explain"})
 DEFAULT_OC_CONFIG_PATH: Path = Path(__file__).resolve().parents[2] / ".oc_config.json"
@@ -216,7 +215,7 @@ def _check_fork_gate(
     pre: Mapping[str, Any],
     config_path: str | Path | None,
 ) -> None:
-    """Enforce §3.7 item 3 self-fork caller re-read, Manager fork limit (12), and fork context limit."""
+    """Keep self-fork admission and caps, reading deletion only through Room.purge."""
     if role not in ("manager_fork", "conductor_fork"):
         return
     if not parent:
@@ -228,7 +227,10 @@ def _check_fork_gate(
     ).fetchone()
     if prow is None:
         raise StateRefused("caller_not_found", f"fork parent session {parent!r} does not exist")
-    if state_sessions._is_purged(tx, parent):
+    purge_ans = Room.over(tx.store).purge(parent, tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         raise StateRefused("session_deleted", f"fork parent session {parent!r} is deleted")
     expected_parent_roles = ("manager", "manager_sub") if role == "manager_fork" else ("conductor",)
     if prow["role"] not in expected_parent_roles:
@@ -411,7 +413,7 @@ def _record_f1_session_columns(
 #   id=engine-login@build_fillers,
 #   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,opc-data-map,
 #   kind=ast,
-#   comment=F1 preserves subscription admission, immutable birth and login facts, generation inputs and host refusal notices. Seat and Manager fork caps count Room.running_sessions at birth or resume from stopped, so the stopped target does not count itself. Parent deletion uses the recorded purge state; stopped parents are not closed callers.,
+#   comment=F1 preserves subscription admission, immutable birth and login facts, generation inputs and refusal notices. Caps count Room.running_sessions at birth or stopped resume. Parent deletion is read through Room.purge with coverage failures propagated; stopped parents remain eligible callers.,
 # ]
 def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
     """Build F1's bound fillers, including close-fenced X13 refusal notices via `messages.emit_turn_failure_notice`."""
