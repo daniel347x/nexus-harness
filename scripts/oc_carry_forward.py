@@ -226,47 +226,6 @@ async def _resolve_live_node(wf: Any, handle: str, *, label: str) -> dict[str, A
     }
 
 
-def _collapse_maximal(
-    items: Sequence[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Collapse nested handles deterministically to outermost maximal roots + explicit subsumed list."""
-    # Deduplicate by uuid preserving first-seen source metadata (merging reasons).
-    by_uuid: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
-    for item in items:
-        uid = item["uuid"]
-        if uid not in by_uuid:
-            by_uuid[uid] = {**item, "reasons": list(item.get("reasons") or ())}
-            order.append(uid)
-        else:
-            for r in item.get("reasons") or ():
-                if r not in by_uuid[uid]["reasons"]:
-                    by_uuid[uid]["reasons"].append(r)
-
-    unique = [by_uuid[uid] for uid in order]
-    maximal: list[dict[str, Any]] = []
-    subsumed: list[dict[str, Any]] = []
-    for item in unique:
-        # Find outermost strict ancestor in unique.
-        outers = [
-            other
-            for other in unique
-            if other["uuid"] != item["uuid"] and other["uuid"] in item["chain_set"]
-        ]
-        if outers:
-            # Outermost ancestor has the shortest chain.
-            outer = min(outers, key=lambda o: len(o["chain"]))
-            subsumed.append({
-                "handle": item["handle"],
-                "uuid": item["uuid"],
-                "subsumed_under": outer["handle"],
-                "subsumed_under_uuid": outer["uuid"],
-            })
-        else:
-            maximal.append(item)
-    return maximal, subsumed
-
-
 async def _validate_carry_locks(wf: Any, item: Mapping[str, Any]) -> None:
     """Enforce U7-P6 NEXUS lock predicate for one queued carry handle before dock.create / move."""
     uid = str(item["uuid"])
@@ -756,8 +715,8 @@ async def carry(
                 )
 
     # Collapse auto candidates to maximal roots A_max, then union with explicit E and collapse to M.
-    auto_max, auto_subsumed = _collapse_maximal(auto_candidates)
-    maximal, cross_subsumed = _collapse_maximal([*auto_max, *explicit_resolved])
+    auto_max, auto_subsumed = cut.collapse_maximal(auto_candidates)
+    maximal, cross_subsumed = cut.collapse_maximal([*auto_max, *explicit_resolved])
     subsumed = [*auto_subsumed, *cross_subsumed]
 
     # Per-handle ancestry, topology, disjointness, and NEXUS lock checks BEFORE dock.create and BEFORE any move.

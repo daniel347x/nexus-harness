@@ -408,7 +408,74 @@ def test_cut_idempotent_retry_with_non_dedup_refresh_and_already_in_target(tmp_p
         store.close()
 
 
-def test_cut_refuses_overlapping_handles_and_unfrozen_or_pinned(tmp_path: Path) -> None:
+def test_cut_collapses_nested_handles_to_outermost_root(tmp_path: Path) -> None:
+    """Nested frozen picks move once, as their outermost root; the inner pick is reported, not refused."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store)
+        env = _seed_caller(store, "cc-11111111-1111-1111-1111-111111111115", seat="role:primary")
+        room = Room.over(store)
+        ledger = tmp_path / "cuts.jsonl"
+
+        nodes = {
+            PROG: ("u-prog", "u-root"),
+            "u-dock": ("u-dock", "u-root"),
+            "[ap:OUT001]": ("u-out", "u-prog"),
+            "[ap:INN001]": ("u-in", "u-out"),
+            "[ap:DEE001]": ("u-deep", "u-in"),
+            "[ap:SIB001]": ("u-sib", "u-prog"),
+        }
+        chains = {
+            PROG: ["u-root", "u-prog"],
+            "u-dock": ["u-root", "u-dock"],
+            "[ap:OUT001]": ["u-root", "u-prog", "u-out"],
+            "[ap:INN001]": ["u-root", "u-prog", "u-out", "u-in"],
+            "[ap:DEE001]": ["u-root", "u-prog", "u-out", "u-in", "u-deep"],
+            "[ap:SIB001]": ["u-root", "u-prog", "u-sib"],
+        }
+        status_asked: list[str] = []
+
+        def _status(p: dict[str, Any]) -> dict[str, Any]:
+            status_asked.append(p["handle"])
+            return {
+                "success": True,
+                "register": {"readable": True},
+                "enclosing_frozen_roots": [],
+                "pins": [],
+                "registered_without_mark": [],
+                "frozen_roots": [{"root": p["handle"]}],
+            }
+
+        wf = FakeWF({
+            ("system", "cache.refresh"): {"success": True, "deduplicated": False},
+            ("node", "scry"): _scry_live(nodes),
+            ("node", "ancestors"): _ancestors_from_map(chains),
+            ("node", "freeze.status"): _status,
+            ("node", "freeze.verify"): lambda p: {
+                "success": True,
+                "results": [{"root": h, "answer": "equal"} for h in p["handles"]],
+            },
+            ("node", "move"): {"success": True},
+        })
+
+        # Inner and deeper picks listed before their outer root; a duplicate pick too.
+        res = run(C.apply_cut(
+            wf, PROG, ["[ap:DEE001]", "[ap:INN001]", "[ap:OUT001]", "[ap:SIB001]", "[ap:OUT001]"],
+            target="u-dock", apply=True, room=room, store=store, env=env, ledger=ledger,
+        ))
+        assert res["moved"] == ["u-out", "u-sib"]
+        assert {(s["uuid"], s["subsumed_under_uuid"]) for s in res["subsumed"]} == {
+            ("u-deep", "u-out"),
+            ("u-in", "u-out"),
+        }
+        moves = [p["node_handle"] for _, verb, p in wf.calls if verb == "move"]
+        assert moves == ["u-out", "u-sib"]
+        assert "u-in" not in status_asked and "u-deep" not in status_asked
+    finally:
+        store.close()
+
+
+def test_cut_refuses_unfrozen_or_pinned(tmp_path: Path) -> None:
     store = _open_store(tmp_path)
     try:
         _seed_program(store)
@@ -444,14 +511,6 @@ def test_cut_refuses_overlapping_handles_and_unfrozen_or_pinned(tmp_path: Path) 
                 "frozen_roots": [{"root": p["handle"]}],
             },
         })
-
-        with pytest.raises(C.CutRefused) as exc_ov:
-            run(C.apply_cut(
-                wf, PROG, ["[ap:OUT001]", "[ap:INN001]"],
-                target="u-dock", apply=True, room=room, store=store, env=env, ledger=ledger,
-            ))
-        assert exc_ov.value.code == "overlapping_cut_handles"
-        assert not any(verb == "move" for _, verb, _ in wf.calls)
 
         with pytest.raises(C.CutRefused) as exc_pin:
             run(C.apply_cut(

@@ -740,10 +740,55 @@ async def _resolve_live_ancestry(wf: Any, handle: str, *, label_name: str) -> tu
 
 
 # @beacon[
+#   id=oc-archive-cut@collapse_maximal,
+#   slice_labels=opc-archive,
+#   kind=ast,
+#   comment=One collapse for nested selections, shared by archive_cut and carry_forward: dedupes by UUID (merging reasons) and keeps only outermost roots, returning (maximal, subsumed) where each subsumed row names the outermost selected ancestor it moves inside.,
+# ]
+def collapse_maximal(
+    items: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Collapse nested handles deterministically to outermost maximal roots + explicit subsumed list."""
+    by_uuid: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for item in items:
+        uid = item["uuid"]
+        if uid not in by_uuid:
+            by_uuid[uid] = {**item, "reasons": list(item.get("reasons") or ())}
+            order.append(uid)
+        else:
+            for r in item.get("reasons") or ():
+                if r not in by_uuid[uid]["reasons"]:
+                    by_uuid[uid]["reasons"].append(r)
+
+    unique = [by_uuid[uid] for uid in order]
+    maximal: list[dict[str, Any]] = []
+    subsumed: list[dict[str, Any]] = []
+    for item in unique:
+        outers = [
+            other
+            for other in unique
+            if other["uuid"] != item["uuid"] and other["uuid"] in item["chain_set"]
+        ]
+        if outers:
+            # Outermost ancestor has the shortest chain.
+            outer = min(outers, key=lambda o: len(o["chain"]))
+            subsumed.append({
+                "handle": item["handle"],
+                "uuid": item["uuid"],
+                "subsumed_under": outer["handle"],
+                "subsumed_under_uuid": outer["uuid"],
+            })
+        else:
+            maximal.append(item)
+    return maximal, subsumed
+
+
+# @beacon[
 #   id=oc-archive-cut@apply_cut,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Explicit caller-named cut (dry run default): attests caller (program seat or role:primary) via aligned I-3, checks Room.program and cuts.jsonl integrity before any effect, runs non-deduplicated cache.refresh, validates all handles for non-overlap, ancestry, already_in_target retry skip, and NEXUS freeze.status/verify BEFORE dock.create or any node.move; pre-move freeze refusals name every refused handle and any such refusal moves nothing; refuses container_create_uncertain on lost dock.create reply with zero moves and appends one fsynced cuts.jsonl receipt.,
+#   comment=Explicit caller-named cut (dry run default): attests caller (program seat or role:primary) via aligned I-3, checks Room.program and cuts.jsonl integrity before any effect, runs non-deduplicated cache.refresh, collapses nested or repeated page handles to their outermost roots (collapse_maximal; the subsumed list is returned), validates ancestry, already_in_target retry skip, and NEXUS freeze.status/verify on the outermost roots BEFORE dock.create or any node.move; pre-move freeze refusals name every refused handle and any such refusal moves nothing; refuses container_create_uncertain on lost dock.create reply with zero moves and appends one fsynced cuts.jsonl receipt.,
 # ]
 async def apply_cut(
     wf: Any,
@@ -793,15 +838,8 @@ async def apply_cut(
 
     # Resolve every requested page handle and validate BEFORE dock.create or any move.
     resolved_pages: list[dict[str, Any]] = []
-    seen_uuids: set[str] = set()
     for raw_handle in pages:
         uid, rows = await _resolve_live_ancestry(wf, raw_handle, label_name="page")
-        if uid in seen_uuids:
-            raise CutRefused(
-                "overlapping_cut_handles",
-                f"duplicate cut handle resolves to {uid}: {raw_handle}",
-            )
-        seen_uuids.add(uid)
         chain_ids = _ancestry_ids(rows)
         parent_id = chain_ids[-2] if len(chain_ids) >= 2 else None
         resolved_pages.append({
@@ -813,16 +851,8 @@ async def apply_cut(
             "name": rows[-1].get("name") or "",
         })
 
-    # Check ancestor/descendant overlap among all requested handles.
-    for left in resolved_pages:
-        for right in resolved_pages:
-            if left["uuid"] == right["uuid"]:
-                continue
-            if left["uuid"] in right["chain_set"]:
-                raise CutRefused(
-                    "overlapping_cut_handles",
-                    f"cut handles overlap: {left['handle']} ({left['uuid']}) is an ancestor of {right['handle']} ({right['uuid']})",
-                )
+    # A page inside another selected page moves with it: keep only the outermost roots.
+    resolved_pages, subsumed = collapse_maximal(resolved_pages)
 
     # Target or parent must never equal or lie inside any cut handle.
     for item in resolved_pages:
@@ -911,6 +941,7 @@ async def apply_cut(
             "target_name": target_name,
             "queued": [{"handle": i["handle"], "uuid": i["uuid"], "parent_id": i["parent_id"]} for i in queued],
             "already_in_target": [{"handle": i["handle"], "uuid": i["uuid"]} for i in already_in_target],
+            "subsumed": subsumed,
             "by": who,
         }
 
@@ -1019,6 +1050,7 @@ async def apply_cut(
         "dock_ap": target_ap,
         "moved": [m["uuid"] for m in moved],
         "already_in_target": [i["uuid"] for i in already_in_target],
+        "subsumed": subsumed,
         "receipt": receipt,
         "by": who,
     }
