@@ -106,6 +106,9 @@ the complete distinct `programs.started_by` set through a narrow column-only Roo
 Allocator queue, hold, raw-ladder and directive readers accept exact stored identities before
 projection or limit. Ladder JSON and rungs are selected for the actual raw scope or enabled
 global/overlay/program resolution population before composition; raw versions remain intact.
+Auxiliary blockers and directive seats follow their actual selected parent ids. Spike family
+membership is selected before JSON hydration, preserving the existing global scope of an empty
+recorded family relation; program/family attachments follow only those selected spikes.
 Proxy readers select the existing refusal candidate set or recorded wire kind/states before
 hydration. Login ingest exhausts selected account pages; newest account evidence asks separately
 for its completed and failed winner instead of scanning successes to establish a missing failure.

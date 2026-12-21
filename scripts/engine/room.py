@@ -4924,7 +4924,7 @@ class Room:
     #   id=engine-room@allocator_holds,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read alloc_holds and alloc_hold_blockers directly in one read-only snapshot with an optional exact stored queue_key predicate before hold projection, stripping retired owner_kind and projecting nullable owner_seat and created_by without synthesis; absent tables refuse unknown_coverage.,
+    #   comment=Select holds by stored queue key/program/active facts before projection and read blockers only for those selected hold identities in the same snapshot. Preserve retired-field stripping and nullable owner_seat/created_by without synthesis; absent coverage stays explicit.,
     # ]
     @_query
     def allocator_holds(
@@ -4934,7 +4934,7 @@ class Room:
         program: str | None = None,
         active_only: bool = True,
     ) -> dict[str, Any]:
-        """Allocator holds and blockers; exact queue_key selection precedes projection, stripping owner_kind and projecting nullable owner_seat/created_by."""
+        """Selected allocator holds and only their blockers, preserving nullable owner fields and existing ordering."""
         pid = _ap_handle(program) if program is not None else None
         with self.store.read_snapshot() as snap:
             where, args = self._where((
@@ -4944,7 +4944,11 @@ class Room:
             ))
             raw_rows = snap.read("SELECT * FROM alloc_holds" + where + " ORDER BY held_at DESC, hold_id", args)
             blockers: dict[str, list[str]] = {}
-            for brow in snap.read("SELECT hold_id, blocker_program FROM alloc_hold_blockers"):
+            for brow in snap.read(
+                "SELECT hold_id, blocker_program FROM alloc_hold_blockers "
+                "WHERE hold_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+                (json.dumps([row["hold_id"] for row in raw_rows]),),
+            ):
                 blockers.setdefault(brow["hold_id"], []).append(brow["blocker_program"])
         rows: list[dict[str, Any]] = []
         for raw in raw_rows:
@@ -4957,20 +4961,40 @@ class Room:
             rows.append(item)
         return self._answer(items=rows)
 
+    # @beacon[
+    #   id=engine-room@Room.allocator_spikes,
+    #   slice_labels=opc-room-api,opc-allocator,
+    #   kind=ast,
+    #   comment=Select stored active/family spike membership before JSON hydration, retaining the existing global meaning of an empty recorded family relation. Attach program/family rows only for selected spike ids, with unchanged full defaults and starts-at/id ordering.,
+    # ]
     @_query
     def allocator_spikes(self, *, active_only: bool = False, family: str | None = None) -> dict[str, Any]:
-        """Allocator planned spikes with their programs and families directly from alloc_spikes*."""
+        """Stored spike membership before projection, with only the selected population's program/family metadata."""
         with self.store.read_snapshot() as snap:
             where, args = self._where((("state IN ('pending','late','started')", False if active_only else None),))
+            if family is not None:
+                where += (" AND " if where else " WHERE ") + (
+                    "(NOT EXISTS (SELECT 1 FROM alloc_spike_families f WHERE f.spike_id = alloc_spikes.spike_id) "
+                    "OR EXISTS (SELECT 1 FROM alloc_spike_families f "
+                    "WHERE f.spike_id = alloc_spikes.spike_id AND f.family = ?))"
+                )
+                args += (family,)
             spikes = [
                 self._alloc_json(r)
                 for r in snap.read("SELECT * FROM alloc_spikes" + where + " ORDER BY starts_at, spike_id", args)
             ]
+            selected_ids = json.dumps([row["spike_id"] for row in spikes])
             programs: dict[str, list[str]] = {}
             families: dict[str, list[str]] = {}
-            for row in snap.read("SELECT spike_id, program FROM alloc_spike_programs"):
+            for row in snap.read(
+                "SELECT spike_id, program FROM alloc_spike_programs "
+                "WHERE spike_id IN (SELECT value FROM json_each(?)) ORDER BY rowid", (selected_ids,),
+            ):
                 programs.setdefault(row["spike_id"], []).append(row["program"])
-            for row in snap.read("SELECT spike_id, family FROM alloc_spike_families"):
+            for row in snap.read(
+                "SELECT spike_id, family FROM alloc_spike_families "
+                "WHERE spike_id IN (SELECT value FROM json_each(?)) ORDER BY rowid", (selected_ids,),
+            ):
                 families.setdefault(row["spike_id"], []).append(row["family"])
         rows = [
             {
@@ -4980,8 +5004,6 @@ class Room:
             }
             for spike in spikes
         ]
-        if family is not None:
-            rows = [spike for spike in rows if not spike["families"] or family in spike["families"]]
         return self._answer(items=rows)
 
     # @beacon[
@@ -5085,7 +5107,7 @@ class Room:
     #   id=engine-room@allocator_directives,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read alloc_directives and alloc_directive_seats directly in one snapshot with program/look/disposition predicates, created_at ordering and limit; an optional exact directive_id queries the primary key before seat attachment, narrowing seats to that directive.,
+    #   comment=Select directive rows by exact identity or existing program/look/disposition and limit, then read seat metadata only for those selected ids in the same snapshot. Preserve created-at order, raw revisions and default limit without a global seat drain.,
     # ]
     @_query
     def allocator_directives(
@@ -5097,7 +5119,7 @@ class Room:
         disposition: str | None = None,
         limit: int = 20,
     ) -> dict[str, Any]:
-        """Allocator directive revisions with normalized seat rungs; exact directive_id selects the primary key before limit and seat attachment."""
+        """Selected allocator directive revisions and only their normalized seat rungs."""
         limit = _limit(limit)
         pid = _ap_handle(program) if program is not None else None
         with self.store.read_snapshot() as snap:
@@ -5115,13 +5137,12 @@ class Room:
                 )
             ]
             seats: dict[str, list[dict[str, Any]]] = {}
-            if directive_id is not None:
-                seat_rows = snap.read(
-                    "SELECT * FROM alloc_directive_seats WHERE directive_id = ? ORDER BY directive_id, rank_order",
-                    (directive_id,),
-                )
-            else:
-                seat_rows = snap.read("SELECT * FROM alloc_directive_seats ORDER BY directive_id, rank_order")
+            seat_where = "directive_id = ?" if directive_id is not None else "directive_id IN (SELECT value FROM json_each(?))"
+            seat_args = (directive_id,) if directive_id is not None else (json.dumps([row["directive_id"] for row in rows]),)
+            seat_rows = snap.read(
+                "SELECT * FROM alloc_directive_seats WHERE " + seat_where + " ORDER BY directive_id, rank_order",
+                seat_args,
+            )
             for srow in seat_rows:
                 seats.setdefault(srow["directive_id"], []).append(dict(srow))
         rows = [{**row, "seats": seats.get(row["directive_id"], [])} for row in rows]
