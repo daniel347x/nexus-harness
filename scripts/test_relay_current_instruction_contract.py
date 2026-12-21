@@ -1,0 +1,50 @@
+"""Source-data checks for the relay guide's current stage and root teaching."""
+
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _text(path):
+    return (ROOT / path).read_text(encoding="utf-8")
+
+
+def test_relay_opening_describes_explicit_stage_steps():
+    opening = _text("docs/relay.md").split("## Commands", 1)[0]
+    assert "explicit Conductor stage steps" in opening
+    assert "`start` arms" in opening
+    assert "autonomous whole-series progression remains required" in opening
+    source = _text("scripts/oc_relay.py")
+    assert "def step_series(" in source
+    assert "returns for explicit Conductor" in source
+
+
+def test_relay_root_teaching_uses_the_session_chain_adapter():
+    guide = _text("docs/relay.md")
+    roots = guide.split("The `relay-leg-guard` plugin", 1)[1].split(
+        "## Forms and evidence", 1
+    )[0]
+    assert "nearest-first `parentID` chain" in roots
+    assert "room relay roots --chain" in roots
+    assert "`own_sessions_json` included" not in roots
+    adapter = _text("scripts/oc_room.py")
+    assert "chain_ans = room.session_chain(chain)" in adapter
+    assert 'row.get("role") != "relay-leg"' in adapter
+    assert "roots_ans = room.relay_roots(leg_id)" in adapter
+
+
+def test_relay_resume_and_prescreen_do_not_teach_a_daemon_owner():
+    guide = _text("docs/relay.md")
+    resume = guide.split("The working resume", 1)[1].split(
+        "With no usable step-up seat", 1
+    )[0]
+    assert "the next explicit step retries its start" in resume
+    assert "the owner retries its start" not in resume
+    standalone = guide.split("The standalone command reads", 1)[1].split(
+        "The owner fills only", 1
+    )[0]
+    assert "including beside a live owner" not in standalone
+    source = _text("scripts/oc_relay.py")
+    assert "commit_resume(run, args, admitted" in source
+    assert "Relay resumed:" in source

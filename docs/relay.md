@@ -2,9 +2,12 @@ the series relay; not the proxy's relay marker (`oc_relay_marker`)
 
 # The series relay
 
-`bash scripts/oc.sh relay` is opt-in. It runs cheap implementation legs on one
-standing prompt, checks their landings, hands unfinished pieces to the stronger
-seat, and closes the series with a scripted pre-screen and a split audit.
+`bash scripts/oc.sh relay` is opt-in and uses explicit Conductor stage steps.
+`start` arms the series and prepares its first leg; `step` starts or evaluates
+the recorded leg, piece check or audit stage. Cheap implementation legs share one
+standing prompt, with landing checks, stronger-seat hand-ups, a scripted
+pre-screen and a split audit. The intended autonomous whole-series progression remains required;
+arming or recording a completion ring does not provide it.
 Existing seat commands and ordinary programs are unchanged.
 
 The operating instructions are LEG IN A SERIES [ap:J2F2IV], the Brief Template
@@ -205,7 +208,7 @@ The working resume
 advances a fully evaluated landing, or advances without credit after a BACK
 that failed again or could not be sent. A ruled `destructive` stop runs the
 table again with C2 ruled. A stop with no landing normally needs no ruling;
-the owner retries its start or evaluates a landing it finds.
+the next explicit step retries its start or evaluates the recorded landing.
 
 With no usable step-up seat, independent pieces run first, excluding every
 direct or transitive dependent of the handed-up piece. Then `step_up_wait`
@@ -277,9 +280,11 @@ Readers are Room's one-way projections and snapshots (`oc.sh room relay …`:
 `Room.relay_audit`, `Room.relay_pieces`, `Room.relay_standing_lines`,
 `Room.relay_handups`, `Room.relay_evaluations`, `Room.relay_piece_checks`,
 `Room.relay_test_runs`, `Room.relay_snapshot`). The `relay-leg-guard` plugin
-resolves a leg's `{worktree, scratch}` roots from `Room.relay_roots`
-(`own_sessions_json` included, `scratch` nullable), failing closed when it
-cannot verify them.
+walks the session's nearest-first `parentID` chain through `ctx.session.get`,
+then makes one `oc.sh room relay roots --chain ‹ids› --json` call.
+The CLI uses `Room.session_chain` to select the recorded `relay-leg` session
+and `Room.relay_roots` to read its exact `{worktree, scratch}` roots;
+`scratch` is nullable. Scope read failures follow the guard's existing refusal path.
 
 ## Forms and evidence
 
@@ -390,8 +395,8 @@ Each run gets a fresh directory. Both worktrees start detached at the pinned
 head. The blind tree restores changed test files to base bytes and removes
 added tests; a local, never-pushed commit gives the finder a clean Phase 1
 start. `source.diff` excludes test paths. The standalone command reads a state
-snapshot, writes no relay state and starts no seat, including beside a live
-owner. A compact standalone run also stages its complete manifest in scratch.
+snapshot, writes no relay state and starts no seat.
+A compact standalone run also stages its complete manifest in scratch.
 It prints both summary handles (blind and open in a compact series) and the
 paths. For a close short — a stopped series that will not resume — pass the
 branch's current head explicitly: `relay prescreen --series "[ap:SERIES]"
