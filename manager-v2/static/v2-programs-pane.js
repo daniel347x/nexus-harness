@@ -13,6 +13,34 @@
 
   const HOVER_DELAY_MS = 220;
   const HOLD_DELAY_MS = 450;
+  const SECTION_FOLDS_KEY = 'v2_programs_sections_v1';
+
+  function waitingOnLines(prog) {
+    if (!prog || typeof prog !== 'object') return [];
+    const raw = (typeof prog.shows === 'string' && prog.shows.trim())
+      ? prog.shows.trim()
+      : (typeof prog.status === 'string' ? prog.status.trim() : '');
+    if (!raw || !/^waiting\b/i.test(raw)) return [];
+    if (/^waiting on\s+/i.test(raw)) {
+      const rest = raw.replace(/^waiting on\s+/i, '').trim();
+      if (!rest) return [raw];
+      const items = rest.split(/(?:\r?\n|,\s*|;\s*)/).map(s => s.trim()).filter(Boolean);
+      return items.map(item => (/^waiting\b/i.test(item) ? item : `waiting on ${item}`));
+    }
+    return raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  }
+
+  function isRunningProgram(prog) {
+    if (!prog || typeof prog !== 'object') return false;
+    if (typeof prog.has_running_sessions === 'boolean') return prog.has_running_sessions;
+    const openCount = Number.isInteger(prog.open_count) ? prog.open_count : (Array.isArray(prog.sessions) ? prog.sessions.length : 0);
+    return openCount > 0;
+  }
+
+  function isClosedSession(sess) {
+    if (!sess || typeof sess !== 'object') return false;
+    return sess.live_state === 'stopped' || sess.state === 'closed' || sess.lifecycle === 'closed';
+  }
 
   function fmtDuration(ms) {
     const v = Number(ms);
@@ -328,7 +356,7 @@
   //   id=opc-v2@mountV2Programs,
   //   slice_labels=opc-v2,opc-v2-programs,opc-programs,opc-cards-reports,
   //   kind=ast,
-  //   comment=Shared desktop/phone/standalone Programs pane: 24h default with 1h/6h/7d/All and independent mark pills selecting Room views on request, server-owned running-first activity order, and last-active age with UTC hover. Reads on opening, refresh, filter and relevant actions only (no polling timer); newest request owns publication. Preserve lazy closed paging, provenance, marks, reports and lifecycle controls.,
+  //   comment=Shared desktop/phone/standalone Programs pane: 24h default with 1h/6h/7d/All and independent mark pills selecting Room views on request, server-owned running-first activity order, full wrapping program titles with waiting-on lines beneath, Last active + open count row, bottom-row actions/reports/arrow, and four persisted expandable sections (Running Programs, Running Seats, Recent Programs, Recent Seats) keeping (none) headers when empty. Reads on opening, refresh, filter and relevant actions only (no polling timer); newest request owns publication. Preserve lazy closed paging, provenance, marks, reports and lifecycle controls.,
   // ]
   function mountV2Programs(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Programs requires a host element');
@@ -343,6 +371,18 @@
     const showPasteForm = options.showPasteForm !== undefined ? !!options.showPasteForm : mode === 'standalone';
     const showNewButtons = options.showNewButtons !== undefined ? !!options.showNewButtons : (typeof callbacks.onNewSession === 'function');
 
+    function readSectionFolds() {
+      try {
+        const raw = win.localStorage?.getItem(SECTION_FOLDS_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+      } catch (_) {
+        return {};
+      }
+    }
+
+    const savedFolds = readSectionFolds();
     const state = {
       mode,
       visible: options.visible !== false,
@@ -353,6 +393,12 @@
       programsReadSeq: 0,
       busy: false,
       destroyed: false,
+      sectionOpen: {
+        running_programs: savedFolds.running_programs !== false,
+        running_seats: savedFolds.running_seats !== false,
+        recent_programs: savedFolds.recent_programs !== false,
+        recent_seats: savedFolds.recent_seats !== false,
+      },
       hoverEl: null,
       hoverHandle: null,
       hoverTimer: null,
@@ -362,6 +408,10 @@
       closedLoadSeq: 0,
       closedLoad: null, // { handle, status: 'idle'|'loading'|'loaded'|'error', sessions: [], pagesLoaded: 0, error: null, token }
     };
+
+    function saveSectionFolds() {
+      try { win.localStorage?.setItem(SECTION_FOLDS_KEY, JSON.stringify(state.sectionOpen)); } catch (_) {}
+    }
 
     const mkOpId = () => (globalThis.crypto?.randomUUID?.() || (`v2op-${Date.now()}-${Math.random().toString(36).slice(2)}`));
 
@@ -527,17 +577,66 @@
 
     const listScroll = doc.createElement('div');
     listScroll.className = 'v2-programs-scroll';
-    const progSecHead = doc.createElement('div');
-    progSecHead.className = 'v2-section-head';
-    progSecHead.textContent = 'Programs';
-    const progListEl = doc.createElement('div');
-    progListEl.className = 'v2-programs-list';
-    const recentSecHead = doc.createElement('div');
-    recentSecHead.className = 'v2-section-head';
-    recentSecHead.textContent = 'Recent / Freestanding';
-    const recentListEl = doc.createElement('div');
-    recentListEl.className = 'v2-recent-list';
-    listScroll.append(progSecHead, progListEl, recentSecHead, recentListEl);
+
+    function makeSection(key, title, bodyClass) {
+      const sec = doc.createElement('section');
+      sec.className = 'v2-prog-section';
+      sec.dataset.section = key;
+      sec.dataset.empty = 'true';
+
+      const toggle = doc.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'v2-section-head v2-section-toggle';
+
+      const caret = doc.createElement('span');
+      caret.className = 'v2-section-caret';
+      caret.setAttribute('aria-hidden', 'true');
+
+      const titleEl = doc.createElement('span');
+      titleEl.className = 'v2-section-title';
+      titleEl.textContent = title;
+
+      const countEl = doc.createElement('span');
+      countEl.className = 'v2-section-count';
+      countEl.textContent = '(none)';
+
+      toggle.append(caret, titleEl, countEl);
+
+      const body = doc.createElement('div');
+      body.className = `v2-section-body ${bodyClass}`;
+
+      const applyOpen = open => {
+        state.sectionOpen[key] = !!open;
+        toggle.setAttribute('aria-expanded', String(!!open));
+        caret.textContent = open ? '▾' : '▸';
+        body.hidden = !open;
+      };
+      applyOpen(state.sectionOpen[key] !== false);
+
+      toggle.onclick = () => {
+        applyOpen(!state.sectionOpen[key]);
+        saveSectionFolds();
+      };
+
+      sec.append(toggle, body);
+      return {
+        sec,
+        toggle,
+        body,
+        setOpen: open => { applyOpen(open); saveSectionFolds(); },
+        setCount: n => {
+          const empty = !n;
+          sec.dataset.empty = String(empty);
+          countEl.textContent = empty ? '(none)' : `(${n})`;
+        },
+      };
+    }
+
+    const runningProgsSec = makeSection('running_programs', 'Running Programs', 'v2-programs-list');
+    const runningSeatsSec = makeSection('running_seats', 'Running Seats', 'v2-recent-list');
+    const recentProgsSec = makeSection('recent_programs', 'Recent Programs', 'v2-recent-programs-list');
+    const recentSeatsSec = makeSection('recent_seats', 'Recent Seats', 'v2-recent-seats-list');
+    listScroll.append(runningProgsSec.sec, runningSeatsSec.sec, recentProgsSec.sec, recentSeatsSec.sec);
 
     listView.append(sideMeta, filterBar, legend, listScroll);
 
@@ -640,6 +739,8 @@
         if (closedHit && closedHit.marks) return closedHit.marks.tags || [];
         const rec = (state.programsData.recent || []).find(s => s.id === sid);
         if (rec && rec.marks) return rec.marks.tags || [];
+        const recClosed = (state.programsData.recent_seats || []).find(s => s.id === sid);
+        if (recClosed && recClosed.marks) return recClosed.marks.tags || [];
       }
       return [];
     }
@@ -1155,7 +1256,7 @@
       };
 
       actions.append(renameBtn, starBtn, pinBtn, tagBtn);
-      if (sess.live_state !== 'stopped' && sess.state !== 'closed' && sess.lifecycle !== 'closed' && sess.purge_state !== 'purged') {
+      if (!isClosedSession(sess) && sess.purge_state !== 'purged') {
         const closeBtn = doc.createElement('button');
         closeBtn.type = 'button';
         closeBtn.className = 'v2-mark-btn v2-session-close-btn';
@@ -1651,6 +1752,285 @@
       }
     }
 
+    function buildProgramCard(p, data, caps) {
+      const card = doc.createElement('div');
+      card.className = 'v2-prog-card';
+      card.tabIndex = 0;
+      card.setAttribute('role', 'button');
+      const turnLive = p.turn_live === true;
+      const progStatus = String(p.status || 'UNKNOWN');
+      const pm = p.marks || {};
+      const openCount = Number.isInteger(p.open_count) ? p.open_count : (p.sessions || []).length;
+
+      card.dataset.turnLive = String(turnLive);
+      card.dataset.status = progStatus;
+      card.dataset.handle = p.handle;
+
+      // ---- Row 1: Full wrapping program title, uncrowded ----
+      const top = doc.createElement('div');
+      top.className = 'v2-prog-card-top';
+      const name = doc.createElement('span');
+      name.className = 'v2-prog-name';
+      name.textContent = p.name || p.handle;
+      top.append(name);
+      card.append(top);
+
+      // ---- Waiting-on lines directly beneath the title (omitted when not waiting) ----
+      const waitingLines = waitingOnLines(p);
+      if (waitingLines.length) {
+        const waitWrap = doc.createElement('div');
+        waitWrap.className = 'v2-prog-waiting-lines';
+        for (const line of waitingLines) {
+          const wEl = doc.createElement('div');
+          wEl.className = 'v2-prog-waiting-line';
+          wEl.textContent = line;
+          waitWrap.append(wEl);
+        }
+        card.append(waitWrap);
+      }
+
+      // ---- Activity row: Last active … • N open ----
+      const activity = formatProgramActivity(p);
+      const activityRow = doc.createElement('div');
+      activityRow.className = 'v2-prog-activity-row v2-dim';
+      const activityEl = doc.createElement('span');
+      activityEl.className = 'v2-prog-last-active';
+      activityEl.textContent = activity.text;
+      activityEl.title = activity.title;
+      const sepEl = doc.createElement('span');
+      sepEl.className = 'v2-prog-meta-sep';
+      sepEl.setAttribute('aria-hidden', 'true');
+      sepEl.textContent = ' • ';
+      const openCntEl = doc.createElement('span');
+      openCntEl.className = 'v2-prog-open-count';
+      openCntEl.textContent = `${openCount} open`;
+      activityRow.append(activityEl, sepEl, openCntEl);
+      card.append(activityRow);
+
+      const cardTimes = computeProgramTimeSpan(p, null, M.fmtRelTime);
+      if (cardTimes.text) {
+        const timesEl = doc.createElement('div');
+        timesEl.className = 'v2-prog-times v2-dim';
+        timesEl.textContent = cardTimes.text;
+        timesEl.title = cardTimes.title;
+        card.append(timesEl);
+      }
+
+      // ---- Middle: Live Room card_summary + 2–3 Seat cards (Room.sessions RAM projection) ----
+      const hasSummary = !!(p.card_summary && typeof p.card_summary.text === 'string' && p.card_summary.text.trim());
+      const seats = Array.isArray(p.seat_cards) ? p.seat_cards : [];
+      if (hasSummary || seats.length) {
+        const mid = doc.createElement('div');
+        mid.className = 'v2-prog-mid';
+        if (hasSummary) {
+          const sumEl = doc.createElement('div');
+          sumEl.className = 'v2-prog-summary';
+          sumEl.textContent = p.card_summary.text;
+          sumEl.title = p.card_summary.source ? `Card ${p.card_summary.source}: ${p.card_summary.text}` : p.card_summary.text;
+          mid.append(sumEl);
+        }
+        if (seats.length) {
+          const seatsEl = doc.createElement('div');
+          seatsEl.className = 'v2-seat-cards';
+          for (const seat of seats) {
+            const srow = doc.createElement('button');
+            srow.type = 'button';
+            srow.className = 'v2-seat-line' + (seat.id === state.activeSessionId ? ' selected' : '');
+            srow.dataset.sid = seat.id;
+            srow.dataset.turnLive = String(!!seat.turn_live);
+            const sDisplayName = seat.display_name || seat.name || seat.id;
+            const modelInfo = formatModelEffort(seat);
+            const timeInfo = formatSessionTimes(seat, M.fmtRelTime);
+            srow.title = [sDisplayName, seat.role || 'seat', seat.row, seat.state, modelInfo.title, timeInfo.title].filter(Boolean).join(' · ');
+            if (seat.turn_live || seat.state === 'open') {
+              const dot = doc.createElement('span');
+              dot.className = 'v2-dot-open';
+              srow.append(dot);
+            }
+            srow.append(M.runtimeBadge(doc, seat.runtime));
+            const sname = doc.createElement('span');
+            sname.className = 'v2-seat-name';
+            sname.textContent = sDisplayName;
+            const smeta = doc.createElement('span');
+            smeta.className = 'v2-seat-meta';
+            smeta.textContent = [seat.role, seat.row, seat.state, modelInfo.text, shownLiveIdle(seat), timeInfo.compact].filter(Boolean).join(' · ');
+            srow.append(sname, smeta);
+            srow.onclick = e => {
+              e.stopPropagation();
+              selectSession(seat.id);
+            };
+            seatsEl.append(srow);
+          }
+          const extraSeats = Math.max(0, Number(p.seat_count || 0) - seats.length);
+          if (extraSeats > 0) {
+            const more = doc.createElement('div');
+            more.className = 'v2-seat-more';
+            more.textContent = `+${extraSeats} more seat${extraSeats === 1 ? '' : 's'}`;
+            seatsEl.append(more);
+          }
+          mid.append(seatsEl);
+        }
+        card.append(mid);
+      }
+
+      // ---- Bottom row: Marks + Closed/Card/Reports buttons (left) + Spark Bars + Chevron (right) ----
+      const bottom = doc.createElement('div');
+      bottom.className = 'v2-prog-row2';
+
+      const marksRow = doc.createElement('div');
+      marksRow.className = 'v2-prog-card-marks';
+      const subj = `program:${p.handle}`;
+
+      const starBtn = doc.createElement('button');
+      starBtn.type = 'button';
+      starBtn.className = 'v2-mark-btn' + (pm.starred ? ' active v2-star-on' : '');
+      starBtn.textContent = pm.starred ? '★' : '☆';
+      starBtn.title = pm.starred ? 'Unstar program' : 'Star program';
+      starBtn.onclick = async e => { e.stopPropagation(); await toggleMarkWithFeedback({ subject: subj, kind: 'star', action: 'toggle' }, 'Program star'); };
+
+      const pinBtn = doc.createElement('button');
+      pinBtn.type = 'button';
+      pinBtn.className = 'v2-mark-btn' + (pm.pinned ? ' active' : '');
+      pinBtn.textContent = '📌';
+      pinBtn.title = pm.pinned ? 'Unpin program' : 'Pin program';
+      pinBtn.onclick = async e => { e.stopPropagation(); await toggleMarkWithFeedback({ subject: subj, kind: 'showcase', action: 'toggle' }, 'Program pin'); };
+
+      const bmBtn = doc.createElement('button');
+      bmBtn.type = 'button';
+      bmBtn.className = 'v2-mark-btn' + (pm.bookmarked ? ' active' : '');
+      bmBtn.textContent = '🔖';
+      bmBtn.title = pm.bookmarked ? 'Remove bookmark' : 'Bookmark program';
+      bmBtn.onclick = async e => { e.stopPropagation(); await toggleMarkWithFeedback({ subject: subj, kind: 'bookmark', action: 'toggle' }, 'Program bookmark'); };
+
+      const tagBtn = doc.createElement('button');
+      tagBtn.type = 'button';
+      tagBtn.className = 'v2-mark-btn' + ((pm.tags && pm.tags.length) ? ' active' : '');
+      tagBtn.textContent = '🏷';
+      tagBtn.title = 'Tag program';
+      tagBtn.onclick = e => {
+        e.stopPropagation();
+        marksClient.openTagPopover(tagBtn, subj, 'Program tags', {
+          getTags: () => currentTagsForSubject(subj),
+          onError: err => setStatus('Tag write failed: ' + err.message),
+        });
+      };
+
+      const closedBtn = doc.createElement('button');
+      closedBtn.type = 'button';
+      closedBtn.className = 'v2-mark-btn v2-prog-closed-btn';
+      closedBtn.textContent = '📜';
+      closedBtn.setAttribute('aria-label', `Load closed sessions for ${p.name || p.handle}`);
+      closedBtn.title = 'Load closed sessions on demand';
+      closedBtn.onclick = e => {
+        e.stopPropagation();
+        openProgramDetail(p.handle, { loadClosed: true });
+      };
+
+      const reportsBtn = doc.createElement('button');
+      reportsBtn.type = 'button';
+      reportsBtn.className = 'v2-mark-btn v2-prog-reports-btn' + (caps.reports ? '' : ' v2-reports-gated');
+      reportsBtn.textContent = '📑';
+      reportsBtn.setAttribute('aria-haspopup', 'dialog');
+      reportsBtn.setAttribute('aria-expanded', 'false');
+      reportsBtn.setAttribute('aria-label', `HTML reports for ${p.name || p.handle}`);
+      reportsBtn.title = caps.reports
+        ? 'HTML reports (Room.reports)'
+        : 'HTML reports unavailable (Room.reports not on running engine)';
+      reportsBtn.onclick = e => {
+        e.stopPropagation();
+        void openReportsPopover(p.handle, reportsBtn);
+      };
+
+      marksRow.append(starBtn, pinBtn, bmBtn, tagBtn, closedBtn, reportsBtn);
+      if (mode === 'phone') {
+        const cardBtn = doc.createElement('button');
+        cardBtn.type = 'button';
+        cardBtn.className = 'v2-mark-btn v2-prog-card-info-btn';
+        cardBtn.textContent = '📇';
+        cardBtn.title = 'Open program card';
+        cardBtn.setAttribute('aria-label', `Program card for ${p.name || p.handle}`);
+        cardBtn.onclick = e => {
+          e.stopPropagation();
+          void openHoverCard(p, card, { pinned: true });
+        };
+        marksRow.append(cardBtn);
+      }
+      if (pm.keep) {
+        const keepBadge = doc.createElement('span');
+        keepBadge.className = 'v2-keep-pill';
+        keepBadge.textContent = 'Keep';
+        marksRow.append(keepBadge);
+      }
+      if (pm.tags && pm.tags.length) {
+        const pills = doc.createElement('span');
+        pills.className = 'v2-tags-inline';
+        M.renderTagPills(doc, pills, pm.tags, marksClient.getTagDefsMap());
+        marksRow.append(pills);
+      }
+
+      const sparks = doc.createElement('div');
+      sparks.className = 'v2-prog-sparks';
+      sparks.append(
+        buildTokenSparkEl(doc, p.token_spark || data.token_spark),
+        buildTimeSparkEl(doc, p.time_spark),
+      );
+
+      const chev = doc.createElement('span');
+      chev.className = 'v2-prog-chevron';
+      chev.setAttribute('aria-hidden', 'true');
+      chev.textContent = '›';
+
+      bottom.append(marksRow, sparks, chev);
+      card.append(bottom);
+
+      // Hover card on desktop, touch-hold card on phone.
+      if (mode !== 'phone') {
+        card.addEventListener('pointerenter', ev => {
+          if (ev.pointerType !== 'mouse') return;
+          clearHoverTimers();
+          state.hoverTimer = setTimeout(() => void openHoverCard(p, card, { pinned: false }), HOVER_DELAY_MS);
+        });
+        card.addEventListener('pointerleave', ev => {
+          if (ev.pointerType !== 'mouse') return;
+          if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = null; }
+          scheduleCloseHoverCard();
+        });
+      } else {
+        let holdTimer = null;
+        let startX = 0;
+        let startY = 0;
+        let held = false;
+        const cancelHold = () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } };
+        card.addEventListener('pointerdown', ev => {
+          if (ev.pointerType !== 'touch' && ev.pointerType !== 'pen') return;
+          if (ev.target && ev.target.closest && ev.target.closest('button')) return;
+          held = false;
+          startX = ev.clientX || 0;
+          startY = ev.clientY || 0;
+          cancelHold();
+          holdTimer = setTimeout(() => {
+            held = true;
+            void openHoverCard(p, card, { pinned: true });
+          }, HOLD_DELAY_MS);
+        }, { passive: true });
+        card.addEventListener('pointermove', ev => {
+          if (!holdTimer) return;
+          if (Math.hypot((ev.clientX || 0) - startX, (ev.clientY || 0) - startY) > 10) cancelHold();
+        }, { passive: true });
+        card.addEventListener('pointerup', cancelHold, { passive: true });
+        card.addEventListener('pointercancel', cancelHold, { passive: true });
+        card.addEventListener('click', ev => {
+          if (held) { ev.preventDefault(); ev.stopPropagation(); held = false; }
+        }, true);
+      }
+
+      card.onclick = () => openProgramDetail(p.handle);
+      card.onkeydown = e => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openProgramDetail(p.handle); }
+      };
+      return card;
+    }
+
     function renderPrograms(data) {
       state.programsData = data;
       if (Array.isArray(data.tag_defs)) marksClient.setTagDefs(data.tag_defs);
@@ -1659,290 +2039,47 @@
       if (state.activeProgramHandle) renderProgramDetail();
 
       const allPrograms = data.programs || [];
-      const recent = data.recent || [];
+      const rawRecent = data.recent || [];
+      const extraRecentSeats = Array.isArray(data.recent_seats) ? data.recent_seats : [];
       const caps = capabilities();
       updateFilterButtons(allPrograms);
 
-      // Room selected this view; keep its running-first activity order without a browser sort.
-      const programs = allPrograms;
-
-      setStatus(`${programs.length}${programs.length !== allPrograms.length ? '/' + allPrograms.length : ''} programs · ${recent.length} recent`);
-
-      const progFrag = doc.createDocumentFragment();
-      for (const p of programs) {
-        const card = doc.createElement('div');
-        card.className = 'v2-prog-card';
-        card.tabIndex = 0;
-        card.setAttribute('role', 'button');
-        const turnLive = p.turn_live === true;
-        const progStatus = String(p.status || 'UNKNOWN');
-        const pm = p.marks || {};
-        const openCount = Number.isInteger(p.open_count) ? p.open_count : (p.sessions || []).length;
-
-        card.dataset.turnLive = String(turnLive);
-        card.dataset.status = progStatus;
-        card.dataset.handle = p.handle;
-
-        // ---- Row 1: Title + status + open count + Closed button + HTML reports icon + chevron ----
-        const top = doc.createElement('div');
-        top.className = 'v2-prog-card-top';
-        const name = doc.createElement('span');
-        name.className = 'v2-prog-name';
-        name.textContent = p.name || p.handle;
-
-        const meta = doc.createElement('span');
-        meta.className = 'v2-prog-meta';
-        const stChip = doc.createElement('span');
-        stChip.className = 'v2-prog-status v2-prog-status-' + progStatus.toLowerCase();
-        stChip.textContent = progStatus;
-        const cnt = doc.createElement('span');
-        cnt.textContent = `${openCount} open`;
-
-        const closedBtn = doc.createElement('button');
-        closedBtn.type = 'button';
-        closedBtn.className = 'v2-mark-btn v2-prog-closed-btn';
-        closedBtn.textContent = '📜';
-        closedBtn.setAttribute('aria-label', `Load closed sessions for ${p.name || p.handle}`);
-        closedBtn.title = 'Load closed sessions on demand';
-        closedBtn.onclick = e => {
-          e.stopPropagation();
-          openProgramDetail(p.handle, { loadClosed: true });
-        };
-
-        const reportsBtn = doc.createElement('button');
-        reportsBtn.type = 'button';
-        reportsBtn.className = 'v2-mark-btn v2-prog-reports-btn' + (caps.reports ? '' : ' v2-reports-gated');
-        reportsBtn.textContent = '📑';
-        reportsBtn.setAttribute('aria-haspopup', 'dialog');
-        reportsBtn.setAttribute('aria-expanded', 'false');
-        reportsBtn.setAttribute('aria-label', `HTML reports for ${p.name || p.handle}`);
-        reportsBtn.title = caps.reports
-          ? 'HTML reports (Room.reports)'
-          : 'HTML reports unavailable (Room.reports not on running engine)';
-        reportsBtn.onclick = e => {
-          e.stopPropagation();
-          void openReportsPopover(p.handle, reportsBtn);
-        };
-
-        const chev = doc.createElement('span');
-        chev.className = 'v2-prog-chevron';
-        chev.textContent = '›';
-        meta.append(stChip, cnt, closedBtn, reportsBtn, chev);
-        top.append(name, meta);
-        card.append(top);
-
-        const activity = formatProgramActivity(p);
-        const activityEl = doc.createElement('div');
-        activityEl.className = 'v2-prog-last-active v2-dim';
-        activityEl.textContent = activity.text;
-        activityEl.title = activity.title;
-        card.append(activityEl);
-
-        const cardTimes = computeProgramTimeSpan(p, null, M.fmtRelTime);
-        if (cardTimes.text) {
-          const timesEl = doc.createElement('div');
-          timesEl.className = 'v2-prog-times v2-dim';
-          timesEl.textContent = cardTimes.text;
-          timesEl.title = cardTimes.title;
-          card.append(timesEl);
-        }
-
-        // ---- Middle: Live Room card_summary + 2–3 Seat cards (Room.sessions RAM projection) ----
-        const hasSummary = !!(p.card_summary && typeof p.card_summary.text === 'string' && p.card_summary.text.trim());
-        const seats = Array.isArray(p.seat_cards) ? p.seat_cards : [];
-        if (hasSummary || seats.length) {
-          const mid = doc.createElement('div');
-          mid.className = 'v2-prog-mid';
-          if (hasSummary) {
-            const sumEl = doc.createElement('div');
-            sumEl.className = 'v2-prog-summary';
-            sumEl.textContent = p.card_summary.text;
-            sumEl.title = p.card_summary.source ? `Card ${p.card_summary.source}: ${p.card_summary.text}` : p.card_summary.text;
-            mid.append(sumEl);
-          }
-          if (seats.length) {
-            const seatsEl = doc.createElement('div');
-            seatsEl.className = 'v2-seat-cards';
-            for (const seat of seats) {
-              const srow = doc.createElement('button');
-              srow.type = 'button';
-              srow.className = 'v2-seat-line' + (seat.id === state.activeSessionId ? ' selected' : '');
-              srow.dataset.sid = seat.id;
-              srow.dataset.turnLive = String(!!seat.turn_live);
-              const sDisplayName = seat.display_name || seat.name || seat.id;
-              const modelInfo = formatModelEffort(seat);
-              const timeInfo = formatSessionTimes(seat, M.fmtRelTime);
-              srow.title = [sDisplayName, seat.role || 'seat', seat.row, seat.state, modelInfo.title, timeInfo.title].filter(Boolean).join(' · ');
-              if (seat.turn_live || seat.state === 'open') {
-                const dot = doc.createElement('span');
-                dot.className = 'v2-dot-open';
-                srow.append(dot);
-              }
-              srow.append(M.runtimeBadge(doc, seat.runtime));
-              const sname = doc.createElement('span');
-              sname.className = 'v2-seat-name';
-              sname.textContent = sDisplayName;
-              const smeta = doc.createElement('span');
-              smeta.className = 'v2-seat-meta';
-              smeta.textContent = [seat.role, seat.row, seat.state, modelInfo.text, shownLiveIdle(seat), timeInfo.compact].filter(Boolean).join(' · ');
-              srow.append(sname, smeta);
-              srow.onclick = e => {
-                e.stopPropagation();
-                selectSession(seat.id);
-              };
-              seatsEl.append(srow);
-            }
-            const extraSeats = Math.max(0, Number(p.seat_count || 0) - seats.length);
-            if (extraSeats > 0) {
-              const more = doc.createElement('div');
-              more.className = 'v2-seat-more';
-              more.textContent = `+${extraSeats} more seat${extraSeats === 1 ? '' : 's'}`;
-              seatsEl.append(more);
-            }
-            mid.append(seatsEl);
-          }
-          card.append(mid);
-        }
-
-        // ---- Row 2: Marks (left) + Two Spark Bars (right: token adjustable, time fixed) ----
-        const bottom = doc.createElement('div');
-        bottom.className = 'v2-prog-row2';
-
-        const marksRow = doc.createElement('div');
-        marksRow.className = 'v2-prog-card-marks';
-        const subj = `program:${p.handle}`;
-
-        const starBtn = doc.createElement('button');
-        starBtn.type = 'button';
-        starBtn.className = 'v2-mark-btn' + (pm.starred ? ' active v2-star-on' : '');
-        starBtn.textContent = pm.starred ? '★' : '☆';
-        starBtn.title = pm.starred ? 'Unstar program' : 'Star program';
-        starBtn.onclick = async e => { e.stopPropagation(); await toggleMarkWithFeedback({ subject: subj, kind: 'star', action: 'toggle' }, 'Program star'); };
-
-        const pinBtn = doc.createElement('button');
-        pinBtn.type = 'button';
-        pinBtn.className = 'v2-mark-btn' + (pm.pinned ? ' active' : '');
-        pinBtn.textContent = '📌';
-        pinBtn.title = pm.pinned ? 'Unpin program' : 'Pin program';
-        pinBtn.onclick = async e => { e.stopPropagation(); await toggleMarkWithFeedback({ subject: subj, kind: 'showcase', action: 'toggle' }, 'Program pin'); };
-
-        const bmBtn = doc.createElement('button');
-        bmBtn.type = 'button';
-        bmBtn.className = 'v2-mark-btn' + (pm.bookmarked ? ' active' : '');
-        bmBtn.textContent = '🔖';
-        bmBtn.title = pm.bookmarked ? 'Remove bookmark' : 'Bookmark program';
-        bmBtn.onclick = async e => { e.stopPropagation(); await toggleMarkWithFeedback({ subject: subj, kind: 'bookmark', action: 'toggle' }, 'Program bookmark'); };
-
-        const tagBtn = doc.createElement('button');
-        tagBtn.type = 'button';
-        tagBtn.className = 'v2-mark-btn' + ((pm.tags && pm.tags.length) ? ' active' : '');
-        tagBtn.textContent = '🏷';
-        tagBtn.title = 'Tag program';
-        tagBtn.onclick = e => {
-          e.stopPropagation();
-          marksClient.openTagPopover(tagBtn, subj, 'Program tags', {
-            getTags: () => currentTagsForSubject(subj),
-            onError: err => setStatus('Tag write failed: ' + err.message),
-          });
-        };
-
-        marksRow.append(starBtn, pinBtn, bmBtn, tagBtn);
-        if (mode === 'phone') {
-          const cardBtn = doc.createElement('button');
-          cardBtn.type = 'button';
-          cardBtn.className = 'v2-mark-btn v2-prog-card-info-btn';
-          cardBtn.textContent = '📇';
-          cardBtn.title = 'Open program card';
-          cardBtn.setAttribute('aria-label', `Program card for ${p.name || p.handle}`);
-          cardBtn.onclick = e => {
-            e.stopPropagation();
-            void openHoverCard(p, card, { pinned: true });
-          };
-          marksRow.append(cardBtn);
-        }
-        if (pm.keep) {
-          const keepBadge = doc.createElement('span');
-          keepBadge.className = 'v2-keep-pill';
-          keepBadge.textContent = 'Keep';
-          marksRow.append(keepBadge);
-        }
-        if (pm.tags && pm.tags.length) {
-          const pills = doc.createElement('span');
-          pills.className = 'v2-tags-inline';
-          M.renderTagPills(doc, pills, pm.tags, marksClient.getTagDefsMap());
-          marksRow.append(pills);
-        }
-
-        const sparks = doc.createElement('div');
-        sparks.className = 'v2-prog-sparks';
-        sparks.append(
-          buildTokenSparkEl(doc, p.token_spark || data.token_spark),
-          buildTimeSparkEl(doc, p.time_spark),
-        );
-
-        bottom.append(marksRow, sparks);
-        card.append(bottom);
-
-        // Hover card on desktop, touch-hold card on phone.
-        if (mode !== 'phone') {
-          card.addEventListener('pointerenter', ev => {
-            if (ev.pointerType !== 'mouse') return;
-            clearHoverTimers();
-            state.hoverTimer = setTimeout(() => void openHoverCard(p, card, { pinned: false }), HOVER_DELAY_MS);
-          });
-          card.addEventListener('pointerleave', ev => {
-            if (ev.pointerType !== 'mouse') return;
-            if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = null; }
-            scheduleCloseHoverCard();
-          });
-        } else {
-          let holdTimer = null;
-          let startX = 0;
-          let startY = 0;
-          let held = false;
-          const cancelHold = () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } };
-          card.addEventListener('pointerdown', ev => {
-            if (ev.pointerType !== 'touch' && ev.pointerType !== 'pen') return;
-            if (ev.target && ev.target.closest && ev.target.closest('button')) return;
-            held = false;
-            startX = ev.clientX || 0;
-            startY = ev.clientY || 0;
-            cancelHold();
-            holdTimer = setTimeout(() => {
-              held = true;
-              void openHoverCard(p, card, { pinned: true });
-            }, HOLD_DELAY_MS);
-          }, { passive: true });
-          card.addEventListener('pointermove', ev => {
-            if (!holdTimer) return;
-            if (Math.hypot((ev.clientX || 0) - startX, (ev.clientY || 0) - startY) > 10) cancelHold();
-          }, { passive: true });
-          card.addEventListener('pointerup', cancelHold, { passive: true });
-          card.addEventListener('pointercancel', cancelHold, { passive: true });
-          card.addEventListener('click', ev => {
-            if (held) { ev.preventDefault(); ev.stopPropagation(); held = false; }
-          }, true);
-        }
-
-        card.onclick = () => openProgramDetail(p.handle);
-        card.onkeydown = e => {
-          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openProgramDetail(p.handle); }
-        };
-        progFrag.append(card);
+      // Room selected this view; keep its activity order within each section without a browser sort.
+      const runningPrograms = [];
+      const recentPrograms = [];
+      for (const p of allPrograms) {
+        if (isRunningProgram(p)) runningPrograms.push(p);
+        else recentPrograms.push(p);
       }
-
-      if (!programs.length) {
-        const empty = doc.createElement('div');
-        empty.className = 'v2-dim';
-        empty.style.padding = '8px 4px';
-        empty.textContent = state.programFilter === 'all' ? 'No active programs.' : `No ${state.programFilter} programs.`;
-        progFrag.append(empty);
+      const runningSeats = [];
+      const recentSeats = [];
+      for (const s of rawRecent) {
+        if (isClosedSession(s)) recentSeats.push(s);
+        else runningSeats.push(s);
       }
-      progListEl.replaceChildren(progFrag);
+      for (const s of extraRecentSeats) recentSeats.push(s);
 
-      const recFrag = doc.createDocumentFragment();
-      for (const s of recent) recFrag.append(buildSessionRow(s));
-      recentListEl.replaceChildren(recFrag);
+      setStatus(`${allPrograms.length} programs · ${runningSeats.length + recentSeats.length} seats`);
+
+      const runProgFrag = doc.createDocumentFragment();
+      for (const p of runningPrograms) runProgFrag.append(buildProgramCard(p, data, caps));
+      runningProgsSec.setCount(runningPrograms.length);
+      runningProgsSec.body.replaceChildren(runProgFrag);
+
+      const runSeatsFrag = doc.createDocumentFragment();
+      for (const s of runningSeats) runSeatsFrag.append(buildSessionRow(s));
+      runningSeatsSec.setCount(runningSeats.length);
+      runningSeatsSec.body.replaceChildren(runSeatsFrag);
+
+      const recProgFrag = doc.createDocumentFragment();
+      for (const p of recentPrograms) recProgFrag.append(buildProgramCard(p, data, caps));
+      recentProgsSec.setCount(recentPrograms.length);
+      recentProgsSec.body.replaceChildren(recProgFrag);
+
+      const recSeatsFrag = doc.createDocumentFragment();
+      for (const s of recentSeats) recSeatsFrag.append(buildSessionRow(s));
+      recentSeatsSec.setCount(recentSeats.length);
+      recentSeatsSec.body.replaceChildren(recSeatsFrag);
     }
 
     async function readPrograms(force = false) {
@@ -1986,8 +2123,18 @@
             return true;
           }
         }
-        if ((state.programsData.recent || []).some(s => s.id === sid)) {
+        const recentHit = (state.programsData.recent || []).find(s => s.id === sid);
+        if (recentHit) {
           closeProgramDetail();
+          if (isClosedSession(recentHit)) recentSeatsSec.setOpen(true);
+          else runningSeatsSec.setOpen(true);
+          state.activeSessionId = sid;
+          highlightSelected();
+          return true;
+        }
+        if ((state.programsData.recent_seats || []).some(s => s.id === sid)) {
+          closeProgramDetail();
+          recentSeatsSec.setOpen(true);
           state.activeSessionId = sid;
           highlightSelected();
           return true;
