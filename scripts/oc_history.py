@@ -900,7 +900,7 @@ def attest_history_caller(
 #   id=opc-history@capture_neon,
 #   slice_labels=opc-history,opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Sole writer of archive.sqlite3 and history_captures for Antigravity/Neon: enforces canonical Room.purge state (refusing purged/deleting as archive_write_refused and Room errors fail-closed) immediately after history_lock and before opening archive.sqlite3 or any transcript access, then checks before/after fstat, hashes live bytes, decodes via pure agy_records forwarding allow_incomplete (re-raising IncompleteTranscript before the ValueError wrapper so live/dry-run incomplete parallel EOF defers cleanly while strict final capture holds), consumes required committed_end and physical-offset witnesses, maps ArchiveWriteRefused directly to NeonCaptureError('archive_write_refused', ...) without misleading readback checksum mismatch, verifies stored_turns checksum on written or exact-witness unchanged writes before committing history_captures(status='captured') via a writable Store (opening dedicated Store.open() closed via ExitStack when reading.store is read-only); ordinary live capture takes history_lock(blocking=False) with zero F_OFD_SETLK, while final purge capture runs under caller-held history_lock and F_OFD_SETLK.,
+#   comment=Sole Neon capture writer and shared read-only capture assessment: canonical Room.purge gate and strict source/hash/decoder checks precede publication; an action list returns required capture work without locks or writes. Live capture retains history_lock then per-key publication locks; final purge retains caller-held history_lock and OFD locks, checksum readback and separate history_captures publication.,
 # ]
 def capture_neon(
     session_id,
@@ -920,8 +920,10 @@ def capture_neon(
     chosen_name=None,
     now=None,
     allow_incomplete=False,
+    required_actions=None,
 ):
-    """Capture one Neon transcript into archive.sqlite3 + history_captures with readback verification."""
+    """Read and validate one Neon capture; an action list stops before publication or attestation."""
+    dry_run = required_actions is not None
     if not isinstance(session_id, str) or not session_id.strip():
         raise NeonCaptureError('capture_decode_failed', 'session_id must be a non-empty string')
     if source_path is None or not str(source_path).strip():
@@ -930,7 +932,7 @@ def capture_neon(
     source_str = str(source_path)
 
     with ExitStack() as stack:
-        if not under_purge_lock and _acquire_lock:
+        if not dry_run and not under_purge_lock and _acquire_lock:
             stack.enter_context(history_lock(settings, 'capture', blocking=False))
 
         is_foreign = session_id.startswith('foreign:antigravity:')
@@ -957,9 +959,11 @@ def capture_neon(
 
         owned_con = con is None
         if owned_con:
-            seed_missing(settings)
-            con = open_archive(settings.archive_path)
-            stack.callback(con.close)
+            if not dry_run:
+                seed_missing(settings)
+            con = open_archive(settings.archive_path, readonly=dry_run)
+            if con is not None:
+                stack.callback(con.close)
 
         _, source_size, source_sha256, st_before = _read_and_hash_neon_source(
             source_str, allow_incomplete=allow_incomplete)
@@ -1014,6 +1018,20 @@ def capture_neon(
             managed = _room_data(reading.session(session_id, live=False), missing=True)
             if managed is not None and recorded_esid is None:
                 recorded_esid = managed.get('engine_session_id')
+
+        if dry_run:
+            if con is not None:
+                old = con.execute('SELECT witness FROM sessions WHERE key=?', (key,)).fetchone()
+                if old is not None and _older_capture(reduced.witness, old['witness']):
+                    refusal = ArchiveWriteRefused(
+                        'older_capture', f'{key}: incoming capture is older than archived witness')
+                    raise NeonCaptureError('archive_write_refused', f'{key}: {refusal}')
+            required_actions.append({'action': 'capture_neon', 'target': session_id, 'source_path': source_str})
+            return {
+                'session_id': session_id, 'engine': 'antigravity',
+                'engine_session_id': recorded_esid, 'status': 'capture_required',
+                'source_path': source_str, 'source_size': source_size, 'source_sha256': source_sha256,
+            }
 
         engine_store = store if _writable_store(store) else None
         if engine_store is None and reading is not None:
@@ -2992,7 +3010,7 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Dispatch rebuilt F2 History verbs: purge (--key, --batch, --replan, --list, --foreign --list, --path, --transcript-path, --no-transcript, --apply), restore (I-3 attested, purges->restored), capture, sweep (3-step F2), export, compact-month, and verify.,
+#   comment=Dispatch History verbs; keyed purge previews the F2 owner's read-only assessment with the same path/transcript/waiver options as apply. Apply retains caller attestation and the transactional recheck; unkeyed prune keeps its existing inventory planner.,
 # ]
 def main(argv=None):
     args = parser().parse_args(argv)
@@ -3055,7 +3073,10 @@ def main(argv=None):
                     )
                     print(compact(result))
                     return 0 if result.get('ok') else 1
-                result = history_trim.trim_one(args.key, settings=settings, dry_run=True)
+                result = history_trim.assess_purge(
+                    args.key, settings=settings, paths=flat_paths,
+                    transcript_path=args.transcript_path, no_transcript=args.no_transcript,
+                )
                 print(compact(result))
                 return int(bool(result.get('failures')))
             result = history_trim.list_purges()

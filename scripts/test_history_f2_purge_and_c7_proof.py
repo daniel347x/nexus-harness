@@ -661,6 +661,12 @@ def test_claude_c7_round_trip_plan_notice_archive_delete_shrink_restore_and_repu
 
     # Notice delivered ('passed') -> Sweep 3 archives verified .tar.gz, unlinks all members, commits purged.
     env.mark_notice(expected_key, 'passed')
+    preview = trim.trim_one(sid, dry_run=True, print_report=False, **env.sweep_kwargs())['purge']
+    assert preview['ok'] is True
+    assert 'publish_original' in {a['action'] for a in preview['required_actions']}
+    assert env.room.purge(sid)['data']['state'] == 'planned'
+    assert not Path(env.settings.originals_dir).exists()
+    assert tpath.read_bytes() == orig_t_bytes and prompt_file.read_bytes() == orig_prompt_bytes
     sw3 = trim.sweep_purges(**env.sweep_kwargs())
     assert len(sw3['purged']) == 1 and sw3['purged'][0]['target'] == sid
     prow_purged = env.room.purge(sid)['data']
@@ -1032,6 +1038,15 @@ def test_opencode_c7_round_trip_with_child_local_http_server_delete_shrink_resto
         assert {p['target'] for p in sw1['planned']} == {parent_id, child_id}
         env.mark_notice(sw1['notice_key'], 'passed')
 
+        preview = trim.trim_one(
+            parent_id, dry_run=True, print_report=False,
+            **env.sweep_kwargs(sources=oc_sources, opencode=oc_client),
+        )['purge']
+        assert preview['ok'] is True and preview['members'] == [child_id, parent_id]
+        assert {a['target'] for a in preview['required_actions'] if a['action'] == 'publish_original'} == {
+            parent_id, child_id,
+        }
+        assert srv.delete_log == [] and not Path(env.settings.originals_dir).exists()
         sw2 = trim.sweep_purges(**env.sweep_kwargs(sources=oc_sources, opencode=oc_client))
         assert any(p['target'] == parent_id for p in sw2['purged'])
         assert srv.delete_log == [child_id, parent_id]  # leaves-first, root last!
@@ -1471,6 +1486,46 @@ def test_keyed_purge_preview_and_apply_share_carried_neon_assessment(
         assert files['db'].exists() and run_dir.exists()
 
 
+@pytest.mark.parametrize('malformed', [False, True])
+def test_keyed_preview_neon_capture_is_read_only_and_keeps_strict_decode(env, monkeypatch, malformed):
+    cid, sid = _uuid(1321), 'agy-' + _uuid(1331)
+    files = env.create_neon_native(cid)
+    if malformed:
+        files['transcript'].write_bytes(b'{invalid JSON}\n')
+    scope = '/engine-room.slice/agy-preview-g1.scope'
+    env.set_scope_populated(scope, 0)
+    env.insert_session(
+        sid, engine='antigravity', engine_session_id=cid, transcript_path=str(files['transcript']),
+        run_scope=scope, close_requested_at=200.0,
+    )
+    source_before = files['transcript'].read_bytes()
+    archive_before = tuple(env.con.iterdump())
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('A preview must not enter a writer')
+
+    with monkeypatch.context() as reading:
+        reading.setattr(env.store, 'write', forbidden)
+        reading.setattr(history, 'write_session', forbidden)
+        reading.setattr(history, 'seed_missing', forbidden)
+        reading.setattr(trim, '_publish_original', forbidden)
+        preview = trim.trim_one(sid, dry_run=True, print_report=False, **env.sweep_kwargs())['purge']
+    assert tuple(env.con.iterdump()) == archive_before
+    assert env.room.history_capture(sid)['ok'] is False and env.room.purge(sid)['ok'] is False
+    assert files['transcript'].read_bytes() == source_before and files['db'].exists()
+    if malformed:
+        assert preview['reason'].startswith('capture_decode_failed:')
+    else:
+        assert preview['ok'] is True
+        assert 'capture_neon' in {a['action'] for a in preview['required_actions']}
+    applied = trim.purge_one(sid, **env.sweep_kwargs())
+    if malformed:
+        assert applied['reason'] == preview['reason']
+    else:
+        assert applied['ok'] is True
+        assert env.room.history_capture(sid)['data']['status'] == 'captured'
+
+
 # ------------------------------------------------------------------ 5. Real F_OFD_SETLK conflict, scope populated, failed capture
 
 
@@ -1841,6 +1896,12 @@ def test_foreign_plain_delete_claude_antigravity_opencode_refusals_and_list(env,
         assert trim.purge_one(marked_agy_target, **env.sweep_kwargs())['reason'].startswith('marked:keep:')
 
         # 3. Foreign Claude plain delete: direct unlink, zero .tar.gz, zero quarantine, archive_path=NULL.
+        preview_c = trim.trim_one(
+            f_claude_target, dry_run=True, print_report=False,
+            **env.sweep_kwargs(), paths=[str(f_claude_jsonl)],
+        )['purge']
+        assert preview_c['ok'] is True and f_claude_jsonl.exists()
+        assert env.room.purge(f_claude_target)['ok'] is False
         res_fc = trim.purge_one(f_claude_target, **env.sweep_kwargs(), paths=[str(f_claude_jsonl)])
         assert res_fc['ok'] is True and res_fc['outcome'] == 'purged'
         assert not f_claude_jsonl.exists() and not (env.claude_projects / 'orphan' / f_claude_uuid).exists()
@@ -1850,6 +1911,12 @@ def test_foreign_plain_delete_claude_antigravity_opencode_refusals_and_list(env,
         assert not originals_dir.exists() or not list(originals_dir.rglob(f'*{f_claude_uuid}*'))
 
         # 4. Foreign Antigravity plain delete (with optional --transcript-path capture): zero .tar.gz, hidden from list afterwards.
+        preview_a = trim.trim_one(
+            f_agy_target, dry_run=True, print_report=False, **env.sweep_kwargs(),
+            transcript_path=str(f_agy_files['transcript']),
+        )['purge']
+        assert preview_a['ok'] is True and f_agy_files['db'].exists()
+        assert env.room.history_capture(f_agy_target)['ok'] is False
         res_fa = trim.purge_one(
             f_agy_target,
             **env.sweep_kwargs(),
@@ -1865,6 +1932,12 @@ def test_foreign_plain_delete_claude_antigravity_opencode_refusals_and_list(env,
         assert f_agy_target not in {i['target'] for i in listed_a_after['items']}
 
         # 5. Foreign OpenCode live API archive + delete.
+        preview_o = trim.trim_one(
+            f_oc_target, dry_run=True, print_report=False,
+            **env.sweep_kwargs(sources=oc_sources, opencode=oc_client),
+        )['purge']
+        assert preview_o['ok'] is True and srv.get_session_record(f_oc_id) is not None
+        assert env.room.purge(f_oc_target)['ok'] is False and srv.delete_log == []
         res_fo = trim.purge_one(f_oc_target, **env.sweep_kwargs(sources=oc_sources, opencode=oc_client))
         assert res_fo['ok'] is True and res_fo['outcome'] == 'purged'
         assert srv.get_session_record(f_oc_id) is None

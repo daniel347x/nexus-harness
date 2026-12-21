@@ -124,6 +124,20 @@ separate explicit purge. That route uses its existing explicit-purge checks,
 not automatic retention-age or plan-notice admission. A returned plan stays
 held until an explicit replan or apply; it is not silently reissued.
 
+The keyed preview and apply share F2's native observations and nine-fact
+assessment in `history_trim`, including the carried-row reboot rule and the
+same `--path`, `--transcript-path` and `--no-transcript` inputs. Room identifies
+the target even before it has a History or purge row. Preview reports current
+holds separately from `required_actions`: a stop, pending-row insertion,
+capture, original publication, explicit waiver, prior-boot use reconciliation
+or deleting recovery that apply still needs to perform. Those actions are not
+recorded facts or promises of later success. Preview writes no managed facts,
+History content or native files; its Neon lock probe observes conflicts without
+acquiring a lock. Apply still takes its existing locks, performs preparation
+and rechecks the real facts inside the deleting transaction. Keyed
+`prune --key KEY --dry-run` uses the same assessment; the unkeyed inventory
+preview remains a separate legacy report.
+
 `Room.trim_facts` and the F2 readers supply the facts. Keep marks, session stars, active messages, waiting rings, owed work, program scope, process state and recorded native use are not reconstructed from a ConductorState, socket text or a recent timestamp. A fact that reads `not known` holds the purge. A load or fork records its use through X12 before the native effect; the deleting phase fences conflicting acts.
 
 | Engine | Before deletion | What remains and what can be restored |

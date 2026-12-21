@@ -46,6 +46,7 @@ __all__ = [
     'restore',
     'restore_purged',
     'sweep_purges',
+    'assess_purge',
     'purge_one',
     'purge_batch',
     'replan_purge',
@@ -266,8 +267,8 @@ def _ensure_store(stack, engine_store, *, room=None):
 
 
 @contextmanager
-def _neon_ofd_locks(db_paths):
-    """Hold Linux F_OFD_SETLK write locks on SQLite's lock byte range across capture+delete.
+def _neon_ofd_locks(db_paths, *, probe_only=False):
+    """Hold SQLite OFD locks for apply, or read their current conflicts without acquiring on preview.
 
     Uses open-file-description locks ONLY (never process-scoped POSIX locks) on dedicated fds kept open
     from before the reduced-History gate until after all unlinks and the purged commit.
@@ -278,7 +279,7 @@ def _neon_ofd_locks(db_paths):
         for raw_path in sorted(dict.fromkeys(str(p) for p in db_paths)):
             path = Path(raw_path)
             try:
-                fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+                fd = os.open(path, (os.O_RDONLY if probe_only else os.O_RDWR) | os.O_NOFOLLOW)
             except FileNotFoundError:
                 continue
             except OSError as error:
@@ -287,7 +288,13 @@ def _neon_ofd_locks(db_paths):
                 raise PurgeHold(f'neon_db_unopenable:{path.name}:{error}') from None
             fds.append((fd, path))
             try:
-                fcntl.fcntl(fd, F_OFD_SETLK, flock_req)
+                if probe_only:
+                    probe = fcntl.fcntl(fd, F_OFD_GETLK, flock_req)
+                    l_type, _, _, _, l_pid = struct.unpack(_FLOCK_FMT, probe)
+                    if l_type != fcntl.F_UNLCK:
+                        raise PurgeHold(f'sqlite_lock_held:{path.name}:pid={l_pid}')
+                else:
+                    fcntl.fcntl(fd, F_OFD_SETLK, flock_req)
             except (BlockingIOError, OSError) as error:
                 if error.errno in (errno.EAGAIN, errno.EACCES):
                     holder = 'unknown'
@@ -1403,8 +1410,8 @@ def _collect_claude_files(transcript_path, run_dir, *, native_uuid, sources=None
     return file_specs, dirs_to_remove
 
 
-def _build_claude_original(target, facts, file_specs, *, con, settings):
-    """Build and verify a Claude .tar.gz original compatible with oc_history.read_original."""
+def _build_claude_original(target, facts, file_specs, *, con, settings, required_actions=None):
+    """Read Claude original members; preview reports publication work instead of writing an archive."""
     native = target.removeprefix('cc-')
     key = 'claude:' + target
     created_at = None
@@ -1455,6 +1462,10 @@ def _build_claude_original(target, facts, file_specs, *, con, settings):
 
     if key not in witnesses:
         witnesses[key] = {'kind': 'claude-no-transcript'}
+
+    if required_actions is not None:
+        required_actions.append({'action': 'publish_original', 'target': target})
+        return None, None, disk_entries
 
     raw_cwd = facts.get('cwd')
     cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
@@ -1673,8 +1684,8 @@ def _opencode_live_in_use_and_snapshot(
     return infos, messages_by_id, updated_by_id
 
 
-def _build_opencode_original(sid, info, messages, *, con, settings):
-    """Publish and verify one OpenCode .tar.gz original matching oc_history.read_original."""
+def _build_opencode_original(sid, info, messages, *, con, settings, required_actions=None):
+    """Prepare an OpenCode original; preview leaves publication and readback outstanding."""
     key = 'opencode:' + sid
     created_at = None
     if con is not None:
@@ -1709,6 +1720,9 @@ def _build_opencode_original(sid, info, messages, *, con, settings):
         ('session.json', info_bytes, now_sec),
         ('messages.json', msgs_bytes, now_sec),
     ]
+    if required_actions is not None:
+        required_actions.append({'action': 'publish_original', 'target': sid})
+        return None, None, None
     archive_path = _staging_archive_path(settings, key, created_at)
     return _publish_original(archive_path, members, no_replace=True)
 
@@ -2052,7 +2066,13 @@ def _path_inside_brain_cid(path_str, *, antigravity_root, cid):
     return True
 
 
-def _upsert_operator_waived(store, *, session_id, engine_session_id, recorded_at, recorded_by):
+def _upsert_operator_waived(
+    store, *, session_id, engine_session_id, recorded_at, recorded_by, required_actions=None,
+):
+    """Record the explicit waiver on apply, or report that same required write on preview."""
+    if required_actions is not None:
+        required_actions.append({'action': 'record_operator_waiver', 'target': session_id})
+        return
     with store.write('purge') as tx:
         tx.execute(
             'INSERT INTO history_captures ('
@@ -2075,7 +2095,7 @@ def _upsert_operator_waived(store, *, session_id, engine_session_id, recorded_at
 #   id=history-trim@_neon_reduced_history_gate,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Enforce §3.9.2 fact 9 and §3.9.3 T1-T4 reduced-History gate under held history_lock and F_OFD_SETLK (Case 1 recorded path, Case 2 explicit transcript_path or operator_waived, Case 3 carried pre-C7 single-file witness), propagating full NeonCaptureError code:detail through _neon_capture_hold.,
+#   comment=Shared fact-9 source and cohort assessment for recorded, explicit and carried Neon paths. An action list reports capture/waiver work without writing facts; apply retains final capture under history_lock and OFD locks, source/hash readback and full NeonCaptureError code:detail holds.,
 # ]
 def _neon_reduced_history_gate(
     target,
@@ -2092,8 +2112,9 @@ def _neon_reduced_history_gate(
     no_transcript=False,
     automatic=False,
     now_iso=None,
+    required_actions=None,
 ):
-    """Enforce §3.9.2 fact 9 & §3.9.3 T1-T4 reduced-History gate under held history_lock + F_OFD_SETLK."""
+    """Assess fact 9; apply prepares it under locks, while preview reports unperformed writes."""
     non_null_paths = sorted({
         f['transcript_path'] for f in owner_facts_list
         if isinstance(f.get('transcript_path'), str) and f['transcript_path']
@@ -2141,6 +2162,7 @@ def _neon_reduced_history_gate(
                 under_purge_lock=True,
                 _session_locked=True,
                 now=now_iso,
+                required_actions=required_actions,
             )
         except history.NeonCaptureError as error:
             raise _neon_capture_hold(error) from None
@@ -2160,6 +2182,7 @@ def _neon_reduced_history_gate(
                 under_purge_lock=True,
                 _session_locked=True,
                 now=now_iso,
+                required_actions=required_actions,
             )
         except history.NeonCaptureError as error:
             raise _neon_capture_hold(error) from None
@@ -2171,8 +2194,12 @@ def _neon_reduced_history_gate(
             engine_session_id=c0,
             recorded_at=now_iso or _utc_iso(),
             recorded_by=caller,
+            required_actions=required_actions,
         )
-        return {'session_id': target, 'status': 'operator_waived'}
+        return {
+            'session_id': target,
+            'status': 'operator_waived' if required_actions is None else 'operator_waiver_required',
+        }
 
     # Case 3: Carried pre-C7 closed Neon session (boot_id IS NULL) — T2 single-file files[0] witness
     is_carried = any(f.get('boot_id') is None for f in owner_facts_list)
@@ -2224,20 +2251,26 @@ def _neon_reduced_history_gate(
             try:
                 stored_row, _ = history.stored_turns(con, arow['key'])
                 if stored_row['body_sha256'] == arow['body_sha256']:
-                    history._upsert_history_capture(
-                        store,
-                        session_id=target,
-                        engine='antigravity',
-                        engine_session_id=c0,
-                        source_path=w_path,
-                        source_sha256=live_sha256,
-                        source_size=live_size,
-                        archive_key=arow['key'],
-                        body_sha256=arow['body_sha256'],
-                        recorded_at=now_iso or _utc_iso(),
-                        recorded_by=caller,
-                    )
-                    return {'session_id': target, 'status': 'captured', 'source_path': w_path}
+                    if required_actions is None:
+                        history._upsert_history_capture(
+                            store,
+                            session_id=target,
+                            engine='antigravity',
+                            engine_session_id=c0,
+                            source_path=w_path,
+                            source_sha256=live_sha256,
+                            source_size=live_size,
+                            archive_key=arow['key'],
+                            body_sha256=arow['body_sha256'],
+                            recorded_at=now_iso or _utc_iso(),
+                            recorded_by=caller,
+                        )
+                    else:
+                        required_actions.append({'action': 'record_history_capture', 'target': target})
+                    return {
+                        'session_id': target, 'source_path': w_path,
+                        'status': 'captured' if required_actions is None else 'history_capture_required',
+                    }
             except (history.BodyUnreadable, sqlite3.Error):
                 pass
 
@@ -2255,6 +2288,7 @@ def _neon_reduced_history_gate(
                 under_purge_lock=True,
                 _session_locked=True,
                 now=now_iso,
+                required_actions=required_actions,
             )
         except history.NeonCaptureError as error:
             raise _neon_capture_hold(error) from None
@@ -2298,7 +2332,18 @@ def _sync_neon_purge_native_id(tx, prow, engine, esid):
         raise PurgeHold(f"purge_engine_session_id_cas_lost:{prow['target']}")
 
 
-def _verify_all_9_facts_in_tx(
+def _blocking_purge_use(items, *, current_boot_id, required_actions=None):
+    """Keep active uses authoritative; preview names the existing prior-boot reconciliation act."""
+    for use in items:
+        if (required_actions is not None and current_boot_id
+                and use.get('boot_id') is not None and use['boot_id'] != current_boot_id):
+            required_actions.append({'action': 'reconcile_purge_use', 'use_id': use['use_id']})
+        else:
+            return use
+    return None
+
+
+def _assess_rowed_facts(
     room,
     target,
     *,
@@ -2315,13 +2360,19 @@ def _verify_all_9_facts_in_tx(
     verified_descendants=None,
     retention_days=None,
     now=None,
+    required_actions=None,
 ):
-    """Re-read ALL §3.9.2 facts 1-9 inside BEGIN IMMEDIATE before CAS into 'deleting'."""
+    """One F2 fact predicate: preview names preparation; apply requires the actual recorded facts."""
     purge_ans = room.purge(target, tx=tx)
     if not isinstance(purge_ans, dict) or purge_ans.get('ok') is not True:
-        raise PurgeHold('purge_row_missing')
-    prow = purge_ans['data']
-    if prow['state'] not in expected_states:
+        if required_actions is not None and not automatic and _room_error_code(purge_ans) == 'not_found':
+            required_actions.append({'action': 'insert_pending', 'target': target})
+            prow = None
+        else:
+            raise PurgeHold('purge_row_missing')
+    else:
+        prow = purge_ans['data']
+    if prow is not None and prow['state'] not in expected_states:
         raise PurgeHold(f"state_changed:{prow['state']}")
 
     # Fact 6 (automatic step 2 only)
@@ -2347,7 +2398,7 @@ def _verify_all_9_facts_in_tx(
     engine = facts['engine']
     esid = facts.get('engine_session_id')
     if engine == 'antigravity':
-        prow_esid = prow.get('engine_session_id')
+        prow_esid = prow.get('engine_session_id') if prow is not None else None
         if prow_esid is not None and prow_esid != esid:
             raise PurgeHold(f'purge_engine_session_id_mismatch:{target}:{prow_esid}!={esid}')
         if not esid and automatic:
@@ -2389,8 +2440,10 @@ def _verify_all_9_facts_in_tx(
         uses_ans = room.purge_uses_active(engine, native_id, tx=tx)
         if not isinstance(uses_ans, dict) or uses_ans.get('ok') is not True:
             raise PurgeHold('room_unreadable:purge_uses_active')
-        if uses_ans.get('items'):
-            raise PurgeHold(f"active_purge_use:{uses_ans['items'][0]['use_id']}")
+        blocking = _blocking_purge_use(
+            uses_ans.get('items', ()), current_boot_id=current_boot_id, required_actions=required_actions)
+        if blocking is not None:
+            raise PurgeHold(f"active_purge_use:{blocking['use_id']}")
 
     # OpenCode rowed descendants must pass ALL §3.9.2 facts themselves.
     for desc_id in opencode_descendants:
@@ -2408,8 +2461,10 @@ def _verify_all_9_facts_in_tx(
             du_ans = room.purge_uses_active('opencode', desc_id, tx=tx)
             if not isinstance(du_ans, dict) or du_ans.get('ok') is not True:
                 raise PurgeHold(f'room_unreadable:purge_uses_active:{desc_id}')
-            if du_ans.get('items'):
-                raise PurgeHold(f"descendant_active_purge_use:{desc_id}:{du_ans['items'][0]['use_id']}")
+            blocking = _blocking_purge_use(
+                du_ans.get('items', ()), current_boot_id=current_boot_id, required_actions=required_actions)
+            if blocking is not None:
+                raise PurgeHold(f"descendant_active_purge_use:{desc_id}:{blocking['use_id']}")
             dpn_ans = room.purges_by_native('opencode', desc_id, tx=tx)
             if not isinstance(dpn_ans, dict) or dpn_ans.get('ok') is not True:
                 raise PurgeHold(f'room_unreadable:purges_by_native:{desc_id}')
@@ -2449,6 +2504,14 @@ def _verify_all_9_facts_in_tx(
 
     # Fact 9 (Antigravity reduced-History recorded fact)
     if engine == 'antigravity' and require_history_capture and not native_already_purged:
+        if required_actions is not None and any(
+            action.get('target') == target
+            and action['action'] in ('capture_neon', 'record_operator_waiver', 'record_history_capture')
+            for action in required_actions
+        ):
+            # These are not substituted capture facts. Apply must do the named
+            # work and this same predicate must then read back the real records.
+            return prow, facts
         hc_ans = room.history_capture(target, tx=tx)
         if not isinstance(hc_ans, dict) or hc_ans.get('ok') is not True:
             raise PurgeHold('history_capture_not_recorded')
@@ -2468,6 +2531,11 @@ def _verify_all_9_facts_in_tx(
             raise PurgeHold(f"invalid_history_capture_status:{hc['status']}")
 
     return prow, facts
+
+
+def _verify_all_9_facts_in_tx(room, target, *, tx, **kwargs):
+    """Re-read the shared F2 predicate inside the real deleting transaction, with no preparation waiver."""
+    return _assess_rowed_facts(room, target, tx=tx, **kwargs)
 
 
 def _commit_withdrawn(store, target, expected_states, why, now_iso):
@@ -2668,16 +2736,29 @@ def _execute_rowed_purge(
     explicit_transcript_path=None,
     no_transcript=False,
     now_iso=None,
+    required_actions=None,
 ):
-    """Execute one rowed purge (step 2 automatic or explicit --apply); caller holds history_lock."""
+    """Share F2 observation and clauses; an action list returns before every publication or delete."""
     now_iso = now_iso or _utc_iso()
     current_boot = _current_boot_id(boot_id_path)
-    _reconcile_boot_uses(store, current_boot_id=current_boot, now_iso=now_iso)
+    if required_actions is None:
+        _reconcile_boot_uses(store, current_boot_id=current_boot, now_iso=now_iso)
 
     facts = _read_trim_facts(room, target)
     engine = facts['engine']
     esid = facts.get('engine_session_id')
     cutover_boot = _cutover_boot_id(room)
+
+    def assessed(members, **checks):
+        _assess_rowed_facts(
+            room, target, tx=None, automatic=automatic, expected_states=expected_states,
+            current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
+            retention_days=settings.retention_days,
+            now=datetime.fromisoformat(now_iso.replace('Z', '+00:00')).timestamp(),
+            con=con, required_actions=required_actions, **checks,
+        )
+        required_actions.append({'action': 'delete_members', 'target': target})
+        return {'target': target, 'engine': engine, 'members': members}
 
     # Pre-archive / pre-lock checks
     hold_15 = _eval_facts_1_to_5(
@@ -2712,9 +2793,14 @@ def _execute_rowed_purge(
         native = target.removeprefix('cc-')
         file_specs, dirs = _collect_claude_files(tpath, run_dir, native_uuid=native, sources=sources)
         archive_path, archive_sha256, disk_entries = _build_claude_original(
-            target, facts, file_specs, con=con, settings=settings,
+            target, facts, file_specs, con=con, settings=settings, required_actions=required_actions,
         )
         members_list = [e['path'] for e in disk_entries] + list(dirs)
+        if required_actions is not None:
+            return {
+                **assessed(members_list),
+                'proc_unreadable': proc_unreadable,
+            }
         won_cas = False
         try:
             with store.write('purge') as tx:
@@ -2767,13 +2853,19 @@ def _execute_rowed_purge(
         archives = {}
         try:
             for sid in parent_first:
-                apath, asha, _ = _build_opencode_original(sid, infos[sid], msgs_by_id[sid], con=con, settings=settings)
+                apath, asha, _ = _build_opencode_original(
+                    sid, infos[sid], msgs_by_id[sid], con=con, settings=settings,
+                    required_actions=required_actions,
+                )
                 archives[sid] = (apath, asha)
         except BaseException:
-            for apath, _ in archives.values():
-                _remove_unreferenced_archive(apath)
+            if required_actions is None:
+                for apath, _ in archives.values():
+                    _remove_unreferenced_archive(apath)
             raise
 
+        if required_actions is not None:
+            return assessed(leaves_first, opencode_descendants=parent_first)
         root_apath, root_asha = archives[target]
         root_bindings = _opencode_member_bindings(leaves_first, archives)
         descendant_purges = []
@@ -2860,6 +2952,7 @@ def _execute_rowed_purge(
                         under_purge_lock=True,
                         _session_locked=True,
                         now=now_iso,
+                        required_actions=required_actions,
                     )
                 except history.NeonCaptureError as error:
                     raise _neon_capture_hold(error) from None
@@ -2867,11 +2960,14 @@ def _execute_rowed_purge(
                 _upsert_operator_waived(
                     store, session_id=target, engine_session_id=None,
                     recorded_at=now_iso, recorded_by=caller,
+                    required_actions=required_actions,
                 )
             else:
                 raise PurgeHold('engine_session_id_not_recorded')
 
             ordered = [str(facts['run_dir'])] if facts.get('run_dir') and os.path.lexists(facts['run_dir']) else []
+            if required_actions is not None:
+                return assessed(ordered, require_history_capture=True)
             with store.write('purge') as tx:
                 prow, tx_facts = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=False, expected_states=expected_states,
@@ -2914,6 +3010,8 @@ def _execute_rowed_purge(
 
         if prior_purged is not None:
             ordered = [str(facts['run_dir'])] if facts.get('run_dir') and os.path.lexists(facts['run_dir']) else []
+            if required_actions is not None:
+                return assessed(ordered, native_already_purged=True)
             with store.write('purge') as tx:
                 prow, tx_facts = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=automatic, expected_states=expected_states,
@@ -2944,7 +3042,9 @@ def _execute_rowed_purge(
         db_paths, ordered = _neon_closure_members(
             closure, antigravity_root=antigravity_root, run_dir=facts.get('run_dir'),
         )
-        with _neon_ofd_locks(db_paths):
+        with _neon_ofd_locks(db_paths, probe_only=required_actions is not None):
+            if required_actions is not None:
+                required_actions.append({'action': 'acquire_native_locks', 'target': target})
             _neon_reduced_history_gate(
                 target,
                 esid,
@@ -2959,7 +3059,10 @@ def _execute_rowed_purge(
                 no_transcript=no_transcript,
                 automatic=automatic,
                 now_iso=now_iso,
+                required_actions=required_actions,
             )
+            if required_actions is not None:
+                return assessed(ordered, require_history_capture=True)
             with store.write('purge') as tx:
                 prow, tx_facts = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=automatic, expected_states=expected_states,
@@ -2995,8 +3098,10 @@ def _execute_rowed_purge(
 # ------------------------------------------------------------------ Foreign purge (§3.9.5)
 
 
-def _check_foreign_unowned_and_unmarked(room, engine, native_id, target, *, tx=None):
-    """Confirm foreign target is unowned, non-descendant, unmarked, and has no active purge_uses."""
+def _check_foreign_unowned_and_unmarked(
+    room, engine, native_id, target, *, tx=None, current_boot_id=None, required_actions=None,
+):
+    """Check foreign ownership, marks and uses; preview keeps prior-boot reconciliation outstanding."""
     check_sid = ('cc-' + native_id) if engine == 'claude' else native_id
     if engine in ('claude', 'opencode'):
         s_ans = room.session(check_sid, tx=tx, live=False) if tx is not None else room.session(check_sid, live=False)
@@ -3036,8 +3141,10 @@ def _check_foreign_unowned_and_unmarked(room, engine, native_id, target, *, tx=N
     )
     if not isinstance(uses_ans, dict) or uses_ans.get('ok') is not True:
         raise PurgeHold('room_unreadable:purge_uses_active')
-    if uses_ans.get('items'):
-        raise PurgeHold(f"active_purge_use:{uses_ans['items'][0]['use_id']}")
+    blocking = _blocking_purge_use(
+        uses_ans.get('items', ()), current_boot_id=current_boot_id, required_actions=required_actions)
+    if blocking is not None:
+        raise PurgeHold(f"active_purge_use:{blocking['use_id']}")
 
 
 def _neon_is_descendant_of_owned(cid, *, antigravity_root, room):
@@ -3099,12 +3206,15 @@ def _execute_foreign_purge(
     explicit_paths=None,
     explicit_transcript_path=None,
     now_iso=None,
+    required_actions=None,
 ):
-    """Explicit foreign target purge (§3.9.5): OpenCode live API; Claude & Neon plain delete."""
+    """Share foreign observations and checks; an action list stops before publication and deletion."""
     now_iso = now_iso or _utc_iso()
     current_boot = _current_boot_id(boot_id_path)
-    _reconcile_boot_uses(store, current_boot_id=current_boot, now_iso=now_iso)
-    _check_foreign_unowned_and_unmarked(room, engine, native_id, target)
+    if required_actions is None:
+        _reconcile_boot_uses(store, current_boot_id=current_boot, now_iso=now_iso)
+    _check_foreign_unowned_and_unmarked(
+        room, engine, native_id, target, current_boot_id=current_boot, required_actions=required_actions)
 
     # Check if already in 'deleting' (crash retry)
     existing_ans = room.purge(target)
@@ -3173,6 +3283,10 @@ def _execute_foreign_purge(
         if live_hold:
             raise PurgeHold(live_hold)
 
+        if required_actions is not None:
+            required_actions.append({'action': 'delete_members', 'target': target})
+            return {'target': target, 'engine': engine, 'members': resolved_paths,
+                    'proc_unreadable': proc_unreadable}
         with store.write('purge') as tx:
             _check_foreign_unowned_and_unmarked(room, engine, native_id, target, tx=tx)
             tx.execute(
@@ -3219,7 +3333,7 @@ def _execute_foreign_purge(
 
         closure = _neon_discover_closure(native_id, antigravity_root=antigravity_root, room=room)
         db_paths, ordered = _neon_closure_members(closure, antigravity_root=antigravity_root, run_dir=None)
-        with _neon_ofd_locks(db_paths):
+        with _neon_ofd_locks(db_paths, probe_only=required_actions is not None):
             if explicit_transcript_path:
                 try:
                     history.capture_neon(
@@ -3234,9 +3348,16 @@ def _execute_foreign_purge(
                         under_purge_lock=True,
                         _session_locked=True,
                         now=now_iso,
+                        required_actions=required_actions,
                     )
                 except history.NeonCaptureError as error:
                     raise _neon_capture_hold(error) from None
+            if required_actions is not None:
+                required_actions.extend([
+                    {'action': 'acquire_native_locks', 'target': target},
+                    {'action': 'delete_members', 'target': target},
+                ])
+                return {'target': target, 'engine': engine, 'members': ordered}
             with store.write('purge') as tx:
                 _check_foreign_unowned_and_unmarked(room, engine, native_id, target, tx=tx)
                 tx.execute(
@@ -3309,13 +3430,20 @@ def _execute_foreign_purge(
         archives = {}
         try:
             for sid in parent_first:
-                apath, asha, _ = _build_opencode_original(sid, infos[sid], msgs_by_id[sid], con=con, settings=settings)
+                apath, asha, _ = _build_opencode_original(
+                    sid, infos[sid], msgs_by_id[sid], con=con, settings=settings,
+                    required_actions=required_actions,
+                )
                 archives[sid] = (apath, asha)
         except BaseException:
-            for apath, _ in archives.values():
-                _remove_unreferenced_archive(apath)
+            if required_actions is None:
+                for apath, _ in archives.values():
+                    _remove_unreferenced_archive(apath)
             raise
 
+        if required_actions is not None:
+            required_actions.append({'action': 'delete_members', 'target': target})
+            return {'target': target, 'engine': engine, 'members': leaves_first}
         root_apath, root_asha = archives[native_id]
         foreign_bindings = _opencode_member_bindings(leaves_first, archives)
         try:
@@ -3812,11 +3940,112 @@ def sweep_purges(
 # ------------------------------------------------------------------ Explicit CLI purge acts (§3.9.4, §3.9.5)
 
 
+def _explicit_purge_states(engine):
+    states = ('pending', 'planned', 'withdrawn', 'plan_returned')
+    return states if engine == 'antigravity' else (*states, 'restored')
+
+
+# @beacon[
+#   id=history-trim@assess_purge,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=Read-only keyed purge assessment through the F2 owner's native observations and shared nine-fact clauses. Resolve identity from Room, forward explicit source/waiver options, and report unperformed stop/capture/publication/reconciliation work without writes; apply keeps its real lock-time transactional recheck.,
+# ]
+def assess_purge(
+    target, *, con=None, settings=None, sources=None, exports=None, room=None, store=None,
+    opencode=None, antigravity_root=None, proc_root=None, claude_sessions_dir=None,
+    tmp_root=None, boot_id_path=None, cgroup_root=None, paths=None, transcript_path=None,
+    no_transcript=False, now=None,
+):
+    """Observe the existing explicit-purge request without performing any of its effects."""
+    settings = oc_history_settings.load() if settings is None else settings
+    norm_target = _normalize_target(target)
+    foreign = _parse_foreign_target(norm_target)
+    actions = []
+    result = {
+        'ok': True, 'dry_run': True, 'target': norm_target, 'engine': None,
+        'outcome': 'assessed', 'required_actions': actions, 'failures': [],
+    }
+    try:
+        with ExitStack() as stack:
+            reading = room
+            if reading is None:
+                from engine.room import Room
+                reading = Room.over(store) if store is not None else Room.open()
+                if store is None:
+                    stack.callback(reading.store.close)
+            if con is None:
+                con = history.open_archive(settings.archive_path, readonly=True)
+                if con is not None:
+                    stack.callback(con.close)
+            sources = sources or history.Sources(opencode=opencode, room=reading)
+            exports = exports or history.ExportIndex(settings)
+            p_ans = reading.purge(norm_target)
+            if isinstance(p_ans, dict) and p_ans.get('ok') is True:
+                prow = p_ans['data']
+                result['engine'] = prow['engine']
+                if prow['state'] == 'deleting':
+                    # Recovery is its existing owner act, never a pretend new
+                    # nine-fact approval and never executed by this reader.
+                    actions.append({'action': 'recover_deleting', 'target': norm_target})
+                    return result
+                if foreign is None and prow['state'] == 'purged':
+                    raise PurgeHold('already_purged')
+            elif _room_error_code(p_ans) != 'not_found':
+                raise PurgeHold('room_unreadable:purge')
+            if foreign is not None:
+                engine, native_id = foreign
+                result['engine'] = engine
+                observed = _execute_foreign_purge(
+                    norm_target, engine, native_id, caller=None, con=con, settings=settings,
+                    sources=sources, exports=exports, room=reading, store=None,
+                    opencode=opencode, antigravity_root=antigravity_root, proc_root=proc_root,
+                    claude_sessions_dir=claude_sessions_dir, tmp_root=tmp_root,
+                    boot_id_path=boot_id_path, explicit_paths=paths,
+                    explicit_transcript_path=transcript_path, now_iso=_utc_iso(now),
+                    required_actions=actions,
+                )
+            else:
+                session_ans = reading.session(norm_target, live=False)
+                if _room_error_code(session_ans) == 'not_found' and _room_error_code(p_ans) == 'not_found':
+                    raise PurgeHold('purge_row_not_found')
+                facts = _read_trim_facts(reading, norm_target)
+                result['engine'] = facts['engine']
+                if facts.get('live_state') == 'running':
+                    actions.append({'action': 'stop_session', 'target': norm_target})
+                    if _room_error_code(p_ans) == 'not_found':
+                        actions.append({'action': 'insert_pending', 'target': norm_target})
+                    # Stop outcomes are not observed yet. Do not synthesize
+                    # stopped, seat, drain or Mail facts in order to predict them.
+                    actions.append({'action': 'reassess_after_stop', 'target': norm_target})
+                    return result
+                observed = _execute_rowed_purge(
+                    norm_target, expected_states=_explicit_purge_states(facts['engine']),
+                    automatic=False, caller=None, con=con, settings=settings, sources=sources,
+                    exports=exports, room=reading, store=None, opencode=opencode,
+                    antigravity_root=antigravity_root, proc_root=proc_root,
+                    claude_sessions_dir=claude_sessions_dir, tmp_root=tmp_root,
+                    boot_id_path=boot_id_path, cgroup_root=cgroup_root, explicit_paths=paths,
+                    explicit_transcript_path=transcript_path, no_transcript=no_transcript,
+                    now_iso=_utc_iso(now), required_actions=actions,
+                )
+            result.update(observed)
+    except PurgeHold as hold:
+        result.update(ok=False, outcome='held', reason=hold.reason)
+        if hold.reason.startswith(('room_unreadable:', 'trim_facts_unavailable:')):
+            result['failures'].append({'source': 'room', 'reason': hold.reason})
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+        reason = f'{type(error).__name__}: {error}'
+        result.update(ok=False, outcome='held', reason=reason)
+        result['failures'].append({'source': 'assessment', 'reason': reason})
+    return result
+
+
 # @beacon[
 #   id=history-trim@purge_one,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Explicit purge attests its existing caller, stops a running row through the shared stop door, and inserts pending if absent before the unchanged nine-fact deletion check. A person-requested purge skips only retention age and automatic plan delivery; foreign targets retain their existing path.,
+#   comment=Explicit purge retains caller attestation, the stop door and pending insertion before execution. Native observation and F2 clauses are shared with assess_purge; apply alone prepares real capture/original facts and rechecks the shared predicate in the deleting transaction under its existing locks.,
 # ]
 def purge_one(
     target,
@@ -3938,9 +4167,7 @@ def purge_one(
                 )
                 return {'ok': True, **rec}
 
-            allowed = ('pending', 'planned', 'withdrawn', 'plan_returned', 'restored')
-            if prow['engine'] == 'antigravity':
-                allowed = ('pending', 'planned', 'withdrawn', 'plan_returned')
+            allowed = _explicit_purge_states(prow['engine'])
             res = _execute_rowed_purge(
                 norm_target,
                 expected_states=allowed,
@@ -4158,14 +4385,22 @@ def list_foreign(engine, *, sources=None, room=None, store=None, opencode=None, 
 #   id=history-trim@run,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Trim door: dry_run=True runs read-only plan over Room.trim_facts; live dry_run=False delegates to F2 sweep_purges (or purge_one when key is supplied).,
+#   comment=Keyed trim previews the shared F2 assessment or applies purge_one. Unkeyed dry-run inventory remains on plan; the unkeyed live run remains on sweep_purges.,
 # ]
 def run(con=None, settings=None, *, sources=None, host=None, dry_run=False, print_report=True,
         programs=None, automatic=False, key=None, room=None, store=None, exports=None, verified=None,
         opencode_sessions=None, opencode=None, antigravity_root=None, proc_root=None,
         claude_sessions_dir=None, tmp_root=None, boot_id_path=None, cgroup_root=None,
         caller=None, env=None, require_caller=False):
-    """Run the read-only plan on dry_run; execute F2 purge sweep (or explicit key) on live runs."""
+    """Use the keyed F2 assessment; preserve unkeyed legacy inventory and live F2 sweep."""
+    if dry_run and key is not None:
+        return trim_one(
+            key, con=con, settings=settings, sources=sources, dry_run=True, print_report=print_report,
+            room=room, store=store, exports=exports, opencode=opencode,
+            antigravity_root=antigravity_root, proc_root=proc_root,
+            claude_sessions_dir=claude_sessions_dir, tmp_root=tmp_root,
+            boot_id_path=boot_id_path, cgroup_root=cgroup_root,
+        )
     if not dry_run:
         if key is not None:
             res = purge_one(
@@ -4224,7 +4459,7 @@ def run(con=None, settings=None, *, sources=None, host=None, dry_run=False, prin
 #   id=history-trim@trim_one,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=One-key trim door: dry_run=True delegates to read-only plan for that key; live dry_run=False delegates to F2 purge_one.,
+#   comment=One-key compatibility door keeps its report envelope while dry runs use assess_purge with the same path/transcript/waiver options as purge_one; it never delegates a key to the legacy archive planner.,
 # ]
 def trim_one(key, *, con=None, settings=None, sources=None, host=None, dry_run=False,
              print_report=True, room=None, store=None, exports=None, verified=None,
@@ -4232,7 +4467,7 @@ def trim_one(key, *, con=None, settings=None, sources=None, host=None, dry_run=F
              claude_sessions_dir=None, tmp_root=None, boot_id_path=None, cgroup_root=None,
              paths=None, transcript_path=None, no_transcript=False, caller=None, env=None,
              require_caller=False):
-    """Plan one recorded key on dry_run; execute explicit F2 purge_one on live runs."""
+    """Preview or apply one F2 request, retaining the one-key trim report envelope."""
     if not dry_run:
         res = purge_one(
             key, con=con, settings=settings, sources=sources, exports=exports,
@@ -4251,9 +4486,20 @@ def trim_one(key, *, con=None, settings=None, sources=None, host=None, dry_run=F
             'exports': {'exported': [], 'failures': []},
             'purge': res,
         }
-    return run(con, settings, sources=sources, host=host, dry_run=True, print_report=print_report,
-               key=key, room=room, exports=exports, verified=verified,
-               opencode_sessions=opencode_sessions)
+    assessment = assess_purge(
+        key, con=con, settings=settings, sources=sources, exports=exports, room=room, store=store,
+        opencode=opencode, antigravity_root=antigravity_root, proc_root=proc_root,
+        claude_sessions_dir=claude_sessions_dir, tmp_root=tmp_root, boot_id_path=boot_id_path,
+        cgroup_root=cgroup_root, paths=paths, transcript_path=transcript_path,
+        no_transcript=no_transcript,
+    )
+    if print_report:
+        print(history.compact(assessment))
+    return {
+        'key': key, 'plan': None, 'dry_run': True, 'deleted': [], 'skipped': [], 'pending': [],
+        'waiting': [], 'failures': assessment['failures'], 'originals': [],
+        'exports': {'exported': [], 'failures': []}, 'purge': assessment,
+    }
 
 
 # ------------------------------------------------------------------ Restore primitives & post-C7 wiring (§3.9.6)

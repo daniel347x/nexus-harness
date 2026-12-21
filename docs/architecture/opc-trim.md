@@ -2,7 +2,10 @@
 
 **Beacon tags:** `opc-history`, `opc-trim`, `opc-stores`.
 **Related diagrams:** [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [host persistence](opc-host-store.md) (`opc-host-store`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [Workflowy archiving](opc-archive.md) (`opc-archive`), [delete guard](opc-delete-guard.md) (`opc-delete-guard`).
-**Status:** Replaced whole on `d2/followup-decoder-r2-build` (from `origin/main` `0666d02d1`, tree `bd5e43ef88a37616ae03d97631fa790bcdcc0798`) preserving `[ap:AOSNVP]` Items 1A–1D, Level 1 Tower F2 locking ground-truth correction at `0ce9a172c`, and `[ap:82ZNOZ]` rev 2 / `[ap:VTKLWH]` `c0eb27854`, and applying `[ap:1QSDVF]` revision 2 (cleared by veto `[ap:361JUC]` and Tower `[ap:SX1HW2]`: single-owner local `GENERIC/MODEL` interval closure in `agy_records.py`, required `committed_end`/`incomplete_tail` and physical-offset witnesses in `oc_history.py::reduce_antigravity`, `IncompleteTranscript` deferral on live/dry-run capture in `capture_neon`/`_archive_body`, and strict final purge protection).
+**Status:** F2 capture, purge and restore with the shared keyed preview assessment
+from [ap:YSP1VD] rev 1, locked by [ap:Y6E3ZT]. The native decoder and strict final
+capture behavior from [ap:1QSDVF], sole purge truth from [ap:82ZNOZ], and existing
+lock and transaction seams remain unchanged.
 
 ## 1. F2 purge state machine, actual OS locks, and transaction seams (`§3.9`)
 
@@ -22,7 +25,10 @@ flowchart TD
     N2 -- "returned" --> PR["plan_returned (sticky; no auto re-plan)<br/>explicit --replan -> pending | --apply"]
     N2 -- "passed" --> EN{"engine?<br/>(carried / unobserved-drain / null-run_scope<br/>Claude or Neon requires later boot_id)"}
     FO["explicit oc.sh history purge --key --apply on foreign:*<br/>OpenCode: live HTTP API<br/>Claude & Neon: plain delete (Dan [ap:HAOAN5])"] --> EN
-    EX["explicit purge: stop a running target through stop_session<br/>insert pending if absent; skip age, not the nine facts"] --> EN
+    KEY["one-key purge: identical target and path / transcript / waiver options"] --> AS["F2 owner assessment: Room identity, native observations<br/>_assess_rowed_facts shared with _verify_all_9_facts_in_tx"]
+    AS --> PRE["assess_purge: read-only report<br/>current holds plus required apply work<br/>no synthetic stopped / captured / waived facts<br/>Neon F_OFD_GETLK probe only; no lock acquisition"]
+    AS --> EX["explicit apply: attest caller; stop through stop_session<br/>insert pending if absent; skip age, not the nine facts"]
+    EX --> EN
 
     EN -- "Claude & OpenCode<br/>(rowed & foreign:opencode:*)" --> AR["global history_lock (no per-key history_session_locks on purge)<br/>Claude rowed paths: recorded / --path / pre-C7 boot_id IS NULL carried only<br/>publish .tar.gz + fsync + SHA-256 readback<br/>check live in-use across target & siblings"]
     EN -- "Antigravity / Neon<br/>(purge-only; no .tar.gz, no restore)" --> NG["actual Neon purge locks: global history_lock -> _neon_ofd_locks (F_OFD_SETLK on closure *.db)<br/>calls capture_neon(under_purge_lock=True, _session_locked=True, allow_incomplete=False) -> short archive.sqlite3 tx<br/>[no per-key history_session_locks on purge; write_session takes per-key lock only when _session_locked=False;<br/>ordinary capture/archive uses global history_lock -> per-key history_session_locks, ZERO F_OFD_SETLK]<br/>reduce_antigravity requires committed_end &amp; incomplete_tail, physical-offset witness sort, raw_bytes = committed_end;<br/>final purge keeps strict allow_incomplete=False so incomplete parallel EOF holds capture_decode_failed:step_order_invalid;<br/>Room.purge sole purge-state gate; write_session raises ArchiveWriteRefused on older_capture,<br/>ignores legacy pruned_at &amp; advances archived_at past old pruned_at;<br/>all 7 NeonCaptureError catch sites preserve code:detail into PurgeHold;<br/>records history_captures in separate short engine.sqlite3 tx;<br/>sibling run_dir-only checks prior_purged + facts 1-8; compact-month holds bodies under history_lock until ALL owners purged"]
@@ -31,7 +37,7 @@ flowchart TD
     AR --> IU{"all facts 1-9, sibling drain,<br/>& live in-use hold?"}
     NG --> IU
     IU -- "no / failed or refused capture (code:detail) / not known" --> WD["withdrawn (why preserves code:detail)<br/>(later run may re-plan rowed)"]
-    IU -- "yes" --> TB["separate short engine.sqlite3 BEGIN IMMEDIATE tx<br/>recheck stopped state, automatic age and all existing remaining facts<br/>stored-turn readback and manifest checks; CAS deleting<br/>no additional lifecycle fence"]
+    IU -- "yes" --> TB["separate short engine.sqlite3 BEGIN IMMEDIATE tx<br/>_verify_all_9_facts_in_tx re-reads shared _assess_rowed_facts<br/>stopped state, automatic age and all existing remaining facts<br/>stored-turn readback and manifest checks; CAS deleting<br/>no preview result consumed as permission"]
     TB -- "stale manifest (sibling already purged C)" --> WD
     TB --> LR{"last read before first delete"}
     LR -- "changed" --> WD
@@ -53,7 +59,7 @@ flowchart TD
     Sources["Conversation byte discovery ONLY<br/>Claude: Room transcript_path + ~/.claude/projects/*/*.jsonl (claude_records.py)<br/>OpenCode: GET /api/session + messages (opencode_records.py)<br/>Antigravity: Room/F2 source via pure agy_records.py (local GENERIC/MODEL closure,<br/>required committed_end &amp; incomplete_tail, physical-offset witnesses)"]
     RoomAttr["Room (I-4 / I-15 / F2)<br/>Claude parent: Room.session('cc-'+uuid) · subagent: Room.session('cc-'+parent)<br/>OpenCode: Room.session_chain(ids) · normalize_role(None) ALWAYS None<br/>Room.marks(kind='name') · Room.purge(sid) sole purge-state gate (purged/deleting refused)<br/>oc.sh room purge &lt;target&gt; [--json] read-only PK door -> Room.purge(target)"]
     Archive["oc_history.py (SOLE writer) -> archive.sqlite3 + fail-closed ExportIndex<br/>global history_lock -> per-key history_session_locks in write_session (when _session_locked=False); ZERO F_OFD_SETLK<br/>write_session: pure archive writer (exact-witness False, older_capture -> ArchiveWriteRefused,<br/>zero legacy pruned_at gate, archived_at advances past old pruned_at)<br/>capture_neon: forwards allow_incomplete (re-raising IncompleteTranscript before ValueError so live/dry-run<br/>incomplete parallel EOF defers without archive/capture-fact write; final purge &amp; live_witness stay strict),<br/>Room.purge gate + ArchiveWriteRefused -> archive_write_refused (never bogus checksum error)<br/>usage_db_turns witness · Neon reduced-History capture fact (separate short engine.sqlite3 tx)"]
-    DryPlan["history_trim.plan (oc.sh history prune --dry-run)<br/>Reads Room.trim_facts(S) ONLY<br/>bare None / not recorded ALWAYS holds"]
+    DryPlan["history_trim.plan (unkeyed oc.sh history prune --dry-run only)<br/>Legacy archive inventory and Room.trim_facts<br/>not the keyed explicit-purge assessment"]
     Restore["history_trim.restore (global history_lock -> key-closure history_session_locks, non-blocking, zero sleep-poll)<br/>dispatches on stored backend column:<br/>claude: host-record.json + no-replace os.link<br/>opencode: parent-first GET 404 -> oc_import_session + settled-prefix compare<br/>antigravity: pre-cutover antigravity-agy-*.tar.gz files-only os.link read-only until aged out;<br/>post-C7 (no .tar.gz) refuses antigravity_not_archived"]
 
     CapTimer --> Sources
