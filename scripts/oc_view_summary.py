@@ -375,7 +375,7 @@ def summary_lines(result: dict) -> list[str]:
             lines.extend(_tool_header(result))
         else:
             how = f"cached from {clock(result['at'] * 1000)}" if result.get("cached") and result.get("at") else f"{result.get('seconds')} s"
-            lines.append(f"🧭 Summary · {result.get('model')}:{result.get('effort')} on Max · {how} · {_tokens(result.get('usage') or {})}")
+            lines.append(f"🧭 Summary · {result.get('model')}:{result.get('effort')} · {how} · {_tokens(result.get('usage') or {})}")
         lines.extend("   " + line for line in (result.get("text") or "").split("\n"))
     for row in result.get("kept") or []:  # --keep-under: `🧾 Answer [ap:…] under [ap:S]`, or one ⚠️ line each
         lines.append("   " + row["line"])

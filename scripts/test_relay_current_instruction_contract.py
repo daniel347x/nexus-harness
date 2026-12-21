@@ -95,3 +95,15 @@ def test_relay_prescreen_distinguishes_retained_process_rows_from_fresh_scans():
     assert "Complete timing, attribution and observation coverage remains required" in prescreen
     source = _text("scripts/oc_relay.py")
     assert 'context.ledger = Evidence("n/a", detail="Legacy session telemetry is retired")' in source
+
+
+def test_boom_summary_display_does_not_label_every_writer_as_max():
+    source = _text("scripts/oc_view_summary.py")
+    tree = ast.parse(source)
+    display = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "summary_lines"
+    )
+    assert " on Max" not in ast.get_source_segment(source, display)
+    assert '"sealed_opencode"' in source
