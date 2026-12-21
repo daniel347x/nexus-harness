@@ -225,6 +225,7 @@ def test_typed_verdict_releases_stage(tmp_path, monkeypatch):
 
     created: list[str] = []
     monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: (created.append(f"ses_pc_{len(created) + 1}"), {"id": created[-1]})[1])
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: True)
     monkeypatch.setattr(
         oc_seat_posture,

@@ -70,9 +70,16 @@ def test_mcp_readiness_note_keeps_degraded_success_separate_from_connected():
 
 
 def test_installer_step_does_not_teach_legacy_plugin_copying():
-    install = TEXT.split("4. Installs", 1)[1].split("5. Reloads", 1)[0]
-    assert "`plugins/*.ts`\n   (copy-only)" not in install
+    raw_install = TEXT.split("4. Installs", 1)[1].split("5. Reloads", 1)[0]
+    assert "`plugins/*.ts`\n   (copy-only)" not in raw_install
+    install = " ".join(raw_install.split())
     assert "removes legacy copied companion plugins" in install
     assert "preserves foreign plugins" in install
     assert "agent_catalog.QUICK_WORKER_DIR/AGENTS.md" in install
-    assert "quick directory is checked for existence and writability before installed mutations" in install
+    assert "retires only the known managed quick-worker file at" in install
+    assert "`unlink(missing_ok=True)`" in install
+    assert "there is no quick-directory preflight" in install
+    assert "quick directory is checked for existence and writability before installed mutations" not in install
+    assert "before installed mutations" not in install
+    assert "one native `launch-doctrine` InstructionEntry PUT" in install
+    assert "`sessions.prompt_source` remains `NULL`" in install

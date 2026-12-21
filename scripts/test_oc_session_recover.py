@@ -970,6 +970,7 @@ def test_p23_late_answers_to_displaced_conductor_route_to_seat_and_never_wake_pr
 
         # Desk answers ask2 via Desk.commit_ruling(..., deliver='answer') plus a CQ-2 revision.
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **_kw: {"id": "ses-desk-run-p23"})
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
         desk = Desk(eng, ensure_schema=False)
         desk.set_mode("default", bar=[1, 2], grill_mode="auto", caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"}, now_ms=100_000)
         run_info = desk.start_run(

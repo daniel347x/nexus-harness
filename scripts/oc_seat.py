@@ -111,7 +111,7 @@ CONFIG_PATH = HERE / ".oc_config.json"
 DEFAULT_CATALOG_PATH = REPO / "config" / "allocator-providers.json"
 VARIANTS: tuple[str, ...] = model_catalog.canonical_efforts()
 QUICK_DIR = agent_catalog.QUICK_WORKER_DIR
-CAST_CWD = Path.home()
+CAST_CWD = QUICK_DIR
 
 _AUTO_RESUME_ROLES = frozenset({
     "conductor",
@@ -589,10 +589,10 @@ _DESK_PROMPT_PROFILES: dict[tuple[str, str], str] = {
 #   id=oc-seat@_compose_system_prompt,
 #   slice_labels=opc-agents-prompts,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Composes fresh native Claude/Neon system_prompt from config/prompt_slots.toml for declared modes (quick, cast, desk-run, desk-grill), printing slot drift to stderr, refusing empty text or unknown mode/engine, and returning None on OpenCode.,
+#   comment=Selects role-matched launch doctrine for quick/cast/Desk/Grill on all three engines through prompt_composer and existing native adapters; reports live slot drift and preserves dispatch authority for cast, with no cwd-based carrier selection.,
 # ]
-def _compose_system_prompt(engine: str, *, mode: str, agent: str | None) -> str | None:
-    """Compose fresh Claude/Neon launch system_prompt via the declared doctrine builders."""
+def _compose_system_prompt(engine: str, *, mode: str, agent: str | None) -> str:
+    """Compose role-matched fresh launch doctrine, independently of native Location."""
     if engine not in ("opencode", "claude", "antigravity"):
         raise oc_backend.SeatError(
             f"❌ invalid_engine: unsupported engine {engine!r}",
@@ -607,7 +607,18 @@ def _compose_system_prompt(engine: str, *, mode: str, agent: str | None) -> str 
             code="invalid_argument",
         )
     if engine == "opencode":
-        return None
+        import prompt_composer
+
+        profile_id = {
+            "quick": "opencode_quick_doctrine",
+            "cast": "opencode_worker_doctrine",
+            "desk-run": "opencode_desk_run",
+            "desk-grill": "opencode_desk_grill",
+        }[mode]
+        composed = prompt_composer.compose(profile_id, agent=agent)
+        for warning in composed.get("drift") or ():
+            print(warning, file=sys.stderr)
+        return composed["text"]
     if mode in ("desk-run", "desk-grill"):
         import prompt_composer
 
@@ -646,9 +657,17 @@ def _compose_system_prompt(engine: str, *, mode: str, agent: str | None) -> str 
                 code="empty_system_prompt",
             )
         return text
-    from claude_headless import antigravity as agy_mod
+    if mode == "cast":
+        import prompt_composer
 
-    text = agy_mod.compose_quick_worker_prompt(agent or "quick-neon-xhigh")["text"]
+        composed = prompt_composer.compose("agy_cast_worker", agent=agent)
+        for warning in composed.get("drift") or ():
+            print(warning, file=sys.stderr)
+        text = composed["text"]
+    else:
+        from claude_headless import antigravity as agy_mod
+
+        text = agy_mod.compose_quick_worker_prompt(agent or "quick-neon-xhigh")["text"]
     if not isinstance(text, str) or not text.strip():
         raise oc_backend.SeatError(
             f"❌ empty_system_prompt: Antigravity prompt for mode {mode!r} rendered empty text",
@@ -662,7 +681,7 @@ def _compose_system_prompt(engine: str, *, mode: str, agent: str | None) -> str 
 #   id=oc-seat@prepare_launch_inputs,
 #   slice_labels=opc-agents-prompts,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single per-engine launch-input builder over model validation and prompt composition: OpenCode receives explicit caller cwd or QUICK_DIR for quick, CAST_CWD for cast, and REPO for Desk; native directory and prompt behavior and prompt_source attestation remain with their existing owners.,
+#   comment=The shared six-field launch-input interface for fresh workers, bases, standing holders, daily and Relay stages, and Desk/view callers: validates one selected engine, prepares role doctrine, preserves explicit cwd and captured directories, and defaults OpenCode quick/cast to the one outside-home worker Location, Claude to REPO and Neon to its host workspace.,
 # ]
 def prepare_launch_inputs(
     engine: str,
@@ -674,7 +693,7 @@ def prepare_launch_inputs(
     cwd: str | None = None,
     allow_gpt62: bool = False,
 ) -> dict[str, Any]:
-    """Resolve validated model/effort/agent, engine cwd, and native system_prompt for one fresh dispatch."""
+    """Resolve selected model/effort/agent, cwd and role doctrine for one fresh launch."""
     if engine not in ("opencode", "claude", "antigravity"):
         raise oc_backend.SeatError(
             f"❌ invalid_engine: unsupported engine {engine!r}",
@@ -1547,7 +1566,7 @@ def _walk_choose_seat_and_start(
 #   id=oc-seat@_start_engine_session,
 #   slice_labels=opc-seat-lifecycle,opc-claude-seats,opc-opencode-sessions,opc-agents-prompts,
 #   kind=ast,
-#   comment=Create through the engine owner with explicit row/context_target and caller checks; OpenCode records canonical effort sent on create or inherited base_effort on fork, never an untransmitted --variant. Claude carries successfully attested app_act for host peer verification and F1 birth. Fresh OpenCode forwards directory=cwd with no native parentID and requires InstructionEntry HTTP 204 for explicit system_prompt before Tx1/M1; failed installation best-effort interrupts an empty unrowed remnant. Genuine oc_fork stays native.,
+#   comment=Create through the engine owner with explicit row/context_target and caller checks; OpenCode records transmitted or inherited effort, forwards prepared directory without native parentID, and installs explicit launch-doctrine through the one native InstructionEntry adapter before Tx1/M1, preserving existing 204/failure cleanup. Claude carries attested app_act and native engines receive the prepared prompt; genuine forks stay native.,
 # ]
 def _start_engine_session(
     *,
@@ -1856,7 +1875,7 @@ def _start_engine_session(
             new_id = _extract_opencode_session_id(created, op="create")
             if system_prompt is not None:
                 try:
-                    status, body = oc_client.oc_put_instruction_entry(new_id, "memory-doctrine", system_prompt)
+                    status, body = oc_client.oc_put_instruction_entry(new_id, "launch-doctrine", system_prompt)
                     failure = None if status == 204 else f"HTTP {status}: {body!r}"
                 except Exception as exc:  # Transport failure before any managed birth or input.
                     failure = str(exc)
@@ -4177,7 +4196,7 @@ def _read_manifest_block(handle: str) -> str:
 #   id=oc-seat@cmd_create,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create a seat base (role=base, default row='PREPASS.base' or validated --row) via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), single backend_for per attempt, and Core sessions.start + M1 manifest prompt; OpenCode and Claude receive explicit caller cwd or CAST_CWD with native prompt contracts preserved.,
+#   comment=Create a seat base through the existing chooser and admitted two-transaction owner, using prepare_launch_inputs for cast model/effort/agent/cwd/doctrine while preserving manifest M1, row, pool observations, rung progress and warm-base lifetime.,
 # ]
 def cmd_create(
     a: argparse.Namespace,
@@ -4212,23 +4231,15 @@ def cmd_create(
             record_refusal: bool,
         ) -> dict[str, Any]:
             engine = _route_once(choice.agent, choice.model)
-            validated = _validate_engine_launch_choice(
+            launch_inputs = prepare_launch_inputs(
                 engine,
+                mode="cast",
                 agent=choice.agent,
                 model=choice.model,
                 variant=choice.variant,
+                cwd=getattr(a, "cwd", None),
                 allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
             )
-            eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
-            eff_req_model = validated["canonical_model"]
-            eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
-            eff_agent = validated.get("agent") or choice.agent
-            eff_cwd = (
-                (getattr(a, "cwd", None) or str(CAST_CWD))
-                if engine in ("claude", "opencode")
-                else (getattr(a, "cwd", None) if engine == "antigravity" else None)
-            )
-            eff_prompt = _compose_system_prompt(engine, mode="cast", agent=eff_agent)
             return dispatch_two_tx(
                 store=target_store,
                 room=target_room,
@@ -4239,13 +4250,9 @@ def cmd_create(
                 body=body,
                 m1_key=m1_key,
                 delivery="steer",
-                model=eff_model,
-                requested_model=eff_req_model,
                 requested_ladder=choice.ladder,
                 requested_rung=choice.rung,
-                variant=eff_effort,
                 title=f"base ({a.role}) · {a.program}",
-                agent=eff_agent,
                 row=create_row,
                 no_auto_resume=True,
                 close_on_done=0,
@@ -4253,8 +4260,7 @@ def cmd_create(
                 env=env,
                 catalog=eff_catalog,
                 host=host,
-                cwd=eff_cwd,
-                system_prompt=eff_prompt,
+                **launch_inputs,
                 pool=choice.pool,
                 pool_read=merged_pool_read,
                 config_path=config_path,
@@ -4514,7 +4520,7 @@ def cmd_fork(
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dispatch a fresh worker or lead through the existing chooser, F3/X11 and two-transaction owner; OpenCode and Claude receive caller cwd or CAST_CWD. Preserve lead/keep-open lifetime, typed message_id/ring_id/ring_to receipts, listed-job support and delivery watch.,
+#   comment=Dispatch a fresh worker or lead through the existing chooser, F3/X11 and two-transaction owner with the shared prepared cast fields; preserve caller cwd, role-matched doctrine, pool/ladder facts, lead/keep-open lifetime, typed receipts and delivery watch.,
 # ]
 def cmd_dispatch(
     a: argparse.Namespace,
@@ -4551,23 +4557,15 @@ def cmd_dispatch(
             record_refusal: bool,
         ) -> dict[str, Any]:
             engine = _route_once(choice.agent, choice.model)
-            validated = _validate_engine_launch_choice(
+            launch_inputs = prepare_launch_inputs(
                 engine,
+                mode="cast",
                 agent=choice.agent,
                 model=choice.model,
                 variant=choice.variant,
+                cwd=getattr(a, "cwd", None),
                 allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
             )
-            eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
-            eff_req_model = validated["canonical_model"]
-            eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
-            eff_agent = validated.get("agent") or choice.agent
-            eff_cwd = (
-                (getattr(a, "cwd", None) or str(CAST_CWD))
-                if engine in ("claude", "opencode")
-                else (getattr(a, "cwd", None) if engine == "antigravity" else None)
-            )
-            eff_prompt = _compose_system_prompt(engine, mode="cast", agent=eff_agent)
             return dispatch_two_tx(
                 store=target_store,
                 room=target_room,
@@ -4578,13 +4576,9 @@ def cmd_dispatch(
                 body=body,
                 m1_key=m1_key,
                 delivery="queue" if getattr(a, "queue", False) else "steer",
-                model=eff_model,
-                requested_model=eff_req_model,
                 requested_ladder=choice.ladder,
                 requested_rung=choice.rung,
-                variant=eff_effort,
                 title=getattr(a, "title", None),
-                agent=eff_agent,
                 row=getattr(a, "row", None),
                 target=getattr(a, "target", None),
                 no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
@@ -4594,8 +4588,7 @@ def cmd_dispatch(
                 attested_job_start=attested_job_start,
                 catalog=eff_catalog,
                 host=host,
-                cwd=eff_cwd,
-                system_prompt=eff_prompt,
+                **launch_inputs,
                 pool=choice.pool,
                 pool_read=merged_pool_read,
                 config_path=config_path,
@@ -4644,7 +4637,7 @@ def cmd_dispatch(
 #   id=oc-seat@cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start a quick worker/helper, standing role (emitting canonical role='standing' and normalized role:<name> seat while keeping the specific standing role for choose_seat ladder lookup), explicit OpenCode context fork or Manager self-fork through the existing chooser and F3 admission; keeps parent/row inheritance, typed message_id/ring_id/ring_to receipts and delivery watch. Fresh OpenCode and Claude receive QUICK_DIR, and fresh/fork M1 covering-stop guidance matches close_on_done so warm seats remain open.,
+#   comment=Start quick workers/helpers and standing holders through the existing chooser and shared prepared quick fields; preserve parent/row/pool facts, native fork paths, canonical standing role/seat and typed receipts, with M1 covering-stop guidance matching close_on_done.,
 # ]
 def cmd_quick(
     a: argparse.Namespace,
@@ -4815,23 +4808,15 @@ def cmd_quick(
             record_refusal: bool,
         ) -> dict[str, Any]:
             engine = _route_once(choice.agent, choice.model)
-            validated = _validate_engine_launch_choice(
+            launch_inputs = prepare_launch_inputs(
                 engine,
+                mode="quick",
                 agent=choice.agent,
                 model=choice.model,
                 variant=choice.variant,
+                cwd=getattr(a, "cwd", None),
                 allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
             )
-            eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
-            eff_req_model = validated["canonical_model"]
-            eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
-            eff_agent = validated.get("agent") or choice.agent
-            eff_cwd = (
-                (getattr(a, "cwd", None) or str(QUICK_DIR))
-                if engine in ("claude", "opencode")
-                else (getattr(a, "cwd", None) if engine == "antigravity" else None)
-            )
-            eff_prompt = _compose_system_prompt(engine, mode="quick", agent=eff_agent)
             return dispatch_two_tx(
                 store=target_store,
                 room=target_room,
@@ -4843,13 +4828,9 @@ def cmd_quick(
                 m1_key=m1_key,
                 delivery="queue" if getattr(a, "queue", False) else "steer",
                 parent=parent_seat,
-                model=eff_model,
-                requested_model=eff_req_model,
                 requested_ladder=choice.ladder,
                 requested_rung=choice.rung,
-                variant=eff_effort,
                 title=getattr(a, "title", None),
-                agent=eff_agent,
                 row=getattr(a, "row", None),
                 target=getattr(a, "target", None),
                 standing_role=norm_standing,
@@ -4861,8 +4842,7 @@ def cmd_quick(
                 attested_job_start=attested_job_start,
                 catalog=eff_catalog,
                 host=host,
-                cwd=eff_cwd,
-                system_prompt=eff_prompt,
+                **launch_inputs,
                 pool=choice.pool,
                 pool_read=merged_pool_read,
                 config_path=config_path,

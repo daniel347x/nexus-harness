@@ -1311,7 +1311,7 @@ def _booted() -> float | None:
 #   id=oc-engine@daily_brief,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Build the Destination 2 act-5 daily pass first message with canonical stable_entry paths, live systemd/Room checks, landed-vs-live drift inspection, and closing stop --close instruction (zero folder scan, heartbeat, or episode memory reads).,
+#   comment=Build the act-5 daily assignment with explicit report/evidence folder and absolute report path independent of session Location, canonical stable_entry commands, systemd/Room and landed-vs-live checks, and the existing closing stop; no folder scan, heartbeat or episode reads.,
 # ]
 def daily_brief(run: str, folder: Path, now: float, booted: float | None) -> str:
     """Compose the daily pass's first input (ends with `stop --close` instruction per Design §5.1 act 5)."""
@@ -1320,7 +1320,7 @@ def daily_brief(run: str, folder: Path, now: float, booted: float | None) -> str
     oc = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
     return "\n".join(
         [
-            f"Daily pass {run} · run folder {folder}",
+            f"Daily pass {run} · report/evidence folder {folder}",
             f"Now {_at(now)}" + (f"; this machine booted {_at(booted)}" if booted else "") + ".",
             f"Run every oc_* command as {oc} ‹name›; never python on a script.",
             "",
@@ -1350,7 +1350,7 @@ def daily_brief(run: str, folder: Path, now: float, booted: float | None) -> str
 #   id=oc-engine@_default_start_daily_seat,
 #   slice_labels=opc-engine-check,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Start one admitted daily seat through dispatch_two_tx with the explicit run folder on every engine, preserving job attestation, chooser policy and the closing-stop brief.,
+#   comment=Start one admitted daily seat through shared prepared quick inputs and dispatch_two_tx; OpenCode uses the existing outside-home worker Location while the report/evidence folder stays explicit in M1, other engines retain their selected cwd, and job attestation, chooser facts and lifetime stay unchanged.,
 # ]
 def _default_start_daily_seat(
     *,
@@ -1380,18 +1380,14 @@ def _default_start_daily_seat(
         catalog=eff_catalog,
     )
     engine = oc_seat._route_once(choice.agent, choice.model)
-    validated = oc_seat._validate_engine_launch_choice(
+    launch_inputs = oc_seat.prepare_launch_inputs(
         engine,
+        mode="quick",
         agent=choice.agent,
         model=choice.model,
         variant=choice.variant,
+        cwd=None if engine == "opencode" else str(folder),
     )
-    eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
-    eff_req_model = validated["canonical_model"]
-    eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
-    eff_agent = validated.get("agent") or choice.agent
-    eff_cwd = str(folder)
-    eff_prompt = oc_seat._compose_system_prompt(engine, mode="quick", agent=eff_agent)
     return oc_seat.dispatch_two_tx(
         store=store,
         room=room,
@@ -1403,13 +1399,9 @@ def _default_start_daily_seat(
         m1_key=f"engine-daily:{run_id}",
         delivery="steer",
         parent=None,
-        model=eff_model,
-        requested_model=eff_req_model,
         requested_ladder=choice.ladder,
         requested_rung=choice.rung,
-        variant=eff_effort,
         title=f"Daily pass {run_id}",
-        agent=eff_agent,
         row="MGR_TOOL",
         target=DAILY_SEAT["context_target"],
         no_auto_resume=True,
@@ -1418,8 +1410,7 @@ def _default_start_daily_seat(
         env=env,
         attested_job_start=True,
         catalog=eff_catalog,
-        cwd=eff_cwd,
-        system_prompt=eff_prompt,
+        **launch_inputs,
     )
 
 

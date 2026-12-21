@@ -41,6 +41,12 @@ from engine.store import Store  # noqa: E402
 from engine.supervision import schema as supervision_schema  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _offline_instruction_entries(monkeypatch):
+    """New role doctrine uses a private PUT leaf beside the native-create fakes."""
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
+
+
 def _make_full_store(db_path: Path | None = None) -> tuple[Store, Room]:
     store = Store.memory() if db_path is None else Store.open(db_path, create=True)
     state_schema.ensure(store)

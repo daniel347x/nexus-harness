@@ -154,9 +154,11 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    NEXUS `system.archives.list` reads the intended Workflowy archive folder.
 
 8. **WSL · first OpenCode service and payload proxy start.** First create the
-   user-owned, writable quick-worker doctrine directory:
+   user-owned, writable shared managed-worker native Location:
    `sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0755 /var/lib/opencode-companion/quick-worker`.
-   The installer preflights this directory before any installed-file mutation.
+   This explicit act creates the default OpenCode native Location used by
+   quick, cast, standing and daily sessions; it is not a doctrine-install
+   prerequisite, and no launch-time directory fallback is added.
    Install the payload
    proxy system unit (`oc-payload-proxy.service`) as the setup user (staging
    first because `proxy/oc_payload_proxy.sh install` writes to `--unit-dir`
@@ -175,9 +177,12 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    when OpenCode is not running**. It probes the master config (`prompt_composer`
    strict validation plus throwaway server), installs rendered `opencode.json`
    referencing the bound plugin directory, catalog-rendered OpenCode agents,
-   and strict `prompt_composer` doctrine: worker instructions at `~/AGENTS.md`
-   and quick-worker instructions at `/var/lib/opencode-companion/quick-worker/AGENTS.md`
-   (leaving any legacy quick-worker file untouched).
+   and strict `prompt_composer` worker guidance at `~/AGENTS.md` (retained for
+   Conductor, TUI and explicit-home readers). The known quick-worker
+   `AGENTS.md` at `/var/lib/opencode-companion/quick-worker` is retired when
+   present (absent is already retired; the directory is not removed); OpenCode
+   quick, cast, Desk and Grill role doctrine is composed at launch and delivered
+   as one native `launch-doctrine` entry.
    It removes legacy copied companion plugins while preserving foreign plugins, reloads
    `oc-payload-proxy.service`, and starts the registered OpenCode service with
    its loopback settings. `--activate` is for updating a running service without

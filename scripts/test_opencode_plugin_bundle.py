@@ -522,13 +522,12 @@ def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path:
         assert s.install_files() is True
 
     worker_doctrine = prompt_composer.compose("opencode_worker_doctrine", strict=True)["text"]
-    quick_doctrine = prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]
     assert (user_home / "AGENTS.md").read_text(encoding="utf-8") == worker_doctrine
-    assert (quick_dir / "AGENTS.md").read_text(encoding="utf-8") == quick_doctrine
+    assert quick_dir.is_dir(), "the shared worker Location directory must remain after installation"
+    assert not (quick_dir / "AGENTS.md").exists(), "the retired managed quick carrier must not be installed"
     assert not (user_home / ".local/share/opencode-companion/quick-worker/AGENTS.md").exists()
-    for doctrine in (worker_doctrine, quick_doctrine):
-        assert "<!-- @slot:" not in doctrine and "<!-- @end:" not in doctrine
-        assert "<!-- opencode-only" not in doctrine and "<!-- worker-only" not in doctrine
+    assert "<!-- @slot:" not in worker_doctrine and "<!-- @end:" not in worker_doctrine
+    assert "<!-- opencode-only" not in worker_doctrine and "<!-- worker-only" not in worker_doctrine
 
     remaining = sorted(p.name for p in (cfg_home / "plugins").iterdir())
     assert remaining == ["foreign-custom.ts"]

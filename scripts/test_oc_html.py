@@ -533,6 +533,7 @@ def test_emitted_start_walks_real_prose_writers_ladder_across_closures_exclusion
         return {'id': f"ses_oc_report_{oc_seq['n']}"}
 
     monkeypatch.setattr(oc_client, 'oc_create_session', fake_create_session)
+    monkeypatch.setattr(oc_client, 'oc_put_instruction_entry', lambda *args, **kwargs: (204, None))
 
     def _open_and_parse(*, program='[ap:PROGAA]', under=None, extra_args=()):
         receipt = {}

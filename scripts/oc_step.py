@@ -235,7 +235,7 @@ def _build_m1_body(
 #   id=oc-step@run_step,
 #   slice_labels=opc-seat-lifecycle,opc-program-core,
 #   kind=ast,
-#   comment=Dispatch keyed jobs through the existing admitted chooser and two-transaction owner, with caller cwd or CAST_CWD on OpenCode; preserve program-seat authority, typed receipts, queue semantics and idempotent M1-key recovery.,
+#   comment=Dispatch keyed jobs through the existing chooser, shared prepared cast inputs and two-transaction owner; preserve explicit cwd, role doctrine, program-seat authority, pool facts, typed receipts, queue semantics and idempotent M1-key recovery.,
 # ]
 def run_step(
     program: str,
@@ -342,23 +342,15 @@ def run_step(
                     catalog=eff_catalog,
                 )
                 engine = oc_seat._route_once(choice.agent, choice.model)
-                validated = oc_seat._validate_engine_launch_choice(
+                launch_inputs = oc_seat.prepare_launch_inputs(
                     engine,
+                    mode="cast",
                     agent=choice.agent,
                     model=choice.model,
                     variant=choice.variant,
+                    cwd=job["cwd"],
                     allow_gpt62=job["allow_gpt62"],
                 )
-                eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
-                eff_req_model = validated["canonical_model"]
-                eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
-                eff_agent = validated.get("agent") or choice.agent
-                eff_cwd = (
-                    (job["cwd"] or str(oc_seat.CAST_CWD))
-                    if engine in ("claude", "opencode")
-                    else (job["cwd"] if engine == "antigravity" else None)
-                )
-                eff_prompt = oc_seat._compose_system_prompt(engine, mode="cast", agent=eff_agent)
                 body = _build_m1_body(
                     role=role,
                     program=canon_program,
@@ -377,13 +369,9 @@ def run_step(
                     body=body,
                     m1_key=m1_key,
                     delivery="queue" if job["queue"] else "steer",
-                    model=eff_model,
-                    requested_model=eff_req_model,
                     requested_ladder=choice.ladder,
                     requested_rung=choice.rung,
-                    variant=eff_effort,
                     title=job["title"],
-                    agent=eff_agent,
                     row=job["row"],
                     target=job["target"],
                     no_auto_resume=job["no_auto_resume"],
@@ -394,8 +382,7 @@ def run_step(
                     host=host,
                     ring_to=f"program:{canon_program}",
                     now=now,
-                    cwd=eff_cwd,
-                    system_prompt=eff_prompt,
+                    **launch_inputs,
                     require_seat=f"program:{canon_program}",
                 )
             except (oc_backend.SeatError, StateRefused, IdentityRefused) as err:

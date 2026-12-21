@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-opencode-sessions`.
 **Related diagrams:** [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [PTY daemon](opc-pty.md) (`opc-pty`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`), [runtime compatibility](opc-runtime-compat.md) (`opc-runtime-compat`), [proxy and plugins](opc-proxy-plugins.md) (`opc-proxy-plugins`), [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`).
-**Status:** After `[ap:KAP9LR]` rev 1 over Before `978a31df3` and carrier integration `d2f3e6e7c`: §2 adds `Room.opencode_input_turn(message_id)`, reading inbox first and correlating `messages.native_id` with the descending native message stream outside the state snapshot. Existing session-wide turn, context, outcome and bulk reads are unchanged. Preserves Launch Phase B (`[ap:X7XMQ5]` rev 3/4), Programs rev 6 canonical effort / selected-session Location discovery / Model.Ref+204 switch, Context Split A, and published Split B failure router/emitter. Source publication, installation and resident activation remain separate. Existing account-switch seam `[ap:UC8EUD]` retains its own changed-dependency review.
+**Status:** After `[ap:KAP9LR]` rev 1 over Before `978a31df3` and carrier integration `d2f3e6e7c`: §2 adds `Room.opencode_input_turn(message_id)`, reading inbox first and correlating `messages.native_id` with the descending native message stream outside the state snapshot. Existing session-wide turn, context, outcome and bulk reads are unchanged. Preserves Programs rev 6 canonical effort / selected-session Location discovery / Model.Ref+204 switch, Context Split A, and published Split B failure router/emitter, and carries `[ap:B4PRIO]` rev 2.1 role-matched launch doctrine through the one native `launch-doctrine` InstructionEntry owner with the shared outside-home worker Location. Source publication, installation and resident activation remain separate. Existing account-switch seam `[ap:UC8EUD]` retains its own changed-dependency review.
 
 OpenCode runs as its own WSL background service (`opencode serve`, loopback origin from `config/transport_routes.json` `opencode_base`, Basic auth from `~/.config/opencode/service.json`). Companion scripts address it solely through `scripts/oc_client.py` (mutations/prompts/live probes) and `scripts/opencode_records.py` (pure conversation/usage decoding), while every managed-state fact lives in `engine.sqlite3` (`Room`).
 
@@ -10,42 +10,47 @@ OpenCode runs as its own WSL background service (`opencode serve`, loopback orig
 
 ```mermaid
 flowchart TD
-    SH["scripts/oc.sh · oc_seat.sh (published snapshot)"]
-    SEAT["scripts/oc_seat.py<br/>fresh _start_engine_session: directory=cwd, no native parentID<br/>explicit system_prompt -> InstructionEntry before Tx1/M1<br/>native oc_fork --before and warm lifetimes preserved"]
-    LAUNCH["oc_launch · oc_quick · oc_step · oc_engine · oc_relay · memory/seats<br/>explicit role directory; managed lineage only in sessions.parent"]
-    STEER["scripts/oc_steer.py · engine.msg.worker<br/>native delivery='steer' or 'queue' · exact msg_ ID"]
-    PACK["scripts/oc_pack.py (stateless library)<br/>manifest compose · warm park · fork_session"]
-    CLI["scripts/oc_client.py<br/>config/transport_routes.json origin · Basic auth · cursor paging<br/>oc_create_session(directory=...) · oc_session · oc_fork(before=...)<br/>oc_switch_model · oc_models · oc_put_instruction_entry (raw status, 204 required)<br/>oc_prompt · oc_interrupt · oc_messages · oc_recent_messages (type=assistant|idle)<br/>oc_inbox · oc_status · probe_delete"]
-    REC["scripts/opencode_records.py (pure decoder)<br/>read_conversation() · read_usage_delta()<br/>used by App, oc_view, and usage_db"]
-    CHG["scripts/oc_chatgpt_accounts.py<br/>use_account() · _status_payload()<br/>activates ChatGPT login route via Room + OpenCode"]
-    CD["oc_launch.CONDUCTOR_CWD<br/>Existing Conductor home choice, named once"]
-    WD["oc_seat.QUICK_DIR<br/>Existing quick-worker destination"]
-    RUN["oc_quick._run_quick<br/>Read owner destinations before existing preflight<br/>Capture worker_directory for fresh OpenCode create"]
-    CHECK["check_runtimes -> validate_quick_runtime<br/>Existing Conductor and optional installed-worker checks only<br/>Required separate directories; optional agent before exact model check"]
-    COND["birth_program -> _start_conductor_no_input<br/>POST session: directory = str(CONDUCTOR_CWD)"]
-
-    subgraph OC["OpenCode Background Service (127.0.0.1:4096)"]
-        API["POST /api/session: location.directory, no managed parentID<br/>PUT /api/experimental/session/ID/instructions/entries/KEY<br/>Native fork: parent_id=NULL, fork_session_id=source, copied entries<br/>/api/model?location[directory]=… · /api/session/ID · /api/session/ID/{fork,model,prompt,message?type=assistant|idle,inbox,abort}<br/>/api/session/active · /api/info · /api/mcp"]
-        DISC["ConfigInstructionPlugin discovers by Location<br/>QUICK_WORKER_DIR outside home -> quick AGENTS.md only<br/>home -> worker AGENTS.md; Manager -> manager-sessions"]
-        CATALOG["Native Location middleware<br/>Model and agent services at the explicit directory<br/>No default catalog substitution"]
-        EXEC["RunCoordinator / Execution<br/>native inbox (steer: next step · queue: next turn)<br/>directory plugins C/plugins/*.ts (incl. runon-safeguard.ts)"]
-        DB[("OpenCode SQLite store<br/>persistent ses_ records & typed messages")]
+    SH["oc.sh / oc_seat.sh · published snapshot"]
+    LAUNCH["Existing launch adapters<br/>Chosen engine, declared mode and explicit/captured inputs"]
+    PREP["prepare_launch_inputs<br/>Role-matched doctrine and actual session Location"]
+    SEAT["_start_engine_session<br/>Fresh create: directory=cwd, no native parentID<br/>One launch-doctrine PUT for explicit prepared text"]
+    STEER["Mail / oc_steer<br/>Ordinary exact M1 and later input"]
+    CLI["oc_client<br/>Existing create, entry, fork, prompt and interrupt adapters"]
+    REC["opencode_records<br/>Pure conversation and usage decoding"]
+    CHG["Existing account/model controls<br/>Unchanged owners"]
+    CD["Conductor home Location<br/>Existing home guidance preserved"]
+    WD["Shared worker Location outside home<br/>QUICK_DIR = CAST_CWD owner alias<br/>Default quick/cast/standing/daily; no quick AGENTS file"]
+    RUN["oc_quick captures checked worker directory"]
+    CHECK["Existing model/agent checks at actual role directories"]
+    EVID["Daily folder beside engine store<br/>Evidence and absolute report path, not session Location"]
+    DAILY["OpenCode daily launch<br/>Shared quick default plus explicit evidence assignment"]
+    EXPLICIT["Explicit cwd remains unchanged<br/>Home discovery coexistence is precisely tolerated"]
+    subgraph OC["OpenCode Native Ownership"]
+        API["Existing session creation and InstructionEntry PUT<br/>Managed lineage remains in Room"]
+        CATALOG["Location-scoped native model, agent and MCP catalogs"]
+        DISC["ConfigInstructionPlugin / InstructionDiscovery<br/>Project guidance and remaining home readers preserved"]
+        ENTRY["InstructionEntry.load<br/>api/launch-doctrine"]
+        AGENT["AgentInstructions<br/>Short selected agent body"]
+        SELECT["SessionContext.select<br/>Adds discovery + entries + agent<br/>No text filtering, exclusion or automatic override"]
+        EXEC["Native execution, history and instruction epochs"]
+        DB["Native persistent sessions and entries"]
     end
-
-    PRX["Payload proxy :4097 (proxy/oc_payload_proxy.py)<br/>prompt-cache control · 429 backoff · proxy_exchanges ledger"]
-
-    SH --> SEAT & LAUNCH & STEER & CHG
-    SEAT --> PACK --> CLI
-    LAUNCH & STEER & CHG --> CLI
-    CLI --> API --> DISC --> EXEC --> DB
+    PRX["Existing payload proxy / declared direct routes"]
+    SH --> LAUNCH --> PREP --> SEAT --> CLI --> API
+    STEER --> CLI
+    CHG --> CLI
+    WD --> PREP
+    EVID -->|"absolute report/evidence paths"| DAILY --> PREP
+    WD --> DAILY
+    EXPLICIT --> PREP
+    API --> CATALOG & DISC & ENTRY & AGENT
+    CD --> DISC
+    DISC & ENTRY & AGENT --> SELECT --> EXEC --> DB
     EXEC --> PRX
     DB --> REC
     CD & WD --> RUN --> CHECK
-    CHECK -->|"oc_models(directory=...) and encoded agent GET"| CLI
-    API --> CATALOG
-    CD --> COND --> CLI
-    RUN --> COND
-    RUN -->|"fresh worker: captured worker_directory"| SEAT
+    RUN -->|"captured fresh worker cwd"| PREP
+    CHECK --> CLI
 ```
 Lifecycle After, [ap:40QKKD] rev 3: OpenCode keeps its native session on disk
 while the companion roster says running or stopped. It has no per-session
@@ -70,8 +75,8 @@ flowchart LR
 - **Base labels and warming:** `idx_sessions_open_label` is unique on recorded running rows. A stopped labelled session may resume unless a newer running row has taken its label; that conflict is reported, not guessed away. Claude retained bases remain owned by `warm_bases`; OpenCode uses its existing native warm and label acts.
 - **Exact delivery & `I-8`/`I-9`:** OpenCode exposes no per-session OS PID; `Room` records `sessions.engine = 'opencode'` with exact `msg_` prompt IDs matched against native inbox/history, native `delivery = 'queue'` / `'steer'`, and `oc_seat._stop_session_engine` delegating session abort on close.
 - **OpenCode effort, fork overrides, selected-session Location discovery & model switch (`[ap:8N52GQ]` rev 6):** `sessions.start` records validated canonical requested `sessions.effort` when sent in `oc_create_session`'s `model.variant` (honestly `NULL` when model/agent has none); every native `oc_fork` inherits `base_row.get("effort")` (`NULL` if parent had `NULL`); explicit `cmd_fork --base --variant <V>` overrides (when `V != base_row.get("effort")`) require recorded base `requested_model` pre-effect (`model_not_known` otherwise) and execute the existing two-tx `begin_opencode_model_switch` → `oc_client.oc_switch_model` → `complete_opencode_model_switch` act inside `dispatch_two_tx`'s existing `try:` strictly after Tx1 and before Tx2 M1 (writing `effort = V` strictly on 2xx, closing/interrupting with zero M1 and `NULL` provenance on failure); desktop OpenCode model discovery resolves the selected session's actual native `Location` via `oc_client.oc_session(sid)["location"]["directory"]` (`GET /api/session/:id`, URL-quoted, zero default timeout, fail-closed `dict` validation) and reads live `GET /api/model?location[directory]=…` through `oc_client.oc_models(directory=...)` (fail-closed `list[dict]` validation, zero default timeout) via stateless `GET /api/opencode/models?id=<sid>` inside `server.py::_opencode_route` (deleting the obsolete default-Location `directory=None` assumption; zero fallback to `process.cwd()`), intersected in `app.js` with `GET /api/app/metadata`'s `models.efforts` (matching OpenCode's per-Location `ModelResolver.withVariant` and `_opencode_model_route`); App `POST /api/opencode/model` (`transcription-pane/server.py::_opencode_model_route`, invoked by desktop `app.js::controlOpenCodeManager` forwarding `selected.variant`) validates `provider/id[#variant]` + optional canonical `variant` pre-Tx1 via `oc_client.parse_model_ref` & `model_catalog.canonical_efforts()`, clears `requested_*` & `effort = NULL` in Tx1, invokes shared `oc_client.oc_switch_model(sid, Model.Ref)` outside SQLite lock (accepting empty `204 No Content` cleanly via `oc_raw`), writes canonical `requested_model` & `effort` strictly on 2xx in Tx2, and maps non-2xx native rejections to `404`/`400`/`503` `opencode_switch_failed` (`503` on transport failure) with `NULL` provenance; OpenCode `--fork-self` and `seat quick --fork-from` inherit parent `effort` unchanged; `sessions.model` stays `NULL` on OpenCode by design (`[ap:JN7YK8]`).
-- **Launch Phase B After:** Room-managed fresh creates forward the caller's absolute directory and omit native `parentID`, eliminating native subagent wakes and Location override while retaining Room `sessions.parent`. Native `oc_fork` is unchanged, including explicit `before`, full context, copied entries and top-level fork lineage. An explicit memory system prompt uses `oc_put_instruction_entry(..., "memory-doctrine", ...)`, requiring 204 before Tx1 and M1; a failed PUT leaves no managed row or input and only a best-effort-interrupted empty native remnant. UP-20 pins that experimental route. This source view does not prove Manager activation or provider-bound bytes.
-- **Revision 4 private After extension:** each already checked role's decoded model GET directory equals its actual fresh POST `location.directory`; the optional worker agent GET uses the same worker directory. The Conductor uses `CONDUCTOR_CWD`, and the fresh worker reuses `_run_quick`'s captured `worker_directory`. Native forks, previously unchecked routes, allocator attempts, Model.Ref, variant rules and native later errors are unchanged. Catalog observation is not a reservation. No stored OpenCode cwd or Location, fallback catalog, new gate or move is introduced. The selected-session Programs reader and Context extractor remain separate owners. This private source view is neither held main publication nor running adoption proof.
+- **Launch doctrine carriage (`[ap:B4PRIO]` rev 2.1):** Room-managed fresh creates forward the caller's chosen directory unchanged and omit native `parentID`, eliminating native subagent wakes and Location override while retaining Room `sessions.parent`. `prepare_launch_inputs` is the one validation, cwd and composition interface; `_compose_system_prompt` selects the role-matched profile for quick, cast, Desk run and Desk Grill on every engine. `_start_engine_session` is the single explicit delivery implementation: a fresh OpenCode session receives the prepared text as one `launch-doctrine` InstructionEntry PUT after fresh native creation and before managed birth/M1, requiring HTTP 204; the same neutral key covers existing custom memory prompts. A failed PUT best-effort interrupts the empty native remnant and leaves no managed row or M1 input, never a fallback channel. Default OpenCode quick, cast, standing and daily sessions share the outside-home worker Location (`QUICK_DIR` = `CAST_CWD`); default Desk run/Grill use `REPO`, explicit cwd is forwarded unchanged, and Conductor/TUI home guidance is retained. Native discovery and entries are additive: default workers have the role entry, not a home file; an explicit cwd at or under home also discovers the retained home AGENTS file, with cast duplicating its worker doctrine while quick and Desk modes receive it alongside their role-matched launch doctrine (precisely tolerated). No text filtering, exclusion, plugin, new gate, retry, timeout or fallback carrier is added. Native `oc_fork` inherits native entries and top-level fork lineage; resumes do not resend doctrine and existing sessions are not renamed or backfilled. OpenCode `sessions.prompt_source` remains `NULL` honestly: companion has no OpenCode row attestation write for prepared doctrine, which is neither absence of an explicit entry nor a provider-loading receipt. UP-20 pins that experimental route. This source view does not prove Manager activation or provider-bound bytes.
+- **Location alignment:** each already checked role's decoded model GET directory equals its actual fresh POST `location.directory`; the optional worker agent GET uses the same worker directory. The Conductor uses `CONDUCTOR_CWD`, and the fresh worker reuses `_run_quick`'s captured `worker_directory`. Native forks, previously unchecked routes, allocator attempts, Model.Ref, variant rules and native later errors are unchanged. Catalog observation is not a reservation. No stored OpenCode cwd or Location, fallback catalog, new gate or post-create move is introduced. The selected-session Programs reader and Context extractor remain separate owners. This private source view is neither held main publication nor running adoption proof.
 
 ## 2. Live `(b)` OpenCode reads in Room: session-wide context and per-input turn
 
@@ -138,7 +143,7 @@ sequenceDiagram
 
 | Control | Source path | Behavior |
 |---|---|---|
-| Candidate probe & install | `opencode_server.py::probe_candidate_config`, `install_files` | Validates all 12 `prompt_slots.toml` profiles (`strict=True`), renders 145 agents in memory from `config/agents.toml`, loads `C/plugins` directory package, refuses bad candidate config before touching running service. |
+| Candidate probe & install | `opencode_server.py::probe_candidate_config`, `install_files` | Validates all 19 `prompt_slots.toml` profiles (`strict=True`), renders 145 agents in memory from `config/agents.toml`, loads `C/plugins` directory package, refuses bad candidate config before touching running service. |
 | Native contract upgrade pins | `scripts/oc_upgrade_checks.py` (`UP-04`, `UP-13`) | Reference-resolved OpenAPI pins protecting type-filtered `GET /api/session/{sessionID}/message` (`assistant`/`idle`), `Session.Message.Assistant.{model,finish,error,tokens}`, `Session.Message.Idle.{outcome,error}`, `Session.StructuredError`, and `GET /api/model` `Model.Info.limit.{context,input}`. |
 | Stop-gated restart CLI | `restart_oc_server.sh` → `opencode_server.py` | `--after-stop --key KEY`, `--cancel-request ID --reason TEXT`, `--recover-run RUN_ID`, `--request-status [ID]`, `--drain-ready`, `--install-restart-unit` (`scripts/systemd/oc-opencode-restart.{service,timer}`). Read status exclusively via `Room.opencode_restart_request(s)`. |
 | ChatGPT account switch | `scripts/oc_chatgpt_accounts.py` | `use_account` / `_status_payload` over `Room` and OpenCode activation routes (zero private switch database). |

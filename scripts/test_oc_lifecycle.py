@@ -45,6 +45,12 @@ import oc_standing
 import seat_roles
 
 
+@pytest.fixture(autouse=True)
+def _offline_instruction_entries(monkeypatch):
+    """Keep the native PUT leaf private beside the existing native-create fakes."""
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
+
+
 NOW = 100_000.0
 ENGINES = ("claude", "antigravity", "opencode")
 ROLE_LIMITS = {

@@ -137,6 +137,11 @@ def test_default_start_daily_seat_calls_posture_chooser_and_unpacks_seat_choice(
             return {"id": f"ses_daily_real_{len(create_calls)}"}
 
         monkeypatch.setattr(oc_client, "oc_create_session", _fake_create_session)
+        entries = []
+        monkeypatch.setattr(
+            oc_client, "oc_put_instruction_entry",
+            lambda sid, key, text: (entries.append((sid, key, text)) or (204, None)),
+        )
         monkeypatch.setattr(
             oc_backend,
             "connect",
@@ -170,10 +175,16 @@ def test_default_start_daily_seat_calls_posture_chooser_and_unpacks_seat_choice(
         assert dispatch_calls[0]["requested_ladder"] is None
         assert dispatch_calls[0]["requested_rung"] is None
         assert dispatch_calls[0]["variant"] == oc_engine.DAILY_SEAT["effort"]
-        assert dispatch_calls[0]["cwd"] == str(folder)
-        assert dispatch_calls[0]["system_prompt"] is None
+        assert dispatch_calls[0]["cwd"] == str(oc_seat.QUICK_DIR)
+        assert dispatch_calls[0]["system_prompt"] == oc_seat._compose_system_prompt(
+            "opencode", mode="quick", agent=oc_engine.DAILY_SEAT["agent"],
+        )
         assert dispatch_calls[0]["attested_job_start"] is True
         assert len(create_calls) == 1
+        assert create_calls[0]["directory"] == str(oc_seat.QUICK_DIR)
+        assert entries[0] == (
+            "ses_daily_real_1", "launch-doctrine", dispatch_calls[0]["system_prompt"],
+        )
 
         row1 = store.read(
             "SELECT engine, started_by_job, close_on_done FROM sessions WHERE id = 'ses_daily_real_1'"
@@ -203,6 +214,10 @@ def test_default_start_daily_seat_calls_posture_chooser_and_unpacks_seat_choice(
             assert res["session"] == "ses_daily_real_2"
             assert len(choose_calls) == 2
             assert len(create_calls) == 2
+            assert create_calls[1]["directory"] == str(oc_seat.QUICK_DIR)
+            assert res["folder"] == str(tmp_path / "daily" / res["run"])
+            assert str(Path(res["folder"]) / "report.md") in res["brief"]
+            assert (Path(res["folder"]) / "brief.md").is_file()
 
             row2 = store2.read(
                 "SELECT engine, started_by_job, close_on_done FROM sessions WHERE id = 'ses_daily_real_2'"

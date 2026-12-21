@@ -638,6 +638,7 @@ def test_standing_roles_config_validation_and_birth_context_target(
             lambda *, directory: [{"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500_000}}],
         )
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **_kw: {"id": "ses_inbox_new_1"})
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *args, **kwargs: (204, None))
 
         prim_env = {
             "CC_CONTEXT_EXECUTION_ID": "cc-prim-1",

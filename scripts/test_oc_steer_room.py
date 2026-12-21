@@ -3679,6 +3679,7 @@ def test_no_reply_notice_to_manager_records_in_desk_without_waking_stopped_sende
         )
         mark_passed(relay["relay_message_id"], "ses_notice_desk", 1)
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_notice_run"})
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
         run_id = "DK-20261221-000461"
         started = desk.start_run(
             "ses_notice_desk", [relay["relay_message_id"]], run_id=run_id,

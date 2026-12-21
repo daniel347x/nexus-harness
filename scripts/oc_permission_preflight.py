@@ -12,6 +12,7 @@ import math
 import posixpath
 import re
 import time
+from pathlib import Path
 from urllib.parse import urlencode, quote
 
 from oc_client import oc_raw
@@ -19,7 +20,9 @@ import agent_catalog
 
 REPOS = "/mnt/e/__daniel347x/__Dan_Root/__repos"
 QUICK_LOCATION = str(agent_catalog.QUICK_WORKER_DIR)
-DEFAULT_LOCATIONS = (REPOS + "/manager-sessions", "/home/daniel347x", QUICK_LOCATION)
+# Home remains a real Conductor/TUI/explicit-cwd observation scope, not the cast
+# default. Quick, cast, standing and daily share the existing worker Location.
+DEFAULT_LOCATIONS = (REPOS + "/manager-sessions", str(Path.home()), QUICK_LOCATION)
 README_PATH = REPOS + "/opencode-companion/README.md"
 LOCAL_COMMAND = "printf 'LOCAL_PERMISSION_SENTINEL\\n'"
 SSH_COMMAND = "python3 -c \"print('SSH_INLINE_SENTINEL')\""

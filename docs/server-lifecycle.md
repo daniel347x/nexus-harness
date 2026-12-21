@@ -18,10 +18,10 @@ mode is refused (exit 2) before anything runs.
 
 ## Activate changes without a restart
 
-On first setup, create the user-owned, writable quick-worker doctrine directory in WSL:
+On first setup, create the user-owned, writable shared managed-worker native Location in WSL:
 `sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0755 /var/lib/opencode-companion/quick-worker`.
-The installer preflights this directory before any installed-file mutation.
-This is the installer's directory preflight, not session admission.
+This explicit act creates the default OpenCode native Location used by quick, cast, standing and daily
+sessions. It is not a doctrine-install prerequisite, a launch-time mkdir fallback or session admission.
 
 Install this repo's files while sessions keep running, from PowerShell:
 
@@ -31,13 +31,28 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 
 Edit the repository copies, commit and push, then run `--activate`. It runs the same throwaway-server check as a
 restart **before routine installation**, then uses the same installer for `config/opencode.json`, strict `prompt_composer`
-outputs (`~/AGENTS.md` and `/var/lib/opencode-companion/quick-worker/AGENTS.md`, leaving any legacy quick-worker file untouched) and rendered
-OpenCode agents from `config/agents.toml` + `agents/prompts/`. Its plugin handling removes legacy copied companion
+home worker guidance at `~/AGENTS.md` (retained for Conductor, TUI and explicit-home readers), rendered
+OpenCode agents from `config/agents.toml` + `agents/prompts/`, and retirement of the known managed quick-worker
+`AGENTS.md` at `/var/lib/opencode-companion/quick-worker` when present (absent is already retired; the shared
+Location directory is not removed). OpenCode quick, cast, Desk and Grill role doctrine is composed at launch and
+delivered as one native `launch-doctrine` entry. Its plugin handling removes legacy copied companion
 files rather than copying `plugins/*.ts`. The candidate handler can move specifically identified
 installed foreign-plugin load failures into a dated backup and probe again before its final judgment.
 A later refusal is not proof of zero filesystem effects; it means routine installation and live config reload did
 not follow that failed judgment. The previous config is kept as `opencode.json.bak-prev-sync`; the installer reports which files
 changed and verifies the active companion plugin RPC bundle.
+
+For the `[ap:B4PRIO]` rev 2.1 doctrine-delivery change, the required operational order is: publish the accepted
+companion revision to `origin/main`; reload already-loaded Python launch consumers onto that publication, including
+`oc-engine.service` and any old snapshot-bound launch pass (an already running `oc-boom.service` pass launches
+snapshot-bound `view_run` children, so it and any old in-flight launch process must finish or adopt its normal
+new-source invocation, or be reloaded through its existing owner), before retiring their discovery carrier; then run
+the ordinary `restart_oc_server.sh --activate` installation. A push is not proof of resident loading. The native
+InstructionEntry endpoint already exists, so this fix needs no OpenCode process replacement, proxy restart, database
+migration or Claude/Neon host restart merely to deliver the newly composed strings. **Tolerated:** during the brief
+ordered cutover, a post-publication/pre-activation `QUICK_DIR` launch may load both its old file and entry, and an
+older `QUICK_DIR` worker may receive the native file-removal notice at activation; no retrofit or multi-phase rollout
+machinery is added.
 
 Installed plugin and agent sources have native reload paths; copying a file is not proof that a particular session received
 its new bytes. The current versioned OpenCode source selects context before a model step and can admit changed sources as
@@ -322,15 +337,18 @@ The script:
    OpenCode agent files rendered in memory by `agent_catalog` from `config/agents.toml` +
    `agents/prompts/` into `~/.config/opencode/agents/` (Claude Code and Antigravity agents are never installed;
    obsolete companion-managed files are removed by their inline header while foreign agent files are preserved), and
-   strict `prompt_composer` outputs (`opencode_worker_doctrine` → `~/AGENTS.md` and `opencode_quick_doctrine` →
-   `agent_catalog.QUICK_WORKER_DIR/AGENTS.md` at `/var/lib/opencode-companion/quick-worker`).
-   The quick directory is checked for existence and writability before installed mutations;
-   the existing legacy quick-worker file is left untouched. It removes legacy copied companion plugins,
+   strict `prompt_composer` home worker guidance (`opencode_worker_doctrine` → `~/AGENTS.md`, retained for
+   Conductor, TUI and explicit-home readers). The installer retires only the known managed quick-worker file at
+   `agent_catalog.QUICK_WORKER_DIR/AGENTS.md` (`/var/lib/opencode-companion/quick-worker`) with
+   `unlink(missing_ok=True)`; absent is already retired, there is no quick-directory preflight, and the shared
+   Location directory is not removed. It removes legacy copied companion plugins,
    preserves foreign plugins and removes any global `~/.config/opencode/AGENTS.md`.
-   Home worker doctrine and quick doctrine are separate installation targets. Fresh `cmd_quick` supplies
-   the explicit `--cwd` or the managed quick directory to the client as `location.directory`, without
-   serializing managed lineage as native `parentID`. Caller arguments and installed files are
-   not proof of effective native instruction loading; inspect the actual session separately.
+   Fresh OpenCode quick, cast, Desk and Grill launches receive prepared role doctrine as one native
+   `launch-doctrine` InstructionEntry PUT after fresh create and before managed birth/M1; default OpenCode
+   quick, cast, standing and daily sessions use the shared worker Location (`QUICK_DIR` = `CAST_CWD`), default
+   Desk run/Grill use `REPO`, an explicit `--cwd` is forwarded unchanged, and OpenCode `sessions.prompt_source`
+   remains `NULL` honestly (not evidence of no entry or a provider-loading receipt). Caller arguments and
+   installed files are not proof of effective native instruction loading; inspect the actual session separately.
    It also installs the non-enabled `oc-opencode.service` before any old-server stop.
 5. Reloads the payload proxy via `systemctl reload oc-payload-proxy.service` when a provider routes through it (first:
    its drain has no deadline, a handoff ticket only 120 s).

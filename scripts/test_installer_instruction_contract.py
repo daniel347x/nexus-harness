@@ -4,11 +4,13 @@ import ast
 from pathlib import Path
 
 
-def test_installer_description_names_managed_only_quick_doctrine_output():
+def test_installer_description_names_shared_location_and_quick_carrier_retirement():
     path = Path(__file__).resolve().parent / "opencode_server.py"
     doc = " ".join(ast.get_docstring(ast.parse(path.read_text(encoding="utf-8"))).split())
+    assert "retires /var/lib/opencode-companion/quick-worker/AGENTS.md with missing_ok=True" in doc
     assert "leaving the existing legacy quick-worker file untouched" in doc
-    assert "/var/lib/opencode-companion/quick-worker/AGENTS.md" in doc
+    assert "The shared worker Location is created by explicit setup, not by an installer or launch fallback" in doc
+    assert "Fresh role doctrine is delivered as a native launch-doctrine entry" in doc
     assert "Phase A also keeps legacy" not in doc
     assert "synced until Phase B" not in doc
 

@@ -52,6 +52,13 @@ from engine.store import Store
 
 REPO = Path(__file__).resolve().parent.parent
 
+
+@pytest.fixture(autouse=True)
+def _offline_instruction_entries(monkeypatch):
+    """Keep explicit instruction transport in the same private Desk world."""
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
+
+
 _CATALOG = {
     "models": {
         "anthropic/claude-opus-5-5": {"family": "claude"},
@@ -249,6 +256,7 @@ def _patch_opencode_sessions(monkeypatch, prefix: str = "ses_run"):
         return {"id": f"{prefix}_{counter['n']}"}
 
     monkeypatch.setattr(oc_client, "oc_create_session", _fake_create)
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
     return counter
 
 

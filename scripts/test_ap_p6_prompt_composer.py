@@ -9,11 +9,12 @@ LOCKED contract: [ap:TYHEJP] rev 5 (§3.2–§3.4, §4 AP-P6, §5 AT-AP10/AT-AP1
   `strict=False` recovery across all 9 fault classes and all 3 nested fault categories (outer fault
   w/ valid inner, inner fault inside valid outer for BOTH `omit` and `keep_default`, and all 3
   illegal nesting shapes).
-- AT-AP11: `prompt_composer.check_all_profiles()` passes with `0` warnings across all 14 declared
-  profiles (6 OpenCode incl. `opencode_conductor` & `opencode_manager`, 5 Claude incl.
-  `claude_manager_quick` on `keep_default`, 3 Antigravity), zero leaked `@slot`/`@end`/`opencode-only`/
-  `worker-only` comments across all 14 profiles AND all 117 `opencode_server.rendered_agent_bytes()`,
-  and zero residual OpenCode markers in the adapted doctrine bodies of the 7 native profiles.
+- AT-AP11: `prompt_composer.check_all_profiles()` passes with `0` warnings across all 19 declared
+  profiles (7 OpenCode incl. `opencode_conductor`, `opencode_manager`, `opencode_desk_run` and
+  `opencode_desk_grill`; 6 Claude; 6 Antigravity incl. `agy_cast_worker`), zero leaked
+  `@slot`/`@end`/`opencode-only`/`worker-only` comments across all 19 profiles AND all 116
+  `opencode_server.rendered_agent_bytes()`, and zero residual OpenCode markers in the adapted
+  doctrine bodies of the 12 native profiles.
 """
 from __future__ import annotations
 
@@ -29,12 +30,14 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 SLOTS_TOML = REPO / "config" / "prompt_slots.toml"
 
-ALL_14_PROFILES = frozenset({
+ALL_PROFILES = frozenset({
     "opencode_worker_doctrine",
     "opencode_quick_doctrine",
     "opencode_conductor",
     "opencode_manager",
     "opencode_manager_gpt",
+    "opencode_desk_run",
+    "opencode_desk_grill",
     "claude_quick_worker",
     "claude_cast_worker",
     "claude_conductor",
@@ -42,13 +45,14 @@ ALL_14_PROFILES = frozenset({
     "claude_desk_run",
     "claude_desk_grill",
     "agy_quick_worker",
+    "agy_cast_worker",
     "agy_conductor",
     "agy_manager",
     "agy_desk_run",
     "agy_desk_grill",
 })
 
-ADAPTED_7_NATIVE_PROFILES = (
+ADAPTED_NATIVE_PROFILES = (
     "claude_quick_worker",
     "claude_cast_worker",
     "claude_conductor",
@@ -56,6 +60,7 @@ ADAPTED_7_NATIVE_PROFILES = (
     "claude_desk_run",
     "claude_desk_grill",
     "agy_quick_worker",
+    "agy_cast_worker",
     "agy_conductor",
     "agy_manager",
     "agy_desk_run",
@@ -526,29 +531,29 @@ def test_at_ap10_all_9_fault_classes_and_outer_inner_illegal_nesting_strict_and_
 
 
 # ---------------------------------------------------------------------------
-# AT-AP11 · All-14-profile zero-drift, zero-leak & residual OpenCode check
+# AT-AP11 · All-19-profile zero-drift, zero-leak & residual OpenCode check
 # ---------------------------------------------------------------------------
 
-def test_at_ap11_all_14_profiles_zero_drift_zero_leak_and_claude_manager_quick_keep_default():
-    """AT-AP11: prompt_composer.check_all_profiles() returns [] across all 14 profiles;
-    all 14 strict compositions have zero leaked markers; 7 native profiles have zero residual
+def test_at_ap11_all_19_profiles_zero_drift_zero_leak_and_native_residuals():
+    """AT-AP11: prompt_composer.check_all_profiles() returns [] across all 19 profiles;
+    all 19 strict compositions have zero leaked markers; 12 native profiles have zero residual
     OpenCode markers in adapted doctrine bodies, excluding intentional native runtime overlays;
-    Conductors omit all worker-only spans and keep all 12 guardrails;
-    claude_manager_quick uses keep_default on all 6 slots."""
+    Conductors omit all worker-only spans and keep all 12 guardrails; retired manager-quick
+    profiles stay absent."""
     pc = _import_prompt_composer()
     assert SLOTS_TOML.is_file(), f"missing {SLOTS_TOML}"
 
     raw_toml = tomllib.loads(SLOTS_TOML.read_text(encoding="utf-8"))
     declared_profiles = set(raw_toml.get("profiles", {}).keys())
-    assert declared_profiles == ALL_14_PROFILES, (
-        f"expected exact 14 profiles, missing={sorted(ALL_14_PROFILES - declared_profiles)}, "
-        f"extra={sorted(declared_profiles - ALL_14_PROFILES)}"
+    assert declared_profiles == ALL_PROFILES, (
+        f"expected exact 19 profiles, missing={sorted(ALL_PROFILES - declared_profiles)}, "
+        f"extra={sorted(declared_profiles - ALL_PROFILES)}"
     )
 
     warnings = pc.check_all_profiles()
     assert warnings == [], f"check_all_profiles() reported warnings: {warnings!r}"
 
-    for profile_id in sorted(ALL_14_PROFILES):
+    for profile_id in sorted(ALL_PROFILES):
         res = pc.compose(profile_id, strict=True)
         text = res["text"]
         assert text.strip(), f"profile {profile_id} rendered empty text"
@@ -558,7 +563,7 @@ def test_at_ap11_all_14_profiles_zero_drift_zero_leak_and_claude_manager_quick_k
 
     # Scan every adapted doctrine part, before intentional native runtime overlays.
     # The all-profile loop above still checks markers across each ENTIRE composed prompt.
-    for profile_id in ADAPTED_7_NATIVE_PROFILES:
+    for profile_id in ADAPTED_NATIVE_PROFILES:
         profile = raw_toml["profiles"][profile_id]
         for part in profile["parts"]:
             if "doc" not in part:

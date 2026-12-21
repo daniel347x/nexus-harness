@@ -12,8 +12,16 @@ import pytest
 
 from memory import desk_records as records, formats, store
 from oc_export_git import Repo
+import oc_client
 import oc_desk
 import oc_steer
+
+
+@pytest.fixture(autouse=True)
+def _offline_instruction_entries(monkeypatch):
+    """Keep the native PUT leaf private beside the existing native-create fakes."""
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
+
 
 NOW = 1796211000000
 WORDS = "No shadow. Just bring it live."

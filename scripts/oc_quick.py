@@ -597,7 +597,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=oc-quick@_run_quick,
 #   slice_labels=opc-basic,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate quick/full flags and exclusions with one backend decision per start; preserve Neon/background policy strictly above existing preflight and truthful dry-run fork deferral/checks. Read Conductor and worker owner destinations before that preflight and reuse captured worker_directory at fresh OpenCode create. Preserve pre-birth fork admission or one chooser with refusal/meter/stderr effects and pre-write Conductor caller/X11 admission before Workflowy root/job creation. On fresh/fork, commit seed_program_birth and dispatch the worker first, write and acknowledge the Workflowy root note once with worker_res['session'] and state='running', then seat the Conductor via oc_launch.launch_seeded; on scouted/--full, write and acknowledge the root note once before oc_launch.birth_program.,
+#   comment=Validate quick/full flags with one backend decision and existing policy/preflight order; capture role directories once and forward the checked worker directory through prepare_launch_inputs for fresh workers. Preserve chooser pool/ladder effects, native fork admission, seed birth, worker-first dispatch and the single acknowledged Workflowy root before seating the Conductor.,
 # ]
 def _run_quick(
     ap: argparse.ArgumentParser,
@@ -906,21 +906,15 @@ def _run_quick(
                     record_refusal: bool,
                 ) -> dict[str, Any]:
                     chosen_engine = oc_seat._route_once(choice.agent, choice.model)
-                    validated = oc_seat._validate_engine_launch_choice(
+                    launch_inputs = oc_seat.prepare_launch_inputs(
                         chosen_engine,
+                        mode="quick",
                         agent=choice.agent,
                         model=choice.model,
                         variant=choice.variant,
+                        cwd=worker_directory if chosen_engine == "opencode" else None,
                         allow_gpt62=a.allow_gpt62,
                     )
-                    eff_model = validated["canonical_model"] if chosen_engine in ("claude", "antigravity") else choice.model
-                    eff_req_model = validated["canonical_model"]
-                    eff_effort = validated["effort"] if chosen_engine in ("claude", "antigravity") else choice.variant
-                    eff_agent = validated.get("agent") or choice.agent
-                    eff_cwd = worker_directory if chosen_engine == "opencode" else (
-                        str(oc_seat.QUICK_DIR) if chosen_engine == "claude" else None
-                    )
-                    eff_prompt = oc_seat._compose_system_prompt(chosen_engine, mode="quick", agent=eff_agent)
                     return oc_seat.dispatch_two_tx(
                         store=target_store,
                         room=target_room,
@@ -930,12 +924,8 @@ def _run_quick(
                         socket=job,
                         body=f"Your socket is {job}: read it in full and follow it.\n{oc_seat._covering_stop_instruction(1)}",
                         m1_key=f"quick-worker:{root}:{job}",
-                        agent=eff_agent,
-                        model=eff_model,
-                        requested_model=eff_req_model,
                         requested_ladder=choice.ladder,
                         requested_rung=choice.rung,
-                        variant=eff_effort,
                         title=a.title,
                         row=a.row,
                         close_on_done=1,
@@ -943,8 +933,7 @@ def _run_quick(
                         env=env,
                         catalog=eff_catalog,
                         host=host,
-                        cwd=eff_cwd,
-                        system_prompt=eff_prompt,
+                        **launch_inputs,
                         pool=choice.pool,
                         pool_read=merged_pool_read,
                         config_path=config_path,

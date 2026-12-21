@@ -2022,7 +2022,7 @@ class Runtime:
     #   id=oc-relay@Runtime.start_stage,
     #   slice_labels=opc-relay-series,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Crash-traced stage start (15-s15:70-72): checks M1 key first for recovery, chooses seat via Unit 6 choose_seat, calls oc_seat.dispatch_two_tx with require_seat, ring_to=program:[ap:P], explicit role (relay-leg or relay-auditor), deterministic codebook row (IMPL.primary/IMPL.step_up/AUDIT_IMPL.piece_check/AUDIT_IMPL.findings/AUDIT_IMPL.adjudicator), and CAST_CWD on OpenCode; reads (M1.to, M1.id) back via Room.message_by_key, closes own idle session via I-8 on race loss without attaching, and CAS-attaches ONLY M1.to in RelayStore.,
+    #   comment=Crash-traced stage start: recover by M1 key, choose once, and obtain all six cast launch fields through prepare_launch_inputs on every engine before the admitted dispatch. Preserve explicit stage role/row, program authority and ring, authoritative M1 readback, race-loss close and CAS attachment of only M1's target.,
     # ]
     def start_stage(
         self,
@@ -2084,6 +2084,10 @@ class Runtime:
         )
         engine = oc_backend.backend_for(choice.model, announce=False)
         chosen_agent = choice.agent or agent
+        launch_inputs = oc_seat.prepare_launch_inputs(
+            engine, mode="cast", agent=chosen_agent,
+            model=choice.model, variant=choice.variant,
+        )
         stage_row = row
         if stage_row is None:
             if stage_kind == "piece_check":
@@ -2112,14 +2116,10 @@ class Runtime:
             body=body,
             m1_key=m1_key,
             delivery="steer",
-            model=choice.model,
-            requested_model=choice.model,
             requested_ladder=choice.ladder,
             requested_rung=choice.rung,
-            variant=choice.variant,
-            agent=chosen_agent,
             row=stage_row,
-            cwd=str(oc_seat.CAST_CWD) if engine == "opencode" else None,
+            **launch_inputs,
             no_wait=True,
             env=self.env,
             host=self.host,

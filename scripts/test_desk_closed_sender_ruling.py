@@ -103,6 +103,7 @@ def _patch_opencode_sessions(monkeypatch: pytest.MonkeyPatch, prefix: str = "ses
         return {"id": f"{prefix}_{counter['n']}"}
 
     monkeypatch.setattr(oc_client, "oc_create_session", _fake_create)
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
     return counter
 
 

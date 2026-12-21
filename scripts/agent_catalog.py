@@ -35,7 +35,6 @@ _DEFAULT_MODELS_RESOLVED = model_catalog.DEFAULT_PATH.resolve()
 
 MANAGED_AGENT_HEADER = "---\n# managed-by: opencode-companion/agent-catalog\n"
 QUICK_WORKER_DIR = Path("/var/lib/opencode-companion/quick-worker")
-MANAGED_QUICK_WORKER_DOCTRINE = str(QUICK_WORKER_DIR / "AGENTS.md")
 
 _ROOT_KEYS = frozenset({"schema_version", "permission_profiles", "body_templates", "agents"})
 _AGENT_KEYS = frozenset({
@@ -410,7 +409,7 @@ def antigravity_agents(*, path: Path | None = None,
 #   id=agent-catalog@native_quick_workers_projection,
 #   slice_labels=opc-agents-prompts,opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Project Antigravity agents into the seven-key native quick-worker shape with bare model ids and managed doctrine_source; carries no catalog context reference copy and no projected key is a tool or guard denominator.,
+#   comment=Project Antigravity agents into the six-field native routing shape with bare model ids and declared launch modes; doctrine source metadata belongs to prompt_composer, not this routing projection, and no projected key is a tool or guard denominator.,
 # ]
 def native_quick_workers_projection(*, path: Path | None = None,
                                     models_path: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -431,7 +430,6 @@ def native_quick_workers_projection(*, path: Path | None = None,
             "family": spec.family or model_entry["family"],
             "launch": list(spec.launch_modes),
             "quota_note": model_entry["quota_note"],
-            "doctrine_source": MANAGED_QUICK_WORKER_DOCTRINE,
         }
     return projection
 

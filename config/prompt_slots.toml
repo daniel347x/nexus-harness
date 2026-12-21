@@ -352,3 +352,44 @@ parts = [
   { path = "agents/prompts/overlays/agy_quick_runtime.md", before = "\n\n---\n\n", trim = "strip" },
 ]
 [profiles.agy_desk_grill.slots.desk_grill]
+
+[profiles.opencode_desk_run]
+runtime = "opencode"
+role = "desk_run"
+kind = "desk-run"
+doctrine = "desk"
+parts = [{ doc = "desk" }]
+[profiles.opencode_desk_run.slots.desk]
+
+[profiles.opencode_desk_grill]
+runtime = "opencode"
+role = "desk_grill"
+kind = "desk-grill"
+doctrine = "desk_grill"
+parts = [{ doc = "desk_grill" }]
+[profiles.opencode_desk_grill.slots.desk_grill]
+
+[profiles.agy_cast_worker]
+runtime = "antigravity"
+role = "cast_worker"
+kind = "cast-worker"
+doctrine = "worker_doctrine"
+check_residuals = true
+ending = "\n"
+parts = [
+  { path = "agents/prompts/overlays/agy_cast_preamble.md", trim = "strip" },
+  { path = "agents/prompts/cast_worker.md", before = "\n\n---\n\n", trim = "strip", check_residuals = true },
+  { doc = "worker_doctrine", before = "\n\n---\n\n", trim = "strip" },
+  { path = "agents/prompts/overlays/agy_quick_runtime.md", before = "\n\n---\n\n", trim = "strip" },
+]
+[profiles.agy_cast_worker.slots.worker_doctrine]
+worker_only_1 = "keep_default"
+worker_only_2 = "keep_default"
+worker_only_3 = "keep_default"
+worker_only_4 = "keep_default"
+worker_only_5 = "keep_default"
+worker_only_6 = "keep_default"
+native_workflowy_tools = { action = "replace", fragment = "agents/prompts/fragments/antigravity/quick_native_workflowy_tools.md" }
+native_grep_glob = { action = "replace", fragment = "agents/prompts/fragments/antigravity/quick_native_grep_glob.md" }
+native_context = { action = "replace", fragment = "agents/prompts/fragments/antigravity/quick_native_context.md" }
+native_oversized_output = { action = "replace", fragment = "agents/prompts/fragments/antigravity/quick_native_oversized_output.md" }

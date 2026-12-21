@@ -275,6 +275,7 @@ def _stub_opencode_leaf(monkeypatch):
         )
 
     monkeypatch.setattr(oc_client, "oc_create_session", fake_create_session)
+    monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
     monkeypatch.setattr(oc_client, "oc_interrupt", fake_interrupt)
     monkeypatch.setattr(oc_seat_posture, "choose_seat", fake_choose_seat)
     return created, interrupted
@@ -971,3 +972,88 @@ def test_all_dev_roots_pages_has_more_and_next_cursor(tmp_path):
     with pytest.raises(R.RelayError, match="has_more without next_cursor"):
         R._all_dev_roots(_BrokenRoom(), PROGRAM)  # type: ignore[arg-type]
     store.close()
+
+
+def test_start_stage_claude_prepares_cast_doctrine_and_fields(tmp_path, monkeypatch):
+    """DD-02: Runtime.start_stage on Claude forwards prepare_launch_inputs cast doctrine, REPO cwd and effort."""
+    import prompt_composer
+
+    store = _open_full_store(tmp_path)
+    try:
+        _seed_program_and_conductor(store, cond_sid=COND1)
+        _seed_series(store, tmp_path)
+
+        monkeypatch.setattr(
+            oc_seat_posture,
+            "choose_seat",
+            lambda **_kw: oc_seat_posture.SeatChoice(
+                agent="opus55",
+                model="anthropic/claude-opus-5-5",
+                variant="high",
+                pool=None,
+                pool_read=None,
+                passed_over=(),
+                ladder="impl",
+                rung="opus55",
+            ),
+        )
+        host_calls: list[tuple[str, dict]] = []
+        sid = "cc-22222222-3333-4444-5555-666666666666"
+
+        class _RecordingClaudeHost:
+            def call(self, method: str, **params):
+                host_calls.append((method, dict(params)))
+                with store.write("state") as tx:
+                    tx.execute(
+                        """INSERT INTO sessions (
+                            id, engine, program, program_kind, socket, role,
+                            model, requested_model, effort, generation,
+                            boot_id, binding_sha256, run_dir, cwd,
+                            holds_seat, covered_seq, close_on_done, started_at
+                        ) VALUES (?, 'claude', ?, ?, ?, ?, ?, ?, ?, 1, 'boot-1', 'sha-1', '/tmp/r', ?, 0, 0, 0, ?)""",
+                        (
+                            sid,
+                            params["program"],
+                            params["program_kind"],
+                            params["socket_handle"],
+                            params["role"],
+                            params["model"],
+                            params["model"],
+                            params["effort"],
+                            params["cwd"],
+                            time.time(),
+                        ),
+                    )
+                return {"session": sid, "execution_id": sid, "generation": 1}
+
+        rt = _MemoryWorkflowyRuntime(store, env={"OPENCODE_SESSION_ID": COND1})
+        rt.host = _RecordingClaudeHost()
+        with R.RelayRun(SERIES, store=store) as run:
+            outcome = rt.start_stage(
+                run=run,
+                series=SERIES,
+                program=PROGRAM,
+                stage_kind="leg",
+                stage_key=1,
+                stage_name="leg1",
+                attempt_num=1,
+                role="relay-leg",
+                socket=LEG1_SOCK,
+                body="Claude relay leg 1.",
+                agent="opus55",
+            )
+
+        assert outcome["session"] == sid
+        assert len(host_calls) == 1 and host_calls[0][0] == "launch"
+        rpc = host_calls[0][1]
+        expected = oc_seat.prepare_launch_inputs(
+            "claude", mode="cast", agent="opus55", model="anthropic/claude-opus-5-5", variant="high",
+        )
+        expected_prompt = prompt_composer.compose("claude_cast_worker", agent="opus55", strict=True)["text"]
+        assert rpc["system_prompt"] == expected["system_prompt"] == expected_prompt
+        assert isinstance(rpc["system_prompt"], str) and rpc["system_prompt"].strip()
+        assert rpc["cwd"] == expected["cwd"] == str(oc_seat.REPO)
+        assert rpc["model"] == expected["model"]
+        assert rpc["effort"] == expected["variant"] == "high"
+    finally:
+        store.close()
