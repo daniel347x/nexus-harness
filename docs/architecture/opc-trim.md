@@ -61,15 +61,31 @@ flowchart TD
     Archive["oc_history.py (SOLE writer) -> archive.sqlite3 + fail-closed ExportIndex<br/>global history_lock -> per-key history_session_locks in write_session (when _session_locked=False); ZERO F_OFD_SETLK<br/>write_session: pure archive writer (exact-witness False, older_capture -> ArchiveWriteRefused,<br/>zero legacy pruned_at gate, archived_at advances past old pruned_at)<br/>capture_neon: forwards allow_incomplete (re-raising IncompleteTranscript before ValueError so live/dry-run<br/>incomplete parallel EOF defers without archive/capture-fact write; final purge &amp; live_witness stay strict),<br/>Room.purge gate + ArchiveWriteRefused -> archive_write_refused (never bogus checksum error)<br/>usage_db_turns witness · Neon reduced-History capture fact (separate short engine.sqlite3 tx)"]
     DryPlan["history_trim.plan (unkeyed oc.sh history prune --dry-run only)<br/>Legacy archive inventory and Room.trim_facts<br/>not the keyed explicit-purge assessment"]
     Restore["history_trim.restore (global history_lock -> key-closure history_session_locks, non-blocking, zero sleep-poll)<br/>dispatches on stored backend column:<br/>claude: host-record.json + no-replace os.link<br/>opencode: parent-first GET 404 -> oc_import_session + settled-prefix compare<br/>antigravity: pre-cutover antigravity-agy-*.tar.gz files-only os.link read-only until aged out;<br/>post-C7 (no .tar.gz) refuses antigravity_not_archived"]
+    Summary["sweep_summary: one bounded projection of observed sweep phases<br/>exact failure counts + bounded causes; purge held count<br/>operational result unchanged"]
+    Receipt["existing meta last_sweep completion receipt"]
+    TrimStatus["existing atomic trim-status.json<br/>OK from final sweep state; held count, not target dictionary<br/>exception: observed phases + bounded error; no completion receipt"]
+    SweepOutput["sweep stdout"]
 
     CapTimer --> Sources
     SwpTimer --> Sources
     Sources --> RoomAttr --> Archive
     SwpTimer --> Archive
+    SwpTimer -- "sweep result after capture, export and purge" --> Summary
+    Summary --> Receipt & TrimStatus & SweepOutput
     DryPlan -. "verified() only<br/>(never attribution cols)" .-> Archive
     Restore --> Archive
     DevWork -. "F2 companion tables in engine.sqlite3" .-> DryPlan
 ```
+
+`sweep_summary()` supplies stdout, `meta['last_sweep']` and the diagnostics in
+`trim-status.json`: exact counts, at most 20 failure samples per category, reasons
+bounded to 200 characters, and at most three identities of 48 characters each.
+Purge samples preserve the observed target and bounded step; held targets are
+only counted here and remain available through `oc.sh history purge --list`.
+The trim record's `ok` follows the completed sweep state, so export and purge
+failures cannot disappear behind a clean capture. Exceptions publish only
+observed phases and a bounded error, without a false completion receipt.
+
 Capture, retention, resume and body deletion use distinct owner facts.
 
 ```mermaid

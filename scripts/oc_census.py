@@ -753,7 +753,7 @@ _FAILED = object()
 #   id=oc-census@measure,
 #   slice_labels=opc-stores,opc-backup,
 #   kind=ast,
-#   comment=Measure config/census.json with zero timeouts and zero silent default swallows: SQLite 100-byte headers (store:neon-index header + saved .db count only), hardlink-deduped folder walks, declared [nexus] state_dir for store:workflowy-daemon, process RSS via adapters.os_probes, journalctl disk usage, owners' JSON status records (loud SourceError on unreadable/malformed files), backup units/health, vitals, and core Room.programs + Room.seat('role:primary') + Unit 7 archive-daily-receipt/2 recorded release and hold facts. Every loader or config error records a named source_error on the report and affected line.,
+#   comment=Measure config/census.json with zero timeouts and zero silent default swallows: SQLite headers, folder walks, declared Workflowy state paths, process RSS, journal usage, backup health, vitals and Room-backed program/archive facts. Each named rule line carries its owner's status record once; dependent stores retain rule ids and missing-record observations. Loader errors remain named source_errors.,
 # ]
 def measure(config, *, home=None, proc=None, now=None, sources=None, previous=None, repo=None,
             walk_ceiling=WALK_ENTRY_CEILING, room=None, store=None, pointers_path=None):
@@ -974,19 +974,17 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                     reading["missing"] = "journal disk usage is unavailable"
             elif kind == "daily_record":
                 record = records.get(line["id"])
-                reading.update(value=epoch((record or {}).get("at")), record=record,
-                               rule={**(record or {}), "daily": True})
+                reading.update(value=epoch((record or {}).get("at")), record=record)
                 if record is None:
                     reading["missing"] = "owner has not published its status record"
             elif kind == "runtime_prune":
                 record = cache.get("runtime_prune")
                 if not isinstance(record, Mapping):
-                    reading.update(value=None, record=None, rule=None,
+                    reading.update(value=None, record=None,
                                    worktrees_unknown_since="not recorded", missing="not recorded")
                 else:
                     rec_dict = dict(record)
-                    reading.update(value=epoch(rec_dict.get("at")), record=rec_dict,
-                                   rule={**rec_dict, "daily": True})
+                    reading.update(value=epoch(rec_dict.get("at")), record=rec_dict)
                     unknown_wt = rec_dict.get("worktrees_unknown")
                     reading["worktrees_unknown"] = unknown_wt if isinstance(unknown_wt, int) else 0
                     raw_since = rec_dict.get("worktrees_unknown_since")
@@ -1142,8 +1140,7 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
             if line.get("rule"):
                 owner = records.get(line["rule"])
                 if line["rule"] == "runtime:prune" and isinstance(cache.get("runtime_prune"), Mapping):
-                    owner = dict(cache["runtime_prune"])
-                reading["rule"] = {**(owner or {}), "daily": True} if owner else None
+                    owner = cache["runtime_prune"]
                 if owner is None:
                     reading["rule_missing"] = "delete-rule owner has not published a status record"
         except SourceError as error:
@@ -1223,7 +1220,8 @@ def _causes(line, now, baseline):
     if line.get("partial"):
         found.append("walk_ceiling")
     if kind in {"daily_record", "runtime_prune"}:
-        found += _rule_reasons(line.get("rule"), now)
+        record = line.get("record") or {}
+        found += _rule_reasons({"at": record.get("at"), "ok": record.get("ok"), "daily": True}, now)
     if kind == "runtime_prune":
         rec = line.get("record") or {}
         unknown_wt = rec.get("worktrees_unknown")
@@ -1292,8 +1290,6 @@ def _causes(line, now, baseline):
         churn_limit = line.get("churn_7d_limit")
         if churn_bytes is not None and isinstance(churn_limit, (int, float)) and churn_bytes > churn_limit:
             found.append("temporary_in_git")
-    if way == "windowed":
-        found += _rule_reasons(line.get("rule"), now)
     record = line.get("record") or {}
     if kind == "map" and record.get("ok") is False:
         found.append("rule_failed")
@@ -1322,7 +1318,7 @@ def _causes(line, now, baseline):
 #   id=oc-census@judge,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Judge each limits line by its way and observed activation clock, retaining keyed causes in the report while unobserved legs read pending activation. Folders past their walk ceiling read partial and raise walk_ceiling once; export lines check nexus:write/nexus:view and temporary_in_git; runtime:prune checks staleness, failure, and week-long worktrees_unknown strictly from the record's own timestamp (zero backward inference). Windowed stores check their rule, slow stores check growth and projection, and unknown never clears an open cause; only literal after_arrival true enters item detail.,
+#   comment=Judge each limits line at its observed activation clock: named rule status lines alone check failure and staleness, windowed stores check their own sizes, slow stores check growth and projection, and unknown never clears an open cause. Preserve walk ceilings, export checks and runtime:prune's explicitly timestamped worktree-age check; only literal after_arrival true enters item detail.,
 # ]
 def judge(config, measured, *, previous=None, history=(), now=None):
     """Derive keyed causes and the intake detail, including only an explicitly declared arrival flag."""

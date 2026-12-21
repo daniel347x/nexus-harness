@@ -1894,7 +1894,8 @@ def _run_receipt(con, verb, report):
     con.execute('BEGIN IMMEDIATE')
     try:
         meta_set(con, 'last_' + verb + '_at', now_ms())
-        meta_set(con, 'last_' + verb, compact(capture_summary(report)))
+        summary = sweep_summary(report) if verb == 'sweep' else capture_summary(report)
+        meta_set(con, 'last_' + verb, compact(summary))
         con.commit()
     except BaseException:
         con.rollback()
@@ -1941,11 +1942,14 @@ def _summary_failures(items):
     for item in items[:20]:
         if isinstance(item, dict):
             reason = item.get('reason', item.get('error', item.get('detail', item.get('source'))))
-            identities = [item[name] for name in ('key', 'id', 'source', 'period', 'feature') if name in item]
+            identities = [item[name] for name in ('target', 'key', 'id', 'source', 'period', 'feature')
+                          if name in item]
         else:
             reason, identities = item, []
         projected.append({'reason': _summary_text(reason, 200), 'ids_count': len(identities),
                           'ids': [_summary_text(value, 48) for value in identities[:3]]})
+        if isinstance(item, dict) and 'step' in item:
+            projected[-1]['step'] = _summary_text(item['step'], 48)
     return projected
 
 
@@ -1971,14 +1975,16 @@ def capture_summary(result):
 #   id=opc-history@sweep_summary,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Project the existing bounded diagnostic counts and failure samples (including post-C7 neon_without_transcript_path count and up to 10 bounded IDs via capture_summary) plus F2 purge counts without mutating full sweep evidence or exit truth; no growing success payload reaches stdout.,
+#   comment=Project observed capture and optional export/purge phases once for sweep stdout and both durable records; preserve exact counts with bounded failure causes and held counts without mutating operational results or exit truth.,
 # ]
 def sweep_summary(result):
-    exports = result['exports']
-    summary = {**capture_summary(result), 'exports': {
-        'exported': len(exports['exported']),
-        'failures': _summary_failures(exports['failures']),
-        'failures_count': len(exports['failures'])}}
+    summary = capture_summary(result)
+    exports = result.get('exports')
+    if isinstance(exports, dict):
+        summary['exports'] = {
+            'exported': len(exports['exported']),
+            'failures': _summary_failures(exports['failures']),
+            'failures_count': len(exports['failures'])}
     purge = result.get('purge')
     if isinstance(purge, dict):
         summary['purge'] = {
@@ -1995,21 +2001,25 @@ def sweep_summary(result):
     return summary
 
 
+# @beacon[
+#   id=opc-history@write_trim_status,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Atomically publish the common bounded sweep projection with timestamps and held counts; OK follows the completed sweep state, while exceptions retain only observed phases and a bounded error without a completion receipt.,
+# ]
 def _write_trim_status(con, settings, result=None, *, error=None):
-    result = {} if result is None else result
-    purge = result.get('purge') if isinstance(result.get('purge'), dict) else {}
-    trimmed = len(purge.get('purged', ())) + len(purge.get('recovered', ()))
-    held_pairs = purge.get('held', ())
-    held_dict = {t: r for t, r in held_pairs} if held_pairs else {}
-    purge_failures = purge.get('failures', ())
-    value = {'at': datetime.now(timezone.utc).isoformat(),
+    summary = sweep_summary(result) if result is not None else {}
+    purge = summary.get('purge')
+    trimmed = purge['purged'] + purge['recovered'] if purge is not None else 0
+    value = {**summary, 'at': datetime.now(timezone.utc).isoformat(),
              'last_sweep_at': meta_get(con, 'last_sweep_at'),
              'last_trim_at': now_ms() if trimmed > 0 else meta_get(con, 'last_trim_at'),
-             'trimmed': trimmed, 'held': held_dict, 'failed': result.get('failed'),
-             'ok': (error is None and result.get('failed') == 0
-                    and not result.get('unresolved') and not purge_failures),
-             'error': str(error) if error is not None else None,
-             'unresolved': result.get('unresolved')}
+             'ok': error is None and summary.get('state') == 'ok',
+             'error': _summary_text(str(error), 200) if error is not None else None}
+    if purge is not None:
+        value.update(trimmed=trimmed, held=purge['held'])
+    if error is not None:
+        value['state'] = 'failed'
     folder = Path(settings.archive_path).parent
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, temp = tempfile.mkstemp(prefix='.trim-status-', suffix='.tmp', dir=folder)

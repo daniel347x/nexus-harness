@@ -59,14 +59,22 @@ flowchart LR
 | Native engine stores + Neon wire spool (`transcript_full.jsonl`) | Each engine + Claude/Neon host (`run_dir` spool) | Pure `scripts/{claude,opencode,agy}_records.py` | F2 `purges` state machine (`history_trim.py`); unowned foreign Claude/Neon plain unlink (`[ap:HAOAN5]`) | Group C = Claude only (Neon raw `conversations`/`brain`/`annotations`/`hooks.bin` excluded `[ap:TNKX15]`; `.config/antigravity` in Group A, binary in Group J) |
 | Workflowy exports & `workflowy-size/` | `oc_archive_{cut,sealed,daily}.py`, `oc_carry_forward.py`, `oc_export.py`, `oc_wfsize.py` | NEXUS archives, `nexus-data` Git, `oc_managers.py`, `oc_census.py` | `workflowy-size/nights/` 30-night retention; `archive_daily` / `carry_forward` receipt count retention | Library `workflowy/` folder + `nexus-data` Git; `oc_archive.py` watch census covers 23 locations (deleted `CACHE_DIR` removed in `G2`) |
 
-## 3. Daily census process-memory route
+## 3. Daily census rule ownership and process-memory route
+
+Each named rule is judged once on its own status line. A dependent windowed
+store retains its configured rule id and checks its own size, not another copy
+of the rule's failure or staleness. The rule item carries the writer's status
+record once. Current owners are explicitly assigned in `config/census.json`;
+the census projects `owner` into item detail rather than discovering successors.
 
 Process-memory sampling for the six daily census alarm lines lives in one adapter function (`scripts/adapters/os_probes.py::list_processes`), scoped by kernel UID ownership (`os.lstat(entry).st_uid == os.geteuid()`). Other users' entries are skipped before reading fields. Each own-user `ProcessSample` preserves a denied `exe`, `argv`, `rss` or `comm` as `None` with its OS error in `field_errors`; the census applies its existing match predicates per field, so only genuinely unresolved totals become not known. Unreadable root/lstat, unexpected OS errors and malformed `statm` remain scan-wide `OsProbeUnknown`.
 
 ```mermaid
 flowchart LR
     UNIT["oc-census.service / .timer (daily 19:30 UTC)<br/>User=@USER@ (installed: daniel347x) · Group=@USER@<br/>ExecStart: source prune -> oc.sh census<br/>(Sundays: census --tables, census --weekly)"]
-    CFG["config/census.json (rev P4-2.10-w7)<br/>6 kind=process, way=alarm, judged_from=now lines:<br/>memory:host (2 GiB) · memory:opencode (2 GiB)<br/>memory:app (3 GiB) · memory:keeper (2 GiB)<br/>memory:proxy (2 GiB) · pty (4 GiB)"]
+    CFG["config/census.json: assigned owners, rule ids and limits<br/>6 kind=process, way=alarm, judged_from=now lines:<br/>memory:host (2 GiB) · memory:opencode (2 GiB)<br/>memory:app (3 GiB) · memory:keeper (2 GiB)<br/>memory:proxy (2 GiB) · pty (4 GiB)"]
+    RULE["named rule status lines: one writer record each<br/>daily_record / runtime_prune check failure and staleness once"]
+    SIZES["dependent windowed store lines<br/>configured rule id; independent size and SQLite divergence checks"]
     PROC[("/proc/&lt;pid&gt; (kernel procfs)<br/>other-UID entries (e.g. /proc/1) skipped by st_uid<br/>own-UID entries (st_uid == os.geteuid()) sampled")]
     LP["adapters.os_probes.list_processes(proc_root=proc)<br/>sole production caller: oc_census.measure<br/>uid = os.geteuid(); skips other UIDs and exited entries<br/>independent exe/argv/rss/comm; denied field or missing comm<br/>stays None with its OS error in field_errors"]
     MATCH["oc_census.measure -> _process_reading(spec, rows, home)<br/>measure caches the sample list once, including nullable fields<br/>existing exe + optional comm/script/args predicates:<br/>any known mismatch excludes; otherwise missing required field is unresolved<br/>unresolved membership or unreadable matched RSS -> value=None + PID/field/error<br/>known matching PIDs retained; no subtotal; 0 matches stays unknown"]
@@ -80,6 +88,9 @@ flowchart LR
 
     UNIT --> MAIN
     CFG --> MAIN
+    MAIN --> RULE & SIZES
+    RULE --> JUDGE
+    SIZES --> JUDGE
     MAIN --> LP
     PROC --> LP
     LP -- "own-user ProcessSample list<br/>(observed values + field-local unknowns)" --> MATCH
@@ -92,7 +103,7 @@ flowchart LR
     RPT --> MGR
 ```
 
-### Six process lines (`config/census.json` rev `P4-2.10-w7`)
+### Six process lines (`config/census.json`)
 
 | Line | Match criteria (`_process_reading`) | Alarm limit | Basis |
 |---|---|---|---|
