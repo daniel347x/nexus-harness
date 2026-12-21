@@ -388,7 +388,7 @@ async def strip_board_row(wf: Any, board: str, core: str) -> str:
 #   id=oc-seal@stop_session_engine,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Post-commit cohort actuator waits only for passing Mail writes, reads the recorded engine through Room, then calls oc_seat._stop_session_engine for the supplied generation. It does not wait for native turn completion or retain stop provenance.,
+#   comment=Consume a committed member's original Core receipt through the shared actuator. Immediate effects settle passing writes; exact self-close returns deferred or OpenCode no abort without waiting for its own final turn. No latest-receipt lookup or new stop decision is made.,
 # ]
 def stop_session_engine(
     store: Any,
@@ -397,11 +397,13 @@ def stop_session_engine(
     *,
     engine_stop: Callable[[str, int | None], Any] | None = None,
     room: Any = None,
+    stop_receipt: Mapping[str, Any] | None = None,
 ) -> None:
-    """Use the shared stop door's engine actuator after the seal transaction."""
-    if store is not None:
+    """Carry the admitted member's receipt to its one post-commit consumer."""
+    deferred = stop_receipt is not None and stop_receipt["finish_mode"] == "after_turn"
+    if store is not None and not deferred:
         sessions.wait_for_no_passing(store, session=session_id)
-    if engine_stop is not None:
+    if engine_stop is not None and not deferred:
         engine_stop(session_id, generation)
         return
     active_room = room if room is not None else Room.over(store)
@@ -412,14 +414,17 @@ def stop_session_engine(
         )
     import oc_seat
 
-    oc_seat._stop_session_engine(ans["data"]["engine"], session_id, generation)
+    oc_seat._stop_session_engine(
+        ans["data"]["engine"], session_id, generation, store=store,
+        stop_receipt=stop_receipt, entry_point="oc_seal.stop_session_engine",
+    )
 
 
 # @beacon[
 #   id=oc-seal@stop_cohort,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Synchronously consume every committed closed pair exactly once, stopping other sessions before the caller itself. Running the caller last does not defer its signal until the native turn ends; no durable actuation receipt is retained here.,
+#   comment=Consume each closed cohort pair with its original stop receipt, other members before the own member. The own after_turn receipt is registered without synchronous self-signal; there is no subscriber registry, native prompt shadow or second stop authority.,
 # ]
 def stop_cohort(
     store: Any,
@@ -428,14 +433,20 @@ def stop_cohort(
     caller: str,
     engine_stop: Callable[[str, int | None], Any] | None = None,
     room: Any = None,
+    stop_receipts: Sequence[Mapping[str, Any]] = (),
 ) -> None:
-    """Execute I-8 engine stops for a closed cohort, running caller's own pair last."""
+    """Consume receipt-bearing Core pairs; explicit native-only test seams retain pair callbacks."""
+    receipts = {row["session_id"]: row for row in stop_receipts}
     others = [(sid, gen) for sid, gen in pairs if sid != caller]
     own = [(sid, gen) for sid, gen in pairs if sid == caller]
     for sid, gen in others:
-        stop_session_engine(store, sid, gen, engine_stop=engine_stop, room=room)
+        stop_session_engine(
+            store, sid, gen, engine_stop=engine_stop, room=room, stop_receipt=receipts.get(sid),
+        )
     for sid, gen in own:
-        stop_session_engine(store, sid, gen, engine_stop=engine_stop, room=room)
+        stop_session_engine(
+            store, sid, gen, engine_stop=engine_stop, room=room, stop_receipt=receipts.get(sid),
+        )
 
 
 # ----------------------------------------------------------------------------- seal account composition
@@ -533,7 +544,7 @@ def compose_seal(
 #   id=oc_seal@finish,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Single post-commit seal executor: stop every non-caller pair, keep every stop exception (including transport and session-read failures) as a failed-receipt warning without skipping one-way account capture or requested board strip and star clear, then attempt the caller's stop last with the same receipt rule. BaseException propagates. The committed seal stands; already_sealed refuses before finish and is not a re-entry.,
+#   comment=The one post-commit seal consumer carries each original Core stop receipt, keeps immediate stop failures as warnings without skipping account, board or star writes, then registers the own deferred/no-abort effect. No native completion wait, receipt replay or second stop decision is added; the committed seal stands.,
 # ]
 async def finish(
     answer: Mapping[str, Any],
@@ -554,16 +565,19 @@ async def finish(
     out_meta: dict[str, Any] | None = None,
     landed_writes: list[str] | None = None,
 ) -> list[str]:
-    """Finish this fresh seal: stop exceptions warn, one-way writes run, and caller stop is last; no replay."""
+    """Finish the fresh seal once, preserving writes and original receipts without self-signal."""
     prog_id, core = _parse_program(program)
     closed_pairs = list(answer["closed"])
+    stop_receipts = {row["session_id"]: row for row in answer.get("stop_receipts", ())}
     others = [(sid, gen) for sid, gen in closed_pairs if sid != caller]
     own = [(sid, gen) for sid, gen in closed_pairs if sid == caller]
     warnings: list[str] = []
 
     def _stop_pair(sid: str, gen: int | None) -> None:
         try:
-            stop_session_engine(store, sid, gen, engine_stop=engine_stop, room=room)
+            stop_session_engine(
+                store, sid, gen, engine_stop=engine_stop, room=room, stop_receipt=stop_receipts.get(sid),
+            )
         except Exception as err:  # noqa: BLE001 — every failed stop receipt must leave the committed seal's writes reachable
             warnings.append(
                 f"engine stop failed for {sid}: status={getattr(err, 'status', None)!r}, "

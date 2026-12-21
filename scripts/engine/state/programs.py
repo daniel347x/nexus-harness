@@ -489,6 +489,12 @@ def set_stance(
     return {"id": prog_id, "stance": stance}
 
 
+# @beacon[
+#   id=engine.state.programs@_seal_attested,
+#   slice_labels=opc-program-core,opc-session-lifecycle,opc-data-map,
+#   kind=ast,
+#   comment=Commit the admitted seal, tenure and Mail effects with X7/X22, retaining a Core stop receipt and original target for each closed member. Exact own member can finish its native turn; post-commit consumers carry those IDs without authoring administrative closure or coverage.,
+# ]
 def _seal_attested(
     tx: Any,
     *,
@@ -497,6 +503,7 @@ def _seal_attested(
     door: str | None = None,
     now: float | None = None,
     exts: CoreExtensions | None = None,
+    entry_point: str = "programs.seal",
 ) -> dict[str, Any]:
     """Internal already-attested seal implementation shared by `programs.seal` and `sessions.stop`."""
     from . import messages, sessions
@@ -615,6 +622,7 @@ def _seal_attested(
         if piece == "F5":
             hook(tx, program=prog_id, caller=actor, door=app_door, now=ts)
     closed_pairs: list[tuple[str, int | None]] = []
+    stop_receipts: list[dict[str, Any]] = []
     for sr in sess_rows:
         if sr["live_state"] == "running":
             close_res = sessions._mark_stopped_attested(
@@ -624,9 +632,11 @@ def _seal_attested(
                 door=app_door,
                 now=ts,
                 exts=loaded_exts,
+                entry_point=entry_point,
             )
             if close_res["changed"]:
                 closed_pairs.append((sr["id"], sr["generation"]))
+                stop_receipts.append(close_res["stop_receipt"])
 
     for piece, hook in loaded_exts.hooks_for("X7"):
         if piece != "F5":
@@ -638,6 +648,7 @@ def _seal_attested(
         "already_sealed": False,
         "returned": [f"M-{mid}" for mid in sorted(returned_ids)],
         "closed": closed_pairs,
+        "stop_receipts": stop_receipts,
         "tenures_ended": tenures_ended,
     }
 
@@ -646,7 +657,7 @@ def _seal_attested(
 #   id=engine.state.programs@seal,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Seal in one transaction with existing authority, tenure and waiting-mail returns. The X7/X22 composition includes F5's sealed-member head retirement before member act stops, so running base rings retain the true sealed reason. Preserve other X7 owners and engine-stop pairs; no X6 close routing or retention bypass remains.,
+#   comment=Seal in one admitted transaction, preserving tenure, waiting-mail returns and F5 X7/X22 ordering. Return each closed member's Core stop receipt beside the existing pair so the one post-commit consumer can defer an own final turn and retain native provenance; no administrative marker or retention bypass is added.,
 # ]
 def seal(
     tx: Any,

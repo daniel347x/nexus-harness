@@ -1565,10 +1565,14 @@ def record_stop_actuation(
     if event is not None:
         observed = dict(event)
         observed.setdefault("at", ts)
+        observed["actuator"] = {"pid": os.getpid(), "witness": process.capture_witness(os.getpid())}
         acts.append(observed)
     if result is not None:
         final = result
-        acts.append({"kind": "result", "state": "observed", "at": ts, "result": result})
+        acts.append({
+            "kind": "result", "state": "observed", "at": ts, "result": result,
+            "actuator": {"pid": os.getpid(), "witness": process.capture_witness(os.getpid())},
+        })
     tx.execute(
         """UPDATE session_stop_receipts
            SET boundary_json = ?, completion_json = ?, actuation_json = ?, result_json = ?
@@ -1757,7 +1761,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core seating CAS preserves tenure, input, carries, X11 and X2/X12/X22 ownership. The existing attested_recovery form also admits job:oc-lifecycle listing seat_cutoff_replace when its named outgoing holder is due in this transaction and handoff_close_outgoing is true. Ordinary recovery still uses cannot-act. Room.purge owns deletion reads; outgoing hand-over records the stop act.,
+#   comment=Core seating CAS preserves tenure, input, carries, X11 and X2/X12/X22 ownership. Existing admitted recovery and handoff authority stay unchanged; an outgoing close returns its original Core stop receipt to the one post-commit consumer, without changing administrative closure or native drain ownership.,
 # ]
 def seat(
     tx: Any,
@@ -2096,15 +2100,17 @@ def seat(
                 (prev_gone_key,),
             )
 
+    outgoing_stop = None
     if handoff_close_outgoing:
         assert expect_holder is not None and caller_actor is not None
-        _mark_stopped_attested(
+        outgoing_stop = _mark_stopped_attested(
             tx,
             session=expect_holder,
             actor=caller_actor,
             door=None,
             now=ts,
             exts=exts,
+            entry_point="sessions.seat.handoff",
         )
 
     for _piece, hook in exts.hooks_for("X2"):
@@ -2116,6 +2122,7 @@ def seat(
         "carries": carry_rows,
         "seat_input": first_msg["id"],
         "gone_ring_id": gone_ring_id,
+        **({"stop_receipt": outgoing_stop["stop_receipt"]} if outgoing_stop is not None else {}),
     }
 
 
@@ -2410,6 +2417,7 @@ def stop(
                 door=None,
                 now=ts,
                 exts=exts,
+                entry_point="sessions.stop.auto_seal",
             )
 
         # 4. Own close (--close or close_on_done=1 at --done) is an everyday park, committed before the engine stop;
