@@ -550,7 +550,7 @@ def test_host_launch_sealed_one_shot_writer_over_existing_launch_ipc(
             user_frames = [m for m in child_rec["received"] if m.get("type") == "user"]
             assert user_frames == [{"type": "user", "message": {"role": "user", "content": "EXACT_USER_BODY"}}]
 
-            # Store proofs: row written via session_writers.start, F5 deadline present, drained==1, NOT forged closed.
+            # Store proofs: row written via session_writers.start, F5 deadline present, drained==1, NOT forged stopped.
             row = eng.read("SELECT * FROM sessions WHERE id = ?", (exec_id,))[0]
             assert row["engine"] == "claude"
             assert row["role"] == "worker"
@@ -562,8 +562,10 @@ def test_host_launch_sealed_one_shot_writer_over_existing_launch_ipc(
             assert row["effort"] == "high"
             assert row["run_dir"] == str(run_dir)
             assert row["drained_generation"] == 1
-            assert row["close_requested_at"] is None
-            assert row["close_requested_by"] is None
+            # Lifecycle [ap:40QKKD] rev 5 §4.3: Start writes live_state='running' and no act stopped this row;
+            # the retired birth-time close flag has no writer after step 14 (§2.1 14d).
+            assert row["live_state"] == "running"
+            assert row["stop_act_generation"] is None
             assert res["writer_result"]["account"] == row["login"]
 
             sup_rows = eng.read("SELECT * FROM session_supervision WHERE session = ?", (exec_id,))
@@ -909,9 +911,11 @@ def test_host_launch_sealed_writer_crash_and_error_and_empty_text(
                 assert extra.get("execution_id") == expected_eid, (label, resp)
                 assert extra.get("generation") == 1
 
-                row = eng.read("SELECT drained_generation, close_requested_by FROM sessions WHERE id = ?", (expected_eid,))[0]
+                # Lifecycle [ap:40QKKD] rev 5 §4.1/§4.2: a writer that failed after it ran is the host's engine
+                # stop, not a Core stop act; no stop act is recorded for it (§3.2 reconciliation catches up).
+                row = eng.read("SELECT drained_generation, stop_act_generation FROM sessions WHERE id = ?", (expected_eid,))[0]
                 assert row["drained_generation"] == 1
-                assert row["close_requested_by"] is None
+                assert row["stop_act_generation"] is None
                 assert uid not in h.sessions
             finally:
                 tail_task.cancel()
@@ -1490,11 +1494,13 @@ def test_host_initialize_calls_real_f1_x4_with_expected_identity_scope_and_body(
             )
             assert resp_bad["ok"] is False, resp_bad
             assert resp_bad["code"] == "initialize_org_mismatch", resp_bad
+            # Lifecycle [ap:40QKKD] rev 5 §4.1/§5.3: the host's failed-start stop is Core mark_stopped(cause='act')
+            # by 'claude-host' (session_writers.close_failed_start), replacing the retired close flag.
             row_bad = eng.read(
-                "SELECT close_requested_by, drained_generation FROM sessions WHERE id = ?",
+                "SELECT live_state, stop_act_generation, drained_generation FROM sessions WHERE id = ?",
                 (exec_bad,),
             )[0]
-            assert row_bad["close_requested_by"] == "claude-host"
+            assert (row_bad["live_state"], row_bad["stop_act_generation"]) == ("stopped", 1)
             assert row_bad["drained_generation"] == 1
         finally:
             t1.cancel()
@@ -1555,8 +1561,8 @@ def test_host_initialize_x4_wrong_signature_double_fails_loudly(
             if sess1 is not None:
                 await sess1.drained_event.wait()
             assert entered == []
-            row1 = eng.read("SELECT close_requested_by, drained_generation FROM sessions WHERE id = ?", (exec1,))[0]
-            assert row1["close_requested_by"] == "claude-host"
+            row1 = eng.read("SELECT live_state, stop_act_generation, drained_generation FROM sessions WHERE id = ?", (exec1,))[0]
+            assert (row1["live_state"], row1["stop_act_generation"]) == ("stopped", 1)  # Lifecycle [ap:40QKKD] rev 5 §4.1: failed start is Core mark_stopped(cause='act').
             assert row1["drained_generation"] == 1
 
             # 2. Sealed-writer IPC launch also fails loudly with initialize_failed naming TypeError.
@@ -1584,8 +1590,8 @@ def test_host_initialize_x4_wrong_signature_double_fails_loudly(
             assert "TypeError" in resp["message"], resp
             assert "expected_identity" in resp["message"], resp
             assert entered == []
-            row2 = eng.read("SELECT close_requested_by, drained_generation FROM sessions WHERE id = ?", (exec2,))[0]
-            assert row2["close_requested_by"] == "claude-host"
+            row2 = eng.read("SELECT live_state, stop_act_generation, drained_generation FROM sessions WHERE id = ?", (exec2,))[0]
+            assert (row2["live_state"], row2["stop_act_generation"]) == ("stopped", 1)  # Lifecycle [ap:40QKKD] rev 5 §4.1: failed start is Core mark_stopped(cause='act').
             assert row2["drained_generation"] == 1
         finally:
             tail_task.cancel()
@@ -1638,8 +1644,8 @@ def test_host_initialize_x4_wrong_reply_shape_fails_loudly(
             sess1 = h_real.sessions.get(uid1)
             if sess1 is not None:
                 await sess1.drained_event.wait()
-            row1 = eng.read("SELECT close_requested_by, drained_generation FROM sessions WHERE id = ?", (exec1,))[0]
-            assert row1["close_requested_by"] == "claude-host"
+            row1 = eng.read("SELECT live_state, stop_act_generation, drained_generation FROM sessions WHERE id = ?", (exec1,))[0]
+            assert (row1["live_state"], row1["stop_act_generation"]) == ("stopped", 1)  # Lifecycle [ap:40QKKD] rev 5 §4.1: failed start is Core mark_stopped(cause='act').
             assert row1["drained_generation"] == 1
 
             uid2 = str(uuid.uuid4())
@@ -1665,8 +1671,8 @@ def test_host_initialize_x4_wrong_reply_shape_fails_loudly(
             assert resp["code"] == "initialize_failed", resp
             assert "KeyError" in resp["message"], resp
             assert "response" in resp["message"], resp
-            row2 = eng.read("SELECT close_requested_by, drained_generation FROM sessions WHERE id = ?", (exec2,))[0]
-            assert row2["close_requested_by"] == "claude-host"
+            row2 = eng.read("SELECT live_state, stop_act_generation, drained_generation FROM sessions WHERE id = ?", (exec2,))[0]
+            assert (row2["live_state"], row2["stop_act_generation"]) == ("stopped", 1)  # Lifecycle [ap:40QKKD] rev 5 §4.1: failed start is Core mark_stopped(cause='act').
             assert row2["drained_generation"] == 1
         finally:
             tail_task.cancel()
@@ -1877,8 +1883,9 @@ def test_host_launch_builder_always_receives_sealed_writer_and_output_tokens(
                     system_prompt="old",
                     role="worker",
                 )
-            bad_row = eng.read("SELECT close_requested_by FROM sessions WHERE id = ?", (bad_eid,))[0]
-            assert bad_row["close_requested_by"] == "claude-host"
+            bad_row = eng.read("SELECT live_state, stop_act_generation FROM sessions WHERE id = ?", (bad_eid,))[0]
+            # Lifecycle [ap:40QKKD] rev 5 §4.1: the host's failed-start stop is Core mark_stopped(cause='act').
+            assert (bad_row["live_state"], bad_row["stop_act_generation"]) == ("stopped", 1)
         finally:
             tail_task.cancel()
             await asyncio.gather(tail_task, return_exceptions=True)

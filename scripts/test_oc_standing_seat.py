@@ -280,7 +280,7 @@ def test_recover_eligible_unheld_closed_gone_holds_alive_not_known(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Covers unattested refusal, unheld, close_requested, process_gone (+ N-7), alive, OpenCode, and not known."""
+    """Covers unattested refusal, unheld, stopped by an act, process_gone (+ N-7), alive, OpenCode, and not known."""
     store = _make_store()
     room = Room(store)
     _seed_primary(store)
@@ -671,7 +671,10 @@ def test_recover_seating_writes_first_input_once_and_deadline(
     stopped_cc = room.session("cc-recover-started-1", live=False)["data"]
     assert stopped_cc["live_state"] == "stopped"
     assert stopped_cc["ended_by_act"] is True
-    assert room.deadline("cc-recover-started-1")["data"]["message"]["state"] == "waiting"
+    # Lifecycle [ap:40QKKD] rev 5 §5.5: X22 retires the waiting deadline ring (returned_why='retired') on an
+    # act-stop that owes no work, so the stopped one-shot leaves no orphaned O22 alarm armed.
+    stopped_dl = room.deadline("cc-recover-started-1")["data"]["message"]
+    assert (stopped_dl["state"], stopped_dl["returned_why"]) == ("returned", "retired")
     assert host_calls == [("close_session", {"session_id": "cc-recover-started-1", "generation": 1})]
 
 
@@ -728,7 +731,9 @@ def test_recover_closes_its_start_on_cas_loss(monkeypatch: pytest.MonkeyPatch, t
     assert loser_a["holds_seat"] == 0
     assert loser_a["live_state"] == "stopped"
     assert loser_a["ended_by_act"] is True
-    assert room.deadline("oc-loser-1")["data"]["message"]["state"] == "waiting"
+    # Lifecycle [ap:40QKKD] rev 5 §5.5: a failed Tx 2's rolled-back start owes nothing, so X22 retires its deadline.
+    loser_a_dl = room.deadline("oc-loser-1")["data"]["message"]
+    assert (loser_a_dl["state"], loser_a_dl["returned_why"]) == ("returned", "retired")
     assert "oc-loser-1" in interrupted
 
     # Case B: stand-down lands between Tx 1 and Tx 2 -> Tx 2 recheck refuses stood_down -> S_new stopped via stop_session.
@@ -769,7 +774,9 @@ def test_recover_closes_its_start_on_cas_loss(monkeypatch: pytest.MonkeyPatch, t
     assert loser_b["holds_seat"] == 0
     assert loser_b["live_state"] == "stopped"
     assert loser_b["ended_by_act"] is True
-    assert room.deadline("oc-loser-2")["data"]["message"]["state"] == "waiting"
+    # Lifecycle [ap:40QKKD] rev 5 §5.5: a failed Tx 2's rolled-back start owes nothing, so X22 retires its deadline.
+    loser_b_dl = room.deadline("oc-loser-2")["data"]["message"]
+    assert (loser_b_dl["state"], loser_b_dl["returned_why"]) == ("returned", "retired")
     assert "oc-loser-2" in interrupted
     assert primary_env  # keep primary fixture referenced
 
@@ -906,7 +913,9 @@ def test_stop_guarded_close_records_stand_down(monkeypatch: pytest.MonkeyPatch) 
     stopped_desk = room.session("cc-desk-1", live=False)["data"]
     assert stopped_desk["live_state"] == "stopped"
     assert stopped_desk["ended_by_act"] is True
-    assert room.deadline("cc-desk-1")["data"]["message"]["state"] == "waiting"
+    # Lifecycle [ap:40QKKD] rev 5 §5.5: the stand-down's act-stop owes no work, so X22 retires the deadline ring.
+    stopped_dl = room.deadline("cc-desk-1")["data"]["message"]
+    assert (stopped_dl["state"], stopped_dl["returned_why"]) == ("returned", "retired")
     sd = room.standing_stand_down("role:desk")["data"]
     assert sd["seat_number"] == 4
     assert sd["stood_down_by"] == "cc-desk-1"
@@ -1250,7 +1259,7 @@ def test_holder_single_role_and_all_four_with_deadline_and_stand_down(
         dl = Deadlines.issue(tx, "oc-inbox-5", _NOW - 10.0, "inbox start", ctx=_f5_ctx(), sender="mgr-p-1", now=_NOW - 100.0)
         tx.execute("UPDATE messages SET state = 'passed', passed_at = ? WHERE id = ?", (_NOW - 5.0, dl["deadline_id"]))
 
-    # Stand down inbox so stood_down=True surfaces beside close_requested_at.
+    # Stand down inbox so stood_down=True surfaces beside the act-stop fact (live_state='stopped').
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda _sid: None)
     oc_standing.stop("inbox", store=store, room=room, env=primary_env, now=_NOW, stop_engine_fn=lambda *a, **k: None)
 
@@ -1426,7 +1435,9 @@ def test_hand_over_fresh_start_adopt_number_carry_dry_run_neon_ban_and_tx2_close
     race_sess = room.session("oc-inbox-race", live=False)["data"]
     assert race_sess["live_state"] == "stopped"
     assert race_sess["ended_by_act"] is True
-    assert room.deadline("oc-inbox-race")["data"]["message"]["state"] == "waiting"
+    # Lifecycle [ap:40QKKD] rev 5 §5.5: a failed Tx 2's rolled-back start owes nothing, so X22 retires its deadline.
+    race_dl = room.deadline("oc-inbox-race")["data"]["message"]
+    assert (race_dl["state"], race_dl["returned_why"]) == ("returned", "retired")
 
 
 # ------------------------------------------------------------------ 13. config/standing_roles.toml & zero env override

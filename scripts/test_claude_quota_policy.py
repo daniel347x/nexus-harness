@@ -194,7 +194,11 @@ def test_real_note_writer_uses_explicit_attested_act(tmp_path, monkeypatch, week
             row = Room(store).session(reply.session, live=False)["data"]
             assert row["app_act"] == "note_writer"
             assert peer_calls == ["note_writer"]
-            assert row["close_requested_at"] is not None
+            # Lifecycle [ap:40QKKD] rev 5 §4.1/§5.3 (read through Room, §2.2): the sealed one-shot writer's
+            # act-stop in dispatch_two_tx replaces the retired birth-time close flag; nothing purged it.
+            assert (row["live_state"], row["ended_by_act"]) == ("stopped", True)
+            assert row["stop_act_generation"] == row["generation"]
+            assert row["purge_state"] is None
         # A non-App writer has the same code and sealed_writer mode, but no attested act.
         if weekly >= 0.97:
             args.update(door=None, operation_id="ordinary-writer")

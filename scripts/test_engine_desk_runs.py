@@ -729,7 +729,12 @@ def test_close_run_with_bound_x22_filler_is_one_transaction(tmp_path, monkeypatc
                 assert tx.modules == frozenset({"desk", "state", "supervision"})
                 assert tx.execute("SELECT live_state FROM sessions WHERE id = ?", (sid,)).fetchone()[0] == "stopped"
                 assert tx.execute("SELECT state FROM purges WHERE target = ?", (sid,)).fetchone() is None
-                assert tx.execute("SELECT state FROM messages WHERE id = ?", (deadline_id,)).fetchone()[0] == "waiting"
+                # Lifecycle [ap:40QKKD] rev 5 §5.5: a closed desk run owes no work, so the same X22 act
+                # retires its waiting deadline ring (returned_why='retired') inside this one transaction.
+                deadline_row = tx.execute(
+                    "SELECT state, returned_why FROM messages WHERE id = ?", (deadline_id,)
+                ).fetchone()
+                assert (deadline_row[0], deadline_row[1]) == ("returned", "retired")
                 assert tx.execute("SELECT 1 FROM messages WHERE key = ?", (f"desk-cards:{run_id}",)).fetchone()
                 raise StateRefused("test_close_refused", "Refuse after the bound X22 act.")
             return send_message(tx, **kwargs)
@@ -759,7 +764,8 @@ def test_close_run_with_bound_x22_filler_is_one_transaction(tmp_path, monkeypatc
             assert session["live_state"] == "stopped"
             assert store.read("SELECT state FROM purges WHERE target = ?", (sid,)) == []
             deadline = room.message(deadline_id)["data"]
-            assert deadline["state"] == "waiting"
+            # Lifecycle [ap:40QKKD] rev 5 §5.5: X22 retired the unowed deadline with the close, in the one transaction.
+            assert (deadline["state"], deadline["returned_why"]) == ("returned", "retired")
     finally:
         store.close()
 

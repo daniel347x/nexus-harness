@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import conductor_fence
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import programs as state_programs, schema as state_schema
 from engine.store import Store
@@ -15,6 +16,9 @@ from engine.store import Store
 def _make_store_and_room(tmp_path: Path) -> tuple[Store, Room]:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    # Lifecycle [ap:40QKKD] rev 5 §2.2: Room.seat projects purge_state (one PK read on purges),
+    # so the real purge schema belongs beside the state schema in this private store.
+    purge_schema.ensure(store)
     return store, Room.over(store)
 
 
@@ -24,19 +28,20 @@ def _seed_conductor(
     sid: str,
     program: str,
     holds_seat: int = 1,
-    close_requested_at: float | None = None,
     role: str = "conductor",
 ) -> None:
+    # Lifecycle [ap:40QKKD] rev 5 §2.1 14d: no code after step 14 writes or reads the retired close
+    # columns, so this row is born without them.
     with store.write("state") as tx:
         tx.execute(
             """
             INSERT INTO sessions (
                 id, engine, program, program_kind, socket, parent, role,
-                model, seat, holds_seat, generation, close_requested_at,
+                model, seat, holds_seat, generation,
                 covered_seq, close_on_done, started_at
-            ) VALUES (?, 'claude', ?, 'program', NULL, NULL, ?, 'anthropic/claude-opus-5-5', ?, ?, 1, ?, 0, 0, 1000.0)
+            ) VALUES (?, 'claude', ?, 'program', NULL, NULL, ?, 'anthropic/claude-opus-5-5', ?, ?, 1, 0, 0, 1000.0)
             """,
-            (sid, program, role, f"program:{program}" if holds_seat else None, holds_seat, close_requested_at),
+            (sid, program, role, f"program:{program}" if holds_seat else None, holds_seat),
         )
 
 
@@ -111,15 +116,19 @@ def test_fence_uses_i3_and_room_seat_no_swallow(tmp_path):
         # Non-session operator call (no identity env vars) passes cleanly
         assert conductor_fence.conductor_hold_refusal(environ={}, room=room) is None
 
-        # Active holder with close_requested_at set is refused
+        # Active holder stopped by our own act is refused. Lifecycle [ap:40QKKD] rev 5 §2.1 14c/§5.3:
+        # the retired close flag's replacement is the one cause fact (live_state='stopped' with
+        # stop_act_generation = generation, read as ended_by_act); Room.seat projects it (§2.2).
         with store.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = 2000.0 WHERE id = 'cc-cond-active'")
-        closed_refusal = conductor_fence.conductor_hold_refusal(
+            tx.execute(
+                "UPDATE sessions SET live_state = 'stopped', stop_act_generation = generation WHERE id = 'cc-cond-active'"
+            )
+        stopped_refusal = conductor_fence.conductor_hold_refusal(
             environ={"CC_CONTEXT_EXECUTION_ID": "cc-cond-active"},
             room=room,
         )
-        assert closed_refusal is not None
-        assert "close_requested_at" in closed_refusal
+        assert stopped_refusal is not None
+        assert "stopped by an act or deleted" in stopped_refusal
     finally:
         store.close()
 

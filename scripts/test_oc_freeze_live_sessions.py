@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import process as state_process
 from engine.state import schema as state_schema
@@ -22,6 +23,9 @@ PROG = "[ap:PROG01]"
 def _open_temp_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    # Lifecycle [ap:40QKKD] rev 5 §2.2: Room.seat projects purge_state (one PK read on purges),
+    # so the real purge schema belongs beside the state schema in this private store.
+    purge_schema.ensure(store)
     return store
 
 
@@ -42,6 +46,8 @@ def _seed_session(
     binding_secret: str | None = None,
 ) -> None:
     binding_sha = hashlib.sha256(binding_secret.encode("utf-8")).hexdigest() if binding_secret else None
+    # Lifecycle [ap:40QKKD] rev 5 §2.1 14d/§4.3: rows are born live_state='running' with no stop act;
+    # the retired close columns have no writer after step 14.
     with store.write("state") as tx:
         tx.execute(
             """INSERT INTO sessions (
@@ -51,7 +57,7 @@ def _seed_session(
                 spool, read_offset, seat, seat_number, holds_seat, seat_input,
                 covered_seq, stop_kind, stopped_at,
                 context_tokens, context_window, context_at,
-                started_at, started_by_job, close_requested_at, close_requested_by,
+                started_at, started_by_job, live_state, stop_act_generation,
                 engine_session_id, program_kind, transcript_path, run_dir, run_scope,
                 drained_generation, close_on_done, label, excluded_families, prompt_source
             ) VALUES (
@@ -61,7 +67,7 @@ def _seed_session(
                 NULL, NULL, ?, NULL, ?, NULL,
                 0, NULL, NULL,
                 NULL, NULL, NULL,
-                100.0, NULL, NULL, NULL,
+                100.0, NULL, 'running', NULL,
                 NULL, 'program', NULL, ?, NULL,
                 NULL, 0, NULL, NULL, NULL
             )""",

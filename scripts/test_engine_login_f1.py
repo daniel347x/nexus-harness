@@ -487,7 +487,8 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
                 )
         assert held_exc.value.code == "quota_exhausted"
 
-        # 8. Room readers: session projects F1 cols, open_sessions(login=...), open_counted, open_forks_for_curation.
+        # 8. Room readers: session projects F1 cols, running_sessions(login=...), open_counted, open_forks_for_curation.
+        #    Lifecycle [ap:40QKKD] rev 5 §2.2: running_sessions replaces the deleted open_sessions.
         room = Room(store)
         s = room.session("cc-w1")["data"]
         assert s["row"] == "RESEARCH.explain"
@@ -495,7 +496,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
         assert s["login"] == ID_A
         assert s["login_dir"] == "default"
         assert s["login_scope"] == SCOPE_A
-        assert [r["id"] for r in room.open_sessions(engine="claude", login=ID_A, live=False)["items"]] == [
+        assert [r["id"] for r in room.running_sessions(engine="claude", login=ID_A, live=False)["items"]] == [
             "cc-f1",
             "cc-mgr",
             "cc-w1",
@@ -897,7 +898,9 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
                 assert bad_exc.value.code == "invalid_argument"
                 assert room.session(sid, live=False)["ok"] is False
 
-        # 3. OpenCode post_create_refusal_mode=True catches malformed row in X1(phase='gate') and writes closed row + X6.
+        # 3. OpenCode post_create_refusal_mode=True catches malformed row in X1(phase='gate') and writes a
+        #    stopped row + X12 refused outcome. Lifecycle [ap:40QKKD] rev 5 §2.2/§5.3: Room.session projects
+        #    live_state, and an OpenCode row is ended_by_act exactly when it is stopped (the retired close flag).
         with store.write(start_write_modules()) as tx:
             res = state_sessions.start(
                 tx,
@@ -909,7 +912,7 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
         assert res["refused"] is True
         assert res["code"] == "invalid_argument"
         closed_data = room.session("ses_oc_closed_badrow", live=False)["data"]
-        assert closed_data["close_requested_at"] is not None
+        assert (closed_data["live_state"], closed_data["ended_by_act"]) == ("stopped", True)
         assert closed_data["row"] is None
 
         # 4. Birth immutability on resume (next_generation) for Claude and Neon, and immutable existing['row'] in D5 quota gate.

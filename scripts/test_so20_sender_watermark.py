@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from engine import store as engine_store
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import schema as state_schema
 from engine.store import Store
@@ -310,8 +311,13 @@ class _NoSweepRoomSpy:
         self.session_calls.append((session_id, live))
         return self._room.session(session_id, live=live)
 
-    def open_sessions(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        raise AssertionError("L1 must not call Room.open_sessions")
+    # Lifecycle [ap:40QKKD] rev 5 §2.2: running_sessions replaces the deleted open_sessions and
+    # stopped_sessions is the stopped inventory; L1 must sweep neither.
+    def running_sessions(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("L1 must not call Room.running_sessions")
+
+    def stopped_sessions(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("L1 must not call Room.stopped_sessions")
 
     def sessions_overlapping(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         raise AssertionError("L1 must not call Room.sessions_overlapping")
@@ -326,6 +332,9 @@ def test_wo3_forcing_function_l1_ingest_and_watermark_advancement(tmp_path: Path
     idx = mem_store.open_index(tmp_path / "memory.sqlite3")
     try:
         state_schema.ensure(eng)
+        # Lifecycle [ap:40QKKD] rev 5 §2.2: Room.session projects purge_state (one PK read on purges),
+        # so the real purge schema belongs beside the state schema in this private store.
+        purge_schema.ensure(eng)
 
         transcript = tmp_path / "closed-mgr.jsonl"
         transcript.write_text(
@@ -343,14 +352,17 @@ def test_wo3_forcing_function_l1_ingest_and_watermark_advancement(tmp_path: Path
 
         # (a) OpenCode Manager
         _insert_session(eng, "ses_oc_mgr", engine="opencode", role="manager", label="Manager-Session-451")
-        # (b) Claude Manager closed before ingest
+        # (b) Claude Manager stopped by an act before ingest. Lifecycle [ap:40QKKD] rev 5 §2.1 14c:
+        # the retired close flag backfills to live_state='stopped' with stop_act_generation = generation.
         _insert_session(
             eng,
             "cc-closed-mgr",
             engine="claude",
             role="manager",
             label="Manager-Session-450",
-            close_requested_at=NOW_S - 60.0,
+            generation=1,
+            live_state="stopped",
+            stop_act_generation=1,
             transcript_path=str(transcript),
         )
         # (c) Worker / fork session
