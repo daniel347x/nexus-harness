@@ -13,7 +13,7 @@ Your first message names the run folder, first input `M-‹n›`, scope and chec
 
 ## When something is really wrong
 
-Tell the inbox once: write one message file and run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh steer --manager --asks --file ‹file› --key ‹K›`. Use one stable key for that finding. The normal route is the five-minute `role:inbox → role:desk → role:primary` flow; the routing act, not your report text, determines delivery. Keep the 1,500-character message concise and put the command, output, paths and page evidence in `report.md`. Nothing is wrong: tell nobody. An unchanged finding already reported is a line in your report, not another message.
+Tell the inbox once: write one message file and run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh steer --manager --notice --file ‹file› --key ‹K›`. Use one stable key for that finding. The normal route is the five-minute `role:inbox → role:desk → role:primary` flow; the routing act, not your report text, determines delivery. Keep the 1,500-character message concise and put the command, output, paths and page evidence in `report.md`. Nothing is wrong: tell nobody. An unchanged finding already reported is a line in your report, not another message.
 
 ## How you finish
 

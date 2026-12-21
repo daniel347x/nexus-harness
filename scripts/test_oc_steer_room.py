@@ -3583,3 +3583,278 @@ def test_manager_sub_caller_is_manager_and_manager_fork_stays_non_manager(
         )[0:2] == (False, "no_longer_current")
     finally:
         store.close()
+
+
+def test_no_reply_notice_to_manager_records_in_desk_without_waking_stopped_sender(tmp_path, monkeypatch):
+    """[ap:H6RANV] §7: message intent, not sender lifecycle, determines the answer obligation."""
+    import math
+    import time
+
+    import oc_client
+    import oc_room
+    from engine.desk import Desk
+    from engine.msg import worker as msg_worker
+    from engine.state import sessions
+
+    store = _open_store(tmp_path)
+    try:
+        opt_env = _seed_session(store, "ses_opt_onceover")
+        pri_env = _seed_session(
+            store, "cc-pri-461", engine="claude", role="manager",
+            seat="role:primary", seat_number=461, holds_seat=1,
+        )
+        inbox_env = _seed_session(store, "ses_notice_inbox", role="inbox", seat="role:inbox", holds_seat=1)
+        desk_env = _seed_session(store, "ses_notice_desk", role="desk", seat="role:desk", holds_seat=1)
+        room = Room.over(store)
+        desk = Desk(store)
+        body_file = _write_text(tmp_path, "notice.md", "The once-over is complete; no answer is needed.")
+        first, _ = Mail(store).send(
+            key="notice-proof-input", kind="steer", to="ses_opt_onceover",
+            body="Run the once-over.", env=pri_env,
+        )
+
+        def mark_passed(mid, holder, seq):
+            # Delivery is fixture setup; every send, relay, run and ruling uses its production owner.
+            with store.write("state") as tx:
+                tx.execute(
+                    "UPDATE messages SET state = 'passed', passed_to = ?, passed_seq = ?, "
+                    "passed_at = 1100.0 WHERE id = ?", (holder, seq, mid),
+                )
+
+        mark_passed(first["id"], "ses_opt_onceover", 1)
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET close_on_done = 1 WHERE id = 'ses_opt_onceover'")
+
+        rows = {}
+        for key, selector in (("onceover-1", []), ("onceover-pri", ["primary"])):
+            before = time.time()
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(
+                    ["--manager", *selector, "--notice", "--key", key, "--file", str(body_file)]
+                ), store=store, env=opt_env,
+            )
+            after = time.time()
+            assert rc == 0
+            row = room.message_by_key(f"steer:ses_opt_onceover:{key}")["data"]
+            rows[key] = row
+            assert row["kind"] == "notice" and row["delivery"] == "steer"
+            assert row["body"].startswith("session ses_opt_onceover writes: ")
+            assert row["body"].endswith("(from session ses_opt_onceover, not Dan)")
+            if selector:
+                assert row["to"] == "role:primary" and row["wake"] == "now"
+            else:
+                assert row["to"] == "role:inbox"
+                due = float(row["wake"].removeprefix("at:"))
+                assert math.floor(before / 300) * 300 + 300 <= due <= math.floor(after / 300) * 300 + 300
+
+        notice = rows["onceover-1"]
+        # The otherwise identical genuine question remains answerable after a clean stop.
+        assert oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "--asks", "--key", "onceover-question", "--file", str(body_file)]
+            ), store=store, env=opt_env,
+        ) == 0
+        ask = room.message_by_key("steer:ses_opt_onceover:onceover-question")["data"]
+        assert ask["kind"] == "ask"
+        sessions.stop(store, caller="ses_opt_onceover", covers=first["id"], kind="done", close=True, env=opt_env)
+        stopped = room.session("ses_opt_onceover", live=False)["data"]
+        assert stopped["live_state"] == "stopped" and stopped["stop_kind"] == "done"
+        assert stopped["purge_state"] is None
+
+        assert "Answer this ask by running:" not in msg_worker.compose_delivered_text(notice, notice)
+        assert "Answer this ask by running:" in msg_worker.compose_delivered_text(ask, ask)
+        unanswered = oc_room._mail_asks_unanswered(room, {"to": "role:inbox"}, {"limit": 100, "cursor": None})
+        assert unanswered["ok"]
+        assert notice["id"] not in {r["id"] for r in unanswered["items"]}
+        assert ask["id"] in {r["id"] for r in unanswered["items"]}
+        obligation = room.ask_obligation(notice["id"])
+        assert not obligation["ok"] and obligation["code"] == "invalid_argument"
+        assert "not_an_ask" in obligation["message"]
+
+        mark_passed(notice["id"], "ses_notice_inbox", 1)
+        mark_passed(ask["id"], "ses_notice_inbox", 2)
+        relay = desk.record_inbox_relay(
+            "role:desk", [notice["id"], ask["id"]], key="rel-1", env=inbox_env,
+        )
+        mark_passed(relay["relay_message_id"], "ses_notice_desk", 1)
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_notice_run"})
+        run_id = "DK-20261221-000461"
+        started = desk.start_run(
+            "ses_notice_desk", [relay["relay_message_id"]], run_id=run_id,
+            engine="opencode", requested_model="openai/gpt-6-sol", env=desk_env,
+            catalog={"models": {"openai/gpt-6-sol": {"family": "openai"}}, "rules": {}},
+        )
+        run_env = {"OPENCODE_SESSION_ID": started["desk_session"]}
+
+        def payload(mid):
+            return {
+                "item": f"M-{mid}", "outcome": "decided", "title": "Once-over recorded",
+                "question": "What should happen next?", "waiting": {"what": "nothing", "critical": False},
+                "gate1": {"hard_to_reverse": False, "surprising_without_context": False,
+                          "real_tradeoff": False, "why": "Routine visibility report."},
+                "undoable": True, "ruling": "Recorded the completed once-over.",
+                "notes": [{"n": 1, "basis": "fact", "load_bearing": True,
+                           "q": "What did the sender report?", "a": "The once-over is complete.",
+                           "pointer": f"room:mail:M-{mid}"}],
+            }
+
+        notice_payload = payload(notice["id"])
+        with pytest.raises(StateRefused) as exc:
+            desk.commit_ruling(run_id, notice["id"], notice_payload, deliver="answer", env=run_env)
+        assert exc.value.code == "not_an_ask"
+        count = store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"]
+        ruling, sent, created = desk.commit_ruling(
+            run_id, notice["id"], notice_payload, deliver="recorded", answer_found=None, env=run_env,
+        )
+        assert created is True and sent is None
+        assert all(ruling[field] is None for field in ("answer_message_id", "found_answer_id", "ruling_message_id"))
+        retry, retry_sent, retry_created = desk.commit_ruling(
+            run_id, notice["id"], notice_payload, deliver="recorded", answer_found=None, env=run_env,
+        )
+        assert retry["id"] == ruling["id"] and retry_created is False and retry_sent is None
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == count
+        assert room.session("ses_opt_onceover", live=False)["data"]["live_state"] == "stopped"
+        assert room.messages(to="ses_opt_onceover", state="waiting")["items"] == []
+
+        # [ap:40QKKD] rev 5 §5.2: an unpurged stopped asker still must receive its answer.
+        with pytest.raises(StateRefused) as exc:
+            desk.commit_ruling(run_id, ask["id"], payload(ask["id"]), deliver="recorded", env=run_env)
+        assert exc.value.code == "answer_not_found"
+        _, answer, answer_created = desk.commit_ruling(
+            run_id, ask["id"], payload(ask["id"]), deliver="answer", env=run_env,
+        )
+        assert answer_created is True and answer["kind"] == "answer"
+        assert answer["to"] == "ses_opt_onceover" and answer["reply_to"] == ask["id"]
+        assert answer["state"] == "waiting" and answer["wake"] == "now"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("target", ["role:primary", "ses_notice_sub"])
+def test_notice_admission_keeps_non_manager_caps_and_ruling_refusals(tmp_path, target):
+    store = _open_store(tmp_path)
+    try:
+        _seed_session(store, "ses_notice_primary", role="manager", seat="role:primary", holds_seat=1)
+        _seed_session(store, "ses_notice_sub", role="manager_sub", parent="ses_notice_primary")
+        _seed_session(store, "ses_notice_worker")
+        room = Room.over(store)
+        assert oc_steer.manager_admission(
+            room, "ses_notice_worker", target, kind="notice", text_len=oc_steer.MANAGER_CAP,
+        ) == (True, None, None, None, "deliver", False)
+        assert oc_steer.manager_admission(
+            room, "ses_notice_worker", target, kind="notice", text_len=oc_steer.MANAGER_CAP + 1,
+        )[:2] == (False, "too_long")
+        for kind in ("rules", "writes"):
+            assert oc_steer.manager_admission(
+                room, "ses_notice_worker", target, kind=kind, text_len=20,
+            )[:2] == (False, "non_manager_rules")
+        assert oc_steer.manager_admission(
+            room, "ses_notice_primary", target, kind="notice", text_len=9000,
+        )[0] is True
+    finally:
+        store.close()
+
+
+def test_notice_cli_preserves_routes_caps_and_rules_only_options(tmp_path, capsys):
+    store = _open_store(tmp_path)
+    try:
+        env = _seed_session(store, "ses_notice_cli")
+        _seed_session(store, "ses_notice_cli_primary", role="manager", seat="role:primary", holds_seat=1)
+        _seed_session(store, "ses_notice_cli_sub", role="manager_sub", parent="ses_notice_cli_primary")
+        f = _write_text(tmp_path, "cli-notice.md", "A one-way report.")
+        for route in (["--manager"], ["--manager", "desk"], ["--manager", "primary"], ["--sid", "ses_notice_cli_sub"]):
+            assert oc_steer.run(
+                oc_steer.build_parser().parse_args([*route, "--notice", "--file", str(f)]), store=store, env=env,
+            ) == 0
+        for flag in ("--rules", "--writes"):
+            assert oc_steer.run(
+                oc_steer.build_parser().parse_args(["--manager", "primary", flag, "--file", str(f)]),
+                store=store, env=env,
+            ) == oc_steer.EXIT_CLI_REFUSED
+            assert "non_manager_rules" in capsys.readouterr().err
+        f.write_text("x" * 1501, encoding="utf-8")
+        assert oc_steer.run(
+            oc_steer.build_parser().parse_args(["--manager", "primary", "--notice", "--file", str(f)]),
+            store=store, env=env,
+        ) == oc_steer.EXIT_CLI_REFUSED
+        assert "too_long" in capsys.readouterr().err
+        for flag in ("--under", "--follow-up"):
+            assert oc_steer.run(
+                oc_steer.build_parser().parse_args(
+                    ["--manager", "primary", "--notice", flag, "[ap:NOTICE]", "--file", str(f)]
+                ), store=store, env=env,
+            ) == oc_steer.EXIT_CLI_REFUSED
+            assert f"{flag} requires --rules" in capsys.readouterr().err
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET holds_seat = 0 WHERE seat = 'role:primary'")
+        for route in ([], ["inbox"], ["desk"]):
+            assert oc_steer.run(
+                oc_steer.build_parser().parse_args(["--manager", *route, "--notice", "--file", str(f)]),
+                store=store, env=env,
+            ) == 0
+        assert oc_steer.run(
+            oc_steer.build_parser().parse_args(["--manager", "primary", "--notice", "--file", str(f)]),
+            store=store, env=env,
+        ) == oc_steer.EXIT_ATTENTION
+        assert "no_primary_holder" in capsys.readouterr().err
+    finally:
+        store.close()
+
+
+def test_tripwire_notice_uses_existing_attestation_target_and_cap(tmp_path, monkeypatch, capsys):
+    store = _open_store(tmp_path)
+    try:
+        _seed_session(store, "ses_tripwire_notice_primary", role="manager", seat="role:primary", holds_seat=1)
+        _seed_session(store, "ses_tripwire_notice_sub", role="manager_sub")
+        _patch_attested_unit(monkeypatch, tmp_path, unit="oc-tripwire.service", acts=["notice"])
+        f = _write_text(tmp_path, "tripwire-notice.md", "x" * oc_steer.TRIPWIRE_CAP)
+        assert oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "primary", "--tripwire", "--notice", "--key", "tw-notice", "--file", str(f)]
+            ), store=store, env={},
+        ) == 0
+        row = Room.over(store).message_by_key("steer:job:oc-tripwire:tw-notice")["data"]
+        assert row["kind"] == "notice" and row["to"] == "role:primary"
+        assert row["body"].startswith("Sentinel tripwire writes: ")
+        f.write_text("x" * (oc_steer.TRIPWIRE_CAP + 1), encoding="utf-8")
+        assert oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "primary", "--tripwire", "--notice", "--file", str(f)]
+            ), store=store, env={},
+        ) == oc_steer.EXIT_CLI_REFUSED
+        assert "too_long" in capsys.readouterr().err
+        f.write_text("A short alert.", encoding="utf-8")
+        for route in (["--manager"], ["--manager", "desk"], ["--sid", "ses_tripwire_notice_sub"]):
+            assert oc_steer.run(
+                oc_steer.build_parser().parse_args([*route, "--tripwire", "--notice", "--file", str(f)]),
+                store=store, env={},
+            ) == oc_steer.EXIT_CLI_REFUSED
+        assert oc_steer.manager_admission(
+            Room.over(store), "job:oc-tripwire", "role:primary", kind="notice",
+            text_len=20, attested_actor=False,
+        )[:2] == (False, "no_session_row")
+    finally:
+        store.close()
+
+
+def test_no_reply_callers_use_notice_and_keep_genuine_questions():
+    import oc_optimizer
+    import oc_standing
+
+    root = Path(__file__).resolve().parents[1]
+    for rel in ("agents/memory/fleet-optimizer.md", "agents/memory/engine-daily.md"):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "oc.sh steer --manager --notice" in text
+        assert "oc.sh steer --manager --asks" not in text
+    prompt = oc_optimizer.compose_prompt(
+        program="[ap:NOTICE]", records={}, since=None, until=1000, digest_path="digest.json",
+        previous=None, allocator=None, closed=[], note=None, mode="clock",
+    )
+    assert "oc.sh steer --manager --notice" in prompt
+    assert "oc.sh steer --manager --asks" not in prompt
+    assert "--notice" in oc_standing.CHECK_IN_BODY
+    reference = (root / "docs/REFERENCE.md").read_text(encoding="utf-8")
+    assert "oc.sh steer --manager --tripwire --notice --file F" in reference
+    doctrine = (root / "agents/memory/desk.md").read_text(encoding="utf-8")
+    assert "kind='notice'" in doctrine and "omit `--answer-found`" in doctrine
+    assert "oc.sh steer --manager --asks" in oc_steer.RELAY_CLOSE

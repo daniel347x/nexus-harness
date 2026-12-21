@@ -29,7 +29,7 @@ Allocator steers use `oc.sh steer "[ap:ROOT]" --allocator --writes --file F`: th
 `Seat allocator writes: ‹text› (from Seat allocator, not Dan)`, regardless of the calling session.
 There is no reply route, and `--allocator --rules` is refused. Its send stamp names sender `allocator`
 and sender kind `allocator`; calls without `--allocator` keep their existing labels.
-The sentinel tripwire's trip message uses `oc.sh steer --manager --tripwire --asks --file F`: `Sentinel tripwire
+The sentinel tripwire's trip message uses `oc.sh steer --manager --tripwire --notice --file F`: `Sentinel tripwire
 writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary, up to 8,000 characters ([tripwire](tripwire.md)).
 
 ## How it runs
@@ -384,7 +384,7 @@ changes need no service restart; installed plugin/config changes still use the e
   The requested choice, native effective model and observed cache usage are separate facts.
 - **Follow-up input:** write the authorized instruction in F and send it with
   `oc.sh steer --sid SID --writes --file F` for a work amendment. Choose the actual kind for other messages
-  (`--rules`, `--writes` or `--asks`); a question requires its correlated answer, not a scraped turn.
+  (`--rules`, `--writes`, `--asks` or `--notice`); a question requires its correlated answer, not a scraped turn.
   Read `oc.sh room session SID --json` for current facts. Missing model, context, timestamp or target stays
   not known. The worker's own `context_status` and reported capacity also inform continuation.
   A message naming a new job note does not update the stored socket.
@@ -453,11 +453,12 @@ operand. A body label is not delivery, handling or proof of ruling authority.
   `--manager NNN` reads the recorded primary-seat number; `NNN-x` reads that primary's recorded `manager_sub`
   children and exact label, with pagination. `--manager ID` reads the exact session row. Manager-target admission
   requires the actual primary holder: current or former primary holders and `manager_sub` callers are Managers;
-  `manager_fork` alone is non-Manager. A non-Manager may send `--asks` only to the current primary or an admitted
-  open sub-session, with a 1,500-character body cap. Missing facts and closed targets are reported, not inferred.
-  Intended inbox fallback, complete coverage and notice integration remain required, not effects of this decoder.
+  `manager_fork` alone is non-Manager. A non-Manager may send `--asks` or `--notice` only to the current primary or an
+  admitted sub-session, with a 1,500-character body cap. Missing facts and deleted targets are reported, not inferred.
+  Bare `--manager` and the inbox or Desk routes stay deliverable when the primary seat is temporarily unheld.
 - **Message kinds & sender labels:** `--file FILE` reads UTF-8 text (`-` = stdin). Choose exactly one of
-  `--rules`, `--writes` or `--asks`; `--asks` commits kind `ask`, while the other two commit kind `steer`.
+  `--rules`, `--writes`, `--asks` or `--notice`; `--asks` commits kind `ask`, `--notice` commits kind `notice`
+  (one-way information, no answer expected), while `--rules` and `--writes` commit kind `steer`.
   Preserve the actual ruling grant: a Manager relays Dan's actual words or its delegation, a Conductor redirects
   its own program, and a worker or lead seat redirects its own helper. Admission and labels do not certify that
   complete authority or ownership policy. The composer uses recorded primary-seat metadata and an integer seat
@@ -469,7 +470,7 @@ operand. A body label is not delivery, handling or proof of ruling authority.
   Only one file input may use stdin. Named senders end `(from SENDER, not Dan)` without a shell reply command;
   older `reply with` and role labels remain display/history recognition, not current emission.
   `--allocator` requires the held allocator seat; `--desk NNN` requires the held Desk seat and matching number.
-  `--tripwire` requires attested `job:oc-tripwire`, `--asks`, the current primary target and at most 8,000 characters:
+  `--tripwire` requires attested `job:oc-tripwire`, `--asks` or `--notice`, the current primary target and at most 8,000 characters:
   use `--manager primary`, not the inbox route. Speaker flags do not replace the actual ruling grant.
 - **Recording & worker steers:** Workflowy capture requires explicit `--record`, independently of sender label
   or Manager admission. `--socket` chooses the parent; otherwise an exact-session target needs the target's recorded
