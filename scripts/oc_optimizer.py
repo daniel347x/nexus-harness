@@ -786,7 +786,7 @@ def _program_prompt_context(
 #   id=oc-optimizer@compose_prompt,
 #   slice_labels=opc-optimizer-clock,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes clock-mode, Tower-mode, or side-channel veto prompts strictly from Room facts and explicit flags; clock mode ends with `oc.sh optimizer done` followed by Core I-7 `oc.sh card --done --covers M-‹n› --close` (CQ-1/CQ-2 [ap:VT71R3]); Tower and veto prompts carry the SkyView line plus the three permanent architecture rules in priority order (edge-case restraint, no feature cuts, no side channels) and never call `optimizer done`.,
+#   comment=Composes clock-mode, Tower-mode, or side-channel veto prompts strictly from Room facts and explicit flags; clock mode sends one-way Manager notices through steer --notice and ends with `oc.sh optimizer done` followed by Core I-7 `oc.sh card --done --covers M-‹n› --close` (CQ-1/CQ-2 [ap:VT71R3]); Tower and veto prompts carry the SkyView line plus the three permanent architecture rules in priority order (edge-case restraint, no feature cuts, no side channels) and never call `optimizer done`.,
 # ]
 def compose_prompt(
     *,
@@ -918,7 +918,7 @@ def compose_prompt(
             "(ordering ruled-out records deleted from Workflowy), and propose program-shape cuts viciously: Dan's shape "
             "words are often casual guesses, so make clear reward-to-risk cuts as Act-now rulings and send real "
             "quality/risk trade-offs on his shape words to the Desk through the inbox "
-            "(`oc.sh steer --manager --asks --file F`; encouraged, never required; best effort). "
+            "(`oc.sh steer --manager --notice --file F`; encouraged, never required; best effort). "
             "Substantive product and safety words stay protected."
         ),
         "",

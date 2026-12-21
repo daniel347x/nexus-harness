@@ -78,7 +78,7 @@ EXIT_STALE_BUILD = 75
 CHECK_IN_BODY = (
     "Scheduled check-in: sweep `oc.sh view` (Room) and `oc.sh usage` (each provider's own answer), "
     "relay each finding keyed by the finding (`oc.sh steer --manager desk --file F "
-    "--key check-in:<finding key>` plus exactly one message kind: choose `--rules`, `--writes` or `--asks` "
+    "--key check-in:<finding key>` plus exactly one message kind: choose `--rules`, `--writes`, `--asks` or `--notice` "
     "for the actual message under your standing permission; F contains that message, "
     "and `--manager primary` is for what your standing permission sends on at once), "
     "and cover this item with your stop."

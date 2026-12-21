@@ -561,7 +561,7 @@ window.opcHelpContent = {
             ],
             fields: [
               ['Who sends it', 'Usually a program\'s Conductor, to one of its workers. The Manager can too. Use the actual registered session id; a busy recipient can take a steer at its next supported native pause.'],
-              ['The prompt goes in', 'The required `--file F`, with a caller-chosen kind: exactly one of `--rules`, `--writes` or `--asks`. The example is a work amendment, not a default kind for every follow-up.'],
+              ['The prompt goes in', 'The required `--file F`, with a caller-chosen kind: exactly one of `--rules`, `--writes`, `--asks` or `--notice`. The example is a work amendment, not a default kind for every follow-up.'],
               ['The long answer lives', 'At the explicitly authorized result home. A new job socket in the message does not change the session\'s stored socket or create a new launch receipt.'],
               ['What comes back', 'Mail records the input. A covering stop can satisfy a ring on that actual M number; it is not transcript answer scraping. A question is answered with `oc.sh room answer M-<n> --file F`.'],
               ['Generation resume', '`oc.sh seat resume SID` starts the next Claude or Neon generation with NO input. OpenCode has no generation resume. `--follow-up` declares admission mode; it does not send instructions, assign a socket or provide a first-input M number.'],
@@ -874,7 +874,7 @@ window.opcHelpContent = {
               '- **The offer travels as an ask.** A fork offering your request to a program it chose asks that program\'s Conductor with a fixed text beginning `Offer from fork`, so its Q&A is filed in the program offered. {{jobs/fork-programs|The offer}}',
               '- **A fork can be asked again** by its id, from its report\'s `Worker:` line. {{later/fork-again|The same fork again}}',
               '- At once it prints `📨 sent → ‹to› (‹state›) · message M-‹n›`. With `--wait`, exit 0 means answered, exit 2 means still waiting (re-attach with `oc.sh ask --wait-on M-‹n›`, never resend), and exit 4 means refused or returned (`⚠️ NEEDS ATTENTION`).',
-              '- Ask for an answer with `oc.sh ask` or `oc.sh steer --asks`; send an instruction with `oc.sh steer --writes` or a ruling with `--rules`. All share the steering delivery default. A steer is not a cancellation of the tool call already running.',
+              '- Ask for an answer with `oc.sh ask` or `oc.sh steer --asks`; send an instruction with `oc.sh steer --writes`, a ruling with `--rules`, or one-way information with `--notice` (no answer expected). All share the steering delivery default. A steer is not a cancellation of the tool call already running.',
             ],
           },
           {group: 'The boom', sub: 'look at programs, or ask about one', cat: 'boom'},
@@ -1250,7 +1250,7 @@ window.opcHelpContent = {
             back: 'The actual Mail receipt and optional read-only delivery observation, not proof of handling or an answer.',
             brief: [
               {title: 'What it is', lines: [
-                'Choose exactly one kind: `--writes` for a non-ruling message, `--rules` for a ruling, or `--asks` for a correlated question. The first two send kind steer; asks sends kind ask. The actual caller and authority determine the label; a body label does not authenticate another person.',
+                'Choose exactly one kind: `--writes` for a non-ruling message, `--rules` for a ruling, `--asks` for a correlated question, or `--notice` for one-way information with no answer expected. The first two send kind steer; asks sends kind ask; notice sends kind notice. The actual caller and authority determine the label; a body label does not authenticate another person.',
               ]},
               {title: 'Commit, delivery and answer', lines: [
                 'The ordinary send returns after commit. Steer `--wait --max SECONDS` or `--deliver-wait SECONDS` observes delivery state; it does not collect an answer. An ask answer is a separate Mail relation, `reply_to` the original ask, recorded through `oc.sh room answer M-<n> --file A`.',
@@ -2740,14 +2740,14 @@ window.opcHelpContent = {
           },
           {group: 'To the Manager', cat: 'al-once'},
           {
-            id: 'al-notice', cat: 'al-once', name: 'A notice to the Manager', toc: 'A notice', cmd: 'oc.sh steer --manager primary --asks --allocator --record --file F',
+            id: 'al-notice', cat: 'al-once', name: 'A notice to the Manager', toc: 'A notice', cmd: 'oc.sh steer --manager primary --notice --allocator --record --file F',
             in: 'Something needs the Manager, or you.',
             lives: 'At most one batched notice a wake, for: a start worth making, a wall, a runaway paused, a login moved, a planned spike, drift on the status page, its own status-page edits, a program stuck.',
             back: '**The allocator** sends it; **the Manager** acts as it judges.',
             runLabel: 'Send the actual file · use the caller-chosen kind',
             run: [
               'oc.sh steer --manager primary --asks --allocator --record --file F',
-              'oc.sh steer --manager primary --writes --allocator --record --file F',
+              'oc.sh steer --manager primary --notice --allocator --record --file F',
               '# File F carries the actual notice or question, for example:',
               '🎛️ Allocator-‹NNN› → Manager · ‹start? | wall | login | spike | drift | stuck› · ‹headline›',
               '- Saw: ‹readings at one decimal›',
@@ -2760,7 +2760,7 @@ window.opcHelpContent = {
               ['Drift', '`oc.sh posture` lists stored contradictions: a sealed program still queued, an active hold without a reason, or a spike stored as expired. It does not infer a 24-hour inactivity finding or decide that a new program is stale. Other concerns need their own actual source evidence.'],
               ['Mechanical maintenance', 'The seal transaction removes its queue entry and releases eligible sealed holds. The attested keep job releases due timed holds and advances spike states. An authorized explicit lift still requires the actual program and `--why-file F`; do not fabricate a release from a notice.'],
               ['Recipient', '`--manager primary` addresses role:primary. Bare `--manager`, or `--manager inbox`, addresses role:inbox. Inbox custody is not an automatic redirect of an explicit primary recipient; urgency words do not select another route. {{ib-reaches|Manager routing}}'],
-              ['Question or notice', 'Use the caller-chosen kind: `--asks` for a question, `--writes` for information, `--rules` for an instruction. A question is answered against its original ask M number with `oc.sh room answer M-<n> --file A`; chat alone is not that answer. Read actual delivery and custody through Room.messages.'],
+              ['Question or notice', 'Use the caller-chosen kind: `--asks` for a question, `--notice` for one-way information with no answer expected. The non-Manager allocator cannot send `--writes` or `--rules` to the primary. A question is answered against its original ask M number with `oc.sh room answer M-<n> --file A`; chat alone is not that answer. Read actual delivery and custody through Room.messages.'],
             ],
             fine: [
               '- Automatic batch-window scheduling, urgent classification, halt/watch disposition and answer fan-out are not established by the current Mail and inbox readers. A notice does not implement those features.',
@@ -3107,7 +3107,7 @@ window.opcHelpContent = {
               ['`oc.sh standing stop allocator`', 'Request close and record seat-number-scoped stand-down.', 'An authorized standing-seat caller'],
               ['`oc.sh usage`', 'Read the provider meters and usage evidence; no universal renewal command is implied.', 'The allocator; you'],
               ['`oc.sh allocator actuate steer "[ap:ROOT]" --decision D --expected-version V`', 'D is the actual decision JSON file; V is the current expected policy version. Commit that directive atomically with its Mail steer. A plain labeled steer is not a directive writer.', 'The allocator or primary holder'],
-              ['`oc.sh steer --manager primary --asks --allocator --record --file F`', 'Ask the Manager from the actual file; choose `--writes` instead for an informational notice.', 'The allocator'],
+              ['`oc.sh steer --manager primary --notice --allocator --record --file F`', 'Notify the Manager from the actual file with no answer expected; choose `--asks` instead for a question.', 'The allocator'],
               ['`oc.sh claude_accounts use LABEL` · `oc.sh chatgpt_accounts use LABEL`', 'Move new work to the actual selected login.', 'The allocator; the Manager on your word'],
               ['`oc.sh checkin` · `oc.sh ring --at +50m`', 'Refresh the holder\'s deadline; schedule its next pass as a Mail wake.', 'The allocator'],
               ['`oc.sh allocator telemetry costs --since ‹day›`', 'A program\'s measured spend an hour on one day: the price of a start.', 'The allocator'],
@@ -3303,7 +3303,7 @@ window.opcHelpContent = {
             ],
           },
           {
-            id: 'ib-r-allocator', cat: 'ib-in', name: 'The allocator\'s notices', cmd: 'oc.sh steer --manager primary --asks --file F',
+            id: 'ib-r-allocator', cat: 'ib-in', name: 'The allocator\'s notices', cmd: 'oc.sh steer --manager primary --notice --file F',
             in: 'The Seat allocator\'s notice to the Manager: a start worth making, a wall, a login moved, a program stuck.',
             lives: 'The explicit primary selector addresses role:primary. A role label in prose does not override the envelope or admission.',
             back: '**The sender** chooses the actual route.',
@@ -3754,7 +3754,7 @@ window.opcHelpContent = {
               ['`oc.sh inbox_agent log [--since SPEC] [--limit N] [-v] [--json]`', 'Read bounded newest-first core messages. Explicit publication adds --publish --parent "[ap:PARENT]"; an exact scheduled wake uses --window T.', 'Anyone reading; the explicit publisher for a capture'],
               ['`oc.sh inbox_agent relay --to desk|primary --items M-<a>,M-<b> --key KEY [--file F]`', 'Synopsis: choose the actual destination, passed inbox messages and idempotency key. Delegate structured custody through Desk.record_inbox_relay, not a transcript answer parser.', 'The actual inbox holder'],
               ['`oc.sh standing wait-on "[ap:PROG]" [--clear]`', 'Set or clear the actual program wait mark; with no program, read the marks. A mark alone does not prove delivery or a reply.', 'The primary holder writes; anyone reads'],
-              ['`oc.sh steer --manager inbox (--rules|--writes|--asks) --file F`', 'Synopsis: choose exactly one kind for the actual file and recipient. Correlated answers use the actual ask number through room answer.', 'An admitted sender'],
+              ['`oc.sh steer --manager inbox (--rules|--writes|--asks|--notice) --file F`', 'Synopsis: choose exactly one kind for the actual file and recipient. Notices expect no answer; correlated answers use the actual ask number through room answer.', 'An admitted sender'],
             ],
           }},
           {group: 'Pages', cat: 'ib-record'},

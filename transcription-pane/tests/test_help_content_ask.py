@@ -1007,7 +1007,19 @@ def test_allocator_notices_have_complete_inputs_and_explicit_routing() -> None:
     for command in commands:
         args = oc_steer.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh steer ")))
         assert args.file == "F"
-        assert sum(bool(getattr(args, kind)) for kind in ("rules", "writes", "asks")) == 1
+        assert sum(bool(getattr(args, kind)) for kind in ("rules", "writes", "asks", "notice")) == 1
+
+
+def test_allocator_no_reply_notices_use_notice_not_writes() -> None:
+    notice = "\n".join(_load_help_strings(entry_id="al-notice"))
+    allocator = "\n".join(_load_help_strings(entry_id="ib-r-allocator"))
+    assert "oc.sh steer --manager primary --notice --allocator --record --file F" in notice
+    assert "oc.sh steer --manager primary --asks --allocator --record --file F" in notice
+    assert "oc.sh steer --manager primary --notice --file F" in allocator
+    for text in (notice, allocator):
+        assert "oc.sh steer --manager primary --writes" not in text
+    assert "`--notice` for one-way information" in notice
+    assert "no answer" in notice
 
 
 def test_allocator_obedience_uses_recorded_policy_and_declared_start_admission() -> None:
@@ -1664,7 +1676,7 @@ def test_inbox_custody_and_answers_use_current_parsers_and_actual_message_ids() 
         elif command.startswith("oc.sh steer "):
             args = oc_steer.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh steer ")))
             assert args.file == "F"
-            assert sum(bool(getattr(args, kind)) for kind in ("rules", "writes", "asks")) == 1
+            assert sum(bool(getattr(args, kind)) for kind in ("rules", "writes", "asks", "notice")) == 1
         elif command.startswith("oc.sh room answer "):
             args = oc_room.parser().parse_args(shlex.split(command.removeprefix("oc.sh room ")))
             assert args.target == "M-<n>"

@@ -44,6 +44,7 @@ INBOX_CAP = 8000
 DESK_CAP = 64_000
 ARCHIVE_CAP = 200_000
 MANAGER_CAP = 1500
+NON_MANAGER_KINDS: frozenset[str] = frozenset({"asks", "notice"})
 INBOX_PERMISSION = "[ap:9YT8P2]"
 DESK_PERMISSION = "[ap:9CZAZP]"
 
@@ -182,8 +183,8 @@ def compose_manager(
 def build_parser() -> argparse.ArgumentParser:
     """Build the steer CLI for a new send or a standalone core mail resend."""
     ap = argparse.ArgumentParser(
-        usage="oc.sh steer [program | --manager [T] | --sid S] --file F (--rules | --writes | --asks) [options]",
-        description="Send one keyed steer or ask through Mail.send.",
+        usage="oc.sh steer [program | --manager [T] | --sid S] --file F (--rules | --writes | --asks | --notice) [options]",
+        description="Send one keyed steer, ask or notice through Mail.send.",
         allow_abbrev=False,
     )
     ap.add_argument("program", nargs="?", default=None, help="program root [ap:P] (omit with --manager or --sid)")
@@ -201,6 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
     kind.add_argument("--rules", action="store_true", help="ruling steer (kind='steer')")
     kind.add_argument("--writes", action="store_true", help="non-ruling steer (kind='steer')")
     kind.add_argument("--asks", action="store_true", help="correlated question (kind='ask', same steering delivery default)")
+    kind.add_argument("--notice", action="store_true", help="one-way notice, no answer expected (kind='notice')")
 
     ap.add_argument("--sid", default=None, help="explicit target session id")
     ap.add_argument("--key", metavar="K", default=None, help="caller-scoped idempotency key (steer:<caller>:<K>)")
@@ -342,7 +344,7 @@ def _read_only_tx(store: Store) -> Any:
 #   id=oc-steer@manager_admission,
 #   slice_labels=opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=The one read-only Manager-steer admission predicate over Room and I-3 facts. Preserve self-send, caller-role, current-primary and tripwire rules; read deletion through Room.purge rather than a label or seat snapshot. Stopped Managers take mail; purged targets answer target_deleted.,
+#   comment=The one read-only Manager-steer admission predicate over Room and I-3 facts. Non-Managers may send asks or notices under MANAGER_CAP; attested tripwire uses TRIPWIRE_CAP and current-primary-only routing. Preserve self-send and caller-role rules; Room.purge owns deletion reads. Stopped Managers take mail; purged targets answer target_deleted.,
 # ]
 def manager_admission(
     room: Room,
@@ -445,11 +447,11 @@ def manager_admission(
         if is_manager_caller:
             return (True, None, None, None, "deliver", False)
         if is_tripwire:
-            if kind != "asks":
+            if kind not in NON_MANAGER_KINDS:
                 return (
                     False,
                     "non_manager_rules",
-                    "job:oc-tripwire may send --asks only to the current primary",
+                    "job:oc-tripwire may send --asks or --notice only to the current primary",
                     None,
                     None,
                     False,
@@ -464,11 +466,11 @@ def manager_admission(
                     False,
                 )
             return (True, None, None, None, "deliver", False)
-        if kind != "asks":
+        if kind not in NON_MANAGER_KINDS:
             return (
                 False,
                 "non_manager_rules",
-                "non-Manager callers may send --asks only to a Manager",
+                "non-Manager callers may send --asks or --notice only to a Manager",
                 None,
                 None,
                 False,
@@ -528,11 +530,11 @@ def manager_admission(
         )
     if is_manager_caller:
         return (True, None, None, None, "deliver", False)
-    if kind != "asks":
+    if kind not in NON_MANAGER_KINDS:
         return (
             False,
             "non_manager_rules",
-            "non-Manager callers may send --asks only",
+            "non-Manager callers may send --asks or --notice only",
             None,
             None,
             False,
@@ -819,8 +821,8 @@ def _run_impl(
         out(oc_room.present(answer, "mail"))
         return 0
 
-    if not (args.rules or args.writes or args.asks):
-        _err("REFUSED: invalid_argument: one of --rules, --writes, or --asks is required")
+    if not (args.rules or args.writes or args.asks or args.notice):
+        _err("REFUSED: invalid_argument: one of --rules, --writes, --asks, or --notice is required")
         return EXIT_CLI_REFUSED
 
     under_ap: str | None = None
@@ -952,8 +954,8 @@ def _run_impl(
                 f"got {caller_id!r}"
             )
             return EXIT_ATTENTION
-        if not args.asks:
-            _err("REFUSED: non_manager_rules: --tripwire requires --asks (refuses --rules and --writes)")
+        if not (args.asks or args.notice):
+            _err("REFUSED: non_manager_rules: --tripwire requires --asks or --notice (refuses --rules and --writes)")
             return EXIT_CLI_REFUSED
         attested_actor = True
         act = "notice"
@@ -1048,7 +1050,7 @@ def _run_impl(
                 return EXIT_CLI_REFUSED
 
         # 4. Correlation and delivery timing are independent; only --queue requests turn-boundary delivery.
-        kind = "ask" if args.asks else "steer"
+        kind = "ask" if args.asks else ("notice" if args.notice else "steer")
         delivery = "queue" if args.queue else "steer"
 
         # 5. Read message text and enforce read-only Manager-steer / --tripwire admission before G7, capture, or write.
@@ -1079,7 +1081,7 @@ def _run_impl(
             and (target_sess.get("seat") == "role:primary" or target_sess.get("role") == "manager_sub")
         )
         if is_manager_target or is_tripwire_flag:
-            admit_kind = "asks" if args.asks else ("rules" if args.rules else "writes")
+            admit_kind = "asks" if args.asks else ("notice" if args.notice else ("rules" if args.rules else "writes"))
             allowed, code, why, instead, action, _reopen = manager_admission(
                 room,
                 caller_id,
@@ -1218,7 +1220,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single oc.sh steer path: resolve I-3 caller and explicit Room target, enforce speaker/Manager admission and direct-session G7, deduplicate before optional capture, and commit one correlated ask or steer through Mail.send with steer delivery unless --queue is explicit. Reports delivery-aware Room.recipient_disposition and advisory program-holder context (never refusing program steers) on commit and keyed retry; preserves --about, delegated rulings, recorded follow-ups, frozen record acknowledgements, F6 scheduled wakes, and --resend via Room mail-resolution; the record handle is oc_common.captured_ap's detail.ap_id, and only that page is frozen.,
+#   comment=Single oc.sh steer path: resolve I-3 caller and explicit Room target, enforce speaker/Manager admission and direct-session G7, deduplicate before optional capture, and commit one correlated ask, one-way notice or steer through Mail.send with steer delivery unless --queue is explicit. Reports delivery-aware Room.recipient_disposition and advisory program-holder context (never refusing program steers) on commit and keyed retry; preserves --about, delegated rulings, recorded follow-ups, frozen record acknowledgements, F6 scheduled wakes, and --resend via Room mail-resolution; the record handle is oc_common.captured_ap's detail.ap_id, and only that page is frozen.,
 # ]
 def run(
     args: argparse.Namespace,
