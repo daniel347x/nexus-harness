@@ -222,6 +222,7 @@ def request_store(handler=None):
 
 @contextmanager
 def request_room(handler=None):
+    """Borrow explicit test injections, otherwise use the App's operation-serialized owned Room door."""
     server_obj = getattr(handler, "server", None)
     injected = getattr(server_obj, "room", None)
     if injected is not None:
@@ -231,11 +232,9 @@ def request_room(handler=None):
     if injected_store is not None:
         yield Room.over(injected_store)
         return
-    room = Room.open()
-    try:
+    import app_room_hub
+    with app_room_hub.open_room() as room:
         yield room
-    finally:
-        room.store.close()
 
 
 SENDER_MESSAGE_STATES = ("passed", "not known", "returned")

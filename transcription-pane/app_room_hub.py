@@ -1,7 +1,8 @@
 """The Manager App's one stateless adapter onto the engine Room and the operating system.
 
 There is no follower, publication, cache or process singleton here. Every caller opens one short
-read-only Room for its request, serialized with every other App Room read, and closes it; a failed
+read-only Room for its request and closes it. Its SQLite operations use the existing serialized
+connection; native/file/provider work holds no App-wide SQL lock. A failed
 open or read is a named ``RoomUnavailableError`` carrying the core's own error. The unit's status is
 asked of the operating system directly at the request and is never stored.
 """
@@ -35,26 +36,25 @@ class EngineStatusError(RuntimeError):
 #   id=opc-pane@open_room,
 #   slice_labels=opc-pane,opc-room-api,
 #   kind=ast,
-#   comment=One short read-only Room for one App request, opened over a fresh Store.reader and closed in the same context; every App Room read serializes on pane_room.SQLITE_READ_LOCK, a stale reader floor passes through as its own StaleBuildError, and any other StoreError, sqlite3 error or OS error while opening or reading becomes a named RoomUnavailableError with the core error as its cause. No follower, snapshot, cache or process singleton.,
+#   comment=Open and close one read-only Room through Store.reader with pane_room.SerializedConnection. Serialize only execute/fetch/iteration through the existing cursor adapter, never the request yield; preserve stale-floor propagation and named RoomUnavailableError causes without a retained connection or cache.,
 # ]
 @contextmanager
 def open_room(path=None) -> Iterator[Room]:
-    """Yield one read-only Room for this request, serialized with every other App Room read."""
-    with pane_room.SQLITE_READ_LOCK:
-        try:
-            store = Store.reader(path, raise_on_stale=True)
-        except StaleBuildError:
-            raise
-        except pane_room.ROOM_READ_ERRORS as error:
-            raise RoomUnavailableError(f"the engine room could not be opened: {error}") from error
-        try:
-            yield Room(store)
-        except StaleBuildError:
-            raise
-        except pane_room.ROOM_READ_ERRORS as error:
-            raise RoomUnavailableError(f"the engine room could not be read: {error}") from error
-        finally:
-            store.close()
+    """Yield one short-lived Room; only SQLite operations, not native or file work, hold the SQL lock."""
+    try:
+        store = Store.reader(path, raise_on_stale=True, factory=pane_room.SerializedConnection)
+    except StaleBuildError:
+        raise
+    except pane_room.ROOM_READ_ERRORS as error:
+        raise RoomUnavailableError(f"the engine room could not be opened: {error}") from error
+    try:
+        yield Room(store)
+    except StaleBuildError:
+        raise
+    except pane_room.ROOM_READ_ERRORS as error:
+        raise RoomUnavailableError(f"the engine room could not be read: {error}") from error
+    finally:
+        store.close()
 
 
 # @beacon[

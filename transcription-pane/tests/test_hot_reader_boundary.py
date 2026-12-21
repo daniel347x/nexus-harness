@@ -195,3 +195,15 @@ def test_store_reader_factory_keeps_readonly_behavior(private_readers):
             store.db.execute("DELETE FROM sessions")
     with Store.open(private_readers, exclusive=True) as store:
         assert store.read("SELECT count(*) FROM sessions")[0][0] == 5006
+
+
+def test_hot_doors_preserve_borrowed_room_and_store_ownership(private_readers):
+    with Store.open(private_readers) as store:
+        borrowed = room_module.Room.over(store)
+        for scope in (pane_server.request_room, v2server._request_room):
+            with scope(SimpleNamespace(server=SimpleNamespace(room=borrowed))) as room:
+                assert room is borrowed
+            assert store.read("SELECT count(*) FROM sessions")[0][0] == 5006
+        with pane_server.request_room(SimpleNamespace(server=SimpleNamespace(store=store))) as room:
+            assert room.store is store
+        assert store.read("SELECT count(*) FROM sessions")[0][0] == 5006

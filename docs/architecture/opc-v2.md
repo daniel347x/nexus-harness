@@ -6,6 +6,12 @@
 
 The legacy standalone V2 daemon (`:9912`), private V2 SQLite store, updater threads, and caches are **retired**. What survives — carrying the live `opc-v2*` beacons — is an **in-process stateless dispatcher** (`manager-v2/server.py`) called directly from `transcription-pane/server.py` on `:9911` behind the same verified Dan door, answering every `/api/v2/*` request live from `Room`, the three pure engine record decoders, `history_archive.select_copy`, and `engine.mark.MarkStore`.
 
+Owned V1/V2 request opens use `app_room_hub.open_room` and the existing
+`pane_room.SerializedConnection` through `Store.reader(factory=...)`. Only SQLite
+execute/fetch/iteration is serialized, not native decoders, provider reads or the request yield.
+Explicit borrowed test Rooms/stores retain their ownership. V2 marks still borrow that request's
+Room; other direct App and CLI openers keep their existing behavior.
+
 ## 1. In-process `:9911` V2 dispatch, pure record decoders, and direct-mount browser panes
 
 ```mermaid

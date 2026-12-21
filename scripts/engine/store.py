@@ -698,10 +698,20 @@ class Store:
             os.close(maint_fd)
             raise
 
+    # @beacon[
+    #   id=engine-store@Store.reader,
+    #   slice_labels=opc-data-map,opc-room-api,opc-host-callers,
+    #   kind=ast,
+    #   comment=Open the existing read-only Store with an optional SQLite connection factory, preserving maintenance flock, busy bound, authorizer, floors and cleanup. The default remains sqlite3.Connection; App callers choose their existing per-operation serialization without a global factory switch.,
+    # ]
     @classmethod
-    def reader(cls, path: str | os.PathLike | None = None, *, raise_on_stale: bool = False) -> "Store":
+    def reader(
+        cls, path: str | os.PathLike | None = None, *, raise_on_stale: bool = False,
+        factory: type[sqlite3.Connection] = sqlite3.Connection,
+    ) -> "Store":
         """Read-only view (SQLite mode=ro) holding a shared non-blocking maintenance flock (U8-P9).
 
+        The optional factory changes only connection construction, not reader policy.
         Validates every engine_schema row via check_reader_floors: StaleBuildError closes db and releases
         the lock only when raise_on_stale=True; StoreError (unlisted schema) or any other exception closes
         db, releases the lock, and propagates unconditionally.
@@ -718,6 +728,7 @@ class Store:
                 timeout=BUSY_SECONDS,
                 cached_statements=0,
                 check_same_thread=False,
+                factory=factory,
             )
             store = cls.__new__(cls)
             store._lock = threading.RLock()

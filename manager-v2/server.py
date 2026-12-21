@@ -110,7 +110,7 @@ def _health(handler: Any) -> None:
 
 
 def _request_room(handler: Any):
-    """One request-scoped Room: a test-injected `server.room` when present, else a live read-only open."""
+    """Borrow explicit test Room injections, otherwise use the App's per-operation serialized owned door."""
     from contextlib import contextmanager
 
     @contextmanager
@@ -119,11 +119,12 @@ def _request_room(handler: Any):
         if injected is not None:
             yield injected
             return
-        room = marks_bridge.open_room()
-        try:
+        import app_room_hub
+        path = marks_bridge.resolve_engine_db_path()
+        if path is None or not path.is_file():
+            raise MarkBridgeError(503, "engine_store_unavailable", f"engine store not found: {path}")
+        with app_room_hub.open_room(path) as room:
             yield room
-        finally:
-            room.store.close()
 
     return scope()
 

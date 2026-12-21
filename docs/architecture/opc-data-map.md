@@ -109,6 +109,10 @@ global/overlay/program resolution population before composition; raw versions re
 Proxy readers select the existing refusal candidate set or recorded wire kind/states before
 hydration. Login ingest exhausts selected account pages; newest account evidence asks separately
 for its completed and failed winner instead of scanning successes to establish a missing failure.
+`Store.reader(factory=...)` changes only SQLite connection construction; its default connection,
+read-only authorizer, busy setting, floors, maintenance flock and cleanup remain unchanged.
+The V1/V2 hot App doors choose the existing serialized connection and hold its lock only during
+SQLite operations, never across the request's native or file work.
 Rev 6 changes no schema: F5 issues no further deadline rings for `ended_by_act`
 subjects, attested non-session lifecycle escalations are notices, and
 `Desk.commit_ruling(deliver='recorded')` admits stored non-session asks without

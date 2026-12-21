@@ -6439,6 +6439,12 @@ Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIO
 
 ## Checks
 
+`tests/test_hot_reader_boundary.py` exercises both real owned request doors with a private
+file-backed Store and thousands of irrelevant stopped sessions. It checks the existing serialized
+SQLite factory at execute/fetch callbacks, an actual native-reader gate, joined Manager/turn/round/
+program routes with inert native/provider seams, and read-only/borrowed-store behavior. Its event
+proofs use no response-time threshold and do not claim live latency or physical-phone acceptance.
+
 Quota checks use `node --test transcription-pane/tests/sessions-quota.test.cjs
 transcription-pane/tests/account-switch.test.cjs transcription-pane/tests/chatgpt-accounts.test.cjs
 transcription-pane/tests/usage-truth.test.cjs transcription-pane/tests/tokens-core.test.cjs`.
