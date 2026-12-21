@@ -644,11 +644,13 @@ def test_manager_guide_separates_operator_doors_from_attested_standing_jobs():
 
 
 def test_manager_prompt_helper_examples_include_the_actual_socket():
+    import prompt_composer
+
     root = ROOT / "agents" / "prompts" / "overlays"
     claude = (root / "claude_manager_runtime.md").read_text(encoding="utf-8")
-    agy = (root / "agy_manager_runtime.md").read_text(encoding="utf-8")
+    agy_composed = prompt_composer.compose("agy_manager", strict=True)["text"]
     assert 'oc.sh seat quick --socket "[ap:JOB]" --helper --no-wait' in claude
-    assert 'oc.sh seat quick --agent AGENT --socket "[ap:JOB]"' in agy
+    assert 'oc.sh seat quick --agent … --socket "[ap:JOB]"' in agy_composed
 
 
 def test_archive_cut_reference_requires_explicit_pages_and_one_destination():

@@ -715,15 +715,12 @@ def test_phase_a_prompt_and_manager_overlay_contracts_preserve_newer_additions()
         assert "oc.sh card --done --covers M-" in text, f"{label} must name fork covering stop"
         assert "oc.sh seat close" in text, f"{label} must name explicit fork close"
 
-    # Preserve recent e4bd4fc7a overlay additions verbatim.
+    # Preserve recent e4bd4fc7a socket-required examples (single home in manager.md for agy_manager).
     claude_overlay = (REPO_ROOT / "agents" / "prompts" / "overlays" / "claude_manager_runtime.md").read_text(
         encoding="utf-8"
     )
-    agy_overlay = (REPO_ROOT / "agents" / "prompts" / "overlays" / "agy_manager_runtime.md").read_text(
-        encoding="utf-8"
-    )
     assert 'oc.sh seat quick --socket "[ap:JOB]" --helper --no-wait' in claude_overlay
-    assert 'oc.sh seat quick --agent AGENT --socket "[ap:JOB]"' in agy_overlay
+    assert 'oc.sh seat quick --agent … --socket "[ap:JOB]"' in agy_mgr
 
 
 def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible(
