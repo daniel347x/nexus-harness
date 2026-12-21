@@ -3416,7 +3416,11 @@ class Host:
                         session_writers.wait_for_no_passing, self.engine_store, session=session_id,
                     )
                 residents = self.antigravity.sessions if engine == "antigravity" else self.sessions
-                live = residents.get(_session_key(session_id))
+                res_key = (
+                    session_id[4:] if engine == "antigravity" and session_id.startswith("agy-")
+                    else _session_key(session_id)
+                )
+                live = residents.get(res_key)
                 if live is not None and live.generation == generation:
                     live.closing = True
                 await close_task.stop_generation(

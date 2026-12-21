@@ -457,6 +457,8 @@ STATE_SCHEMA += (
         "AND finish_mode = 'after_turn' AND result_json IS NULL",
     ),
 )
+
+
 # @beacon[
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,

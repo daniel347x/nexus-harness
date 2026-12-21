@@ -2216,73 +2216,74 @@ def _stop_session_engine(
     """Carry immutable provenance to the native owner; OpenCode self-close never aborts."""
     if engine not in ("opencode", "claude", "antigravity"):
         raise RuntimeError(f"cannot stop session {sid}: unsupported engine {engine!r}")
-    owned = store is None
-    active_store = Store.open() if owned else store
-    try:
-        if stop_receipt is None:
-            answer = Room.over(active_store).session(sid, live=False)
-            row = answer["data"] if answer.get("ok") else None
-            witness = (
-                {key: row[key] for key in ("pid", "pid_start", "boot_id", "run_scope", "spool")}
-                if row is not None and engine != "opencode" and row["generation"] == generation else None
-            )
-            stop_receipt = state_sessions._record_native_stop(
-                active_store, session=sid, engine=engine, generation=generation,
-                entry_point=entry_point, target_witness=witness, requester=requester,
-            )
-        return _actuate_session_engine(engine, sid, generation, host=host,
-                                       store=active_store, stop_receipt=stop_receipt)
-    finally:
-        if owned:
-            active_store.close()
+    active_store = store if (store is not None and hasattr(store, "write")) else None
+    if active_store is not None and stop_receipt is None:
+        answer = Room.over(active_store).session(sid, live=False)
+        row = answer["data"] if answer.get("ok") else None
+        witness = (
+            {key: row[key] for key in ("pid", "pid_start", "boot_id", "run_scope", "spool")}
+            if row is not None and engine != "opencode" and row["generation"] == generation else None
+        )
+        stop_receipt = state_sessions._record_native_stop(
+            active_store, session=sid, engine=engine, generation=generation,
+            entry_point=entry_point, target_witness=witness, requester=requester,
+        )
+    return _actuate_session_engine(
+        engine, sid, generation, host=host, store=active_store, stop_receipt=stop_receipt,
+    )
 
 
 def _actuate_session_engine(
     engine: str, sid: str, generation: int | None, *, host: Any,
-    store: Store, stop_receipt: Mapping[str, Any],
+    store: Store | None, stop_receipt: Mapping[str, Any] | None,
 ) -> Any:
     """Perform the existing transport once; native signal evidence stays with the host."""
-    generation = stop_receipt["generation"]
+    if stop_receipt is not None:
+        generation = stop_receipt["generation"]
     if engine == "opencode":
-        if stop_receipt["finish_mode"] == "after_turn":
+        if stop_receipt is not None and stop_receipt["finish_mode"] == "after_turn":
             result = {"status": "no_abort", "engine": engine}
-            with store.write("state") as tx:
-                state_sessions.record_stop_actuation(tx, stop_receipt["stop_id"], result=result)
+            if store is not None:
+                with store.write("state") as tx:
+                    state_sessions.record_stop_actuation(tx, stop_receipt["stop_id"], result=result)
             return result
-        with store.write("state") as tx:
-            state_sessions.record_stop_actuation(
-                tx, stop_receipt["stop_id"],
-                event={"kind": "http", "state": "attempted", "action": "abort", "session_id": sid},
-            )
-        try:
-            res = oc_client.oc_interrupt(sid)
-        except Exception as exc:  # noqa: BLE001 — the act stays durable; surface stop failure without changing lifecycle facts
+        if store is not None and stop_receipt is not None:
             with store.write("state") as tx:
                 state_sessions.record_stop_actuation(
                     tx, stop_receipt["stop_id"],
-                    event={"kind": "http", "state": "observed", "outcome": "not_known",
-                           "error": f"{type(exc).__name__}: {exc}"},
+                    event={"kind": "http", "state": "attempted", "action": "abort", "session_id": sid},
                 )
+        try:
+            res = oc_client.oc_interrupt(sid)
+        except Exception as exc:  # noqa: BLE001 — the act stays durable; surface stop failure without changing lifecycle facts
+            if store is not None and stop_receipt is not None:
+                with store.write("state") as tx:
+                    state_sessions.record_stop_actuation(
+                        tx, stop_receipt["stop_id"],
+                        event={"kind": "http", "state": "observed", "outcome": "not_known",
+                               "error": f"{type(exc).__name__}: {exc}"},
+                    )
             raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP error): {exc}") from exc
         if not (isinstance(res, tuple) and len(res) == 2):
             raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP invalid): {res!r}")
         status, body = res
-        with store.write("state") as tx:
-            state_sessions.record_stop_actuation(
-                tx, stop_receipt["stop_id"], result={"http_status": status, "body": body},
-            )
+        if store is not None and stop_receipt is not None:
+            with store.write("state") as tx:
+                state_sessions.record_stop_actuation(
+                    tx, stop_receipt["stop_id"], result={"http_status": status, "body": body},
+                )
         if not (isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300):
             raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP {status}): {body}")
         return res
+    stop_extra = {"stop_id": stop_receipt["stop_id"]} if stop_receipt is not None else {}
     if engine == "claude":
         conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-        res = conn.call("close_session", session_id=sid, generation=generation, stop_id=stop_receipt["stop_id"])
+        res = conn.call("close_session", session_id=sid, generation=generation, **stop_extra)
         _validate_native_stop_result("claude", sid, res, stop_receipt=stop_receipt)
         return res
     if engine == "antigravity":
         conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-        res = conn.call("antigravity", operation="close", session_id=sid, generation=generation,
-                        stop_id=stop_receipt["stop_id"])
+        res = conn.call("antigravity", operation="close", session_id=sid, generation=generation, **stop_extra)
         _validate_native_stop_result("antigravity", sid, res, stop_receipt=stop_receipt)
         return res
     raise RuntimeError(f"cannot stop session {sid}: unsupported engine {engine!r}")

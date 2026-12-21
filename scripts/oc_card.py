@@ -429,7 +429,7 @@ async def run_stop(
         elif closes:
             oc_seal.stop_cohort(
                 active_store, closes, caller=caller, engine_stop=engine_stop, room=room,
-                stop_receipts=res["stop_receipts"],
+                stop_receipts=res.get("stop_receipts", ()),
             )
     finally:
         if owned:
