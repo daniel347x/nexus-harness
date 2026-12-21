@@ -151,8 +151,8 @@ loops):
      `input_stream_not_known`, continues tailing `stdout.bin` from `read_offset`, and is never
      listed in `restart_drained_streams` on any later clean exit.
    - **`gone`:** attaches with exit already known (`health.warm.ended`), drains `stdout.bin` and
-     `stderr.bin` to EOF so final output commits under R32-1, and commits
-     `sessions.record_drained` monotonically.
+      `stderr.bin` to EOF, committing durable frames under R32-1 and any uncommitted final end
+      once at successful EOF, before committing `sessions.record_drained` monotonically.
    - **`not known`** (or missing witness with non-null spool): records `session_id` in
      `health.warm.uncertain` and touches nothing (no signal, no drain, no close).
 
@@ -419,10 +419,15 @@ bash scripts/oc.sh claude_accounts use <LABEL> [--expected-version N] [--json]
   `delete_guard` if the `tool_use_id` was not already judged by the PreToolUse hook, denies on
   refusal, and otherwise responds `{"behavior": "allow", "updatedInput": <raw slice>}` using
   lossless `wire.member_raw(text, "request", "input")` (no float/escape round-trip).
-- **Stdout projection & exit (`NativeSession.stdout`, `NativeSession.exited`):** parses complete
-  JSON frames from committed `read_offset` and atomically commits `read_offset`, context tokens
-  and window (`sessions.context_*`), model witness mismatches, and wire refusals (rate-limit
-  rejections) via `sessions.record_output` under R32-1's generation fence. Sidechain frames
+- **Stdout projection & exit (`NativeSession.stdout`, `NativeSession.exited`):** parses every complete
+  JSON frame from the sole durable `read_offset`. Only context tokens and window (`sessions.context_*`),
+  model witness mismatches, wire refusals (rate-limit rejections), main-chain turn ends, live control
+  handling and the first `get_settings` reply's model confirmation commit their own frame ends through
+  `sessions.record_output` under R32-1's generation fence, after acts. The first settings reply keeps
+  its separate `sessions.confirm_model` write. Memory-only frames do not write; successful EOF commits
+  any uncommitted final end once, after checking for an incomplete frame. Ended-spool replay follows
+  the same rule without control acts. Reader or commit failure withholds drain; warm handoff adds
+  no final flush. Sidechain frames
   (`parent_tool_use_id` non-null or `isSidechain: true`) never update primary context or model
   witness. On verified pidfd exit, `exited` closes stdin, drains stdout/stderr to EOF, fails any
   pending controls or `one_shot_future`, and commits `sessions.record_drained` monotonically

@@ -1228,10 +1228,10 @@ class NativeSession:
     #   id=claude-headless@NativeSession._project_frame,
     #   slice_labels=opc-claude-host-sessions,opc-claude-seats,
     #   kind=ast,
-    #   comment=Project resident or ended-spool Claude frames under R32-1: isolate sidechains, commit primary usage and model clears with exact frame ends, and copy result modelUsage.contextWindow only for a single model entry as recorded engine size, never a profile cap. Preserve rejected-wire offsets and live control/one-shot results.,
+    #   comment=Project resident or ended-spool Claude frames under R32-1 and return whether this frame committed: only usage, model clears, wire refusals, main-chain turn ends, live control handling or the first get_settings confirmation commit at their own ends after acts. Isolate sidechains, preserve one-shot results and copy a single modelUsage.contextWindow as recorded engine size, never a profile cap.,
     # ]
-    def _project_frame(self, event: Mapping[str, Any], text: str, end_offset: int) -> None:
-        """Project frame effects through R32-1, keeping reported contextWindow distinct from policy caps."""
+    def _project_frame(self, event: Mapping[str, Any], text: str, end_offset: int) -> bool:
+        """Commit the closed fact/act predicate at this frame's end; return False for memory-only projection."""
         typ = event.get("type")
         is_sidechain = event.get("parent_tool_use_id") is not None or event.get("isSidechain") is True
 
@@ -1241,10 +1241,12 @@ class NativeSession:
         clear_model = False
         wire_refusal: dict[str, Any] | None = None
         one_shot_result: dict[str, Any] | None = None
+        acted = False
 
         if typ == "control_request":
             if self.process is not None:
                 self._handle_control_request(event, text)
+                acted = True
         elif typ == "control_response":
             resp = event.get("response") if isinstance(event.get("response"), Mapping) else {}
             rid = resp.get("request_id")
@@ -1255,6 +1257,7 @@ class NativeSession:
                 if subtype == "get_settings" and not getattr(self, "_initial_settings_applied", False):
                     self._initial_settings_applied = True
                     self._apply_initial_settings_reply(record)
+                    acted = True
                 if fut is not None and not fut.done():
                     fut.set_result(record)
         elif not is_sidechain:
@@ -1334,39 +1337,52 @@ class NativeSession:
                 if info.get("status") == "rejected":
                     wire_refusal = {"kind": "rate_limit_rejected", "offset": end_offset, "rate_limit_info": dict(info)}
 
-        self._record_output_commit(
-            end_offset,
-            context_tokens=context_tokens,
-            context_window=context_window,
-            context_at=context_at,
-            clear_claude_model=clear_model,
-            wire_refusal=wire_refusal,
-            # The main-chain result frame is Claude's native turn completion: it starts the idle clock.
-            turn_ended=typ == "result" and not is_sidechain,
+        # Only these facts and the two named act branches make a frame durable.
+        turn_ended = typ == "result" and not is_sidechain
+        committed = (
+            context_tokens is not None
+            or context_window is not None
+            or context_at is not None
+            or clear_model
+            or wire_refusal is not None
+            or turn_ended
+            or acted
         )
+        if committed:
+            self._record_output_commit(
+                end_offset,
+                context_tokens=context_tokens,
+                context_window=context_window,
+                context_at=context_at,
+                clear_claude_model=clear_model,
+                wire_refusal=wire_refusal,
+                turn_ended=turn_ended,
+            )
         if one_shot_result is not None and self.one_shot_future is not None and not self.one_shot_future.done():
             self.one_shot_future.set_result(one_shot_result)
+        return committed
 
-    def _project_output_frame(self, raw: bytes, end_offset: int) -> None:
-        """Parse one complete native JSON frame before committing its exact byte end and effects."""
+    def _project_output_frame(self, raw: bytes, end_offset: int) -> bool:
+        """Parse one complete native JSON frame and return its projector's commit decision unchanged."""
         text = raw.decode("utf-8")
         event = json.loads(text)
         if not isinstance(event, dict):
             raise ValueError("native stdout frame is not a JSON object")
-        self._project_frame(event, text, end_offset)
+        return self._project_frame(event, text, end_offset)
 
     # @beacon[
     #   id=opc@NativeSession.stdout,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Read generation stdout.bin from committed read_offset through the shared complete-frame parser, forward Bash delete-guard denials with tool_use_id and I-3 attestation, commit exact byte offsets/context/model/wire_refusal atomically under R32-1, and resolve one_shot_future on result frames; unreadable, malformed or incomplete output fails the reader without proving drain.,
+    #   comment=Read generation stdout.bin from the sole durable read_offset through the shared complete-frame parser: durable frames commit their own ends after acts, memory-only frames do not write, and successful EOF commits an uncommitted final end once before drain. Preserve Bash denials and one-shot results; reader or commit failure raises without a final flush or drain proof.,
     # ]
     async def stdout(self) -> None:
-        """Tail complete stdout frames through the shared parser; a failed parse never proves drain."""
+        """Tail every frame, committing durable effects and one skipped tail only at successful EOF."""
         frame_start = self.process.stdout.offset
         tail = bytearray()
         frame_size = 0
         oversize = False
+        uncommitted = False
         while True:
             chunk = await self.process.stdout.read(65536)
             if not chunk:
@@ -1386,7 +1402,7 @@ class NativeSession:
                     end_offset = frame_start + frame_size
                     if oversize:
                         raise ValueError("native stdout frame exceeds the parser bound")
-                    self._project_output_frame(bytes(tail), end_offset)
+                    uncommitted = not self._project_output_frame(bytes(tail), end_offset)
                     frame_start = end_offset
                     self.process.stdout.checkpoint = frame_start
                     tail.clear()
@@ -1395,6 +1411,8 @@ class NativeSession:
 
         if frame_size:
             raise ValueError("native stdout ended with an incomplete frame")
+        if uncommitted:
+            self._record_output_commit(frame_start)
 
     async def stderr(self) -> None:
         """Drain stderr.bin to EOF without blocking stdout or exit."""
@@ -1457,7 +1475,7 @@ class NativeSession:
 #   id=claude-headless@_drain_spool_file_to_eof,
 #   slice_labels=opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Replay an ended nonresident Claude spool through NativeSession's shared JSON parser and frame projector, committing each parsed byte end and its R32-1 effects; missing, unreadable, short or incomplete spools raise before record_drained can release X12 holds.,
+#   comment=Replay every unread ended-spool Claude frame with process=None through the shared parser and projector: commit durable facts at their ends and one uncommitted final end before returning, never issue control acts. Missing, unreadable, short, malformed or incomplete spools and commit failures raise before record_drained can release X12 holds.,
 # ]
 def _drain_spool_file_to_eof(
     host: "Host",
@@ -1468,7 +1486,7 @@ def _drain_spool_file_to_eof(
     *,
     applied_model: str | None = None,
 ) -> int:
-    """Project every unread complete frame of a proved-ended generation; no size-only cursor jump."""
+    """Project ended output without control acts; commit durable frames and any skipped final end before drain."""
     session = NativeSession(
         host,
         sid=_session_key(execution_id),
@@ -1481,6 +1499,7 @@ def _drain_spool_file_to_eof(
         applied_model=applied_model,
     )
     offset = start_offset
+    uncommitted = False
     with Path(spool_path).open("rb") as source:
         if source.seek(0, os.SEEK_END) < start_offset:
             raise channels.ShortFile("native spool is shorter than its committed read_offset")
@@ -1491,8 +1510,10 @@ def _drain_spool_file_to_eof(
             if not raw.endswith(b"\n"):
                 raise ValueError("native stdout ended with an incomplete frame")
             end_offset = offset + len(raw)
-            session._project_output_frame(raw, end_offset)
+            uncommitted = not session._project_output_frame(raw, end_offset)
             offset = end_offset
+    if uncommitted:
+        session._record_output_commit(offset)
     return offset
 
 

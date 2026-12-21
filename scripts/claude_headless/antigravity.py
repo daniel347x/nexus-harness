@@ -2036,8 +2036,8 @@ class Native:
                 turn_ended=bool(neon_replies),
             )
 
-    def _project_frame(self, frame: Mapping[str, Any], end_offset: int) -> None:
-        """Project one ACP stdout JSON line and commit read_offset + coupled replies via sessions.record_output."""
+    def _project_frame(self, frame: Mapping[str, Any], end_offset: int) -> bool:
+        """Commit only usage, prompt replies or permission acts at this end; return the commit decision."""
         context_tokens: int | None = None
         context_window: int | None = None
         context_at: float | None = None
@@ -2100,13 +2100,23 @@ class Native:
                 # to sessions.model and holds nothing.
                 pass
 
-        self._record_output_commit(
-            end_offset,
-            context_tokens=context_tokens,
-            context_window=context_window,
-            context_at=context_at,
-            neon_replies=neon_replies,
+        if permission_write is not None:
+            self.writes.put_nowait({"kind": "permission", "data": permission_write})
+        committed = (
+            context_tokens is not None
+            or context_window is not None
+            or context_at is not None
+            or bool(neon_replies)
+            or permission_write is not None
         )
+        if committed:
+            self._record_output_commit(
+                end_offset,
+                context_tokens=context_tokens,
+                context_window=context_window,
+                context_at=context_at,
+                neon_replies=neon_replies,
+            )
         if control_rpc_reply is not None:
             id_str, is_err, payload = control_rpc_reply
             self.control_rpcs.discard(id_str)
@@ -2116,19 +2126,19 @@ class Native:
                     fut.set_exception(payload)
                 else:
                     fut.set_result(payload)
-        if permission_write is not None:
-            self.writes.put_nowait({"kind": "permission", "data": permission_write})
+        return committed
 
     # @beacon[
     #   id=opc-neon-host@Native.stdout,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Tail Neon stdout.bin through _project_frame: usage_update.used and size become recorded tokens and engine window without profile math. Commit them with spool offset and coupled prompt replies via sessions.record_output under R32-1; reader/commit failures propagate without advancing the checkpoint or proving drain.,
+    #   comment=Tail Neon stdout.bin through the durable-frame projector: usage, prompt replies and queued permission answers commit at their own ends under R32-1; chunks, setup futures and unparsable lines do not write. Successful EOF commits an uncommitted final end once, including trailing-line projection; reader or commit failure propagates without proving drain.,
     # ]
     async def stdout(self) -> None:
-        """Commit stdout frames and reported engine sizes via sessions.record_output; errors do not prove drain."""
+        """Project all lines, committing only durable frames and an uncommitted final end at successful EOF."""
         buffer = bytearray()
         offset = self.process.stdout.offset
+        uncommitted = False
         try:
             while True:
                 raw = await self.process.stdout.read(65536)
@@ -2146,9 +2156,9 @@ class Native:
                     except (UnicodeError, ValueError):
                         frame = None
                     if isinstance(frame, dict):
-                        self._project_frame(frame, end_offset)
+                        uncommitted = not self._project_frame(frame, end_offset)
                     else:
-                        self._record_output_commit(end_offset)
+                        uncommitted = True
                     offset = end_offset
                     self.process.stdout.checkpoint = offset
             if buffer:
@@ -2158,11 +2168,13 @@ class Native:
                 except (UnicodeError, ValueError):
                     frame = None
                 if isinstance(frame, dict):
-                    self._project_frame(frame, end_offset)
+                    uncommitted = not self._project_frame(frame, end_offset)
                 else:
-                    self._record_output_commit(end_offset)
+                    uncommitted = True
                 offset = end_offset
                 self.process.stdout.checkpoint = offset
+            if uncommitted:
+                self._record_output_commit(offset)
         except Exception as exc:
             logger.error(
                 "Neon stdout reader failed for %s generation %s at offset %s: %s: %s",
