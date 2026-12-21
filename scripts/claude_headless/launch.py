@@ -74,7 +74,7 @@ ROLE_POLICY_PATH = PROFILE_PATH.with_name("claude-headless-roles.json")
 #   id=claude-headless@role_policy,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Single owner of Claude role-policy lookup from startup-pinned config/claude-headless-roles.json by exact declared fresh-launch key (manager, manager_sub, conductor, worker, helper, base, seat, standing, desk-*, relay-*) failing closed with ValueError on undeclared roles and zero default/case/alias fallback (schema-coupled to collector_envelope); source-backed resumes and forks retain source/launch.json role_policy.,
+#   comment=Single owner of Claude role-policy lookup from startup-pinned config/claude-headless-roles.json by exact declared fresh-launch key (manager, manager_sub, conductor, worker, helper, base, seat, standing, desk-*, relay-*, catch-up) failing closed with ValueError on undeclared roles and zero default/case/alias fallback (schema-coupled to collector_envelope); source-backed resumes and forks retain source/launch.json role_policy.,
 # ]
 def role_policy(role: str, source: Path | None = None) -> dict:
     """Repository-owned tool/persona policy; resumes retain their original launch choices."""
