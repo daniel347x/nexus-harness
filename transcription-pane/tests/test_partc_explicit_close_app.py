@@ -16,7 +16,7 @@ from test_lifecycle_core import _seed  # noqa: E402
 from test_u23_c2b_stop_and_room import _open_store, _stop_reply  # noqa: E402
 
 
-@pytest.mark.parametrize("door,attested", [("app:close", True), (None, True), ("app:close", False)])
+@pytest.mark.parametrize("door,attested", [("paired:proof-device", True), (None, True), ("paired:proof-device", False)])
 def test_c06_app_close_retains_real_admission_and_commits_only_explicit_intent(tmp_path, monkeypatch, door, attested):
     import engine.room as room_module
 
@@ -42,6 +42,6 @@ def test_c06_app_close_retains_real_admission_and_commits_only_explicit_intent(t
         else:
             with pytest.raises(server.ReaderError) as error:
                 handler._close_press({})
-            assert error.value.status in (400, 403, 409)
+            assert error.value.code in (400, 403, 409)
         marker = store.read("SELECT explicit_closed FROM sessions WHERE id = 'cc-app-sub'")[0][0]
         assert marker == (1 if door and attested else None)

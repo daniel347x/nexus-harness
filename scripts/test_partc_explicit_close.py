@@ -193,7 +193,7 @@ def test_c05_gone_failed_start_and_resume_do_not_author_close(world):
         sessions.close_failed_start(tx, session="cc-failed", now=40.0)
     assert all(_row(store, sid)["explicit_closed"] is None for sid in ("ses-gone", "cc-failed"))
     with store.write(resume_write_modules()) as tx:
-        sessions.mark_running(tx, session="ses-gone", admitting=False, now=50.0)
+        sessions.mark_running(tx, session="ses-gone", reconcile=True, now=50.0)
     assert _row(store, "ses-gone")["explicit_closed"] is None
 
 
@@ -239,7 +239,7 @@ def test_c05_gone_cannot_declare_explicit_close(world):
 def test_c06_explicit_cli_adapters_commit_through_real_core(world, surface, capsys):
     store, room, host = world
     engine = "antigravity" if surface == "neon" else "claude"
-    sid = "agy-explicit" if engine == "antigravity" else "cc-explicit"
+    sid = ("agy-" if engine == "antigravity" else "cc-") + "12345678-1234-4234-8234-123456789abc"
     with store.write("state") as tx:
         _seed(tx, sid, engine=engine, role="manager_sub")
     env = {"OPENCODE_SESSION_ID": "ses-primary"}
@@ -307,8 +307,8 @@ def test_c06_page_close_reports_page_before_engine_and_keeps_effects_separate(
     monkeypatch.setattr(oc_session, "_open_wf", Workflowy)
     monkeypatch.setattr(oc_session, "_tail_text", tail)
     monkeypatch.setattr(oc_session, "watch_tenure", watch)
-    monkeypatch.setattr(Room, "open", classmethod(lambda cls: room))
-    monkeypatch.setattr(room, "close", lambda: None)
+    borrowed = SimpleNamespace(session_by_label=room.session_by_label, store=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: borrowed))
     monkeypatch.setattr(oc_seat, "stop_session", stop)
     rc = asyncio.run(oc_session.cmd_close(SimpleNamespace(page=page), SimpleNamespace(id="408-a", force=False)))
     assert rc == (1 if not managed or refused else 0)
@@ -339,7 +339,7 @@ def test_c07_pills_exclude_closed_subs_before_projection_but_keep_labels_and_exa
     for sid in ("ses-closed", "ses-resumed"):
         _close(store, room, host, sid)
     with store.write("state") as tx:
-        sessions.mark_running(tx, session="ses-resumed", admitting=False, now=300.0)
+        sessions.mark_running(tx, session="ses-resumed", reconcile=True, now=300.0)
     with store.write("purge") as tx:
         tx.execute("INSERT INTO purges(target, engine, state, members_json) VALUES "
                    "('ses-purged', 'opencode', 'purged', '[]')")
@@ -386,8 +386,8 @@ def test_c04_real_summary_retention_boom_and_display_keep_covering_meanings(worl
     row = room.session("cc-reader")["data"]
     assert row["explicit_closed"] == 1
     assert row["shows"] == ("done" if kind == "done" else "gone")
-    assert row["last_stop"] == {"kind": kind, "at": 31.0,
-                                "note": f"Genuine {kind} covering note.", "covered_seq": 1}
+    assert row["last_stop"] == {"stop_kind": kind, "stopped_at": 31.0,
+                                "stop_note": f"Genuine {kind} covering note.", "covered_seq": 1}
     facts = room.trim_facts("cc-reader")["data"]
     assert facts["stop_kind"] == kind and facts["owes_work"] is False
     assert history_trim._eval_facts_1_to_5(
@@ -421,7 +421,7 @@ def test_c04_quota_watch_uses_real_blocked_cover_not_close(world, tmp_path, monk
             tx.execute("UPDATE sessions SET stop_kind = ? WHERE id = 'cc-quota'", (kind,))
         _close(store, Room.over(store), host, "cc-quota")
         with store.write("state") as tx:
-            sessions.mark_running(tx, session="cc-quota", admitting=False, now=old.NOW)
+            sessions.mark_running(tx, session="cc-quota", reconcile=True, now=old.NOW)
         monkeypatch.setattr(room_module, "_session_process", lambda row: "alive")
         moved = []
         oc_login_watch.run_once(
