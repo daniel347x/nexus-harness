@@ -28,6 +28,9 @@ manager_sub = 10800
 manager_fork = 10800
 standing = 10800
 
+[lifecycle.idle_s_engine]
+claude = 10800
+
 [scheduled_seats]
 "role:inbox" = 300
 "role:desk" = 300

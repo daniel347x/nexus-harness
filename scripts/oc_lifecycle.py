@@ -14,7 +14,7 @@ from typing import Any, Mapping, TextIO
 from engine import identity
 from engine.identity import IdentityRefused
 from engine.msg.store import Mail
-from engine.room import Room, _read_claude_turn
+from engine.room import _ENGINES, Room, _read_claude_turn
 from engine.state import StateRefused, close_write_modules, sessions
 from engine.state.process import read_process
 from engine.store import Store, StoreError
@@ -26,23 +26,50 @@ HOST_ENGINES = ("claude", "antigravity")
 STANDING_SEATS = ("role:inbox", "role:desk", "role:allocator")
 
 
-def _limits() -> dict[str, float]:
-    """Read every declared role limit, including the two legacy role spellings."""
-    document = seat_roles.load_seat_roles()
-    values = document.get("lifecycle", {}).get("idle_s")
-    required = set(document["roles"]["all"]) | {"seat", "conductor_fork"}
-    if not isinstance(values, dict):
-        raise seat_roles.InvalidSeatRolesConfig("[lifecycle.idle_s] is required.")
-    for role in required | set(values):
-        value = values.get(role)
+# @beacon[
+#   id=oc-lifecycle@_limits,
+#   slice_labels=opc-session-lifecycle,opc-optimizer-clock,
+#   kind=ast,
+#   comment=Read and validate [lifecycle.idle_s] and [lifecycle.idle_s_engine] fail-closed from config/seat_roles.toml (required TOML tables, finite positive non-bool numbers, engine keys checked against engine.room._ENGINES, zero code default or 3600 s floor).,
+# ]
+def _limits() -> tuple[dict[str, float], dict[str, float]]:
+    """Read fail-closed per-role and per-engine idle limits from config/seat_roles.toml."""
+    def _positive_number(value: Any, label: str) -> float:
         if (
-            isinstance(value, bool) or not isinstance(value, (int, float))
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
             or not value > 0
         ):
             raise seat_roles.InvalidSeatRolesConfig(
-                f"[lifecycle.idle_s].{role} must be a positive number, not {value!r}."
+                f"{label} must be a positive finite number, not {value!r}."
             )
-    return {role: float(value) for role, value in values.items()}
+        return float(value)
+
+    document = seat_roles.load_seat_roles()
+    lifecycle = document.get("lifecycle")
+    if not isinstance(lifecycle, dict):
+        raise seat_roles.InvalidSeatRolesConfig("[lifecycle] is required.")
+    values = lifecycle.get("idle_s")
+    required = set(document["roles"]["all"]) | {"seat", "conductor_fork"}
+    if not isinstance(values, dict):
+        raise seat_roles.InvalidSeatRolesConfig("[lifecycle.idle_s] is required.")
+    role_limits = {
+        role: _positive_number(values.get(role), f"[lifecycle.idle_s].{role}")
+        for role in required | set(values)
+    }
+    engine_values = lifecycle.get("idle_s_engine")
+    if not isinstance(engine_values, dict):
+        raise seat_roles.InvalidSeatRolesConfig("[lifecycle.idle_s_engine] is required.")
+    known_engines = set(_ENGINES)
+    engine_limits: dict[str, float] = {}
+    for engine, value in engine_values.items():
+        if engine not in known_engines:
+            raise seat_roles.InvalidSeatRolesConfig(
+                f"[lifecycle.idle_s_engine].{engine} is not a declared engine ({', '.join(_ENGINES)})."
+            )
+        engine_limits[engine] = _positive_number(value, f"[lifecycle.idle_s_engine].{engine}")
+    return role_limits, engine_limits
 
 
 def _require_actor(env: Mapping[str, Any] | None) -> None:
@@ -116,7 +143,7 @@ def _recent_activity(message: Mapping[str, Any]) -> float | None:
 #   id=oc-lifecycle@run_pass,
 #   slice_labels=opc-session-lifecycle,opc-optimizer-clock,opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=The one five-minute lifecycle look for all three engines: validate role configuration and actor, reconcile running plus act-stopped undrained host rows and one OpenCode active roster, then apply stuck-holder replacement, desk-run cutoff and role inactivity in order. Read only stored host activity and engine turn reports, use the shared stop door, and hand unsettled facts to the Desk without blocking other rows. The stop door owns its own keyed stop-failure item.,
+#   comment=The one five-minute lifecycle look for all three engines: validate role and per-engine idle configuration and actor, reconcile running plus act-stopped undrained host rows and one OpenCode active roster, then apply stuck-holder replacement, desk-run cutoff and engine-override/role inactivity in order. Read only stored host activity and engine turn reports, use the shared stop door, and hand unsettled facts to the Desk without blocking other rows. The stop door owns its own keyed stop-failure item.,
 # ]
 def run_pass(
     store: Store, *, env: Mapping[str, Any] | None = None,
@@ -126,7 +153,7 @@ def run_pass(
     import oc_seat
     import oc_standing
 
-    limits = _limits()
+    role_limits, engine_limits = _limits()
     cutoff = seat_roles.seat_cutoff_seconds()
     _require_actor(env)
     ts = time.time() if now is None else float(now)
@@ -194,8 +221,9 @@ def run_pass(
     warm = {row["session"] for row in _items(room.warm_bases(active_after=ts))}
     for sid, row in {**native, **opencode}.items():
         role = row["role"]
-        if role not in limits:
+        if role not in role_limits:
             raise seat_roles.InvalidSeatRolesConfig(f"No lifecycle inactivity limit is configured for role {role!r}.")
+        idle_limit = engine_limits.get(row["engine"], role_limits[role])
         if row["holds_seat"] and row["seat"] in STANDING_SEATS:
             try:
                 with store.write(close_write_modules()) as tx:
@@ -250,10 +278,10 @@ def run_pass(
                 if turn in ("running", "waiting (requires action)", "prompt open"):
                     continue
                 if turn == "not known":
-                    if row["last_activity_at"] is not None and ts - row["last_activity_at"] >= limits[role]:
+                    if row["last_activity_at"] is not None and ts - row["last_activity_at"] >= idle_limit:
                         escalate(row, "turn_not_known", {"turn": turn})
                     continue
-            if row["last_activity_at"] is None or ts - row["last_activity_at"] < limits[role]:
+            if row["last_activity_at"] is None or ts - row["last_activity_at"] < idle_limit:
                 continue
         result = oc_seat.stop_session(
             sid, store=store, room=room, host=host, env=env, attested_actor=True,
