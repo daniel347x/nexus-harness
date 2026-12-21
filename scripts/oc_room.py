@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 import time
 import uuid
@@ -162,6 +163,8 @@ def parser():
     sm_set.add_argument("target")
     sm_attr = sm_set.add_mutually_exclusive_group(required=True)
     sm_attr.add_argument("--socket")
+    sm_attr.add_argument("--program-kind", dest="program_kind", choices=("freestanding",))
+    sm_attr.add_argument("--transcript-path", dest="transcript_path")
 
     # Mail verbs
     p_mail = verbs.add_parser("mail", parents=[common])
@@ -722,34 +725,78 @@ def _program_meta_set(room: Room, a: dict, *, env=None) -> dict:
     return room._answer(data=res)
 
 
+# @beacon[
+#   id=oc-room@_session_meta_set,
+#   slice_labels=opc-room-api,opc-program-core,opc-data-map,
+#   kind=ast,
+#   comment=Single-act CLI dispatcher for oc.sh room session-meta set: routes mutually exclusive --socket (sessions.declare_socket), --program-kind freestanding (sessions.declare_program_kind), or --transcript-path PATH (pre-tx path/stat sanity check then sessions.declare_transcript_path) inside one Store.write('state') transaction.,
+# ]
 def _session_meta_set(room: Room, a: dict, *, env=None) -> dict:
-    """Single-act session metadata setter: --socket (delegated to engine.state.sessions.declare_socket)."""
+    """Single-act session metadata setters: --socket, --program-kind, or --transcript-path (mutually exclusive)."""
     from engine.msg import vocab
     from engine.state import StateRefused, sessions as state_sessions
 
     sid = (a.get("target") or "").strip()
     if not sid:
         raise ValueError("session-meta set requires a non-empty session id")
-    raw_socket = a.get("socket")
-    if not isinstance(raw_socket, str) or not raw_socket.strip():
-        raise ValueError("session-meta set --socket must not be empty")
-    socket_ap = vocab.parse_record_ap(raw_socket.strip())
-    with room.store.write("state") as tx:
-        written = state_sessions.declare_socket(tx, session=sid, socket=socket_ap, env=env)
-        if written:
-            res = {"id": sid, "socket": socket_ap, "declared": True}
-        else:
-            row = tx.execute("SELECT socket FROM sessions WHERE id = ?", (sid,)).fetchone()
-            stored = row["socket"] if row is not None else None
-            if stored == socket_ap:
-                res = {"id": sid, "socket": socket_ap, "declared": False}
+
+    if a.get("socket") is not None:
+        raw_socket = a.get("socket")
+        if not isinstance(raw_socket, str) or not raw_socket.strip():
+            raise ValueError("session-meta set --socket must not be empty")
+        socket_ap = vocab.parse_record_ap(raw_socket.strip())
+        with room.store.write("state") as tx:
+            written = state_sessions.declare_socket(tx, session=sid, socket=socket_ap, env=env)
+            if written:
+                res = {"id": sid, "socket": socket_ap, "declared": True}
             else:
-                raise StateRefused(
-                    "conflict",
-                    f"the socket of {sid} is already recorded as {stored}: the declaring act never changes a recorded socket",
-                    details={"id": sid, "socket": stored, "requested_socket": socket_ap},
-                )
-    return room._answer(data=res)
+                row = tx.execute("SELECT socket FROM sessions WHERE id = ?", (sid,)).fetchone()
+                stored = row["socket"] if row is not None else None
+                if stored == socket_ap:
+                    res = {"id": sid, "socket": socket_ap, "declared": False}
+                else:
+                    raise StateRefused(
+                        "conflict",
+                        f"the socket of {sid} is already recorded as {stored}: the declaring act never changes a recorded socket",
+                        details={"id": sid, "socket": stored, "requested_socket": socket_ap},
+                    )
+        return room._answer(data=res)
+
+    if a.get("program_kind") is not None:
+        with room.store.write("state") as tx:
+            res = state_sessions.declare_program_kind(
+                tx, session=sid, program_kind=a["program_kind"], env=env
+            )
+        return room._answer(data=res)
+
+    if a.get("transcript_path") is not None:
+        raw_path = a.get("transcript_path")
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path.strip()
+            or raw_path != raw_path.strip()
+            or any(ch in raw_path for ch in ("\r", "\n", "\0"))
+            or not os.path.isabs(raw_path)
+            or ".." in Path(raw_path).parts
+        ):
+            raise ValueError(
+                "session-meta set --transcript-path must be a non-empty trimmed absolute path without control characters or '..'"
+            )
+        try:
+            st = os.lstat(raw_path)
+        except OSError as err:
+            raise ValueError(f"session-meta set --transcript-path is not readable on disk: {err}") from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(
+                f"session-meta set --transcript-path must be a regular non-symlink file: {raw_path!r}"
+            )
+        with room.store.write("state") as tx:
+            res = state_sessions.declare_transcript_path(
+                tx, session=sid, transcript_path=raw_path, env=env
+            )
+        return room._answer(data=res)
+
+    raise ValueError("session-meta set requires one of --socket, --program-kind, or --transcript-path")
 
 
 def _validate_turn_failure_payload(raw_text: str) -> dict:
@@ -2748,8 +2795,14 @@ def present(answer: dict, verb: str) -> str:
         )
         lines.append(f"{data.get('id') or '?'} · {detail} · as of {at}")
     elif verb == "session-meta" and answer.get("ok") and data:
+        if "program_kind" in data:
+            attr_txt = f"program_kind={data['program_kind']}"
+        elif "transcript_path" in data:
+            attr_txt = f"transcript_path={data['transcript_path']}"
+        else:
+            attr_txt = f"socket={data.get('socket') or 'none'}"
         lines.append(
-            f"session:{data.get('id') or '?'} · socket={data.get('socket') or 'none'}"
+            f"session:{data.get('id') or '?'} · {attr_txt}"
             f" · {'declared' if data.get('declared') else 'already recorded'} · as of {at}"
         )
     elif verb in ("pause", "unpause") and data:

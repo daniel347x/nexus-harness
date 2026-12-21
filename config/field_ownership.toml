@@ -1244,8 +1244,8 @@ field = "program_kind"
 plane = "managed"
 table = "sessions"
 column = "program_kind"
-owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
-moment = "at session birth from explicit program argument (program or freestanding; null on carried rows without program stamp)"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main; oc_room._session_meta_set"
+moment = "at session birth from explicit program argument (program or freestanding; null on carried rows without program stamp); once from null to freestanding (when program is null) by role:primary declaring act (sessions.declare_program_kind)"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -1253,8 +1253,8 @@ field = "transcript_path"
 plane = "managed"
 table = "sessions"
 column = "transcript_path"
-owner_script = "claude_headless.host"
-moment = "once CAS per generation from engine hook input before first model call"
+owner_script = "claude_headless.host; oc_room._session_meta_set"
+moment = "once CAS per generation from engine hook input before first model call; or once from null by role:primary declaring act (sessions.declare_transcript_path delegating to sessions.record_transcript_path after exact-UUID regular-file proof)"
 
 [[fields]]
 block = "engine.state.sessions"

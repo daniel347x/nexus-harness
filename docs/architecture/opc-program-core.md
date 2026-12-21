@@ -11,7 +11,7 @@ By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (brie
 ```mermaid
 flowchart TB
     subgraph CALLERS["Landed Program-Core Callers (C0 · C1 · C3 · G1 · K1 · K2 · O3)"]
-        ROOM_CLI["scripts/oc_room.py (C1 · one JSON envelope)<br/>program | programs | session | sessions | seat | policy | close | pause | unpause | seal | reopen<br/>program-meta set (--kind|--exclusions|--export-opt-out|--title/--title-file) | session-meta set<br/>mail send/withdraw | answer | allocator | marks/notes/views | boom | prog record | rulings | cards | owed | fork | reports | relay roots/series | cutover"]
+        ROOM_CLI["scripts/oc_room.py (C1 · one JSON envelope)<br/>program | programs | session | sessions | seat | policy | close | pause | unpause | seal | reopen<br/>program-meta set (--kind|--exclusions|--export-opt-out|--title/--title-file) | session-meta set (--socket|--program-kind|--transcript-path)<br/>mail send/withdraw | answer | allocator | marks/notes/views | boom | prog record | rulings | cards | owed | fork | reports | relay roots/series | cutover"]
         LIFE["Birth, Seat & Lifecycle CLIs (C1 · K2 L1/K2e)<br/>oc_launch.py (prompt_source · resume_program pre-effect check via caller_can_seat_program_case2) · oc_quick.py ·<br/>oc_seat.py (14 verbs · _walk_choose_seat_and_start · waiter_address_for auto-ring · 18-field Contract C receipt ·<br/>sealed_writer one-shot passthrough) · oc_card · oc_pause · oc_seal · oc_promote · oc_html"]
         C3["C3 Step & Loads + G1 Archival + C0 Retention<br/>oc_step.py (page-blind keyed dispatch) · conductor_loads.py (pure U3 v1)<br/>oc_archive_sealed.py (G1 -> operations.program_archives, archive_program act)<br/>oc_engine_retention.py (C0 -> drop_body + prune_older_than + prune_refusals)"]
         CUT["One-Time C7 Cutover · scripts/engine/state/cutover.py<br/>apply_7a · apply_7b · apply_7c (count_remaining_baton_rows)"]
@@ -19,7 +19,7 @@ flowchart TB
 
     subgraph CORE["Core state Module (v10 · C0 opener flock) · scripts/engine/state/{programs,sessions,messages}.py"]
         W_PROG["programs.py (I-11)<br/>birth · declare_kind · declare_title · promote · set_exclusions · set_pause ·<br/>declare_notes_ap · set_pointers · set_stance · seal · reopen · set_export_opt_out"]
-        W_SESS["sessions.py (I-3 / I-7 / I-8 / X11)<br/>check_caller · holds · active_desk_run · holds_program_authority · check_program_authority_snapshot ·<br/>caller_can_seat_program_case2 · waiter_address_for · owes_work · pre_effect_start · start ·<br/>seat (program:P case 2 & handoff_close_outgoing: role:primary | role:desk Option 3A | active open desk-run | allocator on gone/closing; role:* standing unchanged)<br/>declare_socket · declare_label · stop · request_close · recovery_work · next_generation · clear_run_scope_after_drain"]
+        W_SESS["sessions.py (I-3 / I-7 / I-8 / X11)<br/>check_caller · holds · active_desk_run · holds_program_authority · check_program_authority_snapshot ·<br/>caller_can_seat_program_case2 · waiter_address_for · owes_work · pre_effect_start · start ·<br/>seat (program:P case 2 & handoff_close_outgoing: role:primary | role:desk Option 3A | active open desk-run | allocator on gone/closing; role:* standing unchanged)<br/>declare_socket · declare_program_kind · declare_transcript_path (-> record_transcript_path) · declare_label · stop · request_close · recovery_work · next_generation · clear_run_scope_after_drain"]
         W_MSG["messages.py (I-5)<br/>insert_message · send_message · root_of · carry · notice ·<br/>mark_restored · drop_body · withdraw_waiting · resolve_not_known"]
         T_CORE[("engine.sqlite3 · state tables (schema v10)<br/>programs (22 cols) · sessions (51 cols incl. pool, pool_read, app_act) · messages (36 cols incl. ref) · cutover (3 cols)<br/>additive indexes incl. idx_messages_to_wake_id, idx_messages_ref, idx_messages_sender_id,<br/>idx_sessions_parent_id & idx_sessions_daily_counted (ZERO records table [ap:ERM79I])")]
     end
@@ -54,6 +54,8 @@ flowchart TB
     T_CRD --> ROOM
     LIFE -. "one-way display only" .-> WF
 ```
+
+**Session metadata declaring acts (`[ap:P653SR]` rev 2 · unchanged `ROOM_CLI -> W_SESS -> T_CORE -> ROOM` spine, zero schema/floor/table/module-composition/Room-method changes):** `oc.sh room session-meta set <SID>` routes mutually exclusive `--socket` (`sessions.declare_socket`), `--program-kind freestanding` (`sessions.declare_program_kind`: `role:primary`, `Room.purge` guard, CAS `program IS NULL AND program_kind IS NULL`), and `--transcript-path <PATH>` (`sessions.declare_transcript_path`: `role:primary`, `Room.purge` guard, exact-UUID regular-file proof, delegating unconditionally to sole SQL writer `sessions.record_transcript_path`) inside `Store.write("state")` so `Room.trim_facts` and existing History/purge gates read the recorded facts directly.
 
 ## 2. Retired Program-Core machinery (`2a578068a`, `[ap:ERM79I]`, `C0`/`C1`)
 

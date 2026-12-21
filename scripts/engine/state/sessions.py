@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
+import stat
 import time
 from typing import Any, Mapping, Sequence
 
@@ -3208,7 +3210,7 @@ def clear_model(tx: Any, *, session: str, generation: int) -> bool:
 #   id=engine.state.sessions@record_transcript_path,
 #   slice_labels=opc-data-map,opc-neon-host,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Sole writer of sessions.transcript_path, one value per session (Design §3.1:25): records the first reported path while NULL; at the row's current generation accepts a later report that is the same string or, on a mismatch, the same file by os.path.samefile (a login move reports the shared projects store through the new folder's link), never rewriting the stored spelling; returns False for a different or unreadable file or a moved generation.,
+#   comment=Sole writer of sessions.transcript_path, one value per session (Design §3.1:25), called by live Claude/Neon hooks and Manager-only declare_transcript_path: records the first reported path while NULL; at the row's current generation accepts a later report that is the same string or, on a mismatch, the same file by os.path.samefile (a login move reports the shared projects store through the new folder's link), never rewriting the stored spelling; returns False for a different or unreadable file or a moved generation.,
 # ]
 def record_transcript_path(
     tx: Any,
@@ -3308,6 +3310,234 @@ def declare_socket(
         (valid_socket, session),
     )
     return cur.rowcount == 1
+
+
+def _guard_session_not_purging(tx: Any, session: str) -> None:
+    """Enforce the canonical Room.purge guard for a session metadata declaring act."""
+    from ..room import Room
+
+    purge_ans = Room.over(tx.store).purge(session, tx=tx)
+    if not purge_ans["ok"] and purge_ans["code"] != "not_found":
+        raise StateRefused(purge_ans["code"], purge_ans["message"])
+    if purge_ans["ok"]:
+        pstate = purge_ans["data"]["state"]
+        if pstate == "purged":
+            raise StateRefused("session_deleted", f"session {session!r} is deleted")
+        if pstate == "deleting":
+            raise StateRefused(
+                "conflict",
+                f"session {session!r} is currently deleting",
+                details={"id": session, "purge_state": pstate},
+            )
+
+
+# @beacon[
+#   id=engine.state.sessions@declare_program_kind,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Manager-only declaring act for sessions.program_kind (NULL -> freestanding when program is NULL and seat is not program:*): checks role:primary hold and Room.purge guard in Store.write('state'), idempotent on freestanding, refuses session_deleted on purged and conflict on deleting or program-scoped rows.,
+# ]
+def declare_program_kind(
+    tx: Any,
+    *,
+    session: str,
+    program_kind: str,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Declare `sessions.program_kind` from NULL to `'freestanding'` by `role:primary`."""
+    caller_row = check_caller(tx, caller, env)
+    if not holds(tx, caller_row["id"], "role:primary"):
+        held = caller_row["seat"] if caller_row["holds_seat"] == 1 else "none"
+        raise StateRefused(
+            "no_authority",
+            f"only the Manager declares a session's program_kind; {caller_row['id']} holds {held}",
+        )
+    if not isinstance(session, str) or not session.strip() or session != session.strip():
+        raise StateRefused("invalid_argument", "session must be a non-empty trimmed string")
+    if not isinstance(program_kind, str) or program_kind != "freestanding":
+        raise StateRefused(
+            "invalid_argument",
+            f"program_kind must be 'freestanding', got {program_kind!r}",
+        )
+
+    row = tx.execute(
+        "SELECT program, program_kind, seat FROM sessions WHERE id = ?",
+        (session,),
+    ).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {session!r} has no row")
+    _guard_session_not_purging(tx, session)
+
+    if row["program"] is not None:
+        raise StateRefused(
+            "conflict",
+            f"session {session!r} belongs to program {row['program']!r}: cannot declare freestanding",
+            details={"id": session, "program": row["program"], "program_kind": row["program_kind"]},
+        )
+    if isinstance(row["seat"], str) and row["seat"].startswith("program:"):
+        raise StateRefused(
+            "conflict",
+            f"session {session!r} carries program seat {row['seat']!r}: cannot declare freestanding",
+            details={"id": session, "seat": row["seat"], "program_kind": row["program_kind"]},
+        )
+    if row["program_kind"] is not None and row["program_kind"] != "freestanding":
+        raise StateRefused(
+            "conflict",
+            f"program_kind of {session!r} is already recorded as {row['program_kind']!r}: "
+            "the declaring act never changes a recorded program_kind",
+            details={
+                "id": session,
+                "program_kind": row["program_kind"],
+                "requested_program_kind": "freestanding",
+            },
+        )
+    if row["program_kind"] == "freestanding":
+        return {"id": session, "program_kind": "freestanding", "declared": False}
+
+    cur = tx.execute(
+        "UPDATE sessions SET program_kind = 'freestanding' WHERE id = ? AND program IS NULL AND program_kind IS NULL",
+        (session,),
+    )
+    return {"id": session, "program_kind": "freestanding", "declared": cur.rowcount == 1}
+
+
+# @beacon[
+#   id=engine.state.sessions@declare_transcript_path,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Manager-only declaring act for sessions.transcript_path on Claude and Antigravity sessions: checks role:primary hold, Room.purge guard, non-symlink regular file, canonical realpath, and exact engine_session_id path proof, then delegates unconditionally to sole writer record_transcript_path (preserving existing spelling and samefile equality; zero duplicate SQL).,
+# ]
+def declare_transcript_path(
+    tx: Any,
+    *,
+    session: str,
+    transcript_path: str,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Declare `sessions.transcript_path` from NULL by `role:primary`, delegating to `record_transcript_path`."""
+    caller_row = check_caller(tx, caller, env)
+    if not holds(tx, caller_row["id"], "role:primary"):
+        held = caller_row["seat"] if caller_row["holds_seat"] == 1 else "none"
+        raise StateRefused(
+            "no_authority",
+            f"only the Manager declares a session's transcript_path; {caller_row['id']} holds {held}",
+        )
+    if not isinstance(session, str) or not session.strip() or session != session.strip():
+        raise StateRefused("invalid_argument", "session must be a non-empty trimmed string")
+    if (
+        not isinstance(transcript_path, str)
+        or not transcript_path.strip()
+        or transcript_path != transcript_path.strip()
+        or any(ch in transcript_path for ch in ("\r", "\n", "\0"))
+        or not os.path.isabs(transcript_path)
+    ):
+        raise StateRefused(
+            "invalid_argument",
+            "transcript_path must be a non-empty trimmed absolute path without control characters",
+        )
+    raw_path = Path(transcript_path)
+    if ".." in raw_path.parts:
+        raise StateRefused("invalid_argument", "transcript_path must not contain parent traversal ('..')")
+    try:
+        raw_st = os.lstat(transcript_path)
+    except OSError as err:
+        raise StateRefused("invalid_argument", f"transcript_path is not readable on disk: {err}") from None
+    if stat.S_ISLNK(raw_st.st_mode) or not stat.S_ISREG(raw_st.st_mode):
+        raise StateRefused(
+            "invalid_argument",
+            f"transcript_path must be a regular non-symlink file: {transcript_path!r}",
+        )
+    canonical = os.path.realpath(transcript_path)
+    try:
+        canon_st = os.lstat(canonical)
+    except OSError as err:
+        raise StateRefused("invalid_argument", f"canonical transcript_path is not readable on disk: {err}") from None
+    if stat.S_ISLNK(canon_st.st_mode) or not stat.S_ISREG(canon_st.st_mode):
+        raise StateRefused(
+            "invalid_argument",
+            f"canonical transcript_path must be a regular non-symlink file: {canonical!r}",
+        )
+
+    row = tx.execute(
+        "SELECT engine, generation, engine_session_id, transcript_path FROM sessions WHERE id = ?",
+        (session,),
+    ).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {session!r} has no row")
+    engine = row["engine"]
+    if engine not in ("claude", "antigravity"):
+        raise StateRefused(
+            "invalid_argument",
+            f"declare_transcript_path is Claude/Antigravity-only, got engine={engine!r}",
+        )
+    if row["generation"] is None:
+        raise StateRefused("conflict", f"session {session!r} has no recorded generation")
+    _guard_session_not_purging(tx, session)
+
+    esid = row["engine_session_id"]
+    if (
+        not isinstance(esid, str)
+        or not esid.strip()
+        or esid != esid.strip()
+        or esid in (".", "..")
+        or "/" in esid
+        or "\\" in esid
+    ):
+        raise StateRefused("conflict", f"engine_session_id is not recorded for session {session!r}")
+
+    canon_path = Path(canonical)
+    if engine == "claude":
+        if not session.startswith("cc-") or esid != session.removeprefix("cc-"):
+            raise StateRefused(
+                "conflict",
+                f"Claude session {session!r} engine_session_id {esid!r} does not match session id",
+            )
+        expected_name = f"{esid}.jsonl"
+        if canon_path.name != expected_name:
+            raise StateRefused(
+                "invalid_argument",
+                f"Claude transcript filename {canon_path.name!r} does not match {expected_name!r}",
+            )
+    else:
+        expected_tail = ("brain", esid, ".system_generated", "logs", "transcript_full.jsonl")
+        if raw_path.parts[-5:] != expected_tail or canon_path.parts[-5:] != expected_tail:
+            raise StateRefused(
+                "invalid_argument",
+                f"Antigravity transcript path must end with brain/{esid}/.system_generated/logs/transcript_full.jsonl",
+            )
+        # Match history_trim._path_inside_brain_cid: zero symlink components at or inside brain/<esid>/.
+        for ancestor in (raw_path.parent, raw_path.parent.parent, raw_path.parent.parent.parent):
+            try:
+                if stat.S_ISLNK(os.lstat(ancestor).st_mode):
+                    raise StateRefused(
+                        "invalid_argument",
+                        f"Antigravity transcript path must not traverse symlink {str(ancestor)!r} inside brain/{esid}/",
+                    )
+            except OSError as err:
+                raise StateRefused("invalid_argument", f"transcript_path ancestor unreadable: {err}") from None
+
+    stored = row["transcript_path"]
+    was_none = stored is None
+    ok = record_transcript_path(
+        tx,
+        session=session,
+        generation=int(row["generation"]),
+        transcript_path=canonical,
+    )
+    if not ok:
+        raise StateRefused(
+            "conflict",
+            f"transcript_path for {session!r} is already recorded as {stored!r}: "
+            "the declaring act never changes a recorded transcript_path",
+            details={"id": session, "transcript_path": stored, "requested_transcript_path": canonical},
+        )
+    return {
+        "id": session,
+        "transcript_path": canonical if was_none else stored,
+        "declared": was_none,
+    }
 
 
 # @beacon[
