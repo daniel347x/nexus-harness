@@ -1173,6 +1173,85 @@ def test_managers_list_keeps_non_purged_stopped_manager_roles(engine, prefix, ro
     assert len(managers) == len(by_id), "each Manager is listed exactly once"
 
 
+def test_managers_read_projects_only_matching_stopped_roles_with_thousands_of_workers(monkeypatch):
+    """KO9J95: select stored Manager roles before expensive Room projection, without a total cap."""
+    from engine.room import Room
+    from engine.store import Store
+    import seat_roles
+
+    _ensure_store()
+    monkeypatch.setattr(reader, "PAGE_SIZE", 2)
+    roles = seat_roles.manager_conversation_roles()
+    engines = ("claude", "opencode", "antigravity")
+    matching = {}
+    with Store.open(_engine_path()) as store:
+        with store.write("state") as tx:
+            for number in range(5000):
+                tx.execute(
+                    "INSERT INTO sessions(id, engine, role, live_state, last_activity_at, started_at, "
+                    "holds_seat, covered_seq, close_on_done, generation, label) "
+                    "VALUES (?, ?, ?, 'stopped', ?, ?, 0, 0, 0, 1, 'Manager-like worker')",
+                    (f"unrelated-{number:05}", engines[number % 3],
+                     "worker" if number % 2 else "helper", float(number), float(number)),
+                )
+            for number in range(39):
+                sid, engine, role = f"matching-{number:03}", engines[number % 3], roles[number % len(roles)]
+                matching[sid] = engine
+                tx.execute(
+                    "INSERT INTO sessions(id, engine, role, live_state, last_activity_at, started_at, "
+                    "holds_seat, covered_seq, close_on_done, generation, label) "
+                    "VALUES (?, ?, ?, 'stopped', ?, ?, 0, 0, 0, 1, ?)",
+                    (sid, engine, role, None if number == 2 else float(number),
+                     1000.0 + number, f"Manager {number}"),
+                )
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, live_state, started_at, last_activity_at, "
+                "holds_seat, seat, seat_number, covered_seq, close_on_done) "
+                "VALUES ('primary-running', 'opencode', ?, 'running', 2000.0, 2000.0, "
+                "1, 'role:primary', 700, 0, 0)", (roles[0],),
+            )
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges(target, engine, state, members_json) "
+                "VALUES ('matching-000', ?, 'purged', '[]')", (matching["matching-000"],),
+            )
+            tx.execute(
+                "INSERT INTO purges(target, engine, state, plan_notice_key) "
+                "VALUES ('matching-001', ?, 'planned', 'purge-plan:matching-001')",
+                (matching["matching-001"],),
+            )
+
+    projected = []
+    original = Room._project_session_view
+
+    def project(self, row, **kwargs):
+        if row["live_state"] == "stopped":
+            projected.append(row["id"])
+        return original(self, row, **kwargs)
+
+    monkeypatch.setattr(Room, "_project_session_view", project)
+    handler = FakeHandler()
+    assert v2server.dispatch(handler, "/api/v2/managers", "")
+    _kind, status, payload = handler.answer
+    assert status == 200, payload
+    assert len(projected) == 39
+    assert set(projected) == set(matching)
+    by_id = {row["id"]: row for row in payload["managers"]}
+    assert set(by_id) == {"primary-running", *(set(matching) - {"matching-000"})}
+    assert payload["primary_seat_number"] == 700
+    assert by_id["primary-running"]["is_primary"] is True
+    assert by_id["matching-001"]["purge_state"] == "planned"
+    assert [row["id"] for row in payload["managers"]] == [
+        "primary-running", *(f"matching-{number:03}" for number in range(38, 0, -1)),
+    ]
+    for sid, engine in matching.items():
+        if sid in by_id:
+            assert by_id[sid]["runtime"] == engine
+            assert by_id[sid]["live_state"] == "stopped"
+            assert by_id[sid]["is_primary"] is False
+    assert len(payload["managers"]) == len(by_id)
+
+
 def test_send_r3_closed_primary_and_archived_history_meta_honest_absence():
     """Test 1 ([ap:40FSLF] / [ap:40QKKD] §2.2): stopped primary retains holds_seat=True, is_primary=True with state='closed',
     live_state='stopped' (orthogonal to sendability); unrowed history_meta keeps honest None for holds_seat and is_primary.
