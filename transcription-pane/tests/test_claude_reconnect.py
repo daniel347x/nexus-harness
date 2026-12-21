@@ -39,7 +39,8 @@ class Rooms:
 
 def row(**overrides):
     base = {'id': SESSION, 'engine': 'claude', 'generation': 3, 'role': 'Manager',
-            'process': 'gone', 'close_requested_at': None, 'parked_reason': None, 'transcript_path': '/tmp/t.jsonl',
+            'process': 'gone', 'live_state': 'stopped', 'stop_act_generation': 3,
+            'ended_by_act': True, 'purge_state': None, 'transcript_path': '/tmp/t.jsonl',
             'cwd': '/work', 'started_at': 100.0, 'label': 'Manager-Session-9',
             'native_uuid': SESSION[3:]}
     base.update(overrides)
@@ -107,14 +108,15 @@ class ReconnectTests(unittest.TestCase):
         self.assertEqual((caught.exception.code, caught.exception.status), (409, 'refused'))
         self.assertEqual(resume.calls, [])
 
-    def test_a_closed_manager_is_not_reconnected(self):
-        rooms = Rooms(**{SESSION: row(close_requested_at=9.0)})
+    def test_a_purged_manager_is_not_reconnected(self):
+        # §5.1 / §6.2: only purged deletion blocks reconnect; act-stopped gone Managers stay reconnectable (§4.3).
+        rooms = Rooms(**{SESSION: row(purge_state='purged')})
         resume = Resume(rooms)
         subject = facade(rooms, resume=resume)
         authority = subject.target_authority(executionId=SESSION)
         with self.assertRaises(claude_live.ReaderError) as caught:
             subject.reconnect(authority['targetRef'], SESSION, 3, door=DOOR)
-        self.assertIn('closed', str(caught.exception))
+        self.assertIn('deleted', str(caught.exception))
         self.assertEqual(resume.calls, [])
 
     def test_an_unknown_process_is_not_reconnected(self):

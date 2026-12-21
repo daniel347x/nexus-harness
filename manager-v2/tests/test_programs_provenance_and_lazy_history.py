@@ -95,30 +95,32 @@ def test_session_meta_projects_raw_model_requested_model_effort_and_recorded_tim
                 """INSERT INTO sessions (
                     id, engine, role, row, program, program_kind, seat, holds_seat,
                     model, requested_model, effort, started_at, stopped_at, stop_kind, context_at,
-                    covered_seq, close_on_done
+                    live_state, last_activity_at, covered_seq, close_on_done
                 ) VALUES (
                     'ses_oc_1', 'opencode', 'worker', 'IMPL.primary', '[ap:PRG100]', 'program', NULL, 0,
-                    NULL, 'openai/gpt-6.1-sol', 'xhigh', 1800000100.0, 1800000400.0, 'done', NULL, 0, 1
+                    NULL, 'openai/gpt-6.1-sol', 'xhigh', 1800000100.0, 1800000400.0, 'done', NULL,
+                    'running', 1800000400.0, 0, 1
                 )"""
             )
             # 2. Neon pre-context session: model set, context_at=None -> model must NOT be dropped!
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, row, program, program_kind, seat, holds_seat,
-                    model, requested_model, effort, started_at, context_at, covered_seq, close_on_done
+                    model, requested_model, effort, started_at, context_at, live_state, covered_seq, close_on_done
                 ) VALUES (
                     'agy-neon-1', 'antigravity', 'manager', 'MANAGER', '[ap:PRG100]', 'program', 'role:primary', 1,
-                    'antigravity/gemini-4-neon', 'antigravity/gemini-4-neon', 'high', 1800000200.0, NULL, 0, 0
+                    'antigravity/gemini-4-neon', 'antigravity/gemini-4-neon', 'high', 1800000200.0, NULL, 'running', 0, 0
                 )"""
             )
-            # 3. Pre-cutover carried closed Neon session: model=None, requested_model=None, effort='xhigh', close_requested_at=T2
+            # 3. Pre-cutover carried stopped Neon session: model=None, requested_model=None, effort='xhigh', last_activity_at=T2 (§2.1)
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, program, program_kind, holds_seat,
-                    model, requested_model, effort, started_at, close_requested_at, covered_seq, close_on_done
+                    model, requested_model, effort, started_at, live_state, last_activity_at,
+                    generation, stop_act_generation, covered_seq, close_on_done
                 ) VALUES (
                     'agy-carried-1', 'antigravity', 'worker', '[ap:PRG100]', 'program', 0,
-                    NULL, NULL, 'xhigh', 1790000000.0, 1790000900.0, 0, 1
+                    NULL, NULL, 'xhigh', 1790000000.0, 'stopped', 1790000900.0, 1, 1, 0, 1
                 )"""
             )
         room = Room.over(store)
@@ -145,7 +147,8 @@ def test_session_meta_projects_raw_model_requested_model_effort_and_recorded_tim
         assert carried_meta["model"] is None and carried_meta["requested_model"] is None
         assert carried_meta["effort"] == "xhigh"
         assert carried_meta["last_recorded_at"] == 1790000900.0
-        assert carried_meta["last_recorded_basis"] == "close_requested_at"
+        assert carried_meta["last_recorded_basis"] == "last_activity_at"  # §2.1 / §2.2
+        assert carried_meta["live_state"] == "stopped" and carried_meta["ended_by_act"] is True  # §2.2
 
         hmeta = reader.history_meta("ses_old", {"id": "ses_old", "backend": "opencode", "role": "worker"})
         assert hmeta["effort"] is None and hmeta["row"] is None and hmeta["stopped_at"] is None
@@ -170,22 +173,25 @@ def test_programs_payload_zero_closed_scan_and_truthful_times(monkeypatch):
                 "INSERT INTO programs (id, title, lifecycle, started_at, stance_at) "
                 "VALUES ('[ap:PRG203]', 'Pre Cutover', NULL, NULL, NULL)"
             )
-            # Active open session on PRG201
+            # Active running session on PRG201 (§2.1)
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, program, program_kind, holds_seat, covered_seq, close_on_done, started_at, context_at) "
-                "VALUES ('cc-open-1', 'claude', 'worker', '[ap:PRG201]', 'program', 0, 0, 1, 1800000050.0, 1800001200.0)"
+                "INSERT INTO sessions (id, engine, role, program, program_kind, holds_seat, covered_seq, close_on_done, "
+                "started_at, context_at, live_state, last_activity_at) "
+                "VALUES ('cc-open-1', 'claude', 'worker', '[ap:PRG201]', 'program', 0, 0, 1, 1800000050.0, 1800001200.0, 'running', 1800001200.0)"
             )
-            # Closed sessions across all 3 programs (must NOT be scanned by default programs_payload!)
+            # Stopped sessions across all 3 programs (must NOT be scanned by default programs_payload!)
             for idx in range(5):
                 tx.execute(
-                    "INSERT INTO sessions (id, engine, role, program, program_kind, holds_seat, covered_seq, close_on_done, started_at, close_requested_at) "
-                    "VALUES (?, 'opencode', 'worker', '[ap:PRG202]', 'program', 0, 0, 1, ?, ?)",
+                    "INSERT INTO sessions (id, engine, role, program, program_kind, holds_seat, covered_seq, close_on_done, "
+                    "started_at, live_state, last_activity_at) "
+                    "VALUES (?, 'opencode', 'worker', '[ap:PRG202]', 'program', 0, 0, 1, ?, 'stopped', ?)",
                     (f"ses_closed_202_{idx}", 1800000200.0 + idx, 1800000300.0 + idx),
                 )
             for idx in range(10):
                 tx.execute(
-                    "INSERT INTO sessions (id, engine, role, program, program_kind, holds_seat, covered_seq, close_on_done, started_at, close_requested_at) "
-                    "VALUES (?, 'antigravity', 'worker', '[ap:PRG203]', 'program', 0, 0, 1, ?, ?)",
+                    "INSERT INTO sessions (id, engine, role, program, program_kind, holds_seat, covered_seq, close_on_done, "
+                    "started_at, live_state, last_activity_at) "
+                    "VALUES (?, 'antigravity', 'worker', '[ap:PRG203]', 'program', 0, 0, 1, ?, 'stopped', ?)",
                     (f"agy_closed_203_{idx}", 1790000000.0 + idx, 1790000100.0 + idx),
                 )
 
@@ -232,16 +238,17 @@ def test_lazy_closed_sessions_route_paginates_505_rows_and_fails_closed(monkeypa
             )
             for idx in range(2):
                 tx.execute(
-                    "INSERT INTO sessions (id, engine, role, row, program, program_kind, holds_seat, covered_seq, close_on_done, started_at) "
-                    "VALUES (?, 'opencode', 'worker', 'IMPL.primary', '[ap:PRG505]', 'program', 0, 0, 1, ?)",
-                    (f"ses_open_{idx:03d}", 1800000000.0 + idx),
+                    "INSERT INTO sessions (id, engine, role, row, program, program_kind, holds_seat, covered_seq, close_on_done, "
+                    "started_at, live_state, last_activity_at) "
+                    "VALUES (?, 'opencode', 'worker', 'IMPL.primary', '[ap:PRG505]', 'program', 0, 0, 1, ?, 'running', ?)",
+                    (f"ses_open_{idx:03d}", 1800000000.0 + idx, 1800000000.0 + idx),
                 )
             for idx in range(505):
                 tx.execute(
                     "INSERT INTO sessions (id, engine, role, row, program, program_kind, holds_seat, covered_seq, close_on_done, "
-                    "requested_model, effort, started_at, close_requested_at) "
+                    "requested_model, effort, started_at, live_state, last_activity_at) "
                     "VALUES (?, 'opencode', 'worker', 'AUDIT_IMPL.findings', '[ap:PRG505]', 'program', 0, 0, 1, "
-                    "'openai/gpt-6.1-sol', 'high', ?, ?)",
+                    "'openai/gpt-6.1-sol', 'high', ?, 'stopped', ?)",
                     (f"ses_closed_{idx:04d}", 1800000100.0 + idx, 1800001000.0 + idx),
                 )
 
@@ -305,29 +312,29 @@ def test_lazy_closed_sessions_route_paginates_505_rows_and_fails_closed(monkeypa
         store.close()
 
 
-def test_history_select_copy_routes_closed_unpurged_opencode_to_live():
-    # Closed unpurged OpenCode session has transcript_path=None by design -> stays live until purged!
+def test_history_select_copy_routes_stopped_unpurged_opencode_to_live():
+    # §2.2 / §8.2: Stopped unpurged OpenCode session has transcript_path=None by design -> stays live until purged!
     res = history_archive.select_copy(
         "opencode:ses_closed_recent",
-        {"engine": "opencode", "close_requested_at": 1800000100.0, "transcript_path": None, "purge": None},
+        {"engine": "opencode", "live_state": "stopped", "transcript_path": None, "purge": None},
     )
     assert res["copy"] == "live"
 
-    # Purged OpenCode session routes strictly to historical.
+    # Purged OpenCode session routes strictly to historical (§6.2).
     purged = history_archive.select_copy(
         "opencode:ses_purged_1",
-        {"engine": "opencode", "close_requested_at": 1800000100.0, "transcript_path": None, "purge": {"state": "purged"}},
+        {"engine": "opencode", "live_state": "stopped", "transcript_path": None, "purge": {"state": "purged"}},
     )
     assert purged == {"copy": "historical", "reason": "purged"}
 
-    # Closed Claude/Neon without transcript_path stays historical; with transcript_path stays live.
+    # Stopped Claude/Neon without transcript_path stays historical; with transcript_path stays live (§2.2 / §8.2).
     cl_hist = history_archive.select_copy(
         "claude:cc-1",
-        {"engine": "claude", "close_requested_at": 1800000100.0, "transcript_path": None, "purge": None},
+        {"engine": "claude", "live_state": "stopped", "transcript_path": None, "purge": None},
     )
     assert cl_hist["copy"] == "historical"
     cl_live = history_archive.select_copy(
         "claude:cc-2",
-        {"engine": "claude", "close_requested_at": 1800000100.0, "transcript_path": "/tmp/a.jsonl", "purge": None},
+        {"engine": "claude", "live_state": "stopped", "transcript_path": "/tmp/a.jsonl", "purge": None},
     )
     assert cl_live["copy"] == "live"

@@ -229,7 +229,7 @@ function sampleProgramsPayload() {
             last_recorded_at: nowSec - 180,
             last_recorded_ms: (nowSec - 180) * 1000,
             last_recorded_basis: 'stopped_at',
-            close_requested_at: null,
+            live_state: 'running',
             display_name: 'Builder One',
             marks: { starred: false, pinned: false, name: 'Builder One', tags: [] },
           },
@@ -248,7 +248,7 @@ function sampleProgramsPayload() {
             last_recorded_at: nowSec - 60,
             last_recorded_ms: (nowSec - 60) * 1000,
             last_recorded_basis: 'context_at',
-            close_requested_at: null,
+            live_state: 'running',
             display_name: 'Conductor Two',
             marks: { starred: false, pinned: false, name: 'Conductor Two', tags: [] },
           },
@@ -339,7 +339,7 @@ for (const mode of ['desktop', 'phone']) {
               has_more: true, next_cursor: 'cur-stuck',
               sessions: [{
                 id: 'ses_c_stuck', runtime: 'opencode', role: 'worker', row: 'IMPL.primary',
-                state: 'closed', close_requested_at: nowSec - 500, started_at: nowSec - 800, started_ms: (nowSec - 800) * 1000,
+                state: 'closed', live_state: 'stopped', last_activity_at: nowSec - 500, started_at: nowSec - 800, started_ms: (nowSec - 800) * 1000,
                 display_name: 'Stuck', marks: { starred: false, pinned: false, name: null, tags: [] },
               }],
             }),
@@ -361,8 +361,8 @@ for (const mode of ['desktop', 'phone']) {
                 id: 'ses_closed_1', runtime: 'opencode', role: 'worker', row: 'AUDIT_IMPL.findings',
                 state: 'closed', model: null, requested_model: 'openai/gpt-6.1-sol', effort: 'high',
                 started_at: nowSec - 5000, started_ms: (nowSec - 5000) * 1000,
-                close_requested_at: nowSec - 4000, last_recorded_at: nowSec - 4000,
-                last_recorded_ms: (nowSec - 4000) * 1000, last_recorded_basis: 'close_requested_at',
+                live_state: 'stopped', last_activity_at: nowSec - 4000, last_recorded_at: nowSec - 4000,
+                last_recorded_ms: (nowSec - 4000) * 1000, last_recorded_basis: 'last_activity_at',
                 display_name: 'Closed Auditor',
                 marks: { starred: false, pinned: false, name: 'Closed Auditor', tags: ['t1'] },
               }],
@@ -378,8 +378,8 @@ for (const mode of ['desktop', 'phone']) {
               id: 'cc_closed_2', runtime: 'claude', role: 'worker', row: 'SPEC_AUTHOR.write',
               state: 'closed', model: 'anthropic/claude-opus-5-5', requested_model: 'anthropic/claude-opus-5-5', effort: 'xhigh',
               started_at: nowSec - 6000, started_ms: (nowSec - 6000) * 1000,
-              close_requested_at: nowSec - 5200, last_recorded_at: nowSec - 5200,
-              last_recorded_ms: (nowSec - 5200) * 1000, last_recorded_basis: 'close_requested_at',
+              live_state: 'stopped', last_activity_at: nowSec - 5200, last_recorded_at: nowSec - 5200,
+              last_recorded_ms: (nowSec - 5200) * 1000, last_recorded_basis: 'last_activity_at',
               display_name: 'Closed Author',
               marks: { starred: false, pinned: false, name: 'Closed Author', tags: [] },
             }],
@@ -644,10 +644,11 @@ for (const mode of ['desktop', 'phone']) {
                   title: 'Original Worker Label',
                   started_at: nowSec - 5000,
                   started_ms: (nowSec - 5000) * 1000,
-                  close_requested_at: nowSec - 4000,
+                  live_state: 'stopped',
+                  last_activity_at: nowSec - 4000,
                   last_recorded_at: nowSec - 4000,
                   last_recorded_ms: (nowSec - 4000) * 1000,
-                  last_recorded_basis: 'close_requested_at',
+                  last_recorded_basis: 'last_activity_at',
                   display_name: 'Original Worker Label',
                   marks: backend.cloneEntry(witnessSid),
                 },
@@ -661,10 +662,11 @@ for (const mode of ['desktop', 'phone']) {
                   title: 'Peer Raw',
                   started_at: nowSec - 6000,
                   started_ms: (nowSec - 6000) * 1000,
-                  close_requested_at: nowSec - 5000,
+                  live_state: 'stopped',
+                  last_activity_at: nowSec - 5000,
                   last_recorded_at: nowSec - 5000,
                   last_recorded_ms: (nowSec - 5000) * 1000,
-                  last_recorded_basis: 'close_requested_at',
+                  last_recorded_basis: 'last_activity_at',
                   display_name: 'Peer Closed',
                   marks: backend.cloneEntry(peerSid),
                 },
@@ -913,7 +915,8 @@ for (const mode of ['desktop', 'phone']) {
               title: 'Closed Error Witness',
               started_at: nowSec - 5000,
               started_ms: (nowSec - 5000) * 1000,
-              close_requested_at: nowSec - 4000,
+              live_state: 'stopped',
+              last_activity_at: nowSec - 4000,
               display_name: 'Closed Error Witness',
               marks: backend.cloneEntry(closedSid),
             }],
@@ -1055,7 +1058,7 @@ function showsCase(nowSec, id, name, shows, extra = {}) {
     last_recorded_at: nowSec - 180,
     last_recorded_ms: (nowSec - 180) * 1000,
     last_recorded_basis: 'stopped_at',
-    close_requested_at: null,
+    live_state: 'running',
     display_name: name,
     turn: shows,
     turn_live: shows === 'running' ? true : (typeof shows === 'string' ? false : null),
@@ -1148,8 +1151,8 @@ for (const mode of ['desktop', 'phone']) {
               id: 'ses_sh_closed', runtime: 'opencode', role: 'worker', row: 'AUDIT_IMPL.findings',
               state: 'closed', model: null, requested_model: 'openai/gpt-6.1-sol', effort: 'high',
               started_at: nowSec - 5000, started_ms: (nowSec - 5000) * 1000,
-              close_requested_at: nowSec - 4000, last_recorded_at: nowSec - 4000,
-              last_recorded_ms: (nowSec - 4000) * 1000, last_recorded_basis: 'close_requested_at',
+              live_state: 'stopped', last_activity_at: nowSec - 4000, last_recorded_at: nowSec - 4000,
+              last_recorded_ms: (nowSec - 4000) * 1000, last_recorded_basis: 'last_activity_at',
               shows: null, turn: null, turn_live: null,
               display_name: 'Closed Shows', marks: { starred: false, pinned: false, name: 'Closed Shows', tags: [] },
             }],
@@ -1283,10 +1286,10 @@ for (const mode of ['desktop', 'phone']) {
     assert.doesNotMatch(loadedTimes.textContent, /\(stopped|stopped_at/);
     assert.match(loadedTimes.title, /Last recorded \(stopped_at\): /);
 
-    // A closed row whose projection carries no shows gets no turn word; its basis label stays.
+    // A stopped row whose projection carries no shows gets no turn word; its activity basis label stays (§2.1 / §2.2).
     const closedRow = h.host.querySelector('.v2-closed-sessions-list').querySelectorAll('.v2-sess-row')[0];
     const closedText = closedRow.querySelector('.v2-sess-sub').querySelector('span').textContent;
-    assert.match(closedText, /· high · started 1h · closed 1h$/);
+    assert.match(closedText, /· high · started 1h · activity 1h$/);
     assert.doesNotMatch(closedText, /\b(running|idle|stopped|prompt open)\b/);
 
     h.ctrl.destroy();

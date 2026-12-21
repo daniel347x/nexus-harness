@@ -7,7 +7,7 @@ reply (Desk D-585 Note 1), never an inference from leftovers:
 
 * Claude and Neon's host daemon: its own ``health`` IPC reply on Unit 3's one declared host socket
   path (``claude_headless.host.SOCKET_PATH``), answered ``unreachable`` by name when it cannot answer;
-* OpenCode: its own ``GET /api/info`` plus the active count read from ``Room.open_sessions(engine='opencode')``
+* OpenCode: its own ``GET /api/info`` plus the active count read from ``Room.running_sessions(engine='opencode')``
   (never a second active-session reader).
 
 The item shows only what needs review: one entry per surface that could not answer. Nothing is cached,
@@ -74,7 +74,7 @@ def opencode_info():
 #   id=opc-pane@NativeStatus,
 #   slice_labels=opc-pane,opc-runtime-compat,
 #   kind=ast,
-#   comment=The runtime-compatibility item over GET /api/native/status, read fresh per request: the Claude/Neon host's own health IPC on its declared socket (unreachable by name), OpenCode's own GET /api/info with the active count from Room.open_sessions(engine='opencode'), and one review item per surface that could not answer. Zero memo, child CLI, worker thread, retry or swallowed error.,
+#   comment=The runtime-compatibility item over GET /api/native/status, read fresh per request: the Claude/Neon host's own health IPC on its declared socket (unreachable by name), OpenCode's own GET /api/info with the active count from Room.running_sessions(engine='opencode'), and one review item per surface that could not answer. Zero memo, child CLI, worker thread, retry or swallowed error.,
 # ]
 class NativeStatus:
     def __init__(self, *, host_health=None, opencode=None, room=None, clock=None):
@@ -93,16 +93,16 @@ class NativeStatus:
             try:
                 room = self.room()
                 try:
-                    answer = room.open_sessions(engine='opencode')
+                    answer = room.running_sessions(engine='opencode')
                 finally:
                     room.store.close()
                 if isinstance(answer, dict) and answer.get('ok') is True:
                     active = len(answer.get('items') or [])
                 else:
                     message = (answer or {}).get('message') if isinstance(answer, dict) else None
-                    active_error = f'Room.open_sessions(engine="opencode") answered: {message or "no reading"}'
+                    active_error = f'Room.running_sessions(engine="opencode") answered: {message or "no reading"}'
             except Exception as error:  # noqa: BLE001 - answered as a named read error in the item
-                active_error = f'Room.open_sessions(engine="opencode") could not be read: {_error_name(error)}'
+                active_error = f'Room.running_sessions(engine="opencode") could not be read: {_error_name(error)}'
         items = []
         if claude.get('ok') is not True:
             items.append({'key': 'claude-host', 'say': claude.get('error') or 'the Claude host is unreachable'})

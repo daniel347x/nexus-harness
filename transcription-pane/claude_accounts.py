@@ -349,12 +349,12 @@ class AccountSwitch:
                 'running_accounts_unrecorded': running['unrecorded']}
 
     def _running_accounts(self, room):
-        """Open Claude/Neon sessions grouped by the login each start recorded; a null login counts as unrecorded."""
-        answer = room.open_sessions()
+        """Running Claude/Neon sessions grouped by the login each start recorded; a null login counts as unrecorded."""
+        answer = room.running_sessions()
         if not isinstance(answer, dict) or answer.get('ok') is not True:
             message = (answer or {}).get('message') if isinstance(answer, dict) else None
             raise AccountError(503, 'unavailable',
-                               f'Room.open_sessions() answered: {message or "no reading"}')
+                               f'Room.running_sessions() answered: {message or "no reading"}')
         counts, unrecorded = {}, 0
         for item in answer.get('items') or []:
             if not isinstance(item, dict) or item.get('engine') not in ('claude', 'antigravity'):

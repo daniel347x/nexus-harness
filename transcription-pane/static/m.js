@@ -150,19 +150,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return data;
   }
 
-  // The stored park reason as a badge (spec [ap:8A9S5O] rev 14): idle is still open (sleeping, its process freed);
-  // everyday is closed for routing yet resumable while its terminal close flag is unset. Never inferred.
-  function parkBadge(reason, closeRequestedAt) {
-    if (reason === 'idle') return 'idle · parked';
-    if (reason === 'everyday') return closeRequestedAt == null ? 'closed · parked, resumable' : 'closed';
-    return null;
-  }
   function selectedSendableManager() {
     const t=state.target;
     if (!t || typeof t !== 'object') return null;
     const id=(typeof t.id === 'string' && t.id) || (typeof t.sessionId === 'string' && t.sessionId) || state.selected || mid(t);
-    // The terminal flag alone ends Send: an everyday-parked Manager is closed for routing yet resumable by Send.
-    if (!id || t.closeRequestedAt != null || t.archived === true) return null;
+    // Only purged deletion or an archived copy ends Send (§5.1, §6.2): stopped Managers resume on Send.
+    if (!id || t.purgeState === 'purged' || t.archived === true) return null;
     return {id, title:t.title || id, isPrimary:t.isPrimary === true};
   }
   function shortSessionId(id) {
@@ -829,12 +822,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('state').dataset.busy=String(working === true);
     const parts=!t ? [] : [
       engineLabel(engine),
-      t.state === 'open' ? (working === true ? 'Working' : working === false ? 'idle' : 'activity unknown') :
-        t.state === 'closed' ? 'closed' : (t.state || 'state not recorded'),
+      t.purgeState === 'purged' ? 'deleted' :
+        (t.liveState === 'stopped' || t.state === 'closed') ? 'stopped' :
+        (t.liveState === 'running' || t.state === 'open') ? (working === true ? 'Working' : working === false ? 'idle' : 'activity unknown') :
+        (t.state || 'state not recorded'),
       t.process ? 'process '+t.process : null,
-      parkBadge(t.parkedReason, t.closeRequestedAt),
       Number.isSafeInteger(t.generation) ? 'generation '+t.generation : null,
-      t.closeRequestedAt != null ? 'close requested' : null,
       t.model ? formatModelLabel(t.model,engine) : null,
     ].filter(Boolean);
     $('state').textContent=!t ? (state.selected ? 'Manager unavailable' : 'Tap a Manager to read it') : parts.join(' · ');
@@ -876,6 +869,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       seat:typeof raw.seat === 'string' && raw.seat ? raw.seat : null,
       holdsSeat:typeof raw.holds_seat === 'boolean' ? raw.holds_seat : null,
       isPrimary:raw.is_primary === true,
+      liveState:typeof raw.live_state === 'string' && raw.live_state ? raw.live_state : null,
+      endedByAct:typeof raw.ended_by_act === 'boolean' ? raw.ended_by_act : null,
+      purgeState:typeof raw.purge_state === 'string' && raw.purge_state ? raw.purge_state : null,
       state:typeof raw.state === 'string' && raw.state ? raw.state : null,
       generation:Number.isSafeInteger(raw.generation) ? raw.generation : null,
       turnLive:typeof raw.turn_live === 'boolean' ? raw.turn_live : null,
@@ -911,12 +907,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       holdsSeat:typeof meta.holds_seat === 'boolean' ? meta.holds_seat : null,
       isPrimary:typeof meta.is_primary === 'boolean' ? meta.is_primary : null,
       archived:meta.copy === 'historical' || meta.archived === true,
+      liveState:typeof meta.live_state === 'string' && meta.live_state ? meta.live_state : null,
+      endedByAct:typeof meta.ended_by_act === 'boolean' ? meta.ended_by_act : null,
+      purgeState:typeof meta.purge_state === 'string' && meta.purge_state ? meta.purge_state : null,
       state:typeof meta.state === 'string' && meta.state ? meta.state : null,
       generation:Number.isSafeInteger(meta.generation) ? meta.generation : null,
       turnLive:typeof meta.turn_live === 'boolean' ? meta.turn_live : null,
       turn:meta.turn ?? null, process:meta.process ?? null, shows:meta.shows ?? null,
-      closeRequestedAt:meta.close_requested_at ?? null,
-      parkedReason:meta.parked_reason ?? null,
       context, model:meta.model || context?.model || null, requestedModel:meta.requested_model || null,
       isManager:meta.is_manager === true || meta.role === 'manager' || meta.role === 'manager_sub',
       account:null, display:null,
@@ -1112,7 +1109,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const fresh=sessionTarget(data.session); if (!fresh) throw new Error('session reply named no session id');
       if (!state.viewing || v2CanonicalId(state.viewing) !== sid) return;
       Object.assign(state.viewing,{title:fresh.title || state.viewing.title,label:state.viewing.label || 'Session',engine:fresh.engine,model:fresh.model,
-        turnLive:fresh.turnLive,state:fresh.state,generation:fresh.generation,closeRequestedAt:fresh.closeRequestedAt,parkedReason:fresh.parkedReason,process:fresh.process});
+        turnLive:fresh.turnLive,state:fresh.state,liveState:fresh.liveState,endedByAct:fresh.endedByAct,purgeState:fresh.purgeState,generation:fresh.generation,process:fresh.process});
       renderList(); renderState();
     } catch (e) {
       if (!state.viewing || v2CanonicalId(state.viewing) !== sid) return;
@@ -2392,9 +2389,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // @beacon[
   //   id=opc-pane@phoneCloseSession,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-session-lifecycle,
   //   kind=ast,
-  //   comment=Close session press: one synchronous POST /api/session/close with the selected targetRef (no confirmation dialog), then live Room reads from GET /api/v2/sessions/<sid> and GET /api/v2/managers. Refusals and already-closed answers surface visibly; no journal, poll or retry.,
+  //   comment=Close session press (spec [ap:40QKKD] §4.1): one synchronous POST /api/session/close with the selected targetRef (no confirmation dialog), then live Room reads from GET /api/v2/sessions/<sid> and GET /api/v2/managers. Refusals and already_stopped answers surface visibly; no journal, poll or retry.,
   // ]
   async function phoneCloseSession() {
     setMoreMenu(false);
@@ -2403,7 +2400,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const ref=mid(t);
     try {
       const data=await apiJson('/api/session/close',{targetRef:ref});
-      notice('Close requested for '+(t.title || ref)+(data.status === 'already_closed' ? ' · already closed' : '')+' · live Room state refreshed.');
+      notice((data.status === 'already_stopped' ? 'Session already stopped: ' : 'Stopped ')+(t.title || ref)+' · live Room state refreshed.');
       await refreshRoomState(ref); await phoneLoadManagers();
     } catch (e) { notice('Close failed: '+e.message,true); }
   }

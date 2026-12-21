@@ -27,14 +27,18 @@ class FakeStore:
 class FakeRoom:
     """One request's read-only Room: seats, their holder sessions, and the inbox's message pages."""
 
-    def __init__(self, seats=None, sessions=None, messages=None, seat_error=None, message_error=None):
+    def __init__(self, seats=None, sessions=None, messages=None, seat_error=None, message_error=None, stood_down_seats=()):
         self.seats = seats or {}
         self.sessions = sessions or {}
         self.message_pages = messages or {}
         self.seat_error = seat_error
         self.message_error = message_error
+        self.stood_down_seats = set(stood_down_seats)
         self.calls = []
         self.store = FakeStore()
+
+    def stood_down(self, row, tx=None):  # §2.2 / §5.1 / P11
+        return row.get('seat') in self.stood_down_seats
 
     def seat(self, seat):
         self.calls.append(('seat', seat))
@@ -64,13 +68,15 @@ def seat(session_id=None, number=37):
         return {'ok': True, 'data': {'seat': 'role:x', 'status': 'no_holder', 'holder': None}}
     return {'ok': True, 'data': {'seat': 'role:x', 'status': 'held', 'holder': session_id,
                                  'seat_number': number, 'engine': 'claude', 'program': None,
-                                 'close_requested_at': None, 'parked_reason': None, 'seat_input': None}}
+                                 'live_state': 'running', 'ended_by_act': False, 'purge_state': None,
+                                 'seat_input': None}}
 
 
-def session_row(process='alive', close_requested_at=None):
+def session_row(process='alive', *, live_state='running', ended_by_act=False, purge_state=None, seat='role:inbox'):
     return {'ok': True, 'data': {'id': 'sess-1', 'socket': '[ap:0DDZHV]', 'engine': 'claude',
-                                 'process': process, 'close_requested_at': close_requested_at,
-                                 'parked_reason': None}}
+                                 'seat': seat, 'holds_seat': True, 'seat_number': 37,
+                                 'process': process, 'live_state': live_state,
+                                 'ended_by_act': ended_by_act, 'purge_state': purge_state}}
 
 
 class Engine:
@@ -103,10 +109,15 @@ def test_a_held_live_seat_covers_and_an_empty_seat_is_stopped():
     assert room.store.closed is True
 
 
-def test_a_closing_or_gone_holder_is_stopped_with_its_recorded_reason():
-    for row, reason in ((session_row(close_requested_at=1), 'its holder is closing'),
-                        (session_row(process='gone'), 'its holder process is gone')):
-        room = FakeRoom(seats={'role:inbox': seat('sess-1')}, sessions={'sess-1': row})
+def test_a_stopped_stood_down_purged_or_gone_holder_is_stopped_with_its_recorded_reason():
+    # §2.2 / §4.3 / §5.1 / P11: act-stopped wakes, stood-down does not wake, purged is deleted, crashed is gone.
+    for row, stood, reason in (
+        (session_row(live_state='stopped', ended_by_act=True, process='gone'), (), 'its holder is stopped; a message wakes it'),
+        (session_row(live_state='stopped', ended_by_act=True, process='gone'), ('role:inbox',), 'its holder is stood down'),
+        (session_row(live_state='stopped', ended_by_act=True, purge_state='purged', process='gone'), (), 'its holder has been deleted from disk'),
+        (session_row(live_state='stopped', ended_by_act=False, process='gone'), (), 'its holder process is gone'),
+    ):
+        room = FakeRoom(seats={'role:inbox': seat('sess-1')}, sessions={'sess-1': row}, stood_down_seats=stood)
         reading = owner(room, roles=('inbox',)).status()[1]['agents']['inbox']['status']
         assert reading['status'] == 'stopped' and reading['reason'] == reason
 
@@ -121,7 +132,8 @@ def test_opencode_holder_passes_through_live_context_and_last_turn_outcome_witho
     lc = {'state': 'measured', 'tokens': 200000, 'window': 500000, 'model': 'xai/grok-4.7'}
     lto = {'state': 'observed', 'source': 'opencode_idle', 'outcome': 'failed', 'error': {'type': 'provider.invalid-request', 'message': 'wall'}}
     row = {'ok': True, 'data': {'id': 'ses_1', 'socket': None, 'engine': 'opencode',
-                                'process': 'not known', 'close_requested_at': None, 'parked_reason': None,
+                                'seat': 'role:inbox', 'holds_seat': True, 'seat_number': 37,
+                                'process': 'not known', 'live_state': 'running', 'ended_by_act': False, 'purge_state': None,
                                 'live_context': lc, 'last_turn_outcome': lto}}
     room = FakeRoom(seats={'role:inbox': seat('ses_1')}, sessions={'ses_1': row})
     reading = owner(room, roles=('inbox',)).status()[1]['agents']['inbox']['status']

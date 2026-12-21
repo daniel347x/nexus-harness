@@ -67,7 +67,7 @@ from engine.identity import IdentityRefused
 from engine.mark import MarkMigrationPendingError
 from engine.msg.vocab import InvalidEnvelope, InvalidRecipient, STANDING_SEATS, parse_recipient
 from engine.room import Room
-from engine.state import StateRefused, close_write_modules, reopen_write_modules
+from engine.state import StateRefused, reopen_write_modules
 from engine.state import sessions, programs
 from engine.store import Store, StoreError, StaleBuildError
 from glimpse_client import GlimpseClient, GlimpseError, unavailable_refresh_activity
@@ -182,7 +182,8 @@ def _seat_error_to_reader(error):
     elif code in ("invalid_argument", "invalid_door"):
         http_code = 400
     elif code in ("primary_already_seated", "number_required", "number_refused",
-                  "stale_holder", "stale_generation", "close_requested", "already_closed"):
+                  "stale_holder", "stale_generation", "session_deleted",
+                  "session_stopped", "already_stopped", "label_in_use"):
         http_code = 409
     else:
         http_code = 502
@@ -243,8 +244,8 @@ SENDER_MESSAGE_STATES = ("passed", "not known", "returned")
 
 def room_items(room, method, **kwargs):
     """Drain exactly the facade's bounded keyset, with no count-based truncation."""
-    if method == "open_sessions":
-        return room_value(room.open_sessions(**kwargs))
+    if method == "running_sessions":
+        return room_value(room.running_sessions(**kwargs))
     items, cursor = [], None
     while True:
         reply = getattr(room, method)(**kwargs, cursor=cursor)
@@ -2714,9 +2715,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._send_route,
-    #   slice_labels=opc-pane,opc-app-surface,opc-mail,
+    #   slice_labels=opc-pane,opc-app-surface,opc-mail,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=POST /api/send Class B HTTP-to-Mail adapter (MUTATION_PATHS, F4 X14 provenance with author_kind dan_app on a verified Dan door, idempotent messageUuid): accepts role:primary, role:inbox, role:desk, or session:<sid>; validates stripped bare <sid> through engine.msg.vocab.parse_recipient before Room.session lookup (400 invalid_target), refuses flag-closed exact sessions with 409 target_closed before resume or insert, routes every parked exact session (spec [ap:8A9S5O] rev 14: idle or everyday, any engine) and every gone Claude/Neon session through the Dan-door oc_seat.resume_session before Mail insertion (parked + alive: the stop retry, then its honest refusal; parked + gone: next_generation unparks; parked OpenCode: sessions.unpark), translates session:<sid> to canonical bare <sid> for Mail.send, and normalizes explicit null delivery to steer.,
+    #   comment=POST /api/send Class B HTTP-to-Mail adapter (MUTATION_PATHS, F4 X14 provenance with author_kind dan_app on a verified Dan door, idempotent messageUuid): accepts role:primary, role:inbox, role:desk, or session:<sid>; validates stripped bare <sid> through engine.msg.vocab.parse_recipient before Room.session lookup (400 invalid_target), refuses purged exact sessions with 409 target_deleted before resume or insert, routes every stopped exact session (all three engines, §4.3) and every gone Claude/Neon session through the Dan-door oc_seat.resume_session before Mail insertion, translates session:<sid> to canonical bare <sid> for Mail.send, and normalizes explicit null delivery to steer.,
     # ]
     def _send_route(self, query):
         args = self._json_args(query)
@@ -2744,12 +2745,12 @@ class Handler(BaseHTTPRequestHandler):
         if target.startswith("session:"):
             with request_room(self) as room:
                 row = room_value(room.session(mail_to))
-            # The flag is the terminal close. An everyday park is closed for routing (Room.session_is_closed) yet
-            # resumable by Dan's door, so a parked target goes through resume_session, never a silent refusal.
-            if row["close_requested_at"] is not None:
-                raise ReaderError(409, "target_closed", f"session {mail_to} is closed")
-            parked = row.get("parked_reason") is not None
-            if parked or (row["process"] == "gone" and row["engine"] in ("claude", "antigravity")):
+            # Only a purged session is deleted (§5.1, §6.2); any stopped session (all three engines)
+            # or gone Claude/Neon session resumes synchronously through Dan's door before Mail insert (§4.3).
+            if row.get("purge_state") == "purged":
+                raise ReaderError(409, "target_deleted", f"session {mail_to} is deleted")
+            stopped = row.get("live_state") == "stopped"
+            if stopped or (row.get("process") == "gone" and row.get("engine") in ("claude", "antigravity")):
                 import oc_backend
                 import oc_seat
                 resumer = getattr(self.server, "resume_session", None) or oc_seat.resume_session
@@ -2777,9 +2778,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@close_press,
-    #   slice_labels=opc-pane,opc-app-surface,
+    #   slice_labels=opc-pane,opc-app-surface,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Dan's explicit close is an everyday-close door (spec [ap:8A9S5O] rev 14): delegates strictly to oc_seat.park_session with its verified Dan door and own-process attestation; park_session owns the Defect-3 dispatch, so a row whose flag is already set is the close_session stop retry and never answers already_closed merely because the flag is set.,
+    #   comment=Dan's explicit close door (spec [ap:40QKKD] §4.1): delegates strictly to the one idempotent stop door oc_seat.stop_session with its verified Dan door and own-process attestation, returning stopped or already_stopped and surfacing SeatError refusals including 409 session_deleted.,
     # ]
     def _close_press(self, query):
         door = self._admit_write("/api/session/close")
@@ -2791,17 +2792,17 @@ class Handler(BaseHTTPRequestHandler):
             room_value(room.session(sid))
         import oc_backend
         import oc_seat
-        closer = getattr(self.server, "park_session", None) or oc_seat.park_session
+        stopper = getattr(self.server, "stop_session", None) or oc_seat.stop_session
         with request_store(self) as store:
             room = getattr(self.server, "room", None) or Room.over(store)
             try:
-                result = closer(sid, store=store, room=room,
-                                host=getattr(self.server, "host", None),
-                                env=getattr(self.server, "attestation_env", None),
-                                attested_actor=True, door=door)
+                result = stopper(sid, store=store, room=room,
+                                 host=getattr(self.server, "host", None),
+                                 env=getattr(self.server, "attestation_env", None),
+                                 attested_actor=True, door=door)
             except oc_backend.SeatError as error:
                 raise _seat_error_to_reader(error) from error
-        return self._json(200, {"schemaVersion": 1, "status": "close_requested", **result})
+        return self._json(200, {"schemaVersion": 1, "status": "stopped", **result})
 
     # @beacon[
     #   id=opc-pane@Handler._neon_gate_route,
@@ -3162,35 +3163,32 @@ class Handler(BaseHTTPRequestHandler):
         if query or self.command != "GET":
             raise ReaderError(400, "schema", "open sessions takes GET without a query")
         with request_room(self) as room:
-            rows = room_items(room, "open_sessions", engine="claude")
+            rows = room_items(room, "running_sessions", engine="claude")
         return self._json(200, {"schemaVersion": 1, "sessions": rows, "count": len(rows)})
 
     # @beacon[
-    #   id=opc-pane@Handler._parked_sessions_route,
+    #   id=opc-pane@Handler._stopped_sessions_route,
     #   slice_labels=opc-pane,opc-app-surface,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=The App's parked view (spec [ap:8A9S5O] rev 14): GET /api/sessions/parked[?reason=idle|everyday][&engine=claude|opencode|antigravity] drains Room.parked_sessions' bounded keyset and marks each row closed by Room.session_is_closed (an everyday park or the flag; idle is open). Read-only; no new turn read; resume and close stay with their own doors.,
+    #   comment=The App's stopped view (spec [ap:40QKKD] §2.2): GET /api/sessions/stopped[?engine=claude|opencode|antigravity] drains Room.stopped_sessions' bounded keyset as Room projects it with no reason filter and no closed field. Read-only; resume and close stay with their own doors.,
     # ]
-    def _parked_sessions_route(self, query):
+    def _stopped_sessions_route(self, query):
         if self.command != "GET":
-            raise ReaderError(405, "method", "parked sessions are read-only")
+            raise ReaderError(405, "method", "stopped sessions are read-only")
         args = self._query(query)
-        reason, engine = args.get("reason") or None, args.get("engine") or None
-        if reason not in (None, "idle", "everyday"):
-            raise ReaderError(400, "schema", "reason must be idle or everyday")
+        engine = args.get("engine") or None
         if engine not in (None, "claude", "opencode", "antigravity"):
             raise ReaderError(400, "schema", "engine must be claude, opencode or antigravity")
         with request_room(self) as room:
-            rows = room_items(room, "parked_sessions", reason=reason, engine=engine)
-        sessions = [{**row, "closed": Room.session_is_closed(row)} for row in rows]
-        return self._json(200, {"schemaVersion": 1, "reason": reason, "engine": engine,
-                                "sessions": sessions, "count": len(sessions)})
+            rows = room_items(room, "stopped_sessions", engine=engine)
+        return self._json(200, {"schemaVersion": 1, "engine": engine,
+                                "sessions": rows, "count": len(rows)})
 
     def _neon_sessions_route(self, query):
         if query or self.command != "GET":
             raise ReaderError(400, "schema", "Neon sessions takes GET without a query")
         with request_room(self) as room:
-            rows = room_items(room, "open_sessions", engine="antigravity")
+            rows = room_items(room, "running_sessions", engine="antigravity")
         processes = getattr(self.server, "antigravity_processes", antigravity_processes)()
         safe = not any(row["process"] in ("alive", "not known") for row in rows) and not processes
         return self._json(200, {"schemaVersion": 1, "sessions": rows, "processes": processes,
@@ -3579,8 +3577,8 @@ class Handler(BaseHTTPRequestHandler):
                 row = room_value(room.session(sid))
             if row["generation"] != generation:
                 raise ReaderError(409, "stale_generation", "generation changed")
-            if row["close_requested_at"] is not None:
-                raise ReaderError(409, "close_requested", "session has a close request")
+            if row.get("purge_state") == "purged":
+                raise ReaderError(409, "target_deleted", f"session {sid} is deleted")
             door = self._request_door()
             operation = args.get("operation")
             if path.endswith("reconnect") or operation == "resume_model":
@@ -3602,6 +3600,8 @@ class Handler(BaseHTTPRequestHandler):
                     except oc_backend.SeatError as error:
                         raise _seat_error_to_reader(error) from error
             elif operation in ("interrupt", "apply_effort"):
+                if row.get("live_state") == "stopped" or row.get("ended_by_act") is True:
+                    raise ReaderError(409, "session_stopped", f"session {sid} is stopped")
                 if row["engine"] == "opencode":
                     if operation != "interrupt":
                         raise ReaderError(400, "schema", "OpenCode effort is part of its model choice")
@@ -3654,7 +3654,7 @@ class Handler(BaseHTTPRequestHandler):
                     rows = room_items(room, "sessions_overlapping",
                                       since=_opt_float("since"), until=_opt_float("until"), engine="claude")
                 else:
-                    rows = room_items(room, "open_sessions", engine="claude")
+                    rows = room_items(room, "running_sessions", engine="claude")
             return self._json(200, {"schemaVersion": 1, "sessions": rows})
         if self.command == "POST":
             args = self._json_args(query)
@@ -3761,7 +3761,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, override.programs())
             from opencode_programs import OpenCodePrograms, room_places, room_universe
             with request_room(self) as room:
-                rows = room_items(room, "open_sessions", engine="opencode")
+                rows = room_items(room, "running_sessions", engine="opencode")
                 payload = OpenCodePrograms(
                     universe_state=room_universe(room),
                     places=room_places(rows),
@@ -3903,7 +3903,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/boom": self._boom_route, "/api/tokens": self._tokens_route,
             "/api/backup/status": self._backup_status_route, "/api/native/status": self._native_status_route,
             "/api/neon/sessions": self._neon_sessions_route,
-            "/api/sessions/parked": self._parked_sessions_route,
+            "/api/sessions/stopped": self._stopped_sessions_route,
             "/api/claude/open-sessions": self._claude_open_sessions_route,
             "/api/desk/history": self._desk_history_route, "/api/desk/explain": self._desk_explain_route,
             "/api/program-seal": self._program_seal_route, "/api/view/roots": self._view_roots_route,

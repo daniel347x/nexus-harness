@@ -398,9 +398,10 @@ def test_running_and_stopped_views_read_running_sessions_and_stopped_sessions(ap
         assert st_flt == 200 and stopped_cc["engine"] == "claude"
         assert [r["id"] for r in stopped_cc["sessions"]] == ["cc-stop-1"] and stopped_cc["count"] == 1
 
-        # Invalid engine -> 400; non-GET -> 405; removed /api/sessions/parked -> 404.
+        # Invalid engine -> 400; non-GET -> 404 (POST blocked by _admit_write) / 405 (HEAD); removed /api/sessions/parked -> 404.
         assert srv.call("GET", "/api/sessions/stopped?engine=bogus")[0] == 400
-        assert srv.call("POST", "/api/sessions/stopped", {})[0] == 405
+        assert srv.call("POST", "/api/sessions/stopped", {})[0] == 404
+        assert srv.call("HEAD", "/api/sessions/stopped")[0] == 405
         assert srv.call("GET", "/api/sessions/parked")[0] == 404
         assert not hasattr(server.Handler, "_parked_sessions_route")
     finally:

@@ -78,8 +78,9 @@ def _insert_session(
     generation: int = 1,
     pid: int | None = None,
     alive: bool = True,
-    close_requested_at: float | None = None,
-    close_requested_by: str | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
+    last_activity_at: float = 1700000000.0,
 ) -> None:
     if pid is not None and alive:
         write_proc_stat(proc, pid, 500 + pid)
@@ -89,8 +90,8 @@ def _insert_session(
         tx.execute(
             "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, generation, "
             "covered_seq, close_on_done, pid, pid_start, boot_id, started_at, "
-            "close_requested_at, close_requested_by) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 1700000000.0, ?, ?)",
+            "live_state, last_activity_at, stop_act_generation) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 1700000000.0, ?, ?, ?)",
             (
                 sid,
                 engine,
@@ -102,8 +103,9 @@ def _insert_session(
                 pid,
                 pid_start,
                 boot_id,
-                close_requested_at,
-                close_requested_by,
+                live_state,
+                last_activity_at,
+                stop_act_generation,
             ),
         )
 
@@ -275,20 +277,36 @@ def test_exact_session_reply_and_send_translate_to_bare_mail_recipient(app, tmp_
         store.close()
 
 
-def test_closed_exact_target_refuses_409_target_closed_without_resume_or_mail(app, tmp_path, monkeypatch):
-    """Already-closed exact targets refuse 409 target_closed before resume and before Mail insertion."""
+def test_purged_exact_target_refuses_409_target_deleted_without_resume_or_mail(app, tmp_path, monkeypatch):
+    """§5.1 / §6.2: Purged exact targets refuse 409 target_deleted before resume and before Mail insertion; stopped unpurged targets resume."""
     store, proc = _open_full_store(tmp_path, monkeypatch)
     try:
-        closed_alive = "cc-closed01-1111-4222-8333-444444444441"
-        closed_gone = "cc-closed02-1111-4222-8333-444444444442"
+        purged_claude = "cc-purged01-1111-4222-8333-444444444441"
+        purged_neon = "agy-purged02-1111-4222-8333-444444444442"
+        stopped_gone = "cc-stopped3-1111-4222-8333-444444444443"
         _insert_session(
-            store, proc, closed_alive, pid=4301, alive=True,
-            close_requested_at=1700000100.0, close_requested_by="app:oc-manager-app",
+            store, proc, purged_claude, engine="claude", pid=4301, alive=False,
+            live_state="stopped", stop_act_generation=1,
         )
         _insert_session(
-            store, proc, closed_gone, pid=4302, alive=False,
-            close_requested_at=1700000200.0, close_requested_by="app:oc-manager-app",
+            store, proc, purged_neon, engine="antigravity", pid=4302, alive=False,
+            live_state="stopped", stop_act_generation=1,
         )
+        _insert_session(
+            store, proc, stopped_gone, engine="claude", pid=4303, alive=False,
+            live_state="stopped", stop_act_generation=1,
+        )
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, state, plan_count, members_json) "
+                "VALUES (?, 'claude', 'purged', 0, '[]')",
+                (purged_claude,),
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, state, plan_count, members_json) "
+                "VALUES (?, 'antigravity', 'purged', 0, '[]')",
+                (purged_neon,),
+            )
         resumed: list[str] = []
 
         def spy_resume(sid: str, **_kw: Any) -> dict[str, Any]:
@@ -296,18 +314,28 @@ def test_closed_exact_target_refuses_409_target_closed_without_resume_or_mail(ap
             return {"session": sid, "generation": 2}
 
         srv = app(store=store, access_verifier=verifier(), resume_session=spy_resume)
-        for idx, sid in enumerate((closed_alive, closed_gone), start=1):
+        for idx, sid in enumerate((purged_claude, purged_neon), start=1):
             st, reply = srv.call(
                 "POST",
                 "/api/send",
-                {"target": f"session:{sid}", "messageUuid": f"closed-{idx}", "submitted": "still open?"},
+                {"target": f"session:{sid}", "messageUuid": f"purged-{idx}", "submitted": "still open?"},
                 headers=dan_door(),
             )
             assert st == 409, (sid, st, reply)
-            assert reply["ok"] is False and reply["status"] == "target_closed", (sid, reply)
+            assert reply["ok"] is False and reply["status"] == "target_deleted", (sid, reply)
             assert sid in reply["error"]
-        assert resumed == [], "closed gone sessions must never be resumed"
-        assert store.read("SELECT id FROM messages") == [], "closed refusal writes zero Mail rows"
+        assert resumed == [], "purged sessions must never be resumed (§6.2)"
+        assert store.read("SELECT id FROM messages") == [], "purged refusal writes zero Mail rows"
+
+        # Stopped unpurged session resumes before Mail insert (§4.3, §5.1).
+        st_s, reply_s = srv.call(
+            "POST",
+            "/api/send",
+            {"target": f"session:{stopped_gone}", "messageUuid": "stopped-wake-1", "submitted": "wake"},
+            headers=dan_door(),
+        )
+        assert st_s == 200 and reply_s["created"] is True
+        assert resumed == [stopped_gone]
     finally:
         store.close()
 

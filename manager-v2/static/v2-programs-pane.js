@@ -75,7 +75,7 @@
   function basisLabel(basis) {
     const map = {
       context_at: 'ctx',
-      close_requested_at: 'closed',
+      last_activity_at: 'activity',
       started_at: 'started',
       program_birth: 'birth',
       stance: 'stance',
@@ -83,6 +83,7 @@
       open_session_start: 'session start',
       open_session_stop: 'session stop',
       open_session_context: 'session ctx',
+      open_session_activity: 'session activity',
     };
     return map[basis] || basis || '';
   }
@@ -141,7 +142,7 @@
         const sMs = toMs(s.started_ms) || toMs(s.started_at);
         if (sMs && (firstMs == null || sMs < firstMs)) { firstMs = sMs; firstBasis = 'started_at'; }
         considerMax(toMs(s.last_recorded_ms) || toMs(s.last_recorded_at), s.last_recorded_basis || 'started_at');
-        considerMax(toMs(s.close_requested_at), 'close_requested_at');
+        considerMax(toMs(s.last_activity_at), 'last_activity_at');
       }
       if (!firstMs && !lastMs) return { text: '', title: '' };
       const parts = [];
@@ -389,12 +390,12 @@
 
     async function runSessionCloseAction(sid) {
       try {
-        await marksClient.fetchJson('/api/session/close', {
+        const res = await marksClient.fetchJson('/api/session/close', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ targetRef: sid }),
         });
-        setStatus(`Close requested for ${sid}.`);
+        setStatus(res && res.status === 'already_stopped' ? `Session already stopped: ${sid}.` : `Stopped session ${sid}.`);
         void pollPrograms(true);
       } catch (err) {
         setStatus(describeDoorError('Session close', err));
@@ -1141,7 +1142,7 @@
       };
 
       actions.append(renameBtn, starBtn, pinBtn, tagBtn);
-      if (sess.state !== 'closed' && sess.lifecycle !== 'closed' && !sess.close_requested_at) {
+      if (sess.live_state !== 'stopped' && sess.state !== 'closed' && sess.lifecycle !== 'closed' && sess.purge_state !== 'purged') {
         const closeBtn = doc.createElement('button');
         closeBtn.type = 'button';
         closeBtn.className = 'v2-mark-btn v2-session-close-btn';
@@ -1331,8 +1332,8 @@
             continue;
           }
           const sorted = [...byId.values()].sort((a, b) => {
-            const tb = Number(b.close_requested_at || b.stopped_at || b.started_at || 0);
-            const ta = Number(a.close_requested_at || a.stopped_at || a.started_at || 0);
+            const tb = Number(b.last_activity_at || b.stopped_at || b.started_at || 0);
+            const ta = Number(a.last_activity_at || a.stopped_at || a.started_at || 0);
             if (tb !== ta) return tb - ta;
             return String(b.id || '').localeCompare(String(a.id || ''));
           });

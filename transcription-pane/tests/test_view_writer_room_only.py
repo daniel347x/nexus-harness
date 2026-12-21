@@ -16,7 +16,7 @@ def test_no_prog_root_or_prefix_or_hub():
 
 def test_every_identity_comes_from_a_room_read():
     """The program, the seat, the socket and the session are Room's own reads, at the request."""
-    for call in ('open_sessions', 'program', 'seat', 'session'):
+    for call in ('running_sessions', 'program', 'seat', 'session'):  # §2.2 Room.running_sessions
         assert re.search(r"_read(?:\(|_optional\()'%s'" % call, SOURCE), call
         assert re.search(r"room\.%s\(" % call, SOURCE), call
     assert 'Store.reader()' in SOURCE and 'Room.over(store)' in SOURCE

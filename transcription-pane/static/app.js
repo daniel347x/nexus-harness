@@ -467,7 +467,7 @@ function hostExecutionMatches(t) {
 //   id=opc-pane@roomTargetFromSession,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Normalize a live GET /api/v2/sessions/<sid> Room payload into a desktop Claude/Antigravity target object (id, targetRef, executionId, role, seat, holdsSeat, isPrimary with honest null absence on archived rows, generation, lifecycle, state, process, turn, turnLive, model, capabilities).,
+//   comment=Normalize a live GET /api/v2/sessions/<sid> Room payload into a desktop Claude/Antigravity target object (id, targetRef, executionId, role, seat, holdsSeat, isPrimary with honest null absence on archived rows, generation, lifecycle, liveState, endedByAct, purgeState, state, process, turn, turnLive, model, capabilities per spec [ap:40QKKD] §2.2/§8.2).,
 // ]
 function roomTargetFromSession(data, sid) {
   const fail = reason => { throw new Error('Room Manager target validation failed: ' + reason + '; reselect'); };
@@ -483,12 +483,13 @@ function roomTargetFromSession(data, sid) {
   const isMgr = meta.is_manager === true || lowerRole === 'manager' || lowerRole === 'manager_sub';
   const role = isMgr ? 'Manager' : rawRole;
   const generation = Number.isSafeInteger(meta.generation) && meta.generation >= 1 ? meta.generation : null;
-  const closed = meta.state === 'closed' || meta.close_requested_at != null;
+  const purged = meta.purge_state === 'purged';
+  const stopped = meta.live_state === 'stopped' || meta.ended_by_act === true || meta.state === 'closed';
   const processGone = meta.process === 'gone';
-  const lifecycle = closed ? 'ended' : processGone ? 'sleeping' : meta.state === 'open' ? 'live' : null;
-  const canSend = !archived && isMgr && !closed && !processGone;
-  const canControl = !archived && isMgr && !closed && backend === 'claude';
-  const canReconnect = !archived && isMgr && meta.close_requested_at == null && processGone;
+  const lifecycle = purged ? 'ended' : processGone ? (isMgr ? 'sleeping' : 'ended') : stopped ? 'pending' : (meta.live_state === 'running' || meta.state === 'open') ? 'live' : null;
+  const canSend = !archived && isMgr && !purged && !stopped && !processGone;
+  const canControl = !archived && isMgr && !purged && !stopped && backend === 'claude';
+  const canReconnect = !archived && isMgr && !purged && processGone;
   return {
     schemaVersion: 1,
     backend,
@@ -507,6 +508,9 @@ function roomTargetFromSession(data, sid) {
     isPrimary: typeof meta.is_primary === 'boolean' ? meta.is_primary : null,
     generation,
     lifecycle,
+    liveState: typeof meta.live_state === 'string' ? meta.live_state : null,
+    endedByAct: typeof meta.ended_by_act === 'boolean' ? meta.ended_by_act : null,
+    purgeState: typeof meta.purge_state === 'string' ? meta.purge_state : null,
     state: typeof meta.state === 'string' ? meta.state : null,
     process: meta.process ?? null,
     shows: meta.shows ?? null,
@@ -514,23 +518,12 @@ function roomTargetFromSession(data, sid) {
     turnLive: typeof meta.turn_live === 'boolean' ? meta.turn_live : null,
     model: typeof meta.model === 'string' && meta.model ? meta.model : null,
     requestedModel: typeof meta.requested_model === 'string' && meta.requested_model ? meta.requested_model : null,
-    closeRequestedAt: meta.close_requested_at ?? null,
-    parkedReason: meta.parked_reason ?? null,
-    closedResumable: meta.parked_reason === 'everyday' && meta.close_requested_at == null,
-    park: parkBadge(meta.parked_reason, meta.close_requested_at),
     gone: false,
     archived,
     copy: archived ? 'historical' : 'live',
     bindingRef: null,
     capabilities: { nativeInput: canSend, controls: canControl, reconnect: canReconnect },
   };
-}
-// The stored park reason as a badge (spec [ap:8A9S5O] rev 14): idle is still open (sleeping, its process freed);
-// everyday is closed for routing yet resumable while its terminal close flag is unset. Never inferred.
-function parkBadge(reason, closeRequestedAt) {
-  if (reason === 'idle') return 'idle · parked';
-  if (reason === 'everyday') return closeRequestedAt == null ? 'closed · parked, resumable' : 'closed';
-  return null;
 }
 function roomOpenCodeTargetFromSession(data, sid) {
   const fail = reason => { throw new Error('OpenCode Manager target validation failed: ' + reason + '; reselect'); };
@@ -559,8 +552,10 @@ function roomOpenCodeTargetFromSession(data, sid) {
     seat: typeof meta.seat === 'string' && meta.seat ? meta.seat : null,
     holdsSeat: typeof meta.holds_seat === 'boolean' ? meta.holds_seat : null,
     isPrimary: typeof meta.is_primary === 'boolean' ? meta.is_primary : null,
+    liveState: typeof meta.live_state === 'string' ? meta.live_state : null,
+    endedByAct: typeof meta.ended_by_act === 'boolean' ? meta.ended_by_act : null,
+    purgeState: typeof meta.purge_state === 'string' ? meta.purge_state : null,
     state: typeof meta.state === 'string' ? meta.state : null,
-    closeRequestedAt: meta.close_requested_at ?? null,
     archived,
     copy: archived ? 'historical' : 'live',
   };
@@ -1244,14 +1239,14 @@ function selectedSendableManager() {
   if (state.ocManagerTarget) {
     const t = state.ocManagerTarget;
     const id = sessionIdOfTarget(t);
-    if (id && t.isManager !== false && t.closeRequestedAt == null && t.state !== 'closed' && t.archived !== true) {
+    if (id && t.isManager !== false && t.purgeState !== 'purged' && t.archived !== true) {
       return { id, title: t.title || id, isPrimary: t.isPrimary === true };
     }
   }
   if (state.claudeTarget && (isClaudeManager(state.claudeTarget) || reconnectableManager(state.claudeTarget))) {
     const t = state.claudeTarget;
     const id = sessionIdOfTarget(t);
-    if (id && t.closeRequestedAt == null && t.state !== 'closed' && t.archived !== true) {
+    if (id && t.purgeState !== 'purged' && t.archived !== true) {
       return { id, title: t.title || id, isPrimary: t.isPrimary === true };
     }
   }
@@ -1330,11 +1325,10 @@ function renderRoomState() {
   const parts = [];
   if (state.roomSession) {
     const r = state.roomSession;
-    parts.push('Room: ' + (r.id || 'not recorded') + ' · ' + (r.runtime || 'engine not recorded') + ' · ' + (r.state || 'state not recorded') +
+    parts.push('Room: ' + (r.id || 'not recorded') + ' · ' + (r.runtime || 'engine not recorded') + ' · ' + (r.live_state || r.state || 'state not recorded') +
       ' · process ' + (r.process || 'not recorded') + ' · turn ' + (r.turn || 'not recorded') +
       (r.generation != null ? ' · generation ' + r.generation : '') +
-      (parkBadge(r.parked_reason, r.close_requested_at) ? ' · ' + parkBadge(r.parked_reason, r.close_requested_at) : '') +
-      (r.close_requested_at != null ? ' · close requested' : ''));
+      (r.purge_state ? ' · purge ' + r.purge_state : ''));
   }
   if (state.roomSessionError) parts.push('Room session read failed: ' + state.roomSessionError);
   if (state.roomManagersError) parts.push('/api/v2/managers read failed: ' + state.roomManagersError);
@@ -1990,15 +1984,15 @@ function endedManagerText(t) {
     return 'This Manager is gone (its records were forgotten); Send cannot resume it.' +
       (t?.successor ? ' The live Manager is '+t.successor.title+'.' : '');
   }
-  if (t?.closedResumable === true) {
-    return 'This Manager is closed · resumable (reconnects on Send).' +
-      (t?.successor ? ' The live Manager is '+t.successor.title+'.' : t?.successorUnknown === true ? ' '+SUCCESSOR_UNKNOWN_TEXT : '');
+  if (t?.purgeState === 'purged') {
+    return 'This Manager has been deleted from disk; Send cannot resume it.' +
+      (t?.successor ? ' The live Manager is '+t.successor.title+'.' : '');
   }
   // The host's own reason, in plain words, when Send cannot reconnect this conversation.
   if (t?.capabilities?.reconnect !== true && typeof t?.reconnectBlocked === 'string' && t.reconnectBlocked)
     return 'This Manager has ended and Send cannot reconnect it: '+t.reconnectBlocked+(t?.successor ? ' The live Manager is '+t.successor.title+'.' : '');
   if (t?.lifecycle === 'sleeping') return sleepingManagerText(t);
-  if (t?.source === 'room' && t?.capabilities?.reconnect !== true) return 'This Manager is closed and read-only.';
+  if (t?.source === 'room' && t?.capabilities?.reconnect !== true) return 'This Manager is stopped and read-only.';
   return 'This Manager has ended. '+(t?.successor ? 'The live Manager is '+t.successor.title+'.' :
     t?.successorUnknown === true ? SUCCESSOR_UNKNOWN_TEXT : 'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' Send to it reconnects the conversation.';
 }
@@ -3749,7 +3743,7 @@ async function closeSession() {
   if (!ref) return status('Close unavailable: the selected session names no targetRef','err');
   try {
     const data = await apiJson('/api/session/close', { targetRef: ref });
-    status(data.status === 'already_closed' ? 'Session already closed: ' + ref : 'Close requested for ' + ref + ' · live Room state refreshed', 'ok');
+    status(data.status === 'already_stopped' ? 'Session already stopped: ' + ref : 'Stopped ' + ref + ' · live Room state refreshed', 'ok');
     await refreshRoomState(ref);
     return data;
   } catch (e) {
@@ -3969,33 +3963,32 @@ function wire() {
     wireNeonLoginChip();
   }
   let sessionCountRequest = 0;
-  async function readParkedSessions(request) {  // the App's parked view: GET /api/sessions/parked (Room.parked_sessions)
-    const summary = $('parked-session-summary'), list = $('parked-session-list');
+  async function readStoppedSessions(request) {  // the App's stopped view: GET /api/sessions/stopped (Room.stopped_sessions)
+    const summary = $('stopped-session-summary'), list = $('stopped-session-list');
     if (!summary || !list) return;
-    summary.textContent = 'Checking parked sessions…';
+    summary.textContent = 'Checking stopped sessions…';
     list.replaceChildren();
     try {
-      const response = await fetch('/api/sessions/parked', {cache: 'no-store'});
+      const response = await fetch('/api/sessions/stopped', {cache: 'no-store'});
       const reading = await response.json();
       if (request !== sessionCountRequest) return;
       if (!response.ok || reading.schemaVersion !== 1 || !Array.isArray(reading.sessions) || reading.sessions.length !== reading.count)
-        throw Error(reading.error || 'The parked reading was not complete');
-      const idle = reading.sessions.filter(row => row.parked_reason === 'idle').length;
-      summary.textContent = `${reading.count} parked sessions (${idle} idle, ${reading.count - idle} everyday)`;
+        throw Error(reading.error || 'The stopped reading was not complete');
+      summary.textContent = `${reading.count} stopped session${reading.count === 1 ? '' : 's'}`;
       for (const row of reading.sessions) {
         const item = document.createElement('li');
         item.textContent = (row.program ? row.program + ' · ' : '') + (row.label || row.id) + ' · ' + row.id + ' · ' + row.engine +
-          ' · ' + parkBadge(row.parked_reason, row.close_requested_at) + (row.process ? ' · process ' + row.process : '');
+          ' · stopped' + (row.process ? ' · process ' + row.process : '') + (row.purge_state ? ' · purge ' + row.purge_state : '');
         list.append(item);
       }
     } catch (error) {
       if (request !== sessionCountRequest) return;
-      summary.textContent = 'Parked sessions unavailable: ' + (error.message || 'the read did not finish');
+      summary.textContent = 'Stopped sessions unavailable: ' + (error.message || 'the read did not finish');
     }
   }
   if ($('neon-open-check')) $('neon-open-check').onclick = () => {
     const request = ++sessionCountRequest;
-    void readParkedSessions(request);
+    void readStoppedSessions(request);
     return Promise.all([
       ['Neon', 'neon', '/api/neon/sessions'], ['Claude', 'claude', '/api/claude/open-sessions'],
     ].map(async ([backend, id, url]) => {

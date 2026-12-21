@@ -117,16 +117,16 @@ NEON_ENGINE_SID = "33333333-3333-3333-3333-333333333333"
 def _claude_session(transcript: Path) -> None:
     _write_state(
         "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, transcript_path, "
-        "engine_session_id, started_at) VALUES (?, 'claude', 'manager', 0, 0, 0, ?, ?, ?)",
-        (CLAUDE_SID, str(transcript), CLAUDE_SID[3:], 1_800_000_000.0),
+        "engine_session_id, started_at, live_state, last_activity_at) VALUES (?, 'claude', 'manager', 0, 0, 0, ?, ?, ?, 'running', ?)",
+        (CLAUDE_SID, str(transcript), CLAUDE_SID[3:], 1_800_000_000.0, 1_800_000_000.0),
     )
 
 
 def _neon_session(transcript: Path) -> None:
     _write_state(
         "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, transcript_path, "
-        "engine_session_id, started_at) VALUES (?, 'antigravity', 'worker', 0, 0, 0, ?, ?, ?)",
-        (NEON_SID, str(transcript), NEON_ENGINE_SID, 1_800_000_000.0),
+        "engine_session_id, started_at, live_state, last_activity_at) VALUES (?, 'antigravity', 'worker', 0, 0, 0, ?, ?, ?, 'running', ?)",
+        (NEON_SID, str(transcript), NEON_ENGINE_SID, 1_800_000_000.0, 1_800_000_000.0),
     )
 
 
@@ -267,8 +267,8 @@ def test_v2_asset_never_escapes_the_static_folder():
 
 def test_marks_read_room_and_write_markstore(tmp_path):
     _ensure_store()
-    _write_state("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
-                 "VALUES (?, 'claude', 'manager', 0, 0, 0)", (CLAUDE_SID,))
+    _write_state("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, live_state) "
+                 "VALUES (?, 'claude', 'manager', 0, 0, 0, 'running')", (CLAUDE_SID,))
 
     handler = FakeHandler("POST", {"subject": f"session:{CLAUDE_SID}", "kind": "star", "action": "set"})
     assert v2server.dispatch(handler, "/api/v2/marks", "") is True
@@ -325,8 +325,8 @@ def test_programs_payload_lists_open_sessions_and_program_marks(tmp_path):
     _ensure_store(cards=True)
     _write_state("INSERT INTO programs (id, title, lifecycle) VALUES ('[ap:ABC123]', 'Alpha', 'open')")
     _write_state("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, program, "
-                 "started_at) VALUES (?, 'claude', 'worker', 0, 0, 0, '[ap:ABC123]', ?)",
-                 (CLAUDE_SID, 1_800_000_000.0))
+                 "started_at, live_state, last_activity_at) VALUES (?, 'claude', 'worker', 0, 0, 0, '[ap:ABC123]', ?, 'running', ?)",
+                 (CLAUDE_SID, 1_800_000_000.0, 1_800_000_000.0))
     _write_prog("INSERT INTO prog_cards (program, purpose_text, updated_at, version) "
                 "VALUES ('[ap:ABC123]', 'the purpose', 1800000000.0, 1)")
 
@@ -457,8 +457,8 @@ def test_neon_turns_show_every_status_as_written_and_hold_the_step(tmp_path):
 
 def test_opencode_turns_are_the_whole_message_route_list_with_no_position(tmp_path, monkeypatch):
     _ensure_store()
-    _write_state("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
-                 "VALUES ('ses_abcdefghijklmnop', 'opencode', 'worker', 0, 0, 0)")
+    _write_state("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, live_state) "
+                 "VALUES ('ses_abcdefghijklmnop', 'opencode', 'worker', 0, 0, 0, 'running')")
 
     def test_named_reader(session_id, **_kwargs):
         return {"messages": [
@@ -586,8 +586,10 @@ def test_manager_v2_has_no_private_store_follower_or_wall_clock():
 
 def test_closed_session_without_transcript_reads_the_labelled_historical_copy(tmp_path, monkeypatch):
     _ensure_store()
+    # §2.1 / §8.2: stopped session without transcript_path reads History.
     _write_state("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, "
-                 "close_requested_at) VALUES (?, 'claude', 'worker', 0, 0, 0, ?)",
+                 "live_state, last_activity_at, stop_act_generation, generation) "
+                 "VALUES (?, 'claude', 'worker', 0, 0, 0, 'stopped', ?, 1, 1)",
                  (CLAUDE_SID, 1_800_000_100.0))
 
     pane_tests = str(REPO / "transcription-pane" / "tests")
@@ -729,8 +731,8 @@ def test_neon_and_opencode_route_position_and_rev_protocol(tmp_path, monkeypatch
     # OpenCode whole-read poll with matching rev returns changed: False.
     oc_sid = "ses_positiontest01"
     _write_state(
-        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
-        "VALUES (?, 'opencode', 'worker', 0, 0, 0)",
+        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, live_state) "
+        "VALUES (?, 'opencode', 'worker', 0, 0, 0, 'running')",
         (oc_sid,),
     )
     monkeypatch.setattr(reader.opencode_records, "read_conversation", lambda _sid, **_kw: {
@@ -757,8 +759,8 @@ def test_opencode_rev_detects_token_partial_and_tool_preview_changes(monkeypatch
     _ensure_store()
     oc_sid = "ses_revfields0001"
     _write_state(
-        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
-        "VALUES (?, 'opencode', 'worker', 0, 0, 0)",
+        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, live_state) "
+        "VALUES (?, 'opencode', 'worker', 0, 0, 0, 'running')",
         (oc_sid,),
     )
     state = {
@@ -1033,8 +1035,8 @@ def test_send_r3_control_session_meta_projects_recorded_seat_and_seat_number():
     ctrl_sid = "cc-44500000-0000-4000-8000-000000000001"
     _write_state(
         "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, generation, "
-        "covered_seq, close_on_done, started_at) "
-        "VALUES (?, 'claude', 'manager', 'role:primary', 445, 1, 1, 0, 0, 1800000100.0)",
+        "covered_seq, close_on_done, started_at, live_state, last_activity_at) "
+        "VALUES (?, 'claude', 'manager', 'role:primary', 445, 1, 1, 0, 0, 1800000100.0, 'running', 1800000100.0)",
         (ctrl_sid,),
     )
     h = FakeHandler()
@@ -1071,9 +1073,9 @@ def test_send_r3_room_holds_seat_and_is_primary_projection_on_sessions_and_manag
     for sid, eng, role, seat, snum, holds, started, label in rows:
         _write_state(
             "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, generation, "
-            "covered_seq, close_on_done, started_at, label) "
-            "VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)",
-            (sid, eng, role, seat, snum, holds, started, label),
+            "covered_seq, close_on_done, started_at, label, live_state, last_activity_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?, 'running', ?)",
+            (sid, eng, role, seat, snum, holds, started, label, started),
         )
 
     expected_sessions = {
@@ -1114,16 +1116,16 @@ def test_send_r3_room_holds_seat_and_is_primary_projection_on_sessions_and_manag
 
 
 def test_send_r3_closed_primary_and_archived_history_meta_honest_absence():
-    """Test 1 ([ap:40FSLF]): closed primary retains holds_seat=True, is_primary=True with state='closed'
-    (orthogonal to sendability); unrowed history_meta keeps honest None for holds_seat and is_primary.
+    """Test 1 ([ap:40FSLF] / [ap:40QKKD] §2.2): stopped primary retains holds_seat=True, is_primary=True with state='closed',
+    live_state='stopped' (orthogonal to sendability); unrowed history_meta keeps honest None for holds_seat and is_primary.
     """
     _ensure_store()
     closed_pri = "cc-44300000-6666-4666-8666-666666666666"
     _write_state(
         "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, generation, "
-        "covered_seq, close_on_done, started_at, close_requested_at, close_requested_by, label) "
+        "covered_seq, close_on_done, started_at, live_state, last_activity_at, stop_act_generation, label) "
         "VALUES (?, 'claude', 'manager', 'role:primary', 443, 1, 1, 0, 0, "
-        "1800000100.0, 1800000200.0, 'app:oc-manager-app', 'Manager-Session-443')",
+        "1800000100.0, 'stopped', 1800000200.0, 1, 'Manager-Session-443')",
         (closed_pri,),
     )
     h = FakeHandler()
@@ -1135,7 +1137,10 @@ def test_send_r3_closed_primary_and_archived_history_meta_honest_absence():
     assert meta["holds_seat"] is True
     assert meta["is_primary"] is True
     assert meta["state"] == "closed"
-    assert meta["close_requested_at"] == 1800000200.0
+    assert meta["live_state"] == "stopped"  # §2.2
+    assert meta["ended_by_act"] is True  # §2.2
+    assert meta["last_activity_at"] == 1800000200.0  # §2.2
+    assert "close_requested_at" not in meta  # §2.1 retired column
 
     # Archived unrowed history_meta must project honest None (never False)
     hist_sid = "cc-40000000-7777-4777-8777-777777777777"
@@ -1258,8 +1263,9 @@ def test_neon_turns_lightweight_no_preload_and_incremental_pairing(tmp_path, mon
     run_dir.mkdir()
     _write_state(
         "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, transcript_path, "
-        "engine_session_id, run_dir, started_at) VALUES (?, 'antigravity', 'worker', 0, 0, 0, ?, ?, ?, ?)",
-        (NEON_SID, str(tpath), NEON_ENGINE_SID, str(run_dir), 1800000000.0),
+        "engine_session_id, run_dir, started_at, live_state, last_activity_at) "
+        "VALUES (?, 'antigravity', 'worker', 0, 0, 0, ?, ?, ?, ?, 'running', ?)",
+        (NEON_SID, str(tpath), NEON_ENGINE_SID, str(run_dir), 1800000000.0, 1800000000.0),
     )
 
     with _room() as room:
@@ -1384,8 +1390,8 @@ def test_neon_tool_payload_single_call_truncation_and_404s(tmp_path, monkeypatch
                 reader.tool_payload(room, NEON_SID, missing)
         assert exc.value.code == 404 and exc.value.status == "tool_call_not_found", missing
 
-    # Archived/purged Neon session -> 404 tool_call_not_found.
-    _write_state("UPDATE sessions SET close_requested_at = 1800000100.0, transcript_path = NULL WHERE id = ?", (NEON_SID,))
+    # Archived/stopped Neon session with no transcript_path -> 404 tool_call_not_found (§2.1 / §8.2).
+    _write_state("UPDATE sessions SET live_state = 'stopped', last_activity_at = 1800000100.0, transcript_path = NULL WHERE id = ?", (NEON_SID,))
     with _room() as room:
         with pytest.raises(marks_bridge.MarkBridgeError) as archived_exc:
             reader.tool_payload(room, NEON_SID, "agy-step-2")

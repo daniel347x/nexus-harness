@@ -91,19 +91,19 @@ def _answer(status, **fields):
 
 # @beacon[
 #   id=opc-history@select_copy,
-#   slice_labels=opc-history,opc-pane,
+#   slice_labels=opc-history,opc-pane,opc-session-lifecycle,
 #   kind=ast,
-#   comment=The one stateless live-vs-historical source decision from recorded facts only (never from an exception): a purged row reads History's labelled historical copy; an unpurged OpenCode row (even when closed, since OpenCode has no file transcript_path) stays live; a Claude/Neon session with a recorded path reads that file live, a closed one without a path reads History, and an unclosed session stays live; an id with no Room row needs a verified History record or answers 404 no_session_row.,
+#   comment=The one stateless live-vs-historical source decision from recorded facts only (never from an exception): a purged row reads History's labelled historical copy; an unpurged OpenCode row (even when stopped, since OpenCode has no file transcript_path) stays live; a Claude/Neon session with a recorded path reads that file live, a stopped one without a path reads History, and a running session stays live; an id with no Room row needs a verified History record or answers 404 no_session_row.,
 # ]
 def select_copy(session_key, session, *, exists=None):
     """`{'copy': 'live'|'historical', 'reason': str}` for one session's recorded facts.
 
     ``session_key`` is the canonical History key of that id; ``session`` the recorded facts (Room.session's data,
-    or `trim_facts`'s bundle: `transcript_path`, `close_requested_at`, and `purge`); None when Room has no row for
-    the id. The closed fact is the recorded close request: a session whose process is gone without a close request
-    is still a live session (its copy is unavailable, not historical). ``exists(key)`` answers whether the archive
-    holds that exact key, and is required only for the unrowed case, so the caller keeps its one archive read at
-    the point of use. A live answer never hides a missing transcript: the live reader answers `copy_unavailable`.
+    or `trim_facts`'s bundle: `transcript_path`, `live_state`, and `purge` / `purge_state`); None when Room has
+    no row for the id. A session whose process is gone while still `live_state == 'running'` stays live (its
+    copy is unavailable, not historical). ``exists(key)`` answers whether the archive holds that exact key, and
+    is required only for the unrowed case, so the caller keeps its one archive read at the point of use. A live
+    answer never hides a missing transcript: the live reader answers `copy_unavailable`.
     """
     if session is None:
         if exists is None or not exists(session_key):
@@ -112,17 +112,17 @@ def select_copy(session_key, session, *, exists=None):
     if not isinstance(session, dict):
         raise ReaderError(400, 'schema', 'session facts must be the Room row data')
     purge = session.get('purge') if isinstance(session.get('purge'), dict) else {}
-    if purge.get('state') == 'purged':
+    if purge.get('state') == 'purged' or session.get('purge_state') == 'purged':
         return {'copy': 'historical', 'reason': 'purged'}
     if session.get('engine') == 'opencode':
         return {'copy': 'live', 'reason': 'unpurged OpenCode session'}
     path = session.get('transcript_path')
     recorded = isinstance(path, str) and bool(path.strip())
-    closed = session.get('close_requested_at') is not None
+    stopped = session.get('live_state') == 'stopped'
     if recorded:
         return {'copy': 'live', 'reason': 'recorded transcript_path'}
-    if closed:
-        return {'copy': 'historical', 'reason': 'close requested with no recorded transcript_path'}
+    if stopped:
+        return {'copy': 'historical', 'reason': 'stopped with no recorded transcript_path'}
     return {'copy': 'live', 'reason': 'no transcript recorded yet'}
 
 

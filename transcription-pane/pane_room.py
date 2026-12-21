@@ -131,8 +131,8 @@ def drain_programs(room: Room, *, page_size: int = 200, **kwargs) -> tuple[list[
 
 
 def drain_socket(room: Room, handle: str, **kwargs) -> tuple[list[dict], dict]:
-    """Every open session Room attributes to one socket, from one bounded read."""
-    ans = _listing("open_sessions", room.open_sessions(socket=handle, **kwargs))
+    """Every running session Room attributes to one socket, from one bounded read."""
+    ans = _listing("running_sessions", room.running_sessions(socket=handle, **kwargs))
     return list(ans["items"]), ans
 
 
@@ -152,7 +152,7 @@ def drain_marks(room: Room, kind: str, *, page_size: int = 500, **kwargs) -> tup
 
 
 def drain_program_sessions(room: Room, handle: str, **kwargs) -> tuple[dict | None, list[dict], dict]:
-    """One program's recorded row and every open session Room attributes to it, each read by name."""
+    """One program's recorded row and every running session Room attributes to it, each read by name."""
     answer = room.program(handle)
     if not isinstance(answer, dict):
         raise RoomDrainError("program", answer)
@@ -162,5 +162,5 @@ def drain_program_sessions(room: Room, handle: str, **kwargs) -> tuple[dict | No
         program_data = None
     else:
         raise RoomDrainError("program", answer)
-    ans = _listing("open_sessions", room.open_sessions(program=handle, **kwargs))
+    ans = _listing("running_sessions", room.running_sessions(program=handle, **kwargs))
     return program_data, list(ans["items"]), ans

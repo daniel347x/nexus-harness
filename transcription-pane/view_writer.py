@@ -3,7 +3,7 @@
 A node's ancestry is read structurally (F2's every-level reply: each level's own AP-ID or UUID, nearest first) and every
 identity in it is decided by the one engine truth, at the request:
 
-  * a session's socket, when Room.open_sessions(socket=H) lists sessions there;
+  * a session's socket, when Room.running_sessions(socket=H) lists sessions there;
   * a program, when H is one of Room's program rows: its owner is the lead seat's holder, Room.seat("program:<P>");
   * a Manager, when the primary seat's holder, Room.seat("role:primary"), records that socket.
 
@@ -145,7 +145,7 @@ class RoomWriterSources:
     def _room_call(room, method, *args, **kwargs):
         """Invoke one declared Room read method, never an open-ended attribute lookup."""
         readers = {
-            'open_sessions': lambda: room.open_sessions(*args, **kwargs),
+            'running_sessions': lambda: room.running_sessions(*args, **kwargs),
             'program': lambda: room.program(*args, **kwargs),
             'seat': lambda: room.seat(*args, **kwargs),
             'session': lambda: room.session(*args, **kwargs),
@@ -184,8 +184,8 @@ class RoomWriterSources:
             raise
 
     def sessions_for_socket(self, handle):
-        """The sessions Room records under one socket, newest start first."""
-        items = self._read('open_sessions', socket=handle).get('items') or []
+        """The running sessions Room records under one socket, newest start first."""
+        items = self._read('running_sessions', socket=handle).get('items') or []
         return [self.candidate(row['id'], row) for row in items]
 
     def program_owner(self, handle):
@@ -324,7 +324,7 @@ class RoomWriterSources:
 #   id=opc-pane@resolve_writer,
 #   slice_labels=opc-pane,opc-room-api,
 #   kind=ast,
-#   comment=Read-only View writer lookup: the node's structural ancestry checked against Room's own facts at the request (a socket by open_sessions(socket=H), a program by Room.program plus Room.seat('program:<P>')'s holder, the primary Manager by Room.seat('role:primary')), each candidate's engine, title and start from its recorded session row, and its writing calls from the one OpenCode reader. No hub, no marker or title heuristic, no prefix guess, no second inventory; keeps explicit copy errors, read-only live descriptors and exact History copies.,
+#   comment=Read-only View writer lookup: the node's structural ancestry checked against Room's own facts at the request (a socket by running_sessions(socket=H), a program by Room.program plus Room.seat('program:<P>')'s holder, the primary Manager by Room.seat('role:primary')), each candidate's engine, title and start from its recorded session row, and its writing calls from the one OpenCode reader. No hub, no marker or title heuristic, no prefix guess, no second inventory; keeps explicit copy errors, read-only live descriptors and exact History copies.,
 # ]
 def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=None):
     """List recorded owners and cheap writing evidence; open only one candidate or an explicit selection."""
