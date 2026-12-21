@@ -1147,7 +1147,7 @@ def render_claude_accounts(rows: list[dict[str, Any]]) -> list[str]:
 # ------------------------------------------------------------------------------------ CLI
 
 def _render_readings(payload, *, verbose=False):
-    """Render the one reply without assembling quota or attaching fallback here."""
+    """Render the one reply and its saved-store error once, without assembling quota or attaching fallback here."""
     def stamp(value):
         return datetime.fromtimestamp(value).astimezone().isoformat(timespec="seconds") if value is not None else "not known"
     lines = ["Provider / login · reading · windows and balances"]
@@ -1184,8 +1184,8 @@ def _render_readings(payload, *, verbose=False):
                 lines.extend("  " + str(note) for note in item.get("notes") or [])
                 if account.get("plan"):
                     lines.append("  plan " + str(account["plan"]))
-        if payload.get("saved_error"):
-            lines.append("  saved readings unavailable: " + payload["saved_error"])
+    if payload.get("saved_error"):
+        lines.append("  saved readings unavailable: " + payload["saved_error"])
     return lines
 
 

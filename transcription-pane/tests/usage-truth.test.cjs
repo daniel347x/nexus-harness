@@ -85,3 +85,49 @@ test('Tokens retains an old saved percentage and distinguishes a sample clock fr
   assert.match(words.title,/saved/i);assert.match(words.title,/sampled/i);
   assert.match(words.title,/before.*reset/);assert.match(words.title,/not been read since/);
 });
+
+function compactSaved(id, percent) {
+  const r=account(id,percent,true,true);
+  r.saved.windows=[{
+    window:'weekly',unit:'percent',used:percent,limit:100,remaining:100-percent,percent_used:percent,
+    resets_at:NOW+5*86400,status:'ok',meter_kind:'window',window_kind:'weekly',
+    parent_window:null,rollup_kind:'general',window_scope_model:null,budget_period_kind:'weekly',
+    observed_at:null,last_sampled_at:NOW-200,provider_data:{},
+    raw:{window:{id:'weekly',percent_used:percent,remaining:100-percent,resets_at:NOW+5*86400}},
+  }];
+  return r;
+}
+test('round 1 Claude saved typed windows do not add false missing quota rows',()=>{
+  const r=compactSaved('claude:work',99), general=r.saved.windows[0];
+  r.saved.windows.push({...general,window:'weekly:fable',rollup_kind:'model_scoped',window_scope_model:'fable',
+    raw:{window:{id:'weekly:fable',percent_used:0,remaining:100,resets_at:general.resets_at}},percent_used:0});
+  const text=accountsModule().quotaRows(reply(r),'claude:work',NOW).map(n=>n.outerHTML).join(' ');
+  assert.match(text,/99% used/);assert.match(text,/0% used/);assert.doesNotMatch(text,/not read/);
+});
+test('round 1 phone chips use typed compact-era Claude and ChatGPT weekly windows',()=>{
+  const s=source('m.js'), start=s.indexOf('  function quotaShade('), end=s.indexOf('\n  // @beacon[',start);
+  const claude=compactSaved('claude:work',99), chatgpt=compactSaved('chatgpt:work',90);
+  claude.saved.windows[0].resets_at=NOW-10;
+  const ctx={state:{usage:reply(claude,chatgpt)},Date:class extends Date {static now(){return NOW*1000;}},
+    engineOf:r=>r.engine,QUOTA_SHADE_FROM:60,QUOTA_SHADE_FULL:100};
+  vm.runInNewContext(s.slice(start,end),ctx);
+  const c=ctx.quotaShade({engine:'claude',account:{label:'work'}});
+  assert.ok(c && c.weekly>0.9);assert.match(c.history,/before.*reset/);
+  const g=ctx.quotaShade({engine:'opencode',model:{providerID:'openai'}});
+  assert.ok(g && g.weekly>0.7);
+});
+for(const weeklyExpired of [false,true]) for(const shortExpired of [false,true]) {
+  test(`round 1 saved Neon keeps its typed 5h line, weekly expired ${weeklyExpired}, 5h expired ${shortExpired}`,()=>{
+    const r=compactSaved('neon:third',95), weekly=r.saved.windows[0];
+    if(weeklyExpired)weekly.resets_at=NOW-10;
+    r.saved.windows.push({...weekly,window:'5h',budget_period_kind:'5h',percent_used:81,
+      resets_at:shortExpired?NOW-10:NOW+1000,
+      raw:{window:{id:'5h',percent_used:81,remaining:19}}});
+    const result=risk()(reply(r),NOW);
+    assert.match(result.title,/5h window:/);
+    if(shortExpired) {
+      assert.match(result.title,/5h window: 81% used/);
+      assert.match(result.title,/before.*reset/);assert.match(result.title,/not been read since/);
+    } else assert.match(result.title,/5h window: 19% left/);
+  });
+}

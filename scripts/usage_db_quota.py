@@ -344,17 +344,18 @@ class SavedReadingsError(RuntimeError):
 #   id=usage-db-quota@saved_readings,
 #   slice_labels=opc-usage-store,opc-provider-billing,
 #   kind=ast,
-#   comment=The one newest saved reading reader per registry id and window by last sample with until on sample time and ties by observed_at then rowid. Returns both clocks typed figures allowlisted provider data and the selected raw window or balance; missing is absent and unreadable raises SavedReadingsError. Never computes a figure or closes a caller connection.,
+#   comment=The one newest saved reading reader per nonempty provider-prefixed registry id and window by last sample with until on sample time and ties by observed_at then rowid. Compact-era keys do not depend on raw account metadata. Returns both clocks typed figures allowlisted provider data and the selected raw window or balance; missing is absent and unreadable raises SavedReadingsError. Never computes a figure or closes a caller connection.,
 # ]
 def saved_readings(db: Any, account_ids=None, *, until=None) -> dict[str, dict]:
-    """Read the last sampled observation of each registry-id window in the caller's snapshot."""
+    """Read registry-id windows, including compact-era rows, independently of raw account descriptions."""
     conn, owns = None, False
     try:
         conn, owns = _connect(db, readonly=True)
         ids = None if account_ids is None else set(account_ids)
         if ids == set():
             return {}
-        filters = ["r.account = r.provider || ':' || json_extract(r.raw, '$.account.label')"]
+        filters = ["substr(r.account, 1, length(r.provider) + 1) = r.provider || ':'",
+                   "length(r.account) > length(r.provider) + 1"]
         params = []
         if ids is not None:
             providers = sorted({ref.split(":", 1)[0] for ref in ids})

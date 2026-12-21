@@ -1077,7 +1077,7 @@ def _burn_meters(conn, lib, lo, hi):
 
 
 def _meter_description(provider, account, window, raw, unit, limit, typed, rank, points):
-    """Classify both series and saved edge meters from their typed columns and stored description."""
+    """Classify series and saved edge meters; absent descriptions stay absent until presentation."""
     meter_kind, window_kind, parent_window, rollup_kind, model, budget_period_kind = typed
     balance = meter_kind == 'balance'
     what = raw.get('balance' if balance else 'window') or {}
@@ -1085,7 +1085,7 @@ def _meter_description(provider, account, window, raw, unit, limit, typed, rank,
     seconds = what.get('seconds') if type(what.get('seconds')) in (int, float) else None
     return {
         'provider': str(provider), 'account': str(account), 'window': str(window), 'balance': balance, 'points': points,
-        'rank': rank, 'label': what.get('label') or str(window), 'kind': what.get('kind'),
+        'rank': rank, 'label': what.get('label'), 'kind': what.get('kind'),
         'model': what.get('model') or model, 'scope': what.get('scope'), 'window_kind': window_kind,
         'parent_window': parent_window, 'rollup_kind': rollup_kind, 'budget_period_kind': budget_period_kind,
         'seconds': seconds or (_period_hours(str(window)) or 0) * 3600 or None,
@@ -1098,7 +1098,8 @@ def _burn_accounts(lib, meters):
     """The meters as accounts, one per subscription: (accounts, merged, skipped). A discovered `default` is the provider's
     one file account when exactly one other label has readings and no label of that provider is an enrolled login; a
     ledger estimate joins its family's one metered account. Left out, and said: a product-scope window whose base window is
-    there (the same meter), a window no longer reported, a balance beside windows, and a second balance."""
+    there (the same meter), a window no longer reported, a balance beside windows, and a second balance.
+    A newer sparse edge contributes its stored facts without erasing richer descriptive fields."""
     labels, merged, skipped = {}, [], []
     for m in meters:
         labels.setdefault(m['provider'], {}).setdefault(m['account'], []).append(m['origin'])
@@ -1127,7 +1128,9 @@ def _burn_accounts(lib, meters):
             slot[m['window']] = dict(m)
         else:                                                # two labels of one meter: every reading, the better description
             points = sorted(mine['points'] + m['points'])
-            mine.update(m if m.get('edge') or m['rank'] > mine['rank'] else {}, points=points)
+            if m.get('edge') or m['rank'] > mine['rank']:
+                mine.update({key: value for key, value in m.items() if value is not None and value != []})
+            mine['points'] = points
             if m.get('edge'):
                 mine['edge'] = m['edge']
     allocator_providers, _store = _scripts_modules()
@@ -1327,10 +1330,10 @@ def _burn_now(pills, sources, edge):
 #   id=opc-pane@_burn,
 #   slice_labels=opc-pane,opc-usage-store,opc-provider-billing,
 #   kind=ast,
-#   comment=Tokens burn keeps its observation-clock chart history model dimensions and recorded-login call placement. Pill inventory adds enabled registry accounts with a saved edge reading and joins recorded registry-id keys with their matching bare-label series independently of current enrollment. Every edge meter comes from one saved_readings call on the request connection with typed classification and selected stored descriptions; null-clock readings have empty series and saved figures are never withheld after reset.,
+#   comment=Tokens burn keeps its observation-clock chart history model dimensions and recorded-login call placement. Pill inventory adds enabled registry accounts with their actual declared origins and a saved edge reading, preserving single-subscription call placement and family names. Recorded registry-id keys join their matching bare-label series independently of current enrollment. Every edge meter comes from one saved_readings call with typed classification and stored descriptions; sparse edges retain richer descriptions, null-clock readings have empty series and saved figures remain after reset.,
 # ]
 def _burn(conn, lib, cache, grid, t, asof):
-    """The view's subscription burn for its grid (t0, bucket seconds, count) ending at t; see the beacon above."""
+    """The view's burn, preserving declared account origins and richer descriptions beside saved edge facts."""
     t0, _size, _count = grid
     off = _offset(t)
     cell, step = next(c for limit, c in BURN_CELLS if limit is None or t - t0 <= limit), BURN_STEP
@@ -1359,7 +1362,8 @@ def _burn(conn, lib, cache, grid, t, asof):
         if ref.startswith(prefix) and ref != prefix:
             aliases.setdefault((provider, ref), ref)
             aliases.setdefault((provider, ref[len(prefix):]), ref)
-    enrolled_ids = {a.id for a in enrolled}
+    enrolled_by_id = {a.id: a for a in enrolled}
+    enrolled_ids = set(enrolled_by_id)
     ids = set(enrolled_ids)
     for meter in meters:
         original = meter['account']
@@ -1376,7 +1380,7 @@ def _burn(conn, lib, cache, grid, t, asof):
             raw = {**item['raw'], 'provider_data': item['provider_data']}
             raw['estimated'] = reading['provider'] == 'ledger' or bool(item['provider_data'].get('estimated'))
             if ref in enrolled_ids:
-                raw['account'] = {'origin': ENROLLED}
+                raw['account'] = {'origin': getattr(enrolled_by_id[ref], 'origin', None)}
             meter = _meter_description(reading['provider'], ref, item['window'], raw, item['unit'], item['limit'],
                                        [item[key] for key in typed], (True, item['last_sampled_at']), [])
             meter['edge'] = item
@@ -1476,7 +1480,7 @@ def _burn(conn, lib, cache, grid, t, asof):
             newest, body = window(acct, w, 1 if family == 'glm' else 0)
             sources[pill['key'], name] = w.get('edge')
             pill['windows'].append({
-                'id': name, 'label': w['label'], 'seconds': w['seconds'], 'unit': w['unit'] or 'percent', 'limit': w['limit'],
+                'id': name, 'label': w['label'] or name, 'seconds': w['seconds'], 'unit': w['unit'] or 'percent', 'limit': w['limit'],
                 'scope': w['scope'], 'model': w['model'], 'estimated': w['estimated'],
                 'reading': {'at': newest[0], 'used': newest[1], 'resetsAt': newest[2], 'stale': newest[0] is None or hi - newest[0] > stale_after}, **body})
         if acct['balance'] is not None:
@@ -1484,7 +1488,7 @@ def _burn(conn, lib, cache, grid, t, asof):
             newest, body = window(acct, w, 2)
             sources[base['key'], w['window']] = w.get('edge')
             base['balance'] = {'id': w.get('window_kind') or w['window'].partition(':')[2] or w['window'],
-                               'label': w['label'], 'kind': w['kind'], 'unit': 'usd',
+                               'label': w['label'] or w['window'], 'kind': w['kind'], 'unit': 'usd',
                                'reading': {'at': newest[0], 'remaining': None if newest[1] is None else -newest[1],
                                            'stale': newest[0] is None or hi - newest[0] > stale_after}, **body}
         for pill in groups.values():

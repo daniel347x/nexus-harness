@@ -3453,7 +3453,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@neonLoginRisk,
 //   slice_labels=opc-pane,opc-neon-usage,
 //   kind=ast,
-//   comment=Scores the engine-owned active Neon weekly window from the shared provider-filtered usage reply live or saved. The existing pace glow and pulse use that reading clock for saved observations; hover names saved time and preserves the stored percentage before a passed reset without inventing a post-reset figure.,
+//   comment=Scores the engine-owned active Neon weekly window from the shared provider-filtered usage reply live or saved. Saved typed window identity keeps the 5h hover line even after the weekly or short reset. Pace glow and pulse retain their reading clock; every saved short-window percentage keeps its own time and before-reset wording without inventing a post-reset figure.,
 // ]
 function neonLoginRisk(neon, now) {
   const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
@@ -3494,6 +3494,31 @@ function neonLoginRisk(neon, now) {
   const errorNote = neon.saved_error ? ' · saved readings unavailable: ' + neon.saved_error : '';
   if (!current) return quiet('unknown', label + ': ' + target.status + ' · not read' + errorNote, label);
   const windows = current.windows || [];
+  const pctOf = w => {
+    if (!w || typeof w !== 'object') return null;
+    if (Number.isFinite(w.percent_used)) return clamp(w.percent_used, 0, 100);
+    return null;
+  };
+  const shortWin = windows.find(w => {
+    const raw = w.raw?.window || w, id = w.window || raw.id;
+    return raw.kind === 'rolling_5h' || id === '5h' || id === 'five_hour' || w.budget_period_kind === '5h';
+  });
+  let shortDetail = '';
+  if (shortWin) {
+    const shortReset = Number.isFinite(shortWin.resets_at) && shortWin.resets_at > 0 ? shortWin.resets_at : null;
+    const shortExpired = shortReset !== null && shortReset <= now;
+    const shortUsed = shortExpired && !saved ? null : pctOf(shortWin);
+    const at = Number.isFinite(shortWin.observed_at) ? shortWin.observed_at : shortWin.last_sampled_at;
+    const clock = Number.isFinite(at) ? fmtStamp(at) : 'time not known';
+    if (shortExpired && !saved) shortDetail = '\n5h window: reset passed — new reading needed';
+    else if (shortUsed !== null) shortDetail = '\n5h window: ' +
+      (shortExpired ? fmtPct(shortUsed) + ' used · saved · ' +
+        (Number.isFinite(shortWin.observed_at) ? 'read ' : 'sampled ') + clock +
+        ' before the reset at ' + fmtStamp(shortReset) + '; has not been read since.' :
+        fmtPct(100 - shortUsed) + ' left' +
+        (shortReset !== null ? ' · resets ' + fmtStamp(shortReset) + ' (in ' + fmtSpan(shortReset - now) + ')' : '') +
+        (saved ? ' · saved · ' + (Number.isFinite(shortWin.observed_at) ? 'read ' : 'sampled ') + clock : ''));
+  }
   const weekly = windows.find(w => (w.raw?.window || w).kind === 'weekly' || (w.window || w.id) === 'weekly');
   if (!weekly) {
     return quiet('unknown', 'Neon (' + label + '): weekly window not read' + errorNote, label);
@@ -3505,24 +3530,19 @@ function neonLoginRisk(neon, now) {
   const weeklyReset = Number.isFinite(weekly.resets_at) && weekly.resets_at > 0 && weekly.reset_semantics !== 'unknown'
     ? weekly.resets_at : null;
   if (weeklyReset === null) {
-    return quiet('unknown', 'Neon (' + label + '): weekly reset time not known · ' + observedLabel, label);
+    return quiet('unknown', 'Neon (' + label + '): weekly reset time not known · ' + observedLabel + shortDetail, label);
   }
-  const pctOf = w => {
-    if (!w || typeof w !== 'object') return null;
-    if (Number.isFinite(w.percent_used)) return clamp(w.percent_used, 0, 100);
-    return null;
-  };
   const usedPct = pctOf(weekly);
   if (usedPct === null) {
-    return quiet('unknown', 'Neon (' + label + '): weekly figure not known · ' + observedLabel, label);
+    return quiet('unknown', 'Neon (' + label + '): weekly figure not known · ' + observedLabel + shortDetail, label);
   }
   if (saved && weeklyReset <= now) return quiet('reset-passed', 'Neon (' + label + '): ' + fmtPct(usedPct) +
-    ' used · ' + observedLabel + ' before the reset at ' + fmtStamp(weeklyReset) + '; has not been read since.', label);
+    ' used · ' + observedLabel + ' before the reset at ' + fmtStamp(weeklyReset) + '; has not been read since.' + shortDetail, label);
   const leftPct = 100 - usedPct;
   const U = usedPct / 100;
   const weekHours = Number.isFinite(weekly.seconds) && weekly.seconds > 0 ? weekly.seconds / 3600 : 168;
   const H = (weeklyReset - (saved && Number.isFinite(readingClock) ? readingClock : now)) / 3600;
-  if (H <= 0) return quiet('reset-passed', fmtPct(usedPct) + ' used · ' + observedLabel + ' · reset passed', label);
+  if (H <= 0) return quiet('reset-passed', fmtPct(usedPct) + ' used · ' + observedLabel + ' · reset passed' + shortDetail, label);
   const E = Math.max(1 / 60, weekHours - H);
   const b = U > 0 ? U / E : 0;
   const T = U >= 1 ? 0 : (b > 0 ? (1 - U) / b : Infinity);
@@ -3543,17 +3563,7 @@ function neonLoginRisk(neon, now) {
           : 'At current pace: runs out ~' + fmtStamp(now + T * 3600) + ' (in ~' + fmtSpan(T * 3600) +
             ', ' + fmtSpan((H - T) * 3600) + ' before reset)',
   ];
-  const shortWin = windows.find(w => w.kind === 'rolling_5h' || w.id === '5h' || w.id === 'five_hour');
-  if (shortWin) {
-    const shortReset = Number.isFinite(shortWin.resets_at) && shortWin.resets_at > 0 ? shortWin.resets_at : null;
-    const shortExpired = shortReset !== null && shortReset <= now;
-    const shortUsed = shortExpired ? null : pctOf(shortWin);
-    if (shortExpired) lines.push('5h window: reset passed — new reading needed');
-    else if (shortUsed !== null) {
-      lines.push('5h window: ' + fmtPct(100 - shortUsed) + ' left' +
-        (shortReset !== null ? ' · resets ' + fmtStamp(shortReset) + ' (in ' + fmtSpan(shortReset - now) + ')' : ''));
-    }
-  }
+  if (shortDetail) lines.push(shortDetail.trimStart());
   lines.push(copyHint);
   return {
     glow, pulse, reason: glow > 0 ? (pulse ? 'pulse' : 'warn') : 'ok', account: label,

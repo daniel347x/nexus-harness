@@ -738,7 +738,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneQuotaShade,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Display-only weekly quota shading reads the generation Claude registry id or the active ChatGPT registry id from the default usage reply accounts; live windows or dated saved windows use percent_used without clearing a stored percentage after reset. No account-controller cache or per-chip read.,
+  //   comment=Display-only weekly quota shading reads the generation Claude registry id or active ChatGPT registry id from the default usage reply. Weekly identity uses saved typed columns or the live window description; percent_used stays visible after reset. No account-controller cache or per-chip read.,
   // ]
   function quotaShade(row) {
     const provider=row?.model && typeof row.model === 'object' ? row.model.providerID : row?.providerID;
@@ -755,7 +755,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (!w || !Number.isFinite(w.percent_used)) return null;
       return Math.max(0,Math.min(1,(w.percent_used-QUOTA_SHADE_FROM)/(QUOTA_SHADE_FULL-QUOTA_SHADE_FROM)));
     };
-    const window=windows.find(w=>{const raw=w.raw?.window || w;return raw.kind === 'weekly_all' || raw.kind === 'seven_day' || (raw.kind === 'weekly' && raw.scope !== 'model');});
+    const window=windows.find(w=>{const raw=w.raw?.window || w;return (w.budget_period_kind === 'weekly' && w.rollup_kind === 'general') ||
+      raw.kind === 'weekly_all' || raw.kind === 'seven_day' || (raw.kind === 'weekly' && raw.scope !== 'model');});
     const weekly=level(window);
     const clock=reading.status === 'ok' ? reading.observed_at : window?.observed_at ?? window?.last_sampled_at;
     const history=(reading.status === 'ok' ? '' : 'saved · '+(Number.isFinite(window?.observed_at) ? 'read ' : 'sampled ')+

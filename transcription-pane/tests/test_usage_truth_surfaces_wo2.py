@@ -88,3 +88,47 @@ def test_proof13_tokens_saved_inventory_series_aliases_and_weeks(tmp_path, monke
     marks = pane_tokens.Directory._marks(conn)
     assert marks["claudeWeeks"] == [{"account": "work", "from": T, "resetsAt": T+604800}]
     conn.close()
+
+
+@pytest.mark.parametrize("compact_account", [False, True])
+def test_round1_single_subscription_keeps_unlabelled_calls_and_family_name(tmp_path, monkeypatch, compact_account):
+    registry = [SimpleNamespace(id="kimi:main", provider="kimi", label="main", origin="file")]
+    monkeypatch.setattr(oc_subscriptions, "accounts", lambda *a, **k: registry)
+    conn = connect(tmp_path / "single-subscription.sqlite")
+    try:
+        reading = {"id": "kimi:main", "provider": "kimi", "status": "ok",
+                   "windows": [{"id": "weekly", "percent_used": 70, "resets_at": T + 604800}]}
+        if not compact_account:
+            reading["account"] = {"label": "main", "origin": "file"}
+        usage_db_quota._persist(conn, usage_db_quota._rows_from_reading(
+            reading, "fixture", T - 50, account_override="kimi:main"), T - 50)
+        conn.execute("INSERT INTO sessions(id, backend) VALUES('fixture-session', 'opencode')")
+        conn.execute("INSERT INTO calls(id, session_id, source, timestamp, provider, model, api_proxy_usd) "
+                     "VALUES('single-call', 'fixture-session', 'fixture', ?, 'kimi-code-plan-global', 'kimi-fixture', 1)", (T - 100,))
+        conn.commit()
+        result = pane_tokens._burn(conn, pane_tokens._Lib(), pane_tokens.RequestWork(),
+                                   (T - 3600, 900, 4), T, T)
+        pill = next(p for p in result["pills"] if p["account"] == "kimi:main")
+        assert pill["trips"] == 1 and result["unmatched"] == []
+        assert pill["name"] == "Kimi"
+    finally:
+        conn.close()
+
+
+def test_round1_sparse_edge_keeps_the_richer_meter_description():
+    typed = ("window", "weekly", None, "general", None, "weekly")
+    rich = pane_tokens._meter_description("kimi", "kimi:main", "weekly", {
+        "window": {"label": "Weekly allowance", "kind": "weekly", "scope": "account",
+                   "seconds": 604800, "percent_resolution": 0.1},
+        "account": {"origin": "file"},
+    }, "percent", 100, typed, (True, T - 100), [(T - 200, 40, T + 604800)])
+    sparse = pane_tokens._meter_description("kimi", "kimi:main", "weekly", {
+        "window": {"id": "weekly", "percent_used": 70},
+    }, "percent", 100, typed, (True, T - 50), [])
+    sparse["edge"] = {"percent_used": 70}
+    accounts, _, _ = pane_tokens._burn_accounts(pane_tokens._Lib(), [rich, sparse])
+    meter = accounts[0]["windows"]["weekly"]
+    assert (meter["label"], meter["kind"], meter["scope"], meter["resolution"]) == (
+        "Weekly allowance", "weekly", "account", 0.1)
+    assert meter["edge"] == {"percent_used": 70}
+    assert meter["points"] == [(T - 200, 40, T + 604800)]

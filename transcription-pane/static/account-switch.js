@@ -433,6 +433,7 @@
   function noteRow(text) {
     const node = document.createElement('div'); node.className = 'account-quota-note'; node.textContent = text; return node;
   }
+  // Saved window identity comes from its typed columns; live windows retain their native normalized description.
   function quotaRows(data, id, now) {
     const reading = data?.accounts?.find(r => r.id === id), rows = [];
     const saved = reading?.status !== 'ok' && reading?.saved;
@@ -449,10 +450,12 @@
           (saved && Number.isFinite(w.resets_at) && w.resets_at <= now ? ' before the reset at ' + stamp(w.resets_at) + '; has not been read since.' : '')));
       }
       if (reading.provider === 'claude') {
-        const windows=(current.windows || []).map(w=>w.raw?.window || w);
+        const windows=current.windows || [];
         for (const [label, predicate] of [
-          ['Weekly', w=>w.kind === 'weekly_all' || w.kind === 'seven_day' || (w.kind === 'weekly' && w.scope !== 'model')],
-          ['Fable weekly', w=>w.kind === 'weekly_scoped' || (w.kind === 'weekly' && w.scope === 'model')],
+          ['Weekly', w=>{const raw=w.raw?.window || w;return (w.budget_period_kind === 'weekly' && w.rollup_kind === 'general') ||
+            raw.kind === 'weekly_all' || raw.kind === 'seven_day' || (raw.kind === 'weekly' && raw.scope !== 'model');}],
+          ['Fable weekly', w=>{const raw=w.raw?.window || w;return (w.budget_period_kind === 'weekly' && w.rollup_kind === 'model_scoped') ||
+            raw.kind === 'weekly_scoped' || (raw.kind === 'weekly' && raw.scope === 'model');}],
         ]) if (!windows.some(predicate)) {
           quotaRow(label, {}, now, rows);
           rows.push(noteRow(label + ': not read'));

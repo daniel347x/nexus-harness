@@ -234,3 +234,32 @@ def test_ruling_m25797_build_never_fills_billing_evidence(db, tmp_path, monkeypa
                       room=object(), sampler=lambda conn: {"ok": True}, registry_path=registry)
     assert db.execute("SELECT billing_evidence FROM calls WHERE id='new'").fetchone()[0] is None
     assert db.execute("SELECT billing_evidence FROM calls WHERE id='history'").fetchone()[0] == "recorded payer evidence"
+
+
+def test_round1_compact_registry_rows_ignore_raw_account_shape(db):
+    compact = {"id": "neon:third", "provider": "neon", "status": "ok",
+               "windows": [{"id": "weekly", "percent_used": 95.8, "remaining": 4.2,
+                            "resets_at": T + 604800}]}
+    persist(db, compact, T - 100)
+    persist(db, compact, T - 50, key="third")
+    raw = json.loads(db.execute("SELECT raw FROM quota_readings WHERE account='neon:third'").fetchone()[0])
+    assert raw["account"] == {"label": "neon:third"}
+    before = list(db.iterdump())
+    for ids in (None, ["neon:third", "third"]):
+        saved = quota.saved_readings(db, ids)
+        assert list(saved) == ["neon:third"]
+        window = saved["neon:third"]["windows"][0]
+        assert window["percent_used"] == 95.8
+        assert window["observed_at"] is None and window["last_sampled_at"] == T - 100
+        assert window["raw"]["window"] == compact["windows"][0]
+    assert [row["account"] for row in quota.display_pace(db, now=T)] == ["neon:third"]
+    assert list(db.iterdump()) == before
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_round1_saved_error_is_printed_once_for_the_reply(verbose):
+    payload = snapshot(reading("claude:work"), reading("neon:third", ok=False))
+    payload["saved_error"] = "fixture ledger unavailable"
+    text = "\n".join(oc_usage._render_readings(payload, verbose=verbose))
+    assert text.count("saved readings unavailable: fixture ledger unavailable") == 1
+    assert "claude / work" in text and "neon / third" in text
