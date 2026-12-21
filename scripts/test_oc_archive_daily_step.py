@@ -86,7 +86,7 @@ def _seed_open_session(
     *,
     engine: str,
     program: str,
-    socket: str,
+    socket: str | None,
 ) -> None:
     with store.write("state") as tx:
         tx.execute(
@@ -377,7 +377,7 @@ def _daily_program_seat_case(
     cut_fn=None,
 ) -> tuple[dict[str, Any], list[list[str]], FakeWF, list[dict[str, Any]]]:
     """Exercise the daily consumer with real Room facts and the pre-deployment status shape."""
-    program = "[ap:P]"
+    program = "[ap:PROG01]"
     store = _open_store(tmp_path)
     try:
         _seed_program(store, program, title="Running program")
@@ -397,7 +397,9 @@ def _daily_program_seat_case(
                 (program, "u-archive", "job:oc-archive-daily", 100.0),
             )
         room = Room.over(store)
-        open_items = room.open_sessions(program=program, live=False)["items"]
+        open_reply = room.open_sessions(program=program, live=False)
+        assert open_reply["ok"] is True
+        open_items = open_reply["items"]
         chains = {rid: ["u-root", "u-program", rid] for rid in roots}
         chains.update(socket_chains or {})
 
@@ -450,7 +452,7 @@ def _daily_program_seat_case(
 
 def _program_seat_holder(**changes) -> dict[str, Any]:
     return {
-        "id": "ses_a_conductor", "seat": "program:[ap:P]", "holds_seat": True,
+        "id": "ses_a_conductor", "seat": "program:[ap:PROG01]", "holds_seat": True,
         "socket": None, "role": "conductor", "row": "CONDUCTOR", **changes,
     }
 
@@ -461,7 +463,7 @@ def _program_seat_holder(**changes) -> dict[str, Any]:
 )
 def test_daily_program_seat_holder_without_socket_does_not_hold_p4(tmp_path: Path, changes) -> None:
     report, calls, wf, items = _daily_program_seat_case(tmp_path, [_program_seat_holder(**changes)])
-    assert items[0]["seat"] == "program:[ap:P]" and items[0]["holds_seat"] is True
+    assert items[0]["seat"] == "program:[ap:PROG01]" and items[0]["holds_seat"] is True
     assert items[0]["role"] == changes.get("role", "conductor")
     assert items[0]["row"] == changes.get("row", "CONDUCTOR")
     row = report["cuts"][0]
