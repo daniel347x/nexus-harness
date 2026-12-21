@@ -659,42 +659,27 @@ def fill_kinds(rows, *, room=None) -> None:
 #   id=oc-view-now@_program_execution,
 #   slice_labels=opc-addressing,
 #   kind=ast,
-#   comment=Read program metadata, recorded started_by attribution and current seat facts through Room without absent active_sessions fields or launcher inference.,
+#   comment=Read metadata and current seat facts only for requested program identities through exact Room readers. Global starter membership has its separate narrow Room column read, not an unrelated program/holder body scan.,
 # ]
 def _program_execution(handles: list[str], *, room=None) -> dict[str, dict]:
-    """Room's canonical program and seat rows; Room errors propagate visibly."""
+    """Exact requested Room program and seat rows; missing programs stay absent and read errors stay visible."""
     from engine.room import Room
     handles = [h for h in dict.fromkeys(handles) if h]
     owned = room is None
     opened = Room.open() if owned else room
     try:
-        all_progs = _room_pages(
-            lambda cursor: opened.programs(include_sealed=True, limit=ROOM_PAGE, cursor=cursor),
-            "Room.programs",
-        )
-        by_handle: dict[str, dict] = {}
-        for row in all_progs:
-            h = row.get("program") or row.get("handle") or row.get("id")
-            if h:
-                by_handle[h] = row
-        holders_ans = _require_room_ok(opened.seat_holders(prefix="program:"), "Room.seat_holders")
-        holders: dict[str, dict] = {}
-        for hrow in holders_ans.get("items") or ():
-            seat_name = str(hrow.get("seat") or "")
-            if seat_name.startswith("program:"):
-                holders[seat_name.removeprefix("program:")] = hrow
         out: dict[str, dict] = {}
-        for h in dict.fromkeys([*by_handle, *handles]):
-            data = by_handle.get(h)
-            if data is None:
-                ans = opened.program(h, live=True)
-                if isinstance(ans, dict) and ans.get("ok") is not False and not ans.get("error"):
-                    data = ans.get("data") if isinstance(ans.get("data"), dict) else None
-                elif _room_error_code(ans) not in (None, "not_found"):
-                    raise RuntimeError(f"Room.program({h}): {_room_error(ans)}")
+        for h in handles:
+            ans = opened.program(h, live=True)
+            data = None
+            if isinstance(ans, dict) and ans.get("ok") is not False and not ans.get("error"):
+                data = ans.get("data") if isinstance(ans.get("data"), dict) else None
+            elif _room_error_code(ans) not in (None, "not_found"):
+                raise RuntimeError(f"Room.program({h}): {_room_error(ans)}")
             if not data:
                 continue
-            hrow = holders.get(h) or {}
+            held = _require_room_ok(opened.seat("program:" + h), "Room.seat")["data"]
+            hrow = held if held.get("status") == "held" else {}
             out[h] = {
                 "program": data,
                 "lifecycle": data.get("lifecycle"),
@@ -738,10 +723,10 @@ def _classify_program(info: dict | None, card: dict | None, *, busy: list, now_s
 #   id=oc-view-now@program_rows,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Classify NOW rows from exact Room program phases, recorded started_by/seat_number and native-busy session facts; preserve ProgramCards and open Owed without launcher, pause or activity inference.,
+#   comment=Classify NOW rows from exact Room program/seat reads, the complete narrow starter-identity set and native-busy facts. Preserve global forklift membership, ProgramCards and open Owed without unrelated program-body projection or launcher inference.,
 # ]
 def program_rows(window: Window, *, now_ms=None, room=None) -> list[Row]:
-    """Classify logical entries strictly from Room facts; Room/MarkStore errors propagate visibly."""
+    """Classify selected entries from Room facts, retaining global starter membership without broad body joins."""
     from engine.room import Room
     shared = room if room is not None else (getattr(window, "room", None) or {}).get("room")
     owned = shared is None
@@ -766,7 +751,8 @@ def program_rows(window: Window, *, now_ms=None, room=None) -> list[Row]:
 
         prog_handles = sorted(prog_groups)
         execution = _program_execution(prog_handles, room=shared)
-        launched = {info["started_by"] for info in execution.values() if info["started_by"]}
+        starter_answer = _require_room_ok(shared.program_starters(), "Room.program_starters") if standalone else None
+        launched = {row["started_by"] for row in starter_answer["items"]} if starter_answer else set()
 
         rows: list[Row] = []
         for handle in prog_handles:

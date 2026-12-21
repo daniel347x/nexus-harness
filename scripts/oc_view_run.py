@@ -798,33 +798,19 @@ def _eligible_run(
     refresh: bool = False,
     room: Any = None,
 ) -> dict[str, Any] | None:
-    """Page actual run facts to find active work or retained publication recovery, never account facts."""
-    cursor = None
-    recoverable = None
+    """Ask Room for the actual active or publication-recovery winner for this exact request configuration."""
     with _room(room) as active_room:
-        while True:
-            answer = active_room.boom_runs(cache.program_uuid, limit=50, cursor=cursor)
-            code, msg = _room_error(answer)
-            if code == "not_found":
-                return None
-            if code is not None:
-                raise RuntimeError(f"Room.boom_runs({cache.program_uuid}): {code}: {msg}")
-            for row in answer["items"]:
-                if row["account_key"] != key or any(
-                    row["config_" + field] != configuration[field] for field in ("model", "effort", "policy")
-                ):
-                    continue
-                if row["state"] not in TERMINAL:
-                    return _run_view(row)
-                if (
-                    not refresh and recoverable is None and row["state"] == "failed"
-                    and row["writer_state"] == "completed" and row["publication_state"] == "pending"
-                    and row["generation_sha256"]
-                ):
-                    recoverable = _run_view(row)
-            if not answer["has_more"]:
-                return recoverable
-            cursor = answer["next_cursor"]
+        answer = active_room.boom_request_run(
+            cache.program_uuid, account_key=key, model=configuration["model"],
+            effort=configuration["effort"], policy=configuration["policy"], refresh=refresh,
+        )
+        code, msg = _room_error(answer)
+        if code == "not_found":
+            return None
+        if code is not None:
+            raise RuntimeError(f"Room.boom_request_run({cache.program_uuid}): {code}: {msg}")
+        row = answer["data"]
+        return _run_view(row) if row is not None else None
 
 
 # @beacon[

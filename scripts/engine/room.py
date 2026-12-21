@@ -1740,6 +1740,20 @@ class Room:
         return self._answer(data={"program": pid, "kind": kind})
 
     # @beacon[
+    #   id=engine-room@Room.program_starters,
+    #   slice_labels=opc-room-api,opc-data-map,opc-boom,
+    #   kind=ast,
+    #   comment=Read the complete distinct non-null programs.started_by column for recorded forklift membership without hydrating unrelated programs or session holders. This is a narrow global fact, not a window-limited starter inventory.,
+    # ]
+    @_query
+    def program_starters(self, *, tx: Any = None) -> dict[str, Any]:
+        """Complete distinct recorded starter identities, with no unrelated program or session body projection."""
+        rows = self._sql_read(
+            "SELECT DISTINCT started_by FROM programs WHERE started_by IS NOT NULL ORDER BY started_by", tx=tx,
+        )
+        return self._answer(items=[dict(row) for row in rows])
+
+    # @beacon[
     #   id=engine-room@Room.programs,
     #   slice_labels=opc-room-api,opc-data-map,opc-program-core,
     #   kind=ast,
@@ -3986,6 +4000,56 @@ class Room:
         with self.store.read_snapshot() as snap:
             return run(snap, _SnapshotTx(snap))
 
+    # @beacon[
+    #   id=engine-room@Room.unanswered_asks,
+    #   slice_labels=opc-room-api,opc-mail,
+    #   kind=ast,
+    #   comment=Own the existing bounded ask-page selection and its derived obligation filter in one snapshot. Reuse Room.messages keysets and the one Priority 1-7 ask_obligation implementation; retain cursor progress through filtered pages and both unanswered and answer_returned states.,
+    # ]
+    @_query
+    def unanswered_asks(
+        self, *, to: str | None = None, state: str | None = None, sender: str | None = None,
+        wake: str | None = None, newest: bool = False, limit: int = 200,
+        cursor: str | None = None, tx: Any = None,
+    ) -> dict[str, Any]:
+        """The existing merged ask page and obligation selection, now within one Room snapshot."""
+        def run(reader: Any) -> dict[str, Any]:
+            if state is not None or to is None:
+                raw = self.messages(to=to, state=state, kind="ask", sender=sender, wake=wake,
+                                    newest=newest, limit=limit, cursor=cursor, tx=reader)
+                if not raw["ok"]:
+                    return raw
+                page_items = raw["items"]
+                more, next_cursor = raw["has_more"], raw["next_cursor"]
+            else:
+                by_id = {}
+                any_more = False
+                for selected_state in ("waiting", "passing", "not known", "passed"):
+                    part = self.messages(to=to, state=selected_state, kind="ask", sender=sender, wake=wake,
+                                         newest=newest, limit=limit, cursor=cursor, tx=reader)
+                    if not part["ok"]:
+                        return part
+                    any_more = any_more or part["has_more"]
+                    by_id.update((int(item["id"]), item) for item in part["items"])
+                merged = sorted(by_id.values(), key=lambda row: int(row["id"]), reverse=newest)
+                more = len(merged) > limit or any_more
+                page_items = merged[:limit]
+                next_cursor = _cursor("messages", int(page_items[-1]["id"])) if more and page_items else None
+            filtered = []
+            work_reader = reader if hasattr(reader, "execute") else _SnapshotTx(reader)
+            for item in page_items:
+                obligation = self.ask_obligation(item["id"], tx=work_reader)
+                if not obligation["ok"]:
+                    return obligation
+                data = obligation["data"]
+                if data["obligation_state"] in ("unanswered", "answer_returned"):
+                    filtered.append({**item, "obligation": data})
+            return self._answer(items=filtered, more=more, cursor=next_cursor)
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snapshot:
+            return run(snapshot)
+
     @_query
     def recovery_work(self, session_id: str, *, tx: Any = None) -> dict[str, Any]:
         """Owed or due recovery work for one existing session, delegated directly to engine.state.sessions.recovery_work."""
@@ -6143,6 +6207,46 @@ class Room:
         )
 
     # ------------------------------------------------------------------ Retained: Boom
+
+    # @beacon[
+    #   id=engine-room@Room.boom_request_run,
+    #   slice_labels=opc-room-api,opc-boom,
+    #   kind=ast,
+    #   comment=Select one request candidate by recorded program/account/configuration: prefer active work through its partial index, otherwise the newest failed completed-writer pending publication with a generation hash when refresh is false. Project only that winner through existing Boom helpers, never a history drain.,
+    # ]
+    @_query
+    def boom_request_run(
+        self, handle: str, *, account_key: str, model: str, effort: str, policy: str,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        """One actual active or publication-recovery winner, using the existing run projection and vocabulary."""
+        now = float(self.clock())
+        with self.store.read_snapshot() as snapshot:
+            resolved, error = _resolve_boom_program_inner(snapshot, handle)
+            if error is not None:
+                return self._answer(error=error)
+            args = (resolved["program_uuid"], account_key, model, effort, policy)
+            membership = "program_uuid = ? AND account_key = ? AND config_model = ? AND config_effort = ? AND config_policy = ?"
+            rows = self._sql_read(
+                "SELECT * FROM prog_boom_runs INDEXED BY prog_boom_runs_one_active WHERE " + membership
+                + " AND state NOT IN ('ready', 'failed', 'cancelled') "
+                "ORDER BY started_at DESC, run_id DESC LIMIT 1", args, tx=snapshot,
+            )
+            if not rows and not refresh:
+                rows = self._sql_read(
+                    "SELECT * FROM prog_boom_runs INDEXED BY prog_boom_runs_account_started WHERE " + membership
+                    + " AND state = 'failed' AND writer_state = 'completed' AND publication_state = 'pending' "
+                    "AND generation_sha256 IS NOT NULL AND generation_sha256 != '' "
+                    "ORDER BY started_at DESC, run_id DESC LIMIT 1", args, tx=snapshot,
+                )
+            if not rows:
+                return self._answer(data=None)
+            row = rows[0]
+            waiters = self._sql_read("SELECT * FROM prog_boom_waiters WHERE run_id = ?", (row["run_id"],), tx=snapshot)
+            item = _project_boom_run(
+                row, waiters=waiters, retry_eligibility=_boom_retry_eligibility(row["retry_eligible_at"], now),
+            )
+        return self._answer(data=item)
 
     # @beacon[
     #   id=engine-room@Room.resolve_boom_program,

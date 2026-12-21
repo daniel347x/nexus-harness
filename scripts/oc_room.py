@@ -1193,67 +1193,11 @@ def _mail_read(room: Room, a: dict, page: dict) -> dict:
 
 
 def _mail_asks_unanswered(room: Room, a: dict, page: dict) -> dict:
-    """Bounded indexed ask reader filtered strictly to obligation_state in ('unanswered', 'answer_returned')."""
-    from engine.room import _cursor
-
-    to_addr = a.get("to")
-    explicit_state = a.get("state")
-    sender = a.get("sender")
-    wake = a.get("wake")
-    newest = bool(a.get("newest"))
-    lim = page["limit"]
-    cursor = page["cursor"]
-
-    if explicit_state is not None or to_addr is None:
-        raw = room.messages(
-            to=to_addr,
-            state=explicit_state,
-            kind="ask",
-            sender=sender,
-            wake=wake,
-            newest=newest,
-            limit=lim,
-            cursor=cursor,
-        )
-        if not raw.get("ok"):
-            return raw
-        page_items = list(raw.get("items") or ())
-        more = bool(raw.get("has_more"))
-        next_cursor = raw.get("next_cursor")
-    else:
-        by_id: dict[int, dict] = {}
-        any_more = False
-        for st in ("waiting", "passing", "not known", "passed"):
-            part = room.messages(
-                to=to_addr,
-                state=st,
-                kind="ask",
-                sender=sender,
-                wake=wake,
-                newest=newest,
-                limit=lim,
-                cursor=cursor,
-            )
-            if not part.get("ok"):
-                return part
-            if part.get("has_more"):
-                any_more = True
-            for item in part.get("items") or ():
-                by_id[int(item["id"])] = item
-        merged = sorted(by_id.values(), key=lambda r: int(r["id"]), reverse=newest)
-        more = (len(merged) > lim) or any_more
-        page_items = merged[:lim]
-        next_cursor = _cursor("messages", int(page_items[-1]["id"])) if (more and page_items) else None
-
-    filtered: list[dict] = []
-    for item in page_items:
-        ob = room.ask_obligation(item["id"])
-        if not ob.get("ok"):
-            return ob
-        ob_data = ob["data"]
-        if ob_data["obligation_state"] in ("unanswered", "answer_returned"):
-            filtered.append({**item, "obligation": ob_data})
-    return room._answer(items=filtered, more=more, cursor=next_cursor)
+    """Delegate the existing ask page and derived obligation question to its one snapshot owner."""
+    return room.unanswered_asks(
+        to=a.get("to"), state=a.get("state"), sender=a.get("sender"), wake=a.get("wake"),
+        newest=bool(a.get("newest")), limit=page["limit"], cursor=page["cursor"],
+    )
 
 
 def _attach_delivery_disposition(room: Room, msg: dict, data: dict) -> None:

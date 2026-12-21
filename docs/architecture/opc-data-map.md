@@ -97,6 +97,12 @@ report authority.
 The Manager-memory sender join selects non-empty native ids and non-carries at Room. The V1
 History sender join keeps its weaker non-null native-id contract, including an empty string.
 Both preserve the existing stored sender facts rather than classifying message prose.
+`Room.boom_request_run` returns the actual active or publication-recovery winner for an exact
+account/configuration question; the complete `boom_runs` history remains unchanged.
+`Room.unanswered_asks` owns the existing bounded page merge and uses the one ask-obligation
+algorithm in the same snapshot, preserving cursor progress through filtered pages.
+Boom metadata uses exact requested program and seat reads. Forklift classification retains
+the complete distinct `programs.started_by` set through a narrow column-only Room read.
 Rev 6 changes no schema: F5 issues no further deadline rings for `ended_by_act`
 subjects, attested non-session lifecycle escalations are notices, and
 `Desk.commit_ruling(deliver='recorded')` admits stored non-session asks without
