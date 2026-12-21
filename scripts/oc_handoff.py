@@ -133,10 +133,13 @@ def _close_successor_on_failure(
     env: Mapping[str, Any] | None,
     host: Any = None,
 ) -> dict[str, Any]:
-    """Stop an unseated or losing successor through the same admitted stop door."""
+    """Stop an unseated or losing successor through the same admitted stop door with its oc_handoff.close_successor_on_failure origin."""
     import oc_seat
     try:
-        oc_seat.stop_session(successor_id, store=store, host=host, by=caller_id, env=env)
+        oc_seat.stop_session(
+            successor_id, store=store, host=host, by=caller_id, env=env,
+            entry_point="oc_handoff.close_successor_on_failure",
+        )
     except (StateRefused, StoreError, oc_backend.SeatError, RuntimeError) as exc:
         return {"closed_row": False, "close_error": f"{getattr(exc, 'code', type(exc).__name__)}: {exc}"}
     return {"closed_row": True, "close_error": None}

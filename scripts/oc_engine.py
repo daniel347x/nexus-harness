@@ -1418,7 +1418,7 @@ def _default_start_daily_seat(
 #   id=oc-engine@daily,
 #   slice_labels=opc-engine,opc-addressing,opc-engine-check,
 #   kind=ast,
-#   comment=Run the daily owner through its attested service. Read running daily rows through Room for the existing one-hour cutoff, call the shared stop door and retain the daily-cutoff notice, then delegate admission and the next birth to Core. No private session scan or second engine-stop path remains.,
+#   comment=Run the daily owner through its attested service. Read running daily rows through Room for the existing one-hour cutoff, call the shared stop door carrying the oc_engine.daily provenance and retain the daily-cutoff notice, then delegate admission and the next birth to Core. No private session scan or second engine-stop path remains.,
 # ]
 def daily(
     now: float | None = None,
@@ -1510,6 +1510,7 @@ def daily(
 
                 res = oc_seat.stop_session(
                     sid, store=target_store, room=room, env=eff_env, attested_actor=True,
+                    entry_point="oc_engine.daily",
                 )
                 stop_result = res["stop_result"]
                 notice_row, _created = Mail(target_store, clock=lambda: ts).send(

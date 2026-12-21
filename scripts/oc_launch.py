@@ -275,7 +275,7 @@ def _close_if_owned(store: Store, owned: bool) -> None:
 #   id=oc-launch@_close_unseated_session,
 #   slice_labels=opc-seat-lifecycle,opc-claude-seats,
 #   kind=ast,
-#   comment=Stop a refused Conductor through oc_seat.stop_session when its sessions row committed (row_committed=True: always on Claude and Neon, whose host commits the row at the native start); skips DB stop only when an uncommitted OpenCode birth/seeded/resume tx rolled back (row_committed=False) while still stopping the live engine and surfacing any stop failure.,
+#   comment=Stop a refused Conductor through oc_seat.stop_session with the oc_launch.refused_cleanup provenance when its sessions row committed (row_committed=True: always on Claude and Neon, whose host commits the row at the native start); skips DB stop only when an uncommitted OpenCode birth/seeded/resume tx rolled back (row_committed=False) while still stopping the live engine and surfacing any stop failure.,
 # ]
 def _close_unseated_session(
     store: Store,
@@ -287,7 +287,7 @@ def _close_unseated_session(
     host: Any = None,
     row_committed: bool = True,
 ) -> None:
-    """Complete composed I-8 cleanup after refused seating, surfacing close or engine-stop errors.
+    """Complete composed I-8 cleanup after refused seating with the oc_launch.refused_cleanup provenance, surfacing close or engine-stop errors.
 
     When ``row_committed=False`` (an OpenCode session whose single birth/seeded/resume transaction rolled
     back before committing any ``sessions`` row), skip DB close and still stop the live external engine.
@@ -295,7 +295,10 @@ def _close_unseated_session(
     generation: int | None = None
     if row_committed:
         try:
-            oc_seat.stop_session(session_id, store=store, host=host, by=caller_id, env=env)
+            oc_seat.stop_session(
+                session_id, store=store, host=host, by=caller_id, env=env,
+                entry_point="oc_launch.refused_cleanup",
+            )
         except (StateRefused, StoreError, oc_backend.SeatError, RuntimeError) as exc:
             code = getattr(exc, "code", "close_failed")
             raise oc_backend.SeatError(

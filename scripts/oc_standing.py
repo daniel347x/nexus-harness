@@ -571,7 +571,7 @@ def hand_over(
     close_session_fn: Callable[..., Any] | None = None,
     stop_engine_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Seat an existing (`--to`) or freshly started session into `role:<role>` via Core I-6 case 1 or 2, closing any outgoing holder."""
+    """Seat an existing (`--to`) or freshly started session into `role:<role>` via Core I-6 case 1 or 2, closing any outgoing holder; failed starts close through the stop door with oc_standing.hand_over_failed_start provenance."""
     seat = seat_for(role)
     roles = load_standing_roles(roles_path)
     cfg = roles[role]
@@ -856,6 +856,7 @@ def hand_over(
                     host=host,
                     env=env,
                     attested_actor=False,
+                    entry_point="oc_standing.hand_over_failed_start",
                 )
             except Exception as close_exc:  # noqa: BLE001 — surface both Tx 2 refusal and close failure
                 close_note = f" (starter close of {s_new} also failed: {close_exc})"
@@ -895,7 +896,7 @@ def hand_over(
 #   id=oc-standing@recover,
 #   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=The standing replacement owner: preserve tenure, ordinary stopped holders and the crash path; select quick aliases and use shared prepared launch inputs before the existing attested start/seating act and outgoing stop door, without a separate OpenCode input builder.,
+#   comment=The standing replacement owner: preserve stand-down tenure, ordinary stopped holders and the crash path; select quick aliases and use shared prepared launch inputs before the existing attested start/seating act (without a separate OpenCode input builder), then stop the replaced holder through the stop door with oc_standing.recover_replace provenance and close failed starters with oc_standing.recover_failed_start provenance.,
 # ]
 def recover(
     role: str | None = None,
@@ -915,7 +916,7 @@ def recover(
     start_session_fn: Callable[..., str] | None = None,
     close_session_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Recover a crashed holder, or replace the lifecycle loop's named stuck holder."""
+    """Recover a crashed holder, or replace the lifecycle loop's named stuck holder, carrying declared recover provenance to the stop door."""
     actor = _attest_job_actor(
         expected_bare_unit="oc-lifecycle" if actor == "job:oc-lifecycle" else "oc-standing-recover",
         required_act="seat_cutoff_replace" if actor == "job:oc-lifecycle" else "standing_recover",
@@ -1181,6 +1182,7 @@ def recover(
                         host=host,
                         env=env,
                         attested_actor=True,
+                        entry_point="oc_standing.recover_failed_start",
                     )
                 except Exception as close_exc:  # noqa: BLE001 — record close failure beside Tx 2 refusal
                     close_error = str(close_exc)
@@ -1203,6 +1205,7 @@ def recover(
                 oc_seat.stop_session(
                     replace_holder, store=target_store, room=target_room, host=host,
                     env=env, attested_actor=True,
+                    entry_point="oc_standing.recover_replace",
                 )
             # Act 2 notice after Tx 2 commits.
             seated_num = int(seat_res["seat_number"])

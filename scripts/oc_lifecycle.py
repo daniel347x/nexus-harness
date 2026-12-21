@@ -122,13 +122,13 @@ def _recent_activity(message: Mapping[str, Any]) -> float | None:
 #   id=oc-lifecycle@run_pass,
 #   slice_labels=opc-session-lifecycle,opc-optimizer-clock,opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=The one five-minute lifecycle look for all three engines: validate role and per-engine idle configuration and actor, read active Room.lifecycle_dispositions once, always probe read_process and reconcile running plus act-stopped undrained host rows (suppressing only process_not_known escalation for active settled/kept dispositions) and one OpenCode active roster, then apply stuck-holder replacement (Rule A), desk-run cutoff (Rule B) and engine-override/role inactivity (Rule C, skipping active kept dispositions beside warm bases while still evicting reconciled-alive settled rows). Read only stored host activity and engine turn reports, call the shared stop door with per-row failure isolation, and hand all remaining unsettled facts to the Desk through oc_seat.escalate_unsettled as job:oc-lifecycle.,
+#   comment=The one five-minute lifecycle look for all three engines: validate role and per-engine idle configuration and actor, read active Room.lifecycle_dispositions once, always probe read_process and reconcile running plus act-stopped undrained host rows (suppressing only process_not_known escalation for active settled/kept dispositions) and one OpenCode active roster, then apply stuck-holder replacement (Rule A), desk-run cutoff (Rule B) and engine-override/role inactivity (Rule C, skipping active kept dispositions beside warm bases while still evicting reconciled-alive settled rows). Read only stored host activity and engine turn reports, call the shared stop door with per-row failure isolation carrying the already-computed Rule B desk-cutoff versus Rule C idle provenance (oc_lifecycle.rule_b / oc_lifecycle.rule_c), and hand all remaining unsettled facts to the Desk through oc_seat.escalate_unsettled as job:oc-lifecycle.,
 # ]
 def run_pass(
     store: Store, *, env: Mapping[str, Any] | None = None,
     host: Any = None, now: float | None = None,
 ) -> dict[str, Any]:
-    """Correct the recorded state, then stop only under the locked ordered rules."""
+    """Correct the recorded state, then stop only under the locked ordered rules with each rule's declared provenance."""
     import oc_seat
     import oc_standing
 
@@ -299,6 +299,7 @@ def run_pass(
         try:
             result = oc_seat.stop_session(
                 sid, store=store, room=room, host=host, env=env, attested_actor=True,
+                entry_point="oc_lifecycle.rule_b" if desk_cutoff else "oc_lifecycle.rule_c",
             )
         except (oc_backend.SeatError, RuntimeError, OSError, oc_client.OpenCodeError) as exc:
             if isinstance(exc, oc_backend.SeatError) and exc.code in ("unknown_coverage", "room_unreadable"):

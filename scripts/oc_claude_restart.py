@@ -66,7 +66,7 @@ def _room_error(label: str, answer: Any) -> oc_backend.SeatError:
 #   id=opc@close_covered,
 #   slice_labels=opc-basic,opc-claude-restart,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Read running Claude/Neon sessions and owed work through Room, then stop covered rows through oc_seat.stop_session. Preserve explicit failures and Desk-owned unsettled receipts in the result.,
+#   comment=Read running Claude/Neon sessions and owed work through Room, then stop covered rows through oc_seat.stop_session carrying its oc_claude_restart.close_covered provenance. Preserve explicit failures and Desk-owned unsettled receipts in the result.,
 # ]
 def close_covered(
     *,
@@ -76,7 +76,7 @@ def close_covered(
     socket_path: Path | str | None = None,
     env: Mapping[str, Any] | None = None,
 ) -> dict[str, list[str]]:
-    """Stop covered running sessions through the one stop door."""
+    """Stop covered running sessions through the one stop door with its oc_claude_restart.close_covered origin."""
     owned = False
     if room is not None:
         target_store, target_room = room.store, room
@@ -117,6 +117,7 @@ def close_covered(
                     room=target_room,
                     host=conn,
                     env=env,
+                    entry_point="oc_claude_restart.close_covered",
                 )
             except Exception as exc:
                 failed.append(sid)

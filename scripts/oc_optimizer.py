@@ -2233,7 +2233,7 @@ def _default_send_notice(
 #   id=oc-optimizer@cmd_once_over,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Run the optimizer's once-over owner. Running predecessor sessions below one hour hold the start; overdue predecessors use oc_seat.stop_session and retain optimizer-timed-out notices, including unsettled engine receipts. Otherwise retain the existing program-count, background policy, chooser and attested quick-start owners.,
+#   comment=Run the optimizer's once-over owner. Running predecessor sessions below one hour hold the start; overdue predecessors use oc_seat.stop_session carrying the oc_optimizer.cmd_once_over provenance and retain optimizer-timed-out notices, including unsettled engine receipts. Otherwise retain the existing program-count, background policy, chooser and attested quick-start owners.,
 # ]
 def cmd_once_over(
     *,
@@ -2248,7 +2248,7 @@ def cmd_once_over(
     host: Any = None,
     catalog: Mapping[str, Any] | None = None,
 ) -> int:
-    """Run the once-over owner with its existing cutoff through the shared stop door."""
+    """Run the once-over owner with its existing cutoff through the shared stop door and declared provenance."""
     import oc_backend
     from engine.msg.vocab import MailError
     from engine.state import StateRefused
@@ -2286,6 +2286,7 @@ def cmd_once_over(
                         stopped = oc_seat.stop_session(
                             sid, store=active_store, room=active_room, host=host,
                             env=env, attested_actor=True,
+                            entry_point="oc_optimizer.cmd_once_over",
                         )
                     except (StateRefused, oc_backend.SeatError) as exc:
                         print(f"❌ The optimizer stop was refused for {sid}: {exc}")

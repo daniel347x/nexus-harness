@@ -269,7 +269,7 @@ def info(execution_id: str, *, room: Any = None, out: Callable[[str], Any] = pri
 #   id=oc-agy@close,
 #   slice_labels=opc-neon-host,opc-claude-seats,
 #   kind=ast,
-#   comment=Explicitly close one Neon session under I-3 through oc_seat.stop_session with affirmative administrative intent. The independent Core fact commits before the witnessed native stop, without coverage writes; unsettled receipts remain Desk-owned.,
+#   comment=Explicitly close one Neon session under I-3 through oc_seat.stop_session with affirmative administrative intent and its oc_agy.close provenance. The independent Core fact commits before the witnessed native stop, without coverage writes; unsettled receipts remain Desk-owned.,
 # ]
 def close(
     execution_id: str,
@@ -279,7 +279,7 @@ def close(
     by: str | None = None,
     env: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Explicitly close `execution_id` through the one stop door."""
+    """Explicitly close `execution_id` through the one stop door with its oc_agy.close origin."""
     import oc_seat
 
     eid = exact_id(execution_id)
@@ -287,7 +287,10 @@ def close(
         raise SeatError(f"invalid Antigravity execution id: {execution_id!r}", EXIT_ERROR, code="invalid_handle")
     conn = host if host is not None else connect(wait=True)
     try:
-        res = oc_seat.stop_session(eid, store=store, host=conn, env=env, by=by, explicit_close=True)
+        res = oc_seat.stop_session(
+            eid, store=store, host=conn, env=env, by=by, explicit_close=True,
+            entry_point="oc_agy.close",
+        )
     except oc_seat.EngineStopFailed as exc:
         raise SeatError(
             f"Antigravity host close did not stop {eid}: {exc.code}: {exc}", EXIT_ERROR, code=exc.code, pids=exc.pids,

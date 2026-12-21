@@ -1025,7 +1025,7 @@ class _LazyFactoryWF:
 
 
 def _room_close(room: Room, a: dict, *, env=None, host=None) -> dict:
-    """Declare administrative close through the shared Core stop door, never direct SQL."""
+    """Declare administrative close through the shared Core stop door with its oc_room.close origin, never direct SQL."""
     import oc_backend
     import oc_seat
 
@@ -1038,6 +1038,7 @@ def _room_close(room: Room, a: dict, *, env=None, host=None) -> dict:
             host=host,
             env=env,
             explicit_close=True,
+            entry_point="oc_room.close",
         )
     except RuntimeError as exc:
         raise oc_backend.SeatError(

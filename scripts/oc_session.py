@@ -765,10 +765,10 @@ async def cmd_checkpoint(ctx: Ctx, a: argparse.Namespace) -> int:
 #   id=oc-session@cmd_close,
 #   slice_labels=opc-basic,opc-manager,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Close the curated page and report badge/watch projection before native self-stop. Resolve its exact recorded NNN-x label through Room.session_by_label and declare explicit close through oc_seat.stop_session. Missing managed rows and Core/native failures remain separate partial engine results; no page emoji proves engine closure or transfers watch tenure.,
+#   comment=Close the curated page and report badge/watch projection before native self-stop. Resolve its exact recorded NNN-x label through Room.session_by_label and declare explicit close plus its oc_session.close provenance through oc_seat.stop_session. Missing managed rows and Core/native failures remain separate partial engine results; no page emoji proves engine closure or transfers watch tenure.,
 # ]
 async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
-    """Project page closure first, then separately commit administrative close through the shared door."""
+    """Project page closure first, then separately commit administrative close with its oc_session.close origin through the shared door."""
     inbox = ""
     carried: list[str] = []
     async with _open_wf() as wf:
@@ -816,7 +816,9 @@ async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
         print(f"⚠️ Engine close not recorded for {p['id']}: {code}: {detail}", file=sys.stderr)
         return 1
     try:
-        receipt = oc_seat.stop_session(answer["data"]["id"], explicit_close=True)
+        receipt = oc_seat.stop_session(
+            answer["data"]["id"], explicit_close=True, entry_point="oc_session.close",
+        )
     except (oc_backend.SeatError, RuntimeError) as error:
         print(f"⚠️ Engine close failed after page projection for {p['id']}: {error}", file=sys.stderr)
         return 1

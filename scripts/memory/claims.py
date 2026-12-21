@@ -671,7 +671,7 @@ def _send_notice(key: str, body: str, *, store_handle=None, env=None, send_notic
 #   id=memory-claims@_close_claims_session,
 #   slice_labels=opc-memory,opc-trim,
 #   kind=ast,
-#   comment=Call the shared stop door as attested job:oc-mem-claims for the existing one-hour writer cutoff. Preserve refusal codes and the exact engine receipt; an unsettled stop is already filed by the door and does not undo the claims timeout or invent a drain.,
+#   comment=Call the shared stop door as attested job:oc-mem-claims for the existing one-hour writer cutoff, declaring its claims._close_claims_session provenance. Preserve refusal codes and the exact engine receipt; an unsettled stop is already filed by the door and does not undo the claims timeout or invent a drain.,
 # ]
 def _close_claims_session(
     session_id: str,
@@ -682,9 +682,9 @@ def _close_claims_session(
     env=None,
     close_session=None,
 ) -> dict:
-    """Invoke the shared stop owner as attested job:oc-mem-claims."""
+    """Invoke the shared stop owner as attested job:oc-mem-claims with its declared claims._close_claims_session origin."""
     if close_session is not None:
-        return close_session(session_id)
+        return close_session(session_id, entry_point="claims._close_claims_session")
     import oc_backend
     import oc_seat
 
@@ -696,6 +696,7 @@ def _close_claims_session(
             host=host,
             env=env,
             attested_actor=True,
+            entry_point="claims._close_claims_session",
         )
     except oc_backend.SeatError as exc:
         return {"ok": False, "code": exc.code or "close_refused", "message": str(exc)}
