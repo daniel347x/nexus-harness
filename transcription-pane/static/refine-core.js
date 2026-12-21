@@ -155,14 +155,14 @@
   //   id=opc-pane@replyRefineContext,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Reply view's standard Refine context: stable replied turn or call, chat after it, then REPLY MODE. The instruction can mix agent directions and Dan's message. A summary or explicit message flag selects his message mode, including words-only new-topic pills with no summary. Fixed wrappers preserve saved cleanup parts.,
+  //   comment=The Reply view's standard speaking-box Refine context: stable replied turn or call, chat after it, then REPLY_MODE_SPEAKING. Fixed wrappers preserve saved cleanup parts.,
   // ]
-  function replyContext({ turn = '', after = '', summary = '', call = false, message = false } = {}) {
-    turn = String(turn || ''); after = String(after || ''); summary = String(summary || '');
+  function replyContext({ turn = '', after = '', call = false } = {}) {
+    turn = String(turn || ''); after = String(after || '');
     const between = [];
     if (turn.trim()) between.push({ text: substitute(call === true ? REPLY_TURN_CALL_PREAMBLE : REPLY_TURN_PREAMBLE, { '{{turn}}': turn }), stable: true });
     if (after.trim()) between.push({ text: substitute(REPLY_AFTER_TURN_PREAMBLE, { '{{chat_after}}': after }) });
-    between.push({ text: summary.trim() || message ? substitute(REPLY_MODE_MESSAGE, { '{{summary}}': summary }) : REPLY_MODE_INSTRUCTION });
+    between.push({ text: REPLY_MODE_SPEAKING });
     return { between };
   }
 
