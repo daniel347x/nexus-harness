@@ -24,6 +24,28 @@ def test_fresh_open_stamps_user_version_v9(tmp_path):
         assert db.execute("SELECT count(*) FROM ingest_files").fetchone()[0] == 0
 
 
+def test_migrate_command_opens_and_closes_a_plain_room(tmp_path, monkeypatch, capsys):
+    """`oc.sh usage_db migrate` must work with a Room that is not a context manager."""
+    import oc_usage_db
+
+    closed = []
+
+    class PlainRoom:  # deliberately no __enter__/__exit__, like engine.room.Room
+        def session(self, *_args, **_kwargs):
+            pytest.fail("A fresh database has no ingest rows to reopen.")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(oc_usage_db, "_open_room", PlainRoom)
+    db_path = tmp_path / "fresh.sqlite"
+    usage_db_store.connect(db_path).close()
+
+    assert oc_usage_db.main(["migrate", "--db", str(db_path)]) == 0
+    assert '"version": 9' in capsys.readouterr().out
+    assert closed == [True]
+
+
 def test_mismatched_user_version_refuses_usage_schema_mismatch(tmp_path):
     db_path = tmp_path / "v6.sqlite"
     raw = sqlite3.connect(db_path)
