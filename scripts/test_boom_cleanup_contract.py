@@ -23,6 +23,7 @@ import oc_view_cache as cache_mod
 import oc_view_research as research
 import oc_view_run as view_run
 from engine.prog.boom import Boom, BoomAnswerError, OperationConflictError
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import schema as state_schema
 from engine.state.process import capture_witness
@@ -308,6 +309,8 @@ def world(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.session and Room.program read the real purge schema.
+    purge_schema.ensure(store)
     Boom.ensure(store)
     with store.write("state") as tx:
         tx.execute(
@@ -316,8 +319,9 @@ def world(tmp_path, monkeypatch):
             (PROGRAM, NOW - 1000),
         )
         tx.execute(
-            "INSERT INTO sessions(id, engine, role, program, socket, started_at, holds_seat, covered_seq, close_on_done) "
-            "VALUES ('ses_boom_caller', 'opencode', 'worker', ?, '[ap:SOCK01]', ?, 0, 0, 0)",
+            # [ap:40QKKD] rev 5 §2.2: socket resolution uses Room.running_sessions.
+            "INSERT INTO sessions(id, engine, role, program, socket, started_at, holds_seat, covered_seq, close_on_done, live_state) "
+            "VALUES ('ses_boom_caller', 'opencode', 'worker', ?, '[ap:SOCK01]', ?, 0, 0, 0, 'running')",
             (PROGRAM, NOW - 100),
         )
     boom = Boom(store, clock=lambda: NOW)
@@ -562,7 +566,9 @@ def _standing_writer_case(tmp_path, monkeypatch, confirmed_model, *, omit_result
         assert "actual_tokens" not in run["detail"]
         assert run["writer_model"] == (owners.CLAUDE_46 if confirmed_model else None)
         sessions = store.read("SELECT * FROM sessions WHERE started_by_job='job:oc-boom'")
-        assert len(sessions) == 1 and sessions[0]["close_requested_by"] == "job:oc-boom"
+        # [ap:40QKKD] rev 5 §§2.1, 2.2, 4.1: the job's writer is act-stopped, not close-flagged.
+        assert len(sessions) == 1 and sessions[0]["live_state"] == "stopped"
+        assert room.session(sessions[0]["id"], live=False)["data"]["ended_by_act"] is True
         assert sessions[0]["drained_generation"] == 1 and sessions[0]["app_act"] is None
     finally:
         host.close_stores()
@@ -867,12 +873,13 @@ def _real_view_consumers(world, monkeypatch):
             ("cc-idle", "worker", None, None), ("cc-action", "worker", None, None),
         ):
             tx.execute(
+                # [ap:40QKKD] rev 5 §§2.1, 2.2: running inventory and overlap use state and activity.
                 "INSERT INTO sessions(id, engine, role, program, model, effort, pid, pid_start, boot_id, "
-                "seat, seat_number, holds_seat, covered_seq, close_on_done, started_at, close_requested_at, stopped_at) "
-                "VALUES (?, 'claude', ?, ?, 'claude-opus-5-5', 'high', ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)",
+                "seat, seat_number, holds_seat, covered_seq, close_on_done, started_at, live_state, last_activity_at, stopped_at) "
+                "VALUES (?, 'claude', ?, ?, 'claude-opus-5-5', 'high', ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)",
                 (sid, role, PROGRAM, witness["pid"], int(witness["pid_start"]), witness["boot_id"],
                  f"program:{PROGRAM}" if number else None, number, int(number == 2), NOW - 200_000,
-                 closed, closed),
+                 "stopped" if closed is not None else "running", closed, closed),
             )
     reports.open_report(
         "[ap:RPT001]", caller="ses_boom_caller", title="An actual HTML report", home_program=PROGRAM,
@@ -890,7 +897,8 @@ def _real_view_consumers(world, monkeypatch):
     assert window.status["cc-live"] == "running"
     assert window.status["cc-action"] == "waiting (requires action)"
     assert window.status["cc-idle"] == "idle"
-    assert window.status["cc-old"] == "closed"
+    # [ap:40QKKD] rev 5 §2.2: the historical overlap row carries stopped state, not live shows.
+    assert window.status["cc-old"] == "stopped"
     assert "cc-live" in window.room["active"] and "cc-action" not in window.room["active"]
     assert "cc-old" in {row["id"] for row in window.sessions}
     row = next(r for r in now_mod.program_rows(window, now_ms=NOW * 1000, room=world.room) if r.handle == PROGRAM)
@@ -911,7 +919,8 @@ def _real_view_consumers(world, monkeypatch):
     assert oc_view_sources._liveness({"shows": "waiting on covered:1"}) == "live idle"
     assert oc_view_sources._liveness({"shows": "no prompt open"}) == "live idle"
     assert oc_view_sources._liveness({"shows": None}) == "not known"
-    assert now_mod.phase_token({"close_requested_at": 1, "shows": None}) == "closed"
+    # [ap:40QKKD] rev 5 §§2.1, 2.2: absent native shows preserves the recorded stopped state.
+    assert now_mod.phase_token({"live_state": "stopped", "shows": None}) == "stopped"
     assert oc_view_reports._recorded_time({"started_at": 10, "stopped_at": 20}) == 20_000
     selected = oc_view_reports.selected_workers(
         SimpleNamespace(workers=lambda entry: [projected, {"id": "cc-unknown"}]), None, True,

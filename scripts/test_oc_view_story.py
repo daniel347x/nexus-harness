@@ -816,6 +816,7 @@ def test_the_hour_appendix_shows_a_round_that_began_before_the_hour_whole():
 
 def test_the_hour_appendix_reads_a_round_s_opening_from_the_database_before_the_hour(monkeypatch):
     import opencode_records
+    from engine.purge.schema import ensure as ensure_purge
     from engine.state.schema import ensure as ensure_state
     from engine.store import Store
 
@@ -825,6 +826,8 @@ def test_the_hour_appendix_reads_a_round_s_opening_from_the_database_before_the_
     st = Store.open(create=True)
     try:
         ensure_state(st)
+        # [ap:40QKKD] rev 5 §2.2: native routing reads Room.session and its purge fact.
+        ensure_purge(st)
         _seed_conductor(st, "ses_one", engine="opencode", model="openai/gpt-6.1-sol")
     finally:
         st.close()
@@ -1270,6 +1273,7 @@ def test_u06_l5_story_native_messages_and_recent_messages_for_agy(monkeypatch):
     """D2 Room-routed story _native_messages and recent_messages for antigravity via oc_claude_view.messages."""
     import oc_claude_view as cv
     import oc_view_story as S
+    from engine.purge.schema import ensure as ensure_purge
     from engine.state.schema import ensure as ensure_state
     from engine.store import Store
 
@@ -1291,6 +1295,8 @@ def test_u06_l5_story_native_messages_and_recent_messages_for_agy(monkeypatch):
     st = Store.open(create=True)
     try:
         ensure_state(st)
+        # [ap:40QKKD] rev 5 §2.2: native routing reads Room.session and its purge fact.
+        ensure_purge(st)
         _seed_conductor(st, EID, engine="antigravity", model="antigravity/gemini-4-neon")
     finally:
         st.close()
@@ -1312,12 +1318,15 @@ def test_u06_l5_story_native_messages_and_recent_messages_for_agy(monkeypatch):
 
 def _memory_room():
     from engine.prog.reports import ensure as ensure_reports
+    from engine.purge.schema import ensure as ensure_purge
     from engine.room import Room
     from engine.state.schema import ensure as ensure_state
     from engine.store import Store
 
     store = Store.memory()
     ensure_state(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.program and Room.session require purge coverage.
+    ensure_purge(store)
     ensure_reports(store)
     return store, Room.over(store)
 
@@ -1351,16 +1360,18 @@ def _seed_message(store, *, key, to, body, kind="steer", sender="cc-mgr-001", st
 
 
 def _seed_conductor(store, sid, *, prog_id="[ap:PROG01]", seat_number=1, holds_seat=1,
-                    seat_input=None, close_requested_at=None, engine="claude", model="claude-opus-5-5"):
+                    seat_input=None, live_state="running", last_activity_at=None,
+                    engine="claude", model="claude-opus-5-5"):
     with store.write("state") as tx:
         tx.execute(
+            # [ap:40QKKD] rev 5 §§2.1, 2.2: history projects state and activity, not a close request.
             "INSERT INTO sessions(id, engine, program, role, model, seat, seat_number, holds_seat, "
-            "seat_input, covered_seq, started_at, close_requested_at, close_requested_by, close_on_done) "
+            "seat_input, covered_seq, started_at, live_state, last_activity_at, close_on_done) "
             "VALUES (?, ?, ?, 'conductor', ?, ?, ?, ?, ?, 0, ?, ?, ?, 0)",
             (
                 sid, engine, prog_id, model, f"program:{prog_id}", seat_number, holds_seat,
                 seat_input, float(NOW - 5000 + seat_number * 100),
-                close_requested_at, sid if close_requested_at is not None else None,
+                live_state, last_activity_at,
             ),
         )
 
@@ -1445,7 +1456,8 @@ def test_room_briefs_multi_tenure_handoff_reports_not_known_honestly_without_pro
         m1_body = oc_launch.compose_ignition("[ap:PROG01]", False, 1, True, ["[ap:OLD001]"])
         m1 = _seed_message(store, key="init:cc-001", to="cc-001", body=m1_body, passed_to="cc-001", passed_seq=1,
                            created_at=NOW - 4000)
-        _seed_conductor(store, "cc-001", seat_number=1, holds_seat=0, seat_input=m1, close_requested_at=float(NOW - 2000))
+        _seed_conductor(store, "cc-001", seat_number=1, holds_seat=0, seat_input=m1,
+                        live_state="stopped", last_activity_at=float(NOW - 2000))
 
         m2_body = (
             "You are Conductor -002 of [ap:PROG01]. Historical context: compare [ap:OLD001] with [ap:NEW002]."
@@ -1482,11 +1494,12 @@ def test_room_briefs_multi_tenure_handoff_reports_not_known_honestly_without_pro
         (None, None, "stopped at: not known · stop kind: not known"),
         (float(NOW - 2000), "handoff", f"stopped at: {float(NOW - 2000)} · stop kind: handoff"),
     ],
-    ids=["close request without stop", "close request with recorded stop"],
+    ids=["stopped row without card stop", "stopped row with recorded card stop"],
 )
 def test_room_backfilled_state_preserves_separate_session_facts(tmp_path, stopped_at, stop_kind, expected_stop):
-    """A historical close request is not a close or a stop; show only the real Room answer's facts."""
+    """Recorded lifecycle state and activity remain separate from the historical card-stop facts."""
     from engine.prog.reports import ensure as ensure_reports
+    from engine.purge.schema import ensure as ensure_purge
     from engine.room import Room
     from engine.state.schema import ensure as ensure_state
     from engine.store import Store
@@ -1494,11 +1507,14 @@ def test_room_backfilled_state_preserves_separate_session_facts(tmp_path, stoppe
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     try:
         ensure_state(store)
+        # [ap:40QKKD] rev 5 §2.2: gathering the historical tenure reads Room.program's purge facts.
+        ensure_purge(store)
         ensure_reports(store)
         room = Room.over(store)
         _seed_program(store)
-        close_requested_at = float(NOW - 1000)
-        _seed_conductor(store, "cc-history", holds_seat=0, close_requested_at=close_requested_at)
+        last_activity_at = float(NOW - 1000)
+        _seed_conductor(store, "cc-history", holds_seat=0,
+                        live_state="stopped", last_activity_at=last_activity_at)
         with store.write("state") as tx:
             tx.execute(
                 "UPDATE sessions SET stopped_at = ?, stop_kind = ? WHERE id = ?",
@@ -1510,7 +1526,9 @@ def test_room_backfilled_state_preserves_separate_session_facts(tmp_path, stoppe
         assert answer["data"]["holds_seat"] is False
         assert answer["data"]["stopped_at"] == stopped_at
         assert answer["data"]["stop_kind"] == stop_kind
-        assert answer["data"]["close_requested_at"] == close_requested_at
+        # [ap:40QKKD] rev 5 §§2.1, 2.2: Room exposes the lifecycle and activity facts independently.
+        assert answer["data"]["live_state"] == "stopped"
+        assert answer["data"]["last_activity_at"] == last_activity_at
         # The single shared tenure owner supplies historical holders without an HTML report.
         assert len(S._all_room_tenures("[ap:PROG01]", room=room)) == 1
         result = asyncio.run(S.gather_program(
@@ -1521,8 +1539,9 @@ def test_room_backfilled_state_preserves_separate_session_facts(tmp_path, stoppe
         entry = result["registry"][0]
         assert entry["sessionId"] == "cc-history"
         assert entry["briefs"] == [] and entry["briefs_known"] is False
+        # [ap:40QKKD] rev 5 §2.2: the historical display preserves each separate Room fact.
         assert entry["state"] == (
-            f"holds seat: no · {expected_stop} · close requested at: {close_requested_at}"
+            f"holds seat: no · {expected_stop} · live state: stopped · last activity at: {last_activity_at}"
         )
         assert entry["state"] not in ("closed", "running", "stopped")
     finally:
@@ -1584,8 +1603,9 @@ def test_room_briefs_propagates_room_errors_loudly(failing_method):
     store, real_room = _memory_room()
     try:
         _seed_program(store, kind="full")
-        # Historical holder (holds_seat=0, close_requested_at set, no report) exercises Room.seat_by_number backfill too.
-        _seed_conductor(store, "cc-err", seat_number=1, holds_seat=0, seat_input=None, close_requested_at=float(NOW - 1000))
+        # [ap:40QKKD] rev 5 §2.2: a stopped historical holder exercises Room.seat_by_number too.
+        _seed_conductor(store, "cc-err", seat_number=1, holds_seat=0, seat_input=None,
+                        live_state="stopped", last_activity_at=float(NOW - 1000))
 
         class _FailingRoom:
             def __getattr__(self, name):

@@ -529,18 +529,19 @@ def test_dispatch_two_tx_refusal_rolls_back_tx2_and_closes_session_via_i8(monkey
         assert room.message_by_key("desk-run-ring:DK-20261215-000002")["code"] == "not_found"
         assert room.desk_run("DK-20261215-000002")["data"] is None
 
-        # W was closed by core sessions.request_close (I-8) naming the dispatcher caller.
+        # [ap:40QKKD] rev 5 §§2.1, 2.2, 4.1: I-8 act-stops W with activity, not retired close fields.
         w_row = room.session("ses_desk_run_refused", live=False)["data"]
-        assert w_row["close_requested_at"] == 250.0
-        assert w_row["close_requested_by"] == "ses_desk_disp"
+        assert w_row["live_state"] == "stopped"
+        assert w_row["last_activity_at"] == 250.0
+        assert w_row["ended_by_act"] is True
         assert stopped == [("opencode", "ses_desk_run_refused", None)]
     finally:
         store.close()
 
 
 def test_standing_role_relaunch_uses_next_historical_number(monkeypatch):
-    """A closed first holder does not make an established standing seat a first bind again."""
-    from engine.state import close_write_modules, sessions
+    """A stopped first holder does not make an established standing seat a first bind again."""
+    from engine.state import park_write_modules, sessions
 
     store, room = _setup_store()
     try:
@@ -563,8 +564,9 @@ def test_standing_role_relaunch_uses_next_historical_number(monkeypatch):
 
         first = dispatch("standing:first")
         assert room.session(first["session"], live=False)["data"]["seat_number"] == 1
-        with store.write(close_write_modules()) as tx:
-            sessions.request_close(tx, session=first["session"], by="ses_disp_caller", env=env)
+        # [ap:40QKKD] rev 5 §§4.1, 5.5: the act-stop uses X22's module selector.
+        with store.write(park_write_modules()) as tx:
+            sessions.mark_stopped(tx, session=first["session"], cause="act", by="ses_disp_caller", env=env)
         second = dispatch("standing:second")
         assert room.session(second["session"], live=False)["data"]["seat_number"] == 2
         assert room.seat("role:inbox")["data"]["holder"] == second["session"]
