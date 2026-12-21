@@ -184,6 +184,78 @@ description, which every request carries, so a fork of a Manager re-applies the 
 recorded (``request_env`` in ``launch.json``), and the fork's first call still reads the base from cache.
 """
 
+SEALED_WRITER_CACHE_TTL = "1h"
+"""Prompt cache TTL pinned on sealed_writer launches so CLI breakpoints match caller cache_control blocks."""
+
+
+# @beacon[
+#   id=claude-headless@validate_one_shot_user,
+#   slice_labels=opc-claude-host-sessions,opc-pane,
+#   kind=ast,
+#   comment=Single validator for the typed one-shot user prompt across HTTP /api/note-writer, note_writer, oc_seat, and Host.launch: accepts a non-empty plain string or a non-empty list of semantic text blocks {text, cache?: true} with at most one cache:true breakpoint, rejecting empty/NUL/whitespace-only payloads and unknown keys.,
+# ]
+def validate_one_shot_user(value: object) -> str | list[dict[str, object]]:
+    """Validate the single typed user prompt (`str | list[{text, cache?: true}]`, <=1 cache mark)."""
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError("the prompt is empty")
+        return value
+    if isinstance(value, list):
+        if not value:
+            raise ValueError("structured user blocks must be a non-empty list")
+        normalized: list[dict[str, object]] = []
+        cache_marks = 0
+        has_non_whitespace = False
+        for index, item in enumerate(value):
+            if not isinstance(item, dict):
+                raise ValueError(f"user block {index} must be an object")
+            keys = set(item.keys())
+            if "text" not in keys or not keys <= {"text", "cache"}:
+                raise ValueError(f"user block {index} may contain only 'text' and optional 'cache'")
+            text = item["text"]
+            if not isinstance(text, str) or not text or "\0" in text:
+                raise ValueError(f"user block {index} text must be a non-empty string without NUL bytes")
+            if text.strip():
+                has_non_whitespace = True
+            block: dict[str, object] = {"text": text}
+            if "cache" in item:
+                if item["cache"] is not True:
+                    raise ValueError(f"user block {index} cache must be boolean true when present")
+                cache_marks += 1
+                if cache_marks > 1:
+                    raise ValueError("at most one user block may carry cache=true")
+                block["cache"] = True
+            normalized.append(block)
+        if not has_non_whitespace:
+            raise ValueError("structured user blocks must contain non-whitespace text")
+        return normalized
+    raise ValueError("user must be a non-empty string or a structured block list")
+
+
+# @beacon[
+#   id=claude-headless@format_one_shot_user_content,
+#   slice_labels=opc-claude-host-sessions,
+#   kind=ast,
+#   comment=Single Claude wire materializer for validated one_shot_user: returns plain strings unchanged and converts semantic text blocks into Anthropic stream-json text blocks, attaching 1h ephemeral cache_control only on the single cache-marked block.,
+# ]
+def format_one_shot_user_content(value: str | list[dict[str, object]]) -> str | list[dict[str, object]]:
+    """Materialize a validated one_shot_user into the stream-json `message.content` value."""
+    validated = validate_one_shot_user(value)
+    if isinstance(validated, str):
+        return validated
+    return [
+        {
+            "type": "text",
+            "text": block["text"],
+            **(
+                {"cache_control": {"type": "ephemeral", "ttl": SEALED_WRITER_CACHE_TTL}}
+                if block.get("cache")
+                else {}
+            ),
+        }
+        for block in validated
+    ]
+
 
 # ---------------------------------------------------------------------------------------------
 # Environment sanitization
@@ -1023,7 +1095,7 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and fail-closed exact-key role_policy; recognizes Manager conversation roles via seat_roles.manager_conversation_roles() to reject Manager fork destinations and select MANAGER_REQUEST_ENV and carried pre-C7 --forward-subagent-text; supports sealed_writer=True (zero built-in tools, empty mcp.json, replace-mode system_prompt, disable_skills, skipping Workflowy endpoint/bearer resolution) and optional positive signed-64-bit output_tokens (materializing CLAUDE_CODE_MAX_OUTPUT_TOKENS into per-run settings.json env and child_env); applies is_route_variable across every surviving path, refuses annual credentials by name (annual_login_refused), and keeps stored snapshots byte-identical on resume/fork.,
+#   comment=Builds fixed native launches from bound settings and fail-closed exact-key role_policy; recognizes Manager conversation roles via seat_roles.manager_conversation_roles() to reject Manager fork destinations and select MANAGER_REQUEST_ENV and carried pre-C7 --forward-subagent-text; supports sealed_writer=True (zero built-in tools, empty mcp.json, replace-mode system_prompt, disable_skills, skipping Workflowy endpoint/bearer resolution, and pinning CLAUDE_CODE_PROMPT_CACHE_TTL=1h in per-run settings.json env and child_env) and optional positive signed-64-bit output_tokens (materializing CLAUDE_CODE_MAX_OUTPUT_TOKENS into per-run settings.json env and child_env); applies is_route_variable across every surviving path, refuses annual credentials by name (annual_login_refused), and keeps stored snapshots byte-identical on resume/fork.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -1188,6 +1260,12 @@ def build_launch(
         # profile is silent; a resume keeps the stored settings bytes and carries the gates in the
         # child environment only, and only where the stored profile is silent.
         merged_profile_env = {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV, **FORCED_PROFILE_ENV, **profile["env"]}
+        if sealed_writer:
+            # settings.json["env"] outranks child_env, so materialize CLAUDE_CODE_PROMPT_CACHE_TTL
+            # in BOTH per-run settings.json and child_env to pin CLI breakpoints to 1h (matching
+            # Host._await_one_shot_writer's caller cache_control ttl: "1h").
+            merged_profile_env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = SEALED_WRITER_CACHE_TTL
+            child_env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = SEALED_WRITER_CACHE_TTL
         if output_tokens is not None:
             # settings.json["env"] outranks child_env, so materialize CLAUDE_CODE_MAX_OUTPUT_TOKENS
             # in BOTH per-run settings.json and child_env to override the maintained profile's 128000.

@@ -212,7 +212,10 @@ test('standalone fake-fetch calls complete all providers without deadlines or pa
       assert.equal(url, '/api/note-writer');
       assert.deepEqual(Object.keys(body).sort(), ['effort', 'model', 'outputTokens', 'schemaVersion', 'system', 'user']);
       assert.equal(body.schemaVersion, 1); assert.equal(body.outputTokens, 128000);
-      assert.equal(body.system, request.system); assert.equal(body.user, request.user);
+      assert.equal(body.system, request.system);
+      assert.equal(Array.isArray(body.user), true);
+      assert.equal(contentText(body.user), request.user);
+      assert.equal(body.user.filter(b => b.cache === true).length, 1);
       assert.equal(body.effort, 'medium');
       assert.equal(Object.hasOwn(options, 'stream'), false);
       assert.equal(result.estimated, false); assert.equal(result.cost, null);
@@ -257,7 +260,10 @@ test('real production refine calls exported core assembly and provider path with
     const wire = f.requests.find(([url]) => url === '/api/note-writer' || url.startsWith('https://'))[1];
     if (provider === 'anthropic') {
       assert.equal(wire.schemaVersion, 1); assert.equal(wire.model, 'claude-opus-5-5');
-      assert.equal(wire.system, request.system); assert.equal(wire.user, request.user);
+      assert.equal(wire.system, request.system);
+      assert.equal(Array.isArray(wire.user), true);
+      assert.equal(contentText(wire.user), request.user);
+      assert.equal(wire.user.filter(b => b.cache === true).length, 1);
       assert.equal(wire.effort, 'high'); assert.equal(wire.outputTokens, 12345);
       assert.equal(Object.hasOwn(wire, 'messages'), false);
     } else {

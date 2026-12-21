@@ -452,7 +452,7 @@ class WriterContractTests(unittest.TestCase):
             ('s\0', 'u', CLAUDE, 'high', 'the system prompt must be text up to 64 KiB'),
             ('s' * (note_writer.SYSTEM_LIMIT + 1), 'u', CLAUDE, 'high', 'the system prompt'),
             ('s', '  ', CLAUDE, 'high', 'the prompt is empty'),
-            ('s', 5, CLAUDE, 'high', 'the prompt is empty'),
+            ('s', 5, CLAUDE, 'high', 'user must be a non-empty string or a structured block list'),
         ]
         for system, user, model, effort, words in cases:
             with self.subTest(words=words):

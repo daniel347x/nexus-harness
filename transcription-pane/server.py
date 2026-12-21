@@ -2668,7 +2668,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._note_writer_route,
     #   slice_labels=opc-pane,opc-app-surface,
     #   kind=ast,
-    #   comment=Preserves Refine's exact schemaVersion 1 prompt and optional positive outputTokens through the one admitted writer, minting operationId at receipt and forwarding the verified Dan door via ONE declared signature with in-flight restart accounting; no second transport.,
+    #   comment=Preserves Refine's exact schemaVersion 1 prompt with one typed user field (plain string or validated semantic text-block list with <=1 cache mark, zero sibling userBlocks) and optional positive outputTokens through the one admitted writer, minting operationId at receipt and forwarding the verified Dan door via ONE declared signature with in-flight restart accounting; no second transport.,
     # ]
     def _note_writer_route(self, query):
         try:
@@ -2679,12 +2679,16 @@ class Handler(BaseHTTPRequestHandler):
             required = {"schemaVersion", "system", "user", "model", "effort"}
             if (not required <= set(args) or set(args) - required - {"outputTokens"}
                     or type(args["schemaVersion"]) is not int or args["schemaVersion"] != 1
-                    or not all(isinstance(args[key], str) for key in ("system", "user", "model", "effort"))
+                    or not all(isinstance(args[key], str) for key in ("system", "model", "effort"))
                     or ("outputTokens" in args and (type(args["outputTokens"]) is not int or args["outputTokens"] <= 0))):
                 raise ReaderError(400, "schema", "the note writer takes schemaVersion 1, system, user, model and effort, with optional positive integer outputTokens")
+            try:
+                validated_user = note_writer.validate_user(args["user"])
+            except ValueError as error:
+                raise ReaderError(400, "schema", str(error)) from None
             operation_id = str(uuid.uuid4())
             write = getattr(self.server, "note_writer", None) or note_writer.write
-            reply = write(args["system"], args["user"], args["model"], args["effort"],
+            reply = write(args["system"], validated_user, args["model"], args["effort"],
                           gone=self._client_gone, output_tokens=args.get("outputTokens"),
                           operation_id=operation_id, door=door)
             return self._json(200, {"schemaVersion": 1, **reply})

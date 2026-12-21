@@ -427,14 +427,23 @@ def run_stdio_probe_live(binary: Path) -> dict[str, Any]:
     return asyncio.run(stdio_probe.probe(str(binary)))
 
 
+def run_sealed_writer_wire_check_live(binary: Path) -> dict[str, Any]:
+    """Run the zero-network loopback sealed_writer wire-capture guard live on `binary`."""
+    import oc_upgrade_checks
+
+    return oc_upgrade_checks.check_claude_sealed_writer_wire(binary)
+
+
 def _require_live_mark_good_checks(
     binary: Path,
     *,
     author_note_33_checker: Any = None,
     stdio_checker: Any = None,
+    wire_checker: Any = None,
 ) -> dict[str, Any]:
     an33_fn = run_author_note_33_live if author_note_33_checker is None else author_note_33_checker
     stdio_fn = run_stdio_probe_live if stdio_checker is None else stdio_checker
+    wire_fn = run_sealed_writer_wire_check_live if wire_checker is None else wire_checker
     try:
         an33 = an33_fn(binary)
     except Exception as exc:
@@ -449,14 +458,21 @@ def _require_live_mark_good_checks(
     if not isinstance(stdio, dict) or stdio.get("ok") is not True:
         reason = stdio.get("reason") if isinstance(stdio, dict) else f"unreadable result {stdio!r}"
         raise Refused(f"stdio_probe_failed: {reason or 'unknown result'}")
-    return {"author_note_33": an33, "stdio_probe": stdio}
+    try:
+        wire = wire_fn(binary)
+    except Exception as exc:
+        raise Refused(f"sealed_writer_wire_check_failed: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(wire, dict) or wire.get("ok") is not True:
+        reason = wire.get("reason") if isinstance(wire, dict) else f"unreadable result {wire!r}"
+        raise Refused(f"sealed_writer_wire_check_failed: {reason or 'unknown result'}")
+    return {"author_note_33": an33, "stdio_probe": stdio, "sealed_writer_wire": wire}
 
 
 # @beacon[
 #   id=opc@claude_version.cmd_mark_good,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Runs Author note 33 checks and stdio_probe FIFO stdio check live before recording a version as known-good (refusing visibly on failure or unknown result), keeps up to 2 atomic binary copies, and writes claude-code-known-good.json.,
+#   comment=Runs Author note 33 checks, stdio_probe FIFO stdio check, and sealed_writer loopback wire-capture guard live before recording a version as known-good (refusing visibly on failure or unknown result), keeps up to 2 atomic binary copies, and writes claude-code-known-good.json.,
 # ]
 def cmd_mark_good(
     paths: Paths,
@@ -468,6 +484,7 @@ def cmd_mark_good(
     state_root: str | None = None,
     author_note_33_checker: Any = None,
     stdio_checker: Any = None,
+    wire_checker: Any = None,
 ) -> int:
     version = version or current_version(paths)
     if not version:
@@ -481,6 +498,7 @@ def cmd_mark_good(
         binary,
         author_note_33_checker=author_note_33_checker,
         stdio_checker=stdio_checker,
+        wire_checker=wire_checker,
     )
     record = load_record(paths)
     record["good"] = [entry for entry in record["good"] if entry["version"] != version]
@@ -675,8 +693,9 @@ def cmd_check(
     out=print,
     author_note_33_checker: Any = None,
     stdio_checker: Any = None,
+    wire_checker: Any = None,
 ) -> int:
-    """`check [TARGET]`: runs native_check, Author note 33 checks, and stdio_probe FIFO check (advisory display)."""
+    """`check [TARGET]`: runs native_check, Author note 33, stdio_probe, and sealed-writer wire capture (advisory display)."""
     import native_check
 
     real_state_root = Path(state_root) if state_root else native_check.state_dir()
@@ -687,11 +706,18 @@ def cmd_check(
             return 1
         an33_fn = run_author_note_33_live if author_note_33_checker is None else author_note_33_checker
         stdio_fn = run_stdio_probe_live if stdio_checker is None else stdio_checker
+        wire_fn = run_sealed_writer_wire_check_live if wire_checker is None else wire_checker
         an33 = an33_fn(binary)
         stdio = stdio_fn(binary)
+        wire = wire_fn(binary)
         out(f"author-note-33:    {'ok' if isinstance(an33, dict) and an33.get('ok') else 'fail'} ({an33})")
         out(f"stdio-probe:       {'ok' if isinstance(stdio, dict) and stdio.get('ok') else 'fail'} ({stdio})")
-        return 0 if (isinstance(an33, dict) and an33.get("ok") and isinstance(stdio, dict) and stdio.get("ok")) else 1
+        out(f"sealed-writer-wire:{'ok' if isinstance(wire, dict) and wire.get('ok') else 'fail'} ({wire})")
+        return 0 if (
+            isinstance(an33, dict) and an33.get("ok")
+            and isinstance(stdio, dict) and stdio.get("ok")
+            and isinstance(wire, dict) and wire.get("ok")
+        ) else 1
 
     if target is not None and Path(target).is_file():
         name = Path(target).name

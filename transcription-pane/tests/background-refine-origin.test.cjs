@@ -75,7 +75,8 @@ function desktop() {
     }
     if (url === '/api/note-writer' || url.startsWith('https://')) {
       const sent = JSON.parse(options.body);
-      const user = sent.messages ? JSON.stringify(sent.messages) : String(sent.user ?? '');
+      const user = sent.messages ? JSON.stringify(sent.messages)
+        : (Array.isArray(sent.user) ? sent.user.map(b => b.text || '').join('') : String(sent.user ?? ''));
       return new Promise(resolve => gates.push({user, release: text => resolve(json({schemaVersion:1, text}))}));
     }
     throw new Error('unexpected offline request ' + url);
@@ -257,7 +258,8 @@ function phone() {
       }
       if (url === '/api/note-writer' || url.startsWith('https://')) {
         const sent = JSON.parse(options.body);
-        const user = sent.messages ? JSON.stringify(sent.messages) : String(sent.user ?? '');
+        const user = sent.messages ? JSON.stringify(sent.messages)
+          : (Array.isArray(sent.user) ? sent.user.map(b => b.text || '').join('') : String(sent.user ?? ''));
         return new Promise((resolve, reject) => {
           gates.push({user, release: text => resolve(json({schemaVersion:1, text}))});
           // The real provider transport aborts with Cancel; the inert model rejects the one held call and posts nothing.

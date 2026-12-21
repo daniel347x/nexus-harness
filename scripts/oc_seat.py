@@ -1594,7 +1594,7 @@ def _start_engine_session(
     reply_out: dict[str, Any] | None = None,
     sealed_writer: bool = False,
     output_tokens: int | None = None,
-    one_shot_user: str | None = None,
+    one_shot_user: str | list[dict[str, Any]] | None = None,
     start_key: str | None = None,
     until: float | None = None,
     check_in_s: int | None = None,
@@ -1649,12 +1649,16 @@ def _start_engine_session(
                 oc_backend.EXIT_ERROR,
                 code="invalid_argument",
             )
-        if not (isinstance(one_shot_user, str) and one_shot_user.strip()):
+        from claude_headless.launch import validate_one_shot_user
+
+        try:
+            one_shot_user = validate_one_shot_user(one_shot_user)
+        except ValueError as err:
             raise oc_backend.SeatError(
-                "❌ invalid_argument: sealed_writer requires a non-empty one_shot_user string",
+                f"❌ invalid_argument: sealed_writer invalid one_shot_user: {err}",
                 oc_backend.EXIT_ERROR,
                 code="invalid_argument",
-            )
+            ) from None
     else:
         if one_shot_user is not None:
             raise oc_backend.SeatError(
@@ -2186,7 +2190,7 @@ def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host:
 #   id=oc-seat@dispatch_two_tx,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=Admitted two-transaction dispatch with I-3/X11 authority and explicit successfully attested app_act; _start_engine_session installs explicit OpenCode directory and InstructionEntry before Tx1/M1. Normalizes standing_role via _normalize_standing_role_cli to exact role:<name> without double-prefixing. Core sessions.waiter_address_for owns default auto-ring destination (held seat when seated, else raw caller id), with ring_to returned on every path. Optional OpenCode fork --base --variant override executes begin/complete_opencode_model_switch and shared oc_client.oc_switch_model inside try: after Tx1 and before M1, retaining close/interrupt cleanup on failure, standing binds, refusal cleanup, and sealed Claude writer passthrough and close.,
+#   comment=Admitted two-transaction dispatch with I-3/X11 authority and explicit successfully attested app_act; _start_engine_session installs explicit OpenCode directory and InstructionEntry before Tx1/M1. Normalizes standing_role via _normalize_standing_role_cli to exact role:<name> without double-prefixing. Core sessions.waiter_address_for owns default auto-ring destination (held seat when seated, else raw caller id), with ring_to returned on every path. Optional OpenCode fork --base --variant override executes begin/complete_opencode_model_switch and shared oc_client.oc_switch_model inside try: after Tx1 and before M1, retaining close/interrupt cleanup on failure, standing binds, refusal cleanup, and sealed Claude writer typed body (str or validated semantic text blocks) passthrough and close.,
 # ]
 def dispatch_two_tx(
     *,
@@ -2196,7 +2200,7 @@ def dispatch_two_tx(
     role: str,
     program: str | None,
     socket: str | None,
-    body: str | Callable[[str], str],
+    body: str | list[dict[str, Any]] | Callable[[str], str],
     m1_key: str,
     delivery: str = "steer",
     parent: str | None = None,
@@ -2317,12 +2321,16 @@ def dispatch_two_tx(
                 oc_backend.EXIT_ERROR,
                 code="invalid_argument",
             )
-        if not (isinstance(body, str) and body.strip()):
+        from claude_headless.launch import validate_one_shot_user
+
+        try:
+            body = validate_one_shot_user(body)
+        except ValueError as err:
             raise oc_backend.SeatError(
-                "❌ invalid_argument: sealed_writer requires a non-empty user body string",
+                f"❌ invalid_argument: sealed_writer invalid user body: {err}",
                 oc_backend.EXIT_ERROR,
                 code="invalid_argument",
-            )
+            ) from None
         if not (isinstance(m1_key, str) and m1_key.strip()):
             raise oc_backend.SeatError(
                 "❌ invalid_argument: sealed_writer requires a non-empty m1_key (operationId start_key)",

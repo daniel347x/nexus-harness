@@ -1896,7 +1896,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Launch Claude generation 1 with pre-effect role_policy validation (non-sealed launches when launch_builder is None), host-owned bound preflight and atomic session birth: accept an explicit app_act only from the established peer-attested App, pass it through F1 X1 for immutable recording, and preserve caller checks, job starts, sealed writers, snapshots, FIFO spawn and initialization.,
+    #   comment=Launch Claude generation 1 with pre-effect role_policy validation (non-sealed launches when launch_builder is None), host-owned bound preflight and atomic session birth: accept an explicit app_act only from the established peer-attested App, pass it through F1 X1 for immutable recording, validate typed one_shot_user (plain string or semantic text-block list with <=1 cache mark) for sealed writers, and preserve caller checks, job starts, snapshots, FIFO spawn and initialization.,
     # ]
     async def launch(
         self,
@@ -1931,7 +1931,7 @@ class Host:
         attested_peer: str | None = None,
         sealed_writer: bool = False,
         output_tokens: int | None = None,
-        one_shot_user: str | None = None,
+        one_shot_user: str | list[dict[str, Any]] | None = None,
         start_key: str | None = None,
         app_act: str | None = None,
     ) -> dict[str, Any]:
@@ -1967,9 +1967,12 @@ class Host:
             not isinstance(start_key, str) or not start_key.strip() or start_key != start_key.strip()
         ):
             raise SendBusy("invalid_argument", "start_key must be a non-empty stripped string")
+        validated_one_shot_user: str | list[dict[str, Any]] | None = None
         if sealed_writer:
-            if not isinstance(one_shot_user, str) or not one_shot_user.strip():
-                raise SendBusy("invalid_argument", "sealed_writer=True requires a non-empty one_shot_user")
+            try:
+                validated_one_shot_user = launch_mod.validate_one_shot_user(one_shot_user)
+            except ValueError as err:
+                raise SendBusy("invalid_argument", f"sealed_writer=True invalid one_shot_user: {err}") from None
             if role != "worker":
                 raise SendBusy("invalid_argument", f"sealed_writer=True requires role='worker', got {role!r}")
             if type(close_on_done) is not int or close_on_done != 1:
@@ -2277,12 +2280,12 @@ class Host:
                 "child process witness unavailable for one-shot writer",
                 extra={"execution_id": execution_id, "generation": 1},
             )
-        assert one_shot_user is not None
+        assert validated_one_shot_user is not None
         return await self._await_one_shot_writer(
             session,
             execution_id=execution_id,
             witness_dict=witness_dict,
-            one_shot_user=one_shot_user,
+            one_shot_user=validated_one_shot_user,
             launch_reply=launch_reply,
         )
 
@@ -2292,7 +2295,7 @@ class Host:
         *,
         execution_id: str,
         witness_dict: dict[str, Any],
-        one_shot_user: str,
+        one_shot_user: str | list[dict[str, Any]],
         launch_reply: dict[str, Any],
     ) -> dict[str, Any]:
         """Await one sealed one-shot Claude writer turn outside launch_lock; stop generation cleanly in finally."""
@@ -2330,9 +2333,10 @@ class Host:
                     "native Claude process exited before emitting a result frame",
                     extra={"execution_id": execution_id, "generation": 1},
                 )
+            content = launch_mod.format_one_shot_user_content(one_shot_user)
             payload = {
                 "type": "user",
-                "message": {"role": "user", "content": one_shot_user},
+                "message": {"role": "user", "content": content},
             }
             session._enqueue_raw(
                 (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"),

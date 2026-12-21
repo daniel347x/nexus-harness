@@ -245,7 +245,7 @@
   //   id=opc-pane@callOnce,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One inference transport for Refine and both block writers. The selected provider owns endpoint model thinking output allowance billing and cancellation; only selected Claude uses /api/note-writer. The explicit responseKind keeps cleanup echo checking with Refine and block source accounting with the writer. Server note_parts pass through unchanged for the note owner to validate. No alternate provider or request timer.,
+  //   comment=One inference transport for Refine and both block writers. The selected provider owns endpoint model thinking output allowance billing and cancellation; only selected Claude uses /api/note-writer, sending one typed user field (semantic {text, cache?: true} block array when anthropicUser is present with zero CLI TTL policy, else plain user string for non-block callers). The explicit responseKind keeps cleanup echo checking with Refine and block source accounting with the writer. Server note_parts pass through unchanged for the note owner to validate. No alternate provider or request timer.,
   // ]
   async function callOnce(options, dependencies = {}) {
     const { provider: p, model, apiKey, system, user, anthropicUser, responseKind = 'refine',
@@ -292,10 +292,13 @@
             write: Number.isInteger(details.cache_write_tokens) ? details.cache_write_tokens : null } } : {}) };
       }
       const effort = lvl === 'xhigh' && /claude-(opus|sonnet)-4-6(?![0-9])/.test(model) ? 'high' : lvl;
+      const userPayload = Array.isArray(anthropicUser) && anthropicUser.length
+        ? anthropicUser.map(block => ({ text: block.text, ...(block.cache_control ? { cache: true } : {}) }))
+        : user;
       const resp = await transport(ENDPOINT.anthropic, {
         method: 'POST', cache: 'no-store', credentials: 'same-origin', signal: ctrl.signal,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ schemaVersion: 1, system, user, model, effort,
+        body: JSON.stringify({ schemaVersion: 1, system, user: userPayload, model, effort,
           ...(Number.isInteger(outputTokens) ? { outputTokens } : {}) }),
       });
       const j = await resp.json().catch(() => null);

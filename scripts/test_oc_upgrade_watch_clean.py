@@ -346,7 +346,7 @@ def test_claude_version_live_mark_good_and_no_fallbacks(tmp_path: Path) -> None:
     with pytest.raises(claude_version.Refused, match="no known-good version"):
         claude_version.choose_target(paths, None)
 
-    # mark-good refuses visibly on failed or unknown Author note 33 or stdio_probe check.
+    # mark-good refuses visibly on failed or unknown Author note 33, stdio_probe, or sealed_writer wire check.
     with pytest.raises(claude_version.Refused, match="author_note_33_check_failed"):
         claude_version.cmd_mark_good(
             paths,
@@ -355,6 +355,7 @@ def test_claude_version_live_mark_good_and_no_fallbacks(tmp_path: Path) -> None:
             out=lambda _m: None,
             author_note_33_checker=lambda _b: {"ok": False, "reason": "missing withheld field"},
             stdio_checker=lambda _b: {"ok": True},
+            wire_checker=lambda _b: {"ok": True},
         )
     with pytest.raises(claude_version.Refused, match="stdio_probe_failed"):
         claude_version.cmd_mark_good(
@@ -364,10 +365,21 @@ def test_claude_version_live_mark_good_and_no_fallbacks(tmp_path: Path) -> None:
             out=lambda _m: None,
             author_note_33_checker=lambda _b: {"ok": True},
             stdio_checker=lambda _b: {"ok": None, "reason": "unknown"},
+            wire_checker=lambda _b: {"ok": True},
+        )
+    with pytest.raises(claude_version.Refused, match="sealed_writer_wire_check_failed"):
+        claude_version.cmd_mark_good(
+            paths,
+            "2.1.346",
+            None,
+            out=lambda _m: None,
+            author_note_33_checker=lambda _b: {"ok": True},
+            stdio_checker=lambda _b: {"ok": True},
+            wire_checker=lambda _b: {"ok": False, "reason": "5 breakpoints exceeds 4"},
         )
     assert not paths.record.exists()
 
-    # mark-good succeeds when both live checks pass, keeping a SHA-256-indexed copy.
+    # mark-good succeeds when all live checks pass, keeping a SHA-256-indexed copy.
     lines: list[str] = []
     rc = claude_version.cmd_mark_good(
         paths,
@@ -377,6 +389,7 @@ def test_claude_version_live_mark_good_and_no_fallbacks(tmp_path: Path) -> None:
         state_root=str(tmp_path / "verdicts"),
         author_note_33_checker=lambda _b: {"ok": True},
         stdio_checker=lambda _b: {"ok": True},
+        wire_checker=lambda _b: {"ok": True},
     )
     assert rc == 0
     assert claude_version.choose_target(paths, None) == "2.1.300"

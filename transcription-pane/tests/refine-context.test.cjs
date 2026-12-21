@@ -22,7 +22,7 @@ function request(f) {
   const calls = providerCalls(f);
   assert.equal(calls.length, 1, f.el('status').textContent);
   const body = calls[0][1];
-  return body.messages ? contentText(body.messages.at(-1).content) : body.user; // the subscription route sends the exact user string
+  return body.messages ? contentText(body.messages.at(-1).content) : contentText(body.user); // the subscription route sends typed user string or semantic blocks
 }
 function systemPrompt(f) {
   const calls = providerCalls(f);

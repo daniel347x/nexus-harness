@@ -347,7 +347,7 @@ test('U31-P8 host jobs read fresh context',async()=>{
   const f=u31Desktop();f.box.value='first raw words';await f.api.refine();
   f.grow();f.box.value='second raw words';await f.api.refine();
   assert.equal(f.seen.contexts.length,2);
-  assert.match(f.seen.calls[0].user,/Conversation turn 1/);
+  assert.match(contentText(f.seen.calls[0].user),/Conversation turn 1/);
   assert.match(f.seen.calls[1].user,/Conversation turn 2/);
   assert.equal(f.api.readOriginals()[0].text,'second raw words');
 });
@@ -424,7 +424,7 @@ for (const chain of [false,true]) test(`U31-P8 background job keeps Manager A du
   assert.equal(f.box.value,'new dictation for Manager B');
   assert.equal(f.api.state.claudeTarget.executionId,B.executionId);
   assert.ok(f.seen.contexts.every(u=>u.searchParams.get('targetRef') === A.targetRef));
-  assert.match(f.seen.calls[0].user,/Conversation turn 1/);
+  assert.match(contentText(f.seen.calls[0].user),/Conversation turn 1/);
   if (chain) {
     assert.equal(posts.length,1);
     assert.equal(posts[0].target,'session:'+A.targetRef);

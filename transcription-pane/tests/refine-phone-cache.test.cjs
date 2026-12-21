@@ -137,8 +137,9 @@ test('phone defaults to whole history and shows the API cache counts on its comp
   // The phone's current completion line for a finished Refine is m.js's Last Refine line
   // (recordLastRefine -> #m-last-refine); the cache counters themselves are unchanged.
   assert.match(f.el('m-last-refine').textContent,/cache: read 31K · wrote 1\.4K/);
-  assert.equal(typeof f.bodies[0].user,'string');
-  assert.match(f.bodies[0].user,/<chat-history>[\s\S]*Question 😀[\s\S]*<transcription>/);
+  assert.equal(Array.isArray(f.bodies[0].user),true);
+  assert.equal(f.bodies[0].user.filter(b=>b.cache===true).length,1);
+  assert.match(contentText(f.bodies[0].user),/<chat-history>[\s\S]*Question 😀[\s\S]*<transcription>/);
   assert.match(f.bodies[0].system,/RAW VOICE-DICTATED/);
 });
 
@@ -172,7 +173,7 @@ test('phone budgeted choice is explicit and malformed cache hints cannot block u
   assert.ok(requestText(f.bodies[1]).includes(history));
 });
 
-const requestText = body => body.messages ? contentText(body.messages[0].content) : String(body.user || '');
+const requestText = body => body.messages ? contentText(body.messages[0].content) : contentText(body.user || '');
 const kept = (f, raw) => {
   const w=f.words(), shown=f.composer.state().shown.main === f.id;
   assert.equal(w.text, raw, 'the one core pill keeps the words');

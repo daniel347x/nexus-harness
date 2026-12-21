@@ -2025,6 +2025,335 @@ def check_claude_author_note_33(binary: Path | None = None) -> dict:
     return {"ok": True, "reason": None, "checked": list(_AUTHOR_NOTE_33_READBACK_FIELDS)}
 
 
+_SEALED_WRITER_WIRE_SAMPLE_BLOCKS = [
+    {"text": "===== CHAT HISTORY (READ-ONLY) =====\n<chat-history>\n[USER]\nTurn 0"},
+    {"text": "\n\n---\n\n[ASSISTANT]\nTurn 1", "cache": True},
+    {"text": "\n</chat-history>\n\nDraft tail"},
+]
+
+
+def verify_sealed_writer_wire_body(
+    body: object,
+    *,
+    expected_blocks: list[dict] = _SEALED_WRITER_WIRE_SAMPLE_BLOCKS,
+    expected_ttl: str = "1h",
+    max_breakpoints: int = 4,
+) -> dict:
+    """Verify one captured POST /v1/messages body emitted by a sealed_writer Claude Code launch.
+
+    Asserts: (1) msg[0] preserves the structured user text blocks and caller cache_control verbatim,
+    (2) total cache_control breakpoints across system + messages <= max_breakpoints (4), and
+    (3) every cache_control breakpoint aligns to {"type": "ephemeral", "ttl": expected_ttl}.
+    """
+    if not isinstance(body, dict):
+        return {"ok": False, "reason": "captured /v1/messages body is not a JSON object"}
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
+        return {"ok": False, "reason": "captured /v1/messages body missing messages[0]"}
+    msg0 = messages[0]
+    if msg0.get("role") != "user":
+        return {"ok": False, "reason": f"messages[0].role is {msg0.get('role')!r}, expected 'user'"}
+    content0 = msg0.get("content")
+    if not isinstance(content0, list) or len(content0) != len(expected_blocks):
+        return {
+            "ok": False,
+            "reason": (
+                f"messages[0].content did not preserve {len(expected_blocks)} structured blocks "
+                f"(got {type(content0).__name__}"
+                + (f" len={len(content0)}" if isinstance(content0, list) else "")
+                + ")"
+            ),
+        }
+    expected_cc = {"type": "ephemeral", "ttl": expected_ttl}
+    user_bp = 0
+    for idx, (actual, expected) in enumerate(zip(content0, expected_blocks)):
+        if not isinstance(actual, dict) or actual.get("type") != "text" or actual.get("text") != expected["text"]:
+            return {"ok": False, "reason": f"messages[0].content[{idx}] text/type altered on the wire"}
+        actual_cc = actual.get("cache_control")
+        if expected.get("cache"):
+            if actual_cc != expected_cc:
+                return {
+                    "ok": False,
+                    "reason": f"messages[0].content[{idx}] cache_control is {actual_cc!r}, expected {expected_cc!r}",
+                }
+            user_bp += 1
+        elif actual_cc is not None:
+            return {
+                "ok": False,
+                "reason": f"messages[0].content[{idx}] carried unexpected cache_control {actual_cc!r}",
+            }
+
+    ttls: list[str | None] = []
+    locations: list[str] = []
+
+    def _collect(where: str, blocks: object) -> str | None:
+        if not isinstance(blocks, list):
+            return None
+        for idx, block in enumerate(blocks):
+            if not isinstance(block, dict):
+                continue
+            cc = block.get("cache_control")
+            if cc is None:
+                continue
+            if not isinstance(cc, dict) or cc.get("type") != "ephemeral":
+                return f"{where}[{idx}] cache_control is {cc!r}, expected ephemeral"
+            ttl = cc.get("ttl")
+            ttls.append(ttl if isinstance(ttl, str) else None)
+            locations.append(f"{where}[{idx}]")
+            if ttl != expected_ttl:
+                return f"{where}[{idx}] cache_control ttl is {ttl!r}, expected {expected_ttl!r} (TTL mismatch)"
+        return None
+
+    err = _collect("system", body.get("system"))
+    if err is not None:
+        return {"ok": False, "reason": err, "total_breakpoints": len(ttls), "user_breakpoints": user_bp, "ttls": ttls}
+    for m_idx, msg in enumerate(messages):
+        if isinstance(msg, dict):
+            err = _collect(f"messages[{m_idx}].content", msg.get("content"))
+            if err is not None:
+                return {
+                    "ok": False,
+                    "reason": err,
+                    "total_breakpoints": len(ttls),
+                    "user_breakpoints": user_bp,
+                    "ttls": ttls,
+                }
+
+    if len(ttls) > max_breakpoints:
+        return {
+            "ok": False,
+            "reason": f"total cache_control breakpoints {len(ttls)} exceeds Anthropic ceiling {max_breakpoints} ({', '.join(locations)})",
+            "total_breakpoints": len(ttls),
+            "user_breakpoints": user_bp,
+            "ttls": ttls,
+            "locations": locations,
+        }
+    return {
+        "ok": True,
+        "reason": None,
+        "total_breakpoints": len(ttls),
+        "user_breakpoints": user_bp,
+        "ttls": ttls,
+        "locations": locations,
+    }
+
+
+# @beacon[
+#   id=oc-upgrade@check_claude_sealed_writer_wire,
+#   slice_labels=opc-basic,opc-runtime-compat,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=Zero-network credential-free loopback wire-capture CLI upgrade guard for sealed_writer: launches the candidate Claude Code binary via real launch.build_launch(sealed_writer=True) against a local 127.0.0.1 mock /v1/messages endpoint, sends structured stream-json user blocks from format_one_shot_user_content, and verifies <=4 total breakpoints, verbatim caller cache_control preservation, and 1h TTL alignment.,
+# ]
+def check_claude_sealed_writer_wire(binary: Path, *, timeout_seconds: float = 45.0) -> dict:
+    """Run an isolated loopback /v1/messages wire capture of `binary` under `build_launch(sealed_writer=True)`."""
+    import http.server
+    import os
+    import select
+    import subprocess
+    import tempfile
+    import threading
+    import time
+    import uuid
+    from claude_headless import launch as launch_mod
+
+    bin_path = Path(binary)
+    if not bin_path.is_file() or bin_path.stat().st_size == 0:
+        return {"ok": False, "reason": f"candidate binary unreadable or empty: {bin_path}"}
+
+    captured: list[dict] = []
+    sse_events = [
+        ("message_start", {
+            "type": "message_start",
+            "message": {
+                "id": "msg_wire_guard",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-5-5",
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        }),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "OK"}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    sse_bytes = "".join(f"event: {ev}\ndata: {json.dumps(data)}\n\n" for ev, data in sse_events).encode("utf-8")
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length > 0 else b""
+            if self.path.startswith("/v1/messages"):
+                try:
+                    captured.append(json.loads(raw.decode("utf-8")))
+                except (ValueError, UnicodeError):
+                    captured.append({"_raw_parse_error": True})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse_bytes)))
+                self.end_headers()
+                self.wfile.write(sse_bytes)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    httpd.daemon_threads = True
+    port = httpd.server_address[1]
+    srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    srv_thread.start()
+    proc: subprocess.Popen | None = None
+    tmp_root = Path(tempfile.mkdtemp(prefix="claude-wire-guard-"))
+    try:
+        root = tmp_root
+        home = root / "home"
+        cfg = root / "config"
+        cwd = root / "cwd"
+        run_dir = root / "run"
+        for d in (home, cfg, cwd, run_dir):
+            d.mkdir(mode=0o700)
+        spec = launch_mod.build_launch(
+            run_dir,
+            native_uuid=str(uuid.uuid4()),
+            cwd=str(cwd),
+            model="claude-haiku-5-5",
+            effort="low",
+            system_prompt="You are a wire-capture guard probe.",
+            account={"label": "wire-probe", "config_dir": str(cfg), "identity": "wire-probe", "epoch": 1},
+            environ={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"},
+            sealed_writer=True,
+        )
+        argv = [str(bin_path), *spec["argv"][1:]]
+        env = {
+            **spec["env"],
+            "HOME": str(home),
+            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+            "ANTHROPIC_API_KEY": "sk-ant-local-wire-guard-dummy",
+            "DISABLE_TELEMETRY": "1",
+            "DISABLE_AUTOUPDATER": "1",
+            "DISABLE_ERROR_REPORTING": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        }
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        deadline = time.monotonic() + float(timeout_seconds)
+        init_rid = str(uuid.uuid4())
+        proc.stdin.write(
+            (json.dumps({
+                "type": "control_request",
+                "request_id": init_rid,
+                "request": {"subtype": "initialize"},
+            }) + "\n").encode("utf-8")
+        )
+        proc.stdin.flush()
+
+        user_sent = False
+        got_result = False
+        buf = bytearray()
+        fd = proc.stdout.fileno()
+        while time.monotonic() < deadline and not got_result:
+            remaining = max(0.05, deadline - time.monotonic())
+            ready, _, _ = select.select([fd], [], [], min(0.5, remaining))
+            if not ready:
+                if proc.poll() is not None:
+                    break
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    break
+                raw_line = bytes(buf[:nl])
+                del buf[:nl + 1]
+                try:
+                    frame = json.loads(raw_line.decode("utf-8"))
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                if (
+                    not user_sent
+                    and frame.get("type") == "control_response"
+                    and isinstance(frame.get("response"), dict)
+                    and frame["response"].get("request_id") == init_rid
+                ):
+                    content = launch_mod.format_one_shot_user_content(_SEALED_WRITER_WIRE_SAMPLE_BLOCKS)
+                    proc.stdin.write(
+                        (json.dumps({
+                            "type": "user",
+                            "message": {"role": "user", "content": content},
+                        }) + "\n").encode("utf-8")
+                    )
+                    proc.stdin.flush()
+                    user_sent = True
+                elif frame.get("type") == "result":
+                    got_result = True
+                    break
+        if not captured:
+            stderr_tail = ""
+            if proc.poll() is not None and proc.stderr is not None:
+                stderr_tail = proc.stderr.read().decode("utf-8", "replace")[-400:]
+            return {
+                "ok": False,
+                "reason": f"no /v1/messages request captured within {timeout_seconds:g}s"
+                          + (f" (stderr: {stderr_tail})" if stderr_tail else ""),
+            }
+        return verify_sealed_writer_wire_body(
+            captured[0],
+            expected_blocks=_SEALED_WRITER_WIRE_SAMPLE_BLOCKS,
+            expected_ttl=launch_mod.SEALED_WRITER_CACHE_TTL,
+        )
+    except Exception as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+    finally:
+        if proc is not None:
+            try:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+        httpd.shutdown()
+        httpd.server_close()
+        import shutil
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
 # @beacon[
 #   id=oc-upgrade@check_claude_initialize_scope,
 #   slice_labels=opc-basic,opc-runtime-compat,

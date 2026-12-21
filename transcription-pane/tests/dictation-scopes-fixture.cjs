@@ -126,7 +126,7 @@ function page(options = {}) {
     return { getTracks: () => [track], getAudioTracks: () => [track] };
   } };
   const userText = body => (body.messages || []).map(m => typeof m.content === 'string' ? m.content : (m.content || []).map(b => b.text || '').join('')).join('\n')
-    || String(body.user ?? '');
+    || (Array.isArray(body.user) ? body.user.map(b => b.text || '').join('') : String(body.user ?? ''));
   // Read the real writer prompt prefixes after boot. Output allowance is shared by
   // all inference jobs, so it cannot distinguish Refine from a block writer.
   let writerSystems = [];

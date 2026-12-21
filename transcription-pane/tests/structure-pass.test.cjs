@@ -582,7 +582,8 @@ test('✕ Cancel send in each of its three paths: nothing is sent, the draft sta
 
 // The standard Refine's exact request (built request and HTTP body), hashed; recorded on main c453bfa0 before Leg 5,
 // re-recorded for the deliberate prompt changes since (heading guidance, the emoji grant, the "gonna" and "gotta" spelling fixes).
-const GOLDEN = { whole: 'eeec3bc6ff729c9d', chunk: 'c457af5b081b0cc1', reply: 'dec7c273f9465ded', note: '39dca89ead8f8501', view: '1b6a98578e05bee8' };
+// Re-recorded for Revision 2 ([ap:0WJZ5O]): request itself is unchanged; /api/note-writer body.user now carries semantic text blocks.
+const GOLDEN = { whole: '722ea065dddc03a6', chunk: 'e277ce0104a83e02', reply: '693506249cd339c3', note: 'e6515e122aae9a16', view: '11904e99697bcee3' };
 test('the standard Refine request is byte for byte what main sent before the structure pass', async () => {
   const fresh = load(), c = fresh.core, p = fresh.parts;
   const turns = ['[USER]\nPlease look at the cache.', '[ASSISTANT]\nThe cache reads 97% from the second call 😀.', '[USER]\nGood; now the structure pass.'];

@@ -28,6 +28,7 @@ import time
 import uuid
 
 import model_catalog  # the one models catalog: no model or effort list lives here
+from claude_headless.launch import validate_one_shot_user as validate_user
 
 _REPO = Path(__file__).resolve().parent.parent
 SYSTEM_LIMIT = 64 * 1024    # UTF-8 bytes; the system prompt is one argv string (Linux caps one at 128 KiB)
@@ -166,7 +167,7 @@ def _seat_error_to_writer(error) -> WriterError:
 #   id=opc-pane@note_writer.admitted_start,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=The writer's one Claude seam forwards optional default-false job intent through dispatch_two_tx and peer-verified Host.launch. Dan-door App callers keep the explicit note_writer act; ordinary callers keep I-3 admission. Sealed output, cancellation, named errors and row-backed model/account replies stay on the same owner.,
+#   comment=The writer's one Claude seam forwards typed user (plain string or validated semantic text-block list) and optional default-false job intent through dispatch_two_tx and peer-verified Host.launch. Dan-door App callers keep the explicit note_writer act; ordinary callers keep I-3 admission. Sealed output, cancellation, named errors and row-backed model/account replies stay on the same owner.,
 # ]
 def admitted_start(
     *,
@@ -190,6 +191,10 @@ def admitted_start(
     """Start one sealed Claude writer through the existing App, I-3 or explicitly requested listed-job owner."""
     if gone is not None and gone():
         raise WriterError(499, 'gone', 'the page went away; no call started', detail_code='writer_cancelled_gone')
+    try:
+        validated_user = validate_user(user)
+    except ValueError as err:
+        raise WriterError(400, 'schema', str(err), detail_code='writer_invalid_request') from None
     if operation_id is None:
         op_id = str(uuid.uuid4())
     elif isinstance(operation_id, str) and operation_id.strip():
@@ -224,7 +229,7 @@ def admitted_start(
             role='worker',
             program=None,
             socket=None,
-            body=user,
+            body=validated_user,
             system_prompt=system,
             model=canonical_model,
             requested_model=canonical_model,
@@ -329,7 +334,7 @@ def _usage(value):
 #   id=opc-pane@note_writer.write,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Validate the shared model/effort/output grammar and use the one admitted Claude start, forwarding operation_id, door and explicitly requested job intent; the default keeps the old optional start callback shape. The explicit OpenCode stateless route, exact prompts, confirmed-or-None model truth, cancellation and WriterError meanings are unchanged.,
+#   comment=Validate the shared model/effort/output grammar and single typed user prompt (plain string or semantic text-block list with <=1 cache mark, refusing structured blocks loudly on OpenCode) and use the one admitted Claude start, forwarding operation_id, door and explicitly requested job intent; the default keeps the old optional start callback shape. The explicit OpenCode stateless route, exact prompts, confirmed-or-None model truth, cancellation and WriterError meanings are unchanged.,
 # ]
 def write(
     system,
@@ -358,19 +363,24 @@ def write(
         raise WriterError(400, 'schema', 'model must be a Claude model id or an enabled OpenCode provider/model', detail_code='writer_invalid_request') from None
     if not isinstance(system, str) or not system.strip() or len(system.encode('utf-8')) > SYSTEM_LIMIT or '\0' in system:
         raise WriterError(400, 'schema', 'the system prompt must be text up to 64 KiB', detail_code='writer_invalid_request')
-    if not isinstance(user, str) or not user.strip():
-        raise WriterError(400, 'schema', 'the prompt is empty', detail_code='writer_invalid_request')
+    try:
+        validated_user = validate_user(user)
+    except ValueError as err:
+        raise WriterError(400, 'schema', str(err), detail_code='writer_invalid_request') from None
     if gone is not None and gone():
         raise WriterError(499, 'gone', 'the page went away; no call started', detail_code='writer_cancelled_gone')
     if '/' in model:
+        if isinstance(validated_user, list):
+            raise WriterError(400, 'schema', 'structured cache blocks apply to the Claude route only',
+                              detail_code='writer_invalid_request')
         if output_tokens is not None:
             raise WriterError(400, 'schema', 'output tokens apply to the Claude route only',
                               detail_code='writer_invalid_request')
-        return _write_opencode(system, user, model, effort, gone=gone, clock=clock)
+        return _write_opencode(system, validated_user, model, effort, gone=gone, clock=clock)
     started = clock()
     answer = (start or admitted_start)(
         system=system,
-        user=user,
+        user=validated_user,
         model=model,
         effort=effort,
         output_tokens=output_tokens,

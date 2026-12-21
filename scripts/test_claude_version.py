@@ -27,7 +27,16 @@ STDIO_PROBE_SH = """if [ "$1" = "-p" ]; then
   while IFS= read -r line; do
     rid=$(printf '%s\\n' "$line" | sed -n 's/.*"request_id"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')
     [ -n "$rid" ] && printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\\n' "$rid"
-    case "$line" in *'"end_session"'*) exit 0 ;; esac
+    case "$line" in
+      *'"end_session"'*) exit 0 ;;
+      *'"type": "user"'*|*'"type":"user"'*)
+        if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
+          python3 -c 'import json,os,sys,urllib.request; msg=json.loads(sys.argv[1])["message"]; ttl=os.environ.get("CLAUDE_CODE_PROMPT_CACHE_TTL"); cc={"type":"ephemeral",**({"ttl":ttl} if ttl else {})}; body={"system":[{"type":"text","text":"billing"},{"type":"text","text":"sdk","cache_control":cc},{"type":"text","text":"prompt","cache_control":cc}],"messages":[msg,{"role":"system","content":[{"type":"text","text":"# Environment","cache_control":cc}]}]}; urllib.request.urlopen(urllib.request.Request(os.environ["ANTHROPIC_BASE_URL"]+"/v1/messages",data=json.dumps(body).encode(),headers={"Content-Type":"application/json"})).read()' "$line" >/dev/null 2>&1 || true
+          printf '{"type":"result","subtype":"success","is_error":false,"result":"OK"}\\n'
+          exit 0
+        fi
+        ;;
+    esac
   done
   exit 0
 fi

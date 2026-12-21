@@ -75,16 +75,21 @@ test('legacy or malformed optional boundaries never lose text, crop it or split 
   }
 });
 
-test('the subscription route carries the assembled system and user text as JSON, with no browser cache block', async () => {
+test('the subscription route carries semantic user blocks in the single typed user field, with <=1 cache mark and zero TTL policy', async () => {
   const f = anthropicHarness();
   const { result, body, request } = await f.send(2);
   assert.deepEqual(Object.keys(body).sort(), ['effort', 'model', 'outputTokens', 'schemaVersion', 'system', 'user']);
   assert.equal(body.schemaVersion, 1);
-  assert.equal(body.system, request.system); assert.equal(body.user, request.user);
+  assert.equal(body.system, request.system);
+  assert.equal(Array.isArray(body.user), true);
+  assert.equal(contentText(body.user), request.user);
+  assert.deepEqual(body.user.map(b => b.cache === true), [false, true, false]);
+  assert.equal(body.user.every(b => !Object.hasOwn(b, 'cache_control') && !Object.hasOwn(b, 'type')), true);
   assert.equal(body.model, 'claude-opus-5-5'); assert.equal(body.effort, 'medium'); assert.equal(body.outputTokens, 128000);
   assert.equal(result.text, 'clean');
   assert.deepEqual(JSON.parse(JSON.stringify(result.cache)), { read: 0, write: 1000 }, 'measured provider cache counts are kept');
   assert.equal(Object.hasOwn(body, 'messages'), false, 'no Anthropic message blocks leave the browser');
+  assert.equal(Object.hasOwn(body, 'userBlocks'), false, 'never send a duplicate sibling userBlocks field');
 });
 
 test('routers retain exact string bodies and do not invent a cache result', async () => {

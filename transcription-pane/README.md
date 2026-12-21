@@ -3242,14 +3242,18 @@ quiet pane-server restart through `start.sh restart`, then a pane page reload; n
 
 The `cache` row shows the last assistant turn's tokens and cache reads, straight from OpenCode's records.
 
-**Claude prompt caching** is the CLI's own and independent of that conversation metric. A Refine request is
-one exact system/user prompt posted to `POST /api/note-writer`; the pane server runs an admitted Claude Code session
-through U2-P5 (`Host.launch`) on the login selected for new work, so its native prefix caching applies with no cache-control markers,
-per-target memo or breakpoint bookkeeping in the browser. Full prompt still shows exactly the concatenated
-system/user text. Nothing is cached in the page, so a reload, edited history or changed model/thinking/prompts
-can only cause a normal cache miss, never an automatic crop, extra paid request or refusal.
-OpenRouter/DeepInfra retain their string-message request shapes; Read Aloud's OpenRouter Claude calls still
-carry their one-hour breakpoints.
+**Claude prompt caching** is coordinated between the browser's turn boundaries and the Claude host (`[ap:0WJZ5O]`).
+Refine, Structure, and Read Aloud post their existing turn-delimited semantic user blocks (`{ text }` / `{ text, cache: true }`,
+at most one cache mark before the volatile tail) in `POST /api/note-writer`'s single typed `user` field; plain non-block
+callers (block writers, View section titling) continue sending a plain `user` string. The pane server runs one admitted
+`sealed_writer` Claude Code session through U2-P5 (`Host.launch`) on the login selected for new work: `launch.py` pins
+`CLAUDE_CODE_PROMPT_CACHE_TTL=1h` and `Host._await_one_shot_writer` materializes the single 1-hour `cache_control` marker
+on the marked user block in Claude Code's `stream-json` input (keeping full `<chat-history>` in `role: "user"` within
+Anthropic's 4-breakpoint budget, so within-turn bursts hit the marked block and 1–19 new turns hit prior boundaries via
+Anthropic's 20-block lookback). Full prompt still shows the exact concatenated system/user text. Nothing is cached in the
+page, so a reload, edited history or changed model/thinking/prompts can only cause a normal cache miss, never an automatic
+crop, extra paid request or refusal. OpenRouter Claude calls (both Refine and Read Aloud, via `routerCache: true`) carry
+the same one-hour breakpoints in content parts; DeepInfra retains its string-message request shape.
 
 The desktop's cost line shows the call's measured **`cache: read 31K · wrote 1.4K`** from the subscription
 reply's own usage; the phone includes it in Refine's completion status. A cold call normally writes, the next
@@ -4141,14 +4145,14 @@ and read by ElevenLabs in a pop-over player.
   seam deduplication still uses the full prefix. These frame labels/tails never replace the complete saved words or
   Copy text. Each pass is saved the moment it lands and goes straight into the player's queue; the next pass is sent
   at once (not when the audio ends). A failure names the pass and keeps what was saved and plays.
-- **Prompt caching per provider** (measured 2026-10-26): a **Claude subscription** pass relies on the CLI's own native
-  caching and records those cache counts with no dollar cost. **OpenRouter** caches a Claude model only at Anthropic's own
-  breakpoints, which Refine's plain string prompt does not carry (0 cached tokens on a repeat); Read Aloud's calls
-  (`routerCache` in `refine-core.js` `callOnce`) send the same one-hour breakpoints in content parts there, so a
-  repeat read 10,459 of 10,828 tokens from the cache ($0.0038 instead of $0.0435). Refine's own OpenRouter call is
-  unchanged. **DeepInfra** caches a repeated prefix by itself (GLM-5.2: 7,424 of 7,547 tokens on a repeat). Read Aloud
-  records the routers' cache counts with their cost and a subscription pass's counts without one; Refine's cost line
-  shows none for routers, as before.
+- **Prompt caching per provider:** a **Claude subscription** pass sends the same turn-delimited semantic user blocks
+  through `POST /api/note-writer`, where the Claude host attaches the single 1-hour `cache_control` breakpoint and pins
+  `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`, recording measured cache counts with no dollar cost. **OpenRouter** caches a Claude
+  model at Anthropic's own breakpoints sent in content parts (`routerCache: true` in `refine-core.js` `callOnce`, used by
+  both Refine and Read Aloud; measured 2026-10-26 on Read Aloud: 10,459 of 10,828 tokens cached on repeat, $0.0038 vs
+  $0.0435, vs 0 cached tokens on a plain string prompt). **DeepInfra** caches a repeated prefix by itself (GLM-5.2:
+  7,424 of 7,547 tokens on a repeat). Read Aloud records the routers' cache counts with their cost and a subscription
+  pass's counts without one; Refine's cost line shows none for routers, as before.
 - **The prompt** has Refine's four-part structure and anti-injection order (`<chat-history>` · the `<message>` with its
   speaker · the final fence) and lives beside Refine's in `static/refine-defaults.js` (`READ_ALOUD_*`,
   `READ_ALOUD_PARTS`). Edit it in ⚙ Refine settings → 📜 Prompt, the four **Read aloud ·** parts; overrides are saved as
