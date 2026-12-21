@@ -16,7 +16,7 @@ flowchart TB
     end
 
     subgraph INPUTS["First-Class Sources (Zero Type-Label Scrapers · Zero Regex Classifiers)"]
-        ROOM["Room (I-4, engine.sqlite3)<br/>Room.programs (L2 filter) · Room.running_sessions ·<br/>L1 message provenance (author_kind, original_text,<br/>reply_segments_json, engine_turn_id) ·<br/>Desk rulings (Desk.settled_since / history via Room, L5)"]
+        ROOM["Room (I-4, engine.sqlite3)<br/>Room.programs (L2 filter) · Room.running_sessions ·<br/>L1 message provenance (author_kind, original_text,<br/>reply_segments_json, native_id) ·<br/>Desk L5 ingestion: Room.desk_seq_witness / Room.desk_changes_since"]
         ARCH["archive.sqlite3 (read-only · Unit 7 sole writer)<br/>memory/manager_turns.py reads reduced History<br/>(zero live-state inference)"]
         NAT["Pure engine readers (Unit 9):<br/>claude_records.queued_delivery · opencode_records · agy_records"]
     end
