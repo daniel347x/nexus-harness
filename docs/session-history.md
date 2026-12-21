@@ -15,7 +15,7 @@ Architecture: [native stores](architecture/opc-engine-stores.md), [purge and res
 | `~/.local/state/opencode-companion/history/archive.sqlite3` | `oc_history.py`, the sole writer of reduced History for all three engines. |
 | `‹library_dir›/history/session-history-YYYY-MM.jsonl.gz` | Verified period images used to rebuild History. |
 | `‹export_dir›/full-originals/YYYY-MM/` | Verified Claude and OpenCode full originals written before their live copies are purged. |
-| `engine.sqlite3` through Room | Session engine, recorded paths, program scope, close, marks, purge state, developer roots and snapshots. |
+| `engine.sqlite3` through Room | Session engine, recorded paths, program scope, stopped state and activity, marks, purge state, developer roots and snapshots. |
 
 The strict settings loader is `oc_history_settings.load`, reading `config/session-history.json`. The Manager Library is normally `/mnt/e/__daniel347x/__Files/ManagerLibrary`. Behavioral tests pass isolated paths for the archive, exports, Library, locks and measurements; a new HOME alone does not redirect an absolute Library path.
 
@@ -112,7 +112,17 @@ nothing and verifies neither reduced content nor a lossless backup.
 
 ## Purging a live copy
 
-The F2 purge is the one deletion route for rowed conversations. A close request records purge work through X6; a later sweep plans it, sends the plan to `role:inbox`, and executes only under Design §3.9's locked conditions. `history purge --key` is the explicit one-key door. A returned plan stays held until an explicit replan or apply; it is not silently reissued.
+The F2 purge is the one deletion route for rowed conversations. The automatic
+sweep selects recorded stopped sessions at the configured `retention_days`
+cutoff from `last_activity_at`, inserts pending rows and plans eligible targets
+with a notice to `role:inbox`. A later run acts only after that notice has passed
+and the current deletion checks still hold. Unset retention plans no new targets;
+recovery of an interrupted deletion remains separate.
+
+`history purge --key KEY` previews one target; add `--apply` to request the
+separate explicit purge. That route uses its existing explicit-purge checks,
+not automatic retention-age or plan-notice admission. A returned plan stays
+held until an explicit replan or apply; it is not silently reissued.
 
 `Room.trim_facts` and the F2 readers supply the facts. Keep marks, session stars, active messages, waiting rings, owed work, program scope, process state and recorded native use are not reconstructed from a ConductorState, socket text or a recent timestamp. A fact that reads `not known` holds the purge. A load or fork records its use through X12 before the native effect; the deleting phase fences conflicting acts.
 
