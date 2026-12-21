@@ -151,8 +151,8 @@ loops):
      `input_stream_not_known`, continues tailing `stdout.bin` from `read_offset`, and is never
      listed in `restart_drained_streams` on any later clean exit.
    - **`gone`:** attaches with exit already known (`health.warm.ended`), drains `stdout.bin` and
-      `stderr.bin` to EOF, committing durable frames under R32-1 and any uncommitted final end
-      once at successful EOF, before committing `sessions.record_drained` monotonically.
+     `stderr.bin` to EOF, committing durable frames under R32-1 and any uncommitted final end
+     once at successful EOF, before committing `sessions.record_drained` monotonically.
    - **`not known`** (or missing witness with non-null spool): records `session_id` in
      `health.warm.uncertain` and touches nothing (no signal, no drain, no close).
 

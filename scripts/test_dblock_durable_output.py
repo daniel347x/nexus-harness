@@ -117,9 +117,11 @@ def test_p1_claude_skips_71_frames_and_commits_facts_then_eof(world, tmp_path):
     pieces = list(map(_line, frames))
     session = _session(world, tmp_path, pieces=pieces)
     versions = []
+    cursors = []
     with Store.open(store.path) as other:
         def observe():
             versions.append(_version(other))
+            cursors.append(_row(other, session)["read_offset"])
             if len(versions) == 2:
                 # A real second writer takes the lock between A's first two frames.
                 with other.write("state") as tx:
@@ -130,6 +132,7 @@ def test_p1_claude_skips_71_frames_and_commits_facts_then_eof(world, tmp_path):
         assert len(set(versions[:72])) == 1, "The 71 fact-free frames must not commit."
         assert all(versions[i] != versions[i - 1] for i in (72, 73, 74))
         assert versions[74] == versions[75] == versions[76]
+        assert cursors[74:] == [sum(map(len, pieces[:74]))] * 3
         assert _version(other) != versions[-1], "Successful EOF commits the uncommitted tail."
         row = _row(other, session)
         assert row["read_offset"] == sum(map(len, pieces))
@@ -304,3 +307,92 @@ def test_p5_ended_replay_skips_control_act_and_commits_final_end_before_drain(wo
     with store.write(drain_write_modules()) as tx:
         sessions.record_drained(tx, session=session.execution_id, generation=1)
     assert _row(store, session)["drained_generation"] == 1
+
+
+@pytest.mark.parametrize("neon", [False, True])
+@pytest.mark.parametrize("ending", ["empty", "durable", "memory"])
+def test_eof_writes_only_an_uncommitted_tail(world, tmp_path, monkeypatch, neon, ending):
+    durable = {"id": "prompt", "result": {"stopReason": "end_turn"}} if neon else {"type": "result"}
+    pieces = [] if ending == "empty" else [_line(durable if ending == "durable" else _noise())]
+    session = _session(world, tmp_path, neon=neon, pieces=pieces)
+    actual = sessions.record_output
+    calls = []
+
+    def observed(tx, **kwargs):
+        calls.append(kwargs)
+        return actual(tx, **kwargs)
+
+    monkeypatch.setattr(sessions, "record_output", observed)
+    asyncio.run(session.stdout())
+    assert len(calls) == (0 if ending == "empty" else 1)
+    if ending == "memory":
+        assert calls[0]["context_at"] is None and not calls[0]["turn_ended"]
+
+
+@pytest.mark.parametrize("neon", [False, True])
+@pytest.mark.parametrize("final_commit", [False, True])
+def test_commit_failure_propagates_without_a_second_flush(world, tmp_path, monkeypatch, neon, final_commit):
+    store, _ = world
+    frame = _noise() if final_commit else (
+        {"id": "prompt", "result": {"stopReason": "end_turn"}} if neon else {"type": "result"}
+    )
+    session = _session(world, tmp_path, neon=neon, pieces=[_line(frame)])
+    calls = []
+
+    def refused(tx, **kwargs):
+        calls.append(kwargs)
+        raise OSError("Injected private output commit failure.")
+
+    monkeypatch.setattr(sessions, "record_output", refused)
+    with pytest.raises(OSError, match="Injected private output commit failure"):
+        asyncio.run(session.stdout())
+    assert len(calls) == 1
+    assert _row(store, session)["read_offset"] == 0
+    assert _row(store, session)["drained_generation"] is None
+
+
+@pytest.mark.parametrize("input_known,stopping", [(True, False), (False, False), (True, True)])
+def test_neon_permission_act_precedes_cursor_and_respects_existing_input_state(
+    world, tmp_path, monkeypatch, input_known, stopping,
+):
+    store, host = world
+    session = _session(world, tmp_path, neon=True)
+    session.input_stream_known = input_known
+    host.stopping = stopping
+    actual = sessions.record_output
+    calls = []
+
+    def observed(tx, **kwargs):
+        answer = session.writes.get_nowait()
+        assert answer["kind"] == "permission"
+        assert json.loads(answer["data"])["result"]["outcome"]["optionId"] == "allow"
+        calls.append(kwargs)
+        return actual(tx, **kwargs)
+
+    monkeypatch.setattr(sessions, "record_output", observed)
+    committed = session._project_frame({
+        "method": "session/request_permission", "id": "permission-1",
+        "params": {"options": [{"kind": "allow_once", "optionId": "allow"}]},
+    }, 100)
+    expected = input_known and not stopping
+    assert committed is expected and len(calls) == int(expected)
+    assert _row(store, session)["read_offset"] == (100 if expected else 0)
+
+
+def test_neon_setup_future_and_replaying_load_remain_memory_only(world, tmp_path):
+    store, _ = world
+    session = _session(world, tmp_path, neon=True)
+
+    async def scenario():
+        future = asyncio.get_running_loop().create_future()
+        session.pending["setup"] = future
+        session.control_rpcs.add("setup")
+        assert session._project_frame({"id": "setup", "result": {"ready": True}}, 50) is False
+        assert future.result() == {"ready": True}
+        session._replaying_load = True
+        assert session._project_frame({"method": "session/update", "params": {"update": {
+            "sessionUpdate": "usage_update", "used": 123, "size": 200000,
+        }}}, 100) is False
+
+    asyncio.run(scenario())
+    assert _row(store, session)["read_offset"] == 0
