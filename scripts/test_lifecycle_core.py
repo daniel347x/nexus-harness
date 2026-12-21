@@ -273,3 +273,41 @@ def test_p12a_act_stop_and_seal_retire_only_f5_owned_pointers():
         assert states[crashed] == ("returned", "sealed")
         assert states[live] == ("returned", "sealed")
         assert Room.over(store).session("cc-live", live=False)["data"]["live_state"] == "stopped"
+
+
+def test_p12a_act_stop_retires_deadline_when_no_work_owed_and_keeps_it_when_owed():
+    """Rev 5 §5.5 (M-27085): X22 retires deadline_id on act-stop iff owes_work is false; owed work keeps it."""
+    with _store() as store:
+        with store.write("state") as tx:
+            _primary(tx)
+            _seed(tx, "cc-unowed", role="worker")
+            _seed(tx, "cc-owed", role="worker")
+            _seed(tx, "cc-gone-unowed", role="worker")
+            dl_unowed = _message(tx, "deadline:cc-unowed:1", "role:inbox", kind="ring", wake="at:9999")
+            dl_owed = _message(tx, "deadline:cc-owed:1", "role:inbox", kind="ring", wake="at:9999")
+            dl_gone = _message(tx, "deadline:cc-gone-unowed:1", "role:inbox", kind="ring", wake="at:9999")
+            _message(
+                tx,
+                "proof:owed-input",
+                "cc-owed",
+                state="passed",
+                passed_to="cc-owed",
+                passed_seq=1,
+                passed_at=20.0,
+                generation=1,
+            )
+        with store.write("supervision") as tx:
+            for sid, head in (("cc-unowed", dl_unowed), ("cc-owed", dl_owed), ("cc-gone-unowed", dl_gone)):
+                tx.execute(
+                    "INSERT INTO session_supervision(session, deadline_n, deadline_id) VALUES (?, 1, ?)",
+                    (sid, head),
+                )
+        with store.write(park_write_modules()) as tx:
+            sessions.mark_stopped(tx, session="cc-unowed", cause="act", by="ses-primary", env={}, now=30.0)
+            sessions.mark_stopped(tx, session="cc-owed", cause="act", by="ses-primary", env={}, now=30.0)
+        with store.write("state") as tx:
+            sessions.mark_stopped(tx, session="cc-gone-unowed", cause="gone", actor="job:oc-lifecycle", now=30.0)
+        states = {row["id"]: (row["state"], row["returned_why"]) for row in store.read("SELECT * FROM messages")}
+        assert states[dl_unowed] == ("returned", "retired")
+        assert states[dl_owed] == ("waiting", None)
+        assert states[dl_gone] == ("waiting", None)

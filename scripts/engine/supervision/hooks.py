@@ -96,7 +96,7 @@ def _birth_default_auto_resume(
 #   id=engine.supervision.hooks@build_f5_fillers,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=F5 preserves its own deadline, base-gone and crash-recovery pointers and gates. X22 retires the base ring on our act; X7 retires both heads at seal. Deletion reads use Room.purge and propagate coverage failures, with no private purge reader or recipient-close reissue.,
+#   comment=F5 preserves its own deadline, base-gone and crash-recovery pointers and gates. X22 retires base_gone_id on our act and retires deadline_id when owes_work is false; X7 retires both heads at seal. Deletion reads use Room.purge and propagate coverage failures, with no private purge reader or recipient-close reissue.,
 # ]
 def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     """Build F5's bound Core hooks, using Room for deletion facts."""
@@ -480,7 +480,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     #   id=engine.supervision.hooks@x22_act_stop,
     #   slice_labels=opc-session-lifecycle,opc-mail,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Our stop act retires only F5's waiting base_gone_id ring as retired. Keep deadline_id while uncovered work is owed, do not re-route reports, and run no retirement for reconciliation's gone mark.,
+    #   comment=Our stop act retires F5's waiting base_gone_id ring as retired, and also retires deadline_id as retired when state_sessions.owes_work is false. Keep deadline_id while uncovered work is owed, do not re-route reports, and run no retirement for reconciliation's gone mark.,
     # ]
     def x22_act_stop(
         tx: Any,
@@ -490,7 +490,12 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         now: float,
     ) -> None:
         _ = parker
-        return _retire_heads(tx, session, ("base_gone_id",), "retired")
+        pointers: tuple[str, ...] = (
+            ("base_gone_id",)
+            if state_sessions.owes_work(tx, session)
+            else ("base_gone_id", "deadline_id")
+        )
+        return _retire_heads(tx, session, pointers, "retired")
 
     def x13_host_read(
         tx: Any,

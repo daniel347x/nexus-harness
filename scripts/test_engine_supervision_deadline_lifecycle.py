@@ -1747,7 +1747,7 @@ def test_refused_and_uncertain_report_delivery_stays_honest(tmp_path: Path) -> N
 
 
 def test_normal_finish_stops_future_deadline_recurrence(tmp_path: Path) -> None:
-    """A15: Coverage completion stops recurrence; an explicit stop alone preserves the waiting head."""
+    """A15: Coverage completion stops recurrence; rev 5 §5.5 act-stop retires unowed deadlines and keeps owed ones."""
     store = _open_full_store(tmp_path / "a15.sqlite3")
     try:
         _bootstrap_primary_and_inbox(store, now=1000.0)
@@ -1762,10 +1762,19 @@ def test_normal_finish_stops_future_deadline_recurrence(tmp_path: Path) -> None:
                 caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
                 start_args={"until": 5000.0}, now=1051.0,
             )
+            state_sessions.start(
+                tx, core_row=_core_row("ses-w-owed", role="worker", started_at=1052.0),
+                caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                start_args={"until": 5000.0}, now=1052.0,
+            )
         wm, _ = Mail(store, clock=lambda: 1055.0).send(
             kind="steer", body="work", key="a15:w:in", to="ses-w-done", env=_env_oc("ses-primary"), now=1055.0
         )
         _deliver_oc(store, int(wm["id"]), now=1056.0)
+        wm_owed, _ = Mail(store, clock=lambda: 1057.0).send(
+            kind="steer", body="owed work", key="a15:w-owed:in", to="ses-w-owed", env=_env_oc("ses-primary"), now=1057.0
+        )
+        _deliver_oc(store, int(wm_owed["id"]), now=1058.0)
         r_done = Room(store).deadline("ses-w-done")["data"]["deadline_id"]
         _deliver_oc(store, r_done, now=1600.0)  # historical delivered report
 
@@ -1778,12 +1787,16 @@ def test_normal_finish_stops_future_deadline_recurrence(tmp_path: Path) -> None:
         state_sessions.stop(store, caller=recipient_sid, covers=r_done, kind="waiting", env=_env_oc(recipient_sid), now=1700.0)
         assert Room(store).deadline("ses-w-done")["data"]["deadline_n"] == 1
 
-        # Locked §5.5: an explicit stop does not retire the subject's waiting deadline.
+        # Rev 5 §5.5 (M-27085): an explicit act-stop retires deadline_id when nothing is owed, and keeps it while owes_work holds.
         r_cls = Room(store).deadline("ses-w-close")["data"]["deadline_id"]
+        r_owed = Room(store).deadline("ses-w-owed")["data"]["deadline_id"]
         with store.write(close_write_modules()) as tx:
             state_sessions.mark_stopped(tx, session="ses-w-close", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=1710.0)
-        assert Room(store).message(r_cls)["data"]["state"] == "waiting"  # Locked §5.5.
-        assert Room(store).message(r_cls)["data"]["returned_why"] is None
+            state_sessions.mark_stopped(tx, session="ses-w-owed", cause="act", by="ses-primary", env=_env_oc("ses-primary"), now=1710.0)
+        assert Room(store).message(r_cls)["data"]["state"] == "returned"
+        assert Room(store).message(r_cls)["data"]["returned_why"] == "retired"
+        assert Room(store).message(r_owed)["data"]["state"] == "waiting"
+        assert Room(store).message(r_owed)["data"]["returned_why"] is None
     finally:
         store.close()
 
