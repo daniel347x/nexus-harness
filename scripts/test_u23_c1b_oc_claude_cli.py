@@ -11,7 +11,7 @@ from _test_u3_host_fixture import open_union_engine_store
 from engine import identity
 from engine.msg.store import Mail
 from engine.room import Room
-from engine.state import close_write_modules
+from engine.state import park_write_modules
 from engine.store import Store as EngineStore
 import oc_claude
 
@@ -28,6 +28,8 @@ def _seed(store, sid, *, role="worker", model=MODEL, **extra):
         "requested_model": REQUESTED_MODEL, "generation": 3, "pid": 99999999,
         "pid_start": 1, "boot_id": "private-test-boot", "holds_seat": 0,
         "covered_seq": 0, "close_on_done": 0, "program_kind": "freestanding",
+        # [ap:40QKKD] rev 5 §2.1: live sessions carry live_state='running'.
+        "live_state": "running",
         **extra,
     }
     with store.write("state") as tx:
@@ -177,9 +179,11 @@ def test_cancel_composes_x6_waits_for_passing_and_stops_integer_generation(world
             "UPDATE messages SET state = 'passing', passed_to = ?, generation = 3, claims = 1 WHERE id = ?",
             (sid, msg["id"]),
         )
+    # [ap:40QKKD] rev 5 §4.1/§5.5: X6 is deleted; stop_session composes F5 X22 under park_write_modules().
     exts = identity.load_extension_fillers()
-    assert exts.hooks_for("X6")
-    assert set(close_write_modules()) != {"state"}
+    assert exts.hooks_for("X6") == ()
+    assert exts.hooks_for("X22")
+    assert set(park_write_modules()) != {"state"}
     waiting = threading.Event()
     failures = []
     result = []
@@ -208,7 +212,9 @@ def test_cancel_composes_x6_waits_for_passing_and_stops_integer_generation(world
     try:
         waiting.wait()
         assert not failures
-        assert room.session(sid, live=False)["data"]["parked_reason"] == "everyday"
+        # [ap:40QKKD] rev 5 §2.1/§4.1: stop act writes live_state='stopped' and stop_act_generation=3 before waiting on passing.
+        row = room.session(sid, live=False)["data"]
+        assert (row["live_state"], row["stop_act_generation"], row["ended_by_act"]) == ("stopped", 3, True)
         assert host.calls == []
         with store.write("state") as tx:
             tx.execute("UPDATE messages SET state = 'passed' WHERE id = ?", (msg["id"],))
@@ -218,7 +224,7 @@ def test_cancel_composes_x6_waits_for_passing_and_stops_integer_generation(world
             tx.execute("UPDATE messages SET state = 'passed' WHERE id = ?", (msg["id"],))
         thread.join()
     assert not failures
-    assert (result[0]["route"], result[0]["changed"]) == ("park", True)
+    assert (result[0]["status"], result[0]["changed"]) == ("stopped", True)
     assert host.calls == [("close_session", {"session_id": sid, "generation": 3})]
     assert type(host.calls[0][1]["generation"]) is int
 
@@ -232,7 +238,9 @@ def test_cancel_refuses_manager_before_close_or_host_call(world):
         oc_claude.cancel(sid, store=store, host=host, env=ENV)
     assert error.value.code == "manager_refused"
     assert host.calls == []
-    assert room.session(sid, live=False)["data"]["close_requested_at"] is None
+    # [ap:40QKKD] rev 5 §2.1/§2.2: refused cancel leaves live_state='running', stop_act_generation=None, ended_by_act=False.
+    row = room.session(sid, live=False)["data"]
+    assert (row["live_state"], row["stop_act_generation"], row["ended_by_act"]) == ("running", None, False)
 
 
 @pytest.mark.parametrize(
@@ -249,33 +257,16 @@ def test_cancel_accepts_already_absent_and_orphans_ended(world, reply):
     host = _HostTransport(store, close_reply=reply)
     lines = []
     res = oc_claude.cancel(sid, "done", store=store, host=host, env=ENV, out=lines.append)
-    assert (res["route"], res["stopped"]) == ("park", True)
+    # [ap:40QKKD] rev 5 §4.1: stop_session answers status='stopped', changed=True with no route='park' and no Desk item.
+    assert (res["status"], res["changed"]) == ("stopped", True)
+    assert res["stop_result"] == reply
+    assert "desk_item" not in res
     assert lines == [f"🛑 {sid} closed (done)"]
 
 
 @pytest.mark.parametrize(
     "reply,expected_code,expected_tokens",
     [
-        (
-            _stop_reply(
-                "not_known",
-                code="process_not_known",
-                pids=[],
-                detail="not known (frontend witness invalid or unreadable)",
-            ),
-            "process_not_known",
-            ("not_known", "process_not_known", "[]", "frontend witness invalid or unreadable"),
-        ),
-        (
-            _stop_reply(
-                "close_stuck",
-                code="close_stuck",
-                pids=[42],
-                detail="close_stuck (1 pid(s) remaining)",
-            ),
-            "close_stuck",
-            ("close_stuck", "[42]", "1 pid(s) remaining"),
-        ),
         (
             {"closed": True},
             "malformed_close_reply",
@@ -296,6 +287,7 @@ def test_cancel_accepts_already_absent_and_orphans_ended(world, reply):
 def test_cancel_raises_seat_error_without_printing_closed_on_unestablished_stop(
     world, reply, expected_code, expected_tokens
 ):
+    # [ap:40QKKD] rev 5 §4.1: malformed host close replies still raise SeatError after committing the act stop.
     store, room = world
     sid = oc_claude.new_execution_id()
     _seed(store, sid)
@@ -309,11 +301,62 @@ def test_cancel_raises_seat_error_without_printing_closed_on_unestablished_stop(
     for token in expected_tokens:
         assert token in msg
     assert lines == []
-    assert room.session(sid, live=False)["data"]["parked_reason"] == "everyday"
+    row = room.session(sid, live=False)["data"]
+    assert (row["live_state"], row["stop_act_generation"], row["ended_by_act"]) == ("stopped", 3, True)
+
+
+@pytest.mark.parametrize(
+    "reply,expected_tokens",
+    [
+        (
+            _stop_reply(
+                "not_known",
+                code="process_not_known",
+                pids=[],
+                detail="not known (frontend witness invalid or unreadable)",
+            ),
+            ("not_known", "process_not_known", "[]", "frontend witness invalid or unreadable"),
+        ),
+        (
+            _stop_reply(
+                "close_stuck",
+                code="close_stuck",
+                pids=[42],
+                detail="close_stuck (1 pid(s) remaining)",
+            ),
+            ("close_stuck", "[42]", "1 pid(s) remaining"),
+        ),
+    ],
+)
+def test_cancel_files_desk_item_on_unsettled_stop(world, reply, expected_tokens):
+    # [ap:40QKKD] rev 5 §4.1 step 4 / §5.6: not_known and close_stuck commit the stop act, file one keyed
+    # Desk ask lifecycle-unsettled:<sid>:<gen>:stop_<status> under the caller's attestation, and return without raising.
+    store, room = world
+    sid = oc_claude.new_execution_id()
+    _seed(store, sid)
+    host = _HostTransport(store, close_reply=reply)
+    lines = []
+    res = oc_claude.cancel(sid, store=store, host=host, env=ENV, out=lines.append)
+    expected_key = f"lifecycle-unsettled:{sid}:3:stop_{reply['status']}"
+    assert (res["status"], res["changed"]) == ("stopped", True)
+    assert res["stop_result"] == reply
+    assert res["desk_item"] == expected_key
+    row = room.session(sid, live=False)["data"]
+    assert (row["live_state"], row["stop_act_generation"], row["ended_by_act"]) == ("stopped", 3, True)
+    desk = store.read(
+        'SELECT key, kind, sender, "to", body FROM messages WHERE key = ?',
+        (expected_key,),
+    )
+    assert len(desk) == 1
+    assert (desk[0]["kind"], desk[0]["sender"], desk[0]["to"]) == ("ask", CALLER, "role:desk")
+    for token in expected_tokens:
+        assert token in desk[0]["body"]
 
 
 def test_cancel_cli_exits_nonzero_on_close_stuck(world, monkeypatch, capsys):
-    store, _room = world
+    # [ap:40QKKD] rev 5 §4.1 step 4 / §5.6: on close_stuck, stop_session commits the stop, files the keyed Desk ask,
+    # and exits 0 rather than EXIT_ERROR.
+    store, room = world
     sid = oc_claude.new_execution_id()
     _seed(store, sid)
     stuck = _stop_reply(
@@ -331,7 +374,14 @@ def test_cancel_cli_exits_nonzero_on_close_stuck(world, monkeypatch, capsys):
     )
     rc = oc_claude.main(["cancel", sid])
     captured = capsys.readouterr()
-    assert rc == oc_claude.EXIT_ERROR
-    assert "closed" not in captured.out
-    assert "close_stuck" in captured.err
-    assert "[42]" in captured.err
+    assert rc == oc_claude.EXIT_DONE
+    assert captured.err == ""
+    row = room.session(sid, live=False)["data"]
+    assert (row["live_state"], row["stop_act_generation"], row["ended_by_act"]) == ("stopped", 3, True)
+    expected_key = f"lifecycle-unsettled:{sid}:3:stop_close_stuck"
+    desk = store.read('SELECT key, kind, sender, "to", body FROM messages WHERE key = ?', (expected_key,))
+    assert len(desk) == 1
+    assert (desk[0]["kind"], desk[0]["sender"], desk[0]["to"]) == ("ask", CALLER, "role:desk")
+    assert "close_stuck" in desk[0]["body"]
+    assert "[42]" in desk[0]["body"]
+    assert "1 pid(s) remaining" in desk[0]["body"]

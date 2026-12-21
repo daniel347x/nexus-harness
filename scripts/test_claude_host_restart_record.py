@@ -29,9 +29,11 @@ import oc_client
 from claude_headless import host as host_mod, host_start, restart, restart_record
 from claude_headless.client import Client
 from claude_headless.store import KEPT_TABLES, Store
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import schema as state_schema
 from engine.store import Store as EngineStore
+from engine.supervision import schema as supervision_schema
 
 
 def _fake_spawn_writing_ready(
@@ -653,16 +655,17 @@ def _seed_c4_session(
     holds_seat: int = 0,
     covered_seq: int = 0,
     binding_sha: str | None = None,
-    close_requested_at: float | None = None,
-    close_requested_by: str | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
 ) -> None:
+    # [ap:40QKKD] rev 5 §2.1/§2.2: seed live_state and stop_act_generation instead of retired close_requested_at/by.
     with store.write("state") as tx:
         tx.execute(
             """
             INSERT INTO sessions (
                 id, engine, program, program_kind, role, seat, holds_seat,
                 generation, binding_sha256, covered_seq, close_on_done, started_at,
-                close_requested_at, close_requested_by
+                live_state, stop_act_generation
             ) VALUES (?, ?, NULL, 'freestanding', ?, ?, ?, 1, ?, ?, 0, 1000.0, ?, ?)
             """,
             (
@@ -673,8 +676,8 @@ def _seed_c4_session(
                 holds_seat,
                 binding_sha,
                 covered_seq,
-                close_requested_at,
-                close_requested_by,
+                live_state,
+                stop_act_generation,
             ),
         )
 
@@ -800,15 +803,15 @@ def test_oc_claude_restart_close_covered_closes_only_covered_claude_host_session
         _seed_c4_session(eng, sid="ses_opencode_covered", engine="opencode", covered_seq=0)
         _seed_c4_session(eng, sid="cc-mismatched-opencode-id", engine="opencode", covered_seq=0)
 
-        # Already-closed claude session -> not in Room.open_sessions(), untouched.
+        # Already-stopped claude session -> not in Room.running_sessions(), untouched ([ap:40QKKD] rev 5 §2.1/§2.2).
         _seed_c4_session(
             eng,
             sid="cc-already-closed",
             engine="claude",
             covered_seq=0,
             binding_sha=binding_sha,
-            close_requested_at=500.0,
-            close_requested_by="cc-caller",
+            live_state="stopped",
+            stop_act_generation=1,
         )
 
         monkeypatch.setattr(
@@ -849,10 +852,11 @@ def test_oc_claude_restart_close_covered_closes_only_covered_claude_host_session
             ("close_session", {"session_id": "ses_mismatched_claude_id", "generation": 1}),
         ]
 
-        # Real store mutations committed by the everyday-close door oc_seat.park_session -> sessions.park.
+        # Real store mutations committed by the one stop door oc_seat.stop_session -> sessions.mark_stopped(cause='act')
+        # ([ap:40QKKD] rev 5 §2.1/§2.2/§4.1).
         for closed_sid in ("agy-covered-worker", "cc-covered-worker", "ses_mismatched_claude_id"):
             row = room.session(closed_sid, live=False)["data"]
-            assert (row["parked_reason"], row["close_requested_at"]) == ("everyday", None)
+            assert (row["live_state"], row["stop_act_generation"], row["ended_by_act"]) == ("stopped", 1, True)
         for still_open_sid in (
             "cc-caller",
             "cc-owes-carry",
@@ -860,8 +864,10 @@ def test_oc_claude_restart_close_covered_closes_only_covered_claude_host_session
             "ses_opencode_covered",
             "cc-mismatched-opencode-id",
         ):
-            assert room.session(still_open_sid, live=False)["data"]["close_requested_at"] is None
-        assert room.session("cc-already-closed", live=False)["data"]["close_requested_at"] == 500.0
+            row = room.session(still_open_sid, live=False)["data"]
+            assert (row["live_state"], row["ended_by_act"]) == ("running", False)
+        already = room.session("cc-already-closed", live=False)["data"]
+        assert (already["live_state"], already["stop_act_generation"], already["ended_by_act"]) == ("stopped", 1, True)
 
         # Second pass in plain text closes nothing and makes zero additional host calls.
         host.calls.clear()
@@ -879,18 +885,19 @@ def test_oc_claude_restart_close_covered_closes_only_covered_claude_host_session
         eng.close()
 
 
-@pytest.mark.parametrize("failure", ["nonzero return", "raised stop error"])
+@pytest.mark.parametrize("failure", ["seat refusal", "raised stop error"])
 def test_close_covered_reports_failed_close_and_main_exits_nonzero(monkeypatch, capsys, failure):
+    # [ap:40QKKD] rev 5 §4.1: close_covered delegates to oc_seat.stop_session, which raises on refusals and engine errors.
     with _test_u3_host_fixture.open_union_engine_store() as eng:
         _seed_c4_session(eng, sid="cc-close-fails", engine="claude")
         room = Room.over(eng)
 
-        def close(*args, **kwargs):
+        def stop(*args, **kwargs):
             if failure == "raised stop error":
                 raise RuntimeError("Private engine stop failed.")
-            return oc_backend.EXIT_ERROR
+            raise oc_backend.SeatError("no_authority: refused", oc_backend.EXIT_ERROR, code="no_authority")
 
-        monkeypatch.setattr(oc_claude_restart.oc_seat, "cmd_close", close)
+        monkeypatch.setattr(oc_claude_restart.oc_seat, "stop_session", stop)
         assert oc_claude_restart.close_covered(store=eng, room=room, env={}) == {
             "closed": [], "kept": [], "failed": ["cc-close-fails"],
         }
@@ -905,9 +912,12 @@ def test_oc_claude_restart_close_covered_standalone_flags_and_missing_identity_r
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """--close-covered rejects restart/read-only combinations and surfaces real cmd_close no_identity refusals loudly."""
+    """--close-covered rejects restart/read-only combinations and surfaces real stop_session no_identity refusals loudly."""
     eng = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(eng)
+    # [ap:40QKKD] rev 5 §2.2/§5.5: Room.session reads purges and stop_session writes park_write_modules (state + supervision).
+    purge_schema.ensure(eng)
+    supervision_schema.ensure(eng)
     room = Room.over(eng)
     try:
         _seed_c4_session(eng, sid="cc-covered-only", engine="claude", covered_seq=0)
@@ -927,25 +937,28 @@ def test_oc_claude_restart_close_covered_standalone_flags_and_missing_identity_r
                 oc_claude_restart.main(bad_argv, store=eng, room=room, host=host, env={})
             assert exc_info.value.code == 2
         assert host.calls == []
-        assert room.session("cc-covered-only", live=False)["data"]["close_requested_at"] is None
+        # [ap:40QKKD] rev 5 §2.1/§2.2: untouched row stays live_state='running', ended_by_act=False.
+        row_before = room.session("cc-covered-only", live=False)["data"]
+        assert (row_before["live_state"], row_before["ended_by_act"]) == ("running", False)
 
-        # Without caller identity, real oc_seat.cmd_close refuses no_identity loudly and touches neither row nor host.
+        # Without caller identity, real oc_seat.stop_session refuses no_identity loudly and touches neither row nor host.
         rc = oc_claude_restart.main(["--close-covered"], store=eng, room=room, host=host, env={})
         assert rc == oc_backend.EXIT_ERROR
         assert "no_identity" in capsys.readouterr().err
         assert host.calls == []
-        assert room.session("cc-covered-only", live=False)["data"]["close_requested_at"] is None
+        row_after = room.session("cc-covered-only", live=False)["data"]
+        assert (row_after["live_state"], row_after["ended_by_act"]) == ("running", False)
     finally:
         eng.close()
 
 
 @pytest.mark.parametrize(
-    "status,code,pids,detail,expect_closed",
+    "status,code,pids,detail,expect_unsettled",
     [
-        ("already_absent", None, [], "already_absent (scope emptied)", True),
-        ("orphans_ended", None, [77], "orphans_ended (scope emptied)", True),
-        ("not_known", "process_not_known", [], "not known (frontend witness invalid)", False),
-        ("close_stuck", "close_stuck", [42], "close_stuck (1 pid(s) remaining)", False),
+        ("already_absent", None, [], "already_absent (scope emptied)", False),
+        ("orphans_ended", None, [77], "orphans_ended (scope emptied)", False),
+        ("not_known", "process_not_known", [], "not known (frontend witness invalid)", True),
+        ("close_stuck", "close_stuck", [42], "close_stuck (1 pid(s) remaining)", True),
     ],
 )
 def test_close_covered_propagates_real_native_stop_generation_outcomes(
@@ -955,9 +968,9 @@ def test_close_covered_propagates_real_native_stop_generation_outcomes(
     code: str | None,
     pids: list[int],
     detail: str,
-    expect_closed: bool,
+    expect_unsettled: bool,
 ) -> None:
-    """WO-1 forcing proof: real oc_seat.cmd_close -> _stop_session_engine records failed native stops under failed and exits non-zero."""
+    """WO-1 forcing proof: real oc_seat.stop_session commits the stop and files keyed Desk asks for unsettled outcomes ([ap:40QKKD] rev 5 §4.1/§5.6)."""
     eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
     room = Room.over(eng)
     binding_secret = "c4-wo1-secret"
@@ -1004,24 +1017,35 @@ def test_close_covered_propagates_real_native_stop_generation_outcomes(
         )
         captured = capsys.readouterr()
         payload = json.loads(captured.out)
-        if expect_closed:
-            assert rc == 0
-            assert payload == {
-                "closed": ["agy-target", "cc-target"],
-                "kept": ["cc-caller"],
-                "failed": [],
-            }
+        # [ap:40QKKD] rev 5 §4.1 step 4 / §5.6: settled and unsettled (close_stuck/not_known) stop acts both commit
+        # and exit 0; unsettled outcomes file one keyed Desk ask lifecycle-unsettled:<sid>:<gen>:stop_<status>.
+        assert rc == 0
+        assert payload == {
+            "closed": ["agy-target", "cc-target"],
+            "kept": ["cc-caller"],
+            "failed": [],
+        }
+        for sid in ("agy-target", "cc-target"):
+            row = room.session(sid, live=False)["data"]
+            assert (row["live_state"], row["stop_act_generation"], row["ended_by_act"]) == ("stopped", 1, True)
+        desk_rows = eng.read(
+            'SELECT key, kind, sender, "to", body FROM messages WHERE key LIKE ? ORDER BY key ASC',
+            ("lifecycle-unsettled:%",),
+        )
+        if not expect_unsettled:
+            assert desk_rows == []
         else:
-            assert rc != 0
-            assert payload == {
-                "closed": [],
-                "kept": ["cc-caller"],
-                "failed": ["agy-target", "cc-target"],
-            }
-            assert status in captured.err
-            assert str(code) in captured.err
-            assert detail in captured.err
-            for p in pids:
-                assert str(p) in captured.err
+            expected_keys = [
+                f"lifecycle-unsettled:agy-target:1:stop_{status}",
+                f"lifecycle-unsettled:cc-target:1:stop_{status}",
+            ]
+            assert [r["key"] for r in desk_rows] == expected_keys
+            for r in desk_rows:
+                assert (r["kind"], r["sender"], r["to"]) == ("ask", "cc-caller", "role:desk")
+                assert status in r["body"]
+                assert str(code) in r["body"]
+                assert detail in r["body"]
+                for p in pids:
+                    assert str(p) in r["body"]
     finally:
         eng.close()

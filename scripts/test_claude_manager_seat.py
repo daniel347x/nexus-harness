@@ -44,8 +44,9 @@ def _seed_session(
     seat: str | None = None,
     seat_number: int | None = None,
     holds_seat: int = 0,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
 ) -> None:
+    # [ap:40QKKD] rev 5 §2.1: seed live_state instead of retired close_requested_at.
     binding_sha = hashlib.sha256(f"bind-{sid}".encode("utf-8")).hexdigest()
     tx.execute(
         """INSERT INTO sessions (
@@ -55,7 +56,7 @@ def _seed_session(
             spool, read_offset, seat, seat_number, holds_seat, seat_input,
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
-            started_at, started_by_job, close_requested_at, close_requested_by,
+            started_at, started_by_job, live_state,
             engine_session_id, program_kind, transcript_path, run_dir, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
@@ -65,11 +66,11 @@ def _seed_session(
             NULL, NULL, ?, ?, ?, NULL,
             0, NULL, NULL,
             NULL, NULL, NULL,
-            100.0, NULL, ?, NULL,
+            100.0, NULL, ?,
             NULL, 'freestanding', NULL, NULL, NULL,
             NULL, 0, NULL, NULL, NULL
         )""",
-        (sid, engine, role, binding_sha, seat, seat_number, holds_seat, close_requested_at),
+        (sid, engine, role, binding_sha, seat, seat_number, holds_seat, live_state),
     )
 
 
@@ -148,11 +149,23 @@ def test_fresh_launch_binds_primary_by_case_4_only_with_number(
         assert seat_after_first["data"]["seat_number"] == 420
         assert seat_after_first["data"]["seat_input"] == res1["seat_input"]
 
-        # Once the outgoing holder has close_requested_at set, case 4 can bind the replacement
-        # without --number (incrementing seat_number to 421) and refuses an explicit --number.
+        # [ap:40QKKD] rev 5 §2.1/§4.3/§5.1: a stopped holder still holds role:primary and wakes on mail,
+        # so case-4 cold bootstrap refuses primary_already_seated until the holder is purged.
         with store.write("state") as tx:
             tx.execute(
-                "UPDATE sessions SET close_requested_at = 250.0, close_requested_by = 'engine' WHERE id = ?",
+                "UPDATE sessions SET live_state = 'stopped', stop_act_generation = 1 WHERE id = ?",
+                (expected_sid1,),
+            )
+        with pytest.raises(cmh.PrimaryAlreadySeatedError) as stopped_refusal:
+            cmh.run_launch(client, _launch_args(), store=store)
+        assert stopped_refusal.value.code == "primary_already_seated"
+
+        # Once the outgoing holder has purge_state='purged', case 4 can bind the replacement
+        # without --number (incrementing seat_number to 421) and refuses an explicit --number.
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, state, plan_count, members_json) "
+                "VALUES (?, 'claude', 'purged', 0, '[]')",
                 (expected_sid1,),
             )
 
@@ -189,7 +202,7 @@ def test_launch_refuses_when_primary_already_seated(tmp_path: Path) -> None:
                 seat="role:primary",
                 seat_number=422,
                 holds_seat=1,
-                close_requested_at=None,
+                live_state="running",
             )
 
         client = FakeHostClient(store)

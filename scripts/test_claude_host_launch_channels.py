@@ -88,11 +88,17 @@ def test_fifo_only_setup_error_refuses_by_name_no_pipe_lane(tmp_path, monkeypatc
                 system_prompt="",
                 auto_initialize=False,
             )
-        # No fallback process started; failed start closed its sessions row cleanly.
+        # No fallback process started; failed start recorded an act stop on its sessions row cleanly
+        # ([ap:40QKKD] rev 5 §2.1/§4.1: live_state='stopped' and stop_act_generation=generation, not retired close_requested_at).
         assert uid not in h.sessions
-        row = eng.read("SELECT pid, close_requested_at FROM sessions WHERE id = ?", (f"cc-{uid}",))[0]
+        row = eng.read(
+            "SELECT pid, live_state, stop_act_generation, generation, close_requested_at FROM sessions WHERE id = ?",
+            (f"cc-{uid}",),
+        )[0]
         assert row["pid"] is None
-        assert row["close_requested_at"] is not None
+        assert row["live_state"] == "stopped"
+        assert row["stop_act_generation"] == row["generation"]
+        assert row["close_requested_at"] is None
 
     try:
         asyncio.run(scenario())
