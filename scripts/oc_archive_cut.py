@@ -892,7 +892,7 @@ async def apply_cut(
             reg = st.get("register")
             if reg is not None and (not isinstance(reg, dict) or reg.get("readable") is False):
                 raise CutRefused("freeze_register_unreadable", f"freeze register unreadable for {uid}")
-            if st.get("enclosing_frozen_roots"):
+            if oc_freeze.enclosing_frozen_others(st, uid):
                 raise CutRefused(
                     "enclosed_by_frozen_root",
                     f"handle {item['handle']} ({uid}) lies inside an enclosing frozen root",
@@ -1185,7 +1185,7 @@ async def move_root_to(
     reg = st.get("register")
     if reg is not None and (not isinstance(reg, dict) or reg.get("readable") is False):
         raise CutRefused("freeze_register_unreadable", f"freeze register unreadable for {prog_id}")
-    if st.get("enclosing_frozen_roots"):
+    if oc_freeze.enclosing_frozen_others(st, prog_id):
         raise CutRefused("enclosed_by_frozen_root", f"program root {prog_handle} lies inside an enclosing frozen root")
     if st.get("registered_without_mark"):
         raise CutRefused("freeze_register_mismatch", f"program root {prog_handle} has registered_without_mark entries")

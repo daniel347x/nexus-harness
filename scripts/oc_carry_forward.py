@@ -240,7 +240,7 @@ async def _validate_carry_locks(wf: Any, item: Mapping[str, Any]) -> None:
     if reg is not None and (not isinstance(reg, dict) or reg.get("readable") is False):
         raise CarryRefused("freeze_register_unreadable", f"freeze register unreadable for {uid}")
 
-    enclosing = st.get("enclosing_frozen_roots") or []
+    enclosing = oc_freeze.enclosing_frozen_others(st, uid)
     if enclosing:
         raise CarryRefused(
             "enclosed_by_frozen_root",
@@ -252,8 +252,8 @@ async def _validate_carry_locks(wf: Any, item: Mapping[str, Any]) -> None:
             f"handle {handle} ({uid}) has registered_without_mark anomalies",
         )
 
-    # #pinned handles (with enclosing_frozen_roots == [] and registered_without_mark == []) are PERMITTED.
-    # Standalone #frozen roots (enclosing_frozen_roots == []) require freeze.verify == "equal".
+    # #pinned handles (no other enclosing frozen root, registered_without_mark == []) are PERMITTED.
+    # Standalone #frozen roots (no other enclosing frozen root) require freeze.verify == "equal".
     frozen_roots = [
         str(r.get("root") or r.get("handle"))
         for r in (st.get("frozen_roots") or ())

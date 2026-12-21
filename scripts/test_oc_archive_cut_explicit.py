@@ -255,7 +255,8 @@ def test_apply_cut_collects_each_live_shape_refusal_before_any_move(
             ("node", "freeze.status"): lambda p: {
                 "success": True,
                 "register": {"readable": True} if p["handle"] == "u-p1" else second_register,
-                "enclosing_frozen_roots": [p["handle"]],
+                # Live inclusive shape for a page under a frozen ancestor: the ancestor, then itself.
+                "enclosing_frozen_roots": ["u-frozen-ancestor", p["handle"]],
                 "pins": [], "registered_without_mark": [],
                 "frozen_roots": [{"root": p["handle"]}],
             },
@@ -884,3 +885,83 @@ def test_set_cut_target_with_readonly_room_open_and_store_none_writes_and_attest
         assert ans["data"]["set_by"] == "cc-11111111-1111-1111-1111-111111111131"
     finally:
         ro_room.store.close()
+
+
+def _live_freeze_status(chains: dict[str, list[str]], frozen: set[str]):
+    """node.freeze.status as live NEXUS answers it: enclosing_frozen_roots are the
+    frozen roots on the node's ancestry root-to-node INCLUSIVE (freeze_state.frozen_chain),
+    so a frozen root lists itself."""
+    by_uuid = {chain[-1]: chain for chain in chains.values()}
+
+    def status(params):
+        handle = params["handle"]
+        chain = by_uuid.get(handle) or chains.get(handle) or [handle]
+        return {
+            "success": True,
+            "register": {"readable": True},
+            "enclosing_frozen_roots": [uid for uid in chain if uid in frozen],
+            "pins": [],
+            "registered_without_mark": [],
+            "frozen_roots": [{"root": handle}] if handle in frozen else [],
+        }
+
+    return status
+
+
+def test_cut_accepts_standalone_frozen_roots_that_list_themselves_as_enclosing(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store)
+        env = _seed_caller(store, "cc-11111111-1111-1111-1111-111111111141", seat=f"program:{PROG}")
+        room = Room.over(store)
+        nodes = {
+            PROG: ("u-prog", "u-root"),
+            "u-parent": ("u-parent", "u-root"),
+            "[ap:PAG001]": ("u-p1", "u-prog"),
+            "[ap:PAG002]": ("u-p2", "u-prog"),
+            "[ap:OLD001]": ("u-old", "u-prog"),
+            "[ap:INS001]": ("u-ins", "u-old"),
+        }
+        chains = {
+            PROG: ["u-root", "u-prog"],
+            "u-parent": ["u-root", "u-parent"],
+            "[ap:PAG001]": ["u-root", "u-prog", "u-p1"],
+            "[ap:PAG002]": ["u-root", "u-prog", "u-p2"],
+            "[ap:OLD001]": ["u-root", "u-prog", "u-old"],
+            "[ap:INS001]": ["u-root", "u-prog", "u-old", "u-ins"],
+        }
+
+        def wf_for(frozen: set[str]) -> FakeWF:
+            return FakeWF({
+                ("system", "cache.refresh"): {"success": True, "deduplicated": False},
+                ("node", "scry"): _scry_live(nodes),
+                ("node", "ancestors"): _ancestors_from_map(chains),
+                ("node", "freeze.status"): _live_freeze_status(chains, frozen),
+                ("node", "freeze.verify"): lambda p: {
+                    "success": True,
+                    "results": [{"root": h, "answer": "equal"} for h in p["handles"]],
+                },
+                ("anchor", "dock.create"): {"success": True, "detail": {"uuid": "u-created", "ap_id": "[ap:NEW001]"}},
+                ("node", "move"): {"success": True},
+            })
+
+        # Two standalone frozen roots: each lists only itself, so both are cut.
+        res = run(C.apply_cut(
+            wf_for({"u-p1", "u-p2"}), PROG, ["[ap:PAG001]", "[ap:PAG002]"],
+            create_target=True, parent="u-parent", name="Cut Dock",
+            apply=True, room=room, store=store, env=env, ledger=tmp_path / "cuts-a.jsonl",
+        ))
+        assert res["moved"] == ["u-p1", "u-p2"]
+
+        # A frozen page inside a frozen root that was NOT picked is still refused.
+        wf = wf_for({"u-old", "u-ins"})
+        with pytest.raises(C.CutRefused) as exc:
+            run(C.apply_cut(
+                wf, PROG, ["[ap:INS001]"],
+                create_target=True, parent="u-parent", name="Cut Dock",
+                apply=True, room=room, store=store, env=env, ledger=tmp_path / "cuts-b.jsonl",
+            ))
+        assert exc.value.code == "enclosed_by_frozen_root"
+        assert not any(verb == "move" for _, verb, _ in wf.calls)
+    finally:
+        store.close()

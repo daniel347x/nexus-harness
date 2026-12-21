@@ -245,6 +245,19 @@ async def status(wf: Any, handle: str | None = None) -> dict[str, Any]:
     return await call(wf, "freeze.status", {"handle": handle} if handle else {})
 
 
+# @beacon[
+#   id=oc-freeze@enclosing_frozen_others,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=The one reading of node.freeze.status's enclosing_frozen_roots for a node: NEXUS reports the frozen roots on the node's ancestry root-to-node inclusive (freeze_state.frozen_chain), so a frozen root lists itself; this returns only the other frozen roots that enclose it.,
+# ]
+def enclosing_frozen_others(status_reply: Mapping[str, Any], node_id: str) -> list[str]:
+    return [
+        str(root) for root in (status_reply.get("enclosing_frozen_roots") or ())
+        if str(root) != str(node_id)
+    ]
+
+
 async def verify(wf: Any, handles: str | Sequence[str]) -> dict[str, Any]:
     return await call(wf, "freeze.verify", {"handles": _handles(handles)})
 
