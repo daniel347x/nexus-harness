@@ -290,6 +290,7 @@ def test_app_pairings_schema_module_cutover_and_ownership_rows(tmp_path: Path) -
             "note_writer",
             "open_neon_gate",
             "desk_escalate",
+            "away_control",
         ],
     }
     units_by_name = {u["unit"]: u for u in raw["units"]}
