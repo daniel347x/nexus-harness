@@ -30,6 +30,7 @@ from engine.msg import vocab  # noqa: E402
 from engine.msg.store import Mail  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused  # noqa: E402
+from engine.state.messages import emergency_key  # noqa: E402
 from engine.state import sessions as state_sessions  # noqa: E402
 from engine.store import Store  # noqa: E402
 
@@ -207,6 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sid", default=None, help="explicit target session id")
     ap.add_argument("--key", metavar="K", default=None, help="caller-scoped idempotency key (steer:<caller>:<K>)")
     ap.add_argument("--queue", action="store_true", help="set delivery='queue' on every engine")
+    ap.add_argument("--emergency", action="store_true", help="explicitly bypass only the Manager away hold")
     ap.add_argument("--supersedes", metavar="M-N", default=None, help="root message id M-<n> this message replaces")
     ap.add_argument("--record", action="store_true", help="capture a Workflowy steer record")
     ap.add_argument("--socket", metavar="AP", default=None, help="explicit Anchor Point parent [ap:X] for --record")
@@ -984,12 +986,17 @@ def _run_impl(
                 return EXIT_ATTENTION
 
         # 2. Keyed-retry pre-check FIRST (before any capture or send).
+        emergency = bool(getattr(args, "emergency", False))
+        try:
+            caller_key = (
+                vocab.namespace_key("steer", caller_id, raw_key)
+                if raw_key is not None else f"steer:{caller_id}:{uuid.uuid4().hex}"
+            )
+            full_key = emergency_key(caller_id, caller_key) if emergency else caller_key
+        except vocab.InvalidEnvelope as exc:
+            _err(f"REFUSED: invalid_argument: --key: {exc}")
+            return EXIT_CLI_REFUSED
         if raw_key is not None:
-            try:
-                full_key = vocab.namespace_key("steer", caller_id, raw_key)
-            except vocab.InvalidEnvelope as exc:
-                _err(f"REFUSED: invalid_argument: --key: {exc}")
-                return EXIT_CLI_REFUSED
             hit = room.message_by_key(full_key)
             if hit["ok"]:
                 existing = hit["data"]
@@ -999,8 +1006,6 @@ def _run_impl(
             if hit.get("code") != "not_found":
                 _err(f"REFUSED: {hit.get('code')}: {hit.get('message')}")
                 return EXIT_ATTENTION
-        else:
-            full_key = f"steer:{caller_id}:{uuid.uuid4().hex}"
 
         # 3. Argument-only target resolution (no classifier, no fallback, no self-send refusal).
         to, target_sess, target_err = _resolve_target(args, room)
@@ -1178,12 +1183,13 @@ def _run_impl(
             row, created = Mail(cur_store).send(
                 kind=kind,
                 body=message,
-                key=full_key,
+                key=caller_key,
                 to=to,
                 delivery=delivery,
                 record=record_ap,
                 supersedes=supersedes_id,
-                wake=None,
+                wake="now" if emergency else None,
+                emergency=emergency,
                 ref=about_ref,
                 env=env,
                 attested_actor=attested_actor,
@@ -1218,9 +1224,9 @@ def _run_impl(
 
 # @beacon[
 #   id=oc_steer@run,
-#   slice_labels=opc-basic,opc-mail,opc-addressing,
+#   slice_labels=opc-basic,opc-mail,opc-addressing,opc-away,
 #   kind=ast,
-#   comment=Single oc.sh steer path: resolve I-3 caller and explicit Room target, enforce speaker/Manager admission and direct-session G7, deduplicate before optional capture, and commit one correlated ask, one-way notice or steer through Mail.send with steer delivery unless --queue is explicit. Reports delivery-aware Room.recipient_disposition and advisory program-holder context (never refusing program steers) on commit and keyed retry; preserves --about, delegated rulings, recorded follow-ups, frozen record acknowledgements, F6 scheduled wakes, and --resend via Room mail-resolution; the record handle is oc_common.captured_ap's detail.ap_id, and only that page is frozen.,
+#   comment=Single path for correlated asks, one-way notices and steers with existing admission and delivery semantics. Explicit --emergency prechecks the actual sender's canonical emergency_key before capture and preserves the selected kind through Mail.send. Ordinary traffic retains scheduled wakes, records, freezes, context notes and resend.,
 # ]
 def run(
     args: argparse.Namespace,

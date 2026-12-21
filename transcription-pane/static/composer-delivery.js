@@ -21,20 +21,23 @@
     if (!engineOf(target)) throw new Error('The captured target names no engine; words stay.');
     if (typeof context.sendId !== 'string' || !context.sendId) throw new Error('A Send needs its retained send id; words stay.');
     if (typeof context.text !== 'string') throw new Error('A Send needs the text it carries; words stay.');
-    return Object.freeze({
+    const body = {
       target: { ...target },
       messageUuid: context.sendId,
       original: context.text,
       submitted: context.text.trim(),
       reply_segments: Array.isArray(context.replySegments) ? context.replySegments : null,
       delivery: typeof context.delivery === 'string' ? context.delivery : null,
-    });
+    };
+    const emergency = typeof context.emergency === 'boolean' ? context.emergency : context.to?.emergency;
+    if (typeof emergency === 'boolean') body.emergency = emergency;
+    return Object.freeze(body);
   }
   // @beacon[
   //   id=opc-pane@createComposerDelivery,
-  //   slice_labels=opc-pane,opc-composer,
+  //   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
   //   kind=ast,
-  //   comment=Phone and desktop delivery for one captured pill and its retained send id: exactly one POST to the pane server's /api/send carrying the captured target verbatim, that id, the original and submitted words, the page's recorded reply segments and delivery, with the pill's own abort signal. A 200 is the acknowledgement; any other answer or unreadable reply throws the server's own words beside the kept text. No retry, no polling, no receipt protocol, no second store and no engine decided from an id.,
+  //   comment=Phone and desktop delivery for one captured pill and retained send id: one POST /api/send with captured target, original/submitted words, reply segments, native delivery and explicit emergency choice when recorded. The pill's signal and existing acknowledgement boundary stay unchanged; no retry, polling, second store or guessed engine.,
   // ]
   function create(host = {}) {
     const fetcher = typeof host.fetch === 'function' ? host.fetch : (url, options) => root.fetch(url, options);
@@ -50,6 +53,7 @@
         throw new Error('The pane server answered HTTP ' + response.status + ' without readable JSON; the words stay.');
       }
       if (!response.ok) throw new Error((data && (data.error || data.message)) || 'Send failed: HTTP ' + response.status);
+      if (root.document) root.OCAwayMode?.receivedSend(root.document, data);
       return Object.freeze({ acknowledged: true, sendId: context.sendId, reply: data });
     }
     return Object.freeze({ send, sendBody });

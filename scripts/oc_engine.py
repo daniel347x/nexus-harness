@@ -69,6 +69,7 @@ UNITS: tuple[str, ...] = (
     NS_PIN_UNIT,
     "oc-claude-host@.service",
     "oc-opencode.service",
+    "oc-catch-up.service",
 )
 UNIT_TIMERS: tuple[str, ...] = (
     f"{INFRA_WATCH}.timer",
@@ -129,9 +130,15 @@ class WatchedUnit(NamedTuple):
 
 
 _VALID_UNIT_MANAGERS = frozenset({"system", "user"})
-_VALID_UNIT_CLASSES = frozenset({"watchdog_daemon", "continuous_service", "timer_job", "timer"})
+_VALID_UNIT_CLASSES = frozenset({"watchdog_daemon", "continuous_service", "timer_job", "on_demand_job", "timer"})
 
 
+# @beacon[
+#   id=oc-engine@_load_unit_registry_rows,
+#   slice_labels=opc-engine-check,opc-away,
+#   kind=ast,
+#   comment=Validate the declared registry, including explicit on_demand_job without a timer. Keep timer_job timer requirements unchanged.,
+# ]
 def _load_unit_registry_rows(config_path: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
     """Read and validate `[[units]]` rows from `config/field_ownership.toml` (fail closed)."""
     from engine import identity
@@ -173,7 +180,7 @@ def _load_unit_registry_rows(config_path: str | os.PathLike[str] | None = None) 
 #   id=oc-engine@load_watched_units,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Single-registry loader for infra-watch, status, and stopped() reading [[units]] from config/field_ownership.toml (Design §5.1 act 11): maps watchdog_daemon, continuous_service, timer_job (timer + timer_service), and timer strictly under each row's declared manager, excluding oc-infra-watch.{service,timer}.,
+#   comment=Map declared units to existing watch semantics. on_demand_job has exactly one timer_service watch and no timer; timer_job still has both. Ordinary inactivity is quiet and actual failed invocations remain faults.,
 # ]
 def load_watched_units(config_path: str | os.PathLike[str] | None = None) -> tuple[WatchedUnit, ...]:
     """Build the watched systemd unit tuple strictly from `config/field_ownership.toml` `[[units]]`."""
@@ -192,6 +199,8 @@ def load_watched_units(config_path: str | os.PathLike[str] | None = None) -> tup
                 WatchedUnit(row["timer"], manager, "timer"),
                 WatchedUnit(unit_name, manager, "timer_service"),
             )
+        elif unit_class == "on_demand_job":
+            entries = (WatchedUnit(unit_name, manager, "timer_service"),)
         else:  # unit_class == "timer"
             entries = (WatchedUnit(unit_name, manager, "timer"),)
         for item in entries:
@@ -250,7 +259,7 @@ def unit_text(
 #   id=oc-engine@install_commands,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Build installation commands for all 17 unit files, including the root boot pin, non-enabled Claude host template and non-enabled OpenCode unit, or only selected files with daemon-reload and no enable. Verify all 6 timers against the system registry with zero sudoers preflight; full installation enables the boot pin before the engine and timers and reads the pin back.,
+#   comment=Render all declared installer files or a selected --unit set through the same command owner. Selected installation only writes those files and daemon-reloads, with no enable, timer start or pin act. Real timer_job validation stays strict.,
 # ]
 def install_commands(
     unit_dir: Path = UNIT_DIR,
@@ -258,7 +267,7 @@ def install_commands(
     config_path: str | os.PathLike[str] | None = None,
     unit_names: Sequence[str] | None = None,
 ) -> list[list[str]]:
-    """Install all 17 unit files or an explicit selection after verifying timer rows in `[[units]]`.
+    """Install all unit templates or an explicit selection after verifying timer rows in `[[units]]`.
 
     Selected-only installation writes only the named files and runs daemon-reload, never enabling any unit.
     A full install includes the Claude host template and OpenCode unit without enabling them and enables the root cgroup-namespace
@@ -267,6 +276,8 @@ def install_commands(
     during an install. The install verb then reads the pin back and exits 2 on refusal.
     """
     rows = _load_unit_registry_rows(config_path=config_path)
+    if unit_names is not None and any(name not in UNITS for name in unit_names):
+        raise ValueError("selected units must name installer templates in UNITS")
     timer_managers = {
         row["timer"]: row["manager"]
         for row in rows
@@ -676,7 +687,7 @@ def _attest_stopped_unit(
 #   id=oc-engine@stopped,
 #   slice_labels=opc-mail,opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=ExecStopPost= stop report hook (Design §3.15.3/§3.15.4 r18): reads SERVICE_RESULT, EXIT_CODE, EXIT_STATUS, INVOCATION_ID from env and cgroup-attested unit only (zero systemctl show, zero boot id), publishes non-success stops unconditionally, publishes clean exit-0 completed_run all-clears strictly for units declared class='timer_job' in config/field_ownership.toml (never watchdog_daemon or continuous_service), returns action='noop' when completed_run does not publish, and launches oc-engine.service notice pass unit explicitly.,
+#   comment=ExecStopPost publishes actual non-success stops unconditionally. Clean exited/0 clears an open fault only for timer_job or on_demand_job; resident services never clear on stop. Unit attestation and notice-pass launching are unchanged.,
 # ]
 def stopped(
     store: Any,
@@ -712,11 +723,12 @@ def stopped(
         notices = UnitNotices
 
     if svc_result == "success":
-        # Only units declared class = "timer_job" in config/field_ownership.toml [[units]] may clear
+        # Only timer_job and on_demand_job declarations may clear
         # an open fault from ExecStopPost= clean exit-0. Both watchdog_daemon and continuous_service
         # (including oc-phone-links.service) NEVER clear on stop; signal kills or absent exit facts NEVER clear.
         timer_job_names = frozenset(
-            row["unit"] for row in _load_unit_registry_rows(config_path=config_path) if row["class"] == "timer_job"
+            row["unit"] for row in _load_unit_registry_rows(config_path=config_path)
+            if row["class"] in ("timer_job", "on_demand_job")
         )
         if unit_name not in timer_job_names or exit_code != "exited" or exit_status != 0:
             return {
@@ -811,9 +823,9 @@ def stopped(
 
 # @beacon[
 #   id=oc-engine@alert,
-#   slice_labels=opc-mail,opc-engine,
+#   slice_labels=opc-mail,opc-engine,opc-away,
 #   kind=ast,
-#   comment=OnFailure= final-failure escalation handler (job:oc-engine-alert, U4-P10 duty 1): reads MONITOR_* environment variables only (zero systemctl show), sends one keyed Mail notice to role:primary (unit-final:system:<unit>:<MONITOR_INVOCATION_ID> or unit-final-unknown:<own INVOCATION_ID>, failing loudly if own INVOCATION_ID is also absent), and launches that notice's own pass unit explicitly (exiting non-zero on launch refusal).,
+#   comment=OnFailure handler reads only MONITOR facts, declares its final-failure notice an explicit emergency through Mail.send and returns the actual stored key. Generic UnitNotices.final_failure remains ordinary held traffic. Existing notice-pass launch and missing-invocation refusal are unchanged.,
 # ]
 def alert(
     store: Any,
@@ -867,6 +879,7 @@ def alert(
         body=body,
         delivery="steer",
         wake="now",
+        emergency=True,
         attested_actor=True,
         act="notice",
         env=eff_env,
@@ -882,7 +895,7 @@ def alert(
     return {
         "ok": launch_ok,
         "code": 0 if launch_ok else 1,
-        "key": key,
+        "key": row["key"],
         "message_id": msg_id,
         "created": created,
         "body": body,
@@ -1823,13 +1836,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     install_p = verbs.add_parser("install", help="install declared Unit 4 systemd units")
     install_p.add_argument("--print", action="store_true", help="print rendered unit texts and commands only")
+    install_p.add_argument("--unit", action="append", choices=UNITS, help="install only selected templates without enabling them")
 
     args = parser.parse_args(argv)
 
     if args.verb == "install":
-        commands = install_commands()
+        commands = install_commands(unit_names=args.unit)
         if args.print:
-            for name in UNITS:
+            for name in UNITS if args.unit is None else args.unit:
                 print(f"# {UNIT_DIR / name}\n{unit_text(name)}")
             for command in commands:
                 print("$ " + " ".join(command))
@@ -1850,6 +1864,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
+        if args.unit is not None:
+            print(f"Installed {', '.join(args.unit)}; reloaded systemd without enabling or starting units.")
+            return 0
         from engine import identity
 
         try:

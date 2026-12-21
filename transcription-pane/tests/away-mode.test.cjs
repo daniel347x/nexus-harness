@@ -1,0 +1,125 @@
+'use strict';
+const test = require('node:test'), assert = require('node:assert/strict');
+const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const sourceRoot = process.env.AWAY_SOURCE_ROOT || path.join(__dirname, '../static');
+function source(name) { return fs.readFileSync(path.join(sourceRoot, name), 'utf8'); }
+function functionSource(name, file, indent = '') {
+  const text = source(file), start = text.indexOf('function ' + name + '(');
+  assert.notEqual(start, -1, name + ' exists in the actual page');
+  return text.slice(text.slice(start-6,start)==='async '?start-6:start,
+    text.indexOf('\n' + indent + '}', start) + indent.length + 2);
+}
+function runFunction(name, file, globals, indent = '') {
+  return vm.runInNewContext('(' + functionSource(name, file, indent) + ')', globals);
+}
+
+test('the shared explicit emergency choice is independent of status and is not persisted', () => {
+  const module = {exports: {}};
+  vm.runInNewContext(source('away-mode.js'), {module});
+  const choice = {checked: true}, doc = {querySelector: () => choice};
+  assert.equal(module.exports.captureEmergency(doc), true);
+  choice.checked = false;
+  assert.equal(module.exports.captureEmergency(doc), false);
+  assert.equal(module.exports.captureEmergency({querySelector: () => null}), undefined);
+});
+
+test('the actual desktop Send body preserves the explicit emergency boolean with the retained id', async () => {
+  const post = runFunction('postSendBody', 'app.js', {apiJson: (_url, body) => body});
+  const body = {target:'role:primary',messageUuid:'retained-id',submitted:'Words',emergency:true};
+  assert.equal((await post(body)).emergency, true);
+  assert.equal((await post({...body,emergency:false})).emergency, false);
+  assert.equal((await post(body)).messageUuid, body.messageUuid);
+});
+
+test('the actual phone captures the checkbox once and keeps that choice after a later checkbox change', () => {
+  const choice = {checked:true}, doc = {querySelector: () => choice}, module = {exports:{}};
+  vm.runInNewContext(source('away-mode.js'), {module});
+  const capture = runFunction('capturedSendTarget', 'm.js', {
+    document:doc, OCAwayMode:module.exports,
+    sendTargetValue:()=>'role:primary', capturedManager:()=>({id:'selected-manager'}),
+  }, '  ');
+  const captured = capture();
+  choice.checked = false;
+  const build = runFunction('sendBodyFor', 'm.js', {deliveryTargetOf:to=>to.target}, '  ');
+  const body = build({to:captured,sendId:'retained-phone-id',text:' Full words '});
+  assert.equal(body.emergency,true);
+  assert.equal(body.messageUuid,'retained-phone-id');
+  assert.equal(body.target,'role:primary');
+  assert.equal(body.submitted,'Full words');
+});
+
+test('both actual page templates load the one shared controller and offer an unchecked emergency choice', () => {
+  for (const file of ['index.html','m.html']) {
+    const text = source(file);
+    assert.match(text, /<script src="\/?away-mode\.js"><\/script>/);
+    assert.match(text, /<input type="checkbox" data-away-emergency>/);
+    assert.equal((text.match(/data-away-emergency/g)||[]).length,1);
+  }
+});
+
+test('the actual desktop structure gate retains its press-time emergency choice across a wait', async () => {
+  let pending, pressed;
+  const choice={checked:true};
+  const sendWithStructure=runFunction('sendWithStructure','app.js',{
+    state:{},drafts:{activeId:()=>'draft-one'},document:{},
+    OCAwayMode:{captureEmergency:()=>choice.checked},sendTargetValue:()=>'role:primary',
+    sendGate:{send:(_id,run)=>{pending=run;}},
+    send:(...args)=>{pressed=args[5];},
+  });
+  sendWithStructure();
+  choice.checked=false;
+  await pending();
+  assert.equal(pressed.emergency,true);
+  assert.equal(pressed.target,'role:primary');
+});
+
+function awayModule() {
+  const module={exports:{}};
+  vm.runInNewContext(source('away-mode.js'),{module});
+  return module.exports;
+}
+test('the shared reading presents Room counts without combining the active batch and later arrivals', () => {
+  const away=awayModule();
+  assert.equal(away.readingView({ok:true,data:{mode:'holding',held_count:7}}).title,'Holding · 7');
+  const view=away.readingView({ok:true,data:{mode:'catching_up',revision:4,
+    member_count:11,through:38,arrived_since_release:3,pending_batch_aliases:2}});
+  assert.equal(view.title,'Catching up');
+  assert.ok(view.lines.includes('Active batch: 11 messages through M-38'));
+  assert.ok(view.lines.includes('Arrivals since release: 3'));
+  assert.ok(view.lines.includes('Pending batch aliases: 2'));
+  assert.equal(away.readingView({ok:true,data:{mode:'not_holding'}}).title,'Not holding');
+});
+test('the shared reading retains failed diagnostic envelopes and labels actual unit terminal PARTIAL', () => {
+  const writers={ok:false,error:{code:'writer_scan_failed',message:'Fixture exact scan error'}};
+  const unit={ok:true,active_state:'failed',exec_main_code:'1',exec_main_status:'2'};
+  const view=awayModule().readingView({ok:true,data:{mode:'catching_up',writers,unit,report_message:null}});
+  assert.ok(view.diagnostics[1].includes(JSON.stringify(writers,null,2)));
+  assert.ok(view.lines.includes('Unit exit status 2: terminal PARTIAL for this invocation.'));
+  assert.equal(awayModule().readingView({ok:true,data:{mode:'catching_up'}}).lines.some(s=>s.includes('PARTIAL')),false);
+});
+test('a failed base reading stays unavailable with its named error, never Not holding', () => {
+  assert.throws(()=>awayModule().readingView({ok:false,error:{code:'core_read_failed',message:'Fixture unavailable'}}),
+    /core_read_failed: Fixture unavailable/);
+  assert.throws(()=>awayModule().readingView({ok:true,data:{}}),/mode was not recorded/);
+});
+
+test('control requests use the shown operation/revision and expose no blind or report-present Retry', () => {
+  const away=awayModule(), data={mode:'catching_up',operation:'held-operation',revision:6,report:null};
+  assert.deepEqual(JSON.parse(JSON.stringify(away.controlRequest('retry',data,null))),
+    {url:'/api/away/retry',body:{operation:'held-operation',expectedRevision:6}});
+  for (const missing of [null,{...data,revision:null},{...data,report:{}},{...data,report:undefined}])
+    assert.throws(()=>away.controlRequest('retry',missing,null),/unavailable|Retry needs/);
+  assert.deepEqual(JSON.parse(JSON.stringify(away.controlRequest('hold',{mode:'not_holding'},'operation-uuid'))),
+    {url:'/api/away/set',body:{hold:true,requestId:'operation-uuid'}});
+  assert.equal(away.controlRequest('release',{mode:'holding'},'request-uuid').body.hold,false);
+});
+
+test('Send summary preserves a committed M-id and named release error without claiming an uncommitted Send', () => {
+  const away=awayModule();
+  const summary=away.sendSummary({message:{id:27},release:{ok:false,error:{code:'away_moved',message:'Fixture race'}}});
+  assert.match(summary,/Mail M-27 committed; release failed: away_moved: Fixture race/);
+  assert.match(away.sendSummary({message:{id:28},release:{ok:true,disposition:'after_release'}}),
+    /after the release fence; held until the report passes/);
+  assert.match(away.sendSummary({message:{id:29},release:{ok:true,control:{revision:8},status:{ok:false,error:{code:'read_failed'}}}}),
+    /accepted at control revision 8; later status unavailable: read_failed/);
+});

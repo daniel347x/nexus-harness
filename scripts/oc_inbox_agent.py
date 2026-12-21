@@ -172,7 +172,7 @@ def _read_text_file(path_arg: str, *, label: str) -> str:
 
 # @beacon[
 #   id=oc-inbox-agent@status,
-#   slice_labels=opc-mail,opc-engine,
+#   slice_labels=opc-mail,opc-engine,opc-away,
 #   kind=ast,
 #   comment=Read role:inbox seat holder, I-9 session process state, and display-only deadline strictly via Room: exit 0 alive or act-stopped, 3 not known (including OpenCode), 4 purged or crashed, 5 no holder.,
 # ]
@@ -479,7 +479,7 @@ def _parse_relay_items(items: Sequence[int | str]) -> list[int]:
 #   id=oc-inbox-agent@relay,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Delegate role:inbox relay strictly to F6 Desk.record_inbox_relay in one ('desk', 'state') transaction: maps desk|primary, parses M-<n> item ids, and writes structured desk_relays rows with zero direct SQL or prose-id parsing.,
+#   comment=Delegate Inbox relay and its explicit emergency choice to Desk.record_inbox_relay in one desk/state transaction, preserving every custody row and canonical sender-key idempotence.,
 # ]
 def relay(
     store: Store,
@@ -488,6 +488,7 @@ def relay(
     items: Sequence[int | str],
     key: str,
     body: str | None = None,
+    emergency: bool = False,
     caller: str | None = None,
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
@@ -502,6 +503,7 @@ def relay(
         parsed_items,
         key=key.strip(),
         body=body,
+        emergency=emergency,
         caller=caller,
         env=env,
         now=now,
@@ -549,6 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_relay.add_argument("--file", metavar="PATH", default=None, help="UTF-8 file ('-' for stdin) for relay body.")
     p_relay.add_argument("--key", required=True, metavar="KEY", help="Idempotency key.")
+    p_relay.add_argument("--emergency", action="store_true", help="explicitly bypass only the Manager away hold")
     p_relay.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     return parser
@@ -701,6 +704,7 @@ def main(
                 items=args.items,
                 key=args.key,
                 body=relay_body,
+                emergency=args.emergency,
                 env=env,
                 now=now,
             )

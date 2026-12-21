@@ -102,12 +102,33 @@ def _require_sha256_hex(value: Any, name: str = "archive_sha256") -> str:
     return value
 
 
-def _attest_primary(tx: Any, caller: str | None, env: Mapping[str, Any] | None) -> str:
+def _attest_primary_holder(tx: Any, caller: str | None, env: Mapping[str, Any] | None) -> str:
+    """Keep unrelated program-wait, delete-guard, backup and archive acts primary-only."""
+    row = sessions.check_caller(tx, caller, env)
+    if not sessions.holds(tx, row["id"], "role:primary"):
+        raise StateRefused("no_authority", f"caller {row['id']!r} does not hold role:primary")
+    return str(row["id"])
+
+
+# @beacon[
+#   id=engine.operations.store@_attest_restart_caller,
+#   slice_labels=opc-engine,opc-away,
+#   kind=ast,
+#   comment=Admit the primary holder or an active non-legacy Desk run only while holding strictly longer than one hour. Read Room.manager_away on the restart operation's own write transaction; preserve existing restart owners.,
+# ]
+def _attest_restart_caller(tx: Any, caller: str | None, env: Mapping[str, Any] | None, *, now: float) -> str:
     caller_row = sessions.check_caller(tx, caller, env)
     caller_id = str(caller_row["id"])
-    if not sessions.holds(tx, caller_id, "role:primary"):
-        raise StateRefused("no_authority", f"caller {caller_id!r} does not hold role:primary")
-    return caller_id
+    if sessions.holds(tx, caller_id, "role:primary"):
+        return caller_id
+    if sessions.active_desk_run(tx, caller_row) is not None:
+        away = Room.over(tx.store).manager_away(tx=tx)
+        if not away["ok"]:
+            raise StateRefused(str(away["code"]), str(away["message"]))
+        current = away["data"]
+        if current["mode"] == "holding" and current["away_since"] is not None and now > current["away_since"] + 3600:
+            return caller_id
+    raise StateRefused("no_authority", "restart requires the primary or an active Desk run while holding over one hour")
 
 
 def _attest_desk_or_primary(tx: Any, caller: str | None, env: Mapping[str, Any] | None) -> str:
@@ -154,7 +175,7 @@ def _require_program_exists(store: Store, tx: Any, pid: str) -> dict[str, Any]:
 #   id=engine.operations.store@create_opencode_restart_request,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Primary-only idempotent writer inserting a waiting opencode_restart_requests row in one short Store.write('operations') transaction.,
+#   comment=Idempotent restart request through _attest_restart_caller in one operations transaction: primary or active Desk run with the transaction-bound strict holding-over-one-hour premise.,
 # ]
 def create_opencode_restart_request(
     store: Store,
@@ -164,11 +185,11 @@ def create_opencode_restart_request(
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Create a `'waiting'` OpenCode restart request idempotently for `role:primary`."""
+    """Create a waiting restart request through the shared restart-caller admission."""
     req_id = _require_non_empty_str(request_id, "request_id")
     ts = _require_finite_ts(now)
     with store.write("operations") as tx:
-        caller_id = _attest_primary(tx, caller, env)
+        caller_id = _attest_restart_caller(tx, caller, env, now=ts)
         existing = tx.execute(
             "SELECT * FROM opencode_restart_requests WHERE id = ?",
             (req_id,),
@@ -346,6 +367,12 @@ def mark_interrupted_opencode_restart_runs(
     return updated_runs
 
 
+# @beacon[
+#   id=engine.operations.store@recover_opencode_restart_run,
+#   slice_labels=opc-engine,opc-away,
+#   kind=ast,
+#   comment=Recover only an ended started restart run as not known, through _attest_restart_caller in the same operations transaction. Primary admission remains; the active Desk exception reads strict holding-over-one-hour facts on that transaction. Never infer completion from invocation.,
+# ]
 def recover_opencode_restart_run(
     store: Store,
     *,
@@ -357,7 +384,7 @@ def recover_opencode_restart_run(
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Explicit primary recovery marking an ended `'started'` restart run `'not known'` (never `'completed'`)."""
+    """Admitted restart recovery records an ended started run as not known, never completed."""
     rid = _require_non_empty_str(run_id, "run_id")
     cur_boot = _require_non_empty_str(current_boot_id, "current_boot_id")
     active_inv: str | None = None
@@ -368,7 +395,7 @@ def recover_opencode_restart_run(
     ts = _require_finite_ts(now)
 
     with store.write("operations") as tx:
-        caller_id = _attest_primary(tx, caller, env)
+        caller_id = _attest_restart_caller(tx, caller, env, now=ts)
         if active_inv is not None and active_inv == rid:
             raise StateRefused(
                 "run_still_active",
@@ -633,7 +660,7 @@ def set_program_wait(
     pid = _require_ap_id(program)
     ts = _require_finite_ts(now)
     with store.write("operations") as tx:
-        caller_id = _attest_primary(tx, caller, env)
+        caller_id = _attest_primary_holder(tx, caller, env)
         _require_program_exists(store, tx, pid)
         row = tx.execute(
             """INSERT INTO program_waits (program, waited_on_at, waited_on_by)
@@ -660,7 +687,7 @@ def clear_program_wait(
     if now is not None:
         _require_finite_ts(now)
     with store.write("operations") as tx:
-        _attest_primary(tx, caller, env)
+        _attest_primary_holder(tx, caller, env)
         cur = tx.execute("DELETE FROM program_waits WHERE program = ?", (pid,))
         return {"program": pid, "cleared": cur.rowcount > 0}
 
@@ -692,7 +719,7 @@ def set_delete_guard_mode(
     exp = _require_nonneg_int(expected_version, "expected_version")
     ts = _require_finite_ts(now)
     with store.write("operations") as tx:
-        caller_id = _attest_primary(tx, caller, env)
+        caller_id = _attest_primary_holder(tx, caller, env)
         if exp == 0:
             existing = tx.execute("SELECT version FROM delete_guard_mode WHERE id = 1").fetchone()
             if existing is not None:
@@ -754,7 +781,7 @@ def issue_first_backup_deadline(
     ts = _require_finite_ts(now)
     explicit_body = _require_non_empty_str(body, "body") if body is not None else None
     with store.write(("operations", "state")) as tx:
-        caller_id = _attest_primary(tx, caller, env)
+        caller_id = _attest_primary_holder(tx, caller, env)
         existing = tx.execute(
             "SELECT n, message_id FROM backup_deadlines WHERE key = ?",
             (bkey,),
@@ -952,7 +979,7 @@ def record_program_archive(
             eff_act = _require_non_empty_str(act, "act")
             actor_id = _attest_unit_with_act(env, act=eff_act)
         else:
-            actor_id = _attest_primary(tx, caller, env)
+            actor_id = _attest_primary_holder(tx, caller, env)
 
         prog_data = _require_program_exists(store, tx, pid)
         if prog_data.get("lifecycle") != "sealed":

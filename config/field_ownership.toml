@@ -240,7 +240,22 @@ acts = ["own_failure", "notice"]
 id = "app:oc-manager-app"
 kind = "app"
 unit = "oc-manager-app.service"
-acts = ["own_failure", "mail", "close", "seal", "reopen", "pause", "pairing", "new_manager", "interrupt", "account_default", "account_switch", "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate", "desk_escalate"]
+acts = ["own_failure", "mail", "close", "seal", "reopen", "pause", "pairing", "new_manager", "interrupt", "account_default", "account_switch", "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer", "open_neon_gate", "desk_escalate", "away_control"]
+
+[[non_session_actors]]
+id = "job:oc-catch-up"
+kind = "job"
+unit = "oc-catch-up.service"
+acts = ["own_failure", "scheduled_start", "mail", "away_control"]
+
+[[units]]
+unit = "oc-catch-up.service"
+manager = "system"
+class = "on_demand_job"
+halt_class = "pause"
+# Writer inputs use hold-manager-writer:<operation>:<revision>:<chunk>:m1 or
+# hold-manager-writer:<operation>:<revision>:<chunk>:continue:<covered_seq>.
+# oc_away owns their grammar; the shared unique message key owns idempotence.
 
 [[non_session_actors]]
 id = "job:oc-opencode-restart"

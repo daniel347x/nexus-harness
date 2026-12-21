@@ -1,8 +1,8 @@
 """Destination 2 single-job engine loop (`Keeper`, U4-P2): `Mail.step` under Dan's 1h `Type=notify` watchdog.
 
 What a caller learns:
-- `Keeper(store).run_pass(now)` executes one `Mail.step` pass reading only SQLite rows, `/proc` via I-9, and
-  `halt.lock` outside SQLite (zero engine/host calls). Every mutation runs in its own independent `Store.write`
+- `Keeper(store).run_pass(now)` executes one `Mail.step` pass, then reconciles catch-up through its bounded
+  Room/systemd adapter outside SQLite. Every mutation runs in its own independent `Store.write`
   transaction; any raise rolls back alone, writes its traceback to stderr, and lands in `report["errors"]`.
 - `Keeper(store).run(...)` arms capture (when provided), sends `READY=1` once from the main thread before the
   first pass, runs passes every `PASS_SECONDS`, sends `WATCHDOG=1` ONLY from the loop's own main thread and ONLY
@@ -72,7 +72,7 @@ def line(report: Mapping[str, Any]) -> str:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-mail,
 #   kind=ast,
-#   comment=Destination 2 single-job loop over Mail.step only (U4-P2 + 4c-f5): loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), zero Meta/Close/Seats/Switchboard/Docket/Boom/housekeeping steps, zero heartbeat writes, zero failure memory or skip list, no SIGTERM handler, and clears any open oc-engine.service unit_notices fault strictly via UnitNotices.completed_pass after a zero-error pass.,
+#   comment=Destination 2 loop over Mail.step followed by bounded catch-up reconciliation outside SQLite. Loads the declared provider catalog, keeps no heartbeat, failure memory or skip list, and clears an open engine fault only after a zero-error pass. No second away retry algorithm or writer-history scan lives in Keeper.,
 # ]
 class Keeper:
     """Single-job Destination 2 engine loop driving `Mail.step` under systemd `Type=notify` supervision."""
@@ -107,8 +107,14 @@ class Keeper:
         self.pass_started_at: float | None = None
         self.step_now: str | None = None
 
+    # @beacon[
+    #   id=engine@Keeper.run_pass,
+    #   slice_labels=opc-engine,opc-mail,opc-away,
+    #   kind=ast,
+    #   comment=Run Mail, then bounded oc_away.reconcile_catch_up outside SQLite transactions. Reconciliation alone owns the exact current-revision M1 start predicate; no rich status scan, native I/O, clock or counter is copied into Keeper. Any error suppresses the clean-pass watchdog.,
+    # ]
     def run_pass(self, now: float | None = None) -> dict[str, Any]:
-        """Run one `Mail.step` pass without `sd_notify`; returns structured report with `errors`."""
+        """Run Mail and bounded catch-up reconciliation without sd_notify; return their facts and errors."""
         ts = float(self.clock()) if now is None else float(now)
         start = time.monotonic()
         self.number += 1
@@ -128,6 +134,20 @@ class Keeper:
         finally:
             self.step_now = None
         errors = list(summary.get("errors") or [])
+        self.step_now = "catch-up reconciliation"
+        try:
+            from oc_away import reconcile_catch_up
+            catch_up = reconcile_catch_up(self.store, launch_unit=self.launch_unit)
+            if not catch_up["ok"]:
+                errors.append(f"catch-up reconciliation: {catch_up}")
+        except StaleBuildError:
+            raise
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            errors.append(f"catch-up reconciliation: {type(exc).__name__}: {exc}")
+            catch_up = {"ok": False, "error": str(exc)}
+        finally:
+            self.step_now = None
         ended_at = ts + (time.monotonic() - start)
         if not errors:
             notice_ans = Room(self.store).unit_notice("system", "oc-engine.service")
@@ -165,6 +185,7 @@ class Keeper:
             "started_at": ts,
             "ended_at": ended_at,
             "mail": summary,
+            "catch_up": catch_up,
             "errors": errors,
         }
 

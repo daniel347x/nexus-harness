@@ -51,7 +51,7 @@ ARCHIVE_ROLES = ('manager', 'conductor', 'worker', 'helper', 'seat', 'base',
                  'subagent', 'standing', 'desk', 'proxy', 'utility')
 ROLE_ALIASES = {'manager_fork': 'worker', 'manager_sub': 'manager', 'conductor_fork': 'conductor',
                 'desk-run': 'desk', 'desk-explain': 'desk', 'desk-grill': 'desk',
-                'relay-leg': 'worker', 'relay-auditor': 'worker',
+                'relay-leg': 'worker', 'relay-auditor': 'worker', 'catch-up': 'worker',
                 'seat_fork': 'seat', 'warm': 'base', 'desk_report': 'desk',
                 'claim-writer': 'utility', 'engine-daily': 'utility',
                 'boom': 'utility', 'finder': 'utility', 'probe': 'utility'}

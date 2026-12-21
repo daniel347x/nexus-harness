@@ -354,7 +354,7 @@ def test_watch_exits_on_mail_failure_and_replays_by_boot(tmp_path: Path, atteste
             assert rc == 0
 
         assert order == ["notify:READY=1", "list_boots", "replay:boot-old", "notify:WATCHDOG=1"]
-        ans = Room(store).message_by_key(f"memory-cap:{scope1}")
+        ans = Room(store).message_by_key(f"emergency:job:oc-memory-cap-watch:memory-cap:{scope1}")
         assert ans["ok"] is True
         msg = ans["data"]
         assert msg["sender"] == "job:oc-memory-cap-watch"
@@ -663,12 +663,12 @@ def test_replay_all_retained_boots_kernel_and_pid1(tmp_path: Path, attested_watc
         assert live_boots == ["boot-c"]
         room = Room(store)
         for scope in (s1, s2, s3):
-            ans = room.message_by_key(f"memory-cap:{scope}")
+            ans = room.message_by_key(f"emergency:job:oc-memory-cap-watch:memory-cap:{scope}")
             assert ans["ok"] is True
         listed = room.messages(to="role:primary", wake="now", kind="notice", newest=True, limit=20)
         assert listed["ok"] is True
         keys = [row["key"] for row in listed["items"]]
-        assert sorted(keys) == sorted([f"memory-cap:{s1}", f"memory-cap:{s2}", f"memory-cap:{s3}"])
+        assert sorted(keys) == sorted([f"emergency:job:oc-memory-cap-watch:memory-cap:{s}" for s in (s1, s2, s3)])
     finally:
         store.close()
 
@@ -728,8 +728,8 @@ def test_event_without_row_notices_not_known(tmp_path: Path, attested_watch_unit
             config, key2, 1700000001.0, rec2, store=store, env=attested_watch_unit
         )
         assert created1 is True and created2 is True
-        assert msg1["key"] == f"memory-cap:{scope1}" and "Session: not known" in msg1["body"]
-        assert msg2["key"] == f"memory-cap:{scope2}" and "Session: not known" in msg2["body"]
+        assert msg1["key"] == f"emergency:job:oc-memory-cap-watch:memory-cap:{scope1}" and "Session: not known" in msg1["body"]
+        assert msg2["key"] == f"emergency:job:oc-memory-cap-watch:memory-cap:{scope2}" and "Session: not known" in msg2["body"]
     finally:
         store.close()
 
@@ -1008,11 +1008,11 @@ def test_no_deleted_room_mail_get_uses_message_by_key(tmp_path: Path, attested_w
         )
         assert created is True
         room = Room(store)
-        by_key = room.message_by_key(f"memory-cap:{scope}")
+        by_key = room.message_by_key(f"emergency:job:oc-memory-cap-watch:memory-cap:{scope}")
         assert by_key["ok"] is True and by_key["data"]["id"] == msg["id"]
         listed = room.messages(to="role:primary", wake="now", kind="notice", newest=True, limit=20)
         assert listed["ok"] is True
-        assert any(row["key"] == f"memory-cap:{scope}" for row in listed["items"])
+        assert any(row["key"] == f"emergency:job:oc-memory-cap-watch:memory-cap:{scope}" for row in listed["items"])
     finally:
         store.close()
 
