@@ -163,6 +163,30 @@
     }
   }
 
+  function formatCardTimestamp(val, fmtRel) {
+    const ms = toMs(val);
+    if (ms == null) return null;
+    const rel = typeof fmtRel === 'function' ? fmtRel(ms) : '';
+    const ts = fmtTimestamp(ms);
+    const text = [rel ? `${rel} ago` : '', ts].filter(Boolean).join(' · ');
+    if (!text) return null;
+    return { text, title: new Date(ms).toISOString().replace('T', ' ').replace('Z', ' UTC') };
+  }
+
+  function formatCardOwedRow(item) {
+    if (!item || typeof item !== 'object') return '';
+    const text = typeof item.text === 'string' ? item.text.trim() : '';
+    const owners = Array.isArray(item.owners)
+      ? item.owners.map(o => String(o || '').trim()).filter(Boolean)
+      : [];
+    if (owners.length === 1 && text && text.toLowerCase().startsWith(owners[0].toLowerCase() + ':')) {
+      return text;
+    }
+    const prefix = owners.join(' + ');
+    if (prefix && text) return `${prefix}: ${text}`;
+    return text || prefix || String(item.action_kind || '');
+  }
+
   function formatProgramActivity(prog, nowMs = Date.now()) {
     const ms = toMs(prog.last_active_ms) || toMs(prog.last_active_at);
     if (ms == null) return { text: 'Last active: not recorded', title: 'No session activity is recorded in Room.' };
@@ -1064,36 +1088,65 @@
         detailSlot.append(msg);
       } else {
         const c = res.card;
-        for (const [label, val] of [
-          ['Purpose', c.purpose_text],
-          ['Progress', c.progress_text],
-          ['Result', c.result_text || c.result_state],
+        const cardUpdated = formatCardTimestamp(c.updated_at, M.fmtRelTime);
+        if (cardUpdated) {
+          const meta = doc.createElement('div');
+          meta.className = 'v2-dim v2-card-updated';
+          meta.textContent = `Card updated ${cardUpdated.text}`;
+          meta.title = `Card updated (Room updated_at): ${cardUpdated.title}`;
+          detailSlot.append(meta);
+        }
+        for (const [label, val, at] of [
+          ['Purpose', c.purpose_text, c.purpose_at],
+          ['Progress', c.progress_text, c.progress_at],
+          ['Result', c.result_text || c.result_state, c.result_at],
         ]) {
           if (!val) continue;
           const sec = doc.createElement('div');
           sec.className = 'v2-card-section';
+          const lRow = doc.createElement('div');
+          lRow.className = 'v2-card-label-row';
           const l = doc.createElement('div');
           l.className = 'v2-card-label';
           l.textContent = label;
+          lRow.append(l);
+          const secTs = formatCardTimestamp(at, M.fmtRelTime);
+          if (secTs) {
+            const tsEl = doc.createElement('span');
+            tsEl.className = 'v2-dim v2-card-ts';
+            tsEl.textContent = secTs.text;
+            tsEl.title = `${label} recorded (Room): ${secTs.title}`;
+            lRow.append(tsEl);
+          }
           const t = doc.createElement('div');
           t.className = 'v2-card-text';
           t.textContent = String(val);
-          sec.append(l, t);
+          sec.append(lRow, t);
           detailSlot.append(sec);
         }
-        const owed = Array.isArray(res.owed) ? res.owed : [];
-        if (owed.length) {
+        const openOwed = (Array.isArray(res.owed) ? res.owed : [])
+          .filter(item => item && typeof item === 'object' && item.state === 'open');
+        if (openOwed.length) {
           const sec = doc.createElement('div');
           sec.className = 'v2-card-section';
           const l = doc.createElement('div');
           l.className = 'v2-card-label';
-          l.textContent = `Owed (${owed.length})`;
+          l.textContent = `Owed (${openOwed.length})`;
           sec.append(l);
-          for (const item of owed.slice(0, 5)) {
+          for (const item of openOwed.slice(0, 5)) {
+            const line = formatCardOwedRow(item);
+            if (!line) continue;
             const row = doc.createElement('div');
             row.className = 'v2-card-owed-row';
-            row.textContent = [item.actor, item.summary || item.title || item.action_kind || item.state].filter(Boolean).join(': ');
+            row.textContent = line;
+            row.title = line;
             sec.append(row);
+          }
+          if (openOwed.length > 5) {
+            const more = doc.createElement('div');
+            more.className = 'v2-dim v2-card-owed-more';
+            more.textContent = `+${openOwed.length - 5} more open`;
+            sec.append(more);
           }
           detailSlot.append(sec);
         }

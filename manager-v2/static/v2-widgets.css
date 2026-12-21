@@ -2007,12 +2007,31 @@
   gap: 2px;
 }
 
+.v2-mount .v2-card-updated {
+  font-size: 11px;
+}
+
+.v2-mount .v2-card-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .v2-mount .v2-card-label {
   font-size: 10.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: #a9b8ff;
+}
+
+.v2-mount .v2-card-ts {
+  font-size: 10.5px;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  white-space: nowrap;
 }
 
 .v2-mount .v2-card-text {
@@ -2023,13 +2042,27 @@
   overflow-wrap: anywhere;
 }
 
-.v2-mount .v2-card-seat-item,
-.v2-mount .v2-card-owed-row {
+.v2-mount .v2-card-seat-item {
   display: flex;
   align-items: center;
   gap: 5px;
   font-size: 12px;
   color: var(--v2-text-2);
+}
+
+.v2-mount .v2-card-owed-row {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--v2-text-2);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.v2-mount .v2-card-owed-more {
+  font-size: 11px;
 }
 
 .v2-mount .v2-card-seat-name {
