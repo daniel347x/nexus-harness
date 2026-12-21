@@ -259,7 +259,7 @@ def _pick_recorded(candidates: list[tuple[str, Any]], *, pick: str = "max") -> t
 #   comment=Project one Room session dict for /api/v2 endpoints (spec [ap:40QKKD] §2.2): carries id, runtime, parent/parent_id, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), live_state, last_activity_at, stop_act_generation, independent raw explicit_closed (no close inference or browser population filter), ended_by_act, purge_state, state ('closed' when live_state == 'stopped' else 'open'), process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name; context comes from session_context through format_context_status with window_tokens as effective_window, recorded_window_tokens as the recorded size, supported_window_source, and no planning_reference.,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Project recorded Room facts for the App, with context projected through the one formatter."""
+    """Project independent close and covering facts from Room, keeping the one context formatter."""
     sid = str(row.get("id") or "")
     entry = marks if isinstance(marks, dict) else {}
     name = entry.get("name") if isinstance(entry.get("name"), str) and entry["name"].strip() else None

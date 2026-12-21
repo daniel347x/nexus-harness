@@ -43,7 +43,7 @@ class Host:
 
 @pytest.fixture
 def world(monkeypatch):
-    monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: {"ok": True})
+    monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (200, {"ok": True}))
     monkeypatch.setattr(room_module, "_session_process", lambda row: "gone")
     monkeypatch.setattr(room_module, "_read_opencode_active", lambda: {})
     with _open_store() as store:
@@ -75,7 +75,7 @@ def _cover(store, sid, kind, seq=1, *, close=False):
 
 def _close(store, room, host, sid, **kwargs):
     return oc_seat.stop_session(sid, store=store, room=room, host=host, by="ses-primary",
-                                env={}, explicit_close=True, **kwargs)
+                                env={"OPENCODE_SESSION_ID": "ses-primary"}, explicit_close=True, **kwargs)
 
 
 @pytest.mark.parametrize("engine", ["claude", "antigravity", "opencode"])
@@ -100,7 +100,7 @@ def test_c01_explicit_close_preserves_genuine_cover_and_independent_effects(worl
     assert after["live_state"] == "stopped"
     assert room.session(sid, live=False)["data"]["explicit_closed"] == 1
     assert receipt["generation"] == before["generation"]
-    assert receipt["stop_result"]["status"] == ("interrupted" if engine == "opencode" else "already_absent")
+    assert receipt["stop_result"] == ((200, {"ok": True}) if engine == "opencode" else host.reply)
     if engine != "opencode":
         assert after["stop_act_generation"] == 1 and len(host.calls) == 1
 
@@ -300,9 +300,8 @@ def test_c06_page_close_reports_page_before_engine_and_keeps_effects_separate(
     def stop(sid, **kwargs):
         assert "408-a closed" in capsys.readouterr().out
         order.append("engine")
-        if refused:
-            raise oc_backend.SeatError("no_authority: The caller was refused.", 1, code="no_authority")
-        return real_stop(sid, store=store, room=room, host=host, by="ses-primary", env={}, **kwargs)
+        return real_stop(sid, store=store, room=room, host=host,
+                         by=None if refused else "ses-primary", env={}, **kwargs)
 
     monkeypatch.setattr(oc_session, "_open_wf", Workflowy)
     monkeypatch.setattr(oc_session, "_tail_text", tail)
@@ -320,7 +319,7 @@ def test_c06_page_close_reports_page_before_engine_and_keeps_effects_separate(
     else:
         assert "not recorded" in output.out + output.err and "engine" not in order
     if refused:
-        assert "no_authority" in output.out + output.err
+        assert "no_identity" in output.out + output.err
 
 
 def test_c07_pills_exclude_closed_subs_before_projection_but_keep_labels_and_exact_access(world, monkeypatch):
@@ -436,3 +435,54 @@ def test_c04_quota_watch_uses_real_blocked_cover_not_close(world, tmp_path, monk
         assert [r["session"] for r in moved] == ([] if kind == "done" else ["cc-quota"])
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("kind", ["partial", "waiting", "done"])
+def test_c01_real_program_lead_stance_and_notices_survive_close(world, kind):
+    store, room, host = world
+    with store.write("state") as tx:
+        tx.execute("INSERT INTO programs(id, kind, lifecycle) VALUES ('[ap:PCLEAD]', 'full', 'open')")
+        _seed(tx, "ses-lead", engine="opencode", program="[ap:PCLEAD]", program_kind="program",
+              seat="program:[ap:PCLEAD]", seat_number=1, holds_seat=1)
+    _cover(store, "ses-lead", kind)
+    stance = tuple(store.read("SELECT stance, stance_note, stance_at FROM programs")[0])
+    notices = [tuple(r) for r in store.read("SELECT * FROM messages WHERE kind = 'notice'")]
+    _close(store, room, host, "ses-lead")
+    assert _row(store, "ses-lead")["explicit_closed"] == 1
+    assert tuple(store.read("SELECT stance, stance_note, stance_at FROM programs")[0]) == stance
+    assert [tuple(r) for r in store.read("SELECT * FROM messages WHERE kind = 'notice'")] == notices
+    assert bool(notices) is (kind == "done")
+
+
+def test_c05_real_seal_leaves_administrative_close_null(world):
+    from engine.state import programs, seal_write_modules
+
+    store, room, _host = world
+    with store.write("state") as tx:
+        tx.execute("INSERT INTO programs(id, kind, lifecycle) VALUES ('[ap:PCSEAL]', 'full', 'open')")
+        _seed(tx, "ses-sealed", engine="opencode", program="[ap:PCSEAL]", program_kind="program")
+    with store.write(seal_write_modules()) as tx:
+        programs.seal(tx, id="[ap:PCSEAL]", caller="ses-primary", env={}, now=40.0)
+    assert room.session("ses-sealed", live=False)["data"]["live_state"] == "stopped"
+    assert _row(store, "ses-sealed")["explicit_closed"] is None
+
+
+def test_c09_feature_uses_migrated_store_without_a_missing_column_fallback(tmp_path):
+    from engine.state import schema
+    from test_partc_close_schema import _v16
+
+    path = tmp_path / "ordered.sqlite3"
+    with Store.open(path, create=True) as store:
+        _v16(store)
+        with store.write("state") as tx:
+            _primary(tx)
+            _seed(tx, "cc-feature", role="manager_sub")
+    with Store.open(path, exclusive=True) as store:
+        assert schema.ensure(store) == 17
+        assert tuple(store.read("SELECT version, min_writer_version, min_reader_version "
+                                "FROM engine_schema WHERE name = 'state'")[0]) == (17, 17, 17)
+    with _open_store(path) as store:
+        receipt = _close(store, Room.over(store), Host(), "cc-feature")
+        assert receipt["explicit_closed"] == 1 and receipt["explicit_close_recorded"] is True
+    with Store.reader(path) as store:
+        assert store.read("SELECT explicit_closed FROM sessions WHERE id = 'cc-feature'")[0][0] == 1
