@@ -27,7 +27,7 @@ flowchart TB
     end
 
     subgraph JOBS["Unit 4 & Sister Scheduled Supervision Duties"]
-        DAILY["oc-engine-daily.{service,timer} (11:30 UTC) -> oc.sh engine daily<br/>act-5 seat via choose_seat + dispatch_two_tx<br/>Room.active_sessions(live=False) supplies cutoff candidates"]
+        DAILY["oc-engine-daily.{service,timer} (11:30 UTC) -> oc.sh engine daily<br/>act-5 seat via choose_seat + dispatch_two_tx<br/>Room.running_sessions(live=False) supplies cutoff candidates"]
         CUT["oc-lifecycle.{service,timer} (5m) -> oc.sh lifecycle run<br/>Reconcile engine facts; route due standing-holder replacement<br/>Stop overdue unseated Desk runs; apply configured inactivity limits"]
          WIN["scripts/engine/windows_duties.py (config/windows_watch.toml · halt_class='run')<br/>oc-access-heal (Tailscale/Serve 1-shot heal) · oc-workflowy-tab (1-attempt tab)<br/>oc-windows-watch (WSL HTTP/mounts, Tailscale, NEXUS, Task Scheduler)"]
          WSL["engine/wsl_integration.py + windows/wsl_integration_probe.ps1<br/>Parallel Windows/WSL App GETs (20 s) · Windows 4096 control<br/>Fresh and witnessed keeper C:/E: byte reads · no repair"]

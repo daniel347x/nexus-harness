@@ -12,11 +12,11 @@ Manager Memory builds searchable episodic and semantic indexes (`index.sqlite3`,
 flowchart TB
     subgraph SCHED["Scheduled Units · scripts/memory/units.py (J2 X-12 gated · Dan [ap:ERSQ0A] & [ap:MGS0KW])"]
         ING_U["oc-mem-ingest.{service,timer} (pause-class)<br/>installed via X-12 oc_tripwire.check_timer_registry_for_enable (J2)<br/>per-level ingest & oc.sh mem prune · literal systemd deadline + ExecStopPost="]
-        CLM_U["oc-mem-claims.{service,timer} (hourly, pause-class, act 5 · X-12 gated J2)<br/>starts bounded claim-writer session via U2-P5<br/>1 h cutoff (Dan [ap:MGS0KW], close_requested_at / I-9 gone + finished_at_ms);<br/>session ends with oc.sh card --... --covers M1 --close"]
+        CLM_U["oc-mem-claims.{service,timer} (hourly, pause-class, act 5 · X-12 gated J2)<br/>starts bounded claim-writer session via U2-P5<br/>1 h cutoff (Dan [ap:MGS0KW]) via oc_seat.stop_session;<br/>timed_out drain: Claude/Neon process gone, OpenCode live_state stopped;<br/>finished_at_ms remains the claims run's completion fact;<br/>session ends with oc.sh card --... --covers M1 --close"]
     end
 
     subgraph INPUTS["First-Class Sources (Zero Type-Label Scrapers · Zero Regex Classifiers)"]
-        ROOM["Room (I-4, engine.sqlite3)<br/>Room.programs (L2 filter) · Room.open_sessions ·<br/>L1 message provenance (author_kind, original_text,<br/>reply_segments_json, engine_turn_id) ·<br/>Desk rulings (Desk.settled_since / history via Room, L5)"]
+        ROOM["Room (I-4, engine.sqlite3)<br/>Room.programs (L2 filter) · Room.running_sessions ·<br/>L1 message provenance (author_kind, original_text,<br/>reply_segments_json, engine_turn_id) ·<br/>Desk rulings (Desk.settled_since / history via Room, L5)"]
         ARCH["archive.sqlite3 (read-only · Unit 7 sole writer)<br/>memory/manager_turns.py reads reduced History<br/>(zero live-state inference)"]
         NAT["Pure engine readers (Unit 9):<br/>claude_records.queued_delivery · opencode_records · agy_records"]
     end
