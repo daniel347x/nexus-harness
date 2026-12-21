@@ -199,7 +199,7 @@ def test_app_pairings_schema_module_cutover_and_ownership_rows(tmp_path: Path) -
     """C1/C2 DDL, single-module 'app' prefix ownership, zero new ALLOWED_MODULE_PAIRS, cutover, and TOML rows."""
     assert "app" in MODULES
     assert SCHEMA_CODE_VERSIONS["app"] == (1, "kept")
-    assert SCHEMA_CODE_VERSIONS["state"] == (12, "kept")
+    assert SCHEMA_CODE_VERSIONS["state"] == (13, "kept")
     assert len(ALLOWED_MODULE_PAIRS) == 5
     assert len(ALLOWED_MODULE_COMPOSITIONS) == 17
     assert any(name == "app" for name, _fn in cutover.KEPT_SCHEMA_ENSURERS)
@@ -286,6 +286,7 @@ def test_app_pairings_schema_module_cutover_and_ownership_rows(tmp_path: Path) -
             "effort",
             "resume",
             "note_writer",
+            "open_neon_gate",
         ],
     }
     units_by_name = {u["unit"]: u for u in raw["units"]}

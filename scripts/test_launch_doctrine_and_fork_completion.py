@@ -730,15 +730,15 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Preserve the completed additive Step 11 migration and app_act through Step 12 (floors 12, close spec [ap:8A9S5O])."""
+    """Preserve additive Step 11 and app_act through Step 13 (carrier floors 13, [ap:AZQ9CC])."""
     assert Path(state_schema.__file__).resolve().parents[2] == SCRIPTS_DIR
     assert Path(engine_store.__file__).resolve().parents[1] == SCRIPTS_DIR
 
     # Step 10 (app_act) stays verbatim at index 9; Step 11 appends stop_note TEXT.
-    assert len(state_schema.STATE_SCHEMA) == 12
+    assert len(state_schema.STATE_SCHEMA) == 13
     assert state_schema.STATE_SCHEMA[9] == ("ALTER TABLE sessions ADD COLUMN app_act TEXT",)
     assert state_schema.STATE_SCHEMA[10] == ("ALTER TABLE sessions ADD COLUMN stop_note TEXT",)
-    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (12, "kept")
+    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (13, "kept")
 
     db_path = tmp_path / "phase_a_upgrade.sqlite3"
     with Store.open(db_path, create=True) as store:
@@ -752,13 +752,13 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
         assert "app_act" in pre_cols
         assert "stop_note" not in pre_cols
 
-        # 2. state.schema.ensure(store) upgrades through Step 11 and Step 12 in one transaction, floors 12/12.
-        assert state_schema.ensure(store) == 12
-        assert state_schema.ensure(store) == 12  # idempotent
+        # 2. state.schema.ensure(store) upgrades through Step 13 in one transaction, floors 13/13.
+        assert state_schema.ensure(store) == 13
+        assert state_schema.ensure(store) == 13  # idempotent
         row = store.read(
             "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'"
         )[0]
-        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (12, 12, 12)
+        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (13, 13, 13)
 
         # Verify stop_note column metadata (nullable TEXT, zero SQL default, zero new index).
         info = {r["name"]: r for r in store.read("PRAGMA table_info(sessions)")}
@@ -780,20 +780,20 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
             _insert_minimal_session(tx, "post-phase-a")
         assert store.read("SELECT stop_note FROM sessions WHERE id = 'post-phase-a'")[0]["stop_note"] is None
 
-    # 3. Step 12 narrows partial indexes, so prior v11, v10 and v9 residents stop at the reader floor check.
-    for prior_ver in (11, 10, 9):
+    # 3. Step 13's internal away kind fences all prior readers, including v12.
+    for prior_ver in (12, 11, 10, 9):
         monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (prior_ver, "kept"))
         with pytest.raises(engine_store.StaleBuildError):
             with Store.reader(db_path, raise_on_stale=True) as reader:
                 reader.check_reader_floors()
 
     # 4. Monotonic floor preservation: ensure() never lowers recorded floors.
-    # [ap:8A9S5O] rev 14, "State v12": only the current writer performs the supported migration.
-    monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (12, "kept"))
+    # Only the current writer performs the supported migration.
+    monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (13, "kept"))
     with Store.memory() as mem:
         mem.schema("state", state_schema.STATE_SCHEMA[:11], min_writer_version=11, min_reader_version=11)
-        assert state_schema.ensure(mem) == 12
+        assert state_schema.ensure(mem) == 13
         floor_row = mem.read(
             "SELECT min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'"
         )[0]
-        assert (floor_row["min_writer_version"], floor_row["min_reader_version"]) == (12, 12)
+        assert (floor_row["min_writer_version"], floor_row["min_reader_version"]) == (13, 13)

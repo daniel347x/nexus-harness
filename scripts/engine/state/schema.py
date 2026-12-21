@@ -26,10 +26,12 @@ backfill), bringing managed fact columns to 112 while preserving compatibility f
 fact columns, no backfill) and drops and recreates six partial indexes on the logical-open predicate (the daily-counted
 open arm on the active predicate), leaving idx_sessions_open_started_at and idx_sessions_close_requested_at unchanged;
 narrowed partial indexes are a breaking change, so both compatibility floors rise to 12 in the same transaction.
+Step 13 ([ap:AZQ9CC] rev 3) rebuilds messages through Store's RebuildTable step so kind also admits internal
+away records, preserving the same 36 columns, 12 indexes and every row and id. Both floors rise to 13.
 """
 from __future__ import annotations
 
-from ..store import Store
+from ..store import RebuildTable, Store
 
 SCHEMA_NAME: str = "state"
 
@@ -43,9 +45,9 @@ ACTIVE_PREDICATE: str = "close_requested_at IS NULL AND parked_reason IS NULL"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=12-step state DDL: programs 22, sessions 56 including step-10 app_act, step-11 stop_note and step-12 park columns (parked_reason idle/everyday, parked_generation CHECKed per engine, parked_at, idle_at), messages 36 and cutover 2+1; 116 managed facts; step 12 drops and recreates six partial indexes on the logical-open predicate (daily-counted open arm active), keeps both overlap indexes, zero SQL defaults or backfill.,
+#   comment=13-step state DDL: programs 22, sessions 56, messages 36 and cutover 2+1; steps 1-12 unchanged. Step 13 uses Store-owned RebuildTable to add away to messages.kind, preserving every column, index, row and id across the four inbound messages(id) foreign keys from supervision and operations; zero new columns, indexes, defaults or backfill.,
 # ]
-STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
+STATE_SCHEMA: tuple[tuple[str, ...] | RebuildTable, ...] = (
     (
         """CREATE TABLE IF NOT EXISTS programs (
             id TEXT PRIMARY KEY NOT NULL,
@@ -284,6 +286,76 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
         "OR (engine IN ('claude', 'antigravity') "
         "AND (drained_generation IS NULL OR generation IS NULL OR drained_generation < generation)))",
     ),
+    # Step 13 (carrier [ap:AZQ9CC] rev 3): one additional kind, no other table or index change.
+    RebuildTable(
+        table="messages",
+        create_sql="""CREATE TABLE messages (
+            id INTEGER PRIMARY KEY,
+            key TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('steer', 'ask', 'answer', 'ring', 'notice', 'carry', 'away')),
+            sender TEXT,
+            "to" TEXT NOT NULL,
+            body TEXT,
+            record TEXT,
+            reply_to INTEGER,
+            supersedes INTEGER,
+            carry_of INTEGER,
+            wake TEXT NOT NULL CHECK (
+                wake = 'now'
+                OR (substr(wake, 1, 3) = 'at:' AND length(trim(substr(wake, 4))) > 0)
+                OR (substr(wake, 1, 8) = 'covered:' AND length(trim(substr(wake, 9))) > 0)
+                OR (substr(wake, 1, 5) = 'gone:' AND length(trim(substr(wake, 6))) > 0)
+            ),
+            delivery TEXT NOT NULL CHECK (delivery IN ('steer', 'queue')),
+            created_at REAL NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('waiting', 'passing', 'passed', 'not known', 'returned')),
+            passed_to TEXT,
+            native_id TEXT,
+            generation INTEGER,
+            claim_pid INTEGER,
+            claim_start INTEGER,
+            claim_boot TEXT,
+            claims INTEGER NOT NULL,
+            rang_on TEXT CHECK (
+                rang_on IS NULL OR rang_on IN (
+                    'gone', 'closed', 'returned', 'time',
+                    'covered:done', 'covered:partial', 'covered:failed',
+                    'covered:halted', 'covered:waiting', 'covered:handoff'
+                )
+            ),
+            marked_at REAL,
+            passed_at REAL,
+            passed_seq INTEGER,
+            replied_at REAL,
+            reply_error TEXT,
+            refused_at REAL,
+            refused_why TEXT,
+            returned_why TEXT CHECK (
+                returned_why IS NULL
+                OR returned_why IN ('sealed', 'session_closed', 'superseded', 'dropped', 'covered', 'retired')
+            ),
+            body_dropped_at REAL,
+            door TEXT CHECK (door IS NULL OR substr(door, 1, 18) = 'cloudflare_access:' OR substr(door, 1, 7) = 'paired:' OR door = 'loopback'),
+            original_text TEXT,
+            reply_segments_json TEXT,
+            author_kind TEXT CHECK (author_kind IS NULL OR author_kind IN ('dan_app', 'app_notice', 'agent', 'job', 'author_not_recorded')),
+            ref TEXT
+        )""",
+        index_sql=(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_key ON messages(key)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_passing_passed_to ON messages(passed_to) WHERE state = 'passing'",
+            "CREATE INDEX IF NOT EXISTS idx_messages_supersedes ON messages(supersedes)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_state ON messages(state)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_carry_of ON messages(carry_of)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_passed_to_state ON messages(passed_to, state)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_owes_work ON messages(passed_to, passed_seq) WHERE state = 'passed' AND (sender IS NULL OR sender != 'job:oc-base-warm')",
+            'CREATE INDEX IF NOT EXISTS idx_messages_to_state_id ON messages("to", state, id)',
+            "CREATE INDEX IF NOT EXISTS idx_messages_drop_body ON messages(id) WHERE body IS NOT NULL AND state IN ('passed', 'returned')",
+            'CREATE INDEX IF NOT EXISTS idx_messages_to_wake_id ON messages("to", wake, id) WHERE wake IS NOT NULL',
+            "CREATE INDEX IF NOT EXISTS idx_messages_ref ON messages(ref) WHERE ref IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages(sender, id)",
+        ),
+    ),
 )
 
 
@@ -291,13 +363,13 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies state schema 12 through the existing Store.schema owner and raises both compatibility floors to 12 in the same transaction, because step 12 narrows partial indexes that floor-9..11 readers would query; recorded floors remain monotonic and old rows receive no guessed backfill.,
+#   comment=Applies state schema 13 through Store.schema with both compatibility floors 13 in the same transaction as the messages.kind away rebuild; recorded floors remain monotonic and steps 1-12 and their existing rows stay unchanged.,
 # ]
 def ensure(store: Store) -> int:
-    """Install state schema 12 with compatibility floors 12 (narrowed indexes); never lower a recorded floor."""
+    """Install state schema 13 and floors 13/13 for the internal away kind; never lower a recorded floor."""
     return store.schema(
         SCHEMA_NAME,
         STATE_SCHEMA,
-        min_writer_version=12,
-        min_reader_version=12,
+        min_writer_version=13,
+        min_reader_version=13,
     )

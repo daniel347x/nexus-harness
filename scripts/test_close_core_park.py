@@ -124,9 +124,8 @@ def _x22_cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list, *, x1
 
 def test_state_v12_columns_checks_floors_and_exact_index_predicates():
     with Store.memory() as store:
-        assert len(state_schema.STATE_SCHEMA) == 12
-        assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (12, "kept")
-        assert state_schema.ensure(store) == 12
+        assert len(state_schema.STATE_SCHEMA[:12]) == 12
+        assert store.schema("state", state_schema.STATE_SCHEMA[:12], min_writer_version=12, min_reader_version=12) == 12
         floors = store.read("SELECT min_writer_version w, min_reader_version r FROM engine_schema WHERE name = 'state'")[0]
         assert (floors["w"], floors["r"]) == (12, 12)
         cols = [r["name"] for r in store.read("PRAGMA table_info(sessions)")]
@@ -168,7 +167,7 @@ def test_step_12_drops_and_recreates_the_six_indexes_on_an_existing_v11_store():
                 "INSERT INTO sessions(id, engine, role, holds_seat, covered_seq, close_on_done, label, started_by_job, generation) "
                 "VALUES ('old', 'claude', 'worker', 0, 0, 0, 'lab', 'job:oc-engine-daily', 1)"
             )
-        assert state_schema.ensure(store) == 12
+        assert store.schema("state", state_schema.STATE_SCHEMA[:12], min_writer_version=12, min_reader_version=12) == 12
         after = _index_sql(store)
         assert all("parked_reason" in after[n] for n in SIX)
         assert after["idx_sessions_open_started_at"] == before["idx_sessions_open_started_at"]

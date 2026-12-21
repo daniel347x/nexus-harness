@@ -1,0 +1,543 @@
+"""H4SQYT rev 2: real Mail owners, private stores, explicit controls and lossless batch outcomes."""
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from engine import identity
+from engine.msg import worker
+from engine.msg.store import Mail
+from engine.room import Room
+from engine.state import StateRefused, cutover, messages, sessions
+from engine.store import Store
+
+OP = "11111111-1111-4111-8111-111111111111"
+OP2 = "22222222-2222-4222-8222-222222222222"
+WITNESS = {"pid": 4242, "pid_start": 12345, "boot_id": "test-boot"}
+NOW = 2000.0
+
+
+def _owner(store, now=1000.0):
+    from engine.msg.away import ManagerAway
+    return ManagerAway(store, clock=lambda: now)
+
+
+def _session(store, sid, *, primary=False, engine="opencode", first=True):
+    generation = None if engine == "opencode" else 1
+    secret = "test-binding"
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO sessions(id, engine, role, holds_seat, seat, covered_seq, close_on_done, "
+            "generation, binding_sha256, pid, pid_start, boot_id, model, requested_model) "
+            "VALUES (?, ?, 'manager', ?, ?, 0, 0, ?, ?, ?, ?, ?, 'openai/gpt-6.1-sol', 'openai/gpt-6.1-sol')",
+            (sid, engine, int(primary), "role:primary" if primary else None, generation,
+             hashlib.sha256(secret.encode()).hexdigest() if generation else None,
+             5000 if generation else None, 6000 if generation else None, "test-boot" if generation else None),
+        )
+        row, _ = messages.insert_message(
+            tx, key=f"first:{sid}", kind="steer", sender="engine", to=sid, body="First input",
+            delivery="steer", wake="now", now=100,
+        )
+        if first:
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to=?, passed_seq=1, passed_at=100, generation=?, "
+                "native_id=?, replied_at=101 WHERE id=?",
+                (sid, generation, f"native-first:{sid}", row["id"]),
+            )
+            tx.execute("UPDATE sessions SET covered_seq=1 WHERE id=?", (sid,))
+        tx.execute("UPDATE sessions SET seat_input=? WHERE id=?", (row["id"], sid))
+    if engine == "opencode":
+        return {"OPENCODE_SESSION_ID": sid}
+    prefix = "CC" if engine == "claude" else "AGY"
+    return {f"{prefix}_CONTEXT_EXECUTION_ID": sid, f"{prefix}_CONTEXT_GENERATION": "1",
+            f"{prefix}_CONTEXT_BINDING": secret}
+
+
+@pytest.fixture
+def store():
+    with Store.memory() as store:
+        for _name, ensure in cutover.KEPT_SCHEMA_ENSURERS:
+            ensure(store)
+        _session(store, "ses-primary", primary=True)
+        _session(store, "ses-sender")
+        yield store
+
+
+def _insert(store, key, *, to="role:primary", kind="steer", wake="now", supersedes=None, body=None):
+    with store.write("state") as tx:
+        row, _ = messages.insert_message(
+            tx, key=key, kind=kind, sender="ses-sender", to=to, body=body or f"Body for {key}",
+            delivery="steer", wake=wake, supersedes=supersedes, now=500,
+        )
+    return row
+
+
+def _row(store, mid):
+    return dict(store.read("SELECT * FROM messages WHERE id=?", (mid,))[0])
+
+
+def _claim(store, mid, *, now=NOW):
+    with store.write("state") as tx:
+        return worker.check_claim_predicates(
+            tx, _row(store, mid), now=now, read_proc=lambda *a, **kw: "alive", catalog={},
+        )
+
+
+def _hold(store, operation=OP):
+    return _owner(store).set_hold(operation, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
+
+
+def _release(store, operation=OP):
+    return _owner(store, NOW).begin_catch_up(
+        operation, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+    )
+
+
+def _report(store, operation=OP):
+    return _owner(store, NOW).insert_report(
+        operation, "[ap:REPORT1]", "Organized digest with the original M ids and verbatim packet.",
+        caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+    )[0]
+
+
+def _pass(store, mid, tmp_path, *, prompt=None):
+    return worker.pass_one(
+        store, mid, halt_lock_path=tmp_path / "absent-halt.lock", clock=lambda: NOW,
+        capture_self_witness=lambda *_: WITNESS, read_proc=lambda *a, **kw: "alive",
+        opencode_prompt=prompt or (lambda *a, **kw: (200, {})), catalog={},
+    )
+
+
+def _marked(store, mid, *, recipient="ses-primary", replied=False, error=False):
+    with store.write("state") as tx:
+        tx.execute(
+            "UPDATE messages SET state='passing', passed_to=?, native_id=?, generation="
+            "(SELECT generation FROM sessions WHERE id=?), claims=1, claim_pid=?, claim_start=?, claim_boot=?, "
+            "marked_at=1900, replied_at=?, reply_error=? WHERE id=?",
+            (recipient, f"native:{mid}", recipient, WITNESS["pid"], WITNESS["pid_start"], WITNESS["boot_id"],
+             1950 if replied else None, "Recorded error reply" if error else None, mid),
+        )
+
+
+def test_control_revisions_are_canonical_internal_and_currentness_ignores_state(store):
+    owner = _owner(store)
+    assert Room.over(store).manager_away()["data"]["mode"] == "not_holding"
+    control = _hold(store)
+    assert (control["revision"], control["mode"], control["operation"], control["away_since"]) == (1, "holding", OP, 1000)
+    row = _row(store, control["id"])
+    assert (row["key"], row["kind"], row["sender"], row["to"], row["wake"], row["delivery"], row["state"]) == (
+        "away:1", "away", "ses-primary", "role:primary", "now", "steer", "waiting",
+    )
+    assert row["body"] == json.dumps(
+        {"v": 1, "revision": 1, "operation": OP, "mode": "holding", "away_since": 1000.0},
+        sort_keys=True, separators=(",", ":"),
+    )
+    before = store.read("SELECT COUNT(*) FROM messages")[0][0]
+    assert owner.set_hold(OP2, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})["id"] == control["id"]
+    assert store.read("SELECT COUNT(*) FROM messages")[0][0] == before
+    with store.write("state") as tx:
+        messages.withdraw_waiting(tx, id=control["id"], caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
+        assert owner.current(tx)["mode"] == "holding"
+    assert _release(store)["mode"] == "not_holding"
+    rows = store.read("SELECT * FROM messages WHERE key GLOB 'away:*' ORDER BY id")
+    assert len(rows) == 2 and rows[1]["supersedes"] == control["id"]
+    assert json.loads(rows[1]["body"])["away_since"] is None
+
+
+def test_acts_use_existing_primary_and_unit_attestation(store, monkeypatch, tmp_path):
+    owner = _owner(store)
+    with pytest.raises(StateRefused) as caught:
+        owner.set_hold(OP, caller="ses-sender", env={"OPENCODE_SESSION_ID": "ses-sender"})
+    assert caught.value.code == "no_authority"
+    config = tmp_path / "ownership.toml"
+    config.write_text(identity.DEFAULT_OWNERSHIP_CONFIG.read_text() + """
+[[non_session_actors]]
+id = "job:test-away"
+kind = "job"
+unit = "test-away.service"
+acts = ["away_control"]
+""")
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", config)
+    monkeypatch.setattr(identity, "attested_unit", lambda **kw: ("job", "test-away"))
+    row = owner.set_hold(OP, attested_actor=True, env={})
+    assert row["sender"] == "job:test-away"
+    config.write_text(config.read_text().replace('acts = ["away_control"]', 'acts = ["mail"]'))
+    with pytest.raises(StateRefused) as caught:
+        owner.begin_catch_up(OP, attested_actor=True, env={})
+    assert caught.value.code == "act_not_listed"
+
+
+@pytest.mark.parametrize("key,kind", [
+    ("away:123", "away"), ("away-batch:test", "away"), ("catch-up:test", "notice"),
+    ("emergency:spoof:one", "notice"), ("ordinary-away", "away"),
+])
+def test_reserved_families_and_away_kind_refuse_public_insert(store, key, kind):
+    with pytest.raises(StateRefused) as caught:
+        _insert(store, key, kind=kind)
+    assert caught.value.code == "reserved_key_family"
+    assert store.read("SELECT id FROM messages WHERE key=?", (key,)) == []
+
+
+@pytest.mark.parametrize("kind", ["steer", "ask", "notice"])
+def test_emergency_mint_is_attributed_idempotent_and_bypasses_only_away(store, kind):
+    _hold(store)
+    ordinary = _insert(store, "held-routine")
+    mail = Mail(store, clock=lambda: NOW)
+    kwargs = dict(kind=kind, key="declared", to="role:primary", body="An explicit emergency",
+                  emergency=True, env={"OPENCODE_SESSION_ID": "ses-sender"})
+    emergency, created = mail.send(**kwargs)
+    repeated, created_again = mail.send(**kwargs)
+    assert created and not created_again and repeated["id"] == emergency["id"]
+    assert emergency["key"] == "emergency:ses-sender:declared" and emergency["wake"] == "now"
+    assert _claim(store, ordinary["id"])[1] == "manager_away"
+    assert _claim(store, emergency["id"])[0]
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET close_requested_at=1900 WHERE id='ses-primary'")
+    assert _claim(store, emergency["id"])[1] == "session_closed"
+
+
+@pytest.mark.parametrize("kind,wake", [("answer", None), ("ring", "at:2500"), ("notice", "at:2500")])
+def test_emergency_rejects_other_kinds_and_non_now_wakes(store, kind, wake):
+    with pytest.raises(StateRefused) as caught:
+        messages.send_message(
+            _NoInsertTx(), kind=kind, key="invalid", to="role:primary", body="Invalid declaration",
+            emergency=True, wake=wake, sender="ses-sender", env={"OPENCODE_SESSION_ID": "ses-sender"},
+        )
+    assert caught.value.code == "invalid_argument"
+
+
+class _NoInsertTx:
+    def execute(self, *args, **kwargs):
+        raise AssertionError("Malformed emergency must not insert")
+
+
+def test_internal_rows_are_excluded_from_claim_fifo_due_and_room_pending_views(store):
+    control = _hold(store)
+    ordinary = _insert(store, "held")
+    assert _claim(store, control["id"])[1] == "away_internal"
+    with store.write("state") as tx:
+        assert [r["id"] for r in messages.due_waiting_messages(tx, ["role:primary"], now=NOW)] == [ordinary["id"]]
+        assert messages.due_waiting_messages(tx, ["role:primary"], now=NOW, exclude_away_held=True) == []
+        assert sessions.recovery_work(tx, "ses-primary", now=NOW)["status"] == "none"
+    pending = Room.over(store).messages(to="role:primary", state="waiting")["items"]
+    assert [row["id"] for row in pending] == [ordinary["id"]]
+    emergency, _ = Mail(store).send(
+        kind="notice", key="after-internal", to="role:primary", body="Bypass", emergency=True,
+        env={"OPENCODE_SESSION_ID": "ses-sender"},
+    )
+    assert _claim(store, emergency["id"])[0]
+
+
+def test_release_fences_exact_due_population_and_preserves_future_wakes_and_later_arrivals(store):
+    _hold(store)
+    due = _insert(store, "due")
+    exact = _insert(store, "exact-current", to="ses-primary", kind="ask")
+    future = _insert(store, "future", wake="at:3000")
+    not_covered = _insert(store, "unmet-covered", kind="ring", to="ses-primary", wake=f"covered:{exact['id']}")
+    old = _insert(store, "superseded")
+    replacement = _insert(store, "replacement", supersedes=old["id"])
+    _session(store, "ses-former")
+    former = _insert(store, "former", to="ses-former")
+    emergency, _ = Mail(store).send(
+        kind="notice", key="bypass-release", to="role:primary", body="Bypass", emergency=True,
+        env={"OPENCODE_SESSION_ID": "ses-sender"},
+    )
+    through = store.read("SELECT MAX(id) FROM messages")[0][0]
+    control = _release(store)
+    assert control["mode"] == "catching_up" and control["away_since"] == 1000
+    batch = Room.over(store).manager_away_batch(OP)["data"]
+    assert batch["descriptor"]["through"] == through
+    assert batch["descriptor"]["members"] == [due["id"], exact["id"], replacement["id"]]
+    later = _insert(store, "arrived-later")
+    status = Room.over(store).manager_away()["data"]
+    assert status["member_count"] == 3 and status["arrived_since_release"] == 1
+    assert status["report"] is None
+    for row in (future, not_covered, former, emergency, later):
+        assert row["id"] not in batch["descriptor"]["members"]
+        assert _row(store, row["id"])["wake"] == row["wake"]
+    before = store.read("SELECT COUNT(*) FROM messages")[0][0]
+    assert _release(store)["id"] == control["id"]
+    assert store.read("SELECT COUNT(*) FROM messages")[0][0] == before
+    assert _owner(store).set_hold(OP2, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})["id"] == control["id"]
+    assert not hasattr(_owner(store), "retry")
+
+
+def test_reserved_mint_is_required_even_for_an_existing_internal_key(store):
+    control = _hold(store)
+    with pytest.raises(StateRefused) as caught:
+        _insert(store, control["key"], kind="away")
+    assert caught.value.code == "reserved_key_family"
+
+
+def test_emergency_key_is_the_one_canonical_attributed_builder():
+    assert messages.emergency_key("ses-sender", "caller:key") == "emergency:ses-sender:caller:key"
+    assert messages.emergency_key("engine", "not-known:12:3") == "emergency:engine:not-known:12:3"
+
+
+def test_empty_release_preserves_future_mail_and_creates_no_descriptor(store, tmp_path):
+    _hold(store)
+    future = _insert(store, "only-future", wake="at:3000")
+    assert _release(store)["mode"] == "not_holding"
+    assert store.read("SELECT id FROM messages WHERE key GLOB 'away-batch:*'") == []
+    assert _claim(store, future["id"])[1] == "wake_not_due"
+    assert _claim(store, future["id"], now=4000)[0]
+
+
+def test_later_arrivals_follow_report_without_an_automatic_next_batch(store, tmp_path):
+    _hold(store)
+    member = _insert(store, "before-release")
+    _release(store)
+    report = _report(store)
+    later = _insert(store, "after-release")
+    assert _claim(store, later["id"])[1] == "manager_away"
+    assert _pass(store, report["id"], tmp_path)["outcome"] == "passed"
+    assert _row(store, member["id"])["state"] == "passed"
+    assert _row(store, later["id"])["state"] == "waiting"
+    assert _claim(store, later["id"])[0]
+    assert len(store.read("SELECT id FROM messages WHERE key GLOB 'away-batch:*'")) == 1
+    _hold(store, OP2)
+    with store.write("state") as tx:
+        assert _owner(store).complete(tx, OP, now=NOW) is None
+        assert _owner(store).current(tx)["operation"] == OP2
+
+
+@pytest.mark.parametrize("route", ["live", "opencode_settle", "neon_reply", "neon_error_reply"])
+def test_all_three_passed_routes_settle_one_batch_without_copying_native_witnesses(store, tmp_path, route):
+    if route.startswith("neon"):
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET holds_seat=0 WHERE id='ses-primary'")
+        _session(store, "agy-primary", primary=True, engine="antigravity")
+        actor = "agy-primary"
+        env = {"AGY_CONTEXT_EXECUTION_ID": actor, "AGY_CONTEXT_GENERATION": "1", "AGY_CONTEXT_BINDING": "test-binding"}
+        _owner(store).set_hold(OP, caller=actor, env=env)
+    else:
+        actor, env = "ses-primary", {"OPENCODE_SESSION_ID": "ses-primary"}
+        _hold(store)
+    first = _insert(store, "member-one", kind="ask", to=actor)
+    second = _insert(store, "member-two", kind="ring", to=actor, wake="at:1000")
+    _owner(store, NOW).begin_catch_up(OP, caller=actor, env=env)
+    report = _owner(store).insert_report(OP, "[ap:REPORT1]", "Report for both original M ids.", caller=actor, env=env)[0]
+    before = {row["id"]: _row(store, row["id"]) for row in (first, second)}
+    if route == "live":
+        assert _pass(store, report["id"], tmp_path)["outcome"] == "passed"
+    elif route == "opencode_settle":
+        _marked(store, report["id"])
+        assert worker.settle_one(
+            store, report["id"], clock=lambda: NOW, read_proc=lambda *a, **kw: "gone",
+            opencode_inbox=lambda sid: [{"id": f"native:{report['id']}"}],
+        )["outcome"] == "passed"
+    else:
+        _marked(store, report["id"], recipient=actor, replied=True, error=route == "neon_error_reply")
+        result = Mail(store, clock=lambda: NOW).step(
+            halt_lock_path=tmp_path / "absent-halt.lock", read_proc=lambda *a, **kw: "gone",
+            launch_unit=lambda cmd: None, catalog={},
+        )
+        assert any(item["id"] == report["id"] and item["outcome"] == "passed" for item in result["settled"])
+    rows = [_row(store, mid) for mid in (first["id"], second["id"], report["id"])]
+    assert all(row["state"] == "passed" and row["passed_to"] == actor for row in rows)
+    assert [row["passed_seq"] for row in rows] == [2, 3, 4]
+    for row in rows[:2]:
+        for key, value in before[row["id"]].items():
+            if key not in ("state", "passed_to", "passed_at", "passed_seq"):
+                assert row[key] == value, key
+        assert all(row[key] is None for key in (
+            "native_id", "generation", "claim_pid", "claim_start", "claim_boot", "marked_at", "rang_on", "replied_at", "reply_error",
+        ))
+    assert Room.over(store).manager_away()["data"]["mode"] == "not_holding"
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET covered_seq=4, stop_kind='done' WHERE id=?", (actor,))
+        assert messages.evaluate_wake(tx, {"kind": "ring", "wake": f"covered:{first['id']}"}, now=NOW)[0]
+
+
+def test_report_outcome_lost_cas_and_statement_failure_do_not_partly_pass_batch(store):
+    _hold(store)
+    member = _insert(store, "atomic-member")
+    _release(store)
+    report = _report(store)
+    _marked(store, report["id"])
+    with store.write("state") as tx:
+        assert worker._record_passed(
+            tx, row=report, passed_to="ses-primary", cas=("state='passing' AND claim_pid=?", (-1,)), now=NOW,
+        ) is None
+    assert _row(store, member["id"])["state"] == "waiting"
+    original_execute = worker._next_passed_seq
+    calls = 0
+    def fail_report(tx, sid):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("Injected outcome failure")
+        return original_execute(tx, sid)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(worker, "_next_passed_seq", fail_report)
+        with pytest.raises(RuntimeError, match="Injected"):
+            with store.write("state") as tx:
+                worker._record_passed(
+                    tx, row=report, passed_to="ses-primary", cas=("state='passing' AND claim_pid=?", (WITNESS["pid"],)), now=NOW,
+                )
+    assert _row(store, member["id"])["state"] == "waiting"
+    assert _row(store, report["id"])["state"] == "passing"
+    assert Room.over(store).manager_away()["data"]["mode"] == "catching_up"
+
+
+def test_handover_aliases_wait_for_report_carry_and_exact_old_targets_are_not_readdressed(store, tmp_path):
+    _hold(store)
+    seat_member = _insert(store, "seat-member")
+    exact_old = _insert(store, "exact-old", to="ses-primary")
+    _release(store)
+    report = _report(store)
+    assert _pass(store, report["id"], tmp_path)["outcome"] == "passed"
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET holds_seat=0 WHERE id='ses-primary'")
+    _session(store, "ses-new", primary=True)
+    with store.write("state") as tx:
+        alias = messages.carry(tx, seat_member["id"], now=NOW)[0]
+        report_alias = messages.carry(tx, report["id"], now=NOW)[0]
+    assert _claim(store, alias["id"])[1] == "batch_alias_pending"
+    assert _claim(store, report_alias["id"])[0]
+    assert _pass(store, report_alias["id"], tmp_path)["outcome"] == "passed"
+    assert _row(store, alias["id"])["passed_to"] == "ses-new"
+    assert _row(store, alias["id"])["passed_seq"] < _row(store, report_alias["id"])["passed_seq"]
+    assert _row(store, exact_old["id"])["to"] == "ses-primary"
+    assert _row(store, exact_old["id"])["passed_to"] == "ses-primary"
+    with store.write("state") as tx:
+        again = messages.carry(tx, alias["id"], now=NOW)[0]
+    assert _claim(store, again["id"])[1] == "batch_alias_pending"
+    assert Room.over(store).manager_away()["data"]["pending_batch_aliases"] == 1
+
+
+def test_holder_change_during_report_delivery_passes_report_alone_then_carry_settles_batch(store, tmp_path):
+    _hold(store)
+    member = _insert(store, "moving-seat-member")
+    exact_old = _insert(store, "moving-exact-member", to="ses-primary")
+    _release(store)
+    report = _report(store)
+    def handover(*args, **kwargs):
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET holds_seat=0 WHERE id='ses-primary'")
+        _session(store, "ses-new", primary=True, first=False)
+        return 200, {}
+    outcome = _pass(store, report["id"], tmp_path, prompt=handover)
+    assert outcome["outcome"] == "passed" and outcome["carry_id"]
+    assert _row(store, member["id"])["state"] == "waiting"
+    first_input = store.read("SELECT seat_input FROM sessions WHERE id='ses-new'")[0][0]
+    assert _claim(store, first_input)[0]
+    assert _claim(store, outcome["carry_id"])[1] == "first_input_gate"
+    assert _pass(store, first_input, tmp_path)["outcome"] == "passed"
+    assert _pass(store, outcome["carry_id"], tmp_path)["outcome"] == "passed"
+    assert _row(store, member["id"])["passed_to"] == "ses-new"
+    assert _row(store, exact_old["id"])["state"] == "waiting"
+    batch = Room.over(store).manager_away_batch(OP)["data"]
+    old_member = next(row for row in batch["members"] if row["id"] == exact_old["id"])
+    assert old_member["disposition"] == "deferred_exact_session"
+    assert Room.over(store).manager_away()["data"]["mode"] == "not_holding"
+
+
+def test_refusal_uncertainty_notice_and_resolution_keep_named_progress_paths(store, tmp_path):
+    _hold(store)
+    member = _insert(store, "pending-member")
+    _release(store)
+    report = _report(store)
+    result = _pass(store, report["id"], tmp_path, prompt=lambda *a, **kw: (400, {}))
+    assert result["outcome"] == "refused" and _row(store, report["id"])["state"] == "waiting"
+    result = _pass(store, report["id"], tmp_path, prompt=lambda *a, **kw: (500, {}))
+    assert result["outcome"] == "not known"
+    notice = store.read("SELECT * FROM messages WHERE key GLOB 'emergency:engine:not-known:*'")[0]
+    assert _claim(store, notice["id"])[0]
+    with pytest.raises(StateRefused) as caught:
+        with store.write("state") as tx:
+            messages.resolve_not_known(tx, id=report["id"], action="drop", caller="ses-primary",
+                                       env={"OPENCODE_SESSION_ID": "ses-primary"}, now=NOW)
+    assert caught.value.code == "catch_up_report_pending"
+    with store.write("state") as tx:
+        messages.resolve_not_known(tx, id=report["id"], action="resend", caller="ses-primary",
+                                   env={"OPENCODE_SESSION_ID": "ses-primary"}, now=NOW)
+    assert _row(store, report["id"])["state"] == "waiting"
+    assert _row(store, member["id"])["state"] == "waiting"
+
+
+def test_passed_transition_is_owned_once_and_all_three_routes_call_it(store):
+    _owner(store)
+    folder = Path(worker.__file__).parent
+    trees = [ast.parse((folder / name).read_text()) for name in ("worker.py", "store.py")]
+    owners = []
+    for tree in trees:
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.FunctionDef) and node.name in ("_record_passed", "pass_one", "settle_one", "_settle_neon")
+                    and not (node.args.args and node.args.args[0].arg == "self")):
+                sql = [child.value for child in ast.walk(node) if isinstance(child, ast.Constant) and isinstance(child.value, str)
+                       and "UPDATE messages" in child.value and "state = 'passed'" in child.value]
+                if sql:
+                    owners.append(node.name)
+                if node.name != "_record_passed":
+                    assert any(isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+                               and child.func.id == "_record_passed" for child in ast.walk(node))
+    assert owners == ["_record_passed"]
+
+
+def test_restore_keeps_completed_away_records_waiting_without_uncertainty_notices(store, tmp_path):
+    """GKF-1(a): restore changes uncertain delivery rows, never message-backed away state."""
+    _hold(store)
+    _insert(store, "restore-batch-member")
+    _release(store)
+    report = _report(store)
+    assert _pass(store, report["id"], tmp_path)["outcome"] == "passed"
+    descriptor = Room.over(store).manager_away_batch(OP)["data"]["descriptor"]
+    with store.write("state") as tx:
+        current = _owner(store).current(tx)
+    internal = {
+        row["id"]: dict(row)
+        for row in store.read("SELECT * FROM messages WHERE kind='away'")
+    }
+    routine = _insert(store, "restore-ordinary-waiting", to="ses-sender")
+
+    with store.write("state") as tx:
+        assert messages.mark_restored(tx, now=NOW + 100) == 1
+
+    for mid in (descriptor["id"], current["id"]):
+        restored = _row(store, mid)
+        assert restored["state"] == "waiting"
+        assert restored["body"] == internal[mid]["body"]
+        assert store.read("SELECT id FROM messages WHERE key GLOB ?", (f"restored:{mid}:*",)) == []
+    assert {
+        row["id"]: dict(row)
+        for row in store.read("SELECT * FROM messages WHERE kind='away'")
+    } == internal
+    assert _row(store, routine["id"])["state"] == "not known"
+    assert store.read("SELECT id FROM messages WHERE key GLOB ?", (f"restored:{routine['id']}:*",))
+    assert Room.over(store).manager_away()["data"]["mode"] == "not_holding"
+
+
+def test_withdrawn_away_descriptor_keeps_body_and_is_not_a_retention_candidate(store, tmp_path, monkeypatch):
+    """GKF-1(b): hand withdrawal cannot erase membership or stall later primary Mail."""
+    _hold(store)
+    _insert(store, "withdraw-batch-member")
+    _release(store)
+    report = _report(store)
+    assert _pass(store, report["id"], tmp_path)["outcome"] == "passed"
+    descriptor = Room.over(store).manager_away_batch(OP)["data"]["descriptor"]
+    body = _row(store, descriptor["id"])["body"]
+    ordinary = _insert(store, "ordinary-returned-body")
+    with store.write("state") as tx:
+        for mid in (descriptor["id"], ordinary["id"]):
+            assert messages.withdraw_waiting(
+                tx, id=mid, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+            )
+    monkeypatch.setattr(identity, "attested_unit", lambda **kw: ("job", "oc-engine-retention"))
+    with store.write("state") as tx:
+        assert messages.drop_body(tx, id=descriptor["id"], env={}, now=NOW + 45 * 86400) is False
+    assert _row(store, descriptor["id"])["body"] == body
+    assert _row(store, descriptor["id"])["body_dropped_at"] is None
+    candidates = {row["id"] for row in Room.over(store).droppable_bodies(limit=100)["items"]}
+    assert descriptor["id"] not in candidates
+    assert ordinary["id"] in candidates
+    with store.write("state") as tx:
+        assert messages.drop_body(tx, id=ordinary["id"], env={}, now=NOW + 45 * 86400) is True
+    later = _insert(store, "routine-after-withdraw-and-retention")
+    assert _claim(store, later["id"])[0]
+    _hold(store, OP2)
+    assert _claim(store, later["id"])[1] == "manager_away"

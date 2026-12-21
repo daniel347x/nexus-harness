@@ -222,7 +222,7 @@ _PROGRAM_KINDS: tuple[str, ...] = ("full", "quick")
 _MESSAGE_STATES: tuple[str, ...] = ("waiting", "passing", "passed", "not known", "returned")
 _ACTIVE_MESSAGE_STATES: tuple[str, ...] = ("waiting", "passing", "not known")
 _HISTORICAL_MESSAGE_STATES: tuple[str, ...] = ("passed", "returned")
-_MESSAGE_KINDS: tuple[str, ...] = ("steer", "ask", "answer", "ring", "notice", "carry")
+_MESSAGE_KINDS: tuple[str, ...] = ("steer", "ask", "answer", "ring", "notice", "carry", "away")
 _OWED_STATES: tuple[str, ...] = ("open", "done", "withdrawn")
 _OWED_ACTION_KINDS: tuple[str, ...] = ("seal_only", "decision", "review", "action", "other")
 _REPORT_STATES: tuple[str, ...] = ("open", "writing", "landed", "archived")
@@ -1389,7 +1389,7 @@ class Room:
         candidates: list[sqlite3.Row] = []
         rows = self._sql_read(
             'SELECT * FROM messages WHERE "to" = ? AND state = \'waiting\' '
-            "AND (refused_at IS NOT NULL OR refused_why IS NOT NULL) ORDER BY id ASC LIMIT 1",
+            "AND kind != 'away' AND (refused_at IS NOT NULL OR refused_why IS NOT NULL) ORDER BY id ASC LIMIT 1",
             (session_id,),
             tx=reader,
         )
@@ -1398,7 +1398,7 @@ class Room:
         if holds_seat and seat:
             seat_rows = self._sql_read(
                 'SELECT * FROM messages WHERE "to" = ? AND state = \'waiting\' '
-                "AND (refused_at IS NOT NULL OR refused_why IS NOT NULL) ORDER BY id ASC LIMIT 1",
+                "AND kind != 'away' AND (refused_at IS NOT NULL OR refused_why IS NOT NULL) ORDER BY id ASC LIMIT 1",
                 (seat,),
                 tx=reader,
             )
@@ -3535,10 +3535,89 @@ class Room:
         return self._answer(data=_project_message(rows[0]))
 
     # @beacon[
+    #   id=engine-room@Room.manager_away,
+    #   slice_labels=opc-room-api,opc-away,
+    #   kind=ast,
+    #   comment=App/CLI status of the explicit hold: current control, away_since, held count, active descriptor and report by key, and counts of arrivals since release and pending aliases; no presence or deliverability inference.,
+    # ]
+    @_query
+    def manager_away(self, *, tx: Any = None) -> dict[str, Any]:
+        """Project explicit away facts through the one hold predicate, in one read snapshot."""
+        from .msg.away import ManagerAway
+
+        def run(reader):
+            current = ManagerAway.current(reader)
+            mode = current["mode"] if current is not None else "not_holding"
+            operation = current["operation"] if current is not None else None
+            descriptor = ManagerAway._descriptor(reader, operation) if mode == "catching_up" else None
+            waiting = ManagerAway._waiting(reader)
+            holds = [(row, ManagerAway.delivery_hold(reader, row)) for row in waiting]
+            report = None
+            if descriptor is not None:
+                result = self.message_by_key(f"catch-up:{operation}", tx=reader)
+                if result["ok"]:
+                    report = {name: result["data"][name] for name in ("id", "state", "ref")}
+                elif result["error"]["code"] != "not_found":
+                    raise StoreError(result["error"]["message"])
+            members = ManagerAway._member_ids(reader)
+            return self._answer(data={
+                "mode": mode, "operation": operation,
+                "away_since": current["away_since"] if current is not None else None,
+                "held_count": sum(hold == "away_held" for _, hold in holds),
+                "through": descriptor["through"] if descriptor is not None else None,
+                "member_count": len(descriptor["members"]) if descriptor is not None else 0,
+                "report": report,
+                "arrived_since_release": sum(
+                    hold == "away_held" and row["id"] > descriptor["through"] for row, hold in holds
+                ) if descriptor is not None else 0,
+                "pending_batch_aliases": sum(
+                    row["kind"] == "carry" and row["id"] not in members and hold == "batch_alias_pending"
+                    for row, hold in holds
+                ),
+            })
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snapshot:
+            return run(_SnapshotTx(snapshot))
+
+    # @beacon[
+    #   id=engine-room@Room.manager_away_batch,
+    #   slice_labels=opc-room-api,opc-away,
+    #   kind=ast,
+    #   comment=One descriptor with each member's current state and passed_to; marks waiting former-primary concrete-address members as deferred_exact_session.,
+    # ]
+    @_query
+    def manager_away_batch(self, operation: str, *, tx: Any = None) -> dict[str, Any]:
+        """Read immutable release membership and current member outcomes without readdressing exact sessions."""
+        from .msg.away import ManagerAway
+
+        operation = _non_empty_str(operation, "operation")
+        def run(reader):
+            descriptor = ManagerAway._descriptor(reader, operation)
+            if descriptor is None:
+                return self._answer(error=("not_found", f"away batch not found: {operation}"))
+            holder = ManagerAway._primary(reader)
+            current_id = holder["id"] if holder is not None else None
+            members = []
+            for mid in descriptor["members"]:
+                row = reader.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+                item = _project_message(row)
+                item["disposition"] = (
+                    "deferred_exact_session" if row["state"] == "waiting" and row["to"] not in ("role:primary", current_id)
+                    else None
+                )
+                members.append(item)
+            return self._answer(data={"descriptor": descriptor, "members": members})
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snapshot:
+            return run(_SnapshotTx(snapshot))
+
+    # @beacon[
     #   id=engine-room@Room.messages,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Strictly index-bounded message queries across core index paths (to+wake on idx_messages_to_wake_id, to on idx_messages_to_state_id, passed_to on idx_messages_passing_passed_to/idx_messages_passed_to_state, carry_of on idx_messages_carry_of, supersedes on idx_messages_supersedes, ref on idx_messages_ref newest-first, sender on idx_messages_sender_id, and active state on idx_messages_state). Orders by id ASC/DESC with keyset paging and refuses unbounded or historical-unbounded calls with invalid_argument.,
+    #   comment=Index-bounded message queries over the existing address, state, carry, supersession, ref and sender paths, with keyset paging and existing unbounded-query refusals. Pending projections exclude kind away; explicit hold facts are read through manager_away and manager_away_batch.,
     # ]
     @_query
     def messages(
@@ -3562,7 +3641,7 @@ class Room:
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Bounded message reads over locked core index paths; never table-scans messages."""
+        """Bounded Mail reads excluding internal away records from pending projections."""
         if state is not None and state not in _MESSAGE_STATES:
             raise ValueError(f"state must be one of {', '.join(_MESSAGE_STATES)}")
         if kind is not None and kind not in _MESSAGE_KINDS:
@@ -3605,6 +3684,8 @@ class Room:
         direction = "DESC" if effective_newest else "ASC"
 
         def extra_clauses(clauses: list[str], args: list[Any], *, include_sender: bool = True) -> None:
+            if state not in _HISTORICAL_MESSAGE_STATES:
+                clauses.append("kind != 'away'")
             if kind is not None:
                 clauses.append("kind = ?")
                 args.append(kind)
@@ -3830,17 +3911,17 @@ class Room:
     #   id=engine-room@Room.droppable_bodies,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Keyset-ordered candidate batch over partial index idx_messages_drop_body (body IS NOT NULL AND state IN ('passed', 'returned') AND id > after_id) with required positive limit.,
+    #   comment=Keyset-ordered retention candidates over idx_messages_drop_body, excluding kind away in every state. Requires a positive limit and preserves the body-present, passed/returned and after_id predicates; internal control and membership bodies are never candidates.,
     # ]
     @_query
     def droppable_bodies(self, *, limit: int, after_id: int = 0, tx: Any = None) -> dict[str, Any]:
-        """Next batch of passed/returned messages still carrying bodies via idx_messages_drop_body."""
+        """Next batch of delivered-content bodies, excluding durable away state, via idx_messages_drop_body."""
         limit = _limit(limit)
         if isinstance(after_id, bool) or not isinstance(after_id, int) or after_id < 0:
             raise ValueError("after_id must be a non-negative integer")
         rows = self._sql_read(
             "SELECT * FROM messages INDEXED BY idx_messages_drop_body "
-            "WHERE body IS NOT NULL AND state IN ('passed', 'returned') AND id > ? "
+            "WHERE body IS NOT NULL AND state IN ('passed', 'returned') AND kind != 'away' AND id > ? "
             "ORDER BY id ASC LIMIT ?",
             (after_id, limit + 1),
             tx=tx,
@@ -3918,11 +3999,11 @@ class Room:
     #   id=engine-room@Room.trim_facts,
     #   slice_labels=opc-room-api,opc-data-map,opc-trim,
     #   kind=ast,
-    #   comment=Bounded purge/trim fact bundle for one session PK: returns host, close, and seat facts, three-value OS process verdict, strict three-way program_scope (never treating null program_kind as freestanding), program_lifecycle, indexed has_active_messages and has_waiting_ring, delegated owes_work, active session and program star/keep marks via Room.marks, and F2 purge, active purge_uses, and history_capture rows (propagating unknown_coverage if mark_marks or F2 tables are absent).,
+    #   comment=Bounded purge/trim fact bundle for one session: host, close, seat, process and program-scope facts; indexed active Mail excluding internal away rows; rings, owed work, marks and F2 purge/capture rows. Missing source tables remain unknown_coverage.,
     # ]
     @_query
     def trim_facts(self, session_id: str, *, tx: Any = None) -> dict[str, Any]:
-        """First-class facts governing session purge/trim eligibility, holding on any absence."""
+        """First-class trim facts, with internal away records excluded from pending Mail and no absence guessed."""
         sid = _non_empty_str(session_id, "session_id")
 
         def run(reader: Any, owes_reader: Any) -> dict[str, Any]:
@@ -3949,7 +4030,7 @@ class Room:
 
             has_active = bool(
                 self._sql_read(
-                    'SELECT 1 FROM messages WHERE "to" = ? AND state IN (\'waiting\', \'passing\', \'not known\') LIMIT 1',
+                    'SELECT 1 FROM messages WHERE "to" = ? AND kind != \'away\' AND state IN (\'waiting\', \'passing\', \'not known\') LIMIT 1',
                     (sid,),
                     tx=reader,
                 )
@@ -3957,7 +4038,7 @@ class Room:
             if not has_active and holds_seat and seat:
                 has_active = bool(
                     self._sql_read(
-                        'SELECT 1 FROM messages WHERE "to" = ? AND state IN (\'waiting\', \'passing\', \'not known\') LIMIT 1',
+                        'SELECT 1 FROM messages WHERE "to" = ? AND kind != \'away\' AND state IN (\'waiting\', \'passing\', \'not known\') LIMIT 1',
                         (seat,),
                         tx=reader,
                     )

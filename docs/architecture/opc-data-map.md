@@ -2,22 +2,22 @@
 
 **Beacon tags:** `opc-data-map`, `opc-engine`, `opc-room-api`.
 **Related diagrams:** [stores and retention](opc-stores.md) (`opc-stores`), [program core](opc-program-core.md) (`opc-program-core`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Desk rulings](opc-desk-rulings.md) (`opc-desk-rulings`), [seat allocator](opc-allocator.md) (`opc-allocator`), [host store](opc-host-store.md) (`opc-host-store`).
-**Status:** Launch Phase B After view over `061241482`: state v11 retains the accepted nullable Step 11 `stop_note` after Step 10 `app_act`, with 52 session columns and 51 non-secret Room columns. The existing sessions.stop CAS owns the current note; there is no history table, default or index. Context Split A live overlays, published Split B routing, Mail and all unrelated ownership remain unchanged. The inventory's other subsystem counts retain their cited baseline; this source view is not live activation evidence.
+**Status:** Carrier rev 3 After view ([ap:AZQ9CC]): state v13 adds only `away` to `messages.kind` through the Store-owned rebuild and named exclusive maintenance act. State retains 56 session columns and the Step 12 park semantics, with no other message column, index or row change. Context Split A live overlays, published Split B routing, Mail and unrelated ownership remain unchanged. The inventory's other subsystem counts retain their cited baseline; this source view is not live activation evidence.
 
-One SQLite file (`engine.sqlite3`, WAL, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `Store.open` F1 live-store refusals and U8-P9 shared `<store>.maintenance.lock` flock) holds every managed-state table under single-module write authorization (`Store.write`). Every managed-state read flows through **one** read path (`scripts/engine/room.py` `Room`, `131` public methods, `I-4`). There is **zero** `records` table (`[ap:ERM79I]`), **zero** Switchboard or Docket table (`[ap:U2PV19]`), and **zero** removed `[ap:95BZJ7]` or `[ap:CDRNX9]` table.
+One SQLite file (`engine.sqlite3`, WAL, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `Store.open` F1 live-store refusals and the U8-P9 `<store>.maintenance.lock` flock, shared for ordinary opens and exclusive for maintenance) holds every managed-state table under single-module write authorization (`Store.write`). Every managed-state read flows through **one** read path (`scripts/engine/room.py` `Room`, `131` public methods, `I-4`). There is **zero** `records` table (`[ap:ERM79I]`), **zero** Switchboard or Docket table (`[ap:U2PV19]`), and **zero** removed `[ap:95BZJ7]` or `[ap:CDRNX9]` table.
 
 ## 1. The one store (`Store`), write authorization, extension fillers, and `Room` (`I-4`)
 
 ```mermaid
 flowchart TB
     subgraph AUTH["Store Authority · scripts/engine/store.py + config/field_ownership.toml"]
-        OPEN["Store.open(path=None, create=False) / Store.reader / Store.memory<br/>F1 live-store refusals (/mnt/, test process, unadmitted checkout)<br/>U8-P9 shared non-blocking flock on <store>.maintenance.lock<br/>(refuses store_maintenance on exclusive lock; store_missing unless create=True)<br/>validates every engine_schema row vs static SCHEMA_CODE_VERSIONS<br/>(23 kept + 23 retired until C7 step 7c) -> StoreError | StaleBuildError"]
+        OPEN["Store.open(path=None, create=False, exclusive=False) / Store.reader / Store.memory<br/>F1 live-store refusals (/mnt/, test process, unadmitted checkout)<br/>U8-P9 non-blocking flock on <store>.maintenance.lock<br/>shared by default (store_maintenance); exclusive=True (store_in_use)<br/>store_missing unless create=True; validates every engine_schema row vs static SCHEMA_CODE_VERSIONS<br/>(23 kept + 23 retired until C7 step 7c) -> StoreError | StaleBuildError"]
         WRITE["Store.write(module | composition) inside BEGIN IMMEDIATE<br/>20 write modules (MODULES) · 17 ALLOWED_MODULE_COMPOSITIONS<br/>(5 ALLOWED_MODULE_PAIRS: alloc+state · desk+state · operations+state ·<br/>purge+state · state+supervision; desk combines with state or close-filler modules; warm solo)<br/>exact-table or <module>_ prefix SQLite authorizer · post-COMMIT state.wake"]
         FILL["7 Registered [[extension_fillers]] (config/field_ownership.toml)<br/>F1 login (X1,X3,X4,X13,X15) · F2 purge (X6,X12) · F3 alloc (X1,X7) ·<br/>F4 app (X14) · F5 supervision (X1,X2,X3,X5,X6,X13,X19,X20) ·<br/>F6 desk (X8,X14,X18) · F8 operations (X1,X5,X7,X21)"]
     end
 
-    subgraph CORE["Core state Module (schema v11 · 4 tables · ZERO records table)"]
-        T_ST[("state v12 · programs (22 cols incl. export_opt_out)<br/>sessions (56 cols: + four additive park columns parked_reason/parked_generation/parked_at/idle_at)<br/>messages (36 cols incl. F4 provenance and ref) · cutover (3 cols)<br/>logical-open general indexes; idx_sessions_daily_counted open arm active; overlap indexes unchanged; floors 12/12")]
+    subgraph CORE["Core state Module (schema v13 · 4 tables · ZERO records table)"]
+        T_ST[("state v13 · programs (22 cols incl. export_opt_out)<br/>sessions (56 cols: + four additive park columns parked_reason/parked_generation/parked_at/idle_at)<br/>messages (36 cols incl. F4 provenance and ref; kind also admits away) · cutover (3 cols)<br/>logical-open general indexes; idx_sessions_daily_counted open arm active; overlap indexes unchanged; floors 13/13")]
     end
 
     subgraph FEAT["Feature Modules in engine.sqlite3 (19 kept feature write modules / 22 kept schemas)"]
@@ -66,12 +66,31 @@ flowchart TB
     PARK["sessions.park (sole park writer)"] -. "everyday, after the park columns change" .-> X22["X22 · everyday park · sole filler F5<br/>_routing_close: deadline_id/base_gone_id + Deadlines.after_recipient_close<br/>F2 declares no X22: no History purge-pending"]
 ```
 
+The `messages` kind carrier (state v13, [ap:AZQ9CC] rev 3). The one Store-owned `RebuildTable` step replaces the unused `rebuild_table_drop_fk` helper and its allowlist; `_authorize` is unchanged. The maintenance hold proves quiet, and the durable schema readback is the activation verdict.
+
+```mermaid
+flowchart TB
+    LOCK["store.maintenance.lock<br/>Store.open and Store.reader: shared flock for the connection life<br/>Store.open(exclusive=True) and Group N restore_in_place: exclusive flock<br/>each holder refuses the others (store_maintenance · store_in_use)"] --> OPEN
+    OPEN["Store.open: per connection PRAGMA foreign_keys=ON · WAL · synchronous FULL"] --> SCH
+    SCH["Store.schema(name, steps, floors) under _held<br/>ordinary steps: inside the module's one write transaction<br/>RebuildTable pending: foreign_keys OFF before BEGIN (read back 0) · ON after commit, rollback or wake error (read back 1)"] --> RB
+    RB["RebuildTable(table, create_sql, index_sql) · table owned by the schema's module<br/>foreign_key_check empty · CREATE table__rebuild AS SELECT · DROP table · create_sql verbatim<br/>same column definitions in order · copy back · DROP table__rebuild · index_sql<br/>same row count, inventory and index definitions · foreign_key_check empty · integrity_check ok<br/>caller DDL under the module rule · floors in the same transaction"] --> MSG
+    MSG[("state v13 · messages · same 36 columns, 12 indexes, rows and ids<br/>kind CHECK: steer · ask · answer · ring · notice · carry · away<br/>declares zero foreign keys")]
+    SS["supervision.session_supervision<br/>deadline_id UNIQUE · base_gone_id"] -->|"REFERENCES messages(id)"| MSG
+    UN["supervision.unit_notices<br/>message_id NOT NULL"] -->|"REFERENCES messages(id)"| MSG
+    BD["operations.backup_deadlines<br/>message_id NOT NULL UNIQUE"] -->|"REFERENCES messages(id)"| MSG
+    BK["oc.sh backup run --tier daily: snapshot S (raw read-only copy), then due_ring's Store write<br/>oc.sh backup verify S"] --> ACT
+    ACT["Floor-13 · oc.sh engine schema-apply state<br/>Store.open(exclusive=True) · state.schema.ensure · readback engine_schema state = 13/13/13 is the verdict · close<br/>then residents and timers start: the accepted-work boundary"] --> SCH
+    REST["before the boundary: oc.sh backup restore N --from S --in-place (existing)<br/>after the boundary: fix forward on v13"] -.-> MSG
+```
+
+SQLite cannot change a `CHECK` in place, and foreign keys must be switched outside the transaction. The rebuild copies twice without a rename, preserving child references. Floor-13 activation and recovery follow [ap:AZQ9CC] §§4–5, after Floor-12 and compatible reader exclusions: stop the declared store users, take and verify daily snapshot S, apply, then restart what was stopped (the proxy included). A `store_in_use` refusal requires a new verified S before retrying.
+
 ## 2. Kept `SCHEMA_CODE_VERSIONS` inventory (`scripts/engine/store.py` at `2a578068a`)
 
 | Write module (`MODULES`) | Kept schema key(s) & version | Owned tables (`_EXACT_MODULE_TABLES` or `<module>_*`) |
 |---|---|---|
 | `engine` | `engine` (11) | `engine_schema` (step 10 dropped `engine_once`, `engine_heartbeat`, `engine_events`, `engine_restore_receipts`) |
-| `state` | `state` (12) | `programs` (22 cols), `sessions` (56 cols: Step 12 adds nullable `parked_reason` (CHECK null/idle/everyday), `parked_generation`, `parked_at`, `idle_at`), `messages` (36 cols including `ref`), `cutover` (3 cols); Step 12 drops and recreates the six changed indexes on the logical-open predicate (`idx_sessions_daily_counted` open arm active), keeps the two overlap indexes, and raises floors to 12/12 |
+| `state` | `state` (13) | `programs` (22 cols), `sessions` (56 cols: Step 12 adds nullable `parked_reason` (CHECK null/idle/everyday), `parked_generation`, `parked_at`, `idle_at`), `messages` (36 cols including `ref`), `cutover` (3 cols); Step 12 narrows six partial indexes and keeps the two overlap indexes; Step 13 adds only `away` to `messages.kind` through `RebuildTable`, preserving all 12 message indexes and raising floors to 13/13 |
 | `operations` | `operations` (1) | `opencode_restart_runs`, `opencode_restart_requests`, `standing_stand_downs`, `program_waits`, `delete_guard_mode`, `backup_deadlines`, `archive_targets`, `program_archives`, `halt_recovery_sessions` |
 | `desk` | `desk` (4) | `desk_runs`, `desk_run_items`, `desk_rulings`, `desk_ruling_{bodies,notes,evidence,fates}`, `desk_modes`, `desk_relays`, `desk_counters`, `desk_seq_log` |
 | `alloc` | `alloc` (4) | `alloc_program_policy`, `alloc_queue`, `alloc_holds`, `alloc_hold_blockers`, `alloc_spikes`, `alloc_spike_{programs,families}`, `alloc_ladders`, `alloc_ladder_rungs`, `alloc_directives`, `alloc_directive_seats` |

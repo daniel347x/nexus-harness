@@ -47,8 +47,7 @@ from .vocab import (
 from .worker import (
     DEFAULT_HALT_LOCK,
     _is_seat_address,
-    _maybe_carry_on_holder_change,
-    _next_passed_seq,
+    _record_passed,
     _record_not_known_with_notice,
     _target_program_lifecycle,
     check_claim_predicates,
@@ -315,7 +314,7 @@ class Mail:
     #   id=msg@Mail.send,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Validate closed SENDABLE_KINDS, locked §5.5 wakes, delivery, record handle, optional free sender reference ref (D4-12), §5.4 recipient, root-only supersedes, and session-sender answer address, then delegate once to engine.state.messages.send_message under I-3 attestation (forwarding CH-F4-1 provenance) with zero raw sender override.,
+    #   comment=Validate the ordinary envelope and delegate to state.messages.send_message under I-3 attestation, preserving provenance and answer gates. emergency=True explicitly declares a steer, ask or notice through the canonical emergency_key builder after attestation, with wake now; no raw sender override or implicit emergency producer.,
     # ]
     def send(
         self,
@@ -338,13 +337,16 @@ class Mail:
         env: Mapping[str, Any] | None = None,
         attested_actor: bool = False,
         now: float | None = None,
+        emergency: bool = False,
         tx: Tx | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        """Validate envelope and commit one message row through core `engine.state.messages.send_message`."""
+        """Validate the envelope and send through Core, optionally declaring an attributable emergency."""
         if not isinstance(kind, str) or kind not in SENDABLE_KINDS:
             raise InvalidEnvelope(
                 f"kind {kind!r} is not sendable through Mail.send; allowed: {', '.join(sorted(SENDABLE_KINDS))}"
             )
+        if emergency and (kind not in ("steer", "ask", "notice") or wake not in (None, "now")):
+            raise StateRefused("invalid_argument", "emergency requires steer, ask or notice and wake now")
         norm_wake = parse_wake(wake)
         if delivery is not None and (not isinstance(delivery, str) or delivery not in DELIVERIES):
             raise InvalidEnvelope(f"delivery must be 'steer' or 'queue', got {delivery!r}")
@@ -428,6 +430,7 @@ class Mail:
                 env=env,
                 attested_actor=attested_actor,
                 now=ts,
+                emergency=emergency,
             )
 
         if tx is not None:
@@ -439,7 +442,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Single-job Mail loop with zero engine/host calls: loads the declared provider catalog, leaves claims passing when I-9 is alive or not known, resets dead unmarked claims to waiting or returned/sealed, and settles dead marked Claude or reply-less Neon claims to not known with a notice. In-loop _settle_neon uses recorded replied_at (including error replies) to CAS passed with passed_at, next per-target passed_seq and holder-change carry; dead marked OpenCode claims launch oc-settle only with halt.lock absent. Step 2 returns superseded or session-closed waiting rows via sessions.row_is_closed (flag or everyday park, never idle), resolves sender targets for keyed session-closed notices, and snapshot-prechecks then transactionally revalidates program-blocked notices while leaving program mail waiting. Due-row selection uses read-only X11 and halt.lock/X21; pass, recovery and settlement unit launches check returncode, and per-item transaction or launch failures suppress WATCHDOG=1.,
+    #   comment=Single-job Mail loop with no engine/host calls: preserves I-9 dead-claim handling, unmarked reset, keyed uncertainty notices and halt-aware OpenCode settlement launches. Reply-backed Neon settlement, including error replies, uses the one msg.worker._record_passed transition and catch-up batch outcome. Step 2, close/park semantics, program-blocked notices, X11/X21 gates and launch-failure watchdog handling are unchanged.,
     # ]
     def step(
         self,
@@ -456,7 +459,8 @@ class Mail:
         """Run one Mail loop pass without engine or host calls.
 
         Settle dead unmarked claims, uncertain marked claims and reply-backed Neon claims
-        in owner transactions; Neon settlement assigns the sequence and holder-change carry.
+        in owner transactions; reply-backed Neon outcomes use the shared _record_passed,
+        including catch-up batches, sequence allocation and holder-change carry.
         Launch OpenCode settlers and due delivery units under the existing halt gates.
         """
         ts = float(self.clock()) if now is None else float(now)
@@ -629,29 +633,17 @@ class Mail:
                         return None
                     fresh_dict = dict(fresh)
                     if fresh_dict["replied_at"] is not None:
-                        seq = _next_passed_seq(cur_tx, fresh_dict["passed_to"])
-                        cur = cur_tx.execute(
-                            """UPDATE messages
-                                  SET state = 'passed',
-                                      passed_at = ?,
-                                      passed_seq = ?
-                                WHERE id = ? AND state = 'passing'
-                                  AND claim_pid = ? AND claim_start = ? AND claim_boot = ?
-                                  AND marked_at IS NOT NULL AND replied_at IS NOT NULL""",
-                            (ts, seq, _mid, _w["pid"], _w["pid_start"], _w["boot_id"]),
+                        recorded = _record_passed(
+                            cur_tx, row=fresh_dict, passed_to=fresh_dict["passed_to"], now=ts,
+                            cas=("state='passing' AND claim_pid=? AND claim_start=? AND claim_boot=? "
+                                 "AND marked_at IS NOT NULL AND replied_at IS NOT NULL",
+                                 (_w["pid"], _w["pid_start"], _w["boot_id"])),
                         )
-                        if cur.rowcount == 1:
-                            carried = _maybe_carry_on_holder_change(
-                                cur_tx,
-                                fresh_dict,
-                                fresh_dict["passed_to"],
-                                now=ts,
-                            )
+                        if recorded is not None:
                             return {
                                 "id": _mid,
                                 "outcome": "passed",
-                                "passed_seq": seq,
-                                "carry_id": None if carried is None else int(carried["id"]),
+                                **recorded,
                             }
                         return None
                     if _record_not_known_with_notice(

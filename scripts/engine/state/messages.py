@@ -28,10 +28,12 @@ VALID_MESSAGE_KINDS: frozenset[str] = frozenset({
     "ring",
     "notice",
     "carry",
+    "away",
 })
 VALID_DELIVERIES: frozenset[str] = frozenset({"steer", "queue"})
 _VALID_STOP_KINDS: frozenset[str] = frozenset({"done", "partial", "failed", "halted", "waiting", "handoff"})
 _SYSTEM_SENDERS: frozenset[str] = frozenset({"engine", "claude-host"})
+_AWAY_MINT, _CATCH_UP_MINT, _EMERGENCY_MINT = object(), object(), object()
 
 
 def _app_kept() -> bool:
@@ -109,9 +111,20 @@ def _insert_message_impl(
     now: float | None = None,
     exts: CoreExtensions | None = None,
     _allow_null_sender: bool = False,
+    _mint: object | None = None,
 ) -> tuple[dict[str, Any], bool]:
     if not isinstance(key, str) or not key.strip():
         raise StateRefused("invalid_argument", "message key must be a non-empty string")
+    for prefix, mint, kinds in (
+        ("away:", _AWAY_MINT, ("away",)),
+        ("away-batch:", _AWAY_MINT, ("away",)),
+        ("catch-up:", _CATCH_UP_MINT, ("notice",)),
+        ("emergency:", _EMERGENCY_MINT, ("steer", "ask", "notice")),
+    ):
+        if key.startswith(prefix) and (_mint is not mint or kind not in kinds):
+            raise StateRefused("reserved_key_family", f"{prefix} is reserved to its message owner")
+    if kind == "away" and _mint is not _AWAY_MINT:
+        raise StateRefused("reserved_key_family", "kind away is reserved to ManagerAway")
     norm_ref: str | None = None
     if ref is not None:
         if not isinstance(ref, str) or not ref.strip():
@@ -294,7 +307,7 @@ def _insert_message_impl(
 #   id=engine.state.messages@insert_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Sole SQL INSERT into messages: enforces key idempotency, explicit delivery (steer|queue), optional free sender reference ref (D4-12), no_program refusal on missing program: target, ring X12 session_fence, X14 wake/record hooks (CH-F4-1 optional provenance pass-through + Rule 7 F4 on non-carry when app kept), and immediate returned/sealed state on sealed programs.,
+#   comment=Sole SQL INSERT into messages: enforces the private mints for away:, away-batch:, catch-up: and emergency: and for kind away before key idempotency; preserves explicit delivery, ref, program existence, ring X12, X14 wake/provenance hooks and sealed-program return semantics.,
 # ]
 def insert_message(
     tx: Any,
@@ -316,8 +329,9 @@ def insert_message(
     reply_segments_json: str | None = None,
     author_kind: str | None = None,
     now: float | None = None,
+    _mint: object | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Sole SQL INSERT into `messages`, writing core columns, optional `ref`, and passing CH-F4-1 provenance to X14 record."""
+    """Sole message INSERT, with owner-minted reserved families, core columns, ref and X14 provenance."""
     return _insert_message_impl(
         tx,
         key=key,
@@ -337,14 +351,26 @@ def insert_message(
         reply_segments_json=reply_segments_json,
         author_kind=author_kind,
         now=now,
+        _mint=_mint,
     )
+
+
+# @beacon[
+#   id=engine.state.messages@emergency_key,
+#   slice_labels=opc-mail,opc-away,
+#   kind=ast,
+#   comment=The one canonical emergency key builder: emergency:<attested sender>:<caller key>. The attested send path and engine notices call it; dedupe prechecks call this same function with the sender they will send as.,
+# ]
+def emergency_key(sender: str, caller_key: str) -> str:
+    """Return the canonical emergency identity; the sending seam attests the sender before calling."""
+    return f"emergency:{sender}:{caller_key}"
 
 
 # @beacon[
 #   id=engine.state.messages@send_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), defaults every kind to next-pause steer delivery while preserving explicit queue, enforces X18 answer-obligation gate (Rule 7 F6 when desk kept, Rule 5 core holder check when absent), and forwards optional ref (D4-12) and CH-F4-1 provenance into insert_message.,
+#   comment=Core sending seam: attests the session, listed unit act or system sender, preserves delivery, X18 and provenance, and mints declared steer/ask/notice emergencies through emergency_key after attestation with wake now. No producer is implicitly promoted to an emergency.,
 # ]
 def send_message(
     tx: Any,
@@ -369,12 +395,15 @@ def send_message(
     attested_actor: bool = False,
     system_sender: str | None = None,
     now: float | None = None,
+    emergency: bool = False,
 ) -> tuple[dict[str, Any], bool]:
-    """Attest caller, default delivery to steer, enforce X18, and insert into `messages`."""
+    """Attest the sender, preserve existing send gates, and optionally mint an explicitly declared emergency."""
     from . import sessions
 
     if not isinstance(kind, str) or kind not in VALID_MESSAGE_KINDS:
         raise StateRefused("invalid_argument", f"invalid message kind: {kind!r}")
+    if emergency and (kind not in ("steer", "ask", "notice") or wake not in (None, "now")):
+        raise StateRefused("invalid_argument", "emergency requires steer, ask or notice and wake now")
 
     if system_sender is not None:
         if system_sender not in _SYSTEM_SENDERS:
@@ -467,6 +496,9 @@ def send_message(
         eff_supersedes = supersedes
         eff_body = body
 
+    if emergency:
+        eff_key = emergency_key(actual_sender, eff_key)
+        wake = "now"
     return _insert_message_impl(
         tx,
         key=eff_key,
@@ -485,6 +517,7 @@ def send_message(
         reply_segments_json=reply_segments_json,
         author_kind=author_kind,
         now=now,
+        _mint=_EMERGENCY_MINT if emergency else None,
         exts=loaded_exts,
     )
 
@@ -846,6 +879,7 @@ def notice(
     body: str,
     record: str | None = None,
     now: float | None = None,
+    _mint: object | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Insert an internal `engine` or `claude-host` notice (`delivery='steer'`, `wake='now'`)."""
     if sender not in _SYSTEM_SENDERS:
@@ -864,6 +898,7 @@ def notice(
         record=record,
         wake="now",
         now=now,
+        _mint=_mint,
     )
 
 
@@ -888,12 +923,12 @@ def covered_target_message_id(wake: Any) -> int | None:
 #   id=engine.state.messages@mark_restored,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Post-restore act: snapshots waiting/passing rows and waiting covered: ring targets via covered_target_message_id first, transitions snapshotted rows to not known, and emits deduped restore notices.,
+#   comment=Post-restore act: snapshots non-away waiting/passing rows and waiting covered: ring targets first, marks delivery uncertainty as not known and emits deduped restore notices. Internal kind away records are excluded: their state and bodies stay intact and receive no restored notice.,
 # ]
 def mark_restored(tx: Any, *, now: float | None = None) -> int:
-    """Mark every `waiting` and `passing` row `'not known'` after backup restore and emit §5.3 notices."""
+    """Mark non-away delivery uncertainty after restore; leave internal away records and their bodies intact."""
     snap = tx.execute(
-        "SELECT * FROM messages WHERE state IN ('waiting', 'passing') ORDER BY id"
+        "SELECT * FROM messages WHERE state IN ('waiting', 'passing') AND kind != 'away' ORDER BY id"
     ).fetchall()
     if not snap:
         return 0
@@ -1236,7 +1271,7 @@ def _wake_is_due(
 #   id=engine.state.messages@due_waiting_messages,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=ONE shared core due-waiting-message admissibility scanner (CH-R and Neon turn-boundary stop guard; consumed by sessions.recovery_work, Room.recovery_work, and sessions.stop): scans idx_messages_to_state_id across deduplicated addresses ordered by id ASC, optionally filtering kinds and excluding job:oc-base-warm while keeping NULL sender, checks open program: lifecycle, skips superseded roots, delegates all wake checks to the single shared evaluate_wake (via _wake_is_due, excluding recipient liveness), and returns admissible row dicts up to limit.,
+#   comment=ONE due-waiting scanner for recovery and the unchanged Neon stop guard: always excludes kind away, optionally excludes ManagerAway delivery holds for recovery, preserves address/kind/warm filters and open-program and supersession checks, and delegates due-ness to the shared wake authority.,
 # ]
 def due_waiting_messages(
     tx: Any,
@@ -1245,11 +1280,12 @@ def due_waiting_messages(
     now: float,
     kinds: Sequence[str] | None = None,
     exclude_warm: bool = True,
+    exclude_away_held: bool = False,
     limit: int | None = None,
     read_proc: Callable[..., str] | None = None,
     boot_id_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Return admissible due waiting message rows across `addresses` ordered by `id ASC`, up to `limit`."""
+    """Return due non-internal rows; recovery may additionally exclude explicit away holds and pending aliases."""
     if limit is not None and limit <= 0:
         return []
     allowed_kinds: frozenset[str] | None = None
@@ -1271,16 +1307,16 @@ def due_waiting_messages(
     for addr in unique_addrs:
         if exclude_warm:
             rows = tx.execute(
-                """SELECT id, kind, "to", wake, carry_of FROM messages
-                   WHERE "to" = ? AND state = 'waiting'
+                """SELECT id, key, kind, "to", wake, carry_of FROM messages
+                   WHERE "to" = ? AND state = 'waiting' AND kind != 'away'
                      AND (sender IS NULL OR sender != 'job:oc-base-warm')
                    ORDER BY id ASC""",
                 (addr,),
             ).fetchall()
         else:
             rows = tx.execute(
-                """SELECT id, kind, "to", wake, carry_of FROM messages
-                   WHERE "to" = ? AND state = 'waiting'
+                """SELECT id, key, kind, "to", wake, carry_of FROM messages
+                   WHERE "to" = ? AND state = 'waiting' AND kind != 'away'
                    ORDER BY id ASC""",
                 (addr,),
             ).fetchall()
@@ -1309,6 +1345,10 @@ def due_waiting_messages(
         root_id = int(row["carry_of"]) if row["carry_of"] is not None else int(row["id"])
         if is_superseded(tx, root_id):
             continue
+        if exclude_away_held:
+            from ..msg.away import ManagerAway
+            if ManagerAway.delivery_hold(tx, row) != "none":
+                continue
         if _wake_is_due(tx, row["wake"], ts, read_proc=read_proc, boot_id_path=boot_id_path):
             due.append(
                 {
@@ -1328,7 +1368,7 @@ def due_waiting_messages(
 #   id=engine.state.messages@drop_body,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Message-body retention act: requires kernel-attested job:oc-engine-retention listing drop_body, unconditionally excludes waiting/passing/not known, verifies 5 core no-reselect rules, and CAS-nulls body with body_dropped_at.,
+#   comment=Message-body retention act: requires the attested retention job and listed drop_body act, never drops kind away bodies in any state, excludes waiting/passing/not known delivery rows, preserves the five no-reselect rules and CAS-nulls only eligible delivered content.,
 # ]
 def drop_body(
     tx: Any,
@@ -1337,7 +1377,7 @@ def drop_body(
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> bool:
-    """Drop `messages.body` and record `body_dropped_at` for attested `job:oc-engine-retention`."""
+    """Drop eligible delivered content for the attested retention job, never internal away state."""
     try:
         unit_kind, bare_unit = identity.attested_unit(environ=env)
         actors = identity.load_non_session_actors()
@@ -1357,7 +1397,7 @@ def drop_body(
         )
 
     row = tx.execute("SELECT * FROM messages WHERE id = ?", (id,)).fetchone()
-    if row is None or row["body"] is None or row["state"] not in ("passed", "returned"):
+    if row is None or row["kind"] == "away" or row["body"] is None or row["state"] not in ("passed", "returned"):
         return False
 
     eligible = False
@@ -1424,7 +1464,7 @@ def withdraw_waiting(
 #   id=engine.state.messages@resolve_not_known,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Resolves a not known message (drop or resend): requires executable F1 X15 gate on Claude targets, core Neon generation hold, sealed-program returned/sealed handling, and clearing of all per-delivery and reply fields while keeping claims.,
+#   comment=Resolves not known through the existing sender/primary admission, F1 X15 and Neon generation hold; refuses dropping a catch-up report while its operation is catching up. Resend preserves sealed-program handling and clears delivery/reply fields while keeping claims.,
 # ]
 def resolve_not_known(
     tx: Any,
@@ -1435,7 +1475,7 @@ def resolve_not_known(
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Resolve a `'not known'` message (`'drop'` or `'resend'`) as sender or `role:primary`."""
+    """Resolve uncertainty without stranding an active catch-up report; existing native and caller gates stand."""
     from . import sessions
 
     caller_row = sessions.check_caller(tx, caller, env)
@@ -1486,6 +1526,12 @@ def resolve_not_known(
                     )
 
     if action == "drop":
+        from ..msg.away import ManagerAway
+        root = root_of(tx, row)
+        current = ManagerAway.current(tx)
+        if (root["key"].startswith("catch-up:") and current is not None
+                and current["mode"] == "catching_up" and current["operation"] == root["key"][9:]):
+            raise StateRefused("catch_up_report_pending", "resend the report while its batch is catching up")
         tx.execute(
             "UPDATE messages SET state = 'returned', returned_why = 'dropped' WHERE id = ? AND state = 'not known'",
             (id,),

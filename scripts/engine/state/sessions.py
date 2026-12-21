@@ -2673,7 +2673,7 @@ def wait_for_no_passing(
 #   id=engine.state.sessions@recovery_work,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-source recovery work evaluator (CH-R; shared with Room.recovery_work and sessions.next_generation): checks owes_work first ('owed'), then messages.due_waiting_messages(..., limit=1) over [session_id] plus held non-standing seat (program:[ap:P] or role:primary, excluding job:oc-base-warm while keeping NULL sender) returning {'status': 'owed'|'due'|'none', 'message_id': int|None}. An idle-parked holder of a recoverable standing seat also adds its held seat address (CH-R crash recovery unchanged for unparked rows).,
+#   comment=Single recovery-work evaluator: checks owes_work first, then due_waiting_messages with exclude_away_held=True and limit=1, so routine held Mail and pending batch aliases do not drive due-Mail resume. Existing seat addressing, warm exclusion and idle-standing recovery semantics are unchanged; emergencies and reports remain due-work candidates.,
 # ]
 def recovery_work(
     tx: Any,
@@ -2681,7 +2681,7 @@ def recovery_work(
     *,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Evaluate whether `session_id` has owed or due recovery work on core facts only."""
+    """Read owed work first, then due work excluding the explicit away hold; never infer or clear away mode."""
     from . import messages
 
     row = tx.execute("SELECT id, seat, holds_seat, parked_reason FROM sessions WHERE id = ?", (session_id,)).fetchone()
@@ -2696,7 +2696,9 @@ def recovery_work(
     ):
         addresses.append(seat_val)
     ts = time.time() if now is None else float(now)
-    due = messages.due_waiting_messages(tx, addresses, now=ts, exclude_warm=True, limit=1)
+    due = messages.due_waiting_messages(
+        tx, addresses, now=ts, exclude_warm=True, exclude_away_held=True, limit=1,
+    )
     if due:
         return {"status": "due", "message_id": int(due[0]["id"])}
     return {"status": "none", "message_id": None}
