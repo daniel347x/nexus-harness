@@ -3,7 +3,9 @@
 Public CLI `resume-frontend` and direct un-admitted `fork`/`resume`/`load` entry points are deleted.
 - `_host_resume_frontend` is an internal helper called strictly by Unit 2's admitted U2-P5 act.
 - `info`, `context_of`, and `sessions_on_socket` read strictly from `Room.session` / `Room.open_sessions`.
-- `close` executes I-8 `sessions.request_close` plus host `antigravity` `operation='close'`.
+- `close` delegates to `oc_seat.park_session` for everyday close: park first, then
+  the owed engine stop. An already flagged row uses that owner's terminal-close
+  stop retry instead.
 """
 from __future__ import annotations
 
