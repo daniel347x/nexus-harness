@@ -358,9 +358,9 @@ function draftChanged() {
 
 // @beacon[
 //   id=opc-pane@freezeRefineTarget,
-//   slice_labels=opc-pane,
+//   slice_labels=opc-pane,opc-away,opc-app-surface,
 //   kind=ast,
-//   comment=Freeze the selected Manager target and press-time sendTarget (#send-target-select) with monotonic target/page/draft revisions (with drafts, also the draft, its own text revision and the persisted version's key and bytes) before awaits; context outages never imply deliberate no-context. origin=true (with drafts: a background Refine, RA&S's Send, a session-start box's Refine) marks the witness as bound to this conversation and its captured sendTarget so sameRefineTarget never asks whether it is still the selection.,
+//   comment=Freeze the selected Manager, press-time Send target and explicit emergency choice with target/page/draft revisions before awaits. Context outages never imply deliberate no-context; origin-bound Refine and RA&S keep their captured destination and choice while existing draft witnesses retain ownership.,
 // ]
 function freezeRefineTarget(id = drafts ? drafts.activeId() : null, origin = false) {
   return Object.freeze({backend: state.backend, targetRevision: state.targetRevision,
@@ -369,6 +369,7 @@ function freezeRefineTarget(id = drafts ? drafts.activeId() : null, origin = fal
     ...(origin && drafts ? {origin: true} : {}),
     noContext: state.backend === 'claude' && ls.get(K.nativeNoContext, 'false') === 'true',
     sendTarget: sendTargetValue(),
+    emergency: globalThis.OCAwayMode?.captureEmergency(document),
     target: state.ocManagerTarget ? Object.freeze({...state.ocManagerTarget}) : state.claudeTarget ? Object.freeze({...state.claudeTarget}) : null});
 }
 
@@ -1114,9 +1115,9 @@ function replyTargetRef(to) {
 }
 // @beacon[
 //   id=opc-pane@deliverCoreReply,
-//   slice_labels=opc-pane,opc-composer,
+//   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
 //   kind=ast,
-//   comment=Desktop Reply's thin direct adapter into retained-id delivery: resolves exact session:<id> via replyTargetRef and sends one POST /api/send with the pill's retained send id as messageUuid, original and submitted words, recorded reply_segments, and delivery, then reads live Room state once; words stay on refusal. No retry, receipt loop, journal, or engine guess.,
+//   comment=Desktop Reply's direct retained-id adapter: one POST /api/send with exact target, messageUuid, original/submitted words, reply segments, native delivery and emergency only when captured in its context. The main checkbox does not retarget an existing Reply retry; refusal keeps words and Room is refreshed once.,
 // ]
 async function deliverCoreReply(context) {
   const target = replyTargetRef(context.to);
@@ -1125,6 +1126,7 @@ async function deliverCoreReply(context) {
   if (typeof context.sendId !== 'string' || !context.sendId) throw new Error('Reply needs its retained send id; words stay.');
   const reply = await postSendBody({ target, messageUuid: context.sendId, original: text, submitted: text.trim(),
     reply_segments: Array.isArray(context.replySegments) ? context.replySegments : null,
+    emergency: typeof context.emergency === 'boolean' ? context.emergency : context.to?.emergency,
     delivery: typeof context.delivery === 'string' ? context.delivery : null });
   const sid = target.slice('session:'.length);
   void refreshRoomState(sid);
@@ -1895,12 +1897,19 @@ function structureApplied(id, info) {
 }
 // Send (its button and keys) guards against mid-switch pendingTarget/targetValidationAbort, captures both draft id and
 // #send-target-select target at press time before sendGate waits, then sends THAT draft to THAT press-time target. A second Send meanwhile is Send now.
+// @beacon[
+//   id=opc-pane@sendWithStructure,
+//   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
+//   kind=ast,
+//   comment=Capture the main draft, explicit target and emergency checkbox synchronously before the existing structure gate waits; later checkbox changes cannot change this admitted Send.,
+// ]
 function sendWithStructure() {
   if (state.pendingTarget || state.targetValidationAbort) return send();
   const id = drafts ? drafts.activeId() : null;
   const target = sendTargetValue();
-  if (!sendGate) return send(id ?? undefined, false, undefined, null, null, { target });
-  return sendGate.send(id, () => send(id ?? undefined, false, undefined, null, null, { target }));
+  const emergency = globalThis.OCAwayMode?.captureEmergency(document);
+  if (!sendGate) return send(id ?? undefined, false, undefined, null, null, { target, emergency });
+  return sendGate.send(id, () => send(id ?? undefined, false, undefined, null, null, { target, emergency }));
 }
 
 // The core formats the provider's own reported cache tokens; routers report none, and undefined adds nothing.
@@ -3161,11 +3170,13 @@ async function controlClaude(operation,value) {
 
 // @beacon[
 //   id=opc-pane@send,
-//   slice_labels=opc-pane,
+//   slice_labels=opc-pane,opc-away,opc-app-surface,
 //   kind=ast,
-//   comment=Ordinary Send of one draft by id: one POST /api/send with a client-minted messageUuid, original/submitted words, reply_segments null, and delivery queue only when explicitly queued; keeps words on failure, clears only an unchanged sent draft, refreshes Room state once, and never retries. Refuses visibly while state.pendingTarget or state.targetValidationAbort is active without an explicit press-time target or origin; resolves origin.sendTarget (RA&S/Reply), pressed.target (Structure-Send/Move), or synchronous sendTargetValue().,
+//   comment=Send one desktop draft through one POST /api/send with its explicit target, press-time emergency choice, client messageUuid and complete words; native queue remains explicit. Existing selection, draft-clear, Room refresh and refusal behavior stay in place, with no automatic retry or second delivery owner.,
 // ]
 async function send(which, automatic = false, chainFocus, origin = null, replyCurrent = null, pressed = null) {
+  const emergency = typeof origin?.emergency === 'boolean' ? origin.emergency
+    : typeof pressed?.emergency === 'boolean' ? pressed.emergency : globalThis.OCAwayMode?.captureEmergency(document);
   const chained = chainFocus !== undefined;
   let focused = chained ? chainFocus : document.activeElement;
   const bound = !!(origin && drafts), waits = automatic || bound;
@@ -3200,6 +3211,7 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
     if (!automatic && !chained) focused = document.activeElement;
     try {
       const reply = await postSendBody({ target, messageUuid, original: full, submitted: text, reply_segments: null,
+        emergency,
         delivery: pressed && pressed.delivery === 'queue' ? 'queue' : null });
       sendCueDelivered();
       let lastSaved = true;
@@ -3638,6 +3650,12 @@ async function apiJson(url, body) {
 // The one Send body builder: an explicit target string, the client-minted messageUuid, original/submitted words,
 // reply_segments and delivery queue only when explicitly queued. 400 missing_target and 403 dan_door_required keep
 // their server code and surface visibly through apiErrorText.
+// @beacon[
+//   id=opc-pane@postSendBody,
+//   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
+//   kind=ast,
+//   comment=One desktop POST /api/send preserves explicit target, retained id, words, provenance segments, native delivery and a recorded emergency boolean; never derives emergency from away status or text.,
+// ]
 async function postSendBody(body) {
   if (!body || typeof body !== 'object') throw new Error('Send body missing');
   const target = typeof body.target === 'string' ? body.target : '';
@@ -3649,6 +3667,7 @@ async function postSendBody(body) {
     submitted: body.submitted,
     reply_segments: Array.isArray(body.reply_segments) ? body.reply_segments : null };
   if (body.delivery === 'queue') payload.delivery = 'queue';
+  if (typeof body.emergency === 'boolean') payload.emergency = body.emergency;
   return apiJson('/api/send', payload);
 }
 async function refreshRoomState(sid = null) {

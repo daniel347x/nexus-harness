@@ -2696,9 +2696,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._send_route,
-    #   slice_labels=opc-pane,opc-app-surface,opc-mail,opc-session-lifecycle,
+    #   slice_labels=opc-pane,opc-app-surface,opc-mail,opc-session-lifecycle,opc-away,
     #   kind=ast,
-    #   comment=POST /api/send Class B HTTP-to-Mail adapter (MUTATION_PATHS, F4 X14 provenance with author_kind dan_app on a verified Dan door, idempotent messageUuid): accepts role:primary, role:inbox, role:desk, or session:<sid>; validates stripped bare <sid> through engine.msg.vocab.parse_recipient before Room.session lookup (400 invalid_target), refuses purged exact sessions with 409 target_deleted before resume or insert, routes every stopped exact session (all three engines, §4.3) and every gone Claude/Neon session through the Dan-door oc_seat.resume_session before Mail insertion, translates session:<sid> to canonical bare <sid> for Mail.send, and normalizes explicit null delivery to steer.,
+    #   comment=POST /api/send Class B HTTP-to-Mail adapter: preserves explicit targets, retained messageUuid, F4 door/provenance and lifecycle resume/deletion handling; emergency true delegates the attributable bypass key to Mail.send without changing native delivery or releasing the away hold. Explicit null delivery remains steer.,
     # ]
     def _send_route(self, query):
         args = self._json_args(query)
@@ -2722,6 +2722,9 @@ class Handler(BaseHTTPRequestHandler):
         submitted = args.get("submitted")
         if not isinstance(submitted, str):
             raise ReaderError(400, "schema", "submitted must be a string")
+        emergency = args.get("emergency", False)
+        if not isinstance(emergency, bool):
+            raise ReaderError(400, "schema", "emergency must be a boolean")
         door = self._request_door()
         if target.startswith("session:"):
             with request_room(self) as room:
@@ -2752,6 +2755,7 @@ class Handler(BaseHTTPRequestHandler):
             owner = getattr(self.server, "mail", None) or Mail(store)
             row, created = owner.send(kind="steer", to=mail_to, key=key, body=submitted,
                 delivery=delivery, door=door, attested_actor=True, act="mail",
+                emergency=emergency,
                 original_text=original,
                 reply_segments_json=json.dumps(segments, ensure_ascii=False) if segments is not None else None,
                 author_kind="dan_app" if pairings.is_dan_door(door) else "author_not_recorded")

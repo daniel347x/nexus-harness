@@ -1,0 +1,51 @@
+<!doctype html><meta charset="utf-8"><title>Emergency Send: actual desktop and phone markup and body adapters</title>
+<style>iframe{border:0;height:844px;display:block}pre{white-space:pre-wrap}</style>
+<iframe id="pane" title="Actual App markup with inert Send transport"></iframe><pre id="results">running…</pre>
+<script>
+(async () => {
+  const checks=[], frame=document.getElementById('pane'), base=new URL('../static/',location.href);
+  const check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
+  const functionSource=(text,name,indent='')=>{
+    const start=text.indexOf('function '+name+'(');
+    if(start<0)throw Error('Missing actual function '+name);
+    return text.slice(start,text.indexOf('\n'+indent+'}',start)+indent.length+2);
+  };
+  try {
+    for(const [kind,width] of [['desktop',1200],['phone',390],['phone',320]]) {
+      const html=await(await fetch(new URL(kind==='phone'?'m.html':'index.html',base))).text();
+      const page=await(await fetch(new URL(kind==='phone'?'m.js':'app.js',base))).text();
+      const loaded=new Promise(resolve=>{frame.onload=resolve;});
+      frame.style.width=width+'px';
+      frame.srcdoc=html.replace('<head>','<head><base href="'+base.href+'">')
+        .replace(/href="\/(?!\/)/g,'href="'+base.href)
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'')
+        .replace('</body>','<script src="'+new URL('away-mode.js',base)+'"><\/script></body>');
+      await loaded;
+      const w=frame.contentWindow,d=w.document,choice=d.querySelector('[data-away-emergency]');
+      check(kind+' '+width+': actual unchecked emergency choice and shared module',choice&&!choice.checked&&!!w.OCAwayMode);
+      choice.scrollIntoView({block:'center'});
+      const rect=choice.getBoundingClientRect();
+      check(kind+' '+width+': checkbox is contained and hit-test reachable',rect.width>0&&rect.left>=0&&rect.right<=width+1&&d.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)===choice);
+      choice.click();
+      check(kind+' '+width+': deliberate tap enables emergency without a status request',w.OCAwayMode.captureEmergency(d)===true);
+      let body;
+      if(kind==='desktop') {
+        const post=w.eval('(async '+functionSource(page,'postSendBody')+')');
+        w.apiJson=async(_url,payload)=>payload;
+        body=await post({target:'role:primary',messageUuid:'retained-browser-id',submitted:'Full words 🌱',emergency:w.OCAwayMode.captureEmergency(d)});
+      } else {
+        w.sendTargetValue=()=>'role:primary';w.capturedManager=()=>({id:'fixture-manager'});
+        const capture=w.eval('('+functionSource(page,'capturedSendTarget','  ')+')'),to=capture();
+        choice.click();
+        w.deliveryTargetOf=to=>to.target;
+        const build=w.eval('('+functionSource(page,'sendBodyFor','  ')+')');
+        body=build({to,sendId:'retained-browser-id',text:' Full words 🌱 '});
+      }
+      check(kind+' '+width+': actual body adapter carries captured emergency, target, words and retained id',
+        body.emergency===true&&body.target==='role:primary'&&body.messageUuid==='retained-browser-id'&&body.submitted==='Full words 🌱');
+    }
+  } catch(error) {checks.push({name:String(error.stack||error),passed:false});}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks});
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>

@@ -88,3 +88,14 @@ test('a target object copied at sendBody is not mutated by a later caller edit, 
   assert.equal(f.requests[0].body.original,'  Full words 🌱\n\nlast line.  ');
   assert.equal('signal' in f.requests[0].options,false);
 });
+
+test('an explicit captured emergency survives the retained-id Send adapter without becoming a new delivery path',async()=>{
+  const f=fixture(()=>response({schemaVersion:1,message:{id:8}}));
+  const c={...context(), emergency:true};
+  await f.adapter.send(c);
+  assert.equal(f.requests.length,1);
+  assert.equal(f.requests[0].body.emergency,true);
+  assert.equal(f.requests[0].body.messageUuid,c.sendId);
+  assert.equal(f.requests[0].body.delivery,'queue','emergency bypass does not replace native delivery choice');
+  assert.equal(delivery.sendBody({...c,emergency:false}).emergency,false);
+});

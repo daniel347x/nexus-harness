@@ -231,12 +231,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const sid=mid(to);
     return sid ? 'session:'+sid : null;
   }
+  // @beacon[
+  //   id=opc-pane@sendBodyFor,
+  //   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
+  //   kind=ast,
+  //   comment=Build one phone Mail Send with its retained id, explicit target, original/submitted words and captured native delivery plus emergency choice; no hold, count or lifecycle inference.,
+  // ]
   function sendBodyFor(context) {
     const target=deliveryTargetOf(context.to);
     if (!target) throw new Error('Choose a Send target first; words stay.');
     if (typeof context.sendId !== 'string' || !context.sendId) throw new Error('A Send needs its retained send id; words stay.');
     if (typeof context.text !== 'string') throw new Error('A Send needs the text it carries; words stay.');
-    return {
+    const body = {
       target,
       messageUuid:context.sendId,
       original:context.text,
@@ -244,6 +250,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       reply_segments:Array.isArray(context.replySegments) ? context.replySegments : null,
       delivery:typeof context.delivery === 'string' && context.delivery ? context.delivery : 'steer',
     };
+    const emergency = typeof context.emergency === 'boolean' ? context.emergency : context.to?.emergency;
+    if (typeof emergency === 'boolean') body.emergency = emergency;
+    return body;
   }
   // @beacon[
   //   id=opc-pane@phoneSendDelivery,
@@ -261,7 +270,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // The main box captures the explicit Send target and the selected Manager (for Refine context).
   function capturedSendTarget() {
-    return {target:sendTargetValue(), manager:capturedManager()};
+    return {target:sendTargetValue(), manager:capturedManager(), emergency:globalThis.OCAwayMode?.captureEmergency(document)};
   }
 
   // @beacon[
@@ -300,9 +309,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // @beacon[
   //   id=opc-pane@registerPhoneComposers,
-  //   slice_labels=opc-pane,opc-composer,
+  //   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
   //   kind=ast,
-  //   comment=Bind the real phone context provider delivery and launch adapters once independently of DOM mounts. Main Sends carry the explicit chosen target; the New Manager and ↳ New sub-session boxes capture their runtime, model, thinking and opening text at the tap and launch through POST /api/launch-manager. Only the main box opts into the core's background structure pass between chunks. Views never own an adapter queue or another word store.,
+  //   comment=Bind the phone context, delivery and launch adapters once. Main Send capture keeps the explicit target and emergency checkbox with its pill before queued work; launch boxes keep their runtime, model, thinking and opening text. Existing core structure and retained-id ownership remain unchanged; no second queue or word store.,
   // ]
   function registerPhoneComposers() {
     const ports=phoneComposerPorts();

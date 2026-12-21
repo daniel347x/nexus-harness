@@ -1,0 +1,73 @@
+'use strict';
+const test = require('node:test'), assert = require('node:assert/strict');
+const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const sourceRoot = process.env.AWAY_SOURCE_ROOT || path.join(__dirname, '../static');
+function source(name) { return fs.readFileSync(path.join(sourceRoot, name), 'utf8'); }
+function functionSource(name, file, indent = '') {
+  const text = source(file), start = text.indexOf('function ' + name + '(');
+  assert.notEqual(start, -1, name + ' exists in the actual page');
+  return text.slice(start, text.indexOf('\n' + indent + '}', start) + indent.length + 2);
+}
+function runFunction(name, file, globals, indent = '') {
+  return vm.runInNewContext('(' + functionSource(name, file, indent) + ')', globals);
+}
+
+test('the shared explicit emergency choice is independent of status and is not persisted', () => {
+  const module = {exports: {}};
+  vm.runInNewContext(source('away-mode.js'), {module});
+  const choice = {checked: true}, doc = {querySelector: () => choice};
+  assert.equal(module.exports.captureEmergency(doc), true);
+  choice.checked = false;
+  assert.equal(module.exports.captureEmergency(doc), false);
+  assert.equal(module.exports.captureEmergency({querySelector: () => null}), undefined);
+});
+
+test('the actual desktop Send body preserves the explicit emergency boolean with the retained id', async () => {
+  const post = runFunction('postSendBody', 'app.js', {apiJson: (_url, body) => body});
+  const body = {target:'role:primary',messageUuid:'retained-id',submitted:'Words',emergency:true};
+  assert.equal((await post(body)).emergency, true);
+  assert.equal((await post({...body,emergency:false})).emergency, false);
+  assert.equal((await post(body)).messageUuid, body.messageUuid);
+});
+
+test('the actual phone captures the checkbox once and keeps that choice after a later checkbox change', () => {
+  const choice = {checked:true}, doc = {querySelector: () => choice}, module = {exports:{}};
+  vm.runInNewContext(source('away-mode.js'), {module});
+  const capture = runFunction('capturedSendTarget', 'm.js', {
+    document:doc, OCAwayMode:module.exports,
+    sendTargetValue:()=>'role:primary', capturedManager:()=>({id:'selected-manager'}),
+  }, '  ');
+  const captured = capture();
+  choice.checked = false;
+  const build = runFunction('sendBodyFor', 'm.js', {deliveryTargetOf:to=>to.target}, '  ');
+  const body = build({to:captured,sendId:'retained-phone-id',text:' Full words '});
+  assert.equal(body.emergency,true);
+  assert.equal(body.messageUuid,'retained-phone-id');
+  assert.equal(body.target,'role:primary');
+  assert.equal(body.submitted,'Full words');
+});
+
+test('both actual page templates load the one shared controller and offer an unchecked emergency choice', () => {
+  for (const file of ['index.html','m.html']) {
+    const text = source(file);
+    assert.match(text, /<script src="\/?away-mode\.js"><\/script>/);
+    assert.match(text, /<input type="checkbox" data-away-emergency>/);
+    assert.equal((text.match(/data-away-emergency/g)||[]).length,1);
+  }
+});
+
+test('the actual desktop structure gate retains its press-time emergency choice across a wait', async () => {
+  let pending, pressed;
+  const choice={checked:true};
+  const sendWithStructure=runFunction('sendWithStructure','app.js',{
+    state:{},drafts:{activeId:()=>'draft-one'},document:{},
+    OCAwayMode:{captureEmergency:()=>choice.checked},sendTargetValue:()=>'role:primary',
+    sendGate:{send:(_id,run)=>{pending=run;}},
+    send:(...args)=>{pressed=args[5];},
+  });
+  sendWithStructure();
+  choice.checked=false;
+  await pending();
+  assert.equal(pressed.emergency,true);
+  assert.equal(pressed.target,'role:primary');
+});

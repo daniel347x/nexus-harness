@@ -3358,6 +3358,35 @@ Shared **Edit Note** windows use the composer's one snapshot, current words, one
 Restore slot, not these main-box originals or an owned recovery store. They import no old drafts. Storage failure
 keeps typing and Save or Send usable in memory; independent browser origins keep independent unsent words.
 
+### Emergency Send and Hold Manager Mail
+
+The desktop and phone main composer have an unchecked **Emergency Send** checkbox.
+It is an explicit choice for the main Send, not a severity classifier or a presence signal.
+The shared `away-mode.js` reads that choice without requiring a successful away-status read.
+Phone capture keeps the choice with the pill's destination, so changing the checkbox while work
+is waiting does not change that captured Send. Desktop structure waits and Refine-and-Send
+likewise retain their captured choice.
+
+`POST /api/send` accepts an optional boolean `emergency`. `true` delegates to the existing
+`Mail.send(..., emergency=True)` owner, using `messageUuid` as the caller key. That owner
+mints the attributable emergency key; neither page reproduces its formula. A repeated request
+with that id and choice returns the same Mail row. Emergency bypasses only the away hold:
+the selected native delivery, exact target, door/provenance, purge and lifecycle rules remain.
+It does **not** release the hold, prove delivery or prove that the Manager handled the message.
+
+This private implementation leg supplies the explicit emergency path only. Hold/Release/Retry,
+the Room-derived count and writer/unit diagnostics still await the product adapter and shared
+request-door correction. They are not represented as working or live by this section.
+After approved integration and activation, the Manager must run
+`transcription-pane/start.sh restart`, verify its running source, then reload desktop and `/m`.
+No local source commit or isolated browser fixture is a deployment receipt.
+
+Focused checks are `tests/test_manager_away.py`, `tests/away-mode.test.cjs`,
+`tests/composer-delivery.test.cjs` and the `away-mode` browser suite. The browser fixture
+uses actual page markup and actual body-builder functions with inert transport at desktop,
+390 px and 320 px widths. It is not a complete Hold/Release flow, live Mail delivery,
+physical iPhone or WebKit acceptance.
+
 ### Send integrity and evidence boundaries
 
 The phone core's delivery adapters use the pill's retained send id: Claude `messageUuid`, or
