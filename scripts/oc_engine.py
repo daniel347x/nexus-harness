@@ -1652,12 +1652,26 @@ def windows_watch(
 #   id=oc-engine@cmd_schema_apply,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Floor activation act oc.sh engine schema-apply state: opens the live store under the exclusive maintenance hold, runs state.schema.ensure, and returns the engine_schema readback (v13, unchanged or not_known) as the verdict.,
+#   comment=Floor activation act oc.sh engine schema-apply state: opens the live store under the exclusive maintenance hold, runs state.schema.ensure, and judges the durable engine_schema readback against SCHEMA_CODE_VERSIONS['state'] (v<target>, unchanged when matching the pre-apply row, or not_known) as the verdict.,
 # ]
 def cmd_schema_apply(*, as_json: bool = False) -> int:
     """Apply state under the maintenance hold; report fresh durable floors and restored foreign keys, then close."""
     from engine.state import schema as state_schema
-    from engine.store import Store, StoreError, default_path
+    from engine.store import SCHEMA_CODE_VERSIONS, Store, StoreError, default_path
+
+    state_spec = SCHEMA_CODE_VERSIONS.get("state")
+    if (
+        not isinstance(state_spec, tuple)
+        or len(state_spec) != 2
+        or state_spec[1] != "kept"
+        or isinstance(state_spec[0], bool)
+        or not isinstance(state_spec[0], int)
+        or state_spec[0] < 1
+    ):
+        raise StoreError(f"SCHEMA_CODE_VERSIONS['state'] is not a kept integer version: {state_spec!r}")
+    target_version = state_spec[0]
+    expected_row = [target_version, target_version, target_version]
+    target_outcome = f"v{target_version}"
 
     receipt: dict[str, Any] = {
         "outcome": "not_known", "row": None, "foreign_keys": None, "error": None,
@@ -1669,6 +1683,16 @@ def cmd_schema_apply(*, as_json: bool = False) -> int:
         receipt["error"] = f"{type(error).__name__}: {error}"
     else:
         try:
+            before_row: list[Any] | None = None
+            before_read_ok = False
+            try:
+                before_rows = store.read(
+                    "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name='state'"
+                )
+                before_row = list(before_rows[0]) if before_rows else None
+                before_read_ok = True
+            except BaseException:
+                before_read_ok = False
             try:
                 state_schema.ensure(store)
             except BaseException as error:  # The readback is required even after an interrupted or committed act.
@@ -1681,9 +1705,9 @@ def cmd_schema_apply(*, as_json: bool = False) -> int:
                 receipt["foreign_keys"] = store.read("PRAGMA foreign_keys")[0][0]
                 if receipt["foreign_keys"] != 1:
                     raise StoreError("schema readback requires PRAGMA foreign_keys=1")
-                if receipt["row"] == [13, 13, 13]:
-                    receipt["outcome"] = "v13"
-                elif receipt["row"] == [12, 12, 12]:
+                if receipt["row"] == expected_row:
+                    receipt["outcome"] = target_outcome
+                elif before_read_ok and receipt["row"] == before_row:
                     receipt["outcome"] = "unchanged"
                 else:
                     raise StoreError(f"unexpected state schema readback: {receipt['row']}")
@@ -1700,7 +1724,7 @@ def cmd_schema_apply(*, as_json: bool = False) -> int:
             f"· foreign_keys={receipt['foreign_keys']}"
             + (f" · error={receipt['error']}" if receipt["error"] else "")
         )
-    return 0 if receipt["outcome"] == "v13" else 1
+    return 0 if receipt["outcome"] == target_outcome else 1
 
 
 # ---------------------------------------------------------------------------------------------- CLI entry

@@ -5480,7 +5480,7 @@ def escalate_unsettled(
 #   id=oc-seat@stop_session,
 #   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=The one idempotent stop door: preserve close authority and the App Dan door, commit Core mark_stopped cause act with X22, wait for existing passing writes, then always stop the recorded engine. Structured unsettled outcomes file one keyed Desk ask and return without retrying or refusing an unknown process.,
+#   comment=The one idempotent stop door: preserve close authority and the App Dan door, commit Core mark_stopped cause act with X22 and read Room.session(sid, tx=tx, live=False) in the same transaction so the committed generation is stopped after wait_for_no_passing. Structured unsettled outcomes file one keyed Desk ask and return without retrying or refusing an unknown process.,
 # ]
 def stop_session(
     sid: str,
@@ -5498,8 +5498,6 @@ def stop_session(
 
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
-        sess = _require_room_session(target_room, sid, live=False)
-        engine = sess["engine"]
         if attested_actor:
             try:
                 unit_kind, bare_unit = identity.attested_unit(environ=env)
@@ -5517,8 +5515,42 @@ def stop_session(
                     tx, session=sid, cause="act", by=by, env=env,
                     attested_actor=attested_actor, door=door,
                 )
+                stopped_ans = target_room.session(sid, tx=tx, live=False)
+                if (
+                    not isinstance(stopped_ans, dict)
+                    or stopped_ans.get("ok") is not True
+                    or not isinstance(stopped_ans.get("data"), dict)
+                ):
+                    err = (
+                        stopped_ans.get("error")
+                        if isinstance(stopped_ans, dict) and isinstance(stopped_ans.get("error"), dict)
+                        else {}
+                    )
+                    code = (
+                        (stopped_ans.get("code") if isinstance(stopped_ans, dict) else None)
+                        or err.get("code")
+                        or (
+                            "room_unreadable"
+                            if isinstance(stopped_ans, dict) and stopped_ans.get("ok") is True
+                            else "no_session_row"
+                        )
+                    )
+                    if code == "not_found":
+                        code = "no_session_row"
+                    msg = (
+                        (stopped_ans.get("message") if isinstance(stopped_ans, dict) else None)
+                        or err.get("message")
+                        or (
+                            f"Room.session({sid!r}) returned malformed data"
+                            if isinstance(stopped_ans, dict) and stopped_ans.get("ok") is True
+                            else f"session {sid!r} has no row"
+                        )
+                    )
+                    raise oc_backend.SeatError(f"❌ {code}: {msg}", oc_backend.EXIT_ERROR, code=code)
+                sess = dict(stopped_ans["data"])
         except StateRefused as exc:
             raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+        engine = sess["engine"]
         state_sessions.wait_for_no_passing(target_store, session=sid)
         generation = sess.get("generation")
         status = (

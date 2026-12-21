@@ -303,12 +303,17 @@ def test_exclusive_open_refuses_existing_shared_holder_and_then_succeeds(tmp_pat
         pass
 
 
-@pytest.mark.parametrize("mode", ["normal", "rollback", "wake", "unreadable"])
+@pytest.mark.parametrize("mode", ["normal", "rollback", "rollback_v13", "wake", "unreadable"])
 def test_schema_apply_receipt_uses_durable_readback_not_ensure_return(tmp_path, monkeypatch, capsys, mode):
     path = tmp_path / "engine.sqlite3"
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
+    target_version, target_status = store_module.SCHEMA_CODE_VERSIONS["state"]
+    assert target_status == "kept" and target_version == len(state_schema.STATE_SCHEMA)
+    target_outcome = f"v{target_version}"
     with Store.open(path, create=True) as store:
         _seed_v12(store)
+        if mode == "rollback_v13":
+            store.schema("state", state_schema.STATE_SCHEMA[:13], min_writer_version=13, min_reader_version=13)
     real_ensure = state_schema.ensure
     real_open = Store.open
     opened = []
@@ -317,7 +322,7 @@ def test_schema_apply_receipt_uses_durable_readback_not_ensure_return(tmp_path, 
         return real_open(path, **kwargs)
     monkeypatch.setattr(Store, "open", observed_open)
     def apply(store):
-        if mode == "rollback":
+        if mode in ("rollback", "rollback_v13"):
             raise StoreError("Injected pre-commit failure")
         real_ensure(store)
         if mode == "wake":
@@ -330,21 +335,31 @@ def test_schema_apply_receipt_uses_durable_readback_not_ensure_return(tmp_path, 
                 raise sqlite3.OperationalError("Injected readback failure")
             return real_read(store, sql, args)
         monkeypatch.setattr(Store, "read", read)
-    expected = "unchanged" if mode == "rollback" else "not_known" if mode == "unreadable" else "v13"
-    assert oc_engine.main(["schema-apply", "state", "--json"]) == (0 if expected == "v13" else 1)
+    expected = (
+        "unchanged" if mode in ("rollback", "rollback_v13")
+        else "not_known" if mode == "unreadable"
+        else target_outcome
+    )
+    assert oc_engine.main(["schema-apply", "state", "--json"]) == (0 if expected == target_outcome else 1)
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["outcome"] == expected
-    assert receipt["row"] == (None if mode == "unreadable" else [12, 12, 12] if mode == "rollback" else [13, 13, 13])
+    expected_row = (
+        None if mode == "unreadable"
+        else [12, 12, 12] if mode == "rollback"
+        else [13, 13, 13] if mode == "rollback_v13"
+        else [target_version, target_version, target_version]
+    )
+    assert receipt["row"] == expected_row
     assert receipt["foreign_keys"] == (None if mode == "unreadable" else 1)
     assert len(opened) == 1 and opened[0][0] == path and opened[0][1] == {"exclusive": True}
-    if mode in ("rollback", "wake"):
+    if mode in ("rollback", "rollback_v13", "wake"):
         assert "Injected" in receipt["error"]
     if mode == "unreadable":
         assert "Injected readback failure" in receipt["error"]
     if mode == "normal":
         monkeypatch.setattr(state_schema, "ensure", real_ensure)
         assert oc_engine.main(["schema-apply", "state", "--json"]) == 0
-        assert json.loads(capsys.readouterr().out)["outcome"] == "v13"
+        assert json.loads(capsys.readouterr().out)["outcome"] == target_outcome
 
 
 def test_schema_apply_store_in_use_receipt_is_no_effect_and_text_is_one_receipt(tmp_path, monkeypatch, capsys):
