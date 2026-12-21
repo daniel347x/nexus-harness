@@ -358,15 +358,20 @@ def test_first_input_delivery_watch_reports_passed_without_timer():
             finally:
                 os.close(w2)
 
-        # Target session close while waiting exits immediately with close fact (never hangs).
+        # Purged target while waiting exits immediately with session_deleted (never hangs; [ap:40QKKD] rev 4 §§2.1, 5.1).
         with store.write("state") as tx:
             tx.execute(
-                """INSERT INTO sessions (id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at, close_requested_at, close_requested_by)
-                   VALUES ('ses_closed_target', 'opencode', 'worker', 'freestanding', 0, 0, 0, 100.0, 105.0, 'ses_disp_caller')"""
+                """INSERT INTO sessions (id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at, live_state)
+                   VALUES ('ses_closed_target', 'opencode', 'worker', 'freestanding', 0, 0, 0, 100.0, 'stopped')"""
             )
             tx.execute(
                 """INSERT INTO messages (id, key, kind, sender, "to", body, delivery, wake, state, claims, created_at)
                    VALUES (13, 'm1:wait_closed', 'steer', 'ses_disp_caller', 'ses_closed_target', 'hi', 'steer', 'now', 'waiting', 0, 106.0)"""
+            )
+        with store.write("purge") as tx:
+            tx.execute(
+                """INSERT INTO purges (target, engine, state, members_json)
+                   VALUES ('ses_closed_target', 'opencode', 'purged', '[]')"""
             )
         r3, w3 = os.pipe()
         try:
@@ -375,7 +380,7 @@ def test_first_input_delivery_watch_reports_passed_without_timer():
             )
             assert out_closed["ok"] is False
             assert out_closed["state"] == "waiting"
-            assert out_closed["close_requested_at"] == 105.0
+            assert out_closed["reason"] == "session_deleted"
         finally:
             os.close(w3)
 

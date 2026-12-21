@@ -136,10 +136,11 @@ def test_v2_marks_post_on_loopback_is_refused_by_the_dan_door(app):
 
 def test_neon_sessions_shows_rows_os_list_and_safe_to_sign_in_conjunction(app):
     _ensure_store()
+    # Seed live_state='running' explicitly for Room.running_sessions ([ap:40QKKD] rev 4 §§2.1, 2.2).
     _write("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, pid, pid_start, "
-           "boot_id) VALUES (?, 'antigravity', 'worker', 0, 0, 0, 424242, 99, 'old-boot')", (NEON_ALIVE,))
-    _write("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
-           "VALUES (?, 'antigravity', 'worker', 0, 0, 0)", (NEON_GONE,))
+           "boot_id, live_state) VALUES (?, 'antigravity', 'worker', 0, 0, 0, 424242, 99, 'old-boot', 'running')", (NEON_ALIVE,))
+    _write("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, live_state) "
+           "VALUES (?, 'antigravity', 'worker', 0, 0, 0, 'running')", (NEON_GONE,))
     httpd, base = app
 
     # One live OS process for our user, whatever its witness: the AND passes only when both sides are clear.

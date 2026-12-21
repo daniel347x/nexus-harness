@@ -33,7 +33,8 @@ class _RoomDouble:
             return {"ok": False, "code": "not_found", "message": f"no session row for {sid!r}"}
         return {"ok": True, "data": dict(row)}
 
-    def open_sessions(self, *, engine=None, role=None, live=True):
+    def running_sessions(self, *, engine=None, role=None, live=True):
+        """Room.running_sessions replaces retired Room.open_sessions ([ap:40QKKD] rev 4 §2.2)."""
         rows = [dict(r) for r in self.sessions.values()
                 if (engine is None or r.get("engine") == engine)
                 and (role is None or (r.get("role") or "").lower() == role.lower())]

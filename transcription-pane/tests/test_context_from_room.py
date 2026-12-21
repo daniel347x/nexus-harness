@@ -115,19 +115,20 @@ def test_note_context_takes_one_source_and_never_falls_back() -> None:
 
 
 def test_select_copy_decides_from_recorded_facts_only() -> None:
+    # Recorded live_state and purge decide live vs historical ([ap:40QKKD] rev 4 §§2.1, 6.2).
     key = "claude:cc-" + UUID
-    live = history_archive.select_copy(key, {"transcript_path": "/t/x.jsonl", "close_requested_at": None})
+    live = history_archive.select_copy(key, {"transcript_path": "/t/x.jsonl", "live_state": "running"})
     assert live["copy"] == "live" and live["reason"] == "recorded transcript_path"
-    pre_c7 = history_archive.select_copy(key, {"transcript_path": None, "close_requested_at": 10.0})
-    assert pre_c7["copy"] == "historical" and "close requested" in pre_c7["reason"]
+    pre_c7 = history_archive.select_copy(key, {"transcript_path": None, "live_state": "stopped"})
+    assert pre_c7["copy"] == "historical" and "stopped" in pre_c7["reason"]
     purged = history_archive.select_copy(key, {"transcript_path": "/t/x.jsonl", "purge": {"state": "purged"}})
     assert purged["copy"] == "historical" and purged["reason"] == "purged"
-    # A gone session nobody asked to close is still live: its reader answers copy_unavailable, never History.
+    # A running session whose process is gone stays live: its reader answers copy_unavailable, never History.
     gone = history_archive.select_copy(key, {"transcript_path": None, "stopped_at": 5.0, "stop_kind": "done",
-                                             "close_requested_at": None})
-    assert gone["copy"] == "live", "a gone unclosed session must never silently fall back to History"
-    fresh = history_archive.select_copy(key, {"transcript_path": None, "close_requested_at": None})
-    assert fresh["copy"] == "live", "an open session with no input yet is live; its reader answers copy_unavailable"
+                                             "live_state": "running"})
+    assert gone["copy"] == "live", "a gone running session must never silently fall back to History"
+    fresh = history_archive.select_copy(key, {"transcript_path": None, "live_state": "running"})
+    assert fresh["copy"] == "live", "a running session with no input yet is live; its reader answers copy_unavailable"
     unrowed = history_archive.select_copy(key, None, exists=lambda candidate: candidate == key)
     assert unrowed["copy"] == "historical"
     assert history_archive._answer("complete")["copy"] == "historical"

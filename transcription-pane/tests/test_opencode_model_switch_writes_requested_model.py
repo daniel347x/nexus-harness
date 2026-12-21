@@ -805,12 +805,17 @@ def test_switch_errors_and_pre_tx1_or_tx1_refusals_preserve_truth(store, app, st
     assert (st, body["ok"], body["status"]) == (503, False, "request_failed")
     assert row(store)["requested_model"] is None and row(store)["effort"] is None
 
-    # Closed session refuses 409 close_requested with prior provenance untouched and zero HTTP.
+    # Purged session refuses 409 session_deleted with prior provenance untouched and zero HTTP ([ap:40QKKD] rev 4 §§2.1, 5.1).
     with store.write("state") as tx:
         tx.execute(
-            "UPDATE sessions SET close_requested_at = 1.0, requested_model = 'kept/m', effort = 'low' WHERE id = ?",
+            "UPDATE sessions SET live_state = 'stopped', requested_model = 'kept/m', effort = 'low' WHERE id = ?",
+            (SID,),
+        )
+    with store.write("purge") as tx:
+        tx.execute(
+            "INSERT INTO purges (target, engine, state, members_json) VALUES (?, 'opencode', 'purged', '[]')",
             (SID,),
         )
     st, body, _ = dan.call("POST", "/api/opencode/model", {"targetRef": SID, "model": SOL_REF}, headers=dan_door())
-    assert (st, body["status"]) == (409, "close_requested")
+    assert (st, body["status"]) == (409, "session_deleted")
     assert row(store)["requested_model"] == "kept/m" and row(store)["effort"] == "low"

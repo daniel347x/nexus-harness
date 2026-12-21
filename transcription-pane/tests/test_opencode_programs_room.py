@@ -43,12 +43,14 @@ def _engine_path():
 
 def _ensure_store() -> None:
     from engine.mark import schema as mark_schema
+    from engine.purge import schema as purge_schema
     from engine.state import schema as state_schema
     from engine.store import Store
 
     with Store.open(_engine_path(), create=True) as store:
         state_schema.ensure(store)
         mark_schema.ensure(store)
+        purge_schema.ensure(store)  # Room.running_sessions / Room.session read purges ([ap:40QKKD] rev 4 §2.2).
 
 
 def _write_state(sql: str, args: tuple = ()) -> None:
@@ -199,19 +201,20 @@ def test_http_opencode_programs_wires_room_places_and_universe_views(tmp_path, m
     now_s = time.time()
     now_ms = int(now_s * 1000)
     _write_state("INSERT INTO programs (id, title, lifecycle) VALUES ('[ap:RMPRG1]', 'Alpha', 'open')")
+    # Seed live_state='running' explicitly for Room.running_sessions ([ap:40QKKD] rev 4 §§2.1, 2.2).
     _write_state(
-        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, program, socket, started_at) "
-        "VALUES (?, 'opencode', 'worker', 0, 0, 0, '[ap:RMPRG1]', '[ap:SOCK01]', ?)",
+        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, program, socket, started_at, live_state) "
+        "VALUES (?, 'opencode', 'worker', 0, 0, 0, '[ap:RMPRG1]', '[ap:SOCK01]', ?, 'running')",
         (WORKER_SID, now_s),
     )
     _write_state(
-        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, program, started_at) "
-        "VALUES (?, 'opencode', 'worker', 0, 0, 0, '[ap:RMPRG1]', ?)",
+        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, program, started_at, live_state) "
+        "VALUES (?, 'opencode', 'worker', 0, 0, 0, '[ap:RMPRG1]', ?, 'running')",
         (STALE_SID, now_s),
     )
     _write_state(
-        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, seat_number, started_at) "
-        "VALUES (?, 'opencode', 'manager', 1, 0, 0, 422, ?)",
+        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, seat_number, started_at, live_state) "
+        "VALUES (?, 'opencode', 'manager', 1, 0, 0, 422, ?, 'running')",
         (MANAGER_SID, now_s),
     )
 

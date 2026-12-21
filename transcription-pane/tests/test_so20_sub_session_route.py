@@ -271,20 +271,30 @@ def test_managers_primary_number_is_room_owned(
 ) -> None:
     """No title guess, no latest-number fallback while held, and closed primaries remain usable."""
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
-    for mod in (state_schema, mark_schema):
+    for mod in (state_schema, mark_schema, purge_schema):
         mod.ensure(store)
     room = Room.over(store)
     if case != "empty":
+        # Seed live_state and purge_schema per [ap:40QKKD] rev 4 §§2.1, 2.2, 6.2; purged primary leaves /api/v2/managers while seat_latest_number keeps 220.
         with store.write("state") as tx:
             tx.execute(
                 "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, label, "
-                "program_kind, close_on_done, covered_seq, started_at) VALUES "
+                "program_kind, close_on_done, covered_seq, started_at, live_state, stop_act_generation) VALUES "
                 "('cc-primary', 'claude', 'manager', 'role:primary', ?, ?, 'Manager-Session-219', "
-                "'freestanding', 0, 0, 100.0)",
-                (None if case == "held_without_number" else 220, int(case != "closed")),
+                "'freestanding', 0, 0, 100.0, ?, ?)",
+                (
+                    None if case == "held_without_number" else 220,
+                    int(case != "closed"),
+                    "stopped" if case == "closed" else "running",
+                    1 if case == "closed" else None,
+                ),
             )
-            if case == "closed":
-                tx.execute("UPDATE sessions SET close_requested_at = 101.0 WHERE id = 'cc-primary'")
+        if case == "closed":
+            with store.write("purge") as tx:
+                tx.execute(
+                    "INSERT INTO purges (target, engine, state, members_json) "
+                    "VALUES ('cc-primary', 'claude', 'purged', '[]')"
+                )
     if case.startswith("held"):
         def no_latest(_seat):
             raise AssertionError("a held primary must not read a historical number")

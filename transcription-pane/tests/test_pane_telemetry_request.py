@@ -129,6 +129,7 @@ def test_real_oc_telemetry_inventory_closes_room_without_attribute_error(tmp_pat
     """WO-7: pane_telemetry.program and .sessions close a real oc_telemetry.Inventory cleanly."""
     import json
     import engine.room
+    from engine.purge import schema as purge_schema
     from engine.state import schema as state_schema
     from engine.store import Store, default_path
     import oc_telemetry
@@ -153,12 +154,13 @@ def test_real_oc_telemetry_inventory_closes_room_without_attribute_error(tmp_pat
     sid = "cc-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     with Store.open(default_path(), create=True) as store:
         state_schema.ensure(store)
+        purge_schema.ensure(store)  # Room.session reads Room.purge ([ap:40QKKD] rev 4 §2.2).
         with store.write("state") as tx:
             tx.execute("INSERT INTO programs (id, title, lifecycle) VALUES ('[ap:TELE01]', 'Telemetry', 'open')")
             tx.execute(
                 "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, program, "
-                "transcript_path, engine_session_id, started_at) "
-                "VALUES (?, 'claude', 'worker', 0, 0, 0, '[ap:TELE01]', ?, ?, 1800000000.0)",
+                "transcript_path, engine_session_id, started_at, live_state) "
+                "VALUES (?, 'claude', 'worker', 0, 0, 0, '[ap:TELE01]', ?, ?, 1800000000.0, 'running')",
                 (sid, str(transcript), sid[3:]),
             )
 

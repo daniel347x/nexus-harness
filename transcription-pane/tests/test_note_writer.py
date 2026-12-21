@@ -771,13 +771,15 @@ def test_admitted_start_e2e_reaches_dispatch_two_tx_and_h6_host_launch_with_outp
         user_frames = [m for m in child_rec['received'] if m.get('type') == 'user']
         assert user_frames == [{'type': 'user', 'message': {'role': 'user', 'content': 'EXACT_USER_BODY'}}]
 
-        # Core row drained by H6 and closed via attested app:oc-manager-app in K2e finally; zero M1 messages.
+        # Core row drained by H6 and act-stopped via attested app:oc-manager-app in K2e finally ([ap:40QKKD] rev 4 §§2.1, 4.1).
         assert row['engine'] == 'claude'
         assert row['role'] == 'worker'
         assert row['close_on_done'] == 1
         assert row['drained_generation'] == 1
-        assert row['close_requested_at'] is not None
-        assert row['close_requested_by'] == 'app:oc-manager-app'
+        assert row['live_state'] == 'stopped'
+        assert row['stop_act_generation'] == 1
+        assert row['close_requested_at'] is None
+        assert row['close_requested_by'] is None
         assert reply['account'] == row['login']
         assert eng.read("SELECT id FROM messages WHERE key NOT LIKE 'deadline:%'") == []
         assert eng.read("SELECT id FROM messages WHERE state = 'waiting'") == []
@@ -837,12 +839,14 @@ def test_admitted_start_e2e_unconfirmed_model_stays_none_and_account_is_row_logi
         )
         assert reply['text'] == 'Assistant only text.'
         assert reply['model'] is None
-        row = eng.read('SELECT login, model, close_requested_by, drained_generation FROM sessions WHERE id = ?',
+        row = eng.read('SELECT login, model, live_state, stop_act_generation, drained_generation FROM sessions WHERE id = ?',
                        (reply['route']['session'],))[0]
         assert row['model'] is None
         assert reply['account'] == row['login'] == WRITER_LOGIN
         assert row['drained_generation'] == 1
-        assert row['close_requested_by'] == 'app:oc-manager-app'
+        # Act-stopped via mark_stopped(cause='act'); close_requested_by is retired ([ap:40QKKD] rev 4 §§2.1, 4.1).
+        assert row['live_state'] == 'stopped'
+        assert row['stop_act_generation'] == 1
     finally:
         h.close_stores()
         eng.close()
@@ -910,11 +914,12 @@ def test_admitted_start_e2e_maps_h6_errors_by_name_and_closes_session_row(
         err = caught.value
         assert (err.code, err.status, err.detail_code) == (expected_http, expected_status, expected_detail)
 
-        rows = eng.read('SELECT id, drained_generation, close_requested_at, close_requested_by FROM sessions')
+        rows = eng.read('SELECT id, drained_generation, live_state, stop_act_generation FROM sessions')
         assert len(rows) == 1
         assert rows[0]['drained_generation'] == 1
-        assert rows[0]['close_requested_at'] is not None
-        assert rows[0]['close_requested_by'] in ('app:oc-manager-app', 'claude-host')
+        # Act-stopped via mark_stopped(cause='act'); retired close_requested_* stay NULL ([ap:40QKKD] rev 4 §§2.1, 4.1).
+        assert rows[0]['live_state'] == 'stopped'
+        assert rows[0]['stop_act_generation'] == 1
     finally:
         h.close_stores()
         eng.close()
@@ -1120,10 +1125,12 @@ def test_admitted_start_e2e_gone_cancellation_before_and_after_call(
             499, 'gone', 'writer_cancelled_gone'
         )
         assert len(conn.calls) == 1
-        rows = eng.read('SELECT id, drained_generation, close_requested_by FROM sessions')
+        rows = eng.read('SELECT id, drained_generation, live_state, stop_act_generation FROM sessions')
         assert len(rows) == 1
         assert rows[0]['drained_generation'] == 1
-        assert rows[0]['close_requested_by'] == 'app:oc-manager-app'
+        # Act-stopped via mark_stopped(cause='act'); close_requested_by is retired ([ap:40QKKD] rev 4 §§2.1, 4.1).
+        assert rows[0]['live_state'] == 'stopped'
+        assert rows[0]['stop_act_generation'] == 1
     finally:
         h.close_stores()
         eng.close()
@@ -1182,7 +1189,8 @@ def test_job_intent_reaches_existing_native_owners(tmp_path, monkeypatch):
         row = eng.read('SELECT * FROM sessions WHERE id = ?', (result['route']['session'],))[0]
         assert row['started_by_job'] == 'job:oc-boom' and row['app_act'] is None
         assert row['row'] == 'MGR_TOOL.note_writer' and row['drained_generation'] == 1
-        assert row['close_requested_at'] is not None and row['close_requested_by'] == 'job:oc-boom'
+        # Act-stopped via attested job:oc-boom ([ap:40QKKD] rev 4 §§2.1, 4.1).
+        assert row['live_state'] == 'stopped' and row['stop_act_generation'] == 1
         assert result['text'] == 'Refined note text.' and result['model'] == CLAUDE_46
         assert result['effort'] == 'high' and result['account'] == row['login'] == WRITER_LOGIN
         assert result['durationMs'] == 321 and result['usage']['output_tokens'] == 45
@@ -1219,8 +1227,8 @@ def test_default_false_preserves_ordinary_writer_routes(tmp_path, monkeypatch):
     eng = _open_full_engine(tmp_path)
     caller = 'ses_ordinary_writer'
     with eng.write('state') as tx:
-        tx.execute("INSERT INTO sessions (id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at) "
-                   "VALUES (?, 'opencode', 'conductor', 'freestanding', 0, 0, 0, 100)", (caller,))
+        tx.execute("INSERT INTO sessions (id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at, live_state) "
+                   "VALUES (?, 'opencode', 'conductor', 'freestanding', 0, 0, 0, 100, 'running')", (caller,))
     h = host_mod.Host(root=tmp_path / 'ordinary-host', socket_path=tmp_path / 'ordinary.sock', engine_store=eng,
                       auth_reader=_writer_auth_reader, bound_usage_reader=_writer_bound_usage_reader,
                       f1_config_path=cfg, launch_builder=_real_build_with_fake_cli(_write_fake_writer_cli(tmp_path)))
@@ -1238,7 +1246,8 @@ def test_default_false_preserves_ordinary_writer_routes(tmp_path, monkeypatch):
         assert rpc.get('app_act') is None
         row = eng.read('SELECT * FROM sessions WHERE id = ?', (result['route']['session'],))[0]
         assert row['started_by_job'] is None and row['app_act'] is None
-        assert row['drained_generation'] == 1 and row['close_requested_by'] == caller
+        # Act-stopped via ordinary I-3 caller ([ap:40QKKD] rev 4 §§2.1, 4.1).
+        assert row['drained_generation'] == 1 and row['live_state'] == 'stopped' and row['stop_act_generation'] == 1
     finally:
         h.close_stores()
         eng.close()
