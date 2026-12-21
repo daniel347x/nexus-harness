@@ -10,10 +10,11 @@ class EmptyRoom:
     def marks(self, **kwargs):
         return {'ok': True, 'error': None, 'items': [], 'has_more': False, 'next_cursor': None}
 
-    def open_sessions(self, **kwargs):
+    # [ap:40QKKD] rev 5 §2.2/§6.5: Room.running_sessions and Room.stopped_sessions replace deleted open_sessions and parked_sessions.
+    def running_sessions(self, **kwargs):
         return {'ok': True, 'error': None, 'items': [], 'has_more': False, 'next_cursor': None}
 
-    def parked_sessions(self, **kwargs):
+    def stopped_sessions(self, **kwargs):
         return {'ok': True, 'error': None, 'items': [], 'has_more': False, 'next_cursor': None}
 
     def purges_active(self, **kwargs):

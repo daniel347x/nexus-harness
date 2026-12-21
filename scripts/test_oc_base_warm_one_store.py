@@ -19,6 +19,7 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 from engine import identity  # noqa: E402
+from engine.purge.schema import ensure as ensure_purge  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused  # noqa: E402
 from engine.state.schema import ensure as ensure_state  # noqa: E402
@@ -51,6 +52,8 @@ def _insert_session(store: Store, sid: str, **cols: Any) -> None:
         "holds_seat": 0,
         "covered_seq": 0,
         "close_on_done": 0,
+        # [ap:40QKKD] rev 5 §2.1: live_state='running' replaces retired close_requested_at IS NULL.
+        "live_state": "running",
         **cols,
     }
     names = list(row.keys())
@@ -214,6 +217,8 @@ def test_no_private_registry_or_flock(tmp_path: Path, monkeypatch: pytest.Monkey
     _attest_unit(monkeypatch, tmp_path)
     try:
         ensure_state(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session/Room.seat_holders read purges.
+        ensure_purge(store)
         ensure_warm(store)
         _insert_session(store, "cc-caller")
         _insert_session(store, "cc-base")
@@ -247,6 +252,8 @@ def test_no_host_poll_or_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     _attest_unit(monkeypatch, tmp_path)
     try:
         ensure_state(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session reads purges.
+        ensure_purge(store)
         ensure_warm(store)
         _insert_session(store, "cc-caller")
         _insert_session(store, "cc-src")
@@ -279,6 +286,8 @@ def test_retained_and_due_from_the_store(tmp_path: Path, monkeypatch: pytest.Mon
     _attest_unit(monkeypatch, tmp_path)
     try:
         ensure_state(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session reads purges.
+        ensure_purge(store)
         ensure_warm(store)
         _insert_program(store, "[ap:PRG001]", lifecycle="open")
         _insert_program(store, "[ap:PRG002]", lifecycle="sealed")
@@ -290,7 +299,8 @@ def test_retained_and_due_from_the_store(tmp_path: Path, monkeypatch: pytest.Mon
         _insert_session(store, "cc-sealed", program="[ap:PRG002]")
         _insert_session(store, "cc-norec", program="[ap:PRG003]")
         _insert_session(store, "cc-missing-prog", program="[ap:PRG999]")
-        _insert_session(store, "cc-closed", program="[ap:PRG001]", close_requested_at=5000.0)
+        # [ap:40QKKD] rev 5 §2.1: live_state='stopped' replaces retired close_requested_at.
+        _insert_session(store, "cc-closed", program="[ap:PRG001]", live_state="stopped")
         _insert_session(
             store,
             "cc-cond",
@@ -405,7 +415,7 @@ def test_retained_and_due_from_the_store(tmp_path: Path, monkeypatch: pytest.Mon
         assert r_missing["program_note"] == "program not recorded; kept"
         assert any("program not recorded; kept" in line for line in notes_missing)
 
-        # (f) Close-requested session is never retained.
+        # (f) Stopped session is never retained ([ap:40QKKD] rev 5 §2.1/§2.2).
         with store.write("warm") as tx:
             tx.execute(
                 "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
@@ -414,7 +424,8 @@ def test_retained_and_due_from_the_store(tmp_path: Path, monkeypatch: pytest.Mon
             )
         r_closed = oc_base_warm.tick_one("cc-closed", store=store, env={}, now=t0, out=lambda _s: None)
         assert r_closed["retained"] is False
-        assert r_closed["reason"] == "close requested"
+        # [ap:40QKKD] rev 5 §2.1/§2.2: 'stopped' replaces retired 'close requested'.
+        assert r_closed["reason"] == "stopped"
         assert r_closed["sent"] is False
 
         # (h) default status reads bounded active population with no unretained count; --all adds unretained/released.
@@ -436,7 +447,8 @@ def test_retained_and_due_from_the_store(tmp_path: Path, monkeypatch: pytest.Mon
         assert "cc-sealed" in text_all
         assert "program is sealed" in text_all
         assert "cc-closed" in text_all
-        assert "close requested" in text_all
+        # [ap:40QKKD] rev 5 §2.1/§2.2: 'stopped' replaces retired 'close requested'.
+        assert "stopped" in text_all
 
         calls: list[tuple[list[str], dict[str, Any]]] = []
         def fake_run(cmd, **kwargs):
@@ -454,6 +466,8 @@ def test_context_at_recency_skip_null_recent_boundary_and_max_clock(tmp_path: Pa
     _attest_unit(monkeypatch, tmp_path)
     try:
         ensure_state(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session reads purges.
+        ensure_purge(store)
         ensure_warm(store)
         _insert_session(store, "cc-caller")
         _insert_session(store, "cc-null", context_at=None)
@@ -521,6 +535,8 @@ def test_tick_upgrades_v1_to_v2_and_bounds_candidates_and_status(
     _attest_unit(monkeypatch, tmp_path)
     try:
         ensure_state(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session/Room.seat_holders read purges.
+        ensure_purge(store)
         # Seed a v1-only warm schema (no idx_warm_bases_active_until yet).
         assert store.schema("warm", WARM_SCHEMA[:1]) == 1
 
@@ -640,6 +656,8 @@ def test_release_is_durable_until_arm(tmp_path: Path, monkeypatch: pytest.Monkey
     _attest_unit(monkeypatch, tmp_path)
     try:
         ensure_state(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session reads purges.
+        ensure_purge(store)
         ensure_warm(store)
         _insert_session(store, "cc-caller")
         _insert_session(store, "cc-base")
@@ -695,6 +713,8 @@ def test_release_is_durable_until_arm(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_off_releases_only_named_session_without_systemctl(capsys):
     with Store.memory() as store:
         ensure_state(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session reads purges.
+        ensure_purge(store)
         ensure_warm(store)
         _insert_session(store, "cc-caller")
         _insert_session(store, "cc-base")
@@ -719,6 +739,8 @@ def test_fork_start_writes_source_row_unless_released():
     store = Store.memory()
     try:
         ensure_state(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session reads purges.
+        ensure_purge(store)
         ensure_warm(store)
         _insert_session(store, "cc-caller")
         _insert_session(store, "cc-pre")
@@ -959,10 +981,13 @@ def test_arm_and_release_refuse_invalid_args_and_unknown_caller(
     store = Store.memory()
     try:
         ensure_state(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session reads purges.
+        ensure_purge(store)
         ensure_warm(store)
         _insert_session(store, "cc-caller")
         _insert_session(store, "cc-open")
-        _insert_session(store, "cc-closed", close_requested_at=100.0)
+        # [ap:40QKKD] rev 5 §2.1: live_state='stopped' replaces retired close_requested_at.
+        _insert_session(store, "cc-closed", live_state="stopped")
         _insert_session(store, "ses-oc", engine="opencode", generation=None, binding_sha256=None)
         _insert_session(store, "agy-1", engine="antigravity")
         env = _caller_env("cc-caller")
@@ -989,7 +1014,8 @@ def test_arm_and_release_refuse_invalid_args_and_unknown_caller(
 
         with pytest.raises(StateRefused) as closed_err:
             oc_base_warm.arm("cc-closed", store=store, env=env, now=200.0)
-        assert closed_err.value.code == "close_requested"
+        # [ap:40QKKD] rev 5 §2.1/§2.2: 'session_stopped' replaces retired 'close_requested'.
+        assert closed_err.value.code == "session_stopped"
 
         # Releasing an already close-requested Claude session IS permitted.
         rel_closed = oc_base_warm.release("cc-closed", store=store, env=env, now=200.0)

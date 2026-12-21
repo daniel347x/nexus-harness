@@ -37,15 +37,16 @@ def _seed_program(path, handle, *, kind="full", lifecycle="sealed"):
 
 
 def _seed_session(path, sid, *, engine, program=None, program_kind="freestanding",
-                  role="worker", close_requested_at=None, stop_kind=None,
+                  role="worker", live_state="running", last_activity_at=None, stop_kind=None,
                   pid=None, pid_start=None, boot_id=None):
     with sqlite3.connect(path) as db:
+        # [ap:40QKKD] rev 5 §2.1/§6.1: live_state/last_activity_at replace retired close_requested_at.
         db.execute(
             "INSERT OR REPLACE INTO sessions("
             "id, engine, program, program_kind, role, holds_seat, covered_seq, "
-            "close_requested_at, stop_kind, close_on_done, pid, pid_start, boot_id"
-            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (sid, engine, program, program_kind, role, 0, 0, close_requested_at,
+            "live_state, last_activity_at, stop_kind, close_on_done, pid, pid_start, boot_id"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, engine, program, program_kind, role, 0, 0, live_state, last_activity_at,
              stop_kind, 0, pid, pid_start, boot_id),
         )
 
@@ -120,7 +121,9 @@ def _trim_fixture(path, tmp_path, settings):
         program="[ap:W5AP01]",
         program_kind="program",
         role="worker",
-        close_requested_at=T0 - 3600,
+        # [ap:40QKKD] rev 5 §2.1/§6.1: history_trim.plan Fact 1 requires live_state='stopped'.
+        live_state="stopped",
+        last_activity_at=T0 - 3600,
         stop_kind="done",
         pid=1,
         pid_start=1,
