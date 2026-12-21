@@ -451,7 +451,8 @@ def test_wo4_room_seal_delegates_to_oc_seal_stops_all_engines_and_refuses_rerun(
     assert rc2 != 0
     assert out2["ok"] is False
     assert out2["error"]["code"] == "already_sealed"
-    assert "closed_sessions_not_gone" in (out2.get("data") or {})
+    # Lifecycle §2.2 and §8.2, M-26864: seal reports its stopped-session cohort.
+    assert "stopped_sessions_not_gone" in (out2.get("data") or {})
 
 
 def test_wo4_room_close_runs_full_i8_wait_for_no_passing_and_engine_stop(
