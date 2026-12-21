@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Permanent per-response usage ledger on schema v8 with Room + engine decoders.
+"""Permanent per-response usage ledger on schema v9 with Room + engine decoders.
 
     oc.sh usage_db migrate [--db PATH]          # once at coordinated activation
     oc.sh usage_db build --since 48h
@@ -93,7 +93,7 @@ def _close_room(room) -> None:
 #   id=usage-db@build,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Usage ledger build on schema v8: verifies PRAGMA user_version == 8, discovers sessions via Room.sessions_born, ingests unsettled OpenCode/Claude/Neon sessions through native decoders, folds dated tap, R11 login, F4/R11 refusals, phases, lines, direct catalog prices (named error preserving unpriced calls on failure), quota sample, bounds, owner-fact settlement (with the Neon final-read callback checking this target's actual errors/unavailable receipt and raising before existing settlement handling), and writes the builds + N-5 meter_builds rows (canonical gap set + predecessor-compared changed bit + finished_at) at the build commit, then post-commit retires closed-day tap files and runs run_daily + incremental_vacuum.,
+#   comment=Usage ledger build on schema v9 verifies PRAGMA user_version == 9, reads Room and native decoders, preserves target-specific final-read failures, and settles permanently only on purge. Keep the existing pricing, quota, meter-build, bounds, post-commit tap retirement and horizon owners.,
 # ]
 def build(
     db,
@@ -108,7 +108,7 @@ def build(
     sampler=None,
     registry_path=None,
 ):
-    """Run one usage build on schema v8 over Room + engine decoders, checking target Neon final-read errors before settlement."""
+    """Run one usage build on schema v9 over Room + engine decoders, checking target Neon final-read errors before settlement."""
     from usage_db_claude import ingest_claude
     from usage_db_horizon import run_daily
     from usage_db_lines import label_lines
