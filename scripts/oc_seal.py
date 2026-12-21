@@ -392,7 +392,7 @@ def stop_session_engine(
     engine_stop: Callable[[str, int | None], Any] | None = None,
     room: Any = None,
 ) -> None:
-    """Run I-8 engine stop for one closed pair; raise on a non-success OpenCode response."""
+    """Use the shared stop door's engine actuator after the seal transaction."""
     if store is not None:
         sessions.wait_for_no_passing(store, session=session_id)
     if engine_stop is not None:
@@ -404,20 +404,9 @@ def stop_session_engine(
         raise RuntimeError(
             f"cannot read engine for closed session {session_id}: {ans.get('code')}: {ans.get('message')}"
         )
-    engine = ans["data"]["engine"]
-    if engine == "opencode":
-        from oc_client import oc_interrupt
+    import oc_seat
 
-        status, body = oc_interrupt(session_id)
-        if not 200 <= status < 300:
-            raise RuntimeError(f"OpenCode engine stop failed for {session_id} (HTTP {status}): {body}")
-        return
-    if engine in ("claude", "antigravity"):
-        import oc_seat
-
-        oc_seat._stop_session_engine(engine, session_id, generation)
-        return
-    raise RuntimeError(f"cannot stop closed session {session_id}: unknown engine {engine!r}")
+    oc_seat._stop_session_engine(ans["data"]["engine"], session_id, generation)
 
 
 def stop_cohort(
