@@ -1115,6 +1115,64 @@ def test_send_r3_room_holds_seat_and_is_primary_projection_on_sessions_and_manag
         assert by_id[sid]["is_primary"] is exp_pri
 
 
+@pytest.mark.parametrize("engine,prefix", [
+    ("claude", "cc-"),
+    ("opencode", "ses_"),
+    ("antigravity", "agy-"),
+])
+@pytest.mark.parametrize("role", ["manager", "manager_sub"])
+def test_managers_list_keeps_non_purged_stopped_manager_roles(engine, prefix, role, monkeypatch):
+    """L4 veto [ap:28DH0S]: stopped Managers remain selectable; only purged ones disappear."""
+    from engine.store import Store
+
+    _ensure_store()
+    monkeypatch.setattr(reader, "PAGE_SIZE", 2)
+    running = f"{prefix}l4-running"
+    stopped = f"{prefix}l4-stopped"
+    planned = f"{prefix}l4-planned"
+    purged = f"{prefix}l4-purged"
+    rows = [
+        (running, role, "running", 1800000500.0),
+        (f"{prefix}l4-worker-1", "worker", "stopped", 1800000100.0),
+        (f"{prefix}l4-worker-2", "worker", "stopped", 1800000200.0),
+        (purged, role, "stopped", 1800000300.0),
+        (stopped, role, "stopped", 1800000400.0),
+        (planned, role, "stopped", 1800000600.0),
+    ]
+    for sid, row_role, live_state, started in rows:
+        _write_state(
+            "INSERT INTO sessions (id, engine, role, holds_seat, generation, covered_seq, "
+            "close_on_done, started_at, live_state, last_activity_at) "
+            "VALUES (?, ?, ?, 0, 1, 0, 0, ?, ?, ?)",
+            (sid, engine, row_role, started, live_state, started),
+        )
+    with Store.open(_engine_path()) as store:
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, state, members_json) VALUES (?, ?, 'purged', '[]')",
+                (purged, engine),
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, state, plan_notice_key) VALUES (?, ?, 'planned', ?)",
+                (planned, engine, f"purge-plan:{planned}"),
+            )
+
+    handler = FakeHandler()
+    assert v2server.dispatch(handler, "/api/v2/managers", "") is True
+    _kind, code, payload = handler.answer
+    assert code == 200 and payload["ok"] is True
+    managers = payload["managers"]
+    by_id = {row["id"]: row for row in managers}
+    assert set(by_id) == {running, stopped, planned}
+    assert [row["id"] for row in managers] == [planned, running, stopped]
+    assert by_id[running]["live_state"] == "running"
+    assert by_id[stopped]["live_state"] == "stopped"
+    assert by_id[stopped]["purge_state"] is None
+    assert by_id[planned]["live_state"] == "stopped"
+    assert by_id[planned]["purge_state"] == "planned"
+    assert len(managers) == len(by_id), "each Manager is listed exactly once"
+
+
 def test_send_r3_closed_primary_and_archived_history_meta_honest_absence():
     """Test 1 ([ap:40FSLF] / [ap:40QKKD] §2.2): stopped primary retains holds_seat=True, is_primary=True with state='closed',
     live_state='stopped' (orthogonal to sendability); unrowed history_meta keeps honest None for holds_seat and is_primary.

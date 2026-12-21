@@ -1267,18 +1267,21 @@ def reports_payload(room: Room, *, home_program: str | None, program: str | None
 #   id=opc-v2@managers_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-manager,opc-session-lifecycle,
 #   kind=ast,
-#   comment=GET /api/v2/managers reads the primary holder and running Managers (every seat_roles manager_conversations role: primary and sub-session) via Room.running_sessions; forwards live_state, ended_by_act, purge_state, seat and holds_seat beside is_primary (entry id == Room.seat role:primary holder) for exact parity with /api/v2/sessions/<sid>, and sets primary_seat_number from the held primary or Room.seat_latest_number when no holder exists. Display names never choose parent identity.,
+#   comment=GET /api/v2/managers reads the primary holder, running Managers via Room.running_sessions and non-purged stopped Managers from every Room.stopped_sessions page, using seat_roles manager_conversations for primary and sub-session membership; forwards live_state, ended_by_act, purge_state, seat and holds_seat beside is_primary (entry id == Room.seat role:primary holder) for exact parity with /api/v2/sessions/<sid>, and sets primary_seat_number from the held primary or Room.seat_latest_number when no holder exists. Display names never choose parent identity.,
 # ]
 def managers_payload(room: Room) -> dict[str, Any]:
-    """Running Managers and Room's exact primary seat number, retaining stopped-primary sub-session starts."""
+    """Running and non-purged stopped Managers with Room's exact primary seat number."""
     seat = answer_data(room.seat("role:primary"), "Room.seat")
     primary = seat.get("holder")
     primary_seat_number = seat.get("seat_number") if seat.get("status") == "held" else None
     if seat.get("status") == "no_holder":
         latest = answer_data(room.seat_latest_number("role:primary"), "Room.seat_latest_number")
         primary_seat_number = latest["seat_number"]
-    sessions = [row for role in seat_roles.manager_conversation_roles()
+    manager_roles = seat_roles.manager_conversation_roles()
+    sessions = [row for role in manager_roles
                 for row in answer_items(room.running_sessions(role=role), "Room.running_sessions")]
+    sessions.extend(row for row in drain(room, "stopped_sessions")
+                    if row["role"] in manager_roles and row["purge_state"] != "purged")
     names = marks_bridge.read_global_marks(marks_bridge.USE_DEFAULT_ENGINE_DB, room=room).get("sessions") or {}
     managers: list[dict[str, Any]] = []
     for row in sessions:
