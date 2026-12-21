@@ -347,7 +347,7 @@ def test_schema_apply_receipt_uses_durable_readback_not_ensure_return(tmp_path, 
         None if mode == "unreadable"
         else [12, 12, 12] if mode == "rollback"
         else [13, 13, 13] if mode == "rollback_v13"
-        else [target_version, target_version, target_version]
+        else [target_version, state_schema.MIN_WRITER_VERSION, state_schema.MIN_READER_VERSION]
     )
     assert receipt["row"] == expected_row
     assert receipt["foreign_keys"] == (None if mode == "unreadable" else 1)
