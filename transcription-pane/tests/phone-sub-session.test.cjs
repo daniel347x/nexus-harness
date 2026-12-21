@@ -333,7 +333,7 @@ test('phone pills keep the Room population and order, without inserting an unlis
   env.byId.get('m-draft').value = 'Keep these unsent words.';
   await env.api.loadManagers();
   assert.deepEqual(Array.from(env.api.state.managers, row => row.id), [CC_1, CC_SUB_EXISTING]);
-  assert.deepEqual(Array.from(env.byId.get('m-managers').children, el => el.dataset.id), [CC_1, CC_SUB_EXISTING]);
+  assert.deepEqual(Array.from(env.byId.get('m-managers').children, el => el.dataset.executionId), [CC_1, CC_SUB_EXISTING]);
   assert.equal(env.api.state.selected, 'cc-unlisted-selected');
   assert.equal(env.byId.get('m-draft').value, 'Keep these unsent words.');
   assert.ok(env.requests.some(row => row.url.includes('/api/v2/sessions/cc-unlisted-selected')));

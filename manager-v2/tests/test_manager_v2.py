@@ -1174,7 +1174,7 @@ def test_managers_list_keeps_non_purged_stopped_manager_roles(engine, prefix, ro
 
 
 def test_managers_read_projects_only_matching_stopped_roles_with_thousands_of_workers(monkeypatch):
-    """KO9J95: select stored Manager roles before expensive Room projection, without a total cap."""
+    """KO9J95 / Part B: preserve every sub-session, but select only five historical primaries."""
     from engine.room import Room
     from engine.store import Store
     import seat_roles
@@ -1234,15 +1234,17 @@ def test_managers_read_projects_only_matching_stopped_roles_with_thousands_of_wo
     assert v2server.dispatch(handler, "/api/v2/managers", "")
     _kind, status, payload = handler.answer
     assert status == 200, payload
-    assert len(projected) == 39
-    assert set(projected) == set(matching)
+    selected = {f"matching-{n:03}" for n in range(1, 39) if roles[n % len(roles)] == "manager_sub"}
+    selected.update(f"matching-{n:03}" for n in (38, 36, 34, 32, 30))
+    assert len(projected) == len(selected)
+    assert set(projected) == selected
     by_id = {row["id"]: row for row in payload["managers"]}
-    assert set(by_id) == {"primary-running", *(set(matching) - {"matching-000"})}
+    assert set(by_id) == {"primary-running", *selected}
     assert payload["primary_seat_number"] == 700
     assert by_id["primary-running"]["is_primary"] is True
     assert by_id["matching-001"]["purge_state"] == "planned"
     assert [row["id"] for row in payload["managers"]] == [
-        "primary-running", *(f"matching-{number:03}" for number in range(38, 0, -1)),
+        "primary-running", *sorted(selected, reverse=True),
     ]
     for sid, engine in matching.items():
         if sid in by_id:
