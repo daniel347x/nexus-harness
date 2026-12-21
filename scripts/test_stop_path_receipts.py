@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 from types import SimpleNamespace
 import uuid
 
@@ -436,3 +437,345 @@ def test_p4_phone_close_keeps_verified_app_actor_and_dan_door(world):
     assert receipt["door"] == "paired:private"
     assert receipt["finish_mode"] == "immediate"
     assert world.store.read("SELECT explicit_closed FROM sessions WHERE id = 'cc-phone-close'")[0][0] == 1
+
+
+def test_p2_external_opencode_close_still_aborts_and_records_http_result(world, monkeypatch):
+    _seed(world.store, "ses_ext_target", engine="opencode")
+    aborts = []
+    monkeypatch.setattr(
+        oc_seat.oc_client, "oc_interrupt",
+        lambda sid: aborts.append(sid) or (200, {"interrupted": True}),
+    )
+    result = oc_seat.stop_session(
+        "ses_ext_target", store=world.store, env=MANAGER_ENV, explicit_close=True,
+    )
+    assert aborts == ["ses_ext_target"]
+    receipt = _receipt(world.store, result["stop_id"])
+    assert receipt["intent_kind"] == "core_act"
+    assert receipt["actor"] == MANAGER
+    assert receipt["finish_mode"] == "immediate"
+    assert receipt["result"] == {"http_status": 200, "body": {"interrupted": True}}
+
+
+def test_p3_claude_rejects_straddling_sidechain_tool_message_stop_and_missing_spool(world, monkeypatch):
+    sid, env, spool, native = _native(world, "claude")
+    prefix = b'{"type":'
+    spool.write_bytes(prefix)
+    effects = []
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        effect_done = asyncio.Event()
+
+        async def effect(owner, target, generation, **kwargs):
+            effects.append((target, generation, kwargs))
+            effect_done.set()
+            return {
+                "status": "already_absent", "code": None, "reason": "close", "pids": [],
+                "scope": "identity_carrying_only", "detail": "Ended.", "unknown_proc_entries": [],
+            }
+
+        monkeypatch.setattr(close_task, "stop_generation", effect)
+
+        class Bridge:
+            def call(self, method, **params):
+                return asyncio.run_coroutine_threadsafe(
+                    world.projection_host.dispatch({"method": method, "params": params}), loop,
+                ).result(timeout=2)
+
+        res = await asyncio.to_thread(
+            oc_seat.stop_session, sid, store=world.store, host=Bridge(), env=env, explicit_close=True,
+        )
+        assert res["stop_result"]["status"] == "deferred"
+        assert _receipt(world.store, res["stop_id"])["boundary"]["byte_offset"] == len(prefix)
+
+        non_qualifying = [
+            prefix + b' "result"}\n',
+            (json.dumps({"type": "result", "isSidechain": True}) + "\n").encode(),
+            (json.dumps({"type": "result", "parent_tool_use_id": "toolu_1"}) + "\n").encode(),
+            (json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1"}]}}) + "\n").encode(),
+            (json.dumps({"type": "stream_event", "event": {"type": "message_stop"}}) + "\n").encode(),
+        ]
+        spool.write_bytes(b"".join(non_qualifying))
+        native.process.stdout = _Output(non_qualifying)
+        await asyncio.wait_for(native.stdout(), timeout=2)
+        await asyncio.sleep(0)
+        assert effects == []
+        assert _receipt(world.store, res["stop_id"])["completion"]["state"] == "collecting"
+
+        final_frame = (json.dumps({"type": "result", "subtype": "success"}) + "\n").encode()
+        offset_before = spool.stat().st_size
+        spool.write_bytes(b"".join(non_qualifying) + final_frame)
+        out = _Output([final_frame])
+        out.offset = offset_before
+        out.checkpoint = offset_before
+        native.process.stdout = out
+        await asyncio.wait_for(native.stdout(), timeout=2)
+        await asyncio.wait_for(effect_done.wait(), timeout=2)
+        assert len(effects) == 1
+        assert effects[0][2]["stop_id"] == res["stop_id"]
+        assert _receipt(world.store, res["stop_id"])["completion"]["state"] == "ended"
+
+        # Unavailable spool boundary is arming not_known, never deferred or synchronous self-signal.
+        sid2, env2, spool2, native2 = _native(world, "claude")
+        spool2.unlink()
+        with world.store.write(park_write_modules()) as tx:
+            admitted2 = sessions.mark_stopped(tx, session=sid2, cause="act", by=sid2, env=env2)
+        reply2 = await world.projection_host.dispatch({
+            "method": "close_session",
+            "params": {"session_id": sid2, "generation": 1, "stop_id": admitted2["stop_id"]},
+        })
+        assert reply2["status"] == "not_known"
+        assert native2.closing is False
+        assert len(effects) == 1
+        rec2 = _receipt(world.store, admitted2["stop_id"])
+        assert rec2["boundary"]["state"] == "not_known"
+        assert rec2["completion"] is None
+
+    asyncio.run(scenario())
+
+
+def test_p3_neon_empty_arm_is_unproved_and_never_vacuously_completes(world, monkeypatch):
+    sid, env, _, native = _native(world, "antigravity")
+    effects = []
+
+    async def effect(owner, target, generation, **kwargs):
+        effects.append((target, generation, kwargs))
+        return {
+            "status": "already_absent", "code": None, "reason": "close", "pids": [],
+            "scope": "identity_carrying_only", "detail": "Ended.", "unknown_proc_entries": [],
+        }
+
+    monkeypatch.setattr(close_task, "stop_generation", effect)
+    with world.store.write(park_write_modules()) as tx:
+        admitted = sessions.mark_stopped(tx, session=sid, cause="act", by=sid, env=env)
+    rec = _receipt(world.store, admitted["stop_id"])
+    assert rec["boundary"]["state"] == "unproved"
+    assert rec["boundary"]["native_ids"] == []
+    assert rec["completion"] is None
+    reply = asyncio.run(world.projection_host.dispatch({
+        "method": "antigravity",
+        "params": {"operation": "close", "session_id": sid, "generation": 1, "stop_id": admitted["stop_id"]},
+    }))
+    assert reply["status"] == "not_known"
+    assert native.closing is False
+    assert effects == []
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+def test_p6_passing_delivery_never_deadlocks_self_close_and_settles_in_actuator(world, monkeypatch, engine):
+    sid, env, spool, native = _native(world, engine)
+    with world.store.write("state") as tx:
+        mid = _message(
+            tx, f"stop-passing:{sid}", sid, state="passing",
+            passed_to=sid, passed_seq=1, generation=1, native_id="rpc-passing",
+            marked_at=20.0, passed_at=None,
+        )
+    effects = []
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        effect_done = asyncio.Event()
+
+        async def effect(owner, target, generation, **kwargs):
+            effects.append((target, generation, kwargs))
+            effect_done.set()
+            return {
+                "status": "already_absent", "code": None, "reason": "close", "pids": [],
+                "scope": "identity_carrying_only", "detail": "Settled.", "unknown_proc_entries": [],
+            }
+
+        monkeypatch.setattr(close_task, "stop_generation", effect)
+
+        class Bridge:
+            def call(self, method, **params):
+                return asyncio.run_coroutine_threadsafe(
+                    world.projection_host.dispatch({"method": method, "params": params}), loop,
+                ).result(timeout=2)
+
+        # Must return deferred immediately without blocking on the active passing row.
+        result = await asyncio.wait_for(
+            asyncio.to_thread(
+                oc_seat.stop_session, sid, store=world.store, host=Bridge(), env=env, explicit_close=True,
+            ),
+            timeout=2,
+        )
+        assert result["stop_result"]["status"] == "deferred"
+        assert native.closing is False
+
+        frame = (
+            {"type": "result", "subtype": "success"} if engine == "claude" else
+            {"jsonrpc": "2.0", "id": "rpc-passing", "result": {"stopReason": "end_turn"}}
+        )
+        raw = (json.dumps(frame) + "\n").encode()
+        spool.write_bytes(raw)
+        native.process.stdout = _Output([raw])
+        # stdout() finishes immediately without blocking on passing settlement.
+        await asyncio.wait_for(native.stdout(), timeout=2)
+        await asyncio.sleep(0.05)
+        assert effects == [], "Independent actuator must wait for passing delivery to settle before signalling."
+
+        with world.store.write("state") as tx:
+            tx.execute("UPDATE messages SET state = 'passed', passed_at = 25.0 WHERE id = ?", (mid,))
+        await asyncio.wait_for(effect_done.wait(), timeout=2)
+        assert native.closing is True
+        assert len(effects) == 1
+        assert effects[0][2]["stop_id"] == result["stop_id"]
+
+    asyncio.run(scenario())
+
+
+def test_p4_ipc_rejects_spoofed_origin_and_captures_real_peer_evidence(world, monkeypatch):
+    sid, _, _, _ = _native(world, "antigravity")
+    cc_sid, _, _, _ = _native(world, "claude")
+
+    async def absent(owner, target, generation, **kwargs):
+        return {
+            "status": "already_absent", "code": None, "reason": "close", "pids": [],
+            "scope": "identity_carrying_only", "detail": "Absent.", "unknown_proc_entries": [],
+        }
+
+    monkeypatch.setattr(close_task, "stop_generation", absent)
+
+    async def scenario():
+        for packet in (
+            {"method": "close_session", "params": {"session_id": cc_sid, "generation": 1, "actor": MANAGER}},
+            {"method": "close_session", "params": {"session_id": cc_sid, "generation": 1, "entry_point": "spoofed"}},
+            {"method": "antigravity", "params": {"operation": "close", "session_id": sid, "generation": 1, "origin": "spoofed"}},
+            {"method": "drain", "params": {"sessions": [sid], "requester": {"kind": "verified_actor", "actor": MANAGER}}},
+            {"method": "antigravity", "params": {"operation": "drain", "sessions": [sid], "attested": True}},
+        ):
+            with pytest.raises(host_mod.SendBusy) as exc:
+                await world.projection_host.dispatch(packet)
+            assert exc.value.code == "invalid_argument"
+
+        sock_a, sock_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            res = await world.projection_host.dispatch(
+                {"method": "drain", "params": {"sessions": [sid], "caller": MANAGER, "runtime": "neon"}},
+                peer_sock=sock_a,
+            )
+            assert res["closed"][0]["session_id"] == sid
+        finally:
+            sock_a.close()
+            sock_b.close()
+
+    asyncio.run(scenario())
+    rows = _history(world.store, sid)
+    assert len(rows) == 1
+    assert rows[0]["intent_kind"] == "native_act"
+    assert rows[0]["actor"] != MANAGER
+    assert rows[0]["entry_point"] == "host.drain"
+    assert rows[0]["requester"]["kind"] == "rpc_peer"
+    assert rows[0]["requester"]["pid"] == os.getpid()
+    assert rows[0]["requester"]["uid"] == os.getuid()
+
+
+def test_p4_resume_stop_guard_creates_distinct_native_receipt_with_requester(world):
+    sid = "cc-" + str(uuid.uuid4())
+    _seed(world.store, sid, engine="claude", stopped=True)
+    with world.store.write(park_write_modules()) as tx:
+        earlier = sessions.mark_stopped(tx, session=sid, cause="act", by=MANAGER, env=MANAGER_ENV)
+    calls = []
+
+    class FakeConn:
+        def call(self, method, **params):
+            calls.append((method, params))
+            return {
+                "status": "already_absent", "code": None, "reason": "close", "pids": [],
+                "scope": "identity_carrying_only", "detail": "Guard retry absent.", "unknown_proc_entries": [],
+            }
+
+    oc_seat._stopped_stop_guard(
+        sid,
+        {"engine": "claude", "process": "alive", "generation": 1},
+        FakeConn(),
+        store=world.store,
+        requester={"kind": "verified_actor", "actor": MANAGER},
+    )
+    assert len(calls) == 1
+    guard_stop_id = calls[0][1]["stop_id"]
+    assert guard_stop_id != earlier["stop_id"]
+    rec = _receipt(world.store, guard_stop_id)
+    assert rec["intent_kind"] == "native_act"
+    assert rec["entry_point"] == "oc_seat.resume_stop_guard"
+    assert rec["requester"] == {"kind": "verified_actor", "actor": MANAGER}
+
+
+def test_p5_neon_unreceipted_fallback_and_delayed_deferred_task_never_acquire_successor(world, monkeypatch):
+    # A: Generation-qualified fallback without a receipt never fills g=1 from g=2.
+    sid_a, _, _, _ = _native(world, "antigravity")
+    with world.store.write("state") as tx:
+        tx.execute(
+            "UPDATE sessions SET generation = 2, pid = 99999, pid_start = 999, run_scope = '/new-g2.scope' WHERE id = ?",
+            (sid_a,),
+        )
+    seen_a = []
+
+    async def capture_a(owner, target, generation, **kwargs):
+        seen_a.append((target, generation, kwargs))
+        return {
+            "status": "already_absent", "code": None, "reason": "close", "pids": [],
+            "scope": "identity_carrying_only", "detail": "Absent.", "unknown_proc_entries": [],
+        }
+
+    monkeypatch.setattr(close_task, "stop_generation", capture_a)
+    asyncio.run(world.projection_host.antigravity.close(session_id=sid_a, generation=1))
+    assert seen_a[0][1] == 1
+    assert seen_a[0][2]["witness"] is None
+    assert seen_a[0][2]["run_scope"] is None
+
+    # B: Delayed deferred self-close actuator across replacement keeps original g=1 witness and leaves g=2 resident alone.
+    sid_b, env_b, spool_b, native_b = _native(world, "claude")
+    with world.store.write("state") as tx:
+        mid = _message(
+            tx, f"p5-delay:{sid_b}", sid_b, state="passing",
+            passed_to=sid_b, passed_seq=1, generation=1, native_id="rpc-delay",
+            marked_at=20.0, passed_at=None,
+        )
+    seen_b = []
+
+    async def scenario_b():
+        loop = asyncio.get_running_loop()
+        done_b = asyncio.Event()
+
+        async def capture_b(owner, target, generation, **kwargs):
+            seen_b.append((target, generation, kwargs))
+            done_b.set()
+            return {
+                "status": "already_absent", "code": None, "reason": "close", "pids": [],
+                "scope": "identity_carrying_only", "detail": "Old absent.", "unknown_proc_entries": [],
+            }
+
+        monkeypatch.setattr(close_task, "stop_generation", capture_b)
+
+        class Bridge:
+            def call(self, method, **params):
+                return asyncio.run_coroutine_threadsafe(
+                    world.projection_host.dispatch({"method": method, "params": params}), loop,
+                ).result(timeout=2)
+
+        res = await asyncio.to_thread(
+            oc_seat.stop_session, sid_b, store=world.store, host=Bridge(), env=env_b, explicit_close=True,
+        )
+        orig_witness = _receipt(world.store, res["stop_id"])["target_witness"]
+        frame = (json.dumps({"type": "result", "subtype": "success"}) + "\n").encode()
+        spool_b.write_bytes(frame)
+        native_b.process.stdout = _Output([frame])
+        await asyncio.wait_for(native_b.stdout(), timeout=2)
+        # Advance row and resident to generation 2 BEFORE releasing the delayed actuator.
+        with world.store.write("state") as tx:
+            tx.execute(
+                "UPDATE sessions SET generation = 2, pid = 88888, pid_start = 888, run_scope = '/new-g2.scope' WHERE id = ?",
+                (sid_b,),
+            )
+            tx.execute("UPDATE messages SET state = 'passed', passed_at = 25.0 WHERE id = ?", (mid,))
+        native_b.generation = 2
+        native_b.closing = False
+        await asyncio.wait_for(done_b.wait(), timeout=2)
+        assert native_b.closing is False, "Old g=1 actuator must not mark a g=2 resident closing."
+        assert seen_b[0][1] == 1
+        assert seen_b[0][2]["witness"]["pid"] == orig_witness["pid"] != 88888
+        assert seen_b[0][2]["run_scope"] != "/new-g2.scope"
+
+    asyncio.run(scenario_b())
