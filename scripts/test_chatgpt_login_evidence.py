@@ -363,19 +363,34 @@ def test_login_evidence_paginates_past_200_rows_via_next_cursor_and_fails_loudly
 
     # Broken Room pagination envelope (has_more=True with missing next_cursor) fails loudly instead of truncating.
     class _BrokenPaginationRoom:
-        def proxy_exchanges_by_account(self, wire_account_id: str, *, limit: int = 200, cursor: str | None = None):
+        def proxy_exchanges_by_account(
+            self,
+            wire_account_id: str,
+            *,
+            wire_account_kind: str | None = None,
+            states: tuple[str, ...] | None = None,
+            limit: int = 200,
+            cursor: str | None = None,
+            tx: object = None,
+        ):
+            del wire_account_id, limit, cursor, tx
+            row = {
+                "exchange_id": "ep:1:1",
+                "state": "completed",
+                "http_status": 200,
+                "stream_outcome": "normal_end",
+                "requested_model": "openai/gpt-6.2-sol",
+                "response_model": "gpt-6.2-sol",
+                "ended_at": "2026-12-15T00:00:00.000000Z",
+                "wire_account_kind": "chatgpt_account_id",
+            }
+            matches = (
+                (wire_account_kind is None or row["wire_account_kind"] == wire_account_kind)
+                and (states is None or row["state"] in set(states))
+            )
             return {
                 "ok": True,
-                "items": [{
-                    "exchange_id": "ep:1:1",
-                    "state": "completed",
-                    "http_status": 200,
-                    "stream_outcome": "normal_end",
-                    "requested_model": "openai/gpt-6.2-sol",
-                    "response_model": "gpt-6.2-sol",
-                    "ended_at": "2026-12-15T00:00:00.000000Z",
-                    "wire_account_kind": "chatgpt_account_id",
-                }],
+                "items": [row] if matches else [],
                 "has_more": True,
                 "next_cursor": None,
             }

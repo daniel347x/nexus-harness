@@ -312,7 +312,8 @@ def test_build_prices_final_read_calls_before_inspect_meter_db(tmp_path: Path):
         def purge(self, _sid):
             return {"ok": False, "error": {"code": "not_found", "message": "not purged"}}
 
-        def proxy_exchanges(self, _sid):
+        def proxy_exchanges(self, _sid, *, wire_account_kind=None, states=None, refusal_statuses=None, tx=None):
+            del wire_account_kind, states, refusal_statuses, tx
             return {"ok": True, "as_of": now, "items": [], "has_more": False, "next_cursor": None, "error": None}
 
         def refusals(self, *, since_id=0, limit=200):

@@ -144,7 +144,8 @@ class Room:
                                                              "state": "purged" if self.purged else "live"},
                 "error": None}
 
-    def proxy_exchanges(self, sid):
+    def proxy_exchanges(self, sid, *, wire_account_kind=None, states=None, refusal_statuses=None, tx=None):
+        del wire_account_kind, states, refusal_statuses, tx
         return {"ok": True, "as_of": 1_800_000_000.0, "items": [], "has_more": False, "next_cursor": None,
                 "data": {"count": 0, "items": []}, "error": None}
 

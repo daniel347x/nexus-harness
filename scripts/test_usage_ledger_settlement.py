@@ -163,11 +163,49 @@ class _TestRoomDouble:
             return _room_data_answer({"target": sid, "state": "purged"})
         return _room_error_answer("not_found", "not purged")
 
-    def proxy_exchanges(self, sid: str) -> dict[str, Any]:
-        return _room_items_answer(list(self.proxy_by_session.get(sid, [])))
+    def proxy_exchanges(
+        self,
+        sid: str,
+        *,
+        wire_account_kind: str | None = None,
+        states: tuple[str, ...] | None = None,
+        refusal_statuses: tuple[int, ...] | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        del tx
+        rows = list(self.proxy_by_session.get(sid, []))
+        if wire_account_kind is not None:
+            rows = [row for row in rows if row.get("wire_account_kind") == wire_account_kind]
+        if states is not None:
+            wanted = set(states)
+            rows = [row for row in rows if row.get("state") in wanted]
+        if refusal_statuses is not None:
+            statuses = set(refusal_statuses)
+            rows = [
+                row for row in rows
+                if (row.get("http_status") is not None and row.get("http_status") in statuses)
+                or row.get("state") == "failed"
+            ]
+        return _room_items_answer(rows)
 
-    def proxy_exchanges_by_account(self, wire_account_id: str) -> dict[str, Any]:
-        return _room_items_answer(list(self.proxy_by_account.get(wire_account_id, [])))
+    def proxy_exchanges_by_account(
+        self,
+        wire_account_id: str,
+        *,
+        wire_account_kind: str | None = None,
+        states: tuple[str, ...] | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        del limit, cursor, tx
+        rows = list(self.proxy_by_account.get(wire_account_id, []))
+        if wire_account_kind is not None:
+            rows = [row for row in rows if row.get("wire_account_kind") == wire_account_kind]
+        if states is not None:
+            wanted = set(states)
+            rows = [row for row in rows if row.get("state") in wanted]
+        return _room_items_answer(rows)
 
     def refusals(self, *, since_id: int = 0, limit: int = 200) -> dict[str, Any]:
         rows = [r for r in self.refusal_events if int(r["id"]) > int(since_id)]
@@ -365,10 +403,29 @@ def test_empty_room_answer_zero_rows_and_malformed_keys_raise(tmp_path: Path) ->
 
         # Login and refusal observations still read proxy and refusal records; payer readers are deleted.
         class _EmptyRoom:
-            def proxy_exchanges(self, sid: str) -> dict[str, Any]:
+            def proxy_exchanges(
+                self,
+                sid: str,
+                *,
+                wire_account_kind: str | None = None,
+                states: tuple[str, ...] | None = None,
+                refusal_statuses: tuple[int, ...] | None = None,
+                tx: Any = None,
+            ) -> dict[str, Any]:
+                del sid, wire_account_kind, states, refusal_statuses, tx
                 return real_room._answer(items=[])
 
-            def proxy_exchanges_by_account(self, acct: str) -> dict[str, Any]:
+            def proxy_exchanges_by_account(
+                self,
+                acct: str,
+                *,
+                wire_account_kind: str | None = None,
+                states: tuple[str, ...] | None = None,
+                limit: int = 200,
+                cursor: str | None = None,
+                tx: Any = None,
+            ) -> dict[str, Any]:
+                del acct, wire_account_kind, states, limit, cursor, tx
                 return real_room._answer(items=[])
 
             def refusals(self, *, since_id: int = 0, limit: int = 200) -> dict[str, Any]:
@@ -386,7 +443,16 @@ def test_empty_room_answer_zero_rows_and_malformed_keys_raise(tmp_path: Path) ->
             def sessions_born(self, since: float, until: float, *, limit: int = 200, cursor: str | None = None) -> dict[str, Any]:
                 return {"ok": True, "items": [], "more": False, "cursor": None}
 
-            def proxy_exchanges(self, sid: str) -> dict[str, Any]:
+            def proxy_exchanges(
+                self,
+                sid: str,
+                *,
+                wire_account_kind: str | None = None,
+                states: tuple[str, ...] | None = None,
+                refusal_statuses: tuple[int, ...] | None = None,
+                tx: Any = None,
+            ) -> dict[str, Any]:
+                del sid, wire_account_kind, states, refusal_statuses, tx
                 return {"ok": True, "data": []}
 
             def refusals(self, *, since_id: int = 0, limit: int = 200) -> dict[str, Any]:

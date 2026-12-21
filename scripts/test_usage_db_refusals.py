@@ -39,13 +39,26 @@ class Room:
         return {"ok": True, "as_of": T0, "items": page, "has_more": more, "next_cursor": cursor,
                 "data": {"count": len(page), "items": page}, "error": None}
 
-    def proxy_exchanges(self, session_id):
+    def proxy_exchanges(self, session_id, *, wire_account_kind=None, states=None, refusal_statuses=None, tx=None):
+        del tx
         self.calls.append(("proxy_exchanges", session_id))
         if self.proxy_error:
             code, message = self.proxy_error
             return {"ok": False, "code": code, "message": message, "as_of": T0, "data": None, "items": None,
                     "has_more": False, "next_cursor": None, "error": {"code": code, "message": message}}
         items = list(self.proxies.get(session_id, []))
+        if wire_account_kind is not None:
+            items = [row for row in items if row.get("wire_account_kind") == wire_account_kind]
+        if states is not None:
+            wanted_states = set(states)
+            items = [row for row in items if row.get("state") in wanted_states]
+        if refusal_statuses is not None:
+            statuses = set(refusal_statuses)
+            items = [
+                row for row in items
+                if (row.get("http_status") is not None and row.get("http_status") in statuses)
+                or row.get("state") == "failed"
+            ]
         return {"ok": True, "as_of": T0, "items": items, "has_more": False, "next_cursor": None,
                 "data": {"count": len(items), "items": items}, "error": None}
 

@@ -53,8 +53,30 @@ class _BillingRoomDouble:
     def purge(self, sid: str) -> dict[str, Any]:
         return _room_error_answer("not_found", f"not purged: {sid}")
 
-    def proxy_exchanges(self, sid: str) -> dict[str, Any]:
-        return _room_items_answer(list(self.proxy_by_session.get(sid, [])))
+    def proxy_exchanges(
+        self,
+        sid: str,
+        *,
+        wire_account_kind: str | None = None,
+        states: tuple[str, ...] | None = None,
+        refusal_statuses: tuple[int, ...] | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        del tx
+        rows = list(self.proxy_by_session.get(sid, []))
+        if wire_account_kind is not None:
+            rows = [row for row in rows if row.get("wire_account_kind") == wire_account_kind]
+        if states is not None:
+            wanted = set(states)
+            rows = [row for row in rows if row.get("state") in wanted]
+        if refusal_statuses is not None:
+            statuses = set(refusal_statuses)
+            rows = [
+                row for row in rows
+                if (row.get("http_status") is not None and row.get("http_status") in statuses)
+                or row.get("state") == "failed"
+            ]
+        return _room_items_answer(rows)
 
 
 def _transport_for(sessions: dict[str, list[dict[str, Any]]]):

@@ -42,11 +42,49 @@ class _ProxyRoomDouble:
         self._by_session = by_session or {}
         self._by_account = by_account or {}
 
-    def proxy_exchanges(self, session_id: str) -> dict[str, Any]:
-        return _room_items_answer(list(self._by_session.get(session_id, [])))
+    def proxy_exchanges(
+        self,
+        session_id: str,
+        *,
+        wire_account_kind: str | None = None,
+        states: tuple[str, ...] | None = None,
+        refusal_statuses: tuple[int, ...] | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        del tx
+        rows = list(self._by_session.get(session_id, []))
+        if wire_account_kind is not None:
+            rows = [row for row in rows if row.get("wire_account_kind") == wire_account_kind]
+        if states is not None:
+            wanted = set(states)
+            rows = [row for row in rows if row.get("state") in wanted]
+        if refusal_statuses is not None:
+            statuses = set(refusal_statuses)
+            rows = [
+                row for row in rows
+                if (row.get("http_status") is not None and row.get("http_status") in statuses)
+                or row.get("state") == "failed"
+            ]
+        return _room_items_answer(rows)
 
-    def proxy_exchanges_by_account(self, wire_account_id: str) -> dict[str, Any]:
-        return _room_items_answer(list(self._by_account.get(wire_account_id, [])))
+    def proxy_exchanges_by_account(
+        self,
+        wire_account_id: str,
+        *,
+        wire_account_kind: str | None = None,
+        states: tuple[str, ...] | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        del limit, cursor, tx
+        rows = list(self._by_account.get(wire_account_id, []))
+        if wire_account_kind is not None:
+            rows = [row for row in rows if row.get("wire_account_kind") == wire_account_kind]
+        if states is not None:
+            wanted = set(states)
+            rows = [row for row in rows if row.get("state") in wanted]
+        return _room_items_answer(rows)
 
 
 def test_success_and_refusal_from_proxy_records(tmp_path: Path) -> None:
