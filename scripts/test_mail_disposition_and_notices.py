@@ -85,6 +85,14 @@ def _seed_program(
         )
 
 
+def _seed_purged(store: Store, sid: str, *, engine: str = "opencode") -> None:
+    with store.write("purge") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO purges (target, engine, state, members_json) VALUES (?, ?, 'purged', '[]')",
+            (sid, engine),
+        )
+
+
 def _seed_session(
     store: Store,
     sid: str,
@@ -98,7 +106,8 @@ def _seed_session(
     holds_seat: int = 0,
     seat_input: int | None = None,
     covered_seq: int = 0,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
     generation: int | None = None,
     pid: int | None = None,
     pid_start: int | None = None,
@@ -111,6 +120,11 @@ def _seed_session(
     context_target: float | None = None,
 ) -> dict[str, str]:
     eff_gen = generation if generation is not None else (1 if engine in ("claude", "antigravity") else None)
+    eff_stop_gen = (
+        stop_act_generation
+        if stop_act_generation is not None
+        else (eff_gen if live_state == "stopped" and engine in ("claude", "antigravity") else None)
+    )
     secret = f"sec-{sid}" if engine in ("claude", "antigravity") else None
     bhash = _sha256(secret) if secret else None
     run_dir = "/tmp/run-r2a" if engine in ("claude", "antigravity") else None
@@ -123,8 +137,8 @@ def _seed_session(
                 generation, pid, pid_start, boot_id, binding_sha256, run_dir,
                 seat, seat_number, holds_seat, seat_input, covered_seq,
                 context_tokens, context_window, context_at, context_target,
-                started_at, close_requested_at, program_kind, close_on_done
-            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1000.0, ?, ?, 0)""",
+                started_at, live_state, stop_act_generation, last_activity_at, program_kind, close_on_done
+            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1000.0, ?, ?, 1000.0, ?, 0)""",
             (
                 sid,
                 engine,
@@ -148,7 +162,8 @@ def _seed_session(
                 context_window,
                 context_at,
                 context_target,
-                close_requested_at,
+                live_state,
+                eff_stop_gen,
                 "program" if program else "freestanding",
             ),
         )
@@ -216,7 +231,7 @@ def _seed_recorded_ruling(
 def test_room_recipient_disposition_delivery_aware_and_closed_absent_holders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R2.1: Room.recipient_disposition covers full Priority 1-14 truth table, 38d5b2e59 Neon matrix,
+    """R2.1: Room.recipient_disposition covers full lifecycle truth table, 38d5b2e59 Neon matrix,
     scheduled_period_s, orthogonal last_turn_failed advisory, and typed errors."""
     boot_id = _setup_fake_proc(tmp_path, monkeypatch, alive_pids=((7701, 8801),))
     store = _open_store(tmp_path, "r21.sqlite3")
@@ -225,15 +240,48 @@ def test_room_recipient_disposition_delivery_aware_and_closed_absent_holders(
         _seed_program(store, "[ap:P21CLS]", lifecycle="open")
         _seed_session(
             store,
-            "ses_closed_oc",
+            "ses_stopped_oc",
             engine="opencode",
             role="conductor",
             program="[ap:P21CLS]",
             seat="program:[ap:P21CLS]",
             seat_number=1,
             holds_seat=1,
-            close_requested_at=1050.0,
+            live_state="stopped",
         )
+        _seed_passed_seat_input(store, "ses_stopped_oc", "program:[ap:P21CLS]", key="m1:stopped_oc")
+
+        _seed_program(store, "[ap:P21STP]", lifecycle="open")
+        _seed_session(
+            store,
+            "cc-stopped-cond",
+            engine="claude",
+            role="conductor",
+            program="[ap:P21STP]",
+            seat="program:[ap:P21STP]",
+            seat_number=1,
+            holds_seat=1,
+            pid=7701,
+            pid_start=8801,
+            boot_id=boot_id,
+            live_state="stopped",
+        )
+        _seed_passed_seat_input(store, "cc-stopped-cond", "program:[ap:P21STP]", key="m1:stopped_cc")
+
+        _seed_program(store, "[ap:P21DEL]", lifecycle="open")
+        _seed_session(
+            store,
+            "ses_del_oc",
+            engine="opencode",
+            role="conductor",
+            program="[ap:P21DEL]",
+            seat="program:[ap:P21DEL]",
+            seat_number=1,
+            holds_seat=1,
+            live_state="stopped",
+        )
+        _seed_purged(store, "ses_del_oc", engine="opencode")
+
         _seed_program(store, "[ap:P21NOH]", lifecycle="open")
         _seed_program(store, "[ap:P21SEA]", lifecycle="sealed")
         _seed_program(store, "[ap:P21NUL]", lifecycle=None)
@@ -253,10 +301,10 @@ def test_room_recipient_disposition_delivery_aware_and_closed_absent_holders(
         )
         _seed_passed_seat_input(store, "ses_open_oc", "program:[ap:P21OPN]", key="m1:open_oc")
 
-        # Standing seat with closed holder (role:primary) and unheld scheduled seat (role:inbox)
+        # Standing seat with stopped holder (role:primary) and unheld scheduled seat (role:inbox)
         _seed_session(
             store,
-            "cc-pri-closed",
+            "cc-pri-stopped",
             engine="claude",
             role="manager",
             seat="role:primary",
@@ -265,11 +313,12 @@ def test_room_recipient_disposition_delivery_aware_and_closed_absent_holders(
             pid=7701,
             pid_start=8801,
             boot_id=boot_id,
-            close_requested_at=1060.0,
+            live_state="stopped",
         )
 
-        # Direct sessions: closed, claude gone, claude not known, awaiting first input, Neon delivery matrix, Neon reply_error
-        _seed_session(store, "ses_direct_closed", engine="opencode", close_requested_at=1070.0)
+        # Direct sessions: purged, claude gone, claude not known, awaiting first input, Neon delivery matrix, Neon reply_error
+        _seed_session(store, "ses_direct_del", engine="opencode", live_state="stopped")
+        _seed_purged(store, "ses_direct_del", engine="opencode")
         _seed_session(
             store, "cc-gone", engine="claude", pid=99999, pid_start=1111, boot_id=boot_id
         )
@@ -368,17 +417,34 @@ def test_room_recipient_disposition_delivery_aware_and_closed_absent_holders(
 
         room = Room.over(store)
 
-        # Closed OpenCode program holder (even though live shows='idle'!)
+        # Stopped OpenCode program holder stays deliverable (pass_one marks it running before oc_prompt)
         r_cls = room.recipient_disposition("program:[ap:P21CLS]", delivery="steer", live=True)
         assert r_cls["ok"] is True
         d_cls = r_cls["data"]
-        assert d_cls["disposition"] == "holder_closed"
-        assert d_cls["deliverable_now"] is False
-        assert d_cls["action_needed"] == "resume_required"
-        assert d_cls["holder"] == "ses_closed_oc"
-        assert d_cls["holder_state"]["shows"] == "idle"
-        assert d_cls["holder_state"]["close_requested_at"] == 1050.0
+        assert d_cls["disposition"] == "deliverable"
+        assert d_cls["deliverable_now"] is True
+        assert d_cls["action_needed"] == "none"
+        assert d_cls["holder"] == "ses_stopped_oc"
+        assert d_cls["holder_state"]["live_state"] == "stopped"
         assert d_cls["scheduled_period_s"] is None
+
+        # Stopped Claude program holder holds for wake
+        r_stp = room.recipient_disposition("program:[ap:P21STP]", delivery="steer", live=True)
+        assert r_stp["ok"] is True
+        d_stp = r_stp["data"]
+        assert d_stp["disposition"] == "stopped"
+        assert d_stp["deliverable_now"] is False
+        assert d_stp["action_needed"] == "wake"
+        assert d_stp["holder"] == "cc-stopped-cond"
+        assert d_stp["holder_state"]["live_state"] == "stopped"
+        assert d_stp["holder_state"]["ended_by_act"] is True
+
+        # Purged program holder reports target_deleted
+        r_del = room.recipient_disposition("program:[ap:P21DEL]", delivery="steer", live=True)
+        assert r_del["ok"] is True
+        assert r_del["data"]["disposition"] == "target_deleted"
+        assert r_del["data"]["deliverable_now"] is False
+        assert r_del["data"]["action_needed"] == "none"
 
         # Open program with no holder
         r_noh = room.recipient_disposition("program:[ap:P21NOH]")
@@ -411,16 +477,16 @@ def test_room_recipient_disposition_delivery_aware_and_closed_absent_holders(
 
         r_pri = room.recipient_disposition("role:primary")
         assert r_pri["ok"] is True
-        assert r_pri["data"]["disposition"] == "holder_closed"
-        assert r_pri["data"]["action_needed"] == "seat_recovery_or_launch"
+        assert r_pri["data"]["disposition"] == "stopped"
+        assert r_pri["data"]["action_needed"] == "wake"
         assert r_pri["data"]["scheduled_period_s"] is None
 
-        # Direct closed, Claude gone, Claude not known, awaiting first input, deliverable
-        assert room.recipient_disposition("ses_direct_closed")["data"]["disposition"] == "target_closed"
+        # Direct purged, Claude gone, Claude not known, awaiting first input, deliverable
+        assert room.recipient_disposition("ses_direct_del")["data"]["disposition"] == "target_deleted"
         r_gone = room.recipient_disposition("cc-gone")
-        assert r_gone["data"]["disposition"] == "process_gone"
+        assert r_gone["data"]["disposition"] == "stopped"
         assert r_gone["data"]["deliverable_now"] is False
-        assert r_gone["data"]["action_needed"] == "resume_or_recover"
+        assert r_gone["data"]["action_needed"] == "wake"
 
         r_nk = room.recipient_disposition("cc-nk")
         assert r_nk["data"]["disposition"] == "process_not_known"
@@ -535,15 +601,18 @@ def test_steer_ask_room_send_answer_surface_holder_closed_without_dropping_rulin
         _seed_program(store, "[ap:P22CLS]", lifecycle="open")
         _seed_session(
             store,
-            "ses_cond_cls",
-            engine="opencode",
+            "cc-cond-stp",
+            engine="claude",
             role="conductor",
             program="[ap:P22CLS]",
             seat="program:[ap:P22CLS]",
             seat_number=1,
             holds_seat=1,
-            close_requested_at=1050.0,
+            live_state="stopped",
         )
+        _seed_program(store, "[ap:P22NOH]", lifecycle="open")
+        _seed_session(store, "ses_asker_del", engine="opencode", live_state="stopped")
+        _seed_purged(store, "ses_asker_del", engine="opencode")
         # Program with open Conductor past its refusal line -> advisory context warning ONLY (never refuses!)
         _seed_program(store, "[ap:P22CTX]", lifecycle="open")
         _seed_session(
@@ -566,29 +635,35 @@ def test_steer_ask_room_send_answer_surface_holder_closed_without_dropping_rulin
         msg_file.write_text("Dan approves shipping Range 2A.", encoding="utf-8")
         room = Room.over(store)
 
-        # 1. oc_steer -> closed program holder: stores waiting + prints ⚠️ holder_closed
+        # 1. oc_steer -> stopped Claude program holder: stores waiting + prints stopped wake notice
         ap_steer = oc_steer.build_parser()
         out_s1: list[str] = []
         args_s = ap_steer.parse_args(["[ap:P22CLS]", "--rules", "--key", "r22-k1", "--file", str(msg_file)])
         assert oc_steer._run_impl(args_s, store=store, env=mgr_env, out=out_s1.append) == 0
         assert any("state=waiting" in line for line in out_s1)
-        assert any("holder_closed" in line and "resume required" in line and "ses_cond_cls" in line for line in out_s1)
+        assert any("is stopped; the session wakes to take it" in line and "cc-cond-stp" in line for line in out_s1)
         row_s = room.message_by_key("steer:ses_mgr_r22:r22-k1")["data"]
         assert row_s["state"] == "waiting"
+
+        # 1b. oc_steer -> unheld program: stores waiting + prints ⚠️ no_holder + resume required
+        out_noh: list[str] = []
+        args_noh = ap_steer.parse_args(["[ap:P22NOH]", "--rules", "--key", "r22-noh", "--file", str(msg_file)])
+        assert oc_steer._run_impl(args_noh, store=store, env=mgr_env, out=out_noh.append) == 0
+        assert any("no_holder" in line and "resume required" in line for line in out_noh)
 
         # 2. Keyed retry while still waiting -> same disposition, zero duplicate message
         out_s2: list[str] = []
         assert oc_steer._run_impl(args_s, store=store, env=mgr_env, out=out_s2.append) == 0
-        assert any("holder_closed" in line for line in out_s2)
+        assert any("is stopped; the session wakes to take it" in line for line in out_s2)
         assert store.read("SELECT COUNT(*) AS n FROM messages WHERE key = 'steer:ses_mgr_r22:r22-k1'")[0]["n"] == 1
 
-        # 3. Keyed retry AFTER message passed -> zero stale waiting/holder_closed warning!
+        # 3. Keyed retry AFTER message passed -> zero stale waiting/stopped warning!
         with store.write("state") as tx:
-            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_cond_cls', passed_seq = 1 WHERE id = ?", (row_s["id"],))
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'cc-cond-stp', passed_seq = 1 WHERE id = ?", (row_s["id"],))
         out_s3: list[str] = []
         assert oc_steer._run_impl(args_s, store=store, env=mgr_env, out=out_s3.append) == 0
         assert len(out_s3) == 1
-        assert "holder_closed" not in out_s3[0]
+        assert "is stopped" not in out_s3[0]
 
         # 4. oc_steer -> open program holder past its refusal line: advisory context warning ONLY (never refuses!)
         out_ctx: list[str] = []
@@ -597,23 +672,23 @@ def test_steer_ask_room_send_answer_surface_holder_closed_without_dropping_rulin
         assert room.message_by_key("steer:ses_mgr_r22:r22-ctx")["ok"] is True
         assert any("context (advisory)" in line and "80%" in line and "70%" in line for line in out_ctx)
 
-        # 5. oc_ask -> closed program holder (commit + keyed retry + passed keyed retry)
+        # 5. oc_ask -> stopped Claude program holder (commit + keyed retry + passed keyed retry)
         ap_ask = oc_ask.build_parser()
         out_a1: list[str] = []
         args_a = ap_ask.parse_args(["[ap:P22CLS]", "--no-record", "--key", "a22-k1", "--file", str(msg_file)])
         assert oc_ask.ask(args_a, store=store, env=mgr_env, out=out_a1.append) == 0
-        assert any("holder_closed" in line and "resume required" in line for line in out_a1)
+        assert any("is stopped; the session wakes to take it" in line for line in out_a1)
         out_a2: list[str] = []
         assert oc_ask.ask(args_a, store=store, env=mgr_env, out=out_a2.append) == 0
-        assert any("holder_closed" in line for line in out_a2)
+        assert any("is stopped; the session wakes to take it" in line for line in out_a2)
         row_a = room.message_by_key("ask:ses_mgr_r22:a22-k1")["data"]
         with store.write("state") as tx:
-            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_cond_cls', passed_seq = 2 WHERE id = ?", (row_a["id"],))
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'cc-cond-stp', passed_seq = 2 WHERE id = ?", (row_a["id"],))
         out_a3: list[str] = []
         assert oc_ask.ask(args_a, store=store, env=mgr_env, out=out_a3.append) == 0
-        assert len(out_a3) == 1 and "holder_closed" not in out_a3[0]
+        assert len(out_a3) == 1 and "is stopped" not in out_a3[0]
 
-        # 6. oc_room._mail_send -> closed program holder surfaces delivery_notice + recipient_disposition
+        # 6. oc_room._mail_send -> stopped Claude program holder surfaces delivery_notice + recipient_disposition
         capsys.readouterr()
         res_send = oc_room._mail_send(
             room,
@@ -622,21 +697,21 @@ def test_steer_ask_room_send_answer_surface_holder_closed_without_dropping_rulin
         )
         assert res_send["ok"] is True
         assert res_send["data"]["state"] == "waiting"
-        assert res_send["data"]["recipient_disposition"]["disposition"] == "holder_closed"
-        assert res_send["data"]["delivery_notice"]["code"] == "holder_closed"
-        assert "holder_closed" in capsys.readouterr().err
+        assert res_send["data"]["recipient_disposition"]["disposition"] == "stopped"
+        assert res_send["data"]["delivery_notice"]["code"] == "stopped"
+        assert "is stopped; the session wakes to take it" in capsys.readouterr().err
 
-        # 7. oc_room._mail_answer -> ask whose sender is closed program holder surfaces target_closed
+        # 7. oc_room._mail_answer -> ask whose sender is purged surfaces target_deleted
         with store.write("state") as tx:
-            ask_cls, _ = state_messages.insert_message(
-                tx, key="ask-from-closed", kind="ask", sender="ses_cond_cls", to="role:primary", body="Q?", delivery="steer"
+            ask_del, _ = state_messages.insert_message(
+                tx, key="ask-from-deleted", kind="ask", sender="ses_asker_del", to="role:primary", body="Q?", delivery="steer"
             )
         capsys.readouterr()
-        res_ans = oc_room._mail_answer(room, {"target": f"M-{ask_cls['id']}", "file": str(msg_file)}, env=mgr_env)
+        res_ans = oc_room._mail_answer(room, {"target": f"M-{ask_del['id']}", "file": str(msg_file)}, env=mgr_env)
         assert res_ans["ok"] is True
-        assert res_ans["data"]["recipient_disposition"]["disposition"] == "target_closed"
-        assert res_ans["data"]["delivery_notice"]["code"] == "target_closed"
-        assert "target_closed" in capsys.readouterr().err
+        assert res_ans["data"]["recipient_disposition"]["disposition"] == "target_deleted"
+        assert res_ans["data"]["delivery_notice"]["code"] == "target_deleted"
+        assert "target_deleted" in capsys.readouterr().err
     finally:
         store.close()
 
@@ -656,11 +731,11 @@ def test_engage_closed_opencode_conductor_is_not_live_and_opens_resume(
     monkeypatch.setattr("oc_client.oc_models", lambda: [])
     store = _open_store(tmp_path, "r23.sqlite3")
     try:
-        # Closed OpenCode Conductor whose live display shows 'idle'
-        _seed_program(store, "[ap:P23CLS]", lifecycle="open", title="Closed OpenCode Prog")
+        # Stopped OpenCode Conductor whose live display shows 'idle' -> NOT live, shows stopped (wakes on mail)
+        _seed_program(store, "[ap:P23CLS]", lifecycle="open", title="Stopped OpenCode Prog")
         _seed_session(
             store,
-            "ses_p23_closed",
+            "ses_p23_stopped",
             engine="opencode",
             role="conductor",
             program="[ap:P23CLS]",
@@ -668,8 +743,25 @@ def test_engage_closed_opencode_conductor_is_not_live_and_opens_resume(
             seat_number=10,
             holds_seat=1,
             model="openai/gpt-6.1-sol",
-            close_requested_at=1050.0,
+            live_state="stopped",
         )
+        _seed_passed_seat_input(store, "ses_p23_stopped", "program:[ap:P23CLS]", key="m1:p23stp")
+
+        # Purged OpenCode Conductor -> deleted, NOT live, opens resume
+        _seed_program(store, "[ap:P23DEL]", lifecycle="open", title="Deleted OpenCode Prog")
+        _seed_session(
+            store,
+            "ses_p23_del",
+            engine="opencode",
+            role="conductor",
+            program="[ap:P23DEL]",
+            seat="program:[ap:P23DEL]",
+            seat_number=11,
+            holds_seat=1,
+            model="openai/gpt-6.1-sol",
+            live_state="stopped",
+        )
+        _seed_purged(store, "ses_p23_del", engine="opencode")
 
         # Open busy Neon Conductor (passed unreplied prompt) + open worker past the Neon strong-landing line
         _seed_program(store, "[ap:P23NEO]", lifecycle="open", title="Busy Neon Prog")
@@ -710,12 +802,12 @@ def test_engage_closed_opencode_conductor_is_not_live_and_opens_resume(
 
         room = Room.over(store)
 
-        # Case 1: Closed OpenCode Conductor -> status='closed', live=False, tell/offer closed, resume OPEN
+        # Case 1a: Stopped OpenCode Conductor -> status='stopped (wakes on mail)', live=False, tell/offer closed, resume OPEN
         look_cls = oc_engage.read_program(room, "[ap:P23CLS]")
         assert look_cls["error"] is None
-        assert look_cls["recipient_disposition"]["disposition"] == "holder_closed"
+        assert look_cls["recipient_disposition"]["disposition"] == "deliverable"
         card_cls = oc_engage.build_card(look_cls)
-        assert card_cls["conductor"]["status"] == "closed"
+        assert card_cls["conductor"]["status"] == "stopped (wakes on mail)"
         assert card_cls["conductor"]["live"] is False
         moves_cls = {m["move"]: m for m in card_cls["moves"]}
         assert moves_cls["tell"]["open"] is False
@@ -724,6 +816,17 @@ def test_engage_closed_opencode_conductor_is_not_live_and_opens_resume(
         assert "--variant ‹level›" in moves_cls["resume"]["command"]
         assert moves_cls["follow-up"]["open"] is True
         assert "launch" in moves_cls["follow-up"]["command"]
+
+        # Case 1b: Purged Conductor -> disposition='target_deleted', status='deleted', live=False, resume OPEN
+        look_del = oc_engage.read_program(room, "[ap:P23DEL]")
+        assert look_del["error"] is None
+        assert look_del["recipient_disposition"]["disposition"] == "target_deleted"
+        card_del = oc_engage.build_card(look_del)
+        assert card_del["conductor"]["status"] == "deleted"
+        assert card_del["conductor"]["live"] is False
+        moves_del = {m["move"]: m for m in card_del["moves"]}
+        assert moves_del["tell"]["open"] is False
+        assert moves_del["resume"]["open"] is True
 
         # Case 2: Open busy Neon Conductor -> deliverable, status='mid-turn', live=True, next-pause note intact;
         # Neon worker at 96% of the 500,000 supported window warns at its strong-landing line only:
@@ -800,7 +903,7 @@ def test_carry_preservation_waiting_ruling_and_uncovered_passed_mail_across_resu
             seat_number=1,
             holds_seat=1,
             covered_seq=2,
-            close_requested_at=1050.0,
+            live_state="stopped",
         )
         with store.write("state") as tx:
             # 1. Covered passed steer (passed_seq=2 <= covered_seq=2) -> MUST NOT carry
@@ -1160,6 +1263,9 @@ def test_room_ask_obligation_and_disposition_with_published_steer_and_queue_asks
         closed_env = _seed_session(
             store, "ses_r27_cls", engine="opencode"
         )
+        stopped_cc_env = _seed_session(
+            store, "cc-r27-stp", engine="claude", pid=7701, pid_start=8801, boot_id=boot_id
+        )
         with store.write("state") as tx:
             m1, _ = state_messages.insert_message(
                 tx, key="r27-b-p", kind="steer", sender="engine", to="agy-r27-busy", body="busy", delivery="steer"
@@ -1181,9 +1287,11 @@ def test_room_ask_obligation_and_disposition_with_published_steer_and_queue_asks
         ask_queue, _ = mail.send(
             kind="ask", body="Queue ask", key="r27:q", to="role:desk", delivery="queue", env=nk_env
         )
-        ask_cls, _ = mail.send(kind="ask", body="Closed asker", key="r27:c", to="role:inbox", env=closed_env)
+        ask_cls, _ = mail.send(kind="ask", body="Deleted asker", key="r27:c", to="role:inbox", env=closed_env)
+        ask_stp, _ = mail.send(kind="ask", body="Stopped asker", key="r27:stp", to="role:inbox", env=stopped_cc_env)
+        _seed_purged(store, "ses_r27_cls", engine="opencode")
         with store.write("state") as tx:
-            tx.execute("UPDATE sessions SET close_requested_at = 1200.0 WHERE id = 'ses_r27_cls'")
+            tx.execute("UPDATE sessions SET live_state = 'stopped', stop_act_generation = 1 WHERE id = 'cc-r27-stp'")
 
         # F6 X14 5-min wake untouched on role:inbox and role:desk!
         assert ask_steer["delivery"] == "steer" and ask_steer["wake"].startswith("at:")
@@ -1199,7 +1307,10 @@ def test_room_ask_obligation_and_disposition_with_published_steer_and_queue_asks
         assert ob_q["sender_disposition"] == "neon_prompt_open"  # not known holds steer too!
 
         ob_c = room.ask_obligation(ask_cls["id"])["data"]
-        assert ob_c["sender_disposition"] == "target_closed"
+        assert ob_c["sender_disposition"] == "target_deleted"
+
+        ob_stp = room.ask_obligation(ask_stp["id"])["data"]
+        assert ob_stp["sender_disposition"] == "stopped"
     finally:
         store.close()
 
@@ -1252,35 +1363,35 @@ def test_room_ask_obligation_all_seven_priorities_b2_precedence_and_cli(
         with store.write("state") as tx:
             tx.execute("UPDATE messages SET state='not known' WHERE id=?", (ans_p4["id"],))
 
-        # (P5a) recorded_sender_closed (no answer row, seeded recorded ruling)
+        # (P5a) recorded_sender_deleted (no answer row, seeded recorded ruling)
         a_p5a, _ = mail.send(kind="ask", body="P5a", key="p5a", to="ses_target_r28", env=asker_closed_env)
         _seed_recorded_ruling(store, run_id="DK-R28-1", ruling_id="DR-20261218-901", root_message_id=a_p5a["id"])
 
-        # (P5b) Tower B2 combined: returned answer + seeded recorded ruling -> recorded_sender_closed wins!
+        # (P5b) Tower B2 combined: returned answer + seeded recorded ruling -> recorded_sender_deleted wins!
         a_p5b, _ = mail.send(kind="ask", body="P5b", key="p5b", to="ses_target_r28", env=asker_closed_env)
         ans_p5b, _ = mail.send(kind="answer", reply_to=a_p5b["id"], body="bounced", env=target_env)
         with store.write("state") as tx:
-            tx.execute("UPDATE messages SET state='returned', returned_why='session_closed' WHERE id=?", (ans_p5b["id"],))
+            tx.execute("UPDATE messages SET state='returned', returned_why='session_deleted' WHERE id=?", (ans_p5b["id"],))
         _seed_recorded_ruling(store, run_id="DK-R28-2", ruling_id="DR-20261218-902", root_message_id=a_p5b["id"])
 
         # (P6) answer_returned (returned answer, NO qualifying recorded ruling)
         a_p6, _ = mail.send(kind="ask", body="P6", key="p6", to="ses_target_r28", env=asker_closed_env)
         ans_p6, _ = mail.send(kind="answer", reply_to=a_p6["id"], body="bounced unruled", env=target_env)
         with store.write("state") as tx:
-            tx.execute("UPDATE messages SET state='returned', returned_why='session_closed' WHERE id=?", (ans_p6["id"],))
+            tx.execute("UPDATE messages SET state='returned', returned_why='session_deleted' WHERE id=?", (ans_p6["id"],))
 
         # (P7a) unanswered waiting ask
         a_p7a, _ = mail.send(kind="ask", body="P7a waiting", key="p7a", to="ses_target_r28", env=asker_open_env)
 
         # (P7b) unanswered passed + covered ask (M-14081 shape: covered=True, replied_at=1050.0 still unanswered!)
         a_p7b, _ = mail.send(kind="ask", body="P7b covered", key="p7b", to="ses_target_r28", env=asker_open_env)
+        _seed_purged(store, "ses_asker_closed", engine="opencode")
         with store.write("state") as tx:
             tx.execute(
                 "UPDATE messages SET state='passed', passed_to='ses_target_r28', passed_seq=5, passed_at=1040.0, replied_at=1050.0 WHERE id=?",
                 (a_p7b["id"],),
             )
-            # Also close asker_closed
-            tx.execute("UPDATE sessions SET close_requested_at = 1100.0 WHERE id = 'ses_asker_closed'")
+            tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = 'ses_asker_closed'")
             # Non-session sender ask (job:oc-tripwire) -> honest sender_disposition=None
             a_job, _ = state_messages.insert_message(
                 tx, key="job-ask", kind="ask", sender="job:oc-tripwire", to="role:primary", body="Tripwire?", delivery="steer"
@@ -1305,21 +1416,21 @@ def test_room_ask_obligation_all_seven_priorities_b2_precedence_and_cli(
         assert ob4["answer_id"] == ans_p4["id"]
 
         ob5a = room.ask_obligation(a_p5a["id"])["data"]
-        assert ob5a["obligation_state"] == "recorded_sender_closed"
+        assert ob5a["obligation_state"] == "recorded_sender_deleted"
         assert ob5a["answer_id"] is None
         assert ob5a["recorded_ruling_id"] == "DR-20261218-901"
 
         ob5b = room.ask_obligation(a_p5b["id"])["data"]
-        assert ob5b["obligation_state"] == "recorded_sender_closed"
+        assert ob5b["obligation_state"] == "recorded_sender_deleted"
         assert ob5b["answer_id"] == ans_p5b["id"]
         assert ob5b["answer_state"] == "returned"
-        assert ob5b["answer_returned_why"] == "session_closed"
+        assert ob5b["answer_returned_why"] == "session_deleted"
         assert ob5b["recorded_ruling_id"] == "DR-20261218-902"
 
         ob6 = room.ask_obligation(a_p6["id"])["data"]
         assert ob6["obligation_state"] == "answer_returned"
         assert ob6["answer_id"] == ans_p6["id"]
-        assert ob6["answer_returned_why"] == "session_closed"
+        assert ob6["answer_returned_why"] == "session_deleted"
         assert ob6["recorded_ruling_id"] is None
         assert room.active_answer_for(a_p6["id"])["code"] == "not_found"
 
@@ -1345,9 +1456,9 @@ def test_room_ask_obligation_all_seven_priorities_b2_precedence_and_cli(
         res_ob_cli = oc_room.dispatch(room, ap_room.parse_args(["mail", "obligation", f"M-{a_p5b['id']}"]))
         assert res_ob_cli["ok"] is True
         txt_ob = oc_room.present(res_ob_cli, "mail")
-        assert "recorded_sender_closed" in txt_ob
+        assert "recorded_sender_deleted" in txt_ob
         assert "DR-20261218-902" in txt_ob
-        assert f"M-{ans_p5b['id']} (returned (session_closed))" in txt_ob
+        assert f"M-{ans_p5b['id']} (returned (session_deleted))" in txt_ob
 
         # CLI: oc.sh room mail asks --unanswered --to ses_target_r28
         # MUST return strictly P6, P7a, P7b (excluding P1, P2, P3, P4, P5a, P5b!)

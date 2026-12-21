@@ -27,9 +27,12 @@ from claude_headless import accounts, channels, client as host_client, host as h
 from engine import identity
 from engine.identity import INIT_CGROUP_NS
 from engine.login import schema as login_schema
+from engine.operations import schema as operations_schema
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import StateRefused, messages, schema as state_schema, sessions as session_writers
 from engine.store import Store as EngineStore
+from engine.supervision import schema as supervision_schema
 
 
 def _sha256(val: str) -> str:
@@ -39,7 +42,18 @@ def _sha256(val: str) -> str:
 def _open_engine(tmp_path: Path) -> EngineStore:
     store = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    operations_schema.ensure(store)
     return store
+
+
+def _seed_purged(eng: EngineStore, sid: str, *, engine: str = "claude") -> None:
+    with eng.write("purge") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO purges (target, engine, state, members_json) VALUES (?, ?, 'purged', '[]')",
+            (sid, engine),
+        )
 
 
 def _setup_fake_proc(
@@ -72,17 +86,23 @@ def _seed_session(
     pid: int | None = 99999,
     pid_start: int | None = 111,
     boot_id: str | None = "boot-now",
-    close_requested_at: float | None = None,
+    live_state: str = "running",
+    stop_act_generation: int | None = None,
     covered_seq: int = 0,
 ) -> None:
+    eff_stop_gen = (
+        stop_act_generation
+        if stop_act_generation is not None
+        else (generation if live_state == "stopped" and engine in ("claude", "antigravity") else None)
+    )
     with eng.write("state") as tx:
         tx.execute(
             """INSERT INTO sessions(
                    id, engine, program, role, model, requested_model, generation,
                    pid, pid_start, boot_id, binding_sha256, run_dir, cwd, effort,
                    seat, holds_seat, covered_seq, program_kind, close_on_done,
-                   started_at, close_requested_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 100.0, ?)""",
+                   started_at, live_state, stop_act_generation, last_activity_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 100.0, ?, ?, 100.0)""",
             (
                 sid,
                 engine,
@@ -102,7 +122,8 @@ def _seed_session(
                 holds_seat,
                 covered_seq,
                 "program" if program else "freestanding",
-                close_requested_at,
+                live_state,
+                eff_stop_gen,
             ),
         )
 
@@ -121,7 +142,7 @@ def _bind_attested_job_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, c
             'id = "job:oc-session-recover"\n'
             'kind = "job"\n'
             'unit = "oc-session-recover.service"\n'
-            'acts = ["own_failure", "notice", "session_recover"]\n',
+            'acts = ["own_failure", "notice", "session_recover", "desk_escalate"]\n',
             encoding="utf-8",
         )
     else:
@@ -238,33 +259,33 @@ def test_recovery_started_generation_dying_again_reported_not_resumed(
                 "generation": 2,
                 "status": "refused",
                 "code": "already_auto_recovered",
-                "notice_key": "recover-loop:cc-loop:2",
+                "desk_item": "lifecycle-unsettled:cc-loop:2:crash_loop",
             }
         ]
         assert "cc-loop g2: refused already_auto_recovered" in buf.getvalue()
 
-        # Verify ONE keyed act-2 notice sent to role:inbox as job:oc-session-recover!
-        notices = eng.read("SELECT key, kind, sender, \"to\" FROM messages WHERE kind = 'notice'")
-        assert len(notices) == 1
-        assert dict(notices[0]) == {
-            "key": "recover-loop:cc-loop:2",
-            "kind": "notice",
+        # Verify ONE keyed Desk ask sent to role:desk as job:oc-session-recover (§5.4 / §5.6)!
+        asks = eng.read("SELECT key, kind, sender, \"to\" FROM messages WHERE kind = 'ask'")
+        assert len(asks) == 1
+        assert dict(asks[0]) == {
+            "key": "lifecycle-unsettled:cc-loop:2:crash_loop",
+            "kind": "ask",
             "sender": "job:oc-session-recover",
-            "to": "role:inbox",
+            "to": "role:desk",
         }
 
-        # Re-running the pass is idempotent on the keyed notice (still exactly 1 notice row!).
+        # Re-running the pass is idempotent on the keyed Desk ask (still exactly 1 ask row!).
         rc2, _ = oc_session_recover.run_once(
             store=eng, client=client, proc=fake_proc, boot_id_path=boot_file, env={}, out=io.StringIO()
         )
         assert rc2 == 0
-        assert eng.read("SELECT COUNT(*) AS n FROM messages WHERE kind = 'notice'")[0]["n"] == 1
+        assert eng.read("SELECT COUNT(*) AS n FROM messages WHERE kind = 'ask'")[0]["n"] == 1
     finally:
         eng.close()
 
 
 def test_never_resumes_manager_closed_or_sealed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Locked ID: closed & sealed skipped; Manager born with oc_seat.auto_resume_default('manager')==0 refused by X20 (zero role filter in oc_session_recover.py)."""
+    """Locked ID (lifecycle §5.4): purged, act-stopped owed-only, and sealed skipped; Manager born with oc_seat.auto_resume_default('manager')==0 refused by X20 (zero role filter in oc_session_recover.py)."""
     assert oc_seat.auto_resume_default("manager", engine="claude") == 0
     assert oc_seat.auto_resume_default("manager", engine="antigravity") == 0
     assert oc_seat.auto_resume_default("worker", engine="claude") == 1
@@ -274,8 +295,11 @@ def test_never_resumes_manager_closed_or_sealed(tmp_path: Path, monkeypatch: pyt
     try:
         with eng.write("state") as tx:
             tx.execute("INSERT INTO programs(id, kind, lifecycle) VALUES ('[ap:PSEALED]', 'full', 'sealed')")
-        # 1. Closed session -> skipped before host RPC.
-        _seed_session(eng, sid="cc-closed", engine="claude", close_requested_at=200.0, pid=9201, pid_start=30)
+        # 1a. Purged session -> skipped before host RPC.
+        _seed_session(eng, sid="cc-purged", engine="claude", live_state="stopped", pid=9201, pid_start=30)
+        _seed_purged(eng, "cc-purged", engine="claude")
+        # 1b. Act-stopped session with owed passed work only (no due mail) -> skipped before host RPC.
+        _seed_session(eng, sid="cc-act-owed", engine="claude", live_state="stopped", pid=9204, pid_start=34)
         # 2. Session in sealed program -> skipped before host RPC.
         _seed_session(eng, sid="cc-sealed", engine="claude", program="[ap:PSEALED]", pid=9202, pid_start=31)
         # 3. Manager session born with auto_resume_on_mail=0 (Desk D-711) -> oc_session_recover sends the 3-field RPC
@@ -290,27 +314,27 @@ def test_never_resumes_manager_closed_or_sealed(tmp_path: Path, monkeypatch: pyt
             pid=9203,
             pid_start=32,
         )
-        # F5 supervision module owns auto_resume_on_mail (not yet merged on base; test-named double per [ap:VT71R3]).
         with eng.write("supervision") as tx:
             tx.execute(
-                "CREATE TABLE session_supervision(session_id TEXT PRIMARY KEY, auto_resume_on_mail INTEGER NOT NULL)"
-            )
-            tx.execute(
-                "INSERT INTO session_supervision(session_id, auto_resume_on_mail) VALUES ('cc-mgr', ?)",
+                "INSERT OR REPLACE INTO session_supervision(session, deadline_n, auto_resume_on_mail) VALUES ('cc-mgr', 0, ?)",
                 (oc_seat.auto_resume_default("manager", engine="claude"),),
             )
         with eng.write("state") as tx:
-            for sid in ("cc-closed", "cc-sealed", "cc-mgr"):
+            for sid in ("cc-purged", "cc-sealed", "cc-mgr"):
                 tx.execute(
                     "INSERT INTO messages(key, kind, sender, \"to\", body, wake, delivery, created_at, state, claims) "
                     "VALUES (?, 'steer', 'job:oc-boom', ?, 'go', 'now', 'steer', 100.0, 'waiting', 0)",
                     (f"m-{sid}", sid),
                 )
+            tx.execute(
+                "INSERT INTO messages(key, kind, sender, \"to\", body, wake, delivery, created_at, state, claims, passed_to, passed_seq) "
+                "VALUES ('m-act-owed', 'steer', 'job:oc-boom', 'cc-act-owed', 'go', 'now', 'steer', 100.0, 'passed', 1, 'cc-act-owed', 1)"
+            )
 
         # Simulate X20 checking F5 supervision auto_resume_on_mail == 1 in core.
         def x20_enforcing_client(method: str, params: dict[str, Any]) -> Any:
             row = eng.read(
-                "SELECT auto_resume_on_mail FROM session_supervision WHERE session_id = ?",
+                "SELECT auto_resume_on_mail FROM session_supervision WHERE session = ?",
                 (params["execution_id"],),
             )[0]
             if row["auto_resume_on_mail"] != 1:
@@ -353,10 +377,14 @@ def test_not_known_process_held(tmp_path: Path) -> None:
     try:
         # 1. Unreadable boot_id -> read_process answers 'not known' -> held, zero RPC.
         _seed_session(eng, sid="cc-nk-boot", engine="claude", pid=9301, pid_start=40, boot_id="boot-x")
-        # 2. Missing pid witness -> held, zero RPC.
-        _seed_session(eng, sid="cc-nk-pid", engine="claude", pid=None, pid_start=None, boot_id="boot-x")
+        # 2. Missing pid witness on a stopped candidate -> held, zero RPC.
+        _seed_session(
+            eng, sid="cc-nk-pid", engine="claude", pid=None, pid_start=None, boot_id="boot-x", live_state="stopped"
+        )
+        # 3. Missing pid witness on a running row -> not a wake candidate, zero RPC.
+        _seed_session(eng, sid="cc-nk-running", engine="claude", pid=None, pid_start=None, boot_id="boot-x")
         with eng.write("state") as tx:
-            for sid in ("cc-nk-boot", "cc-nk-pid"):
+            for sid in ("cc-nk-boot", "cc-nk-pid", "cc-nk-running"):
                 tx.execute(
                     "INSERT INTO messages(key, kind, sender, \"to\", body, wake, delivery, created_at, state, claims) "
                     "VALUES (?, 'steer', 'job:oc-boom', ?, 'go', 'now', 'steer', 100.0, 'waiting', 0)",
@@ -414,7 +442,7 @@ def test_unit_files_hung_run_literal_and_stop_report() -> None:
     actors = {row["id"]: row for row in cfg["non_session_actors"]}
     assert "job:oc-session-recover" in actors
     assert actors["job:oc-session-recover"]["unit"] == "oc-session-recover.service"
-    assert set(actors["job:oc-session-recover"]["acts"]) == {"own_failure", "notice", "session_recover"}
+    assert set(actors["job:oc-session-recover"]["acts"]) == {"own_failure", "notice", "session_recover", "desk_escalate"}
     units = {row["unit"]: row for row in cfg["units"]}
     assert units["oc-session-recover.service"] == {
         "unit": "oc-session-recover.service",
@@ -430,6 +458,11 @@ def test_program_room_error_is_loud_and_stops_before_resume(tmp_path, monkeypatc
     eng = _open_engine(tmp_path)
     try:
         _seed_session(eng, sid="cc-private-read-failure", program="[ap:PRIVATE]")
+        with eng.write("state") as tx:
+            tx.execute(
+                "INSERT INTO messages(key, kind, sender, \"to\", body, wake, delivery, created_at, state, claims) "
+                "VALUES ('m-priv', 'steer', 'job:oc-boom', 'cc-private-read-failure', 'go', 'now', 'steer', 100.0, 'waiting', 0)"
+            )
         monkeypatch.setattr(Room, "program", lambda *args, **kwargs: {
             "ok": False, "code": "unknown_coverage", "message": "Private program read failed.",
         })
@@ -690,15 +723,10 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
     mod_name = "_test_k2_e2e_f5"
     mod = types.ModuleType(mod_name)
 
-    with eng.write("supervision") as tx:
-        tx.execute(
-            "CREATE TABLE session_supervision(session_id TEXT PRIMARY KEY, auto_resume_on_mail INTEGER NOT NULL)"
-        )
-
     def _x20(tx: Any, *, session: str, expected_generation: int, attested_peer: str) -> None:
         x20_seen.append({"session": session, "expected_generation": expected_generation, "attested_peer": attested_peer})
         row = tx.execute(
-            "SELECT auto_resume_on_mail FROM session_supervision WHERE session_id = ?", (session,)
+            "SELECT auto_resume_on_mail FROM session_supervision WHERE session = ?", (session,)
         ).fetchone()
         if row is None or row["auto_resume_on_mail"] != 1:
             raise StateRefused("auto_resume_not_enabled", "auto_resume_on_mail != 1")
@@ -715,7 +743,7 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
         'id = "job:oc-session-recover"\n'
         'kind = "job"\n'
         'unit = "oc-session-recover.service"\n'
-        'acts = ["own_failure", "notice", "session_recover"]\n',
+        'acts = ["own_failure", "notice", "session_recover", "desk_escalate"]\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
@@ -782,7 +810,7 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
                     )
                 with eng.write("supervision") as tx:
                     tx.execute(
-                        "INSERT INTO session_supervision(session_id, auto_resume_on_mail) VALUES (?, ?)",
+                        "INSERT OR REPLACE INTO session_supervision(session, deadline_n, auto_resume_on_mail) VALUES (?, 0, ?)",
                         (exec_w, oc_seat.auto_resume_default("worker", engine="claude")),
                     )
                 sess_w1 = h.sessions.get(uid_w)
