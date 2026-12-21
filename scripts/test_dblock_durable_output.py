@@ -70,8 +70,9 @@ def _session(world, tmp_path, *, neon=False, pieces=(), observe=lambda: None):
     spool.touch()
     with store.write("state") as tx:
         tx.execute(
-            "INSERT INTO sessions (id, engine, generation, spool, read_offset, model) "
-            "VALUES (?, ?, 1, ?, 0, ?)",
+            "INSERT INTO sessions (id, engine, generation, spool, read_offset, model, "
+            "role, holds_seat, covered_seq, close_on_done) "
+            "VALUES (?, ?, 1, ?, 0, ?, 'worker', 0, 0, 0)",
             (sid, "antigravity" if neon else "claude", str(spool),
              "antigravity/gemini-4-neon" if neon else "anthropic/claude-opus-4-6"),
         )
@@ -181,8 +182,9 @@ def test_p2_neon_skips_chunks_and_unparsable_lines(world, tmp_path, trailing_new
         session.process.stdout.observe = lambda: versions.append(_version(other))
         with store.write("state") as tx:
             tx.execute(
-                'INSERT INTO messages (key, kind, "to", state, passed_to, native_id, generation) '
-                "VALUES ('private-prompt', 'steer', ?, 'passed', ?, 'prompt-1', 1)",
+                'INSERT INTO messages (key, kind, "to", state, passed_to, native_id, generation, '
+                "wake, delivery, created_at, claims) "
+                "VALUES ('private-prompt', 'steer', ?, 'passed', ?, 'prompt-1', 1, 'now', 'steer', 1, 0)",
                 (session.execution_id, session.execution_id),
             )
         asyncio.run(session.stdout())
@@ -250,8 +252,9 @@ def test_p4_open_has_wal_limit_and_unchanged_busy_bound(tmp_path):
     with Store.open(tmp_path / "limit.sqlite3", create=True) as store:
         assert BUSY_SECONDS == 30.0
         assert store.read("PRAGMA busy_timeout")[0][0] == 30000
-        assert store.read("PRAGMA journal_size_limit")[0][0] == 67108864
-        assert store.read("PRAGMA wal_autocheckpoint")[0][0] == 1000
+        # These pragmas belong to Store, so inspect them through its trusted statement seam.
+        assert store._run("PRAGMA journal_size_limit").fetchone()[0] == 67108864
+        assert store._run("PRAGMA wal_autocheckpoint").fetchone()[0] == 1000
 
 
 def test_p4_wal_shrinks_on_automatic_log_reset_after_reader_releases(tmp_path):
