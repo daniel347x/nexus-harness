@@ -1948,6 +1948,7 @@ def test_cmd_quick_standing_role_emits_canonical_standing_role_and_normalized_se
             "oc_create_session",
             lambda **kw: {"id": f"ses_st_{(seq.__setitem__('n', seq['n'] + 1) or seq['n'])}"},
         )
+        monkeypatch.setattr(oc_client, "oc_put_instruction_entry", lambda *a, **kw: (204, None))
 
         ap = oc_seat.build_parser()
         # 1. Bare --standing-role inbox

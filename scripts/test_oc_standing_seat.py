@@ -1838,3 +1838,96 @@ def test_standing_launch_instructions_pair_planned_wait_with_explicit_checkin() 
         "Allocator", "[ap:5HJ140]", "[ap:S9M5VD]", "allocator_agent", "MGR_TOOL.allocator", True, None
     )
 
+
+def test_standing_hand_over_and_recover_pass_prefer_quick_and_shared_location(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """DD-02: oc_standing hand_over and recover select prefer_quick=True and forward shared prepared inputs."""
+    import prompt_composer
+
+    store = _make_store()
+    try:
+        room = Room(store)
+        primary_env = _seed_primary(store)
+        _attest_unit(monkeypatch, tmp_path, "oc-standing-recover.service")
+
+        choose_calls: list[dict[str, Any]] = []
+        start_calls: list[dict[str, Any]] = []
+        started_sids = iter(["ses_inbox_dd02_1", "ses_inbox_dd02_2"])
+
+        def _opencode_choice(*_args: Any, **kwargs: Any) -> SeatChoice:
+            choose_calls.append(dict(kwargs))
+            return SeatChoice(
+                agent="quick-sol61-high",
+                model="openai/gpt-6-sol",
+                variant="high",
+                pool=None,
+                pool_read=None,
+                passed_over=(),
+                ladder=kwargs.get("ladder") or "inbox_agent",
+                rung="r1",
+            )
+
+        def _fake_start(**kwargs: Any) -> str:
+            sid = next(started_sids)
+            start_calls.append(dict(kwargs))
+            _seed_session_row(
+                store,
+                sid,
+                engine=str(kwargs["engine"]),
+                role=str(kwargs.get("role") or "standing"),
+                seat=kwargs.get("seat"),
+                seat_number=None,
+                holds_seat=0,
+                started_by_job="job:oc-standing-recover" if kwargs.get("attested_job_start") else None,
+            )
+            return sid
+
+        expected = oc_seat.prepare_launch_inputs(
+            "opencode", mode="quick", agent="quick-sol61-high", model="openai/gpt-6-sol", variant="high",
+        )
+        expected_prompt = prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]
+
+        ho = oc_standing.hand_over(
+            "inbox",
+            number=1,
+            store=store,
+            room=room,
+            env=primary_env,
+            now=_NOW,
+            catalog=_CATALOG,
+            choose_seat_fn=_opencode_choice,
+            start_session_fn=_fake_start,
+        )
+        assert ho["mode"] == "start" and ho["session"] == "ses_inbox_dd02_1"
+        assert choose_calls[-1]["prefer_quick"] is True
+        assert start_calls[-1]["cwd"] == expected["cwd"] == str(oc_seat.QUICK_DIR)
+        assert start_calls[-1]["system_prompt"] == expected["system_prompt"] == expected_prompt
+        assert start_calls[-1]["variant"] == expected["variant"] == "high"
+        assert start_calls[-1]["requested_model"] == expected["requested_model"]
+
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET holds_seat = 0, live_state = 'stopped' WHERE id = 'ses_inbox_dd02_1'")
+
+        rec = oc_standing.recover(
+            role="inbox",
+            store=store,
+            room=room,
+            env={},
+            now=_NOW + 10.0,
+            catalog=_CATALOG,
+            choose_seat_fn=_opencode_choice,
+            start_session_fn=_fake_start,
+        )
+        assert rec["failed"] is False
+        assert rec["outcomes"][0]["status"] == "recovered"
+        assert rec["outcomes"][0]["session"] == "ses_inbox_dd02_2"
+        assert choose_calls[-1]["prefer_quick"] is True
+        assert start_calls[-1]["cwd"] == expected["cwd"] == str(oc_seat.QUICK_DIR)
+        assert start_calls[-1]["system_prompt"] == expected["system_prompt"] == expected_prompt
+        assert start_calls[-1]["variant"] == expected["variant"] == "high"
+        assert start_calls[-1]["requested_model"] == expected["requested_model"]
+    finally:
+        store.close()
+
