@@ -168,6 +168,23 @@ pidfd-verified generation stop actuator, serving both `reason="close"` (I-8 perm
 internal `reason="replace"` (admitted live-generation replacement):
 - Verifies process identity through `open_verified_pidfd(pid, pid_start, boot_id)` before
   signalling.
+- Carries the Core stop receipt ID when present and binds the receipt's exact target tuple and
+  original saved generation witness (locked stop path [ap:4OSGL7] rev 3). Internal fallback
+  lookups are generation-qualified on both native engines; generation g never acquires g + 1's
+  witness. Direct host acts (startup/setup cleanup, failed start, replacement, conflict,
+  one-shot finish, named drain) carry a declared `native_act` origin, never an invented agent
+  request.
+- For an admitted exact self-close (`after_turn`), the close RPC records the actual
+  generation/spool identity and physical stdout byte boundary in the receipt through
+  `sessions.record_stop_actuation` before returning deferred; it does not set resident
+  `closing`. Positive completion requires a complete main-chain native `type == "result"`
+  (neither sidechain marker) whose frame start offset is at or after that boundary;
+  `record_output` commits it with the durable output cursor and returns the ready stop ID and
+  original target descriptor to an independent actuator task (never awaited by the stdout
+  reader; no action subscription or ready scan).
+- The native owner records its actual responsible process/source, UTC attempt times and
+  observed syscall/bus outcomes through `sessions.record_stop_actuation`; the returned seven-key
+  result meanings are unchanged.
 - Stops the generation cleanly, reaps defunct children (`census.reap_defunct`), and — for Neon
   generations carrying a `run_scope` — confirms the transient cgroup v2 scope is empty via
   `census.scope_emptied` before clearing `run_scope` post-drain strictly with
@@ -210,6 +227,10 @@ length plus UTF-8 JSON `{"method": ..., "params": {...}, "caller": "..."}` (`IPC
     `job:oc-login-watch` (`required_act="use_account"`).
   - `interrupt_all` → strictly `SO_PEERPIDFD`-attested `job:oc-tripwire`
     (`required_act="interrupt_all"`).
+- **Internal origin context (`Host.dispatch`):** constructs its internal origin context from the
+  chosen method and actual kernel peer, never from `params.actor`, `params.origin` or an
+  attested packet field; diagnostic `caller` text is not actor attestation. A verified
+  initiating actor retained by guard or dispatch/refusal cleanup stays in `requester_json`.
 
 ### Surviving host IPC verbs (`Host.IMPLEMENTED_VERBS`)
 
@@ -222,12 +243,12 @@ All 16 verbs implemented by `Host.dispatch` (every retired verb answers `unknown
 | `fork` | Refused | Native Claude fork (`--resume BASE --fork-session --session-id NEW`) from a base session's `run_dir` birth snapshot (`prompt.md`, `settings.json`, migrated `mcp.json`, `launch.json`), recording `sessions.start` in `engine.sqlite3` and spawning `g000001`. Forbids IPC `auto_initialize` and `attested_peer`. |
 | `resume` | Refused | Expected-generation Claude resume preserves birth snapshots, `sessions.next_generation`, drain proof and native initialization. IPC forbids `auto_initialize`, `attested_peer`, `cwd` and `system_prompt`. `recovery=True` requires `SO_PEERPIDFD`-attested `job:oc-session-recover` and forbids model/effort overrides. Ordinary recovery cannot replace a live generation. Optional `replace_deaf=True` requires recovery and the host's own matching resident, live, unknown-input proof; only that branch admits non-crash live replacement without X20 or standing-seat exclusion. Neon resume has the same rule. |
 | `send` | Refused | I-12 zero-buffered FIFO delivery (`execution_id`, `generation`, `message_id`, `native_id`, `text`, `witness`, `delivery: "steer" \| "queue"`). `delivery="queue"` adds native `"priority": "later"`; `delivery="steer"` omits `priority` (native `"next"`). Verifies the `engine.sqlite3` passing message row, runs §5.2 protected-program readback (`_run_protected_readback` + `validate_protected_readback`) **before** the synchronous pre-write guard inside `NativeSession.writer`, runs X4 `phase="send"` hooks, and returns `written` only once every frame byte enters the kernel FIFO (or `stdin_ended_mid_frame` on mid-frame exit). |
-| `close_session` | Refused | Stops one Claude generation via `close_task.stop_generation(..., reason="close")`. Served even while `stopping` is true. |
+| `close_session` | Refused | Stops one Claude generation via `close_task.stop_generation(..., reason="close")`, carrying its stop receipt ID when present. For an admitted exact self-close (`after_turn`), records the generation/spool identity and physical stdout byte boundary in the stop receipt and returns a structured deferred receipt with `stop_id`; other results retain the existing immediate meanings. Served even while `stopping` is true. |
 | `interrupt`, `apply_effort`, `apply_flag_settings`, `get_settings`, `get_context_usage` | Yes (`CONTROL_VERBS`) | Synchronous in-the-act native `control_request` / `control_response` (`NativeSession.run_control`) requiring exact `execution_id` and current integer `generation` (no `controls` table; refuses `input_stream_not_known` or `process_gone`). In-place model switching is deleted (`unknown_method`): start a new generation via `oc.sh seat resume --model …`. |
 | `interrupt_all` | Yes | Emergency tripwire interrupt (`SO_PEERPIDFD`-attested `job:oc-tripwire` only). Sends native `interrupt(cancel_queued=True)` to every live open Claude session with `input_stream_known=True` and returns `{ok, interrupted, errors}`. |
 | `use_account` | Yes | Commits Claude `login_selection` inside shared `account-transition.lock` via `accounts.commit_selection` (`Store.write("login")`). Admits strictly `role:primary`, `role:allocator`, or `SO_PEERPIDFD`-attested `job:oc-login-watch`. |
 | `account_status` | Yes | Reads `Room.login_selection`, `Room.login_signins`, `Room.login_watch_health`, and enrolled registry entries (`selection`, `default_for_new_work`, `signins`, `watch`, `enrolled`, `registry_error`). |
-| `antigravity` | Allowlisted ops only (`neon_gate`, `drain`, `quota_read`) | Dispatches to `AntigravityRuntime.dispatch` (`launch`, `fork`, `resume`, `load`, `send`, `close`, `drain`, `quota_read`, `neon_gate`). `close` remains served while `stopping` is true; forbids IPC `auto_setup` and `attested_peer`. |
+| `antigravity` | Allowlisted ops only (`neon_gate`, `drain`, `quota_read`) | Dispatches to `AntigravityRuntime.dispatch` (`launch`, `fork`, `resume`, `load`, `send`, `close`, `drain`, `quota_read`, `neon_gate`). `close` remains served while `stopping` is true; for an admitted exact Neon self-close (`after_turn`) it only acknowledges the arm already committed in the Core stop transaction and returns deferred with `stop_id`, taking no later snapshot; forbids IPC `auto_setup` and `attested_peer`. |
 | `drain` | Yes | Top-level alias forwarding to `AntigravityRuntime.drain(sessions=...)` (closes strictly caller-named Neon sessions via I-8 close). |
 
 **Retired host verbs (all answer `unknown_method`):** all legacy store-read, feed, catalog,
@@ -460,6 +481,14 @@ bash scripts/oc.sh claude_accounts use <LABEL> [--expected-version N] [--json]
    under `drain_write_modules()` on `host-db` with the same uncapped typed lock retry.
    The resident entry and drain event remain pending until that act settles.
    `job:oc-lifecycle` Phase 1 remains the sole observed-exit stopped-state writer.
+   For a deferred stop receipt on this generation, a complete main-chain `result` frame with
+   neither sidechain marker whose start offset is at or after the armed physical stdout byte
+   boundary supplies positive completion; `record_output` commits it with the durable output
+   cursor in the same generation-fenced transaction and returns the ready stop ID and original
+   target descriptor to the independent actuator task. Prior/straddling results, sidechain
+   frames, assistant chunks, tool frames and `message_stop` cannot satisfy it; an unavailable
+   boundary is `arming not known`. No action subscription, startup ready scan, adoption
+   restoration or unfinished-attempt replay is added.
 
 ---
 
@@ -507,7 +536,9 @@ is the host execution ID (distinct from `native_session_id` and `cc-<uuid>`).
    replay projects unread prompt replies and context facts with `process=None`, no
    fabricated activity, and explicit missing-file/`ShortFile` failures. Exit drain retries
    typed SQLite locks on `host-db`; fatal readers withhold drain and refuse `send`/`rpc`
-   with `reader_failed`.
+   with `reader_failed`. Each caller-named target's stop receipt ID flows through
+   `Runtime.close` and uses its original generation witness; the drain's host-native origin and
+   actual peer are recorded as `native_act`.
   `Runtime.quota_read()` runs `agy --log-file <tmp> usage --json` off-loop in cleaned
   `service_env.child_environment` (30 s bound) as a stateless display read, raising coded
   `VALIDATION_REQUIRED` (carrying `validation_url` locally) or `QUOTA_UNREAD` on failure.

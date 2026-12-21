@@ -454,6 +454,54 @@ engine close **not recorded** and exits nonzero.
 State 17 / floors 17/17 activation follows the two-landing Manager procedure
 in [the data map](architecture/opc-data-map.md), not a worker branch push.
 
+Locked stop path [ap:4OSGL7] rev 3 (lock [ap:RHRGEO]) appends Core state step
+18 `session_stop_receipts` after Part C's step 17 (18 only if nothing else
+intervenes): writer floor 18, reader floor 17; no new sessions/messages
+column, rebuild or historical backfill. Every admitted `cause='act'` stop
+inserts its immutable admission inside the existing Core transaction through
+`sessions._record_stop`: stop ID, exact target and original witness,
+`intent_kind` (`core_act` or `native_act`), actual actor, code-declared entry
+point, verified App door when present, `requester_json` where an initiating
+actor was already verified, and `finish_mode` (`immediate` or `after_turn`).
+Existing native cleanup, replacement, conflict, guard retry and named-drain
+acts use the same insertion as evidence-only `native_act`, with no invented
+agent admission. `sessions.record_stop_actuation` alone records arming
+boundary, raw native completion, actual attempts and observed results; Room
+exposes `Room.stop_receipt(stop_id)`, paged `Room.stop_receipts(session_id, ...)`
+and the exact-target pending read. `last_stop` stays the covering stop record.
+
+A self-close by the admitted session actor of that exact session (including
+its quick-seal member) is `after_turn`: closing cards, `close_on_done` and
+explicit self `seat close` return accepted/deferred instead of synchronously
+waiting for passing Mail, native end or drain. Claude's close RPC records the
+generation/spool identity and physical stdout byte boundary and requires a
+complete main-chain result starting at or after it; Neon arms the exact
+current-generation message-row set (`passed_to`, `generation`, state
+`passing`/`passed`/`not known`, `native_id` present, `replied_at` NULL) in the
+same Core stop transaction and counts raw replies before the existing
+suppression fence. Positive completion commits with the durable output cursor
+in `record_output`, returning the ready stop ID and original target descriptor
+to the independent actuator task, which settles passing Mail, sets resident
+`closing` and runs the same `stop_generation`/drain. OpenCode self-close
+records the adapter's actual no-abort disposition and lets native execution
+finish with no completion pass; external OpenCode close still aborts and
+records the actual HTTP outcome. Other targets and native-owner cleanup stay
+immediate; passing-write settlement remains for immediate stops and actual
+actuation. Native attempts and outcomes are recorded by the native owner
+through `sessions.record_stop_actuation`, not by CLI printing.
+
+The receipt step follows the same Manager maintenance route only after Part
+C's carrier/schema/feature boundary completes: quiet actual holders, verified
+backup, exclusive `oc.sh engine schema-apply state`, durable readback (`v18` /
+`[18, 18, 17]`), then publish the feature and load/verify affected residents
+before accepted work. Source publication, schema application and loaded code
+are recorded separately; no compatibility shim, feature flag or missing-table
+fallback is added. A member that never replies leaves its receipt collecting
+until existing reconcile and idle eviction; an external close during a
+deferred final turn leaves the self-close receipt uncompleted or records the
+original target already absent. Receipt evidence is not coverage, an answer,
+process-exit proof or purge permission.
+
 ## Steering: `oc.sh steer`
 
 > Operational `oc.sh steer` / `oc.sh ask` client edges (`M2`) reconcile in `10d`. Dan's cut `[ap:U2PV19]` permanently removed `steer --offer` (`oc.sh ask` offers and Desk `oc.sh desk run --offer-token` stay).
@@ -1052,7 +1100,7 @@ Its `shows` is a display projection, not a lifecycle enum: a gone process wins; 
 `prompt open` or `waiting (requires action)` turn keeps that wording, followed by `not known`,
 then `waiting on WAKE` for a recorded ring. Otherwise a known turn projects `idle`, or `no prompt open`
 on Neon; the result is null when no turn or ring supplies a shown state.
-`passing_since`, `refused`, `last_stop` and `close_requested` are separate overlays, not aliases for `shows`;
+`passing_since`, `refused`, `last_stop` and `close_requested` are separate overlays, not aliases for `shows`; `last_stop` stays the covering stop record, not the stop-receipt history (`Room.stop_receipt` / `Room.stop_receipts`);
 each session's native transcript decoder (`claude_records`, `opencode_records`, `agy_records`) supplies its messages.
 `oc.sh peek --sid cc-…` selects a live or historical branch from recorded Room facts;
 it does not fall back to History after a live read error. `--original` requests the verified full
@@ -1372,8 +1420,8 @@ The legacy delivery-table file, Switchboard watches/housekeeping, per-runtime ma
 ## The one engine store and Room: `oc.sh room`
 
 Under Destination 2 (Database Design [ap:CQBBJZ]), all managed state lives in one SQLite store
-(`~/.local/state/opencode-companion/engine/engine.sqlite3`: core tables `programs`, `sessions`, `messages`, one-row
-`cutover`, plus module tables `prog_*`, `desk_*`, `alloc_*`, `proxy_exchanges`, `refusals_events`, `operations`,
+(`~/.local/state/opencode-companion/engine/engine.sqlite3`: core tables `programs`, `sessions`, `messages`,
+`session_stop_receipts`, one-row `cutover`, plus module tables `prog_*`, `desk_*`, `alloc_*`, `proxy_exchanges`, `refusals_events`, `operations`,
 `session_supervision`, etc., each owned by its declared module in `config/field_ownership.toml`).
 
 - **One read path (`Room` / `I-4`):** `oc.sh room` is the sole managed-state reader across programs, sessions,
