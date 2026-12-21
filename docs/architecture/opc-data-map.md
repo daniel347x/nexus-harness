@@ -3,16 +3,18 @@
 **Beacon tags:** `opc-data-map`, `opc-engine`, `opc-room-api`.
 **Related diagrams:** [stores and retention](opc-stores.md) (`opc-stores`), [program core](opc-program-core.md) (`opc-program-core`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Desk rulings](opc-desk-rulings.md) (`opc-desk-rulings`), [seat allocator](opc-allocator.md) (`opc-allocator`), [host store](opc-host-store.md) (`opc-host-store`).
 **Status:** Launch Phase B After view over `061241482`: state v11 retains the accepted nullable Step 11 `stop_note` after Step 10 `app_act`, with 52 session columns and 51 non-secret Room columns. The existing sessions.stop CAS owns the current note; there is no history table, default or index. Context Split A live overlays, published Split B routing, Mail and all unrelated ownership remain unchanged. The inventory's other subsystem counts retain their cited baseline; this source view is not live activation evidence.
+**WAL file-size policy:** `[ap:D6Q8XM]` rev 3 adds `Store.open`'s 64 MiB reset limit without changing the busy bound or SQLite's checkpoint ownership. This source view does not claim live activation.
 
-One SQLite file (`engine.sqlite3`, WAL, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `Store.open` F1 live-store refusals and U8-P9 shared `<store>.maintenance.lock` flock) holds every managed-state table under single-module write authorization (`Store.write`). Every managed-state read flows through **one** read path (`scripts/engine/room.py` `Room`, `131` public methods, `I-4`). There is **zero** `records` table (`[ap:ERM79I]`), **zero** Switchboard or Docket table (`[ap:U2PV19]`), and **zero** removed `[ap:95BZJ7]` or `[ap:CDRNX9]` table.
+One SQLite file (`engine.sqlite3`, WAL, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `Store.open` F1 live-store refusals and U8-P9 shared `<store>.maintenance.lock` flock) holds every managed-state table under single-module write authorization (`Store.write`). Write-lock waiting has one bound, `BUSY_SECONDS` = 30 s, on every engine connection. `Store.open` sets it through `sqlite3.connect(timeout=BUSY_SECONDS)` and `PRAGMA busy_timeout`, and then runs its WAL, `synchronous = FULL`, `journal_size_limit = WAL_LIMIT` (64 MiB) and `foreign_keys` pragmas. `Store.reader` sets it through `sqlite3.connect(timeout=BUSY_SECONDS)` alone and runs none of `Store.open`'s pragmas. `patience()` is a per-process override with no production caller. A `BEGIN IMMEDIATE` that cannot take the writer lock within that bound raises `database is locked`. Checkpointing is SQLite's automatic PASSIVE checkpoint (default `wal_autocheckpoint`, 1,000 pages), run after COMMIT by whichever connection committed. No engine code checkpoints the store; the reused WAL file is truncated to at most 64 MiB at each log reset. This is file-size policy, not a fairness guarantee. Every managed-state read flows through **one** read path (`scripts/engine/room.py` `Room`, `131` public methods, `I-4`). There is **zero** `records` table (`[ap:ERM79I]`), **zero** Switchboard or Docket table (`[ap:U2PV19]`), and **zero** removed `[ap:95BZJ7]` or `[ap:CDRNX9]` table.
 
 ## 1. The one store (`Store`), write authorization, extension fillers, and `Room` (`I-4`)
 
 ```mermaid
 flowchart TB
     subgraph AUTH["Store Authority · scripts/engine/store.py + config/field_ownership.toml"]
-        OPEN["Store.open(path=None, create=False) / Store.reader / Store.memory<br/>F1 live-store refusals (/mnt/, test process, unadmitted checkout)<br/>U8-P9 shared non-blocking flock on <store>.maintenance.lock<br/>(refuses store_maintenance on exclusive lock; store_missing unless create=True)<br/>validates every engine_schema row vs static SCHEMA_CODE_VERSIONS<br/>(23 kept + 23 retired until C7 step 7c) -> StoreError | StaleBuildError"]
+        OPEN["Store.open(path=None, create=False) / Store.reader / Store.memory<br/>F1 live-store refusals (/mnt/, test process, unadmitted checkout)<br/>U8-P9 shared non-blocking flock on <store>.maintenance.lock<br/>(refuses store_maintenance on exclusive lock; store_missing unless create=True)<br/>validates every engine_schema row vs static SCHEMA_CODE_VERSIONS<br/>(23 kept + 23 retired until C7 step 7c) -> StoreError | StaleBuildError<br/>one busy bound, 30 s on every connection: Store.open connect(timeout=BUSY_SECONDS) + PRAGMA busy_timeout;<br/>Store.reader connect(timeout=BUSY_SECONDS) only, none of Store.open's pragmas<br/>Store.open: WAL · synchronous=FULL · foreign_keys=ON · journal_size_limit = 64 MiB (WAL_LIMIT)"]
         WRITE["Store.write(module | composition) inside BEGIN IMMEDIATE<br/>20 write modules (MODULES) · 17 ALLOWED_MODULE_COMPOSITIONS<br/>(5 ALLOWED_MODULE_PAIRS: alloc+state · desk+state · operations+state ·<br/>purge+state · state+supervision; desk combines with state or close-filler modules; warm solo)<br/>exact-table or <module>_ prefix SQLite authorizer · post-COMMIT state.wake"]
+        CKPT["SQLite automatic PASSIVE checkpoint (wal_autocheckpoint default 1000 pages)<br/>run after COMMIT by the committing connection, without the writer lock<br/>no engine checkpoint caller · WAL file truncated to 64 MiB at each log reset"]
         FILL["7 Registered [[extension_fillers]] (config/field_ownership.toml)<br/>F1 login (X1,X3,X4,X13,X15) · F2 purge (X6,X12) · F3 alloc (X1,X7) ·<br/>F4 app (X14) · F5 supervision (X1,X2,X3,X5,X6,X13,X19,X20) ·<br/>F6 desk (X8,X14,X18) · F8 operations (X1,X5,X7,X21)"]
     end
 
@@ -35,6 +37,7 @@ flowchart TB
     end
 
     OPEN --> WRITE
+    WRITE -. "after COMMIT" .-> CKPT
     FILL -. "run inside core tx" .-> WRITE
     WRITE --> T_ST
     WRITE --> T_OPS
