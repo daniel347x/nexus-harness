@@ -1484,9 +1484,9 @@ with `oc.sh archive_daily --status`; a guide's commissioning record is not proof
 The current `run_daily` order is:
 
 1. Read all programs and active program Keep marks through Room. For each open program,
-   `_plan_and_cut_open_program` reads NEXUS freeze facts and the logical-open `Room.open_sessions`
-   inventory: active and idle-parked rows, including OpenCode with process not known;
-   everyday-parked rows are outside this inventory. A missing or unresolved socket holds the
+   `_plan_and_cut_open_program` reads NEXUS freeze facts and the `Room.running_sessions`
+   inventory (`live_state = 'running'`, including rows with process not known);
+   stopped rows are outside this inventory. A missing or unresolved socket holds the
    candidates; a resolved socket holds a frozen root when it overlaps in either ancestry direction.
    Pins, contested freezes, register problems, failed verification and damaged cut-ledger facts
    are reported as holds. Selection is not restricted to full programs and has no size threshold.
@@ -2021,8 +2021,8 @@ usage answer (failed or partial reads are `not known`, never free capacity), hon
 `closed_families`, `programs.excluded_families`, and the declared ladders (`alloc_ladders` / `alloc_ladder_rungs`).
 Background admission uses `background_seat_policy` (`neon_allowed` / `check_launch` over
 `config/allocator-providers.json`'s `background_work` table plus one-hop parent/fork-source `seat` and `row`, zero
-dedicated DB table). Kimi's R17 gate counts active OpenCode rows for its pool inside the start transaction against the
-declared concurrency limit; idle and everyday parks are excluded. A parked resume rechecks the stored birth pool.
+dedicated DB table). Kimi's R17 gate counts running OpenCode rows (`Room.running_sessions`) for its pool inside the start transaction against the
+declared concurrency limit; stopped rows are excluded. Resuming a stopped OpenCode session rechecks the stored birth pool.
 Dan's three protections (Claude cap 50, D5 quota admission, Manager fork limit 12) are read
 from `scripts/.oc_config.json` at the start act. OpenRouter cash is closed at C7 under Dan `[ap:IS1M0D]`. See
 [subscription-providers.md](subscription-providers.md).

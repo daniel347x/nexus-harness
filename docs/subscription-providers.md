@@ -69,7 +69,7 @@ The chooser applies each program's temporary pool closures from `Room.allocator(
 
 Move on only for the chooser's named pre-effect refusal. A provider error after a session exists is not silently retried on a different pool. An explicit model choice still obeys the program's closures and admission.
 
-Kimi's R17 gate counts active OpenCode rows for its pool **inside the start transaction**, against the provider entry's declared concurrency limit. Both idle and everyday parks leave that count; it is not a count of busy model turns. Resume from a park rechecks the stored birth pool's gate without rewriting `pool` or `pool_read`. The Claude cap of 50, D5 quota admission and Manager fork limit of 12 remain the start owner's protections, read from `scripts/.oc_config.json` at the act, not copied into a prompt or chooser.
+Kimi's R17 gate counts running OpenCode rows (`Room.running_sessions`) for its pool **inside the start transaction**, against the provider entry's declared concurrency limit. Stopped rows leave that count and hold no slot; it is not a count of busy model turns. Resuming a stopped OpenCode session through `sessions.mark_running` rechecks the stored birth pool's gate without rewriting `pool` or `pool_read`. The Claude cap of 50, D5 quota admission and Manager fork limit of 12 remain the start owner's protections, read from `scripts/.oc_config.json` at the act, not copied into a prompt or chooser.
 
 OpenRouter cash is closed at C7 under Dan's [ap:IS1M0D]. That is not a ban on a later authorized return. Company-facing exclusions come from their declared program facts, not an engine-name assumption.
 

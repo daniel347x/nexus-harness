@@ -10,8 +10,8 @@ and `store_modules = ["alloc"]`.
     enforces Desk D-368's 5-step fail-closed OpenRouter check against `openrouter_min_remaining_usd`
     (zero stored balance, zero code default, zero env override); enforces Kimi R17's
     `unclosed_sessions` gate identifier via `allocator_providers.pool_start_gate(pool)`, counting
-    `Room.active_sessions(engine='opencode', pool)` inside the transaction (`pool_at_limit`).
-  - OpenCode resume from a park rechecks the stored birth pool; idle and everyday parks hold no slot.
+    `Room.running_sessions(engine='opencode', pool)` inside the transaction (`pool_at_limit`).
+  - OpenCode resume from stopped (`sessions.mark_running`) rechecks the stored birth pool; stopped rows hold no slot.
 - `X1` (`phase="record"`):
   - OpenCode `mode="start"` only (with non-null `session`): records F3's immutable birth columns
     `sessions.pool` and `sessions.pool_read` inside the enclosing `"state"` transaction. Zero writes
