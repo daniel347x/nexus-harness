@@ -1223,7 +1223,7 @@ async def move_root_to(
 
 async def _direct_child_ids(wf: Any, dock_id: str) -> list[str]:
     """Read direct child UUIDs of a cut Dock from cache fail-closed."""
-    reply = await jcall(wf, "node", "children", {"node_handle": dock_id})
+    reply = await jcall(wf, "node", "children", {"root_handle": dock_id})
     raw_children = reply.get("children")
     if raw_children is None:
         raw_children = reply.get("rows")

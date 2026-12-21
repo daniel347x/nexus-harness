@@ -119,6 +119,31 @@ class FakeWF:
         return json.dumps(spec)
 
 
+def _children_daemon_contract(children: list[dict[str, Any]]):
+    """node.children as the NEXUS daemon validates it (params_schema: root_handle required, no other key).
+
+    The reply for a wrong key is the daemon's own live refusal (12-21: ``{"node_handle": ...}`` was refused
+    with missing_parameter/forbidden_parameter), so a caller that drifts from the contract fails here as it
+    fails live, instead of a params-blind fake returning children anyway.
+    """
+
+    def _handle(params: dict[str, Any]):
+        extra = sorted(k for k in params if k != "root_handle")
+        if "root_handle" not in params or extra:
+            return {
+                "success": False,
+                "operation": "node.children",
+                "error": {
+                    "code": "missing_parameter" if "root_handle" not in params else "forbidden_parameter",
+                    "message": f"missing required parameter 'root_handle'; forbidden parameter(s) {extra}; allowed parameters: ['root_handle']",
+                },
+            }
+        return {"success": True, "cache_backed": True, "root": {"id": params["root_handle"], "name": "Cut Dock"},
+                "child_count": len(children), "children": children}
+
+    return _handle
+
+
 def _scry_live(nodes: dict[str, tuple[str, str | None]]):
     def _handle(params: dict[str, Any]):
         h = params["root_handle"]
@@ -630,18 +655,26 @@ def test_export_cut_dock_refuses_unfrozen_child(tmp_path: Path, monkeypatch) -> 
                 "registered_without_mark": [],
                 "frozen_roots": [{"root": "u-c1"}],
             },
-            ("node", "children"): {
-                "success": True,
-                "children": [{"id": "u-c1", "name": "Frozen"}, {"id": "u-c2", "name": "LiveUnfrozen"}],
-            },
+            ("node", "children"): _children_daemon_contract(
+                [{"id": "u-c1", "name": "Frozen"}, {"id": "u-c2", "name": "LiveUnfrozen"}],
+            ),
         })
         with pytest.raises(C.CutRefused) as exc:
             run(C.export_cut_dock(wf, "[ap:DOCK02]", apply=True, store=store, env=env, ledger=ledger, library_dir=tmp_path))
         assert exc.value.code == "unfrozen_child_in_cut_dock"
+        assert [p for _, verb, p in wf.calls if verb == "children"] == [{"root_handle": "u-dock"}]
         assert "u-c2" in exc.value.message
         assert not any(verb in ("export", "delete") for _, verb, _ in wf.calls)
     finally:
         store.close()
+
+
+def test_direct_child_ids_calls_node_children_by_root_handle() -> None:
+    # The export reads the cut Dock's direct children through node.children, whose only parameter is
+    # root_handle; the 12-21 Sample Swarm export was refused live when this call sent node_handle.
+    wf = FakeWF({("node", "children"): _children_daemon_contract([{"id": "u-c1", "name": "Frozen"}])})
+    assert run(C._direct_child_ids(wf, "u-dock")) == ["u-c1"]
+    assert wf.calls == [("node", "children", {"root_handle": "u-dock"})]
 
 
 def test_malformed_ledger_line_refuses(tmp_path: Path) -> None:
