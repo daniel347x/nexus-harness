@@ -335,7 +335,7 @@ def test_run_open_waits_with_watch_armed_and_rechecks_after_wake(world, product,
     assert result["code"] == 1 and result["reason"] == "Exact later observation"
 
 
-def test_complete_digest_report_is_lossless_and_never_settles_original(world, product, tmp_path):
+def test_complete_digest_report_is_lossless_and_never_settles_original(world, product, tmp_path, record_property):
     store, room, original = world
     captures = []
     def start(store, room, **kw):
@@ -359,6 +359,14 @@ def test_complete_digest_report_is_lossless_and_never_settles_original(world, pr
     assert report["ref"] == "[ap:REPORT]" and report["state"] == "waiting"
     assert _row(store, original["id"])["state"] == "waiting"
     assert not (tmp_path / OP / "2").exists()
+    # The receipt retains this real isolated production example after runner scratch is removed.
+    record_property("away_operation", OP)
+    record_property("away_member_ids", json.dumps([original["id"]]))
+    record_property("away_chunk_count", 1)
+    record_property("away_packet_sha256", result["packet_hash"])
+    record_property("away_captured_report", captures[0])
+    record_property("away_writer_inputs", json.dumps(room.messages(sender=product.ACTOR)["items"]))
+    record_property("away_writer_session", json.dumps(room.session("agy-writer", live=False)["data"]))
     again = product.run(store, env={}, scratch_root=tmp_path,
                         start_writer=lambda *a, **k: pytest.fail("report already exists"))
     assert again["code"] == 0 and len(captures) == 1
