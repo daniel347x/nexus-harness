@@ -103,7 +103,7 @@ def _setup_store() -> tuple[Store, Room]:
 
 
 def test_birth_writes_programs_row(monkeypatch):
-    """Birth writes programs.birth + sessions.seat(case 3, seat_number=1, first_input=M1) in ONE tx."""
+    """Birth commits programs.birth first, then sessions.seat(case 3, seat_number=1, first_input=M1)."""
     store, room = _setup_store()
     try:
         backend_calls: list[Any] = []
@@ -505,17 +505,19 @@ def test_no_swallowed_failure(tmp_path, monkeypatch):
     finally:
         stale_store.close()
 
-    # Mid-tx failure inside birth_program rolls back the entire single transaction (zero partial programs row).
+    # P3: a queue failure rolls back only seating; the already-born program remains open.
     store, room = _setup_store()
     try:
         interrupted: list[str] = []
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: (200, {"id": "ses_rollback"}))
         monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (interrupted.append(sid), (200, {"ok": True}))[1])
 
-        def boom_queue(_tx):
-            raise RuntimeError("queue write boom")
+        failure = RuntimeError("queue write boom")
 
-        with pytest.raises(RuntimeError, match="queue write boom"):
+        def boom_queue(_tx):
+            raise failure
+
+        with pytest.raises(RuntimeError, match="queue write boom") as caught:
             oc_launch.birth_program(
                 program="[ap:ROLL01]",
                 kind="full",
@@ -529,9 +531,11 @@ def test_no_swallowed_failure(tmp_path, monkeypatch):
                 catalog=_CATALOG,
                 env=mgr_env,
             )
-        # Entire transaction rolled back: zero programs row and zero sessions row left behind.
-        assert room.program("[ap:ROLL01]", live=False)["ok"] is False
+        assert caught.value is failure
+        assert room.program("[ap:ROLL01]", live=False)["data"]["lifecycle"] == "open"
+        assert room.seat("program:[ap:ROLL01]")["data"]["holder"] is None
         assert room.session("ses_rollback", live=False)["ok"] is False
+        assert store.read("SELECT id FROM messages WHERE key = 'birth:[ap:ROLL01]:ses_rollback'") == []
         assert interrupted == ["ses_rollback"]
     finally:
         store.close()
