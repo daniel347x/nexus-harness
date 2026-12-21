@@ -1,7 +1,8 @@
 """Proofs P3a and P3b (spec [ap:UM0IN6] rev 2, §5 Proof P3): lock-resilient exited() drain,
 Room.neon_input_turn wakeup, and real Neon process=None non-resident live_replacement replay/drain proof.
 
-Written RED against cb0cc174d / 7d8827d3a before Items 2 and 3 exist:
+The P3 red run used b5b7e9572: Item 2 was present, while the Item 3 seams still
+matched the old 7d8827d3a behavior:
 - P3a drives real Host/NativeSession/Native/channels.Process with real child processes and FIFOs/spools.
   A typed SQLITE_BUSY (sqlite_errorcode = sqlite3.SQLITE_BUSY, sqlite_errors.is_sqlite_locked == True) is
   injected at session_writers.record_drained for determinism while the real DB commit and process
@@ -1051,6 +1052,17 @@ def test_p3b_neon_nonresident_live_replacement_replays_spool_frames_without_acti
                 )
             await _wait_for(ready.exists, timeout=5.0)
 
+            real_stop = close_task.stop_generation
+
+            async def stop_and_reap(owner, session_id, generation, **kwargs):
+                result = await real_stop(owner, session_id, generation, **kwargs)
+                if session_id == g1["exec_id"] and generation == 1:
+                    # The positive pgrp proof needs our private child reaped, not
+                    # merely a readable pidfd whose callback is still queued.
+                    await g1["process"].wait()
+                return result
+
+            monkeypatch.setattr(close_task, "stop_generation", stop_and_reap)
             res = await h.antigravity.resume(
                 execution_id=g1["exec_id"],
                 expect_generation=1,

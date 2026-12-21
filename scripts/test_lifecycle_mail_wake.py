@@ -18,6 +18,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from claude_headless import host as host_mod
 import engine.state as state
 from engine import identity
 from engine.msg.store import Mail, _ReadOnlyTxView
@@ -147,12 +148,18 @@ def world(tmp_path, monkeypatch):
             "VALUES (1, 'open', '2026-12-21T00:00:00Z', 'private-test', 1)"
         )
     _seed(store, MANAGER, engine="opencode", role="manager", seat="role:primary")
+    projection_host = host_mod.Host(
+        root=tmp_path / "projection-host", socket_path=tmp_path / "projection.sock",
+        engine_store=store,
+    )
     try:
         yield SimpleNamespace(
             store=store, room=Room(store), proc=proc, boot=boot,
-            tmp=tmp_path, x20=x20, monkeypatch=monkeypatch,
+            tmp=tmp_path, x20=x20, monkeypatch=monkeypatch, projection_host=projection_host,
         )
     finally:
+        projection_host.antigravity._hook_executor.shutdown(wait=True)
+        projection_host.close_stores()
         store.close()
 
 
@@ -506,7 +513,7 @@ def _projector(world, *, neon=False):
             "UPDATE sessions SET spool = ?, read_offset = 0, drained_generation = NULL WHERE id = ?",
             (str(spool), sid),
         )
-    host = SimpleNamespace(engine_store=world.store, stopping=False, sessions={})
+    host = world.projection_host
     kwargs = dict(
         sid=sid, execution_id=sid, generation=1, process=object(),
         spool_path=str(spool), run_dir=str(world.tmp),

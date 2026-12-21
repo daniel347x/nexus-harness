@@ -455,7 +455,7 @@ def test_unobserved_end_resumes_on_new_boot_id_refuses_same_boot(tmp_path):
 def test_neon_stdout_operational_error_withholds_drain_preserves_offset_and_cleans_up(
     tmp_path, monkeypatch, caplog
 ):
-    """A sqlite3.OperationalError in Neon stdout stops offset/checkpoint advancement and withholds record_drained + X12 release."""
+    """A non-lock SQLite error fails pending RPCs immediately and withholds drain and X12 release."""
     from engine.purge.fillers import on_purge_fence
 
     caplog.set_level(logging.ERROR, logger=antigravity.logger.name)
@@ -542,7 +542,9 @@ def test_neon_stdout_operational_error_withholds_drain_preserves_offset_and_clea
             def fail_second_output(tx, **kwargs):
                 calls["n"] += 1
                 if calls["n"] == 2:
-                    raise sqlite3.OperationalError("database is locked")
+                    error = sqlite3.OperationalError("database is locked")
+                    error.sqlite_errorcode = sqlite3.SQLITE_ERROR
+                    raise error
                 return real_record_output(tx, **kwargs)
 
             monkeypatch.setattr(session_writers, "record_output", fail_second_output)
@@ -570,8 +572,9 @@ def test_neon_stdout_operational_error_withholds_drain_preserves_offset_and_clea
 
             # In-memory cleanup still completed cleanly.
             assert pending_fut.done()
-            with pytest.raises(RuntimeError, match="Neon process exited before RPC response"):
+            with pytest.raises(host_mod.SendBusy, match="OperationalError: database is locked") as failed:
                 pending_fut.result()
+            assert failed.value.code == "reader_failed"
             assert sess.pending == {}
             assert sess.control_rpcs == set()
             assert sess.drained_event.is_set()
