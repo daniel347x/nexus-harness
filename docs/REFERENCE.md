@@ -1376,8 +1376,11 @@ Under Destination 2 (Database Design [ap:CQBBJZ]), all managed state lives in on
   `engine.state.sessions.declare_socket`); `oc.sh seat close ‹S›` and `oc.sh room close ‹S›` close sessions.
 - **State schema activation:** `oc.sh engine schema-apply state [--json]` opens the store under its exclusive
   maintenance hold, applies the kept state schema, reads back the durable version and both floors plus foreign-key
-  enforcement, and closes. Exit 0 means `v13` (13/13/13); `unchanged` means 12/12/12; `not_known` means the
-  readback failed. `store_in_use` means the hold refused and no schema work ran. Publication, the verified daily
+  enforcement, and closes. Exit 0 means `v<target>`: the durable version and both floors match the kept
+  `SCHEMA_CODE_VERSIONS['state']` target, with foreign keys enabled. `unchanged` means the durable row matches
+  the pre-apply row instead of that target and exits 1. `not_known` means no verified target or unchanged
+  verdict was established; a captured apply error remains in the receipt even if the final row matches the target.
+  `store_in_use` means the exclusive open refused and no schema work ran. Publication, the verified daily
   Group N snapshot, stop/start ordering and recovery are the separate Floor-13 procedure in [ap:AZQ9CC] §§4–5;
   publication alone does not apply it. See [the data map](architecture/opc-data-map.md).
 - **Retired:** the old Program Core overlay (`engine/meta`), the Switchboard (`engine/switchboard`), automatic
