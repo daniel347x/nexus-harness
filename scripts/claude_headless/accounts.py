@@ -1045,7 +1045,7 @@ def _read_login_preflight_candidate(
 #   id=opc@prepare_claude_preflight,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Host-side bound-login preflight outside SQLite: passes each candidate's just-read loginExpiresAt into the coherent bound reader and carries bound.access verbatim. Fork affinity requires known subscription room, naming parent login access lapsed or parent login access grant_expired before the existing profile/quota reasons; preserves selected-login fallback and same-parent reuse with the recorded role and app_act.,
+#   comment=Resolve bound-login preflight with optional pre-read selected_login so the host's default-executor callback touches no engine store. Preserve loginExpiresAt and bound.access, fork affinity and selected-login fallback, recorded role and app_act; direct callers without selected_login still read Room.login_selection.,
 # ]
 def prepare_claude_preflight(
     engine_store: Any,
@@ -1060,8 +1060,9 @@ def prepare_claude_preflight(
     bound_usage_reader: Callable[[str | None], dict[str, Any]] | None = None,
     config_path: str | os.PathLike[str] | None = None,
     app_act: str | None = None,
+    selected_login: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
-    """Carry bound access facts outside SQLite and retain the explicit lapse or grant-expiry affinity reason."""
+    """Use an optional pre-read selection and retain bound access and explicit affinity reasons."""
     if mode not in ("launch", "fork", "resume"):
         raise ValueError(f"unsupported Claude preflight mode: {mode!r}")
 
@@ -1072,7 +1073,7 @@ def prepare_claude_preflight(
     read_auth = auth_status if auth_reader is None else auth_reader
     read_bound = read_bound_usage_and_profile if bound_usage_reader is None else bound_usage_reader
 
-    sel_ans = Room(engine_store).login_selection()
+    sel_ans = Room(engine_store).login_selection() if selected_login is None else selected_login
     raw_sel = sel_ans.get("data") if sel_ans.get("ok") else None
     selected: Mapping[str, Any] | None = raw_sel if isinstance(raw_sel, Mapping) else None
 

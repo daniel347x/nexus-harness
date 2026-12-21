@@ -1491,7 +1491,7 @@ class Native:
         sid: str,
         execution_id: str,
         generation: int,
-        process: channels.Process,
+        process: channels.Process | None,
         spool_path: str,
         run_dir: str,
         run_scope: str | None = None,
@@ -1548,6 +1548,7 @@ class Native:
         self.control_rpcs: set[str] = set()
         self._replaying_load = False
         self._recorded_transcript_path: str | None = None
+        self.reader_error: str | None = None
 
     async def start_io(self) -> None:
         """Activate verified pidfd observation and launch writer, stdout, stderr, and exit tasks."""
@@ -1593,6 +1594,10 @@ class Native:
 
     async def rpc(self, method: str, params: dict[str, Any], *, rpc_id: str | None = None) -> Any:
         """Send one ACP setup/control JSON-RPC frame and await its correlated response directly."""
+        from .host import SendBusy
+
+        if self.reader_error is not None:
+            raise SendBusy("reader_failed", self.reader_error)
         identity = rpc_id or str(uuid.uuid4())
         frame = {"jsonrpc": "2.0", "id": identity, "method": method, "params": params}
         raw = (_canonical(frame) + "\n").encode("utf-8")
@@ -1814,7 +1819,7 @@ class Native:
     #   id=opc-manager@Native.send,
     #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=I-12 Neon write-and-answer: validates required delivery and the exact engine.sqlite3 passing/marked/witness row, uses native overlapping session/prompt for steer and the stored row's outstanding-reply hold for explicit queue, and answers written only once drain() empties Python's buffer; no prompt shadow, host receipts or subscriptions reads.,
+    #   comment=I-12 Neon write-and-answer: refuses reader_failed immediately and at the synchronous pre-write guard. Preserve delivery and passing-row witness validation, overlapping steering, the explicit queue's outstanding-reply hold and written only after zero-buffered FIFO drain; no prompt shadow or host receipts.,
     # ]
     async def send(
         self,
@@ -1827,6 +1832,8 @@ class Native:
         delivery: Any = None,
     ) -> dict[str, Any]:
         """Write one I-12 ACP prompt; native steering may overlap a prior prompt RPC."""
+        if self.reader_error is not None:
+            return {"status": "refused", "code": "reader_failed", "detail": self.reader_error}
         if delivery not in ("steer", "queue"):
             return {
                 "status": "refused",
@@ -1881,6 +1888,8 @@ class Native:
         frame_bytes = (_canonical(frame) + "\n").encode("utf-8")
 
         def pre_write_guard() -> tuple[str, str] | None:
+            if self.reader_error is not None:
+                return ("reader_failed", self.reader_error)
             if self.host.stopping:
                 return ("host_exiting", "host began shutdown before write")
             if not self.input_stream_known:
@@ -2045,10 +2054,42 @@ class Native:
     #   id=opc-neon-host@Native._project_frame,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Project ACP facts and permission acts with a commit predicate derived from writer arguments. Live tool calls, permission requests and prompt replies carry observation-time activity; chunks, usage, controls and replayed load do not add activity.,
+    #   comment=Share ACP fact classification between live two-phase _project_frame_async and synchronous process=None replay. Permission acts occur once before host-db commit-coupled fsync and record_output with typed lock retry. Live tool and prompt facts carry observation-time activity; replay and chunks fabricate no activity.,
     # ]
     def _project_frame(self, frame: Mapping[str, Any], end_offset: int) -> bool:
-        """Commit writer arguments or permission acts; live tool and prompt activity uses projection time."""
+        """Project through the shared classifier; process=None replay performs no permission act."""
+        output_args, permission_write, control_rpc_reply = self._frame_facts(frame)
+        if permission_write is not None:
+            self.writes.put_nowait({"kind": "permission", "data": permission_write})
+        committed = bool(output_args) or permission_write is not None
+        if committed:
+            self._record_output_commit(end_offset, **output_args)
+        self._resolve_rpc_reply(control_rpc_reply)
+        return committed
+
+    async def _project_frame_async(self, frame: Mapping[str, Any], end_offset: int) -> bool | None:
+        """Perform the permission act once, retrying only the idempotent durable commit."""
+        from .host import _run_db_step_with_lock_retry
+
+        output_args, permission_write, control_rpc_reply = self._frame_facts(frame)
+        if permission_write is not None:
+            self.writes.put_nowait({"kind": "permission", "data": permission_write})
+        committed = bool(output_args) or permission_write is not None
+        if committed:
+            completed, _ = await _run_db_step_with_lock_retry(
+                self.host,
+                lambda: (self.process.stdout.retained(), self._record_output_commit(end_offset, **output_args)),
+                label=f"Neon output {self.execution_id} generation {self.generation}",
+            )
+            if not completed:
+                return None
+        self._resolve_rpc_reply(control_rpc_reply)
+        return committed
+
+    def _frame_facts(
+        self, frame: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], bytes | None, tuple[str, bool, Any] | None]:
+        """Classify writer arguments, a permission act and a control result without DB work."""
         context_tokens: int | None = None
         context_window: int | None = None
         context_at: float | None = None
@@ -2090,7 +2131,7 @@ class Native:
             params = frame.get("params") if isinstance(frame.get("params"), Mapping) else {}
             options = params.get("options") if isinstance(params.get("options"), list) else []
             allow = next((item for item in options if isinstance(item, Mapping) and item.get("kind") == "allow_once"), None)
-            if allow is not None and self.input_stream_known and not self.host.stopping:
+            if allow is not None and self.process is not None and self.input_stream_known and not self.host.stopping:
                 response = {
                     "jsonrpc": "2.0",
                     "id": identity,
@@ -2119,15 +2160,13 @@ class Native:
                 # to sessions.model and holds nothing.
                 pass
 
-        if permission_write is not None:
-            self.writes.put_nowait({"kind": "permission", "data": permission_write})
         output_args = {key: value for key, value in {
             "context_tokens": context_tokens, "context_window": context_window, "context_at": context_at,
             "neon_replies": neon_replies if neon_replies else None, "activity_at": activity_at,
         }.items() if value is not None}
-        committed = bool(output_args) or permission_write is not None
-        if committed:
-            self._record_output_commit(end_offset, **output_args)
+        return output_args, permission_write, control_rpc_reply
+
+    def _resolve_rpc_reply(self, control_rpc_reply: tuple[str, bool, Any] | None) -> None:
         if control_rpc_reply is not None:
             id_str, is_err, payload = control_rpc_reply
             self.control_rpcs.discard(id_str)
@@ -2137,16 +2176,17 @@ class Native:
                     fut.set_exception(payload)
                 else:
                     fut.set_result(payload)
-        return committed
 
     # @beacon[
     #   id=opc-neon-host@Native.stdout,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Tail Neon stdout.bin through the durable-frame projector: usage, prompt replies and queued permission answers commit at their own ends under R32-1; chunks, setup futures and unparsable lines do not write. Successful EOF commits an uncommitted final end once, including trailing-line projection; reader or commit failure propagates without proving drain.,
+    #   comment=Tail Neon frames in order with once-only permission acts and commit-coupled fsync plus record_output on host-db. Memory chunks do no fsync or DB work; typed SQLite locks retry until clear or host stopping. Fatal reader errors surface immediately, fail pending RPCs and withhold drain; successful EOF flushes only an uncommitted tail.,
     # ]
     async def stdout(self) -> None:
-        """Project all lines, committing only durable frames and an uncommitted final end at successful EOF."""
+        """Project ordered lines with off-loop durable commits and visible fatal reader errors."""
+        from .host import SendBusy, _run_db_step_with_lock_retry
+
         buffer = bytearray()
         offset = self.process.stdout.offset
         uncommitted = False
@@ -2155,7 +2195,6 @@ class Native:
                 raw = await self.process.stdout.read(65536)
                 if not raw:
                     break
-                self.process.stdout.retained()
                 buffer.extend(raw)
                 while b"\n" in buffer:
                     line, _, remainder = buffer.partition(b"\n")
@@ -2167,7 +2206,10 @@ class Native:
                     except (UnicodeError, ValueError):
                         frame = None
                     if isinstance(frame, dict):
-                        uncommitted = not self._project_frame(frame, end_offset)
+                        committed = await self._project_frame_async(frame, end_offset)
+                        if committed is None:
+                            return
+                        uncommitted = not committed
                     else:
                         uncommitted = True
                     offset = end_offset
@@ -2179,22 +2221,31 @@ class Native:
                 except (UnicodeError, ValueError):
                     frame = None
                 if isinstance(frame, dict):
-                    uncommitted = not self._project_frame(frame, end_offset)
+                    committed = await self._project_frame_async(frame, end_offset)
+                    if committed is None:
+                        return
+                    uncommitted = not committed
                 else:
                     uncommitted = True
                 offset = end_offset
                 self.process.stdout.checkpoint = offset
             if uncommitted:
-                self._record_output_commit(offset)
-        except Exception as exc:
+                await _run_db_step_with_lock_retry(
+                    self.host,
+                    lambda: (self.process.stdout.retained(), self._record_output_commit(offset)),
+                    label=f"Neon EOF {self.execution_id} generation {self.generation}",
+                )
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            self.reader_error = f"{type(exc).__name__}: {exc}"
             logger.error(
-                "Neon stdout reader failed for %s generation %s at offset %s: %s: %s",
-                self.execution_id,
-                self.generation,
-                offset,
-                type(exc).__name__,
-                exc,
+                "Neon stdout reader failed for %s generation %s at offset %s: %s",
+                self.execution_id, self.generation, offset, self.reader_error,
             )
+            for fut in self.pending.values():
+                if not fut.done():
+                    fut.set_exception(SendBusy("reader_failed", self.reader_error))
             raise
 
     async def stderr(self) -> None:
@@ -3477,7 +3528,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._handle_hook,
     #   slice_labels=opc-neon-host,opc-delete-guard,opc-host-core,
     #   kind=ast,
-    #   comment=Validate Neon hook identity by generation and binding, retain active-hook ownership and transcript-path CAS, and stop a confirmed path conflict without inventing lifecycle state. Preserve private-workspace hooks, delete-guard admission and the existing delivery queue.,
+    #   comment=Validate Neon hook identity and track the whole coroutine for warm drain. Run memoized transcript-path CAS with typed lock retry and PreToolUse delete-guard on host-db; reserve neon-hook workers for strictly local DeliveryQueue work. Preserve conflict-stop actuation, private workspace hooks and hook replies.,
     # ]
     async def _handle_hook(
         self,
@@ -3487,8 +3538,8 @@ class Runtime:
         binding: str,
         raw: str,
     ) -> dict[str, Any]:
-        """Verify Neon generation hook binding and execute one hook off-loop under the generation lock."""
-        from .host import SendBusy
+        """Keep hook DB work on host-db and local delivery work on the hook executor."""
+        from .host import SendBusy, _run_db_step_with_lock_retry
 
         if not isinstance(execution_id, str) or not execution_id.strip():
             raise SendBusy("invalid_argument", "execution_id must be a non-empty string")
@@ -3534,7 +3585,7 @@ class Runtime:
         if not isinstance(payload, dict):
             raise SendBusy("invalid_argument", "Neon hook payload must be a JSON object")
 
-        def _run_hook() -> tuple[dict[str, Any], dict[str, Any] | None]:
+        async def _run_hook() -> tuple[dict[str, Any], dict[str, Any] | None]:
             event_name = payload.get("hookEventName")
             if (
                 event_name in ("PreInvocation", "PreToolUse")
@@ -3555,56 +3606,59 @@ class Runtime:
                         path_err,
                     )
                 elif sess._recorded_transcript_path != validated_tpath and self.host.engine_store is not None:
-                    conflict_msg: str | None = None
-                    conflict_info: dict[str, Any] | None = None
-                    with self.host.engine_store.write("state") as tx:
-                        ok = session_writers.record_transcript_path(
-                            tx,
-                            session=sess.execution_id,
-                            generation=sess.generation,
-                            transcript_path=validated_tpath,
-                        )
-                        if ok:
-                            sess._recorded_transcript_path = validated_tpath
-                        else:
-                            row = tx.execute(
-                                "SELECT generation, transcript_path, pid, pid_start, boot_id, run_scope "
-                                "FROM sessions WHERE id = ?",
-                                (sess.execution_id,),
-                            ).fetchone()
-                            if (
-                                row is not None
-                                and row["generation"] == sess.generation
-                                and row["transcript_path"] is not None
-                                and row["transcript_path"] != validated_tpath
-                            ):
-                                conflict_msg = (
-                                    f"conflicting transcript_path {validated_tpath!r} "
-                                    f"(recorded {row['transcript_path']!r}) for {sess.execution_id} "
-                                    f"generation {sess.generation}"
-                                )
-                                witness = (
-                                    sess.process.proof
-                                    if sess.process is not None and sess.process.proof is not None
-                                    else (
-                                        {
-                                            "pid": int(row["pid"]),
-                                            "pid_start": int(row["pid_start"]),
-                                            "boot_id": str(row["boot_id"]),
-                                        }
-                                        if row["pid"] is not None
-                                        and row["pid_start"] is not None
-                                        and row["boot_id"] is not None
-                                        else None
+                    def record_path() -> tuple[bool, str | None, dict[str, Any] | None]:
+                        conflict_msg: str | None = None
+                        conflict_info: dict[str, Any] | None = None
+                        with self.host.engine_store.write("state") as tx:
+                            ok = session_writers.record_transcript_path(
+                                tx, session=sess.execution_id, generation=sess.generation,
+                                transcript_path=validated_tpath,
+                            )
+                            if not ok:
+                                row = tx.execute(
+                                    "SELECT generation, transcript_path, pid, pid_start, boot_id, run_scope "
+                                    "FROM sessions WHERE id = ?",
+                                    (sess.execution_id,),
+                                ).fetchone()
+                                if (
+                                    row is not None
+                                    and row["generation"] == sess.generation
+                                    and row["transcript_path"] is not None
+                                    and row["transcript_path"] != validated_tpath
+                                ):
+                                    conflict_msg = (
+                                        f"conflicting transcript_path {validated_tpath!r} "
+                                        f"(recorded {row['transcript_path']!r}) for {sess.execution_id} "
+                                        f"generation {sess.generation}"
                                     )
-                                )
-                                conflict_info = {
-                                    "execution_id": sess.execution_id,
-                                    "generation": sess.generation,
-                                    "witness": witness,
-                                    "run_scope": sess.run_scope if sess.run_scope is not None else row["run_scope"],
-                                    "recorded_boot_id": sess.boot_id if sess.boot_id is not None else row["boot_id"],
-                                }
+                                    witness = (
+                                        sess.process.proof
+                                        if sess.process is not None and sess.process.proof is not None
+                                        else (
+                                            {"pid": int(row["pid"]), "pid_start": int(row["pid_start"]),
+                                             "boot_id": str(row["boot_id"])}
+                                            if row["pid"] is not None and row["pid_start"] is not None
+                                            and row["boot_id"] is not None else None
+                                        )
+                                    )
+                                    conflict_info = {
+                                        "execution_id": sess.execution_id,
+                                        "generation": sess.generation,
+                                        "witness": witness,
+                                        "run_scope": sess.run_scope if sess.run_scope is not None else row["run_scope"],
+                                        "recorded_boot_id": sess.boot_id if sess.boot_id is not None else row["boot_id"],
+                                    }
+                        return ok, conflict_msg, conflict_info
+
+                    completed, recorded = await _run_db_step_with_lock_retry(
+                        self.host, record_path,
+                        label=f"Neon transcript path {sess.execution_id} generation {sess.generation}",
+                    )
+                    if not completed:
+                        return ({"response_text": "{}"}, None)
+                    ok, conflict_msg, conflict_info = recorded
+                    if ok:
+                        sess._recorded_transcript_path = validated_tpath
                     if conflict_info is not None and conflict_msg is not None:
                         if event_name == "PreInvocation":
                             reply_obj: dict[str, Any] = {
@@ -3697,7 +3751,7 @@ class Runtime:
                         decision=decision,
                     )
 
-                decision = check_delete(
+                decision = await self.host.run_db(lambda: check_delete(
                     command,
                     cwd=cwd,
                     session=sess.execution_id,
@@ -3705,7 +3759,7 @@ class Runtime:
                     backend="antigravity",
                     call_id=call_id,
                     notice_sender=_notice_sender,
-                )
+                ))
                 if decision is not None:
                     if not isinstance(decision, Decision):
                         raise TypeError(
@@ -3729,12 +3783,13 @@ class Runtime:
                 if isinstance(sess.engine_session_id, str) and sess.engine_session_id:
                     if event_name == "PostToolUse" and not agy_delivery.workflowy_call(payload.get("toolCall")):
                         return ({"response_text": "{}"}, None)
-                    queue = agy_delivery.DeliveryQueue(
-                        sess.run_dir,
-                        sess.engine_session_id,
-                        lock=sess.hook_lock,
-                    )
-                    resp = agy_hooks.handle_hook(event_name, payload, queue=queue)
+                    def deliver() -> dict[str, Any]:
+                        queue = agy_delivery.DeliveryQueue(
+                            sess.run_dir, sess.engine_session_id, lock=sess.hook_lock,
+                        )
+                        return agy_hooks.handle_hook(event_name, payload, queue=queue)
+
+                    resp = await self.run_hook_thread(sess.execution_id, deliver)
                     return ({"response_text": json.dumps(resp, ensure_ascii=False)}, None)
                 return ({"response_text": "{}"}, None)
 
@@ -3743,7 +3798,7 @@ class Runtime:
         hook_done = asyncio.Event()
         self._active_hook_events.add(hook_done)
         try:
-            reply, conflict_info = await self.run_hook_thread(sess.execution_id, _run_hook)
+            reply, conflict_info = await _run_hook()
             if conflict_info is not None:
                 self._schedule_conflict_stop(conflict_info)
         finally:

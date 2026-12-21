@@ -56,10 +56,12 @@ class _EndedProcess:
 @pytest.fixture
 def world(tmp_path):
     store = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
-    host = SimpleNamespace(engine_store=store, stopping=False, sessions={})
+    host = host_mod.Host(root=tmp_path / "host", socket_path=tmp_path / "h.sock", engine_store=store)
     try:
         yield store, host
     finally:
+        host.antigravity._hook_executor.shutdown(wait=True)
+        host.close_stores()
         store.close()
 
 
@@ -224,7 +226,7 @@ def test_p3_live_tool_answer_precedes_its_cursor_commit(world, tmp_path, monkeyp
         return actual(tx, **kwargs)
 
     monkeypatch.setattr(sessions, "record_output", observed)
-    session._project_output_frame(_line(frame), 100)
+    asyncio.run(session._project_frame_async(frame, json.dumps(frame), 100))
     assert seen == [100] and _row(store, session)["read_offset"] == 100
 
 
@@ -250,7 +252,7 @@ def test_p3_first_settings_reply_confirms_model_before_cursor(world, tmp_path, m
             "sources": [{"source": "flagSettings"}],
         },
     }}
-    session._project_output_frame(_line(frame), 200)
+    asyncio.run(session._project_frame_async(frame, json.dumps(frame), 200))
     assert seen == ["anthropic/claude-opus-4-6"]
     row = _row(store, session)
     assert row["model"] == seen[0] and row["read_offset"] == 200

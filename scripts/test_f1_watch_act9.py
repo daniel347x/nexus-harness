@@ -273,7 +273,7 @@ def test_rev4_c33_real_watch_live_replacement_carries_and_same_file_hook(tmp_pat
             path_a = str(a / f"projects/slug/{first.sid}.jsonl")
             path_b = str(b / f"projects/slug/{first.sid}.jsonl")
             async def hook(sess, path):
-                sess._handle_hook_callback({
+                await sess._handle_hook_callback({
                     "type": "control_request", "request_id": "path-proof", "request": {
                         "subtype": "hook_callback", "callback_id": "transcript-path-guard",
                         "input": {"hook_event_name": "UserPromptSubmit", "session_id": sess.sid,

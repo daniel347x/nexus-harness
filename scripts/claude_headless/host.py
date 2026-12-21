@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
+import concurrent.futures
 from datetime import datetime
 import fcntl
 import hashlib
@@ -34,7 +35,7 @@ import struct
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, TypeVar
 import uuid
 
 _SCRIPTS = str(Path(__file__).resolve().parents[1])
@@ -46,6 +47,7 @@ from engine.state import StateRefused, sessions as session_writers
 from engine.state.process import BOOT_ID_PATH, PROC, _read_boot_id, capture_witness, read_process
 from engine.store import Store as EngineStore
 import seat_roles
+import sqlite_errors
 
 from . import accounts, adoption, channels, close_task, controls, launch as launch_mod, metrics
 from .delete_guard import check as check_delete
@@ -84,6 +86,32 @@ def _engine_activity_time(value: Any) -> float | None:
 
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+
+
+async def _run_db_step_with_lock_retry(
+    host: "Host", fn: Callable[[], _T], *, label: str,
+) -> tuple[bool, _T | None]:
+    """Retry only typed SQLite locks, yielding both the loop and the sole DB worker."""
+    delay = 0.5
+    warned = False
+    while True:
+        try:
+            return True, await host.run_db(fn)
+        except Exception as exc:
+            if not sqlite_errors.is_sqlite_locked(exc):
+                raise
+            if not warned:
+                logger.warning("%s waiting for SQLite lock: %s: %s", label, type(exc).__name__, exc)
+                warned = True
+            if host.stopping:
+                return False, None
+            await asyncio.sleep(delay)
+            if host.stopping:
+                return False, None
+            delay = min(delay * 2, 2.0)
+
 
 def _session_deleted(store: Any, sid: str, *, tx: Any = None) -> bool:
     """Read deletion only through its Room owner."""
@@ -478,6 +506,8 @@ class NativeSession:
         self.controls_pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._pending_control_subtypes: dict[str, str] = {}
         self._context_stream: dict[str, Any] | None = None
+        self._recorded_transcript_path: str | None = None
+        self.reader_error: str | None = None
         self._root_search_hooked: dict[str, str] = {}
         self._bash_in_flight: set[str] = set()
         self._readback_override: Callable[[], Any] | None = None
@@ -738,7 +768,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=I-12 Claude write-and-answer: requires explicit delivery ('steer'|'queue'), writes native priority:'later' for 'queue' and omits priority for 'steer' (never 'now'), verifies passing/marked/witness row in engine.sqlite3, runs §5.2 protected readback before NativeSession.writer's synchronous guard, clears both resident model confirmations when the store model is cleared, and answers written only once every frame byte is in the zero-buffered FIFO pipe (or refused / stdin_ended_mid_frame) with zero host receipts.,
+    #   comment=I-12 Claude write-and-answer: refuses reader_failed immediately and at the synchronous pre-write guard; preserves delivery priority, passing-row witness verification, protected readback and model clearing, and answers written only once every frame byte reaches the zero-buffered FIFO.,
     # ]
     async def send(
         self,
@@ -752,6 +782,8 @@ class NativeSession:
         catalog: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Deliver one I-12 claimed message to Claude stdin; keeps zero host receipts."""
+        if self.reader_error is not None:
+            return {"status": "refused", "code": "reader_failed", "detail": self.reader_error}
         if delivery not in ("steer", "queue"):
             return {
                 "status": "refused",
@@ -851,6 +883,8 @@ class NativeSession:
         frame_bytes = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
 
         def pre_write_guard() -> tuple[str, str] | None:
+            if self.reader_error is not None:
+                return ("reader_failed", self.reader_error)
             if self.host.stopping:
                 return ("host_exiting", "host began shutdown before write")
             if not self.input_stream_known:
@@ -922,6 +956,8 @@ class NativeSession:
         request_id: str | None = None,
     ) -> dict[str, Any]:
         """Pure native control sender; IPC dispatch records requested effort after a successful apply_effort reply."""
+        if self.reader_error is not None:
+            raise SendBusy("reader_failed", self.reader_error)
         if subtype == "set_model":
             raise coded(ValueError("set_model control is deleted; start a new generation"), UNKNOWN_METHOD)
         if not self.input_stream_known:
@@ -980,8 +1016,12 @@ class NativeSession:
         # If _project_frame already applied this get_settings response in frame order (and a
         # subsequent frame in the same chunk may already have cleared it), never re-confirm.
         if self.applied_model is None and not getattr(self, "_initial_settings_applied", False):
-            self._initial_settings_applied = True
-            self._apply_initial_settings_reply(reply)
+            completed, _ = await _run_db_step_with_lock_retry(
+                self.host, lambda: self._apply_initial_settings_reply(reply),
+                label=f"Claude initial settings {self.execution_id} generation {self.generation}",
+            )
+            if completed:
+                self._initial_settings_applied = True
 
     def verify_model_witness(self, model: Any, *, api_error: bool = False) -> bool:
         """Return True iff executed model positively differs from applied readback (triggers CAS clear_model)."""
@@ -1118,13 +1158,14 @@ class NativeSession:
     #   id=opc-claude-host-sessions@NativeSession._handle_hook_callback,
     #   slice_labels=opc-claude-host-sessions,opc-delete-guard,
     #   kind=ast,
-    #   comment=Handle Claude hook_callback control_requests for registered UserPromptSubmit and PreToolUse hooks: records sessions.transcript_path via record_transcript_path (blocking with event-aware hook_response and terminating on a session_id mismatch or when the writer refuses a different or unreadable transcript file; a same-file spelling from a cross-login resume is accepted) and runs root-search plus delete-guard checks on PreToolUse.,
+    #   comment=Handle UserPromptSubmit and PreToolUse once per frame: memoize a committed transcript path per generation and retry typed SQLite locks on host-db; run delete-guard work on that same worker. Preserve event-aware conflict denial and termination, same-file CAS acceptance and root-search checks.,
     # ]
-    def _handle_hook_callback(self, event: Mapping[str, Any]) -> None:
+    async def _handle_hook_callback(self, event: Mapping[str, Any]) -> bool:
+        """Answer one hook after off-loop path verification and delete-guard work."""
         request = event.get("request") if isinstance(event.get("request"), Mapping) else {}
         rid = event.get("request_id")
         if not isinstance(rid, str):
-            return
+            return True
         hook_input = request.get("input") if isinstance(request.get("input"), Mapping) else {}
         hook_event = hook_input.get("hook_event_name")
 
@@ -1142,16 +1183,27 @@ class NativeSession:
                     {"request_id": rid},
                 )
                 self.process.terminate()
-                return
+                return True
             tpath = hook_input.get("transcript_path")
-            if isinstance(tpath, str) and tpath.strip() and self.host.engine_store is not None:
-                with self.host.engine_store.write("state") as tx:
-                    ok = session_writers.record_transcript_path(
-                        tx,
-                        session=self.execution_id,
-                        generation=self.generation,
-                        transcript_path=tpath.strip(),
-                    )
+            if (
+                isinstance(tpath, str) and tpath.strip() and self.host.engine_store is not None
+                and tpath.strip() != self._recorded_transcript_path
+            ):
+                tpath_stripped = tpath.strip()
+
+                def record_path() -> bool:
+                    with self.host.engine_store.write("state") as tx:
+                        return session_writers.record_transcript_path(
+                            tx, session=self.execution_id, generation=self.generation,
+                            transcript_path=tpath_stripped,
+                        )
+
+                completed, ok = await _run_db_step_with_lock_retry(
+                    self.host, record_path,
+                    label=f"Claude transcript path {self.execution_id} generation {self.generation}",
+                )
+                if not completed:
+                    return False
                 if not ok:
                     self._enqueue_raw(
                         hook_response(
@@ -1163,7 +1215,8 @@ class NativeSession:
                         {"request_id": rid},
                     )
                     self.process.terminate()
-                    return
+                    return True
+                self._recorded_transcript_path = tpath_stripped
 
         denial: str | None = None
         tool_use_id = request.get("tool_use_id") or hook_input.get("tool_use_id")
@@ -1180,7 +1233,7 @@ class NativeSession:
             if refusal:
                 denial = refusal.message
             elif hook_input.get("tool_name") == "Bash":
-                deleting = check_delete(
+                deleting = await self.host.run_db(lambda: check_delete(
                     hook_input.get("tool_input"),
                     cwd,
                     session_id=self.execution_id,
@@ -1188,7 +1241,7 @@ class NativeSession:
                     store=self.host.engine_store,
                     call_id=tool_use_id,
                     notice_sender=self._send_delete_denial_notice,
-                )
+                ))
                 if deleting and getattr(deleting, "deny", False):
                     denial = deleting.message
             if isinstance(tool_use_id, str):
@@ -1201,15 +1254,16 @@ class NativeSession:
             "permission",
             {"request_id": rid},
         )
+        return True
 
-    def _handle_control_request(self, event: Mapping[str, Any], text: str) -> None:
+    async def _handle_control_request(self, event: Mapping[str, Any], text: str) -> bool:
+        """Perform a live control act once, with delete-guard DB work off the loop."""
         request = event.get("request") if isinstance(event.get("request"), Mapping) else {}
         if request.get("subtype") == "hook_callback":
-            self._handle_hook_callback(event)
-            return
+            return await self._handle_hook_callback(event)
         rid = event.get("request_id")
         if request.get("subtype") != "can_use_tool" or not isinstance(rid, str):
-            return
+            return True
         tool_use_id = request.get("tool_use_id")
         denial: str | None = None
         if tool_use_id not in self._root_search_hooked:
@@ -1222,7 +1276,7 @@ class NativeSession:
             if refusal:
                 denial = refusal.message
             elif request.get("tool_name") == "Bash":
-                deleting = check_delete(
+                deleting = await self.host.run_db(lambda: check_delete(
                     request.get("input"),
                     None,
                     session_id=self.execution_id,
@@ -1230,7 +1284,7 @@ class NativeSession:
                     store=self.host.engine_store,
                     call_id=tool_use_id,
                     notice_sender=self._send_delete_denial_notice,
-                )
+                ))
                 if deleting and getattr(deleting, "deny", False):
                     denial = deleting.message
         if denial:
@@ -1257,15 +1311,69 @@ class NativeSession:
                 + ',"response":{"behavior":"allow"}}}'
             )
         self._enqueue_raw(response_raw.encode("utf-8") + b"\n", "permission", {"request_id": rid})
+        return True
 
     # @beacon[
     #   id=claude-headless@NativeSession._project_frame,
     #   slice_labels=opc-claude-host-sessions,opc-claude-seats,
     #   kind=ast,
-    #   comment=Project Claude facts through the generation/spool fence. Live complete assistant and user frames carry engine timestamp activity, result carries written_at, including sidechains; ended replay carries no activity. Commit exactly the non-offset writer arguments or the existing control and initial-settings acts; token deltas remain memory-only.,
+    #   comment=Share Claude frame fact classification with live two-phase _project_frame_async and process=None replay. Live control acts run once before commit-coupled fsync and record_output on host-db with typed lock retry; replay performs no control acts or activity fabrication, and token deltas remain memory-only.,
     # ]
     def _project_frame(self, event: Mapping[str, Any], text: str, end_offset: int) -> bool:
-        """Commit the closed fact/act predicate at this frame's end; return False for memory-only projection."""
+        """Replay facts synchronously through the shared classifier, without live control acts."""
+        output_args, one_shot_result = self._frame_facts(event, end_offset)
+        committed = bool(output_args)
+        if committed:
+            self._record_output_commit(end_offset, **output_args)
+        self._resolve_one_shot_result(one_shot_result)
+        return committed
+
+    async def _project_frame_async(
+        self, event: Mapping[str, Any], text: str, end_offset: int,
+    ) -> bool | None:
+        """Run Phase A once, then retry only the idempotent Phase B commit."""
+        acted = False
+        if event.get("type") == "control_request":
+            if self.process is not None:
+                if not await self._handle_control_request(event, text):
+                    return None
+                acted = True
+        elif event.get("type") == "control_response":
+            resp = event.get("response") if isinstance(event.get("response"), Mapping) else {}
+            rid = resp.get("request_id")
+            if isinstance(rid, str):
+                subtype = self._pending_control_subtypes.get(rid)
+                record = {"status": resp.get("subtype", "unknown"), "response": dict(resp)}
+                if subtype == "get_settings" and not getattr(self, "_initial_settings_applied", False):
+                    completed, _ = await _run_db_step_with_lock_retry(
+                        self.host, lambda: self._apply_initial_settings_reply(record),
+                        label=f"Claude initial settings {self.execution_id} generation {self.generation}",
+                    )
+                    if not completed:
+                        return None
+                    self._initial_settings_applied = True
+                    acted = True
+                fut = self.controls_pending.pop(rid, None)
+                self._pending_control_subtypes.pop(rid, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(record)
+        output_args, one_shot_result = self._frame_facts(event, end_offset)
+        committed = bool(output_args) or acted
+        if committed:
+            completed, _ = await _run_db_step_with_lock_retry(
+                self.host,
+                lambda: (self.process.stdout.retained(), self._record_output_commit(end_offset, **output_args)),
+                label=f"Claude output {self.execution_id} generation {self.generation}",
+            )
+            if not completed:
+                return None
+        self._resolve_one_shot_result(one_shot_result)
+        return committed
+
+    def _frame_facts(
+        self, event: Mapping[str, Any], end_offset: int,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Classify one frame's writer arguments and memory effects, never controls or DB work."""
         typ = event.get("type")
         is_sidechain = event.get("parent_tool_use_id") is not None or event.get("isSidechain") is True
 
@@ -1275,29 +1383,11 @@ class NativeSession:
         clear_model = False
         wire_refusal: dict[str, Any] | None = None
         one_shot_result: dict[str, Any] | None = None
-        acted = False
         activity_at = None
         if self.process is not None and typ in ("assistant", "user", "result"):
             activity_at = _engine_activity_time(event.get("written_at" if typ == "result" else "timestamp"))
 
-        if typ == "control_request":
-            if self.process is not None:
-                self._handle_control_request(event, text)
-                acted = True
-        elif typ == "control_response":
-            resp = event.get("response") if isinstance(event.get("response"), Mapping) else {}
-            rid = resp.get("request_id")
-            if isinstance(rid, str):
-                fut = self.controls_pending.pop(rid, None)
-                subtype = self._pending_control_subtypes.pop(rid, None)
-                record = {"status": resp.get("subtype", "unknown"), "response": dict(resp)}
-                if subtype == "get_settings" and not getattr(self, "_initial_settings_applied", False):
-                    self._initial_settings_applied = True
-                    self._apply_initial_settings_reply(record)
-                    acted = True
-                if fut is not None and not fut.done():
-                    fut.set_result(record)
-        elif not is_sidechain:
+        if not is_sidechain:
             if typ == "system" and event.get("subtype") == "init":
                 init_model = event.get("model")
                 if self.verify_model_witness(init_model):
@@ -1381,12 +1471,11 @@ class NativeSession:
             "clear_claude_model": clear_model, "wire_refusal": wire_refusal,
             "turn_ended": turn_ended, "activity_at": activity_at,
         }.items() if value is not None and value is not False}
-        committed = bool(output_args) or acted
-        if committed:
-            self._record_output_commit(end_offset, **output_args)
+        return output_args, one_shot_result
+
+    def _resolve_one_shot_result(self, one_shot_result: dict[str, Any] | None) -> None:
         if one_shot_result is not None and self.one_shot_future is not None and not self.one_shot_future.done():
             self.one_shot_future.set_result(one_shot_result)
-        return committed
 
     def _project_output_frame(self, raw: bytes, end_offset: int) -> bool:
         """Parse one complete native JSON frame and return its projector's commit decision unchanged."""
@@ -1400,45 +1489,68 @@ class NativeSession:
     #   id=opc@NativeSession.stdout,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Read generation stdout.bin from the sole durable read_offset through the shared complete-frame parser: durable frames commit their own ends after acts, memory-only frames do not write, and successful EOF commits an uncommitted final end once before drain. Preserve Bash denials and one-shot results; reader or commit failure raises without a final flush or drain proof.,
+    #   comment=Tail Claude frames in order with once-only live acts and commit-coupled fsync plus record_output on host-db. Memory chunks do no fsync or DB work; typed SQLite locks retry until clear or host stopping. Fatal reader errors surface immediately, fail pending controls and the one-shot future, and withhold drain.,
     # ]
     async def stdout(self) -> None:
-        """Tail every frame, committing durable effects and one skipped tail only at successful EOF."""
+        """Tail ordered frames off-loop at durable boundaries; surface fatal failures immediately."""
         frame_start = self.process.stdout.offset
         tail = bytearray()
         frame_size = 0
         oversize = False
         uncommitted = False
-        while True:
-            chunk = await self.process.stdout.read(65536)
-            if not chunk:
-                break
-            self.process.stdout.retained()
-            parts = chunk.split(b"\n")
-            for idx, part in enumerate(parts):
-                complete = idx < len(parts) - 1
-                seg = part + (b"\n" if complete else b"")
-                frame_size += len(seg)
-                if not oversize and frame_size <= PARSE_LIMIT:
-                    tail.extend(seg)
-                else:
-                    oversize = True
-                    tail.clear()
-                if complete:
-                    end_offset = frame_start + frame_size
-                    if oversize:
-                        raise ValueError("native stdout frame exceeds the parser bound")
-                    uncommitted = not self._project_output_frame(bytes(tail), end_offset)
-                    frame_start = end_offset
-                    self.process.stdout.checkpoint = frame_start
-                    tail.clear()
-                    frame_size = 0
-                    oversize = False
+        try:
+            while True:
+                chunk = await self.process.stdout.read(65536)
+                if not chunk:
+                    break
+                parts = chunk.split(b"\n")
+                for idx, part in enumerate(parts):
+                    complete = idx < len(parts) - 1
+                    seg = part + (b"\n" if complete else b"")
+                    frame_size += len(seg)
+                    if not oversize and frame_size <= PARSE_LIMIT:
+                        tail.extend(seg)
+                    else:
+                        oversize = True
+                        tail.clear()
+                    if complete:
+                        end_offset = frame_start + frame_size
+                        if oversize:
+                            raise ValueError("native stdout frame exceeds the parser bound")
+                        text = tail.decode("utf-8")
+                        event = json.loads(text)
+                        if not isinstance(event, dict):
+                            raise ValueError("native stdout frame is not a JSON object")
+                        committed = await self._project_frame_async(event, text, end_offset)
+                        if committed is None:
+                            return
+                        uncommitted = not committed
+                        frame_start = end_offset
+                        self.process.stdout.checkpoint = frame_start
+                        tail.clear()
+                        frame_size = 0
+                        oversize = False
 
-        if frame_size:
-            raise ValueError("native stdout ended with an incomplete frame")
-        if uncommitted:
-            self._record_output_commit(frame_start)
+            if frame_size:
+                raise ValueError("native stdout ended with an incomplete frame")
+            if uncommitted:
+                await _run_db_step_with_lock_retry(
+                    self.host,
+                    lambda: (self.process.stdout.retained(), self._record_output_commit(frame_start)),
+                    label=f"Claude EOF {self.execution_id} generation {self.generation}",
+                )
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            self.reader_error = f"{type(exc).__name__}: {exc}"
+            logger.error(
+                "Claude stdout reader failed for %s generation %s at offset %s: %s",
+                self.execution_id, self.generation, frame_start, self.reader_error,
+            )
+            for fut in [*self.controls_pending.values(), self.one_shot_future]:
+                if fut is not None and not fut.done():
+                    fut.set_exception(SendBusy("reader_failed", self.reader_error))
+            raise
 
     async def stderr(self) -> None:
         """Drain stderr.bin to EOF without blocking stdout or exit."""
@@ -1550,7 +1662,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Initialize Host over inline host.sqlite3 (restart_operations + restart_drained_streams only) and engine.sqlite3 with optional F1 preflight reader DI (auth_reader, bound_usage_reader, f1_config_path), take host.lock, run one-time C7 transfer_at_c7 before adoption when legacy tables remain, attach Antigravity Runtime and metrics, and run I-9 adoption without shadow tables or sleep loops.,
+    #   comment=Initialize the two-table host restart store and Core engine store with one max_workers=1 host-db executor, shut down before closing Core. Preserve F1 reader DI, host.lock, C7 transfer, Runtime and metrics attachment, and signal-free I-9 adoption.,
     # ]
     def __init__(
         self,
@@ -1598,6 +1710,9 @@ class Host:
         else:
             self.engine_store = EngineStore.open()
             self._owns_engine_store = True
+        self._db_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="host-db",
+        )
 
         try:
             self.c7_transfer = self.transfer_at_c7()
@@ -1646,7 +1761,8 @@ class Host:
         return transfer.transfer_host_at_c7(self.store, self.engine_store)
 
     def close_stores(self) -> None:
-        """Close owned SQLite handles and host.lock (for clean test teardown)."""
+        """Finish the sole off-loop DB worker before closing owned handles and host.lock."""
+        self._db_executor.shutdown(wait=True, cancel_futures=False)
         self.store.close()
         if self._owns_engine_store and self.engine_store is not None:
             self.engine_store.close()
@@ -1656,6 +1772,10 @@ class Host:
             except OSError:
                 pass
             self.host_lock = None
+
+    async def run_db(self, fn: Callable[[], _T]) -> _T:
+        """Submit one DB step containing at most one Store.write transaction."""
+        return await asyncio.get_running_loop().run_in_executor(self._db_executor, fn)
 
     def _drain_holders(self) -> list[dict[str, Any]]:
         holders: list[dict[str, Any]] = []
@@ -1687,6 +1807,15 @@ class Host:
             "stopping": self.stopping,
             "drain_holders": self._drain_holders(),
             "warm": {key: list(ids) for key, ids in self.warm.items()},
+            "reader_errors": sorted(
+                (
+                    {"execution_id": sess.execution_id, "generation": sess.generation,
+                     "engine": engine, "error": sess.reader_error}
+                    for engine, residents in (("claude", self.sessions), ("antigravity", self.antigravity.sessions))
+                    for sess in residents.values() if sess.reader_error is not None
+                ),
+                key=lambda row: row["execution_id"],
+            ),
         }
         for part in self.health_parts:
             answer.update(part())
@@ -1716,9 +1845,11 @@ class Host:
         app_act: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
         """Compute bound preflight outside SQLite using the explicit act or the resume's recorded act."""
+        sel_ans = await self.run_db(lambda: Room(self.engine_store).login_selection())
         return await asyncio.to_thread(
             accounts.prepare_claude_preflight,
-            self.engine_store,
+            None,
+            selected_login=sel_ans,
             mode=mode,
             role=role,
             canonical_model=canonical_model,
@@ -3689,7 +3820,7 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Start adopted session I/O and bind the single Unix socket under host.lock before sending READY=1 to the systemd instance through NOTIFY_SOCKET; optional ready_fd is test-only. Run channels.tail_tick and keep health and I-8 closes available through SIGTERM drain_and_exit, leaving native children alive for adoption.,
+    #   comment=Start adopted I/O and the Unix listener under host.lock, then notify READY=1. Preserve health and I-8 closes through warm drain, leave native children alive, and finish the sole host-db worker in teardown before any Core store close.,
     # ]
     async def serve(self) -> None:
         """Start adopted sessions, bind the IPC socket, signal readiness, and serve until drain completes."""
@@ -3739,3 +3870,4 @@ class Host:
             if self.channel_tail_task is not None:
                 self.channel_tail_task.cancel()
                 await asyncio.gather(self.channel_tail_task, return_exceptions=True)
+            self._db_executor.shutdown(wait=True, cancel_futures=False)
