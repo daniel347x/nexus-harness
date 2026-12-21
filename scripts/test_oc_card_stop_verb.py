@@ -554,6 +554,8 @@ def test_card_run_explicit_db_writes_only_selected_store(tmp_path: Path, monkeyp
         st = Store.open(db_file, create=True)
         try:
             state_schema.ensure(st)
+            from engine.purge import schema as purge_schema
+            purge_schema.ensure(st)
             ensure_mark_schema(st)
             cards_schema.ensure(st)
             reports_schema.ensure(st)

@@ -342,7 +342,7 @@ def _read_only_tx(store: Store) -> Any:
 #   id=oc-steer@manager_admission,
 #   slice_labels=opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=The one read-only Manager-steer admission predicate over Room and I-3 facts. Preserve self-send, caller-role, current-primary and tripwire rules; a stopped Manager takes mail, while only a purged target answers target_deleted.,
+#   comment=The one read-only Manager-steer admission predicate over Room and I-3 facts. Preserve self-send, caller-role, current-primary and tripwire rules; read deletion through Room.purge rather than a label or seat snapshot. Stopped Managers take mail; purged targets answer target_deleted.,
 # ]
 def manager_admission(
     room: Room,
@@ -429,8 +429,19 @@ def manager_admission(
     else:
         return (False, "invalid_target", f"invalid Manager target {target!r}", None, None, False)
 
+    target_id = primary_id if target_row is None else target_row["id"]
+    purge_ans = room.purge(target_id)
+    if not purge_ans.get("ok") and purge_ans.get("code") != "not_found":
+        return (
+            False, str(purge_ans.get("code") or "unknown_coverage"),
+            str(purge_ans.get("message") or "Room.purge failed"), None, None, False,
+        )
+    target_deleted = purge_ans.get("ok") is True and purge_ans["data"]["state"] == "purged"
+
     # Current primary holder or role:primary seat (S1: Manager self-send admitted with zero 'yourself' refusal).
     if target_row is None or target_row.get("id") == primary_id:
+        if target_deleted:
+            return (False, "target_deleted", f"session {target_id} is deleted", "current", None, False)
         if is_manager_caller:
             return (True, None, None, None, "deliver", False)
         if is_tripwire:
@@ -485,7 +496,7 @@ def manager_admission(
                 False,
             )
         status_line = f"status: current primary is {primary_id}"
-        if target_row.get("purge_state") != "purged":
+        if not target_deleted:
             return (True, None, status_line, None, "deliver", False)
         return (
             False,
@@ -506,7 +517,7 @@ def manager_admission(
             None,
             False,
         )
-    if target_row.get("purge_state") == "purged":
+    if target_deleted:
         return (
             False,
             "target_deleted",

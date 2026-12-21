@@ -2803,7 +2803,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._attach,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Resume or load Neon through the recorded generation, birth snapshot and native drain proof. Refuse purged deletion through Room, keep CH-R job attestation and F3 admission, then advance through next_generation, clear the drained scope and spawn in engine-room.slice. Refresh private hooks and preserve synchronous ACP setup.,
+    #   comment=Resume or load Neon through the recorded generation, birth snapshot and native drain proof. Read deletion through Room, keep CH-R and F3 admission, then advance and clear the drained scope before spawn. A failed scope-clear CAS reports stale generation, never an inferred stop cause. Preserve private hooks and synchronous ACP setup.,
     # ]
     async def _attach(
         self,
@@ -2820,7 +2820,7 @@ class Runtime:
         stop_grace_s: float = close_task.STOP_GRACE_S,
         kill_grace_s: float = close_task.KILL_GRACE_S,
     ) -> dict[str, Any]:
-        """Resume or load a Neon session into generation g+1 under narrow D-3, B2, and CH-R rules."""
+        """Resume or load under D-3, B2 and CH-R, preserving drain proof and reporting a stale scope-clear CAS."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
@@ -2998,8 +2998,8 @@ class Runtime:
                     cleared = session_writers.clear_run_scope_after_drain(tx, session=exec_id, generation=new_gen)
                 if not cleared:
                     raise SendBusy(
-                        "session_stopped",
-                        f"Neon session {exec_id!r} closed or changed before post-drain run_scope clear; g's scope preserved",
+                        "stale_generation",
+                        f"Neon session {exec_id!r} no longer matches the post-drain scope-clear CAS for generation {new_gen}",
                     )
 
             # Step 6: read {requested_model, cwd, effort, run_dir} strictly from next_res & root birth snapshot.

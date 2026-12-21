@@ -524,7 +524,7 @@ def test_late_callback_for_old_generation_writes_nothing(tmp_path, monkeypatch):
         eng.close()
 
 
-def test_neon_post_drain_run_scope_clear_preserves_scope_on_close(tmp_path):
+def test_neon_post_drain_scope_clear_keeps_the_real_drain_proof_after_a_stop(tmp_path):
     eng = _open_engine(tmp_path)
     try:
         scope_g1 = "/engine-room.slice/oc-neon-s1-g1.scope"
@@ -585,9 +585,9 @@ def test_neon_post_drain_run_scope_clear_preserves_scope_on_close(tmp_path):
                 "UPDATE sessions SET live_state = 'stopped', stop_act_generation = generation WHERE id = 'agy-s1'"
             )
             cleared = session_writers.clear_run_scope_after_drain(tx, session="agy-s1", generation=2)
-            assert cleared is False
-            # g=1's run_scope is preserved so F2 same-boot purge still reads it!
-            assert tx.execute("SELECT run_scope FROM sessions WHERE id = 'agy-s1'").fetchone()["run_scope"] == scope_g1
+            assert cleared is True
+            # A stopped mark does not discard the already recorded drain of the prior generation.
+            assert tx.execute("SELECT run_scope FROM sessions WHERE id = 'agy-s1'").fetchone()["run_scope"] is None
 
             # A running generation without our stop act can clear its drained predecessor's scope.
             tx.execute("UPDATE sessions SET live_state = 'running', stop_act_generation = NULL WHERE id = 'agy-s1'")

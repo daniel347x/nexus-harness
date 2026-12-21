@@ -2118,7 +2118,7 @@ def test_manager_admission_self_current_former_open_and_non_manager_rules(
         assert oc_steer.manager_admission(room, "cc-primary-cur", "cc-primary-old-closed", kind="writes") == (
             False,
             "target_deleted",
-            "session cc-primary-old-closed is closed; current primary is cc-primary-cur",
+            "session cc-primary-old-closed is deleted; current primary is cc-primary-cur",
             "current",
             None,
             False,
@@ -2161,6 +2161,8 @@ def test_manager_admission_is_read_only_and_reads_no_workflowy_directory(
     db_path = tmp_path / "u4_adm_ro.sqlite3"
     store = Store.open(db_path, create=True)
     state_schema.ensure(store)
+    from engine.purge import schema as purge_schema
+    purge_schema.ensure(store)
     try:
         pri_env = _seed_session(
             store, "cc-pri-ro", engine="claude", role="manager", seat="role:primary", seat_number=430, holds_seat=1
@@ -2188,7 +2190,7 @@ def test_manager_admission_is_read_only_and_reads_no_workflowy_directory(
         assert oc_steer.manager_admission(ro_room, "cc-pri-ro", "cc-pri-ro-closed") == (
             False,
             "target_deleted",
-            "session cc-pri-ro-closed is closed; current primary is cc-pri-ro",
+            "session cc-pri-ro-closed is deleted; current primary is cc-pri-ro",
             "current",
             None,
             False,
@@ -2250,7 +2252,7 @@ def test_manager_admission_refuses_deleted_manager_rows(
         assert oc_steer.manager_admission(room, "cc-pri-cut", "cc-former-closed", kind="writes") == (
             False,
             "target_deleted",
-            "session cc-former-closed is closed; current primary is cc-pri-cut",
+            "session cc-former-closed is deleted; current primary is cc-pri-cut",
             "current",
             None,
             False,
@@ -2260,7 +2262,7 @@ def test_manager_admission_refuses_deleted_manager_rows(
             assert oc_steer.manager_admission(room, caller, "cc-sub-closed", kind="asks") == (
                 False,
                 "target_deleted",
-                "session cc-sub-closed is closed",
+                "session cc-sub-closed is deleted",
                 "current",
                 None,
                 False,
@@ -2289,6 +2291,9 @@ def test_manager_admission_takes_i3s_whole_caller_domain_attested_jobs_as_non_ma
         class _SpyRoom:
             def seat(self, seat: str) -> dict:
                 return real_room.seat(seat)
+
+            def purge(self, sid: str) -> dict:
+                return real_room.purge(sid)
 
             def session(self, sid: str, *, live: bool = True) -> dict:
                 session_calls.append(sid)
