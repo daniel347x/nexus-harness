@@ -36,6 +36,7 @@ import sys
 import time
 
 import oc_tripwire
+import oc_subscriptions
 from published_source import stable_entry
 from usage_db_login import BUILD_KEY, ingest_proxy_login_observations
 from usage_db_neon import ingest_neon
@@ -43,7 +44,6 @@ from usage_db_prices import CatalogLoadError, load_catalog, price_calls, seed_pr
 from usage_db_refusals import ingest_refusals
 from usage_db_report import make_rates, make_report, make_speed_report, render, render_rates, render_speed
 from usage_db_sources import (
-    NOT_PERSISTED,
     TAP,
     classify_sessions,
     discover_sessions,
@@ -93,7 +93,7 @@ def _close_room(room) -> None:
 #   id=usage-db@build,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Usage ledger build on schema v8: verifies PRAGMA user_version == 8, discovers sessions via Room.sessions_born, ingests unsettled OpenCode/Claude/Neon sessions through native decoders, folds dated tap, R11 login, F4/R11 refusals, phases, lines, direct catalog prices (named error preserving unpriced calls on failure), quota sample, bounds, owner-fact settlement (with the Neon final-read callback checking this target's actual errors/unavailable receipt and raising before existing settlement handling), and writes the builds + N-5 meter_builds rows (canonical gap set + predecessor-compared changed bit + finished_at) at the build commit, then post-commit retires closed-day tap files and runs run_daily + incremental_vacuum.,
+#   comment=Build the existing ledger through Room and native ingesters with direct catalog prices then an injected test sampler or sample(snapshot=oc_subscriptions.snapshot) before owner-fact settlement. Never fills or rewrites billing evidence. Records builds and canonical meter gaps then retires closed tap files and runs the existing horizon and vacuum work after commit.,
 # ]
 def build(
     db,
@@ -108,7 +108,7 @@ def build(
     sampler=None,
     registry_path=None,
 ):
-    """Run one usage build on schema v8 over Room + engine decoders, checking target Neon final-read errors before settlement."""
+    """Build through native owners, sample the full normalized snapshot, and settle without a billing backfill."""
     from usage_db_claude import ingest_claude
     from usage_db_horizon import run_daily
     from usage_db_lines import label_lines
@@ -154,11 +154,6 @@ def build(
         receipt["phases"] = stamp_phases(db, since, until, room=active_room, request=request)
         receipt["lines"] = label_lines(db, room=active_room)
 
-        db.execute(
-            "UPDATE calls SET billing_evidence=? WHERE source='opencode' AND billing_account IS NULL AND billing_evidence IS NULL",
-            (NOT_PERSISTED,),
-        )
-
         try:
             catalog = load_catalog(fetcher=catalog_fetcher)
             seed_prices(db, catalog)
@@ -169,7 +164,7 @@ def build(
             receipt["prices"] = {"ok": False, "error": msg}
             receipt["warnings"].append(msg)
 
-        receipt["quota"] = (sampler or sample)(db)
+        receipt["quota"] = sampler(db) if sampler is not None else sample(db, snapshot=oc_subscriptions.snapshot)
         update_session_bounds(db)
 
         def _final_read(_sid, engine, _data):
@@ -654,7 +649,7 @@ def main(argv=None):
                 result = (
                     import_reading(db, json.loads(args.import_file.read_text(encoding="utf-8")), str(args.import_file))
                     if args.import_file
-                    else sample(db)
+                    else sample(db, snapshot=oc_subscriptions.snapshot)
                 )
                 db.commit()
                 if args.json:

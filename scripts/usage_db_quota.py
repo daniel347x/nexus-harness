@@ -15,16 +15,13 @@ import math
 from pathlib import Path
 import re
 import sqlite3
-import subprocess
 import time
 from typing import Any
 
-from allocator_providers import normalize_window_identity
+from allocator_providers import normalize_window_identity, provider_spec
 from usage_db_prices import PEAK_CLOCKS, peak_clock
-from usage_db_store import DEFAULT_DB, classify_quota_window, connect as store_connect, state_get, state_put
+from usage_db_store import DEFAULT_DB, UsageSchemaMismatchError, classify_quota_window, connect as store_connect, state_get, state_put
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-OC_SH = SCRIPT_DIR / "oc.sh"
 QUOTA_UNTIL_KEY = "quota:until"
 
 _QUOTA_COLUMNS = (
@@ -133,7 +130,7 @@ def _row(*, provider: str, account: str, window: str, unit: str, used: float | N
 #   id=usage-db-quota@rows_from_reading,
 #   slice_labels=opc-basic,opc-neon-usage,opc-usage-store,
 #   kind=ast,
-#   comment=Serialize normalized readings with original clocks and typed Neon provenance, every row carrying its declared v7 typed window reading from usage_db_store.classify_quota_window; skip signed-out Neon projections and exclude local-only validation_url.,
+#   comment=Serialize normalized readings with original observation clocks and allowlisted provider data plus each stored window or balance description and typed columns; the sampler supplies the registry id and signed-out projections write nothing.,
 # ]
 def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = None, *,
                        account_override: str | None = None, provider_override: str | None = None,
@@ -157,17 +154,13 @@ def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = No
         "status": status,
         "source_reading_id": reading.get("id"),
     }
+    data = reading.get("provider_data") or {}
+    if data.get("signed_in") is False:
+        return []
+    allowed = provider_spec(provider).get("allowed_provider_data", [])
+    base_raw["provider_data"] = {key: data[key] for key in allowed if key in data}
     if provider == "neon":
-        data = reading.get("provider_data") or {}
-        if data.get("signed_in") is False:
-            return []
-        base_raw.update(estimated=bool(data.get("estimated")), provider_data={
-            key: data[key] for key in ("measurement", "observation_state", "account_identity", "attribution",
-                                       "account_state", "validation_required", "validation_since",
-                                       "last_read_status", "last_skipped_at", "last_skip_reason",
-                                       "expired_windows", "observed_windows", "next_read_at", "last_attempt_at",
-                                       "last_read_error")
-            if key in data})
+        base_raw["estimated"] = bool(data.get("estimated"))
     if provider == "claude":
         data = reading.get("provider_data") or {}
         for key in ("native_quota", "native_overage"):
@@ -178,7 +171,6 @@ def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = No
         base_raw.update(estimated=True, provider_data={
             "opencode_providers": list(data.get("opencode_providers") or []),
         })
-        observed_at = sampled_at if sampled_at is not None else observed_at
     row_sampled_at = sampled_at if sampled_at is not None else observed_at
     rows: list[dict] = []
     for window in reading.get("windows") or []:
@@ -305,7 +297,7 @@ def _persist(conn: sqlite3.Connection, rows: list[dict], default_sampled_at: flo
             samples += 1
         providers[provider] = providers.get(provider, 0) + 1
         sources[source] = sources.get(source, 0) + 1
-        accounts.add(provider + ":" + account)
+        accounts.add(account if account.startswith(provider + ":") else provider + ":" + account)
         mark_at = sampled_at if observed_at is None else max(sampled_at, observed_at)
         max_at = mark_at if max_at is None else max(max_at, mark_at)
     if max_at is not None:
@@ -317,71 +309,98 @@ def _persist(conn: sqlite3.Connection, rows: list[dict], default_sampled_at: flo
             "accounts": sorted(accounts)}
 
 
-def _parse_json_stdout(stdout: str) -> Any:
-    text = stdout.strip()
-    if not text:
-        raise ValueError("empty output")
-    try:
-        return json.loads(text)
-    except ValueError:
-        start = text.find("{")
-        if start < 0:
-            raise
-        return json.JSONDecoder().raw_decode(text[start:])[0]
-
-
 # @beacon[
 #   id=usage-db@sample,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,opc-pool-choice,
 #   kind=ast,
-#   comment=One quota reading (every 5 minutes from the usage timer): runs oc.sh subscriptions snapshot, the one normalized reading of every account (oc.sh usage --json prints per-provider blocks since Unit 6), without an unapproved subprocess timeout, and stores each subscription window's normalized reading (Antigravity live fractions included) in the v7 ledger.,
+#   comment=Persist the injected full normalized snapshot from both production callers using each registry id and original observed_at; identical observations share a reading and append a sample clock. Partial snapshots retain returned accounts and SQLite errors roll back the sample.,
 # ]
-def sample(db: Any, source: str = "oc.sh subscriptions snapshot", *, launcher: Any = None) -> dict:
-    """Take one live quota reading through the launcher and persist it."""
+def sample(db: Any, *, snapshot: Any, source: str = "oc.sh subscriptions snapshot") -> dict:
+    """Persist the injected normalized snapshot without launching a child process."""
+    payload = snapshot()
     sampled_at = time.time()
-    launcher_path = Path(launcher).expanduser() if launcher is not None else OC_SH
-    if not launcher_path.is_file():
-        return {"ok": False, "source": source, "sampled_at": sampled_at,
-                "error": "launcher not found: " + str(launcher_path)}
-    try:
-        completed = subprocess.run(
-            ["bash", str(launcher_path), "subscriptions", "snapshot"],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False,
-        )
-    except OSError as error:
-        return {"ok": False, "source": source, "sampled_at": sampled_at,
-                "error": "launcher failed to start (" + type(error).__name__ + ")"}
-    sampled_at = time.time()
-    try:
-        payload = _parse_json_stdout(completed.stdout)
-    except ValueError:
-        return {"ok": False, "source": source, "sampled_at": sampled_at,
-                "returncode": completed.returncode,
-                "error": "launcher output was not JSON",
-                "stdout_head": completed.stdout.strip()[:200],
-                "stderr_tail": completed.stderr.strip()[-2000:]}
     readings = _subscription_readings(payload)
-    if not readings:
-        return {"ok": False, "source": source, "sampled_at": sampled_at,
-                "returncode": completed.returncode,
-                "error": "payload carried no subscriptions readings",
-                "stderr_tail": completed.stderr.strip()[-2000:]}
     rows: list[dict] = []
     for reading in readings:
-        rows.extend(_rows_from_reading(reading, source, sampled_at))
+        rows.extend(_rows_from_reading(reading, source, sampled_at, account_override=reading["id"]))
     conn, owns = _connect(db)
     try:
-        stats = _persist(conn, rows, sampled_at)
-        conn.commit()
+        with conn:
+            stats = _persist(conn, rows, sampled_at)
     finally:
         if owns:
             conn.close()
     result = {"ok": True, "source": source, "sampled_at": sampled_at,
-              "returncode": completed.returncode, "readings": len(readings)}
+              "readings": len(readings)}
     result.update(stats)
-    if completed.returncode:
-        result["stderr_tail"] = completed.stderr.strip()[-2000:]
     return result
+
+
+class SavedReadingsError(RuntimeError):
+    """The saved ledger could not be opened or read; distinct from an absent reading."""
+
+
+# @beacon[
+#   id=usage-db-quota@saved_readings,
+#   slice_labels=opc-usage-store,opc-provider-billing,
+#   kind=ast,
+#   comment=The one newest saved reading reader per registry id and window by last sample with until on sample time and ties by observed_at then rowid. Returns both clocks typed figures allowlisted provider data and the selected raw window or balance; missing is absent and unreadable raises SavedReadingsError. Never computes a figure or closes a caller connection.,
+# ]
+def saved_readings(db: Any, account_ids=None, *, until=None) -> dict[str, dict]:
+    """Read the last sampled observation of each registry-id window in the caller's snapshot."""
+    conn, owns = None, False
+    try:
+        conn, owns = _connect(db, readonly=True)
+        ids = None if account_ids is None else set(account_ids)
+        if ids == set():
+            return {}
+        filters = ["r.account = r.provider || ':' || json_extract(r.raw, '$.account.label')"]
+        params = []
+        if ids is not None:
+            providers = sorted({ref.split(":", 1)[0] for ref in ids})
+            filters.append("r.provider IN (" + ",".join("?" for _ in providers) + ")")
+            filters.append("r.account IN (" + ",".join("?" for _ in ids) + ")")
+            params.extend(providers)
+            params.extend(sorted(ids))
+        if until is not None:
+            filters.append("s.sampled_at <= ?")
+            params.append(until)
+        records = conn.execute(f"""
+            WITH samples AS (
+                SELECT s.reading_id, max(s.sampled_at) AS last_sampled_at
+                FROM quota_readings r JOIN quota_samples s ON s.reading_id = r.id
+                WHERE {' AND '.join(filters)} GROUP BY s.reading_id
+            ), ranked AS (
+                SELECT r.*, s.last_sampled_at,
+                       row_number() OVER (
+                           PARTITION BY r.provider, r.account, r.window
+                           ORDER BY s.last_sampled_at DESC, r.observed_at DESC, r.rowid DESC
+                       ) AS rank
+                FROM quota_readings r JOIN samples s ON s.reading_id = r.id
+            )
+            SELECT * FROM ranked WHERE rank = 1 ORDER BY provider, account, window
+        """, params)
+        names = [column[0] for column in records.description]
+        out = {}
+        for rec in records:
+            row = dict(zip(names, rec))
+            ref = row["account"]
+            raw = json.loads(row["raw"] or "{}")
+            item = {key: row[key] for key in (
+                "window", "unit", "used", "remaining", "resets_at", "status",
+                "meter_kind", "window_kind", "parent_window", "rollup_kind",
+                "window_scope_model", "budget_period_kind", "observed_at", "last_sampled_at")}
+            item.update(limit=row["limit_value"], percent_used=row["used_percent"],
+                        provider_data=raw.get("provider_data") or {},
+                        raw={key: raw[key] for key in ("window", "balance") if key in raw})
+            account = out.setdefault(ref, {"id": ref, "provider": row["provider"], "windows": [], "balances": []})
+            account["balances" if row["meter_kind"] == "balance" else "windows"].append(item)
+        return out
+    except (sqlite3.Error, OSError, ValueError, UsageSchemaMismatchError) as error:
+        raise SavedReadingsError(f"{type(error).__name__}: {error}") from error
+    finally:
+        if owns and conn is not None:
+            conn.close()
 
 
 # @beacon[
@@ -433,7 +452,7 @@ def peak_for_reading(reading: dict, now: float | None = None) -> dict | None:
 #   id=usage-db-quota@display_pace,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Pure read-only display-only H7 pace over each window's latest provider-reported used_percent and resets_at (showing not known whenever either is absent; zero 40-day curve synthesis, zero series memos, zero writes).,
+#   comment=Read-only display pace over saved_readings registry ids with its last-sample clock and selected raw window identity; computes pace and peak from stored figures and provider data with no second newest-row query.,
 # ]
 def display_pace(
     db: Any,
@@ -442,50 +461,22 @@ def display_pace(
     now: float | None = None,
     until: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Pure read-only display-only pace from each window's latest provider-reported used_percent and resets_at."""
+    """Display pace from the one saved reader, including compact-era observations."""
     if aim is not None and not (0 < float(aim) <= 100):
         raise ValueError("aim must be in (0, 100]")
     clock = time.time() if now is None else float(now)
-    conn, owns = _connect(db, readonly=True)
-    try:
-        where = "WHERE observed_at <= ?" if until is not None else ""
-        params: tuple[Any, ...] = (float(until),) if until is not None else ()
-        sql = f"""
-            SELECT provider, account, window, unit, used, limit_value, remaining,
-                   used_percent, resets_at, observed_at, status, raw, meter_kind
-            FROM (
-                SELECT provider, account, window, unit, used, limit_value, remaining,
-                       used_percent, resets_at, observed_at, status, raw, meter_kind,
-                       row_number() OVER (
-                           PARTITION BY provider, account, window
-                           ORDER BY observed_at DESC, sampled_at DESC, rowid DESC
-                       ) AS rn
-                FROM quota_readings
-                {where}
-            )
-            WHERE rn = 1
-            ORDER BY provider, account, window
-        """
-        rows: list[dict[str, Any]] = []
-        for rec in conn.execute(sql, params).fetchall():
-            provider = str(rec[0] or "unknown")
-            account = str(rec[1] or "unknown")
-            window = str(rec[2] or "window")
-            unit = str(rec[3] or "")
-            used = _num(rec[4])
-            limit_value = _num(rec[5])
-            remaining = _num(rec[6])
-            used_percent = _num(rec[7])
-            resets_at = _num(rec[8])
-            observed_at = _num(rec[9])
-            status = str(rec[10] or "")
-            raw_text = rec[11]
-            meter_kind = rec[12] or "window"
-            raw = json.loads(raw_text) if raw_text else {}
-            data = raw.get("provider_data") if isinstance(raw.get("provider_data"), dict) else {}
+    rows: list[dict[str, Any]] = []
+    for account, reading in saved_readings(db, until=until).items():
+        provider = reading["provider"]
+        for item in reading["windows"] + reading["balances"]:
+            window, unit = item["window"], item["unit"]
+            used, limit_value, remaining = item["used"], item["limit"], item["remaining"]
+            used_percent, resets_at = item["percent_used"], item["resets_at"]
+            observed_at, status = item["observed_at"], item["status"]
+            raw, data = item["raw"], item["provider_data"]
             peak = peak_for_reading({"provider": provider, "provider_data": data}, clock)
 
-            if meter_kind == "balance":
+            if item["meter_kind"] == "balance":
                 rows.append({
                     "provider": provider,
                     "account": account,
@@ -544,7 +535,4 @@ def display_pace(
                 "pace": pace,
                 "peak": peak,
             })
-        return rows
-    finally:
-        if owns:
-            conn.close()
+    return rows

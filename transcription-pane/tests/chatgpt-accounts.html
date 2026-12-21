@@ -59,8 +59,11 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     for(const [kind,width] of [['desktop',1400],['desktop',420],['phone',390],['phone',375]]) {
       const prefix=kind+' '+width+'px: ';const now=Date.now()/1000;
       const f=window.gptFixture={active:A,claudeSelected:'personal',mappedB:false,claudeStale:false,gptStale:false,operation:null,session:new Map(),local:new Map(),requests:[],posts:[],errors:[],confirmations:0,losePost:false,
-        defaultUsage:{schemaVersion:1,backend:'usage',now,ageSeconds:20,refreshing:false,claude:{ok:true,reset_credits:[]},
-          chatgpt:{ok:true,plan:'FOREIGN DEFAULT PLAN',windows:[{label:'FOREIGN DEFAULT WINDOW',percent:99,resets_at:now+86400}],reset_credits:[]}}};
+        defaultUsage:{schemaVersion:1,backend:'usage',generated_at:now,saved_error:null,
+          providers:[{provider:'claude',active:'claude:personal'},{provider:'chatgpt',active:'chatgpt:foreign'}],accounts:[
+            {id:'claude:personal',provider:'claude',status:'ok',ok:true,account:{label:'personal'},observed_at:now-20,windows:[],banked_resets:[]},
+            {id:'chatgpt:foreign',provider:'chatgpt',status:'ok',ok:true,account:{label:'foreign',plan:'FOREIGN DEFAULT PLAN'},
+              windows:[{id:'weekly',label:'FOREIGN DEFAULT WINDOW',percent_used:99,resets_at:now+86400}],banked_resets:[]}]}};
       const evidenceAt=age=>({at:new Date((now-age)*1000).toISOString(),age_seconds:age});
       const status=()=>({schemaVersion:1,backend:'chatgpt-accounts',available:true,mapping:'configured',error:null,
         active:{known:true,credential_id:f.active,credential_label:labels[f.active],detail:'Inert native public readback'},operation:f.operation,
@@ -73,19 +76,20 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         accounts:[{id:A,label:labels[A],email:emails[A],method:'oauth',active:f.active===A,quota:{state:'mapped',label:'fixture-family',authPresent:true}},
           {id:B,label:labels[B],email:emails[B],method:'oauth',active:f.active===B,quota:f.mappedB
             ? {state:'mapped',label:'fixture-studio',authPresent:true} : {state:'unmapped',label:null,authPresent:false}}]});
-      const usage=id=>{const base={schemaVersion:1,backend:'chatgpt-usage',credentialId:id,quotaState:id===A||f.mappedB?'mapped':'unmapped',now,observedAt:now-70,
-        ageSeconds:f.gptStale&&(id===A||f.mappedB)?900:70,refreshing:false,retryAt:null,error:null,chatgpt:id===A||f.mappedB?{ok:true,account:{label:id===A?'fixture-family':'fixture-studio',opencode_credential_id:id,
-          binding:'Operator mapping only; not independent identity verification.'},plan:'Fixture Pro',windows:[{label:'weekly',percent:id===A?39:1,resets_at:now+7200}],
-          models:{Astra:{available:true,available_at:null}},reset_credits:[{expires_at:now+3600,granted_at:now-60,title:'Inert banked grant'}]}:
-          {ok:false,account:{opencode_credential_id:id},error:'Optional quota mapping is not enrolled for this login'}};
-        if(f.gptStale&&(id===A||f.mappedB)){base.chatgpt={...base.chatgpt,ok:false,stale:true,error:'Fixture historical GPT reading',
-          windows:[{label:'weekly',percent:100,resets_at:now+3600}],models:{},reset_credits:[]};}
-        return base;};
+      const usage=id=>{
+        const label=id===A?'fixture-family':'fixture-studio',r={id:'chatgpt:'+label,provider:'chatgpt',status:'ok',ok:true,
+          observed_at:now-70,account:{label,plan:'Fixture Pro',binding:'Operator mapping only; not independent identity verification.'},
+          windows:[{id:'weekly',label:'weekly',kind:'weekly',percent_used:id===A?39:1,resets_at:now+7200}],
+          models:{Astra:{available:true,available_at:null}},banked_resets:[{expires_at:now+3600,granted_at:now-60,title:'Inert banked grant'}]};
+        if(f.gptStale){r.status='auth_needed';r.ok=false;r.error='Fixture historical GPT reading';
+          r.saved={windows:[{id:'weekly',label:'weekly',kind:'weekly',percent_used:100,resets_at:now+3600,observed_at:now-900,last_sampled_at:now-800}],balances:[]};r.windows=[];}
+        return {schemaVersion:1,backend:'usage',generated_at:now,saved_error:null,providers:[],accounts:[r]};};
       f.transport=async(url,options={})=>{
         const u=new URL(String(url),'http://inert.invalid'),method=options.method||'GET',body=options.body?JSON.parse(options.body):null;
         f.requests.push({url:String(url),method,body});let data;
         if(u.pathname==='/api/chatgpt/accounts')data=status();
-        else if(u.pathname==='/api/chatgpt/usage')data=usage(u.searchParams.get('credentialId'));
+        else if(u.pathname==='/api/usage'&&u.searchParams.get('account')?.startsWith('chatgpt:'))
+          data=usage(u.searchParams.get('account')==='chatgpt:fixture-family'?A:B);
         else if(u.pathname==='/api/chatgpt/account-switch'){
           if(method==='POST'){
             f.posts.push({body,saved:JSON.parse(f.session.get('pane_chatgpt_account_switch_v1'))});
@@ -99,11 +103,12 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
           accounts:Object.entries(claudeEmails).map(([label,email])=>({label,enrolled:true,identity:{email}})),operation:null,running_accounts:[],running_accounts_available:true};
         else if(u.pathname==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',sessions:[],hasMore:false,status:'complete'};
         else if(u.pathname==='/api/usage'&&u.searchParams.has('account')){
-          const label=u.searchParams.get('account');
-          data={schemaVersion:1,backend:'usage',now,ageSeconds:f.claudeStale?900:20,refreshing:false,
-            claude:f.claudeStale?{ok:false,stale:true,note:'current reading unavailable: fixture historical',error:'usage endpoint: fixture stale',
-              observed_at:now-900,account:{label},windows:[{label:'weekly',percent:label==='personal'?92:1,resets_at:now+86400}],reset_credits:[]}:
-              {ok:true,account:{label},windows:[{label:'weekly',percent:label==='personal'?92:1,resets_at:now+86400}],reset_credits:[]}};
+          const id=u.searchParams.get('account'),label=id.split(':')[1];
+          const r={id,provider:'claude',status:'ok',ok:true,observed_at:now-20,account:{label},
+            windows:[{id:'weekly',kind:'weekly_all',label:'weekly',percent_used:label==='personal'?92:1,resets_at:now+86400}],banked_resets:[]};
+          if(f.claudeStale){r.status='auth_needed';r.ok=false;r.error='fixture live reading failed';
+            r.saved={windows:r.windows.map(w=>({...w,observed_at:now-900,last_sampled_at:now-800})),balances:[]};r.windows=[];}
+          data={schemaVersion:1,backend:'usage',generated_at:now,saved_error:null,providers:[],accounts:[r]};
         }
         else if(u.pathname==='/api/usage'){
           if(f.deferDefault)await new Promise(resolve=>f.releaseDefault=resolve);
@@ -172,22 +177,22 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         JSON.stringify(composer())===controls&&part('quotas').textContent.includes('39% used')&&f.posts.length===0);
       f.evidenceMode=null;await api.refresh();await until(()=>!api.snapshot().quotaBusy);
       const gptStatusReads=()=>f.requests.filter(r=>r.url==='/api/chatgpt/accounts').length;
+      f.mappedB=true;await api.refresh();await until(()=>!api.snapshot().quotaBusy);
       const beforeCompare=gptStatusReads();
-      f.mappedB=true;f.gptStale=true;button(B).click();await until(()=>!api.snapshot().quotaBusy&&part('quotas').textContent.includes('Codex quota is stale'));
+      f.gptStale=true;button(B).click();await until(()=>!api.snapshot().quotaBusy&&part('quotas').textContent.includes('Saved reading'));
       check(prefix+'inactive GPT viewing and Switch name only the viewed row email, with no new status read',
         part('viewing').textContent.includes(emails[B])&&!part('viewing').textContent.includes(emails[A])&&
         part('switch').textContent==='Switch to '+labels[B]+' · '+emails[B]&&gptStatusReads()===beforeCompare&&
         !part('viewing').querySelector('literal-email')&&!part('switch').querySelector('literal-email'));
-      const gptStale=part('quotas').querySelector('.gpt-meter-warning'), auth=part('auth-warning');
-      check(prefix+'Codex stale numbers remain readable in a quieter treatment than the unbound GPT warning',
+      const gptStale=part('quotas').querySelector('.account-quota-note'), auth=part('auth-warning');
+      check(prefix+'Codex saved numbers remain dated and readable beside independent work evidence',
         root.dataset.viewingInactive==='true'&&part('viewing').textContent.includes('NOT the active account')&&
-        gptStale&&w.getComputedStyle(gptStale).color==='rgb(255, 180, 84)'&&
-        parseFloat(w.getComputedStyle(gptStale).fontSize)<parseFloat(w.getComputedStyle(auth).fontSize)&&
+        gptStale&&gptStale.textContent.includes('Saved reading')&&
         auth.getAttribute('role')==='status'&&visible(auth)&&auth.textContent.includes('The affected login is unknown.')&&
         !auth.textContent.includes(labels[A])&&!auth.textContent.includes(labels[B])&&
         part('evidence').textContent.includes('Unverified')&&!part('evidence').textContent.includes('Last observed')&&
-        part('quotas').textContent.includes('100% used')&&part('quota-status').textContent.includes('stale')&&f.posts.length===0);
-      f.gptStale=false;f.mappedB=false;button(A).click();await until(()=>!api.snapshot().quotaBusy&&!part('quotas').textContent.includes('Codex quota is stale'));
+        part('quotas').textContent.includes('100% used')&&part('quotas').textContent.includes('Saved · read')&&f.posts.length===0);
+      f.gptStale=false;f.mappedB=false;button(A).click();await until(()=>!api.snapshot().quotaBusy&&!part('quotas').textContent.includes('Saved reading'));
       f.mappedB=true;f.active=B;await api.refresh();await until(()=>!api.snapshot().quotaBusy);
       check(prefix+'external active change follows the new account and its 1%, without selecting anything',api.snapshot().shown===B&&
         part('quotas').textContent.includes('1% used')&&!part('quotas').textContent.includes('39% used')&&f.posts.length===0);
@@ -224,17 +229,16 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         w.getComputedStyle(cbutton('work')).outlineColor==='rgb(255, 180, 84)'&&w.getComputedStyle(cpart('viewing')).color==='rgb(255, 180, 84)'&&
         parseFloat(w.getComputedStyle(cpart('viewing')).fontSize)>=18&&cpart('quotas').textContent.includes('1% used'));
       f.claudeStale=true;await claude.refresh(false);await until(()=>!claude.state.quotaBusy.size);
-      const claudeStale=cpart('quotas').querySelector('.account-quota-stale');
-      check(prefix+'Claude stale reading stays readable beside the inactive warning, in the same boxed orange 18px treatment',
+      const claudeStale=cpart('quotas').querySelector('.account-quota-note');
+      check(prefix+'Claude saved reading stays dated and readable beside the inactive comparison',
         claudeRoot.dataset.viewingInactive==='true'&&cpart('viewing').textContent.includes('NOT the default for new work')&&
-        claudeStale&&claudeStale.textContent.includes('Stale: the last reading')&&w.getComputedStyle(claudeStale).color==='rgb(255, 180, 84)'&&
-        parseFloat(w.getComputedStyle(claudeStale).fontSize)>=18&&parseFloat(w.getComputedStyle(claudeStale).borderTopWidth)>=2&&
-        cpart('quotas').textContent.includes('1% used')&&cpart('quota-status').textContent.includes('stale'));
+        claudeStale&&claudeStale.textContent.includes('Saved reading')&&
+        cpart('quotas').textContent.includes('1% used')&&cpart('quotas').textContent.includes('Saved · read'));
       const renewBefore=f.requests.filter(r=>r.url.includes('renew=1')).length;
       cpart('refresh').click();await until(()=>!claude.state.quotaBusy.size);
       const renewUrls=f.requests.filter(r=>r.url.includes('renew=1'));
-      check(prefix+'only the deliberate Claude Refresh asks for renew=1; passive paths and the other provider never do',
-        renewBefore===0&&renewUrls.length===1&&renewUrls[0].url==='/api/usage?account=work&refresh=1&renew=1'&&
+      check(prefix+'Claude Refresh uses the same named read without refresh or renewal flags',
+        renewBefore===0&&renewUrls.length===0&&f.requests.some(r=>r.url==='/api/usage?account=claude%3Awork')&&
         f.requests.filter(r=>!r.url.startsWith('/api/usage?account=')).every(r=>!r.url.includes('renew=1'))&&
         cpart('quotas').textContent.includes('1% used'));
       f.claudeStale=false;
@@ -243,7 +247,8 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         cpart('quotas').textContent.includes('1% used')&&claudeRoot.dataset.viewingInactive==='false'&&f.posts.length===0);
       const viewReach=await reachable(button(B));
       check(prefix+'view button is reachable and label wraps within the page '+JSON.stringify(f.reach),viewReach&&button(B).scrollWidth<=button(B).clientWidth+1);
-      button(B).click();await until(()=>!api.snapshot().statusBusy&&!api.snapshot().quotaBusy&&part('quotas').textContent.includes('Optional quota mapping'));
+      await api.refresh();await until(()=>!api.snapshot().quotaBusy);
+      button(B).click();await until(()=>!api.snapshot().statusBusy&&!api.snapshot().quotaBusy&&part('quotas').textContent.includes('Quota binding not known'));
       check(prefix+'view-only selection sends no POST and missing quota never gates Switch',f.posts.length===0&&button(A).dataset.active==='true'&&
         button(B).getAttribute('aria-pressed')==='true'&&part('viewing').textContent.includes('NOT the active account')&&!part('switch').disabled&&
         part('banked').textContent.includes('unknown · not a verified zero')&&f.confirmations===0);
@@ -253,26 +258,20 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         // The real phone adapter receives an old/default-account reply after a specific login was viewed.
         const before=[part('quotas').textContent,part('plan').textContent,part('banked').textContent].join('|');
         f.deferDefault=true;const read=w.fixturePhone.readUsage(true);await until(()=>!!f.releaseDefault);
-        f.defaultUsage={...f.defaultUsage,ageSeconds:900,error:'DEFAULT POLL FAILED',chatgpt:{...f.defaultUsage.chatgpt,plan:'LATE FOREIGN PLAN',stale:true}};
+        f.defaultUsage={...f.defaultUsage,saved_error:'fixture saved store failed'};
         f.releaseDefault();await read;f.deferDefault=false;
         check(prefix+'real m.js default/late stale poll cannot overwrite GPT quota, plan or banked resets',
           [part('quotas').textContent,part('plan').textContent,part('banked').textContent].join('|')===before&&
           !d.getElementById('m-banked').textContent.includes('ChatGPT')&&!root.textContent.includes('FOREIGN PLAN'));
-        f.defaultUsage={...f.defaultUsage,ageSeconds:900,error:null,
-          claude:{ok:true,stale:true,reset_credits:[{expires_at:now+3600,granted_at:now-60,title:'Fixture stale grant'}]}};
+        f.defaultUsage={...f.defaultUsage,saved_error:'fixture saved store failed'};
         await w.fixturePhone.readUsage(true);
-        const phoneFoot=d.getElementById('m-usage-status'),phoneBanked=d.querySelector('#m-banked .m-note[data-flag="stale"]');
-        check(prefix+'phone default and banked stale notices carry the same boxed orange 18px warning',
-          phoneFoot.parentNode.dataset.stale==='true'&&phoneFoot.textContent.includes('STALE · do not trust this as current')&&
-          w.getComputedStyle(phoneFoot).color==='rgb(255, 180, 84)'&&parseFloat(w.getComputedStyle(phoneFoot).fontSize)>=18&&
-          phoneBanked&&phoneBanked.textContent.includes('as of the last reading')&&w.getComputedStyle(phoneBanked).color==='rgb(255, 180, 84)'&&
-          parseFloat(w.getComputedStyle(phoneBanked).fontSize)>=18);
-        f.defaultUsage={...f.defaultUsage,ageSeconds:1,error:'Fixture current read failed',
-          claude:{...f.defaultUsage.claude,stale:false}};
+        const phoneFoot=d.getElementById('m-usage-status');
+        check(prefix+'phone names a saved-store failure without discarding its accepted live reply',
+          phoneFoot.textContent.includes('saved readings unavailable: fixture saved store failed'));
+        f.defaultUsage={...f.defaultUsage,saved_error:null};
         await w.fixturePhone.readUsage(true);
-        check(prefix+'a failed-current phone read never says Updated beside its orange stale warning',
-          phoneFoot.parentNode.dataset.stale==='true'&&phoneFoot.textContent.includes('STALE · do not trust this as current')&&
-          !phoneFoot.textContent.startsWith('Updated'));
+        check(prefix+'phone names the accepted reply clock when the saved-store failure clears',
+          phoneFoot.textContent.includes('Usage reply at')&&!phoneFoot.textContent.includes('saved readings unavailable'));
       }
       f.losePost=true;part('switch').click();part('switch').click();await until(()=>f.posts.length===1&&!api.snapshot().submitting&&!api.snapshot().statusBusy);
       const posted=f.posts[0];

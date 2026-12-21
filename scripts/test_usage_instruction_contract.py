@@ -79,14 +79,12 @@ def test_compact_usage_heading_describes_reported_not_guaranteed_live_values():
     tree = ast.parse(source)
     function = next(
         node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_render_compact_table"
+        if isinstance(node, ast.FunctionDef) and node.name == "_render_readings"
     )
     constants = [node.value for node in ast.walk(function) if isinstance(node, ast.Constant) and isinstance(node.value, str)]
-    assert any("reported used" in text for text in constants)
-    assert "supplied readings" in ast.get_docstring(function)
-    assert "60 s memo" in ast.get_docstring(function)
-    prefix = "\n".join(source.splitlines()[function.lineno - 8:function.lineno - 1])
-    assert "60 s memo" in prefix
+    assert any("saved" in text for text in constants)
+    assert "one reply" in ast.get_docstring(function)
+    assert "attaching fallback" in ast.get_docstring(function)
     for name in ("render", "render_claude_accounts"):
         owner = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
         assert "supplied" in ast.get_docstring(owner)
@@ -131,22 +129,6 @@ def test_reference_chatgpt_switch_uses_current_operands_and_observation_limits()
     assert "`GET /api/integration`" in section
     assert "recorded Room proxy exchanges" in section
     assert "--probe-timeout" not in section and "--timeout" not in section
-
-
-def test_unknown_chatgpt_primary_does_not_deny_the_supplied_account_reads():
-    tree = ast.parse((SCRIPTS / "oc_usage.py").read_text(encoding="utf-8"))
-    function = next(
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_primary_chatgpt_reading"
-    )
-    text = "\n".join(
-        node.value for node in ast.walk(function)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    )
-    assert "no enrolled account reading is identified as active" in text
-    assert "not reading any configured account" not in text
-    assert "supplied" in ast.get_docstring(function)
-    assert "oc.sh usage --provider chatgpt --list-accounts" in text
 
 
 def test_reference_sampling_names_the_normalized_snapshot_and_import_choice():

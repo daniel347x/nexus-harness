@@ -1044,19 +1044,6 @@ def opencode_json(method, path, body=None):
         return json.loads(response.read())
 
 
-def chatgpt_usage(credential_id):
-    """Read exactly the enrolled credential's quota through its one native owner."""
-    import chatgpt_accounts
-    import oc_usage
-    registry = chatgpt_accounts.load_registry()
-    matches = [account for account in registry.values() if account.credential_id == credential_id] if registry is not None else []
-    if not matches:
-        raise ReaderError(404, "credential_not_recorded", "that ChatGPT credential is not enrolled")
-    if len(matches) != 1:
-        raise ReaderError(409, "credential_ambiguous", "the credential names more than one enrolled account")
-    return oc_usage.chatgpt_account_usage(matches[0].label)
-
-
 import urllib.request
 import urllib.error
 
@@ -1934,7 +1921,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ReaderError(400, 'schema', 'switch needs exactly schemaVersion 1, backend chatgpt, credentialId, operationId, expectedActiveCredentialId')
                 result, code = switch.switch(data['credentialId'], data['operationId'], data['expectedActiveCredentialId'])
                 return self._json(code, result)
-            if path not in ('/api/chatgpt/account-switch', '/api/chatgpt/usage'):
+            if path != '/api/chatgpt/account-switch':
                 raise ReaderError(404, 'route', 'unknown GPT account route')
             if self.command != 'GET':
                 raise ReaderError(405, 'method', 'account receipt and quota reads are GET only')
@@ -1942,17 +1929,11 @@ class Handler(BaseHTTPRequestHandler):
                 q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=2)
                 if any(len(v) != 1 or not v[0] for v in q.values()):
                     raise ValueError()
-                if path.endswith('/account-switch'):
-                    if set(q) - {'operationId'}:
-                        raise ValueError()
-                    return self._json(200, switch.status())
-                if (set(q) - {'credentialId', 'refresh'} or 'credentialId' not in q
-                        or ('refresh' in q and q['refresh'] != ['1'])):
+                if set(q) - {'operationId'}:
                     raise ValueError()
             except ValueError:
-                raise ReaderError(400, 'schema', 'receipt takes optional operationId; quota takes credentialId and optional refresh=1') from None
-            reader = getattr(self.server, "chatgpt_usage", chatgpt_usage)
-            return self._json(200, reader(q["credentialId"][0]))
+                raise ReaderError(400, 'schema', 'receipt takes optional operationId') from None
+            return self._json(200, switch.status())
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'backend': 'chatgpt-accounts', 'status': error.status, 'error': str(error)})
         except ToolError as error:
@@ -3787,12 +3768,16 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._usage_route,
     #   slice_labels=opc-pane,opc-app-surface,opc-host-callers,
     #   kind=ast,
-    #   comment=GET /api/usage: runs one published oc.sh usage --json child per request (adding --account for a named account; a bare label means Claude); exit 0 or 1 with strict JSON returns HTTP 200 with that reading, while other exits or invalid JSON keep the error path. No server cache, and browser refresh/renew flags are not forwarded. The separate existing browser schemaVersion 1 envelope gap is unchanged.,
+    #   comment=GET /api/usage accepts no query or one provider or registry account filter and runs the published usage JSON child; exit zero returns its object unchanged as 200 and a failed child returns its parsed object as 503 or request_failed for unparsed output. No cache or alternate quota route.,
     # ]
     def _usage_route(self, query):
         if self.command != "GET":
             raise ReaderError(405, "method", "usage is read-only")
         args = self._query(query)
+        if (set(args) not in (set(), {"provider"}, {"account"}) or
+                any(not value for value in args.values()) or
+                ("account" in args and (":" not in args["account"] or not all(args["account"].split(":", 1))))):
+            raise ReaderError(400, "schema", "usage takes one provider or P:LABEL account, or no query")
         run = getattr(self.server, "usage_reader", None)
         if run is not None:
             answer = run(args)
@@ -3801,10 +3786,16 @@ class Handler(BaseHTTPRequestHandler):
             command = ["/bin/bash", str(stable_entry("scripts/oc.sh", origin=__file__)), "usage", "--json"]
             if args.get("account"):
                 command.extend(("--account", args["account"]))
+            elif args.get("provider"):
+                command.extend(("--provider", args["provider"]))
             result = subprocess.run(command, capture_output=True, text=True)
-            if result.returncode not in (0, 1):
-                raise subprocess.CalledProcessError(result.returncode, command, output=result.stdout, stderr=result.stderr)
-            answer = strict_json(result.stdout)
+            try:
+                answer = strict_json(result.stdout)
+            except (ValueError, TypeError):
+                return self._json(503, {"schemaVersion": 1, "backend": "usage", "status": "request_failed",
+                                        "error": result.stderr or "usage output was not JSON"})
+            if result.returncode:
+                return self._json(503, answer)
         return self._json(200, answer)
 
     def _telemetry_route(self, query):

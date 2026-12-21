@@ -3453,7 +3453,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@neonLoginRisk,
 //   slice_labels=opc-pane,opc-neon-usage,
 //   kind=ast,
-//   comment=Scores the active Neon account's weekly quota risk for the desktop login chip: requires a non-pooled reading the server marks ok with a deterministic future weekly reset, computes week-average pace b=U/E and shortfall s=(H-T)/H so late-week safe use and brief spikes stay quiet, ramps glow from 60% used when shortfall>0, pulses at >=90% used with s>=0.5, shows the recorded observed_at verbatim, and never compares client wall clock for freshness. Hover text carries weekly room, reset, pace run-out, 5h window, or why unknown/stale/erroring.,
+//   comment=Scores the engine-owned active Neon weekly window from the shared provider-filtered usage reply live or saved. The existing pace glow and pulse use that reading clock for saved observations; hover names saved time and preserves the stored percentage before a passed reset without inventing a post-reset figure.,
 // ]
 function neonLoginRisk(neon, now) {
   const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
@@ -3480,81 +3480,49 @@ function neonLoginRisk(neon, now) {
   if (!neon || typeof neon !== 'object') {
     return quiet('unknown', 'Neon quota: unknown (no Neon reading from pane server) · no glow');
   }
-  const accounts = Array.isArray(neon.accounts) ? neon.accounts : [];
-  const nextRead = sec => Number.isFinite(sec)
-    ? ' · next read ' + (sec > now ? fmtStamp(sec) + ' (in ' + fmtSpan(sec - now) + ')' : 'due now') : '';
-  const batchNext = Number.isFinite(neon.next_read_at) ? neon.next_read_at : null;
-  if (neon.error && !accounts.length) {
-    return quiet('error', 'Neon quota: meter error (' + neon.error + ')' + nextRead(batchNext) + ' · no glow');
-  }
-  if (!accounts.length) {
-    return quiet(neon.refreshing ? 'waiting' : 'unknown',
-      (neon.refreshing ? 'Neon quota: reading cached quota…' : 'Neon quota: unknown (no Neon account reading yet)') +
-      nextRead(batchNext) + ' · no glow');
-  }
-  const isPooled = row => row.id === 'neon:host' ||
-    row.provider_data?.measurement === 'pooled_estimate' ||
-    row.provider_data?.observation_state === 'pooled';
-  const named = accounts.filter(r => r && typeof r === 'object' && !isPooled(r));
-  let target = named.find(r => r.account?.active === true) || null;
+  if (neon.schemaVersion !== 1 || neon.backend !== 'usage')
+    return quiet('unknown', 'Neon quota reply not accepted');
+  const accounts = (neon.accounts || []).filter(r => r.provider === 'neon' && r.id?.startsWith('neon:'));
+  const active = neon.providers?.find(p => p.provider === 'neon')?.active;
+  const target = active ? accounts.find(r => r.id === active) : accounts.find(r => r.account?.active === true);
   if (!target) {
-    // Only use a sole non-pooled account when no explicit active/inactive declarations exist.
-    const hasInactive = named.some(r => r.account?.active === false);
-    if (!hasInactive && named.length === 1) target = named[0];
-  }
-  if (!target) {
-    return quiet('unknown', 'Neon quota: active signed-in account unknown' + nextRead(batchNext) + ' · no glow');
+    return quiet('unknown', 'Neon quota: active login not known · no glow');
   }
   const label = String(target.account?.label || target.account?.identity || target.id || 'Neon');
-  const pd = target.provider_data && typeof target.provider_data === 'object' ? target.provider_data : {};
-  const nextAt = Number.isFinite(pd.next_read_at) ? pd.next_read_at : batchNext;
-  if (neon.error) {
-    return quiet('error', 'Neon (' + label + '): meter error (' + neon.error + ')' + nextRead(nextAt) + ' · no glow', label);
-  }
-  const measurement = pd.measurement;
-  const obsState = pd.observation_state;
-  if (obsState === 'missing' || measurement === 'unknown' || measurement === 'pooled_estimate') {
-    return quiet('unknown', 'Neon (' + label + '): room unknown (' + (target.error || 'no observation yet') + ')' +
-      nextRead(nextAt) + ' · no glow', label);
-  }
-  const observed = Number.isFinite(target.observed_at) ? target.observed_at : null;
-  const observedLabel = observed !== null ? 'observed ' + fmtStamp(observed) : 'observed time not recorded';
-  // Glow is gated solely on the server's recorded ok/stale/observation_state fields; no client TTL compares wall clock.
-  const stale = target.stale === true || target.status === 'stale' || obsState === 'historical' || target.ok !== true;
-  if (stale) {
-    const why = (target.error ? target.error + ' · ' : '') + observedLabel;
-    return quiet('stale', 'Neon (' + label + '): reading stale (' + why + ')' + nextRead(nextAt) + ' · no glow', label);
-  }
-  const windows = (Array.isArray(target.windows) ? target.windows : []).filter(w => w && typeof w === 'object');
-  const expired = new Set(Array.isArray(pd.expired_windows) ? pd.expired_windows.map(String) : []);
-  const weekly = windows.find(w => w.kind === 'weekly' || w.id === 'weekly');
+  const saved = target.status !== 'ok' && target.saved;
+  const current = target.status === 'ok' ? target : saved;
+  const errorNote = neon.saved_error ? ' · saved readings unavailable: ' + neon.saved_error : '';
+  if (!current) return quiet('unknown', label + ': ' + target.status + ' · not read' + errorNote, label);
+  const windows = current.windows || [];
+  const weekly = windows.find(w => (w.raw?.window || w).kind === 'weekly' || (w.window || w.id) === 'weekly');
   if (!weekly) {
-    return quiet('unknown', 'Neon (' + label + '): weekly window unknown' + nextRead(nextAt) + ' · no glow', label);
+    return quiet('unknown', 'Neon (' + label + '): weekly window not read' + errorNote, label);
   }
+  const observed = saved ? weekly.observed_at : target.observed_at;
+  const readingClock = Number.isFinite(observed) ? observed : weekly.last_sampled_at;
+  const observedLabel = (saved ? 'saved · ' : '') + (Number.isFinite(observed) ? 'read ' : 'sampled ') +
+    (Number.isFinite(readingClock) ? fmtStamp(readingClock) : 'time not known') + errorNote;
   const weeklyReset = Number.isFinite(weekly.resets_at) && weekly.resets_at > 0 && weekly.reset_semantics !== 'unknown'
     ? weekly.resets_at : null;
   if (weeklyReset === null) {
-    return quiet('unknown', 'Neon (' + label + '): weekly reset time unknown' + nextRead(nextAt) + ' · no glow', label);
-  }
-  if (expired.has(String(weekly.id || '')) || expired.has('weekly') || weeklyReset <= now) {
-    return quiet('reset-passed', 'Neon (' + label + '): weekly reset passed — waiting for new reading' +
-      nextRead(nextAt) + ' · no glow', label);
+    return quiet('unknown', 'Neon (' + label + '): weekly reset time not known · ' + observedLabel, label);
   }
   const pctOf = w => {
     if (!w || typeof w !== 'object') return null;
     if (Number.isFinite(w.percent_used)) return clamp(w.percent_used, 0, 100);
-    if (w.unit === 'percent' && Number.isFinite(w.used)) return clamp(w.used, 0, 100);
-    if (w.unit === 'percent' && Number.isFinite(w.remaining)) return clamp(100 - w.remaining, 0, 100);
     return null;
   };
   const usedPct = pctOf(weekly);
   if (usedPct === null) {
-    return quiet('unknown', 'Neon (' + label + '): weekly usage unknown' + nextRead(nextAt) + ' · no glow', label);
+    return quiet('unknown', 'Neon (' + label + '): weekly figure not known · ' + observedLabel, label);
   }
+  if (saved && weeklyReset <= now) return quiet('reset-passed', 'Neon (' + label + '): ' + fmtPct(usedPct) +
+    ' used · ' + observedLabel + ' before the reset at ' + fmtStamp(weeklyReset) + '; has not been read since.', label);
   const leftPct = 100 - usedPct;
   const U = usedPct / 100;
   const weekHours = Number.isFinite(weekly.seconds) && weekly.seconds > 0 ? weekly.seconds / 3600 : 168;
-  const H = (weeklyReset - now) / 3600;
+  const H = (weeklyReset - (saved && Number.isFinite(readingClock) ? readingClock : now)) / 3600;
+  if (H <= 0) return quiet('reset-passed', fmtPct(usedPct) + ' used · ' + observedLabel + ' · reset passed', label);
   const E = Math.max(1 / 60, weekHours - H);
   const b = U > 0 ? U / E : 0;
   const T = U >= 1 ? 0 : (b > 0 ? (1 - U) / b : Infinity);
@@ -3578,8 +3546,7 @@ function neonLoginRisk(neon, now) {
   const shortWin = windows.find(w => w.kind === 'rolling_5h' || w.id === '5h' || w.id === 'five_hour');
   if (shortWin) {
     const shortReset = Number.isFinite(shortWin.resets_at) && shortWin.resets_at > 0 ? shortWin.resets_at : null;
-    const shortExpired = expired.has(String(shortWin.id || '')) || expired.has('5h') ||
-      (shortReset !== null && shortReset <= now);
+    const shortExpired = shortReset !== null && shortReset <= now;
     const shortUsed = shortExpired ? null : pctOf(shortWin);
     if (shortExpired) lines.push('5h window: reset passed — new reading needed');
     else if (shortUsed !== null) {
@@ -3613,21 +3580,16 @@ function wireNeonLoginChip() {
   if (!button) return null;
   const sync = () => {
     const account = window.OCAccounts?.get?.($('claude-account'))?.state;
-    let newest = null;
-    if (account?.quotas) {
-      for (const data of account.quotas.values()) {
-        if (!newest || (data.receivedAt || 0) > (newest.receivedAt || 0)) newest = data;
-      }
-    }
+    const newest = account?.neon;
     if (!newest) {
-      const err = account?.quotaErrors?.size ? account.quotaErrors.values().next().value : account?.error;
+      const err = account?.neonError;
       const detail = err ? 'Neon quota: unavailable (' + err + ') · no glow'
-        : 'Neon quota: waiting for cached reading · no glow';
+        : 'Neon quota: waiting for a reading · no glow';
       return paintNeonLoginChip(button, null, Date.now() / 1000, detail);
     }
-    const now = Number.isFinite(newest.now)
-      ? newest.now + Math.max(0, (Date.now() - newest.receivedAt) / 1000) : Date.now() / 1000;
-    return paintNeonLoginChip(button, newest.neon, now);
+    const result = paintNeonLoginChip(button, newest, Date.now() / 1000);
+    if (account?.neonError) button.title += '\nLast Neon read failed: ' + account.neonError;
+    return result;
   };
   if (typeof MutationObserver === 'function') {
     const observer = new MutationObserver(sync);
