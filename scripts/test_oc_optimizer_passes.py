@@ -1070,7 +1070,11 @@ def test_oc_optimizer_tower_veto_round1_done_then_warm_resume_and_atomic_ring(st
     assert ring_msg["kind"] == "ring"
     assert ring_msg["to"] == f"program:{P}"
     assert ring_msg["wake"] == f"covered:{mid}"
-    assert f"ring M-{ring_msg['id']} -> program:{P} (covers M-{mid}; idempotent: oc.sh ring --on M-{mid})" in out
+    assert (
+        f"ring M-{ring_msg['id']} -> program:{P} "
+        f"(single-shot on M-{mid} cover, incl. covered:waiting; "
+        f"multi-round final Result arrives via oc.sh steer --writes; idempotent: oc.sh ring --on M-{mid})"
+    ) in out
 
     # 4. Retry of resume_seat and manual oc_ring.ring_on both deduplicate cleanly with zero duplicate rings!
     retry = O.resume_seat(veto_sid, "[ap:SOCKR2]", program=P, mode="veto", store=store, env=lead_env)
@@ -2026,6 +2030,27 @@ def test_multi_round_terminal_notice_and_truthful_waiting_ring(store: Store, tmp
     lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
     tower_env = {"OPENCODE_SESSION_ID": "ses_tower111111111"}
     worker_env = {"OPENCODE_SESSION_ID": "ses_worker11111111"}
+
+    # Give the held Conductor a passed seat_input so pass_one clears first_input_gate.
+    with store.write("state") as tx:
+        lead_m0, _ = state_messages.insert_message(
+            tx,
+            key="conductor:init:m0",
+            kind="steer",
+            sender="ses_mgr11111111111",
+            to="ses_lead1111111111",
+            body="Conductor init",
+            delivery="steer",
+            now=NOW - 10.0,
+        )
+        tx.execute(
+            "UPDATE messages SET state = 'passed', passed_to = 'ses_lead1111111111', passed_at = ?, passed_seq = 1 WHERE id = ?",
+            (NOW - 9.0, int(lead_m0["id"])),
+        )
+        tx.execute(
+            "UPDATE sessions SET seat_input = ? WHERE id = 'ses_lead1111111111'",
+            (int(lead_m0["id"]),),
+        )
 
     res = O.resume_seat(
         "ses_tower111111111",
