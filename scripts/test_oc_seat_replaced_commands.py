@@ -286,16 +286,33 @@ def test_ids_exact_no_prefix_resolution(tmp_path):
             role="worker",
             model="anthropic/claude-opus-5-5",
         )
-        # state / info / cancel / close all require exact PK — a prefix MUST refuse `no_session_row`.
+        _seed_session(store, sid="cc-caller-exact", engine="claude", role="manager", seat="role:primary", holds_seat=1)
+        caller_env = {
+            "CC_CONTEXT_EXECUTION_ID": "cc-caller-exact",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": "test-secret",
+        }
+        # state / info / cancel require exact PK — a prefix MUST refuse `no_session_row`.
         for fn, ns in (
             (oc_seat.cmd_state, argparse.Namespace(sid="cc-11112222", json=False)),
             (oc_seat.cmd_info, argparse.Namespace(sid="cc-11112222", tail=0, json=False)),
             (oc_seat.cmd_cancel, argparse.Namespace(sid="cc-11112222", note="stop")),
-            (oc_seat.cmd_close, argparse.Namespace(sid="cc-11112222")),
         ):
             with pytest.raises(oc_backend.SeatError) as exc_info:
                 fn(ns, store=store, room=room)
             assert exc_info.value.code == "no_session_row"
+
+        # [ap:40QKKD] rev 5 §4.1 & fix 304541c1f ([ap:QUJ039], veto [ap:PYIXLH]): oc_seat.stop_session reads
+        # Room.session(sid, tx=tx, live=False) inside Store.write after mark_stopped's I-3 check_caller, so an
+        # unattested cmd_close refuses `no_identity` before target lookup, and an attested caller refuses the
+        # prefix with `no_session_row`.
+        with pytest.raises(oc_backend.SeatError) as unauth_exc:
+            oc_seat.cmd_close(argparse.Namespace(sid="cc-11112222"), store=store, room=room, env={})
+        assert unauth_exc.value.code == "no_identity"
+
+        with pytest.raises(oc_backend.SeatError) as auth_exc:
+            oc_seat.cmd_close(argparse.Namespace(sid="cc-11112222"), store=store, room=room, env=caller_env)
+        assert auth_exc.value.code == "no_session_row"
     finally:
         store.close()
 
