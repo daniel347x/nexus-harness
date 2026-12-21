@@ -30,7 +30,8 @@ EVENTS = {
 def _seed_session(tx, sid, **cols):
     values = {
         "id": sid, "engine": "opencode", "role": "worker", "program": P,
-        "holds_seat": 0, "covered_seq": 0, "close_on_done": 0, **cols,
+        "holds_seat": 0, "covered_seq": 0, "close_on_done": 0,
+        "live_state": "running", "last_activity_at": 100.0, **cols,
     }
     tx.execute(
         f"INSERT INTO sessions ({', '.join(values)}) VALUES ({', '.join('?' for _ in values)})",
@@ -43,6 +44,17 @@ def store(tmp_path: Path):
     with Store.open(tmp_path / "optimizer.sqlite3", create=True) as store:
         ensure_state(store)
         optimizer.ensure(store)
+        from engine.alloc import schema as alloc_schema
+        from engine.login import schema as login_schema
+        from engine.operations import schema as operations_schema
+        from engine.purge import schema as purge_schema
+        from engine.supervision import schema as supervision_schema
+
+        for schema in (
+            alloc_schema, login_schema, operations_schema,
+            purge_schema, supervision_schema,
+        ):
+            schema.ensure(store)
         with store.write("state") as tx:
             tx.execute("INSERT INTO programs (id, kind) VALUES (?, 'full'), (?, 'full')", (P, OTHER))
             _seed_session(tx, "lead", role="conductor", seat=f"program:{P}", holds_seat=1)
@@ -244,7 +256,7 @@ def test_late_done_after_release_and_repeated_declarations_append(store):
     again = _event(store, caller="clock", now=160.0)
     assert late["session"] == again["session"] == "clock"
     assert Room.over(store).optimizer_passes(P)["items"] == [again, late, released]
-    assert Room.over(store).session("clock", live=False)["data"]["close_requested_at"] is None
+    assert Room.over(store).session("clock", live=False)["data"]["live_state"] == "running"
 
 
 def test_optimizer_write_cannot_write_sessions_or_compose_modules(store):
@@ -352,7 +364,7 @@ def test_i13_declares_exact_optimizer_fact_owner_actor_and_unit(store):
         assert 'Store.write("optimizer")' in row["moment"]
     assert [r for r in config["non_session_actors"] if r["id"] == "job:oc-optimizer"] == [{
         "id": "job:oc-optimizer", "kind": "job", "unit": "oc-optimizer.service",
-        "acts": ["own_failure", "notice", "scheduled_start", "close"],
+        "acts": ["own_failure", "notice", "scheduled_start", "close", "desk_escalate"],
     }]
     assert [r for r in config["units"] if r["unit"] == "oc-optimizer.service"] == [{
         "unit": "oc-optimizer.service", "owner_unit": "unit9", "manager": "system",
@@ -386,7 +398,7 @@ def test_record_pass_event_admits_active_desk_run_and_refuses_non_open_or_role_d
         _seed_session(tx, "dr_fin", program=None, role="desk-run", holds_seat=0)
         _seed_session(tx, "dr_sup", program=None, role="desk-run", holds_seat=0)
         _seed_session(tx, "dr_leg", program=None, role="desk-run", holds_seat=0)
-        _seed_session(tx, "dr_closed", program=None, role="desk-run", holds_seat=0, close_requested_at=50.0)
+        _seed_session(tx, "dr_closed", program=None, role="desk-run", holds_seat=0, live_state="stopped")
     with store.write("desk") as dtx:
         for rid, dsid, st_val, leg in (
             ("DK-OPT-OPEN", "dr_open", "open", 0),
@@ -414,7 +426,7 @@ def test_record_pass_event_admits_active_desk_run_and_refuses_non_open_or_role_d
         ("dr_fin", "no_authority"),
         ("dr_sup", "no_authority"),
         ("dr_leg", "no_authority"),
-        ("dr_closed", "close_requested"),
+        ("dr_closed", "no_authority"),
     ):
         with pytest.raises(StateRefused) as err:
             _event(store, "skip", caller=bad_caller, env={"OPENCODE_SESSION_ID": bad_caller})

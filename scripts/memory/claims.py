@@ -671,7 +671,7 @@ def _send_notice(key: str, body: str, *, store_handle=None, env=None, send_notic
 #   id=memory-claims@_close_claims_session,
 #   slice_labels=opc-memory,opc-trim,
 #   kind=ast,
-#   comment=The one-hour claim-writer timeout's terminal close (spec [ap:8A9S5O] rev 14): calls oc_seat.close_session(..., attested_actor=True) directly as job:oc-mem-claims (its listed close act; never the everyday park) and adapts close_session's dict result; a SeatError refusal keeps its code and a failed engine stop is engine_stop_failed, so a timed-out OpenCode run keeps its terminal close, drain and pruning route.,
+#   comment=Call the shared stop door as attested job:oc-mem-claims for the existing one-hour writer cutoff. Preserve refusal codes and the exact engine receipt; an unsettled stop is already filed by the door and does not undo the claims timeout or invent a drain.,
 # ]
 def _close_claims_session(
     session_id: str,
@@ -682,14 +682,14 @@ def _close_claims_session(
     env=None,
     close_session=None,
 ) -> dict:
-    """Invoke the ONE terminal close owner (`oc_seat.close_session`) as attested `job:oc-mem-claims`."""
+    """Invoke the shared stop owner as attested job:oc-mem-claims."""
     if close_session is not None:
         return close_session(session_id)
     import oc_backend
     import oc_seat
 
     try:
-        res = oc_seat.close_session(
+        res = oc_seat.stop_session(
             session_id,
             store=store_handle,
             room=room,
@@ -705,7 +705,9 @@ def _close_claims_session(
         "ok": True,
         "session": res["session"],
         "changed": res["changed"],
-        "close_requested_at": res["close_requested_at"],
+        "status": res["status"],
+        "stop_result": res["stop_result"],
+        "desk_item": res.get("desk_item"),
     }
 
 
@@ -800,7 +802,7 @@ def _summary(data) -> str:
 #   id=memory-claims@_start_run,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Start one unattended claim-writer run under run.lock with existing bounded predecessor, hourly and one-hour cutoff rules, finished-window and inventory owners; an OpenCode predecessor is closed under Room.session_is_closed (flag or everyday park; idle stays open) and the timeout closes through _close_claims_session. Its M1 uses auto-armed Room rings and explicit non-closing waiting stops for helpers, never a retired shell wait; preserve synchronous U2-P5 birth, keyed notices and monotone run writeback.,
+#   comment=Start one unattended claims run under its existing run lock, hourly gate, finished-window and inventory owners. The one-hour predecessor cutoff uses the shared stop door; native timed-out rows wait for process gone and OpenCode rows read live_state. Keep timed_out, failed and release transitions, keyed notices, synchronous birth and monotone writeback.,
 # ]
 def _start_run(
     args,
@@ -954,11 +956,8 @@ def _start_run(
                           f"Claim writer {prev_sid} ({prev_run}) is timed_out and still {proc}; holding.")
                     return 0, None
             elif engine == "opencode":
-                # OpenCode uses ONLY core close semantics (Room.session_is_closed: the flag, or an everyday park)
-                # and started_at; never stop_kind and never /api/session/active. An idle park is still open.
-                from engine.room import Room
-
-                closed = Room.session_is_closed(sdata)
+                # OpenCode has no native process witness; the roster owns its stopped fact.
+                closed = sdata.get("live_state") == "stopped"
                 if prev_state == "running":
                     if closed:
                         claims.update_run(
@@ -1014,7 +1013,7 @@ def _start_run(
                     _send_notice(
                         f"claims-held:{prev_run}",
                         f"Memory claims: timed_out OpenCode run {prev_run} ({prev_sid}) is still open "
-                        "(no close request and no everyday park); holding without starting a new run.",
+                        "(its recorded live state is running); holding without starting a new run.",
                         store_handle=target_store,
                         env=env,
                         send_notice=send_notice,
@@ -1123,7 +1122,7 @@ def _start_run(
 #   id=memory-claims@cmd_claims_run,
 #   slice_labels=opc-memory,opc-addressing,
 #   kind=ast,
-#   comment=The hourly oc-mem-claims timer entry: under claims/run.lock runs _start_run (hourly done-today skip, bounded active/awaiting-drain predecessor check and Dan's [ap:MGS0KW] 1-hour Core close cutoff across Claude/Neon/OpenCode, finished-only window anchoring, full digest/inventory rebuild, synchronous U2-P5 launch, and monotone post-start session writeback) and returns immediately with zero wait loop.,
+#   comment=The hourly claims owner keeps its existing run lock, bounded predecessor reads and one-hour stop-door cutoff across all engines. Preserve finished-only window anchoring, digest and inventory rebuilding, synchronous birth and monotone writeback; return immediately without a wait loop.,
 # ]
 def cmd_claims_run(
     args,

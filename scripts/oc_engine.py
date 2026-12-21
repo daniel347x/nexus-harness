@@ -14,7 +14,6 @@
     oc.sh engine capture [--json]             save keeper stacks via engine.capture (diagnostic only)
     oc.sh engine restart [--json]             capture first, then synchronous systemctl restart + single live reading
     oc.sh engine daily [--dry-run] [--direct] act-5 daily pass through oc-engine-daily.service (--direct for unit/tests)
-    oc.sh engine seat-cutoff [--json]         candidate-only SW-1 one-hour cutoff client (job:oc-seat-cutoff, CH-CUT/X19)
     oc.sh engine access-heal [--json]         D4-9 Windows Tailscale service & Serve single-attempt self-heal
     oc.sh engine workflowy-tab [--json]       D4-9 NEXUS Workflowy tab watch & single-attempt recovery
     oc.sh engine windows-watch [--json]       D4-9 Windows Tailscale/Serve/NEXUS/Task Scheduler native watch
@@ -47,19 +46,10 @@ UNIT = "oc-engine"
 ALERT = "oc-engine-alert"
 INFRA_WATCH = "oc-infra-watch"
 DAILY = "oc-engine-daily"
-SEAT_CUTOFF = "oc-seat-cutoff"
+LIFECYCLE = "oc-lifecycle"
 ACCESS_HEAL = "oc-access-heal"
 WORKFLOWY_TAB = "oc-workflowy-tab"
 WINDOWS_WATCH = "oc-windows-watch"
-SEAT_CUTOFF_STANDING_SEATS: tuple[str, ...] = ("role:inbox", "role:desk", "role:allocator")
-SEAT_CUTOFF_SKIPPABLE_CODES: frozenset[str] = frozenset({
-    "already_closed",
-    "no_session_row",
-    "not_in_cutoff_cohort",
-    "no_uncovered_work",
-    "cutoff_not_elapsed",
-    "passing_claim_in_flight",
-})
 NS_PIN_UNIT = "oc-cgroup-ns-pin.service"  # root boot pin read by engine.identity.pinned_init_cgroup_ns
 UNITS: tuple[str, ...] = (
     f"{UNIT}.service",
@@ -68,8 +58,8 @@ UNITS: tuple[str, ...] = (
     f"{INFRA_WATCH}.timer",
     f"{DAILY}.service",
     f"{DAILY}.timer",
-    f"{SEAT_CUTOFF}.service",
-    f"{SEAT_CUTOFF}.timer",
+    f"{LIFECYCLE}.service",
+    f"{LIFECYCLE}.timer",
     f"{ACCESS_HEAL}.service",
     f"{ACCESS_HEAL}.timer",
     f"{WORKFLOWY_TAB}.service",
@@ -83,7 +73,7 @@ UNITS: tuple[str, ...] = (
 UNIT_TIMERS: tuple[str, ...] = (
     f"{INFRA_WATCH}.timer",
     f"{DAILY}.timer",
-    f"{SEAT_CUTOFF}.timer",
+    f"{LIFECYCLE}.timer",
     f"{ACCESS_HEAL}.timer",
     f"{WORKFLOWY_TAB}.timer",
     f"{WINDOWS_WATCH}.timer",
@@ -1424,7 +1414,7 @@ def _default_start_daily_seat(
 #   id=oc-engine@daily,
 #   slice_labels=opc-engine,opc-addressing,opc-engine-check,
 #   kind=ast,
-#   comment=oc.sh engine daily (U4-P10 duty 4, Design §5.1 act 5): without --direct delegates to systemctl start oc-engine-daily.service so the unit attests job:oc-engine-daily; --direct reads active daily sessions solely via Room.active_sessions(live=False) for Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW]) via sessions.request_close (reading generation in-tx via Room.session, guarding changed, delegating engine stop outside SQLite tx to shared oc_seat._stop_session_engine, and sending committed-fact primary notice), delegates daily concurrency admission strictly to core I-16 sessions.start (zero private sessions SQL scan), and starts one session with parent=NULL and brief ending in stop --close.,
+#   comment=Run the daily owner through its attested service. Read running daily rows through Room for the existing one-hour cutoff, call the shared stop door and retain the daily-cutoff notice, then delegate admission and the next birth to Core. No private session scan or second engine-stop path remains.,
 # ]
 def daily(
     now: float | None = None,
@@ -1434,12 +1424,11 @@ def daily(
     store: Any = None,
     run_systemctl: Callable[..., Any] | None = None,
     start_seat: Callable[..., dict[str, Any]] | None = None,
-    close_engine: Callable[[Mapping[str, Any]], Any] | None = None,
     env: Mapping[str, Any] | None = None,
     catalog: Mapping[str, Any] | None = None,
     run_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Run the act-5 daily pass via its service (or directly in tests), using Room.active_sessions for cutoffs."""
+    """Run the daily owner, preserving its one-hour cutoff, notice and next start."""
     ts = float(time.time()) if now is None else float(now)
     root = daily_dir() if run_root is None else Path(run_root)
 
@@ -1471,7 +1460,7 @@ def daily(
     import oc_backend
     from engine.msg.store import Mail
     from engine.room import Room
-    from engine.state import StateRefused, close_write_modules, sessions as state_sessions
+    from engine.state import StateRefused
     from engine.store import Store
 
     eff_env = os.environ if env is None else env
@@ -1480,18 +1469,16 @@ def daily(
     target_store = Store.open() if owned else store
     cutoffs: list[dict[str, Any]] = []
     try:
-        # Read active daily rows strictly via Room.active_sessions(live=False) for the 1-hour cutoff only (parked rows
-        # hold no process or slot, spec [ap:8A9S5O] rev 14); concurrency admission (open and close-requested-but-alive
-        # rows) is owned solely by core I-16 sessions.start.
+        # Core owns admission; the daily owner retains its own cutoff and notice.
         room = Room.over(target_store)
-        open_ans = room.active_sessions(live=False)
+        open_ans = room.running_sessions(live=False)
         if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
             err_info = open_ans.get("error") if isinstance(open_ans, Mapping) else {}
             return {
                 "state": "failed",
                 "code": 1,
                 "reason": str((err_info or {}).get("code") or "room_read_failed"),
-                "detail": str((err_info or {}).get("message") or "Room.open_sessions failed"),
+                "detail": str((err_info or {}).get("message") or "Room.running_sessions failed"),
                 "cutoffs": cutoffs,
             }
         open_daily = sorted(
@@ -1515,70 +1502,20 @@ def daily(
             started_at = float(row["started_at"])
             age_s = ts - started_at
             if age_s >= DAILY_CUTOFF_S:
-                # Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW], D4-6): close via attested job:oc-engine-daily.
-                close_engine_name = row.get("engine")
-                close_generation: int | None = None
-                with target_store.write(close_write_modules()) as tx:
-                    res = state_sessions.request_close(
-                        tx,
-                        session=sid,
-                        attested_actor=True,
-                        env=eff_env,
-                        now=ts,
-                    )
-                    if res.get("changed"):
-                        sess_ans = room.session(sid, tx=tx, live=False)
-                        if (
-                            not isinstance(sess_ans, Mapping)
-                            or sess_ans.get("ok") is not True
-                            or not isinstance(sess_ans.get("data"), Mapping)
-                        ):
-                            err_info = sess_ans.get("error") if isinstance(sess_ans, Mapping) else {}
-                            raise RuntimeError(
-                                f"Room.session({sid!r}, live=False) failed after request_close: "
-                                f"{(err_info or {}).get('code')}: {(err_info or {}).get('message')}"
-                            )
-                        sess_data = sess_ans["data"]
-                        close_engine_name = sess_data.get("engine")
-                        close_generation = sess_data.get("generation")
-                if not res.get("changed"):
-                    continue
+                import oc_seat
 
-                close_ts = res.get("close_requested_at")
-                stop_ok = False
-                stop_result: Any = None
-                stop_error: str | None = None
-                try:
-                    if close_engine is None:
-                        import oc_seat
-
-                        oc_seat._stop_session_engine(close_engine_name, sid, close_generation)
-                        stop_ok = True
-                        stop_result = {"ok": True, "engine": close_engine_name, "generation": close_generation}
-                    else:
-                        stop_row = {**row, "engine": close_engine_name, "generation": close_generation}
-                        stop_result = close_engine(stop_row)
-                        if isinstance(stop_result, Mapping):
-                            stop_ok = bool(stop_result.get("ok", True))
-                            if not stop_ok:
-                                stop_error = str(
-                                    stop_result.get("error") or stop_result.get("detail") or "engine_stop_failed"
-                                )
-                        else:
-                            stop_ok = True
-                except Exception as err:  # noqa: BLE001 — close already committed; report exact stop error in primary notice
-                    stop_ok = False
-                    stop_error = f"{type(err).__name__}: {err}"
-
-                stop_summary = "stopped" if stop_ok else f"stop_failed ({stop_error})"
+                res = oc_seat.stop_session(
+                    sid, store=target_store, room=room, env=eff_env, attested_actor=True,
+                )
+                stop_result = res["stop_result"]
                 notice_row, _created = Mail(target_store, clock=lambda: ts).send(
                     kind="notice",
                     to="role:primary",
                     key=f"daily-cutoff:{sid}",
                     body=(
-                        f"oc-engine-daily one-hour cutoff ([ap:MGS0KW]): committed close for daily session {sid} "
-                        f"after {int(age_s)}s (started_by_job='job:oc-engine-daily', close_requested_at={close_ts}); "
-                        f"engine_stop={stop_summary}."
+                        f"The daily one-hour cutoff ([ap:MGS0KW]) stopped session {sid} "
+                        f"after {int(age_s)} seconds. Door answer: {res['status']}. "
+                        f"Engine receipt: {json.dumps(stop_result, default=str)}."
                     ),
                     delivery="steer",
                     wake="now",
@@ -1591,11 +1528,10 @@ def daily(
                     {
                         "session": sid,
                         "age_s": age_s,
-                        "close_requested_at": close_ts,
                         "notice_id": int(notice_row["id"]),
-                        "stop_ok": stop_ok,
                         "stop_result": stop_result,
-                        "stop_error": stop_error,
+                        "status": res["status"],
+                        "desk_item": res.get("desk_item"),
                     }
                 )
 
@@ -1639,252 +1575,6 @@ def daily(
         if owned:
             target_store.close()
 
-
-# ---------------------------------------------------------------------------------------------- seat-cutoff (SW-1 / act 6b)
-
-# @beacon[
-#   id=oc-engine@seat_cutoff,
-#   slice_labels=opc-engine,opc-mail,
-#   kind=ast,
-#   comment=Strictly candidate-only SW-1 cutoff client (job:oc-seat-cutoff, packet-sw1-b [ap:WM6J6C], Design §5.1 act 6b): enumerates Cohort A active standing-seat holders via Room.seat (flag unset, unparked) and Cohort B desk-run rows via Room.active_sessions(role='desk-run', live=False), delegates sole cutoff evaluation to core sessions.request_close(..., attested_actor=True, seat_cutoff=True) over close_write_modules() while reading generation in-tx via Room.session, stops the engine outside SQLite tx via shared oc_seat._stop_session_engine, and sends ONE keyed seat-cutoff:<S> notice to role:primary.,
-# ]
-def seat_cutoff(
-    store: Any,
-    *,
-    env: Mapping[str, Any] | None = None,
-    stop_engine: Callable[[Mapping[str, Any]], Any] | None = None,
-    clock: Callable[[], float] = time.time,
-) -> dict[str, Any]:
-    """Candidate-only SW-1 cutoff client: delegates every eligibility/cutoff rule to core `sessions.request_close`."""
-    from engine.msg.store import Mail
-    from engine.room import Room
-    from engine.state import StateRefused, close_write_modules, sessions as state_sessions
-    from engine.store import StoreError
-
-    eff_env = os.environ if env is None else env
-    ts = float(clock())
-    room = Room.over(store)
-
-    candidates: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    closed: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
-
-    # Step (0): bounded candidate enumeration via Room only (zero cutoff math, config read, or passing check).
-    for seat_name in SEAT_CUTOFF_STANDING_SEATS:
-        ans = room.seat(seat_name)
-        if not ans.get("ok"):
-            err_info = ans.get("error") or {}
-            errors.append(
-                {
-                    "cohort": "A",
-                    "seat": seat_name,
-                    "code": str(err_info.get("code") or "room_read_failed"),
-                    "message": str(err_info.get("message") or "Room.seat failed"),
-                }
-            )
-            continue
-        data = ans.get("data") or {}
-        holder = data.get("holder")
-        if (
-            data.get("status") == "held"
-            and holder
-            and data.get("close_requested_at") is None
-            and data.get("parked_reason") is None
-        ):
-            sid = str(holder)
-            if sid not in seen_ids:
-                seen_ids.add(sid)
-                candidates.append(
-                    {
-                        "id": sid,
-                        "engine": data.get("engine"),
-                        "seat": seat_name,
-                        "role": "standing",
-                        "cohort": "A",
-                    }
-                )
-
-    desk_ans = room.active_sessions(role="desk-run", live=False)
-    if not desk_ans.get("ok"):
-        err_info = desk_ans.get("error") or {}
-        errors.append(
-            {
-                "cohort": "B",
-                "role": "desk-run",
-                "code": str(err_info.get("code") or "room_read_failed"),
-                "message": str(err_info.get("message") or "Room.active_sessions failed"),
-            }
-        )
-    else:
-        for item in desk_ans.get("items") or []:
-            sid_raw = item.get("id")
-            if sid_raw and item.get("close_requested_at") is None:
-                sid = str(sid_raw)
-                if sid not in seen_ids:
-                    seen_ids.add(sid)
-                    candidates.append(
-                        {
-                            "id": sid,
-                            "engine": item.get("engine"),
-                            "seat": item.get("seat"),
-                            "role": item.get("role") or "desk-run",
-                            "cohort": "B",
-                        }
-                    )
-
-    # Step (1)-(3): delegate evaluation strictly to core sessions.request_close (sole evaluator).
-    for cand in candidates:
-        sid = cand["id"]
-        close_engine_name = cand.get("engine")
-        close_generation: int | None = None
-        try:
-            write_mods = close_write_modules()
-            with store.write(write_mods) as tx:
-                res = state_sessions.request_close(
-                    tx,
-                    session=sid,
-                    attested_actor=True,
-                    seat_cutoff=True,
-                    env=eff_env,
-                    now=ts,
-                )
-                if res.get("changed"):
-                    sess_ans = room.session(sid, tx=tx, live=False)
-                    if (
-                        not isinstance(sess_ans, Mapping)
-                        or sess_ans.get("ok") is not True
-                        or not isinstance(sess_ans.get("data"), Mapping)
-                    ):
-                        err_info = sess_ans.get("error") if isinstance(sess_ans, Mapping) else {}
-                        raise RuntimeError(
-                            f"Room.session({sid!r}, live=False) failed after request_close: "
-                            f"{(err_info or {}).get('code')}: {(err_info or {}).get('message')}"
-                        )
-                    sess_data = sess_ans["data"]
-                    close_engine_name = sess_data.get("engine")
-                    close_generation = sess_data.get("generation")
-        except StateRefused as err:
-            if err.code in SEAT_CUTOFF_SKIPPABLE_CODES:
-                skipped.append(
-                    {
-                        "session": sid,
-                        "cohort": cand["cohort"],
-                        "seat": cand["seat"],
-                        "role": cand["role"],
-                        "reason": err.code,
-                    }
-                )
-                continue
-            errors.append(
-                {
-                    "session": sid,
-                    "cohort": cand["cohort"],
-                    "code": err.code,
-                    "message": err.message,
-                }
-            )
-            continue
-        except StoreError as err:
-            errors.append(
-                {
-                    "session": sid,
-                    "cohort": cand["cohort"],
-                    "code": "store_error",
-                    "message": str(err),
-                }
-            )
-            continue
-
-        if not res.get("changed"):
-            skipped.append(
-                {
-                    "session": sid,
-                    "cohort": cand["cohort"],
-                    "seat": cand["seat"],
-                    "role": cand["role"],
-                    "reason": "already_closed",
-                }
-            )
-            continue
-
-        close_ts = res.get("close_requested_at")
-
-        # Step (2): stop the engine OUTSIDE the SQLite transaction, preserving the committed close on error.
-        stop_ok = False
-        stop_result: Any = None
-        stop_error: str | None = None
-        try:
-            if stop_engine is None:
-                import oc_seat
-
-                oc_seat._stop_session_engine(close_engine_name, sid, close_generation)
-                stop_ok = True
-                stop_result = {"ok": True, "engine": close_engine_name, "generation": close_generation}
-            else:
-                stop_row = {**cand, "engine": close_engine_name, "generation": close_generation}
-                stop_result = stop_engine(stop_row)
-                if isinstance(stop_result, Mapping):
-                    stop_ok = bool(stop_result.get("ok", True))
-                    if not stop_ok:
-                        stop_error = str(stop_result.get("error") or stop_result.get("detail") or "engine_stop_failed")
-                else:
-                    stop_ok = True
-        except Exception as err:  # noqa: BLE001 — close already committed; report exact stop error in primary notice
-            stop_ok = False
-            stop_error = f"{type(err).__name__}: {err}"
-
-        # Step (3): send ONE keyed notice seat-cutoff:<S> to role:primary reporting close and stop separately.
-        stop_summary = "stopped" if stop_ok else f"stop_failed ({stop_error})"
-        body = (
-            f"SW-1 one-hour seat cutoff (job:oc-seat-cutoff): committed close for session={sid}, "
-            f"role={cand['role']}, seat={cand['seat'] or 'none'}, close_requested_at={close_ts}; "
-            f"engine_stop={stop_summary}."
-        )
-        notice_id: int | None = None
-        try:
-            notice_row, _created = Mail(store, clock=lambda: ts).send(
-                kind="notice",
-                to="role:primary",
-                key=f"seat-cutoff:{sid}",
-                body=body,
-                delivery="steer",
-                wake="now",
-                attested_actor=True,
-                act="notice",
-                env=eff_env,
-                now=ts,
-            )
-            notice_id = int(notice_row["id"])
-        except (StateRefused, StoreError) as err:
-            code = err.code if isinstance(err, StateRefused) else "store_error"
-            msg = err.message if isinstance(err, StateRefused) else str(err)
-            errors.append({"session": sid, "cohort": cand["cohort"], "code": code, "message": f"notice failed: {msg}"})
-
-        closed.append(
-            {
-                "session": sid,
-                "cohort": cand["cohort"],
-                "role": cand["role"],
-                "seat": cand["seat"],
-                "close_requested_at": close_ts,
-                "stop_ok": stop_ok,
-                "stop_result": stop_result,
-                "stop_error": stop_error,
-                "notice_id": notice_id,
-            }
-        )
-
-    ok_overall = len(errors) == 0
-    return {
-        "ok": ok_overall,
-        "code": 0 if ok_overall else 1,
-        "candidates": len(candidates),
-        "closed": closed,
-        "skipped": skipped,
-        "errors": errors,
-    }
 
 
 # ---------------------------------------------------------------------------------------------- D4-9 Windows duties
@@ -2098,9 +1788,6 @@ def _main(argv: Sequence[str] | None = None) -> int:
     daily_p.add_argument("--direct", action="store_true", help="execute directly (for unit ExecStart and tests)")
     daily_p.add_argument("--json", action="store_true")
 
-    cutoff_p = verbs.add_parser("seat-cutoff", help="candidate-only SW-1 one-hour seat cutoff client")
-    cutoff_p.add_argument("--json", action="store_true")
-
     ah_p = verbs.add_parser("access-heal", help="D4-9 Windows Tailscale service and Serve self-heal")
     ah_p.add_argument("--json", action="store_true")
 
@@ -2261,17 +1948,6 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 print(
                     f"infra-watch: observed={res['observed']} published={len(res['published'])} "
                     f"launch_failures={len(res['launch_failures'])}"
-                )
-            return int(res["code"])
-
-        if args.verb == "seat-cutoff":
-            res = seat_cutoff(store)
-            if args.json:
-                print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
-            else:
-                print(
-                    f"seat-cutoff: candidates={res['candidates']} closed={len(res['closed'])} "
-                    f"skipped={len(res['skipped'])} errors={len(res['errors'])}"
                 )
             return int(res["code"])
 

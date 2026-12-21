@@ -66,6 +66,8 @@ def _seed_session(tx: Any, sid: str, **cols: Any) -> None:
         "covered_seq": 0,
         "close_on_done": 0,
         "started_at": NOW - 600.0,
+        "live_state": "running",
+        "last_activity_at": NOW - 600.0,
         **cols,
     }
     tx.execute(
@@ -458,12 +460,11 @@ def test_once_over_under_one_hour_exits_zero(store: Store, capsys):
         now=NOW,
         write=lambda *a: called.append("write") or SOCK_AP,
         quick_start=lambda *a, **kw: called.append("start") or 0,
-        close_engine=lambda *a, **kw: called.append("close"),
     )
     assert rc == 0
     assert called == []
     assert "already running: ses_onceover111111" in capsys.readouterr().out
-    assert Room.over(store).session("ses_onceover111111", live=False)["data"]["close_requested_at"] is None
+    assert Room.over(store).session("ses_onceover111111", live=False)["data"]["live_state"] == "running"
 
 
 def test_once_over_past_one_hour_closes_and_sends_act2_notice(
@@ -482,11 +483,15 @@ def test_once_over_past_one_hour_closes_and_sends_act2_notice(
             started_at=NOW - 3700.0,
         )
     closed: list[tuple[str, str, int | None]] = []
+    import oc_client
+    monkeypatch.setattr(
+        oc_client, "oc_interrupt",
+        lambda sid: closed.append((sid, "opencode", None)) or (200, "{}"),
+    )
     rc = O.cmd_once_over(
         store=store,
         now=NOW,
         env={},
-        close_engine=lambda _st, sid, eng, *, generation: closed.append((sid, eng, generation)),
     )
     assert rc == 0
     assert closed == [("ses_onceover222222", "opencode", None)]
@@ -495,8 +500,7 @@ def test_once_over_past_one_hour_closes_and_sends_act2_notice(
 
     room = Room.over(store)
     sess = room.session("ses_onceover222222", live=False)["data"]
-    assert sess["close_requested_by"] == O.ONCE_OVER_JOB
-    assert sess["close_requested_at"] == NOW
+    assert sess["live_state"] == "stopped"
 
     msgs = room.messages(to="role:primary", state="waiting")["items"]
     assert len(msgs) == 1
@@ -525,7 +529,6 @@ def test_once_over_refused_close_exits_nonzero_without_notice(
         store=store,
         now=NOW,
         env={},
-        close_engine=lambda _st, sid, _eng, **_kw: closed.append(sid),
     )
     assert rc != 0
     assert "act_not_listed" in capsys.readouterr().out
@@ -573,7 +576,10 @@ def test_once_over_overdue_claude_and_antigravity_close_with_exact_generation(
     class FakeHost:
         def call(self, method: str, **params: Any):
             host_calls.append((method, params))
-            return {"ok": True}
+            return {
+                "status": "already_absent", "detail": "The private host is already absent.",
+                "pids": [], "unknown_proc_entries": [],
+            }
 
     rc = O.cmd_once_over(store=store, now=NOW, env={}, host=FakeHost())
     assert rc == 0
@@ -581,13 +587,8 @@ def test_once_over_overdue_claude_and_antigravity_close_with_exact_generation(
     capsys.readouterr()
 
 
-def test_stop_closed_session_refuses_unknown_engine_and_missing_generation(store: Store):
-    with pytest.raises(ValueError, match="unsupported_engine"):
-        O._stop_closed_session(store, "ses_clock111111111", "bogus", generation=2)
-    with pytest.raises(ValueError, match="generation_not_recorded"):
-        O._stop_closed_session(store, "ses_clock111111111", "claude", generation=None)
-    with pytest.raises(ValueError, match="generation_not_recorded"):
-        O._stop_closed_session(store, "ses_clock111111111", "antigravity", generation=None)
+def test_duplicate_optimizer_engine_stop_owner_is_removed():
+    assert not hasattr(O, "_stop_closed_session")
 
 
 def test_once_over_skips_fewer_than_two_open_programs(store: Store, capsys):
@@ -1040,7 +1041,7 @@ def test_oc_optimizer_tower_veto_round1_done_then_warm_resume_and_atomic_ring(st
     )
 
     room = Room.over(store)
-    assert room.session(veto_sid, live=False)["data"]["close_requested_at"] is None
+    assert room.session(veto_sid, live=False)["data"]["live_state"] == "running"
 
     # 3. Round 2 cmd_resume commits BOTH steer and completion ring to program:<P> atomically.
     lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
@@ -1118,7 +1119,7 @@ def test_oc_optimizer_resume_seat_enforces_current_authority_in_tx_after_finish_
     rc_a = O.cmd_resume(P, "ses_tower111111111", mode="tower", note="rev 6", store=store, env=w_env, now=NOW + 2)
     out_a = capsys.readouterr().out
     assert case_a_hook_ran["done"] is True
-    assert room.session("ses_dr_case_a11111", live=False)["data"]["close_requested_at"] is None
+    assert room.session("ses_dr_case_a11111", live=False)["data"]["live_state"] == "running"
     assert rc_a != 0 and "no_authority" in out_a
     assert room.messages(to="ses_tower111111111", state="waiting")["items"] == []
     assert room.messages(to="ses_dr_case_a11111", state="waiting")["items"] == []
@@ -1155,7 +1156,7 @@ def test_oc_optimizer_resume_seat_enforces_current_authority_in_tx_after_finish_
     rc_b = O.cmd_resume(P, "ses_veto1111111111", mode="veto", note="rev 6", store=store, env=c1_env, now=NOW + 4)
     out_b = capsys.readouterr().out
     assert case_b_hook_ran["done"] is True
-    assert room.session("ses_lead1111111111", live=False)["data"]["close_requested_at"] is None
+    assert room.session("ses_lead1111111111", live=False)["data"]["live_state"] == "running"
     assert room.session("ses_lead1111111111", live=False)["data"]["holds_seat"] is False
     assert rc_b != 0 and "no_authority" in out_b
     assert room.messages(to="ses_veto1111111111", state="waiting")["items"] == []
@@ -1902,7 +1903,7 @@ def test_once_over_preserves_resolved_qualified_role_mapped_ladder(tmp_path: Pat
         assert ctx["socket_writes"][-1]["title"].endswith(" · quick-sol61-xhigh")
         oo_sids = [
             s["id"]
-            for s in ctx["room"].open_sessions(live=False)["items"]
+            for s in ctx["room"].running_sessions(live=False)["items"]
             if s.get("started_by_job") == O.ONCE_OVER_JOB
         ]
         assert len(oo_sids) == 1

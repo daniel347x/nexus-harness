@@ -197,7 +197,7 @@ def test_running_under_one_hour_waits(tmp_path: Path, monkeypatch, capsys):
             summary={"since": _ms(now - timedelta(days=1)), "until": _ms(now - timedelta(minutes=30))},
         )
 
-    room = _FakeRoom({"cc-alive-1": {"id": "cc-alive-1", "engine": "claude", "process": "alive", "close_requested_at": None}})
+    room = _FakeRoom({"cc-alive-1": {"id": "cc-alive-1", "engine": "claude", "process": "alive", "live_state": "running"}})
     closed: list[str] = []
     notices: list[dict] = []
     dispatched: list[dict] = []
@@ -241,7 +241,7 @@ def test_running_over_one_hour_closes_via_started_by_job_marks_timed_out_and_not
             summary={"since": _ms(now - timedelta(days=1)), "until": _ms(now - timedelta(minutes=65))},
         )
 
-    room = _FakeRoom({"cc-old-1": {"id": "cc-old-1", "engine": "claude", "process": "alive", "close_requested_at": None}})
+    room = _FakeRoom({"cc-old-1": {"id": "cc-old-1", "engine": "claude", "process": "alive", "live_state": "running"}})
     closed: list[str] = []
     notices: list[dict] = []
     dispatched: list[dict] = []
@@ -809,7 +809,7 @@ def test_prune_preserves_newest_finished_and_nonterminal_rows(tmp_path: Path):
 def test_opencode_waiting_cover_does_not_close_or_replace_running_run(
     tmp_path: Path, monkeypatch, capsys
 ):
-    """OpenCode uses ONLY close_requested_at: stop_kind='waiting'/'partial'/'failed' with NULL close stays open."""
+    """OpenCode reads live_state, not a stop card's kind, to judge the predecessor."""
     now = datetime(2026, 12, 15, 14, 0, tzinfo=timezone.utc)
     cfg = _cfg(tmp_path)
     _init_git_repo(Path(cfg["nexus_data"]))
@@ -835,9 +835,8 @@ def test_opencode_waiting_cover_does_not_close_or_replace_running_run(
                     "ses_oc_wait": {
                         "id": "ses_oc_wait",
                         "engine": "opencode",
-                        "parked_reason": None,
                         "process": "not known",
-                        "close_requested_at": None,
+                        "live_state": "running",
                         "stop_kind": stop_kind,
                     }
                 }
@@ -857,16 +856,15 @@ def test_opencode_waiting_cover_does_not_close_or_replace_running_run(
             assert out["skipped"] is True
             assert closed == [] and dispatched == []
 
-        # Converse: once close_requested_at IS NOT NULL on a running OpenCode run -> failed + restart immediately
+        # A stopped OpenCode predecessor becomes failed and permits the next start.
         notices: list[dict] = []
         closed_room = _FakeRoom(
             {
                 "ses_oc_wait": {
                     "id": "ses_oc_wait",
                     "engine": "opencode",
-                        "parked_reason": None,
                     "process": "not known",
-                    "close_requested_at": 1797357500.0,
+                    "live_state": "stopped",
                 }
             }
         )
@@ -894,7 +892,7 @@ def test_opencode_waiting_cover_does_not_close_or_replace_running_run(
 def test_opencode_writer_closes_at_one_hour_and_restarts_next_tick_without_gone_or_active_gate(
     tmp_path: Path, monkeypatch, capsys
 ):
-    """OpenCode writer closes at >= 1h, holds if close_requested_at NULL, restarts once close_requested_at set."""
+    """OpenCode times out at one hour, holds while running, and releases when stopped."""
     t1 = datetime(2026, 12, 15, 14, 35, tzinfo=timezone.utc)
     cfg = _cfg(tmp_path)
     _init_git_repo(Path(cfg["nexus_data"]))
@@ -921,9 +919,8 @@ def test_opencode_writer_closes_at_one_hour_and_restarts_next_tick_without_gone_
                 "ses_oc_cutoff": {
                     "id": "ses_oc_cutoff",
                     "engine": "opencode",
-                        "parked_reason": None,
                     "process": "not known",
-                    "close_requested_at": None,
+                    "live_state": "running",
                 }
             }
         )
@@ -945,7 +942,7 @@ def test_opencode_writer_closes_at_one_hour_and_restarts_next_tick_without_gone_
         assert dispatched == []
         assert notices[-1]["key"] == "claims-timed-out:CW-20261215-133000"
 
-        # Tick 2a: if close_requested_at were still NULL, holds cleanly
+        # Tick 2a: the running roster fact still holds the timed-out writer.
         t2 = t1 + timedelta(hours=1)
         monkeypatch.setattr(claims, "_now", lambda: t2)
         rc2a = claims.cmd_claims_run(
@@ -963,15 +960,14 @@ def test_opencode_writer_closes_at_one_hour_and_restarts_next_tick_without_gone_
         assert notices[-1]["key"] == "claims-held:CW-20261215-133000"
         assert dispatched == []
 
-        # Tick 2b: close_requested_at IS NOT NULL (with process still 'not known'!) -> drains & starts new run
+        # Tick 2b: stopped releases OpenCode even though its process is not known.
         room_closed = _FakeRoom(
             {
                 "ses_oc_cutoff": {
                     "id": "ses_oc_cutoff",
                     "engine": "opencode",
-                        "parked_reason": None,
                     "process": "not known",
-                    "close_requested_at": t1.timestamp(),
+                    "live_state": "stopped",
                 }
             }
         )
@@ -998,7 +994,7 @@ def test_opencode_writer_closes_at_one_hour_and_restarts_next_tick_without_gone_
 
 
 def test_timed_out_exits_awaiting_drain_on_gone_or_close_fact_and_becomes_prunable(tmp_path: Path):
-    """U9H-3 predicate: timed_out is prunable iff finished_at_ms set OR live Room confirms gone / close_requested_at."""
+    """A timed-out run is prunable after release, native process gone, or OpenCode stopped."""
     now_ms = _ms(datetime(2026, 12, 15, 16, 0, tzinfo=timezone.utc))
     old_ms = now_ms - 60 * DAY_MS
 
@@ -1028,16 +1024,14 @@ def test_timed_out_exits_awaiting_drain_on_gone_or_close_fact_and_becomes_prunab
                 "ses_oc_still_open": {
                     "id": "ses_oc_still_open",
                     "engine": "opencode",
-                        "parked_reason": None,
                     "process": "not known",
-                    "close_requested_at": None,
+                    "live_state": "running",
                 },
                 "ses_oc_closed": {
                     "id": "ses_oc_closed",
                     "engine": "opencode",
-                        "parked_reason": None,
                     "process": "not known",
-                    "close_requested_at": 1790000000.0,
+                    "live_state": "stopped",
                 },
                 "cc-room-err": {"_error": "room_read_failed"},
             }

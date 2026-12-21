@@ -30,7 +30,7 @@ def _seed_daily_session(
     *,
     engine: str = "claude",
     started_at: float = 1000.0,
-    close_requested_at: float | None = None,
+    live_state: str = "running",
     pid: int | None = 7001,
     pid_start: int | None = 1111,
     boot_id: str | None = "boot-1",
@@ -44,7 +44,7 @@ def _seed_daily_session(
             seat, seat_number, holds_seat, seat_input,
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
-            started_at, started_by_job, close_requested_at, close_requested_by,
+            started_at, started_by_job, live_state, last_activity_at,
             engine_session_id, program_kind, transcript_path, run_dir, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
@@ -54,11 +54,11 @@ def _seed_daily_session(
             NULL, NULL, 0, NULL,
             0, NULL, NULL,
             NULL, NULL, NULL,
-            ?, 'job:oc-engine-daily', ?, NULL,
+            ?, 'job:oc-engine-daily', ?, 1000.0,
             NULL, 'freestanding', NULL, NULL, NULL,
             NULL, 1, NULL, NULL, NULL
         )""",
-        (sid, engine, generation, pid, pid_start, boot_id, started_at, close_requested_at),
+        (sid, engine, generation, pid, pid_start, boot_id, started_at, live_state),
     )
 
 
@@ -290,13 +290,13 @@ def test_daily_uses_room_open_sessions_with_zero_private_sql_scan(
 
     src = inspect.getsource(oc_engine.daily)
     assert re.search(r"SELECT\s+.*FROM\s+sessions", src, re.IGNORECASE | re.DOTALL) is None
-    assert "active_sessions(live=False)" in src
+    assert "running_sessions(live=False)" in src
 
     store = _open_store(tmp_path)
     try:
         # Seed a closed historical daily row: daily must NOT query Store.read directly to scan it.
         with store.write("state") as tx:
-            _seed_daily_session(tx, "cc-daily-closed-hist", started_at=500.0, close_requested_at=600.0)
+            _seed_daily_session(tx, "cc-daily-closed-hist", started_at=500.0, live_state="stopped")
 
         monkeypatch.setattr(
             store,
@@ -304,13 +304,13 @@ def test_daily_uses_room_open_sessions_with_zero_private_sql_scan(
             lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("daily must not execute raw Store.read SQL")),
         )
         open_calls: list[dict[str, Any]] = []
-        orig_active_sessions = Room.active_sessions
+        orig_active_sessions = Room.running_sessions
 
         def _spy_active_sessions(self: Any, **kw: Any) -> dict[str, Any]:
             open_calls.append(dict(kw))
             return orig_active_sessions(self, **kw)
 
-        monkeypatch.setattr(Room, "active_sessions", _spy_active_sessions)
+        monkeypatch.setattr(Room, "running_sessions", _spy_active_sessions)
 
         res = oc_engine.daily(
             now=2000.0,
@@ -382,7 +382,7 @@ def test_daily_start_refused_while_daily_row_counted_including_close_requested_a
     ops_schema.ensure(store)
     try:
         with store.write("state") as tx:
-            _seed_daily_session(tx, "cc-daily-alive", started_at=1900.0, close_requested_at=1950.0)
+            _seed_daily_session(tx, "cc-daily-alive", started_at=1900.0, live_state="stopped")
 
         monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-daily"))
         monkeypatch.setattr(state_process, "read_process", lambda *_a, **_kw: "alive")
@@ -441,15 +441,26 @@ def test_daily_session_one_hour_cutoff_closes_via_started_by_job_notifies_primar
     store = _open_store(tmp_path)
     try:
         with store.write("state") as tx:
-            _seed_daily_session(tx, "cc-daily-old", started_at=1000.0, close_requested_at=None)
+            _seed_daily_session(tx, "cc-daily-old", started_at=1000.0)
 
         monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-daily"))
         stopped_engines: list[str] = []
         started_runs: list[str] = []
 
-        def _close_engine(row: Any) -> dict[str, Any]:
-            stopped_engines.append(str(row["id"]))
-            return {"ok": True}
+        import oc_seat
+        from engine.state import park_write_modules, sessions
+
+        def _stop(sid, **kwargs):
+            assert store._tx is None
+            with store.write(park_write_modules()) as tx:
+                result = sessions.mark_stopped(
+                    tx, session=sid, cause="act", actor="job:oc-engine-daily",
+                    env={}, now=4600.0,
+                )
+            stopped_engines.append(sid)
+            return {**result, "status": "stopped", "stop_result": {"status": "already_absent"}}
+
+        monkeypatch.setattr(oc_seat, "stop_session", _stop, raising=False)
 
         def _start_seat(**kw: Any) -> dict[str, Any]:
             started_runs.append(str(kw["run_id"]))
@@ -461,7 +472,6 @@ def test_daily_session_one_hour_cutoff_closes_via_started_by_job_notifies_primar
             direct=True,
             store=store,
             start_seat=_start_seat,
-            close_engine=_close_engine,
             run_root=tmp_path / "daily",
             env={},
         )
@@ -472,10 +482,10 @@ def test_daily_session_one_hour_cutoff_closes_via_started_by_job_notifies_primar
         assert len(res["cutoffs"]) == 1
 
         old_row = store.read(
-            "SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'cc-daily-old'"
+            "SELECT live_state, stop_act_generation FROM sessions WHERE id = 'cc-daily-old'"
         )[0]
-        assert old_row["close_requested_at"] == 4600.0
-        assert old_row["close_requested_by"] == "job:oc-engine-daily"
+        assert old_row["live_state"] == "stopped"
+        assert old_row["stop_act_generation"] == 1
 
         notices = store.read("SELECT sender, \"to\", kind, key FROM messages WHERE key = 'daily-cutoff:cc-daily-old'")
         assert len(notices) == 1
@@ -490,8 +500,7 @@ def test_daily_default_cutoff_delegates_to_shared_oc_seat_stop_checks_changed_an
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """WO 8 (F7): default daily cutoff reads generation in-tx, delegates to oc_seat._stop_session_engine,
-    guards request_close['changed'], catches stop errors without dropping notice, and states committed facts only."""
+    """The real L1 stop door preserves exact receipts and the owner's notice on an unsettled stop."""
     import oc_backend
     from engine.room import Room
     from engine.state import sessions as state_sessions
@@ -518,15 +527,13 @@ def test_daily_default_cutoff_delegates_to_shared_oc_seat_stop_checks_changed_an
         class _FakeHost:
             def call(self, verb: str, **params: Any) -> dict[str, Any]:
                 host_calls.append((verb, dict(params), store._tx is None))
-                if params.get("session_id") == "agy-daily-fail":
-                    raise RuntimeError("host down")
                 return {
-                    "status": "already_absent",
+                    "status": "not_known" if params.get("session_id") == "agy-daily-fail" else "already_absent",
                     "code": None,
                     "reason": "close",
                     "pids": [],
                     "scope": "identity_carrying_only",
-                    "detail": "already_absent (test fixture)",
+                    "detail": "The private host receipt.",
                     "unknown_proc_entries": [],
                 }
 
@@ -545,9 +552,8 @@ def test_daily_default_cutoff_delegates_to_shared_oc_seat_stop_checks_changed_an
         assert len(res["cutoffs"]) == 2
 
         by_sid = {c["session"]: c for c in res["cutoffs"]}
-        assert by_sid["cc-daily-g4"]["stop_ok"] is True
-        assert by_sid["agy-daily-fail"]["stop_ok"] is False
-        assert "host down" in (by_sid["agy-daily-fail"]["stop_error"] or "")
+        assert by_sid["cc-daily-g4"]["stop_result"]["status"] == "already_absent"
+        assert by_sid["agy-daily-fail"]["stop_result"]["status"] == "not_known"
 
         # Generation read in-tx via Room.session(..., tx=tx, live=False).
         assert ("cc-daily-g4", True, False) in room_session_calls
@@ -563,26 +569,20 @@ def test_daily_default_cutoff_delegates_to_shared_oc_seat_stop_checks_changed_an
 
         # Both cutoff notices committed with truthful facts only (zero false "marked timed out" claim).
         n_ok = store.read("SELECT body FROM messages WHERE key = 'daily-cutoff:cc-daily-g4'")[0]["body"]
-        assert "committed close for daily session cc-daily-g4" in n_ok
-        assert "close_requested_at=" in n_ok
-        assert "engine_stop=stopped" in n_ok
+        assert "stopped session cc-daily-g4" in n_ok
+        assert "already_absent" in n_ok
         assert "marked timed out" not in n_ok
 
         n_fail = store.read("SELECT body FROM messages WHERE key = 'daily-cutoff:agy-daily-fail'")[0]["body"]
-        assert "committed close for daily session agy-daily-fail" in n_fail
-        assert "engine_stop=stop_failed" in n_fail and "host down" in n_fail
+        assert "stopped session agy-daily-fail" in n_fail
+        assert "not_known" in n_fail
         assert "marked timed out" not in n_fail
 
-        # changed=False guard: if another actor already closed the row concurrently, daily skips stop & notice.
+        # Already-stopped historical rows are not running cutoff candidates.
         with store.write("state") as tx:
-            _seed_daily_session(tx, "cc-daily-raced", engine="claude", started_at=500.0, generation=7)
+            _seed_daily_session(tx, "cc-daily-raced", engine="claude", started_at=500.0, generation=7, live_state="stopped")
 
         host_calls.clear()
-        monkeypatch.setattr(
-            state_sessions,
-            "request_close",
-            lambda *_a, **_kw: {"session": "cc-daily-raced", "changed": False, "close_requested_at": 4000.0},
-        )
         res_raced = oc_engine.daily(
             now=5000.0,
             direct=True,
