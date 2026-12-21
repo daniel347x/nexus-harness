@@ -13,6 +13,7 @@ live Manager Library.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -22,6 +23,9 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
+for directory in (REPO, REPO / "scripts", REPO / "transcription-pane"):
+    if str(directory) not in sys.path:
+        sys.path.insert(0, str(directory))
 CLAUDE_SID = "cc-dddddddd-dddd-dddd-dddd-dddddddddddd"
 NEON_ALIVE = "agy-eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
 NEON_GONE = "agy-ffffffff-ffff-ffff-ffff-ffffffffffff"
