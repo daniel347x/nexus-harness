@@ -3,7 +3,7 @@
 
 Records one row per account and window in ``quota_readings`` and appends repeated
 observations to ``quota_samples``. All schema enforcement lives in ``usage_db_store``
-(v7 checked once via PRAGMA user_version); no runtime schema probes, legacy file
+(the declared version checked once via PRAGMA user_version); no runtime schema probes, legacy file
 importers, environment-variable path overrides, or process-local series memos exist here.
 """
 from __future__ import annotations
@@ -133,12 +133,12 @@ def _row(*, provider: str, account: str, window: str, unit: str, used: float | N
 #   id=usage-db-quota@rows_from_reading,
 #   slice_labels=opc-basic,opc-neon-usage,opc-usage-store,
 #   kind=ast,
-#   comment=Serialize normalized readings with original clocks and typed Neon provenance, every row carrying its declared v7 typed window reading from usage_db_store.classify_quota_window; skip signed-out Neon projections and exclude local-only validation_url.,
+#   comment=Serialize normalized readings with original clocks and typed Neon provenance, every row carrying its declared typed window reading from usage_db_store.classify_quota_window; skip signed-out Neon projections and exclude local-only validation_url.,
 # ]
 def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = None, *,
                        account_override: str | None = None, provider_override: str | None = None,
                        window_id: Any = None) -> list[dict]:
-    """Persist source observations and typed provenance, never a signed-out Neon projection."""
+    """Serialize source observations and typed provenance, never a signed-out Neon projection."""
     if not isinstance(reading, dict):
         return []
     provider = str(provider_override or reading.get("provider") or "unknown")
@@ -334,10 +334,10 @@ def _parse_json_stdout(stdout: str) -> Any:
 #   id=usage-db@sample,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,opc-pool-choice,
 #   kind=ast,
-#   comment=One quota reading (every 5 minutes from the usage timer): runs oc.sh subscriptions snapshot, the one normalized reading of every account (oc.sh usage --json prints per-provider blocks since Unit 6), without an unapproved subprocess timeout, and stores each subscription window's normalized reading (Antigravity live fractions included) in the v7 ledger.,
+#   comment=One quota reading (every 5 minutes from the usage timer): runs oc.sh subscriptions snapshot, the one normalized reading of every account (oc.sh usage --json prints per-provider blocks since Unit 6), without an unapproved subprocess timeout, and stores each subscription window's normalized reading (Antigravity live fractions included) in the declared usage ledger.,
 # ]
 def sample(db: Any, source: str = "oc.sh subscriptions snapshot", *, launcher: Any = None) -> dict:
-    """Take one live quota reading through the launcher and persist it."""
+    """Read normalized subscriptions through the launcher and persist their recorded windows."""
     sampled_at = time.time()
     launcher_path = Path(launcher).expanduser() if launcher is not None else OC_SH
     if not launcher_path.is_file():
@@ -388,10 +388,10 @@ def sample(db: Any, source: str = "oc.sh subscriptions snapshot", *, launcher: A
 #   id=usage-db@import_reading,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Persist an externally supplied normalized usage payload into the v7 quota_readings and quota_samples tables and return the number of new quota reading rows.,
+#   comment=Persist an externally supplied normalized usage payload into the declared ledger's quota_readings and quota_samples tables and return the number of new quota reading rows.,
 # ]
 def import_reading(db: Any, payload: Any, source: str, sampled_at: Any = None) -> int:
-    """Persist supplied normalized meter readings; return new reading rows."""
+    """Persist supplied normalized readings in the declared ledger; return new reading rows."""
     default_sampled_at = _epoch(sampled_at)
     rows = _rows_from_payload(payload, source, default_sampled_at)
     conn, owns = _connect(db)
