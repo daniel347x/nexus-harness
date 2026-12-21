@@ -46,13 +46,13 @@ def reasons(report):
     return {item["reason"] for item in report["items"]}
 
 
-def test_windowed_line_checks_size_and_rule_not_slow_growth(census):
+def test_windowed_line_checks_size_not_rule_health_or_slow_growth(census):
     line = row()
     data = readings(census, line, 150, rule={"at": census.stamp(NOW - 37 * 3600), "ok": True,
                                           "daily": True})
     old = {"at": census.stamp(NOW - 7 * DAY), "lines": [{**line, "value": 0}]}
     report = census.judge(table(line), data, history=[old], now=NOW)
-    assert reasons(report) == {"over_line", "rule_stale"}
+    assert reasons(report) == {"over_line"}
     assert all(item["detail"]["owner"] == "[ap:2250HK]" for item in report["items"])
 
 
@@ -156,6 +156,93 @@ def test_daily_records_use_the_locked_paths_and_fields(census, tmp_path):
     report = census.judge(selected, result, now=NOW)
     assert {i["key"][0]: i["reason"] for i in report["items"]} == {
         "history:trim": "rule_stale", "usage:horizon": "rule_failed"}
+
+
+@pytest.fixture
+def history_rule_case(census, tmp_path):
+    """Measure the actual rule graph against one private status record and private store paths."""
+    wanted = {'history:trim', 'store:claude-live', 'store:opencode', 'store:neon', 'store:first-inputs'}
+    config = census.load_table()
+    lines = []
+    path = tmp_path / 'trim-status.json'
+    for raw in config['lines']:
+        if raw['id'] not in wanted:
+            continue
+        line = {**raw, 'judged_from': 'now'}
+        if line['id'] == 'history:trim':
+            line['source'] = {**line['source'], 'path': str(path)}
+        else:
+            folder = tmp_path / line['id'].replace(':', '-')
+            folder.mkdir()
+            (folder / 'payload').write_bytes(b'x' * 4096)
+            line.update(kind='tree', paths=[str(folder)])
+        lines.append(line)
+    config = {**config, 'roots': [], 'lines': lines}
+    assert len(lines) == 5
+
+    def read(record):
+        path.write_text(json.dumps(record), encoding='utf-8')
+        return config, census.measure(config, home=tmp_path, now=NOW, sources={})
+
+    return read
+
+
+@pytest.mark.parametrize('mode', ['failed', 'stale'])
+@pytest.mark.parametrize('over_line', [False, True])
+def test_rule_owner_is_judged_once_without_store_fan_out(census, history_rule_case, mode, over_line):
+    record = {
+        'at': census.stamp(NOW if mode == 'failed' else NOW - 37 * 3600),
+        'ok': mode != 'failed',
+        'purge': {'failures_count': 50, 'failures': [{'reason': 'Observed purge failure'}], 'held': 422},
+    }
+    config, data = history_rule_case(record)
+    if over_line:
+        neon = next(line for line in data['lines'] if line['id'] == 'store:neon')
+        neon['value'] = neon['line'] + 1
+    report = census.judge(config, data, now=NOW)
+    reason = 'rule_failed' if mode == 'failed' else 'rule_stale'
+    expected = {('history:trim', reason)}
+    if over_line:
+        expected.add(('store:neon', 'over_line'))
+    assert {(item['key'][0], item['reason']) for item in report['items']} == expected
+    rule_item = next(item for item in report['items'] if item['key'][0] == 'history:trim')
+    assert rule_item['detail']['record'] == record
+    assert 'rule' not in rule_item['detail']
+    assert rule_item['detail']['owner'] == next(
+        line['owner'] for line in config['lines'] if line['id'] == 'history:trim')
+
+
+def test_rule_owner_record_is_not_copied_into_store_references(census, history_rule_case):
+    record = {'at': census.stamp(NOW), 'ok': False, 'error': 'Observed sweep failure'}
+    config, data = history_rule_case(record)
+    by_id = {line['id']: line for line in data['lines']}
+    assert by_id['history:trim']['record'] == record
+    assert 'rule' not in by_id['history:trim']
+    for line in config['lines']:
+        if line['id'] != 'history:trim':
+            assert by_id[line['id']]['rule'] == 'history:trim'
+            assert 'record' not in by_id[line['id']]
+
+
+def test_rule_owner_notice_is_once_per_key_and_clears_normally(census, history_rule_case):
+    record = {'at': census.stamp(NOW), 'ok': False, 'error': 'Observed sweep failure'}
+    config, data = history_rule_case(record)
+    sent = []
+
+    def send_notice(**kwargs):
+        sent.append(json.loads(kwargs['body']))
+
+    first = census.judge(config, data, now=NOW)
+    census.publish_items(first, send_notice=send_notice)
+    assert len(sent) == 1 and sent[0]['item']['key'][0] == 'history:trim'
+    second = census.judge(config, data, previous=first, now=NOW + 60)
+    census.publish_items(second, previous=first, send_notice=send_notice)
+    assert len(sent) == 1 and second['raised'] == []
+    config, clear_data = history_rule_case({**record, 'ok': True})
+    clear = census.judge(config, clear_data, previous=second, now=NOW + 120)
+    census.publish_items(clear, previous=second, send_notice=send_notice)
+    assert len(sent) == 2 and sent[-1]['action'] == 'clear'
+    assert sent[-1]['key'] == ['history:trim', config['revision'], 'rule_failed']
 
 
 def test_absent_activation_sources_are_reported_without_a_fabricated_clock(census, tmp_path):
