@@ -950,10 +950,10 @@ def _upsert(db, table: str, row: dict, columns: dict[str, str]) -> int:
 #   id=usage-db-store@upsert_call,
 #   slice_labels=opc-stores,opc-provider-billing,opc-usage-store,
 #   kind=ast,
-#   comment=Idempotent call write seam: writes finalized/open call rows with zero schema probes and never synthesizes a default billing_account when none was recorded.,
+#   comment=Idempotent call write seam: derives billing fields only for a supplied non-empty billing_account; absent billing keys stay absent so new calls default to null and re-upserts preserve recorded payers.,
 # ]
 def upsert_call(db, row: dict) -> int:
-    """Write call row into the calls table without synthesizing unrecorded billing accounts."""
+    """Derive billing fields only from a supplied account; omitted columns preserve recorded history."""
     data = dict(row)
     raw_acct = data.get("billing_account")
     if isinstance(raw_acct, str) and raw_acct.strip():
@@ -966,12 +966,6 @@ def upsert_call(db, row: dict) -> int:
             data.setdefault("billing_account_label", label)
             data.setdefault("billing_account_kind", kind)
         data["billing_account"] = data.get("billing_account_label") or acct
-    elif "billing_account" in data and raw_acct is None:
-        data.setdefault("billing_provider", data.get("provider"))
-        data.setdefault("billing_account_label", None)
-        data.setdefault("billing_account_kind", "unattributed")
-    elif "provider" in data and "billing_provider" not in data:
-        data["billing_provider"] = data["provider"]
     return _upsert(db, "calls", data, CALL_COLUMNS)
 
 

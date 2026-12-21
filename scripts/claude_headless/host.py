@@ -889,7 +889,7 @@ class NativeSession:
         *,
         request_id: str | None = None,
     ) -> dict[str, Any]:
-        """Send one in-the-act native control request and await its response directly (no controls table)."""
+        """Pure native control sender; IPC dispatch records requested effort after a successful apply_effort reply."""
         if subtype == "set_model":
             raise coded(ValueError("set_model control is deleted; start a new generation"), UNKNOWN_METHOD)
         if not self.input_stream_known:
@@ -3300,7 +3300,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch strictly surviving host verbs (health, launch, fork, resume, send, close_session, in-the-act controls excluding set_model, interrupt_all, antigravity, drain, use_account, account_status): enforces D-3/B2/CH-R/O1 IPC boundaries (forbidding IPC auto_initialize/auto_setup/attested_peer and resume caller cwd/system_prompt, forwarding socket-attested attested_peer to launch/antigravity/resume and peer_sock to use_account/interrupt_all), serves health and I-8 close_session/antigravity close during host exit while refusing all other verbs host_exiting, and answers every cut verb unknown_method.,
+    #   comment=Dispatch surviving host verbs under D-3/B2/CH-R/O1 IPC boundaries and peer attestation; after native apply_effort success record requested effort against the pre-await execution id and generation, returning native success plus any named CAS refusal. Serve health and close during host exit and answer cut verbs unknown_method.,
     # ]
     async def dispatch(
         self,
@@ -3309,7 +3309,7 @@ class Host:
         peer_sock: Any = None,
         attested_peer: str | None = None,
     ) -> Any:
-        """Route framed IPC calls strictly to kept verbs; cut verbs answer unknown_method."""
+        """Route kept IPC verbs and record successful effort changes with a post-reply generation CAS."""
         method = packet.get("method")
         params = packet.get("params", {})
         if not isinstance(method, str):
@@ -3383,7 +3383,16 @@ class Host:
         if method in CONTROL_VERBS:
             exec_id, gen, values = ipc_session_target(method, params)
             sess = self._require_session(exec_id, gen)
-            return await sess.run_control(method, values)
+            reply = await sess.run_control(method, values)
+            if method == "apply_effort" and reply.get("status") == "success":
+                try:
+                    session_writers.record_requested_effort(self.engine_store, exec_id, gen, values.get("effort"))
+                except StateRefused as error:
+                    return {
+                        **reply,
+                        "requested_effort_refusal": {"code": error.code, "message": error.message},
+                    }
+            return reply
         raise coded(ValueError(f"unknown method: {method}"), UNKNOWN_METHOD)
 
     # @beacon[

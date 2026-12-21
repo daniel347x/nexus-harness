@@ -1268,6 +1268,33 @@ def start(
 
 
 # @beacon[
+#   id=engine-state-sessions@record_requested_effort,
+#   slice_labels=opc-claude-host-sessions,opc-engine,
+#   kind=ast,
+#   comment=Records canonical requested Claude effort after a successful native reply through Store.write('state'); the current generation and unclosed Claude row must match the CAS or requested_effort_conflict is raised.,
+# ]
+def record_requested_effort(store: Any, session_id: str, generation: int, effort: str) -> None:
+    """Record the current requested effort, not proof of execution or a history of earlier calls."""
+    import model_catalog
+
+    efforts = model_catalog.canonical_efforts()
+    if not isinstance(effort, str) or effort not in efforts:
+        raise StateRefused("invalid_argument", f"Claude effort must be in {efforts}, got {effort!r}")
+    with store.write("state") as tx:
+        cur = tx.execute(
+            """UPDATE sessions SET effort = ?
+               WHERE id = ? AND generation = ? AND engine = 'claude' AND close_requested_at IS NULL""",
+            (effort, session_id, generation),
+        )
+        if cur.rowcount == 0:
+            raise StateRefused(
+                "requested_effort_conflict",
+                f"requested effort not recorded: session {session_id!r} generation {generation!r} "
+                "is no longer an unclosed Claude generation",
+            )
+
+
+# @beacon[
 #   id=engine.state.sessions@begin_opencode_model_switch,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,

@@ -1,7 +1,7 @@
 """Ledger role labels and phase stamps strictly from Room (schema v7).
 
 A session's role is what Room's session record says: `usage_db_sources.classify_sessions(db, room)` copies
-`sessions.role`, the program, the engine's model identity and the session's structural fields, and writes
+`sessions.role`, the program, the requested model and effort and the session's structural fields, and writes
 'not recorded' where Room says nothing. A session's phase family is `usage_db_phases.family_of` over that role (a
 launch row's `IMPL.` prefix decides first), and `usage_db_phases.stamp_phases(db, room=..., request=...)` stamps
 phases and activity strictly from Room plus the rebuilt `oc_telemetry` over the engine decoders: zero `opencode.db`,
@@ -70,7 +70,8 @@ def record(**fields):
     """One Room session record's declared fields (the non-secret columns Room.session returns)."""
     base = {"id": SID, "engine": "opencode", "role": None, "program": None, "agent": "quick-ds41ollama-flash",
             "model": {"providerID": "ollama-cloud", "id": "deepseek-v4.1-flash", "variant": "max"},
-            "requested_model": "deepseek-v4.1-flash", "socket": "[ap:SOCK01]", "parent": None,
+             "requested_model": "ollama-cloud/deepseek-v4.1-flash", "effort": "high",
+             "socket": "[ap:SOCK01]", "parent": None,
             "engine_session_id": "ses_engine_01", "login": None, "started_at": 1_796_000_000.0,
             "label": "▸ ⚡ quick worker · Leg 1", "row": None, "transcript_path": None}
     base.update(fields)
@@ -106,7 +107,7 @@ class Classification(unittest.TestCase):
         self.assertEqual((row["seat_role_id"], row["seat_role_source"], row["role_evidence"]),
                          ("implementer", "room", "Room session.role"))
         self.assertEqual((row["provider"], row["model"], row["thinking_level"]),
-                         ("ollama-cloud", "deepseek-v4.1-flash", "max"))
+                         ("ollama-cloud", "deepseek-v4.1-flash", "high"))
         self.assertEqual((row["native_id"], row["socket"], row["agent"]),
                          ("ses_engine_01", "[ap:SOCK01]", "quick-ds41ollama-flash"))
         self.assertEqual((row["attribution_kind"], row["attribution_source"], row["attribution"]),
@@ -142,17 +143,20 @@ class Classification(unittest.TestCase):
         self.assertEqual(progs["lane:allocator"], ("lane", "allocator"))
         self.assertEqual(progs["manager:mgr1"], ("manager", "mgr1"))
 
-    def test_a_string_model_splits_into_provider_model_and_level(self):
+    def test_requested_model_and_effort_ignore_readback_and_never_infer_a_level(self):
         self.seed("ses_claude", "ses_agy")
         sessions = {
-            "ses_claude": record(id="ses_claude", engine="claude", model="openai/gpt-6.2-sol"),
-            "ses_agy": record(id="ses_agy", engine="antigravity", model=None, requested_model=None),
+            "ses_claude": record(id="ses_claude", engine="claude", model="anthropic/readback",
+                                 requested_model="openai/gpt-6.2-sol#xhigh", effort=None),
+            "ses_agy": record(id="ses_agy", engine="antigravity", model=None, requested_model=None, effort=None),
         }
         classify_sessions(self.db, Room(sessions))
         rows = {r["id"]: dict(r) for r in self.db.execute("SELECT id, provider, model, thinking_level FROM sessions")}
         self.assertEqual((rows["ses_claude"]["provider"], rows["ses_claude"]["model"]), ("openai", "gpt-6.2-sol"))
         self.assertIsNone(rows["ses_claude"]["thinking_level"])
-        self.assertEqual(rows["ses_agy"]["provider"], "antigravity")
+        self.assertIsNone(rows["ses_agy"]["provider"])
+        self.assertIsNone(rows["ses_agy"]["model"])
+        self.assertIsNone(rows["ses_agy"]["thinking_level"])
 
     def test_a_session_room_does_not_know_is_skipped_and_a_bad_reply_is_named(self):
         self.seed("ses_gone", "ses_broken")
