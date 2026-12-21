@@ -7,7 +7,7 @@ addresses for answers, and delegates once to `engine.state.messages.send_message
 
 `Mail.step` runs one bounded single-job loop pass reading only SQLite rows, `/proc` via I-9, and
 `/var/lib/oc-tripwire/halt.lock` outside SQLite (zero engine/host calls): settles dead claims, returns
-superseded and session-closed waiting rows (never sealed-program waiting rows), emits snapshot-prechecked
+superseded and session-deleted waiting rows (never sealed-program waiting rows), emits snapshot-prechecked
 post-acceptance `program-blocked:` notices via `inspect_recipient` and `resolve_sender_notice_target`
 (keeping original program mail strictly `waiting`), picks the oldest due waiting message per target
 session (evaluating X11 read-only and required F8 gate `X21` when halted), and launches transient user
@@ -183,7 +183,7 @@ _BLOCKED_NOTICE_KINDS: frozenset[str] = frozenset({"steer", "ask", "answer", "ca
 #   id=msg@_evaluate_program_blocked_notice,
 #   slice_labels=opc-mail,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Pure read-only predicate shared by Mail.step snapshot precheck and transactional revalidation for program-blocked notices: admits steer/ask/answer/carry plus owner-verified current F5 deadline reports (via Deadlines.current_report, never ordinary timer/covered rings), routes current F5 reports directly to role:primary without CLI-warning suppression while keeping original waiting rows and all non-F5 predicates unchanged.,
+#   comment=Pure read-only predicate shared by Mail.step snapshot precheck and transactional revalidation for program-blocked notices: admits steer/ask/answer/carry plus owner-verified current F5 deadline reports (via Deadlines.current_report, never ordinary timer/covered rings), routes current F5 reports directly to role:primary without CLI-warning suppression, keeps original waiting rows untouched, and triggers non-F5 notices only on open-program no_holder when the sender is purged or not a session.,
 # ]
 def _evaluate_program_blocked_notice(
     tx: Any,
@@ -427,7 +427,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Single-job Mail loop with no engine/host calls: preserves I-9 dead-claim handling, unmarked reset, keyed uncertainty notices and halt-aware OpenCode settlement launches. Reply-backed Neon settlement, including error replies, uses the one msg.worker._record_passed transition and catch-up batch outcome. Step 2, close/park semantics, program-blocked notices, X11/X21 gates and launch-failure watchdog handling are unchanged.,
+    #   comment=Single-job Mail loop with no engine/host calls: preserves I-9 dead-claim handling, unmarked reset, keyed uncertainty notices and halt-aware OpenCode settlement launches. Reply-backed Neon settlement, including error replies, uses the one msg.worker._record_passed transition and catch-up batch outcome. Step 2 returns superseded and purged session_deleted rows with one keyed sender notice, keeps stopped/running rows waiting to wake, and emits §5.1 program-blocked notices while preserving X11/X21 gates and launch-failure watchdog handling.,
     # ]
     def step(
         self,

@@ -2730,7 +2730,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.fork,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=D-3/B2/U1 Neon fork: reads base via Room.session(live=False), verifies root system-prompt.txt (snapshot_missing), inherits canonical model/effort/cwd/system-prompt (and base prompt_source only when keeping base prompt bytes; zero xhigh default), forwards launch_kwargs incl. start_args (incl. row) and native_source=base['engine_session_id'] through launch() into sessions.start under start_write_modules(), copies system-prompt.txt under child session_dir, and runs synchronous setup_acp(origin_op='fork') requiring a distinct child sessionId.,
+    #   comment=D-3/B2/U1 Neon fork: reads base via Room.session(live=False), refuses purged bases with session_deleted, verifies root system-prompt.txt (snapshot_missing), inherits canonical model/effort/cwd/system-prompt (and base prompt_source only when keeping base prompt bytes; zero xhigh default), forwards launch_kwargs incl. start_args (incl. row) and native_source=base['engine_session_id'] through launch() into sessions.start under start_write_modules(), copies system-prompt.txt under child session_dir, and runs synchronous setup_acp(origin_op='fork') requiring a distinct child sessionId.,
     # ]
     async def fork(
         self,
@@ -2756,6 +2756,8 @@ class Runtime:
         base = base_ans["data"]
         if base.get("engine") != "antigravity":
             raise ValueError(f"source session {source_execution_id!r} is not antigravity")
+        if base.get("purge_state") == "purged":
+            raise SendBusy("session_deleted", f"session {source_execution_id!r} is deleted")
 
         base_run_dir = base.get("run_dir")
         prompt_file = Path(base_run_dir) / "system-prompt.txt" if isinstance(base_run_dir, str) and base_run_dir.strip() else None

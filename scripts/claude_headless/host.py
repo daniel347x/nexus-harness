@@ -2217,7 +2217,7 @@ class Host:
     #   id=claude-headless@Host.fork,
     #   slice_labels=opc-claude-host-sessions,opc-host-core,
     #   kind=ast,
-    #   comment=Fork Claude from Room.session and the verified root birth snapshot, inheriting model/effort/cwd/prompt and computing host-owned F1 affinity/quota preflight outside launch_lock and SQLite; pass caller_check, require_seat, start_args (incl. row and context_target) and X12 native_source into sessions.start, then preserve the child snapshot, admitted account, native fork flags, failed-start distinction and initialization.,
+    #   comment=Fork Claude from Room.session and the verified root birth snapshot, refusing purged bases with session_deleted, inheriting model/effort/cwd/prompt and computing host-owned F1 affinity/quota preflight outside launch_lock and SQLite; pass caller_check, require_seat, start_args (incl. row and context_target) and X12 native_source into sessions.start, then preserve the child snapshot, admitted account, native fork flags, failed-start distinction and initialization.,
     # ]
     async def fork(
         self,
@@ -2265,6 +2265,8 @@ class Host:
         base = base_ans["data"]
         if base.get("engine") != "claude":
             raise ValueError(f"Host.fork handles Claude sessions only, got engine={base.get('engine')!r}")
+        if base.get("purge_state") == "purged":
+            raise SendBusy("session_deleted", f"session {source_execution_id!r} is deleted")
 
         base_run_dir = base.get("run_dir")
         base_dir = Path(base_run_dir) if isinstance(base_run_dir, str) and base_run_dir.strip() else None

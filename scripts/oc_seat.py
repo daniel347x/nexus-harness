@@ -2123,7 +2123,7 @@ class EngineStopFailed(RuntimeError):
         self.detail = detail
         if isinstance(code, str) and code.strip():
             self.code = code.strip()
-        elif status in ("not_known", "close_stuck"):
+        elif status in ("not_known", "close_stuck", "scope_stop_failed"):
             self.code = str(status)
         else:
             self.code = "malformed_close_reply"
@@ -3649,7 +3649,7 @@ def _run_opencode_self_fork(
                     if not admit["proved"]:
                         raise StateRefused(admit["code"], admit["reason"])
             if fork_role == "manager_fork" and max_forks is not None:
-                # Held fork slots are the active read (parked forks hold none; spec [ap:8A9S5O] rev 14).
+                # Held fork slots are the active read (stopped forks hold none; spec [ap:8A9S5O] rev 14).
                 open_rows = _active_manager_forks(store, tx, caller_id)
                 if len(open_rows) >= max_forks:
                     open_ids = ", ".join(r["id"] for r in open_rows)
@@ -3705,7 +3705,7 @@ def _run_opencode_self_fork(
 
     new_id = _extract_opencode_session_id(forked, op="fork")
 
-    # Step 4: Row-insert transaction (post_create_refusal_mode=True -> closed row + X6 + interrupt on race/close).
+    # Step 4: Row-insert transaction (post_create_refusal_mode=True -> stopped failed-start row + interrupt on race).
     core_row: dict[str, Any] = {
         "id": new_id,
         "engine": "opencode",
@@ -3746,7 +3746,7 @@ def _run_opencode_self_fork(
                 env=env,
             )
         except StateRefused as exc:
-            # Caller closed or lost authority during Step 3 HTTP: still record closed row + X6 + X12 outcome.
+            # Caller lost authority during Step 3 HTTP: still record stopped failed-start row + X12 outcome.
             res_closed = state_sessions.start(
                 tx,
                 core_row=core_row,
@@ -3895,6 +3895,12 @@ def _start_self_fork(
         except IdentityRefused as err:
             raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
         caller_row = _require_room_session(target_room, caller_id, live=False)
+        if caller_row.get("purge_state") == "purged":
+            raise oc_backend.SeatError(
+                f"❌ session_deleted: session {caller_id!r} is deleted",
+                oc_backend.EXIT_ERROR,
+                code="session_deleted",
+            )
         expected_roles = ("manager", "manager_sub") if fork_role == "manager_fork" else ("conductor",)
         if caller_row.get("role") not in expected_roles:
             want_txt = " or ".join(repr(r) for r in expected_roles)
@@ -4338,7 +4344,7 @@ def cmd_fork_self(
 #   id=oc-seat@cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fork an existing base session (--base S) using Room.session(S)['engine'] with zero backend_for call and one source per field, or delegate --self to cmd_fork_self; on OpenCode inherits base_row.get('effort') strictly and when explicit --variant differs requires recorded base requested_model pre-effect (model_not_known otherwise) and executes the two-tx oc_switch_model act before M1; sets close_on_done=0 when --keep-open else 1 on --base forks and fills Contract C 18-field receipt (including message_id, ring_id, ring_to) directly.,
+#   comment=Fork an existing base session (--base S) using Room.session(S)['engine'] with zero backend_for call and one source per field, refusing purged bases with session_deleted, or delegate --self to cmd_fork_self; on OpenCode inherits base_row.get('effort') strictly and when explicit --variant differs requires recorded base requested_model pre-effect (model_not_known otherwise) and executes the two-tx oc_switch_model act before M1; sets close_on_done=0 when --keep-open else 1 on --base forks and fills Contract C 18-field receipt (including message_id, ring_id, ring_to) directly.,
 # ]
 def cmd_fork(
     a: argparse.Namespace,
@@ -4374,6 +4380,12 @@ def cmd_fork(
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
         base_row = _require_room_session(target_room, base_id, live=False)
+        if base_row.get("purge_state") == "purged":
+            raise oc_backend.SeatError(
+                f"❌ session_deleted: session {base_id!r} is deleted",
+                oc_backend.EXIT_ERROR,
+                code="session_deleted",
+            )
         engine = base_row["engine"]  # ZERO backend_for call; read strictly from base row
         if oc_backend.same_socket(socket, base_row.get("socket")):
             raise oc_backend.SeatError(
@@ -5543,7 +5555,7 @@ def stop_session(
 #   id=oc-seat@cmd_close,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=CLI close spelling delegates to the one stop_session door; an idempotent or Desk-filed stop exits zero, while authority and transport failures remain visible.,
+#   comment=CLI close spelling delegates to the one stop_session door; an idempotent or Desk-filed unsettled stop reports its status, receipt fields and Desk key while exiting zero, and authority or transport failures remain visible.,
 # ]
 def cmd_close(
     a: argparse.Namespace,
@@ -5569,7 +5581,18 @@ def cmd_close(
     except RuntimeError as exc:
         print(f"❌ engine_stop_failed: {exc}", file=sys.stderr)
         return oc_backend.EXIT_ERROR
-    print(f"{res['status']} {a.sid} ({res['engine']})")
+    stop_res = res.get("stop_result") if isinstance(res.get("stop_result"), Mapping) else {}
+    stop_status = stop_res.get("status")
+    desk_item = res.get("desk_item")
+    if desk_item is not None or stop_status in ("close_stuck", "scope_stop_failed", "not_known"):
+        desk_suffix = f" · desk {desk_item}" if desk_item is not None else ""
+        print(
+            f"{res['status']} {a.sid} ({res['engine']}) · unsettled {stop_status} "
+            f"(code={stop_res.get('code')}, pids={stop_res.get('pids')}, detail={stop_res.get('detail')})"
+            f"{desk_suffix}"
+        )
+    else:
+        print(f"{res['status']} {a.sid} ({res['engine']})")
     return 0
 
 
@@ -6161,7 +6184,7 @@ def build_parser() -> argparse.ArgumentParser:
     prose_flag(ca, "--note", required=True, help="reason for cancel (printed only)")
     ca.set_defaults(fn=cmd_cancel)
 
-    cl = sub.add_parser("close", help="close a session via Core I-8")
+    cl = sub.add_parser("close", help="stop a session through the stop door")
     cl.add_argument("sid", help="exact session id")
     cl.set_defaults(fn=cmd_close)
 

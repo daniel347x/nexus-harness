@@ -279,7 +279,7 @@ def _pick_recovery_peer(
 #   id=opc@run_once,
 #   slice_labels=opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=One login-watch pass for job:oc-login-watch: maps typed access without storing it, writes the five-column health rows atomically, and keys inbox notices by existing sign-in epochs, exact Manager generations, selection versions and distinct move/failure outcomes (N2). Pass 5a switches the selected action-tier login first via the sole peer ranker and Room readback; Pass 5b moves only hard-tier alive owed/due, waiting/halted or standing-holder work in open programs, never Manager conversations from seat_roles, superseded holders, finished idle work, parked or gone rows. Uses Room.recovery_work and cached Room.program; resumes with live_replacement through U2-P5 and atomic carries, no recovery input or post-resume Mail; SeatError/StateRefused codes and race skips stay structured.,
+#   comment=One login-watch pass for job:oc-login-watch: maps typed access without storing it, writes the five-column health rows atomically, and keys inbox notices by existing sign-in epochs, exact Manager generations, selection versions and distinct move/failure outcomes (N2). Pass 5a switches the selected action-tier login first via the sole peer ranker and Room readback; Pass 5b moves only hard-tier alive owed/due, waiting/halted or standing-holder work in open programs, never Manager conversations from seat_roles, superseded holders, finished idle work, stopped, purged or gone rows. Uses Room.recovery_work and cached Room.program; resumes with live_replacement through U2-P5 and atomic carries, no recovery input or post-resume Mail; SeatError/StateRefused codes and race skips stay structured.,
 # ]
 def run_once(
     *,
@@ -610,7 +610,7 @@ def run_once(
                 )
             except Exception as exc:
                 code = getattr(exc, "code", None) or "resume_failed"
-                if code in ("login_moved", "stale_generation", "close_requested"):
+                if code in ("login_moved", "stale_generation", "session_stopped", "session_deleted"):
                     skipped.append({"session": sid, "generation": gen, "code": code})
                     continue
                 errors.append({"session": sid, "generation": gen, "code": code, "error": str(exc)})

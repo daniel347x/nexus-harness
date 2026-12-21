@@ -555,17 +555,16 @@ def _program_with_tree(room: Room, a: dict, *, live: bool) -> dict:
 
     pid = ans["data"]["id"]
     by_id: dict[str, dict] = {}
-    for closed_flag in (False, True):
-        cursor = None
-        while True:
-            page = room.sessions(program=pid, close_requested=closed_flag, limit=500, cursor=cursor, live=live)
-            if not page.get("ok"):
-                return page
-            for row in page.get("items") or ():
-                by_id[row["id"]] = row
-            if not page.get("has_more") or not page.get("next_cursor"):
-                break
-            cursor = page["next_cursor"]
+    cursor = None
+    while True:
+        page = room.sessions(program=pid, limit=500, cursor=cursor, live=live)
+        if not page.get("ok"):
+            return page
+        for row in page.get("items") or ():
+            by_id[row["id"]] = row
+        if not page.get("has_more") or not page.get("next_cursor"):
+            break
+        cursor = page["next_cursor"]
 
     # Expand every discovered session's children via C0's indexed Room.sessions_by_parent with a plain visited set.
     visited: set[str] = set()
@@ -824,7 +823,7 @@ def _validate_turn_failure_payload(raw_text: str) -> dict:
 #   id=oc-room@_report_turn_failure,
 #   slice_labels=opc-room-api,opc-session-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=CLI door for oc.sh room report-turn-failure: validates OpenCode session.execution.failed stdin JSON, attests OPENCODE_SESSION_ID == session_id off-tx and pre-checks Room.session(live=False) to skip foreign/closed rows cleanly, enriches the factual notice body off-tx via Room.opencode_live_context (falling back to honest not-known on absence/failure without blocking notice emission), and delegates in one Store.write('state') tx to sessions.report_native_turn_failure.,
+#   comment=CLI door for oc.sh room report-turn-failure: validates OpenCode session.execution.failed stdin JSON, attests OPENCODE_SESSION_ID == session_id off-tx and pre-checks Room.session(live=False) to skip foreign, act-stopped or purged rows cleanly, enriches the factual notice body off-tx via Room.opencode_live_context (falling back to honest not-known on absence/failure without blocking notice emission), and delegates in one Store.write('state') tx to sessions.report_native_turn_failure.,
 # ]
 def _report_turn_failure(room: Room, a: dict, *, env=None) -> dict:
     """Validate OpenCode turn-failure stdin JSON, pre-check Room and enrich live context off-tx via `Room.opencode_live_context`, and emit via `sessions.report_native_turn_failure`."""
@@ -936,7 +935,7 @@ def _report_turn_failure(room: Room, a: dict, *, env=None) -> dict:
                 env=env,
             )
     except StateRefused as exc:
-        if exc.code in ("no_session_row", "close_requested"):
+        if exc.code == "no_session_row":
             return room._answer(data={"emitted": False, "skipped": exc.code, "notices": []})
         raise
 
@@ -2307,7 +2306,7 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
             raise ValueError("--role is only valid with --parent")
         return room.sessions(
             program=a["program"],
-            close_requested=bool(a.get("closed")),
+            live_state="stopped" if a.get("closed") else "running",
             limit=page["limit"],
             cursor=page["cursor"],
             live=live,
@@ -2768,9 +2767,20 @@ def present(answer: dict, verb: str) -> str:
             f"{data.get('id') or '?'} · {'reopened' if data.get('reopened') else 'already open'} · as of {at}"
         )
     elif verb == "close" and data:
+        status_txt = str(data.get("status") or ("stopped" if data.get("changed") else "already_stopped"))
+        stop_res = data.get("stop_result") if isinstance(data.get("stop_result"), dict) else {}
+        stop_status = stop_res.get("status")
+        desk_item = data.get("desk_item")
+        unsettled = ""
+        if desk_item is not None or stop_status in ("close_stuck", "scope_stop_failed", "not_known"):
+            unsettled = (
+                f" · unsettled {stop_status} (code={stop_res.get('code')}, pids={stop_res.get('pids')}, "
+                f"detail={stop_res.get('detail')})"
+            )
+            if desk_item is not None:
+                unsettled += f" · desk {desk_item}"
         lines.append(
-            f"session:{data.get('session') or '?'} · {'close requested' if data.get('changed') else 'already closed'}"
-            f" · as of {at}"
+            f"session:{data.get('session') or '?'} · {status_txt}{unsettled} · as of {at}"
         )
     elif verb in _MAIL_VERBS:
         if data.get("action") in ("drop", "resend"):
