@@ -1,7 +1,7 @@
 """Offline contracts for the Room-only running-session view (`oc_running.py` + `oc_view --running`).
 
 No live server, Claude host, or Workflowy writes; every session and program fact comes from
-Room (`Room.open_sessions()`, `Room.session(sid, live=False)`, `Room.programs(running=True)`).
+Room (`Room.running_sessions()`, `Room.session(sid, live=False)`, `Room.programs(running=True)`).
 """
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def room_session(
     oldest_refused: object = None,
     process: str = "alive",
 ) -> dict:
-    """One Room session row matching `Room.open_sessions()` / `Room.session()`."""
+    """One Room session row matching `Room.running_sessions()` / `Room.session()`."""
     row: dict = {
         "id": sid,
         "engine": engine,
@@ -66,7 +66,7 @@ def room_session(
 
 
 class FakeRoom:
-    """Narrow Room test double recording open_sessions / session / programs / program calls."""
+    """Narrow Room test double recording running_sessions / session / programs / program calls."""
 
     def __init__(
         self,
@@ -91,7 +91,8 @@ class FakeRoom:
     def close(self):
         self.closed += 1
 
-    def open_sessions(self):
+    # [ap:40QKKD] rev 5 §2.2: Room.open_sessions deleted and replaced by Room.running_sessions.
+    def running_sessions(self):
         self.open_calls += 1
         if self.open_error is not None:
             return self.open_error

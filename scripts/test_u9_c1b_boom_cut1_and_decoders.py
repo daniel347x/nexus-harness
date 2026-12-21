@@ -23,6 +23,7 @@ import allocator_providers  # noqa: E402
 import oc_view  # noqa: E402
 import oc_view_answer as answering  # noqa: E402
 import oc_view_research as research  # noqa: E402
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import schema as state_schema
 from engine.store import Store
@@ -56,6 +57,8 @@ class _MemRoom(Room):
         _PRIVATE_STORES.append(store)
         if not broken:
             state_schema.ensure(store)
+            # [ap:40QKKD] rev 5 §2.2: Room.session reads purges by PK.
+            purge_schema.ensure(store)
         else:
             super().__init__(store)
             return

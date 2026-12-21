@@ -323,11 +323,12 @@ def test_context_location_reads_stay_off_snapshot_and_out_of_bulk(native, monkey
     with store.write("state") as tx:
         assert room.session(SID, tx=tx, live=True)["data"]["live_context"] is None
     assert transport.calls == []
-    bulk = room.open_sessions(live=True)
+    # [ap:40QKKD] rev 5 §2.2: Room.open_sessions deleted and replaced by Room.running_sessions.
+    bulk = room.running_sessions(live=True)
     assert bulk["ok"] and bulk["items"][0]["live_context"] is None
     assert transport.calls in ([], [("GET", "/api/session/active")])
     transport.calls.clear()
-    assert room.open_sessions(live=False)["ok"]
+    assert room.running_sessions(live=False)["ok"]
     assert transport.calls == []
 
 
@@ -403,9 +404,11 @@ def test_context_consumers_share_location_window_and_unknown(native, monkeypatch
     assert max(i for i, event in enumerate(transport.events) if event[0] == "http") < transport.events.index(("write", "enter"))
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
     assert not oc_room._report_turn_failure(room, {}, env={"OPENCODE_SESSION_ID": SID})["data"]["emitted"]
+    # [ap:40QKKD] rev 5 §2.1/§5.3: close_requested_at retired; OpenCode ended_by_act is live_state='stopped'
+    # and _report_turn_failure suppresses act-stopped rows with skipped='session_stopped'.
     with store.write("state") as tx:
-        tx.execute("UPDATE sessions SET close_requested_at = ? WHERE id = ?", (COMPLETED + 3, SID))
+        tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = ?", (SID,))
     transport.calls.clear()
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({**payload, "event_id": "evt_after_close"})))
-    assert oc_room._report_turn_failure(room, {}, env={"OPENCODE_SESSION_ID": SID})["data"]["skipped"] == "close_requested"
+    assert oc_room._report_turn_failure(room, {}, env={"OPENCODE_SESSION_ID": SID})["data"]["skipped"] == "session_stopped"
     assert transport.calls == []

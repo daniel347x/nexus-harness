@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 import oc_telemetry as T
+from engine.purge.schema import ensure as ensure_purge
 from engine.room import Room
 from engine.state.schema import ensure as ensure_state
 from engine.store import Store
@@ -236,6 +237,8 @@ def test_room_inventory_program_socket_get_resolve_and_unread():
     unread is explicit and pane_program opens its problems with it."""
     store = Store.memory()
     ensure_state(store)
+    # [ap:40QKKD] rev 5 §2.2: Room.session reads purges by PK.
+    ensure_purge(store)
     try:
         with store.write("state") as tx:
             tx.execute("INSERT INTO programs (id, kind) VALUES ('[ap:AAAAAA]', 'full')")
@@ -341,11 +344,12 @@ def test_pane_chain_keeps_each_phase_in_its_own_column_even_when_its_closing_mom
 
 
 def test_session_is_live_reads_only_room_process_fields_and_pane_entry_marks_last_segment():
-    assert T.session_is_live({"close_requested_at": 123.0, "process": "alive"}) is False
-    assert T.session_is_live({"process": "gone"}) is False
-    assert T.session_is_live({"process": "alive"}) is True
-    assert T.session_is_live({"process": "not known", "turn": "running"}) is True
-    assert T.session_is_live({"process": "not known", "shows": "running"}) is True
+    # [ap:40QKKD] rev 5 §2.1/§2.2: close_requested_at retired; session_is_live requires live_state='running'.
+    assert T.session_is_live({"live_state": "stopped", "process": "alive"}) is False
+    assert T.session_is_live({"live_state": "running", "process": "gone"}) is False
+    assert T.session_is_live({"live_state": "running", "process": "alive"}) is True
+    assert T.session_is_live({"live_state": "running", "process": "not known", "turn": "running"}) is True
+    assert T.session_is_live({"live_state": "running", "process": "not known", "shows": "running"}) is True
     assert T.session_is_live({}) is False
     seg = {"boundaries": {"first_source_read": {"t": 1_000_000, "tokens": 62_000}}, "t_start": 990_000,
            "tokens_start": 30_000, "t_end": 1_660_000, "tokens_end": 186_000}
@@ -363,7 +367,8 @@ def test_pane_entry_flags_live_and_role_free_facts_for_other_roles():
     assert e["segments"][1]["flags"] == [f["text"] for f in recs[1]["flags"]] and e["segments"][1]["line"].startswith("+1 follow-up · carried")
     assert e["segments"][0]["line"].startswith("fresh · start-up 157 KT")
     assert not any(x["live"] for x in e["segments"])
-    live_session = {**session, "process": "alive"}
+    # [ap:40QKKD] rev 5 §2.1/§2.2: session_is_live requires live_state='running' beside process='alive'.
+    live_session = {**session, "live_state": "running", "process": "alive"}
     live = T.pane_entry(live_session, "IMPLEMENTER", "room row", recs, True)["segments"]
     assert live[-1]["live"] is True and [x["live"] for x in live] == [False] * (len(live) - 1) + [True]
     assert live[-1]["short"] == live[-1]["shortLive"]

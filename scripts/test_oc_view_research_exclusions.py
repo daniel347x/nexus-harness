@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import pytest
 from engine.prog.boom import Boom
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import schema as state_schema
 from engine.store import Store
@@ -39,6 +40,8 @@ class _ScopeRoom(Room):
         store = Store.memory()
         _STORES.append(store)
         state_schema.ensure(store)
+        # [ap:40QKKD] rev 5 §2.2: Room.session reads purges by PK.
+        purge_schema.ensure(store)
         Boom.ensure(store)
         with store.write("state") as tx:
             for handle, row in (programs or {}).items():
@@ -47,10 +50,11 @@ class _ScopeRoom(Room):
                     (handle, json.dumps(row["excluded_families"]) if row["excluded_families"] is not None else None),
                 )
             for sid, row in (sessions or {}).items():
+                # [ap:40QKKD] rev 5 §2.1/§2.2: Room.running_sessions(socket=...) queries live_state='running'.
                 values = {
                     "id": sid, "engine": "opencode", "role": "worker", "program_kind": "freestanding",
                     "close_on_done": 1, "holds_seat": 0, "covered_seq": 0, "started_at": 100,
-                    "stop_kind": "done", **row,
+                    "live_state": "running", "stop_kind": "done", **row,
                 }
                 names = list(values)
                 tx.execute(
