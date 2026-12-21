@@ -1585,7 +1585,7 @@ def test_single_wake_evaluator_identity_and_no_duplicate_covered_logic() -> None
 def test_waiting_cover_preserves_process_and_purge_exits(tmp_path, engine, exit_kind):
     store = _open_store_with_purge(tmp_path)
     try:
-        with store.write(("state", "purge")) as tx:
+        with store.write(("purge", "state")) as tx:
             _seed_session(tx, "waiting-subject", engine=engine)
             mid = _insert_msg(tx, key="waiting-exit", to="waiting-subject")
             tx.execute(

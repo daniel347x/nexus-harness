@@ -783,7 +783,7 @@ def test_grill_rounds_ask_and_answers_for(tmp_path, monkeypatch, capsys):
 
     store, room, desk, cfg = _open_world(tmp_path)
     try:
-        created = _patch_opencode_sessions(monkeypatch, "ses_desk_grill")
+        native_created = _patch_opencode_sessions(monkeypatch, "ses_desk_grill")
         mid = _insert_passed_message(
             store, key="ask:grill:1", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=1
         )
@@ -838,12 +838,12 @@ def test_grill_rounds_ask_and_answers_for(tmp_path, monkeypatch, capsys):
         assert ring_row["kind"] == "ring" and ring_row["wake"] == f"covered:{ask_id}"
         assert room.session(proxy_sid, live=False)["data"]["close_on_done"] == 0
 
-        def deliver(mid):
+        def deliver(mid, now=311.0):
             return pass_one(
                 store, mid, halt_lock_path=tmp_path / "no-halt.lock",
                 opencode_prompt=lambda *_args, **_kwargs: (200, {"id": f"native-{mid}"}),
                 capture_self_witness=lambda _pid: {"pid": 4242, "pid_start": 99, "boot_id": "private-boot"},
-                catalog=_CATALOG, clock=lambda: 311.0,
+                catalog=_CATALOG, clock=lambda: now,
             )
 
         first = room.message_by_key("desk-grill:DK-20261215-000080")["data"]["id"]
@@ -896,7 +896,7 @@ def test_grill_rounds_ask_and_answers_for(tmp_path, monkeypatch, capsys):
         with store.write("state") as tx:
             ring = dict(tx.execute("SELECT * FROM messages WHERE id=?", (ring_id,)).fetchone())
             assert state_messages.evaluate_wake(tx, ring, now=318.0) == (True, "covered:done", None)
-        count = created["n"]
+        count = native_created["n"]
         round_file.write_text(yaml.safe_dump({
             "round": 2, "bar": [1, 2], "program": "[ap:PRGOPN]", "context": "Check the next point.",
             "questions": [{"n": 1, "q": "Does the same policy apply?", "recommended": "Yes"}],
@@ -907,8 +907,8 @@ def test_grill_rounds_ask_and_answers_for(tmp_path, monkeypatch, capsys):
             cfg, caller=w_sid, engine="opencode", catalog=_CATALOG, env=_env(w_sid), now=318.0, desk=desk,
         ) == 0
         second = json.loads(capsys.readouterr().out)
-        assert second["proxy_session"] == proxy_sid and created["n"] == count
-        assert deliver(second["ask_message_id"])["outcome"] == "passed"
+        assert second["proxy_session"] == proxy_sid and native_created["n"] == count
+        assert deliver(second["ask_message_id"], now=318.5)["outcome"] == "passed"
         second_answer, _ = Mail(store).send(
             kind="answer", reply_to=second["ask_message_id"], body=reply_yaml,
             env=_env(proxy_sid), now=319.0,
@@ -939,7 +939,7 @@ def test_grill_rounds_ask_and_answers_for(tmp_path, monkeypatch, capsys):
             grill=col_out["grill"],
             caller=w_sid,
             env=_env(w_sid),
-            now=320.0,
+            now=322.0,
         )
         assert ruling["grill"] == {"used": True, "proxy_session": proxy_sid, "rounds": 2}
     finally:
