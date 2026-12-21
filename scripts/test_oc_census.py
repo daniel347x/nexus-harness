@@ -610,7 +610,7 @@ def test_scan_unaccounted_entries_flow_into_census_detail_without_key_drift(cens
     (rogue / "payload.bin").write_text("x", encoding="utf-8")
     # scan_unaccounted's watched-root leg needs a real Catalog; the degraded_capture leg (a persistent
     # cataloged notice, §5.6 rule 6) is the same UnaccountedEntry shape and needs only these attributes.
-    catalog = SimpleNamespace(home=home, watched_roots=[],
+    catalog = SimpleNamespace(home=home, watched_roots=[], groups={},
                               decisions_dir=tmp_path / "decisions", state_dir=tmp_path / "state")
     notice = ItemNotice(code="parse_check_fallback", group="A", path=str(rogue),
                         detail="fixture notice", first_seen="2026-12-09T00:00:00Z", consecutive=2)
