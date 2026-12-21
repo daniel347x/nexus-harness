@@ -1425,7 +1425,9 @@ def test_handover_keeps_report_with_current_holder(tmp_path: Path) -> None:
         assert dl3["message"]["supersedes"] == r1
         assert len(rc5["carries"]) == 1
         c_for_c5 = int(rc5["carries"][0]["id"])
-        assert rc5["carries"][0]["carry_of"] == c_mid_id
+        # Core carry keeps its canonical root, while the key names the immediate source.
+        assert rc5["carries"][0]["carry_of"] == r2
+        assert rc5["carries"][0]["key"] == f"carry:{c_mid_id}"
         _deliver_oc(store, rc5["seat_input"], now=6026.0)
         _deliver_oc(store, c_for_c5, now=6027.0)
         assert Room(store).message(c_for_c5)["data"]["passed_to"] == "ses-c5"
