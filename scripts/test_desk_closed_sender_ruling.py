@@ -884,10 +884,10 @@ def test_desk_commit_ruling_to_program_preserves_explicit_delivery_and_reports_d
             tx.execute(
                 """INSERT INTO sessions
                    (id, engine, role, program, program_kind, seat, holds_seat,
-                    close_on_done, covered_seq, started_at, generation, pid, pid_start, boot_id)
+                     close_on_done, covered_seq, started_at, generation, pid, pid_start, boot_id, live_state)
                    VALUES (
                     'agy-prog-neon', 'antigravity', 'conductor', '[ap:PRGNEO]', 'program',
-                    'program:[ap:PRGNEO]', 1, 0, 0, 100.0, 1, 7701, 8801, ?
+                    'program:[ap:PRGNEO]', 1, 0, 0, 100.0, 1, 7701, 8801, ?, 'running'
                    )""",
                 (boot_id,),
             )
