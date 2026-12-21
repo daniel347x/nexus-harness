@@ -691,3 +691,267 @@ def test_oc_room_card_set_and_owed_put_close_refuse_unseated_worker(tmp_path: Pa
         assert len(cards_items) == 1 and cards_items[0]["purpose_text"] == "Original purpose"
         owed_items = room.owed(program="[ap:PRG200]")["items"]
         assert len(owed_items) == 1 and owed_items[0]["owed_id"] == "ow-1" and owed_items[0]["state"] == "open"
+
+
+def test_oc_room_owed_list_23_items_capped_page_and_continuation(tmp_path: Path, capsys):
+    """Primary intake proof ([ap:SM6VH0] / [ap:VDRP6D]): default 20-item Owed page reports has_more + next_cursor."""
+    db_path = tmp_path / "owed_23.sqlite3"
+    with Store.open(db_path, create=True) as store:
+        state_schema.ensure(store)
+        prog_cards.ensure(store)
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, excluded_families, started_at, started_by) "
+                "VALUES ('[ap:TST001]', 'full', 'Owed Paging Proof', 'open', '[]', 100.0, 'engine')"
+            )
+        with store.write("prog") as tx:
+            tx.execute(
+                "INSERT INTO prog_cards (program, purpose_text, updated_at) "
+                "VALUES ('[ap:TST001]', 'Verify capped Owed pagination', 1000.0)"
+            )
+            for idx in range(1, 24):
+                owed_id = f"ow-{idx:02d}"
+                # Tie created_at across the 20/21 page boundary (ow-19, ow-20, ow-21).
+                if idx in (19, 20, 21):
+                    created_at = 2000.0
+                elif idx < 19:
+                    created_at = 1000.0 + float(idx)
+                else:
+                    created_at = 2000.0 + float(idx - 20)
+                tx.execute(
+                    "INSERT INTO prog_owed "
+                    "(program, owed_id, action_kind, text, state, urgency, created_at, updated_at) "
+                    "VALUES ('[ap:TST001]', ?, 'action', ?, 'open', 'batch', ?, ?)",
+                    (owed_id, f"Obligation {idx}", created_at, created_at),
+                )
+                owners = ("dan", "manager") if idx in (1, 20, 21) else ("conductor",)
+                for actor in owners:
+                    tx.execute(
+                        "INSERT INTO prog_owed_owners (program, owed_id, actor) VALUES ('[ap:TST001]', ?, ?)",
+                        (owed_id, actor),
+                    )
+
+    # Full list via --limit 500 establishes the 23-item baseline.
+    rc_full = oc_room.main(
+        ["owed", "list", "--program", "[ap:TST001]", "--state", "open", "--limit", "500", "--db", str(db_path), "--json"]
+    )
+    full = json.loads(capsys.readouterr().out)
+    assert rc_full == 0 and full["ok"] is True
+    assert len(full["items"]) == 23
+    assert full["has_more"] is False and full["next_cursor"] is None
+    expected_ids = [item["owed_id"] for item in full["items"]]
+
+    # Default page (limit=20) must report has_more=True and a non-null next_cursor.
+    rc_p1 = oc_room.main(
+        ["owed", "list", "--program", "[ap:TST001]", "--state", "open", "--db", str(db_path), "--json"]
+    )
+    p1 = json.loads(capsys.readouterr().out)
+    assert rc_p1 == 0 and p1["ok"] is True
+    assert len(p1["items"]) == 20
+    assert p1["has_more"] is True
+    assert isinstance(p1["next_cursor"], str) and p1["next_cursor"]
+
+    # Page 2 via --cursor drains the remaining 3 items cleanly.
+    rc_p2 = oc_room.main(
+        [
+            "owed", "list", "--program", "[ap:TST001]", "--state", "open",
+            "--cursor", p1["next_cursor"], "--db", str(db_path), "--json",
+        ]
+    )
+    p2 = json.loads(capsys.readouterr().out)
+    assert rc_p2 == 0 and p2["ok"] is True
+    assert len(p2["items"]) == 3
+    assert p2["has_more"] is False and p2["next_cursor"] is None
+
+    combined = p1["items"] + p2["items"]
+    combined_ids = [item["owed_id"] for item in combined]
+    assert combined_ids == expected_ids
+    assert len(set(combined_ids)) == 23
+    by_id = {item["owed_id"]: item for item in combined}
+    assert by_id["ow-01"]["owners"] == ["dan", "manager"]
+    assert by_id["ow-20"]["owners"] == ["dan", "manager"]
+    assert by_id["ow-21"]["owners"] == ["dan", "manager"]
+
+    # Text mode shows next cursor on page 1 and omits it on final page 2.
+    rc_txt1 = oc_room.main(["owed", "list", "--program", "[ap:TST001]", "--state", "open", "--db", str(db_path)])
+    txt1 = capsys.readouterr().out
+    assert rc_txt1 == 0 and f"next cursor: {p1['next_cursor']}" in txt1
+
+    rc_txt2 = oc_room.main(
+        ["owed", "list", "--program", "[ap:TST001]", "--state", "open", "--cursor", p1["next_cursor"], "--db", str(db_path)]
+    )
+    txt2 = capsys.readouterr().out
+    assert rc_txt2 == 0 and "next cursor:" not in txt2
+
+    # Invalid cursor refuses invalid_argument (exit 2).
+    rc_bad = oc_room.main(
+        ["owed", "list", "--program", "[ap:TST001]", "--cursor", "bad-cursor", "--db", str(db_path), "--json"]
+    )
+    bad = json.loads(capsys.readouterr().out)
+    assert rc_bad == 2 and bad["ok"] is False and bad["error"]["code"] == "invalid_argument"
+
+
+def test_oc_room_sibling_list_readers_cursor_paging_and_validation(tmp_path: Path, capsys):
+    """All 6 sibling CLI list readers forward --cursor, report truthful has_more/next_cursor, and validate --limit 0."""
+    from engine.prog import reports as prog_reports
+    from engine.relay import schema as relay_schema
+    from engine.seats import forks as seats_forks
+
+    db_path = tmp_path / "sibling_paging.sqlite3"
+    with Store.open(db_path, create=True) as store:
+        state_schema.ensure(store)
+        prog_cards.ensure(store)
+        prog_reports.ensure(store)
+        seats_forks.ensure(store)
+        alloc_schema.ensure(store)
+        relay_schema.ensure(store)
+
+        with store.write("state") as tx:
+            for idx in range(1, 6):
+                tx.execute(
+                    "INSERT INTO programs (id, kind, title, lifecycle, excluded_families, started_at, started_by) "
+                    "VALUES (?, 'full', ?, 'open', '[]', 100.0, 'engine')",
+                    (f"[ap:CRD00{idx}]", f"Program {idx}"),
+                )
+
+        # 5 prog_cards + 5 prog_reports (with timestamp ties across the 2/3 page boundary: 500, 400, 400, 300, 200).
+        stamps = (500.0, 400.0, 400.0, 300.0, 200.0)
+        with store.write("prog") as tx:
+            for idx, ts in enumerate(stamps, 1):
+                tx.execute(
+                    "INSERT INTO prog_cards (program, purpose_text, updated_at) VALUES (?, ?, ?)",
+                    (f"[ap:CRD00{idx}]", f"Card {idx}", ts),
+                )
+                tx.execute(
+                    "INSERT INTO prog_reports (report_ap, title, home_program, trigger_kind, state, created_at) "
+                    "VALUES (?, ?, '[ap:CRD001]', 'stop', 'open', ?)",
+                    (f"[ap:RPT00{idx}]", f"Report {idx}", ts),
+                )
+            tx.execute(
+                "INSERT INTO prog_report_links (report_ap, target_ap, link_kind) "
+                "VALUES ('[ap:RPT002]', '[ap:CRD002]', 'also_program')"
+            )
+
+        # 5 seats_fork_reports (reported_at tie across page boundary: manager 500 sub '' ts 400 on fk2 & fk3).
+        fork_specs = (
+            ("ses_fk1", 500, "", 500.0),
+            ("ses_fk2", 500, "", 400.0),
+            ("ses_fk3", 500, "", 400.0),
+            ("ses_fk4", 500, "a", 600.0),
+            ("ses_fk5", 499, "", 900.0),
+        )
+        with store.write("seats") as tx:
+            for sid, mnum, msub, ts in fork_specs:
+                tx.execute(
+                    "INSERT INTO seats_fork_reports "
+                    "(fork_session, manager_session_num, manager_session_sub, manager_session_id, "
+                    "fork_kind, route_kind, reported_at) "
+                    "VALUES (?, ?, ?, 'ses_mgr', 'quick_fork', 'done', ?)",
+                    (sid, mnum, msub, ts),
+                )
+                tx.execute(
+                    "INSERT INTO seats_fork_programs (fork_session, seq, program_ap, disposition) "
+                    "VALUES (?, 1, '[ap:CRD001]', 'engaged')",
+                    (sid,),
+                )
+
+        # 5 alloc_directives (created_at tie across page boundary: 500, 400, 400, 300, 200).
+        with store.write("alloc") as tx:
+            for idx, ts in enumerate(stamps, 1):
+                did = f"dir-{idx}"
+                tx.execute(
+                    "INSERT INTO alloc_directives "
+                    "(directive_id, directive_version, program, verb, disposition, supersedes_directive_id, "
+                    "message_id, has_lines, lines, lines_held_by_dan, has_audit_level, audit_level, has_seats, "
+                    "has_closed_families, closed_families_json, has_wait, wait_until, wait_reason, wait_account, "
+                    "why, has_line_summary, line_summary, has_message_body, message_body, created_at, created_by) "
+                    "VALUES (?, ?, '[ap:CRD001]', 'run', 'superseded', NULL, ?, 0, NULL, 0, 0, NULL, 1, "
+                    "0, NULL, 0, NULL, '', '', 'why', 0, NULL, 0, NULL, ?, 'ses_mgr')",
+                    (did, idx, f"M-{idx}", ts),
+                )
+                tx.execute(
+                    "INSERT INTO alloc_directive_seats "
+                    "(directive_id, role_or_ladder, rank_order, agent, account, slot_count) "
+                    "VALUES (?, 'worker', 0, 'quick-neon-xhigh', '', 1)",
+                    (did,),
+                )
+
+        # 5 relay_series + 5 relay_test_runs (both with timestamp ties across page boundary).
+        with store.write("relay") as tx:
+            for idx, ts in enumerate(stamps, 1):
+                tx.execute(
+                    "INSERT INTO relay_series "
+                    "(series_ap, program_ap, standing_prompt_ap, standing_prompt_sha256, worktree_path, "
+                    "record_format, state, started_at, updated_at) "
+                    "VALUES (?, '[ap:CRD001]', '[ap:PRM001]', 'sha', '/tmp/wt', 3, 'running', ?, ?)",
+                    (f"[ap:SER00{idx}]", ts, ts),
+                )
+            for idx, ts in enumerate(stamps, 1):
+                tx.execute(
+                    "INSERT INTO relay_test_runs "
+                    "(run_id, series_ap, leg_num, scope_kind, test_selector, exit_code, "
+                    "passed, failed, errors, duration_s, recorded_at) "
+                    "VALUES (?, '[ap:SER001]', 1, 'landing', 'pytest', 0, 1, 0, 0, 1.0, ?)",
+                    (f"run-{idx}", ts),
+                )
+
+    def _drain_cli(base_argv: list[str], id_key: str, expected_order: list[str]) -> None:
+        rc_all = oc_room.main([*base_argv, "--limit", "50", "--db", str(db_path), "--json"])
+        all_out = json.loads(capsys.readouterr().out)
+        assert rc_all == 0 and all_out["ok"] is True, (base_argv, all_out)
+        assert all_out["has_more"] is False and all_out["next_cursor"] is None
+        assert [row[id_key] for row in all_out["items"]] == expected_order
+
+        collected: list[str] = []
+        cursor: str | None = None
+        pages = 0
+        first_cursor: str | None = None
+        last_cursor_in: str | None = None
+        while True:
+            argv = [*base_argv, "--limit", "2", "--db", str(db_path), "--json"]
+            if cursor is not None:
+                argv.extend(["--cursor", cursor])
+            rc = oc_room.main(argv)
+            out = json.loads(capsys.readouterr().out)
+            assert rc == 0 and out["ok"] is True, (base_argv, pages, out)
+            pages += 1
+            collected.extend(row[id_key] for row in out["items"])
+            if pages < 3:
+                assert len(out["items"]) == 2
+                assert out["has_more"] is True
+                assert isinstance(out["next_cursor"], str) and out["next_cursor"]
+                if pages == 1:
+                    first_cursor = out["next_cursor"]
+                last_cursor_in = out["next_cursor"]
+                cursor = out["next_cursor"]
+            else:
+                assert len(out["items"]) == 1
+                assert out["has_more"] is False and out["next_cursor"] is None
+                break
+        assert collected == expected_order
+
+        # Text output includes next cursor on page 1 and omits it on final page 3.
+        rc_t1 = oc_room.main([*base_argv, "--limit", "2", "--db", str(db_path)])
+        t1 = capsys.readouterr().out
+        assert rc_t1 == 0 and f"next cursor: {first_cursor}" in t1
+        rc_t3 = oc_room.main([*base_argv, "--limit", "2", "--cursor", str(last_cursor_in), "--db", str(db_path)])
+        t3 = capsys.readouterr().out
+        assert rc_t3 == 0 and "next cursor:" not in t3
+
+        # Invalid cursor refuses invalid_argument (exit 2).
+        rc_bad = oc_room.main([*base_argv, "--cursor", "bad-cursor", "--db", str(db_path), "--json"])
+        bad = json.loads(capsys.readouterr().out)
+        assert rc_bad == 2 and bad["ok"] is False and bad["error"]["code"] == "invalid_argument"
+
+    _drain_cli(["reports", "list"], "report_ap", [f"[ap:RPT00{i}]" for i in range(1, 6)])
+    _drain_cli(["card", "list"], "program", [f"[ap:CRD00{i}]" for i in range(1, 6)])
+    _drain_cli(["cards"], "program", [f"[ap:CRD00{i}]" for i in range(1, 6)])
+    _drain_cli(["fork", "list"], "fork_session", ["ses_fk1", "ses_fk2", "ses_fk3", "ses_fk4", "ses_fk5"])
+    _drain_cli(["allocator", "directive", "list"], "directive_id", [f"dir-{i}" for i in range(1, 6)])
+    _drain_cli(["relay", "series"], "series_ap", [f"[ap:SER00{i}]" for i in range(1, 6)])
+    _drain_cli(["relay", "test-runs", "[ap:SER001]"], "run_id", [f"run-{i}" for i in range(1, 6)])
+
+    # allocator directive list --limit 0 refuses invalid_argument instead of silently coercing to 20.
+    rc_zero = oc_room.main(["allocator", "directive", "list", "--limit", "0", "--db", str(db_path), "--json"])
+    zero = json.loads(capsys.readouterr().out)
+    assert rc_zero == 2 and zero["ok"] is False and zero["error"]["code"] == "invalid_argument"

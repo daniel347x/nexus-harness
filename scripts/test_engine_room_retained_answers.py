@@ -794,3 +794,371 @@ def test_relay_roots_no_whole_table_scan():
     finally:
         store.close()
 
+
+def _seed_paging_world(store: Store) -> None:
+    from engine.alloc.schema import ensure as ensure_alloc
+    from engine.prog.cards import ensure as ensure_cards
+    from engine.prog.reports import ensure as ensure_reports
+    from engine.relay.schema import ensure as ensure_relay
+    from engine.seats.forks import ensure as ensure_forks
+    from engine.state.schema import ensure as ensure_state
+
+    ensure_state(store)
+    ensure_cards(store)
+    ensure_reports(store)
+    ensure_forks(store)
+    ensure_alloc(store)
+    ensure_relay(store)
+
+    with store.write("state") as tx:
+        for pid, kind in (
+            ("[ap:PRG001]", "full"),
+            ("[ap:PRG002]", "quick"),
+            ("[ap:PRG003]", "full"),
+            ("[ap:PRG004]", "full"),
+            ("[ap:PRG005]", None),
+            ("[ap:PRG006]", "quick"),
+        ):
+            tx.execute(
+                "INSERT INTO programs(id, kind, lifecycle) VALUES (?, ?, 'open')",
+                (pid, kind),
+            )
+
+    with store.write("prog") as tx:
+        # 6 cards: updated_at ties on PRG003 & PRG004 (both full), with trailing non-full PRG005/PRG006.
+        for pid, ts in (
+            ("[ap:PRG001]", 600.0),
+            ("[ap:PRG002]", 550.0),
+            ("[ap:PRG003]", 500.0),
+            ("[ap:PRG004]", 500.0),
+            ("[ap:PRG005]", 400.0),
+            ("[ap:PRG006]", 300.0),
+        ):
+            tx.execute(
+                "INSERT INTO prog_cards(program, purpose_text, updated_at) VALUES (?, ?, ?)",
+                (pid, f"Card {pid}", ts),
+            )
+
+        # Cross-program owed: PRG002 deliberately has EARLIER created_at than PRG001 to prove aligned
+        # inner/outer ORDER BY (program ASC, created_at ASC, owed_id ASC); ties & multi-owner at boundaries.
+        owed_specs = (
+            ("[ap:PRG001]", "ow-a", 300.0, ("dan",)),
+            ("[ap:PRG001]", "ow-b", 400.0, ("dan", "manager", "conductor")),
+            ("[ap:PRG001]", "ow-c", 400.0, ("dan", "manager")),
+            ("[ap:PRG002]", "ow-d", 100.0, ("conductor",)),
+            ("[ap:PRG002]", "ow-e", 200.0, ("manager", "worker")),
+        )
+        for pid, oid, ts, owners in owed_specs:
+            tx.execute(
+                "INSERT INTO prog_owed(program, owed_id, action_kind, text, state, urgency, created_at, updated_at) "
+                "VALUES (?, ?, 'action', ?, 'open', 'batch', ?, ?)",
+                (pid, oid, f"Owed {pid} {oid}", ts, ts),
+            )
+            for actor in owners:
+                tx.execute(
+                    "INSERT INTO prog_owed_owners(program, owed_id, actor) VALUES (?, ?, ?)",
+                    (pid, oid, actor),
+                )
+
+        # 5 reports with created_at tie across page boundary, links, and briefs.
+        for idx, ts in enumerate((500.0, 400.0, 400.0, 300.0, 200.0), 1):
+            rap = f"[ap:RPT00{idx}]"
+            home = "[ap:PRG001]" if idx != 3 else "[ap:PRG002]"
+            tx.execute(
+                "INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, created_at) "
+                "VALUES (?, ?, ?, 'stop', 'open', ?)",
+                (rap, f"Report {idx}", home, ts),
+            )
+            if idx == 3:
+                tx.execute(
+                    "INSERT INTO prog_report_links(report_ap, target_ap, link_kind) "
+                    "VALUES (?, '[ap:PRG001]', 'also_program')",
+                    (rap,),
+                )
+            tx.execute(
+                "INSERT INTO prog_report_briefs(report_ap, seq, opened_at, brief_text) VALUES (?, 1, ?, ?)",
+                (rap, ts, f"Brief {idx}"),
+            )
+
+    with store.write("seats") as tx:
+        for sid, mnum, msub, ts in (
+            ("ses_fk1", 200, "", 500.0),
+            ("ses_fk2", 200, "", 400.0),
+            ("ses_fk3", 200, "", 400.0),
+            ("ses_fk4", 200, "a", 900.0),
+            ("ses_fk5", 199, "", 999.0),
+        ):
+            tx.execute(
+                "INSERT INTO seats_fork_reports "
+                "(fork_session, manager_session_num, manager_session_sub, manager_session_id, "
+                "fork_kind, route_kind, reported_at) "
+                "VALUES (?, ?, ?, 'ses_mgr', 'quick_fork', 'done', ?)",
+                (sid, mnum, msub, ts),
+            )
+            tx.execute(
+                "INSERT INTO seats_fork_programs(fork_session, seq, program_ap, disposition) "
+                "VALUES (?, 1, '[ap:PRG001]', 'engaged')",
+                (sid,),
+            )
+
+    with store.write("alloc") as tx:
+        for idx, ts in enumerate((500.0, 400.0, 400.0, 300.0, 200.0), 1):
+            did = f"dir-{idx}"
+            tx.execute(
+                "INSERT INTO alloc_directives "
+                "(directive_id, directive_version, program, verb, disposition, supersedes_directive_id, "
+                "message_id, has_lines, lines, lines_held_by_dan, has_audit_level, audit_level, has_seats, "
+                "has_closed_families, closed_families_json, has_wait, wait_until, wait_reason, wait_account, "
+                "why, has_line_summary, line_summary, has_message_body, message_body, created_at, created_by) "
+                "VALUES (?, ?, '[ap:PRG001]', 'run', 'superseded', NULL, ?, 0, NULL, 0, 0, NULL, 1, "
+                "0, NULL, 0, NULL, '', '', 'why', 0, NULL, 0, NULL, ?, 'ses_mgr')",
+                (did, idx, f"M-{idx}", ts),
+            )
+            tx.execute(
+                "INSERT INTO alloc_directive_seats "
+                "(directive_id, role_or_ladder, rank_order, agent, account, slot_count) "
+                "VALUES (?, 'worker', 0, 'quick-neon-xhigh', '', 1)",
+                (did,),
+            )
+
+    with store.write("relay") as tx:
+        for idx, ts in enumerate((500.0, 400.0, 400.0, 300.0, 200.0), 1):
+            tx.execute(
+                "INSERT INTO relay_series "
+                "(series_ap, program_ap, standing_prompt_ap, standing_prompt_sha256, worktree_path, "
+                "record_format, state, started_at, updated_at) "
+                "VALUES (?, '[ap:PRG001]', '[ap:PRM001]', 'sha', '/tmp/wt', 3, 'running', ?, ?)",
+                (f"[ap:SER00{idx}]", ts, ts),
+            )
+        for idx, ts in enumerate((500.0, 400.0, 400.0, 300.0, 200.0), 1):
+            tx.execute(
+                "INSERT INTO relay_test_runs "
+                "(run_id, series_ap, leg_num, scope_kind, test_selector, exit_code, "
+                "passed, failed, errors, duration_s, recorded_at) "
+                "VALUES (?, '[ap:SER001]', 1, 'landing', 'pytest', 0, 1, 0, 0, 1.0, ?)",
+                (f"run-{idx}", ts),
+            )
+
+
+def test_room_list_readers_keyset_pagination_and_cursor_validation():
+    """Keyset paging, strict total ORDER BY, delegated RelayStore paging, and cursor validation across all 7 readers."""
+    import base64
+    import json
+    import pytest
+    from engine.relay.store import RelayInvalidRecord, RelayStore
+
+    def _encode_raw_cursor(payload) -> str:
+        return base64.urlsafe_b64encode(json.dumps(payload).encode("utf-8")).decode("ascii").rstrip("=")
+
+    def _drain(fn, *, key_fn, limit: int = 2):
+        items = []
+        cursor = None
+        seen_cursors = set()
+        pages = 0
+        while True:
+            ans = fn(limit=limit, cursor=cursor)
+            assert ans["ok"] is True, ans
+            pages += 1
+            items.extend(ans["items"])
+            if ans["has_more"]:
+                assert isinstance(ans["next_cursor"], str) and ans["next_cursor"]
+                assert ans["next_cursor"] not in seen_cursors
+                seen_cursors.add(ans["next_cursor"])
+                cursor = ans["next_cursor"]
+            else:
+                assert ans["next_cursor"] is None
+                break
+        return [key_fn(row) for row in items], items, pages
+
+    store = Store.memory()
+    try:
+        _seed_paging_world(store)
+        room = Room.over(store)
+
+        # 1. Cross-program Room.owed drain proves aligned (program ASC, created_at ASC, owed_id ASC) + owners.
+        full_owed = room.owed(limit=500)
+        assert full_owed["ok"] is True and full_owed["has_more"] is False and full_owed["next_cursor"] is None
+        owed_keys, owed_items, owed_pages = _drain(
+            lambda **kw: room.owed(**kw),
+            key_fn=lambda r: (r["program"], r["owed_id"]),
+            limit=2,
+        )
+        assert owed_pages == 3
+        expected_owed_keys = [
+            ("[ap:PRG001]", "ow-a"),
+            ("[ap:PRG001]", "ow-b"),
+            ("[ap:PRG001]", "ow-c"),
+            ("[ap:PRG002]", "ow-d"),
+            ("[ap:PRG002]", "ow-e"),
+        ]
+        assert owed_keys == expected_owed_keys
+        assert [(r["program"], r["owed_id"]) for r in full_owed["items"]] == expected_owed_keys
+        by_owed = {(r["program"], r["owed_id"]): r for r in owed_items}
+        assert by_owed[("[ap:PRG001]", "ow-b")]["owners"] == ["conductor", "dan", "manager"]
+        assert by_owed[("[ap:PRG001]", "ow-c")]["owners"] == ["dan", "manager"]
+        assert by_owed[("[ap:PRG002]", "ow-e")]["owners"] == ["manager", "worker"]
+
+        # 2. Room.reports drain with include_also + include_briefs.
+        rpt_keys, rpt_items, rpt_pages = _drain(
+            lambda **kw: room.reports(home_program="[ap:PRG001]", include_also=True, include_briefs=True, **kw),
+            key_fn=lambda r: r["report_ap"],
+            limit=2,
+        )
+        assert rpt_pages == 3
+        assert rpt_keys == [f"[ap:RPT00{i}]" for i in range(1, 6)]
+        assert all(len(r["briefs"]) == 1 for r in rpt_items)
+        assert rpt_items[2]["links"] == [{"target_ap": "[ap:PRG001]", "link_kind": "also_program"}]
+
+        # 3. Room.program_cards (kind=None and kind='full' with trailing non-matching rows) + Room.cards.
+        all_card_keys, _, card_pages = _drain(
+            lambda **kw: room.program_cards(**kw),
+            key_fn=lambda r: r["program"],
+            limit=2,
+        )
+        assert card_pages == 3
+        assert all_card_keys == [f"[ap:PRG00{i}]" for i in range(1, 7)]
+
+        full_card_p1 = room.program_cards(kind="full", limit=2)
+        assert full_card_p1["ok"] is True
+        assert [c["program"] for c in full_card_p1["items"]] == ["[ap:PRG001]", "[ap:PRG003]"]
+        assert full_card_p1["has_more"] is True and full_card_p1["next_cursor"] is not None
+        full_card_p2 = room.program_cards(kind="full", limit=2, cursor=full_card_p1["next_cursor"])
+        assert full_card_p2["ok"] is True
+        assert [c["program"] for c in full_card_p2["items"]] == ["[ap:PRG004]"]
+        assert full_card_p2["has_more"] is False and full_card_p2["next_cursor"] is None
+
+        cards_keys, _, _ = _drain(
+            lambda **kw: room.cards(kind="full", **kw),
+            key_fn=lambda r: r["program"],
+            limit=2,
+        )
+        assert cards_keys == ["[ap:PRG001]", "[ap:PRG003]", "[ap:PRG004]"]
+
+        # 4. Room.fork_reports drain with reported_at tie + seats_fork_programs hydration.
+        fk_keys, fk_items, fk_pages = _drain(
+            lambda **kw: room.fork_reports(**kw),
+            key_fn=lambda r: r["fork_session"],
+            limit=2,
+        )
+        assert fk_pages == 3
+        assert fk_keys == ["ses_fk1", "ses_fk2", "ses_fk3", "ses_fk4", "ses_fk5"]
+        assert all(len(r["programs"]) == 1 for r in fk_items)
+
+        # 5. Room.allocator_directives drain with created_at tie + seats hydration + empty page.
+        dir_keys, dir_items, dir_pages = _drain(
+            lambda **kw: room.allocator_directives(**kw),
+            key_fn=lambda r: r["directive_id"],
+            limit=2,
+        )
+        assert dir_pages == 3
+        assert dir_keys == [f"dir-{i}" for i in range(1, 6)]
+        assert all(len(r["seats"]) == 1 for r in dir_items)
+        empty_dir = room.allocator_directives(program="[ap:EMPTY1]")
+        assert empty_dir["ok"] is True and empty_dir["items"] == []
+        assert empty_dir["has_more"] is False and empty_dir["next_cursor"] is None
+
+        # 6. Room.relay_series + direct RelayStore.list_series delegation.
+        ser_keys, _, ser_pages = _drain(
+            lambda **kw: room.relay_series(**kw),
+            key_fn=lambda r: r["series_ap"],
+            limit=2,
+        )
+        assert ser_pages == 3
+        assert ser_keys == [f"[ap:SER00{i}]" for i in range(1, 6)]
+
+        # series_ap path goes through the same validated query (cursor validated; state filter respected).
+        assert room.relay_series(series_ap="[ap:SER001]", cursor="bad")["code"] == "invalid_argument"
+        assert room.relay_series(series_ap="[ap:SER001]", state="held")["items"] == []
+        one_ser = room.relay_series(series_ap="[ap:SER001]", state="running")
+        assert one_ser["ok"] is True and [r["series_ap"] for r in one_ser["items"]] == ["[ap:SER001]"]
+        assert one_ser["has_more"] is False and one_ser["next_cursor"] is None
+
+        # Direct RelayStore.list_series keyset, nullable limit, series_ap, and invalid argument checks.
+        assert [r["series_ap"] for r in RelayStore.list_series(store, limit=None)] == [f"[ap:SER00{i}]" for i in range(1, 6)]
+        assert [r["series_ap"] for r in RelayStore.list_series(store, series_ap="[ap:SER002]")] == ["[ap:SER002]"]
+        assert [r["series_ap"] for r in RelayStore.list_series(store, after=(400.0, "[ap:SER002]"), limit=2)] == [
+            "[ap:SER003]", "[ap:SER004]"
+        ]
+        for bad_limit in (0, -1, True):
+            with pytest.raises(RelayInvalidRecord):
+                RelayStore.list_series(store, limit=bad_limit)  # type: ignore[arg-type]
+        for bad_after in (("not-float", "[ap:SER001]"), (True, "[ap:SER001]"), (float("nan"), "[ap:SER001]"), (400.0, 123)):
+            with pytest.raises(RelayInvalidRecord):
+                RelayStore.list_series(store, after=bad_after)  # type: ignore[arg-type]
+
+        # 7. Room.relay_test_runs + direct RelayStore.list_test_runs delegation.
+        run_p1 = room.relay_test_runs("[ap:SER001]", limit=2)
+        assert run_p1["ok"] is True
+        assert run_p1["data"]["series"] == "[ap:SER001]" and run_p1["data"]["count"] == 2
+        run_keys, _, run_pages = _drain(
+            lambda **kw: room.relay_test_runs("[ap:SER001]", **kw),
+            key_fn=lambda r: r["run_id"],
+            limit=2,
+        )
+        assert run_pages == 3
+        assert run_keys == [f"run-{i}" for i in range(1, 6)]
+        assert [r["run_id"] for r in RelayStore.list_test_runs(store, "[ap:SER001]", limit=None)] == [
+            f"run-{i}" for i in range(1, 6)
+        ]
+        assert [
+            r["run_id"]
+            for r in RelayStore.list_test_runs(store, "[ap:SER001]", after=(400.0, "run-2"), limit=2)
+        ] == ["run-3", "run-4"]
+        with pytest.raises(RelayInvalidRecord):
+            RelayStore.list_test_runs(store, "[ap:SER001]", after=(float("inf"), "run-2"))
+        with pytest.raises(RelayInvalidRecord):
+            RelayStore.list_test_runs(store, "[ap:SER001]", limit=0)
+
+        # Invalid cursor matrix across all 7 readers (wrong kind, bad base64, wrong arity, bool/bad types).
+        owed_cursor = room.owed(limit=1)["next_cursor"]
+        reports_cursor = room.reports(limit=1)["next_cursor"]
+        assert owed_cursor and reports_cursor
+        readers = (
+            ("owed", lambda c: room.owed(cursor=c), reports_cursor, ["[ap:PRG001]", True, "ow-a"], ["[ap:PRG001]", float("nan"), "ow-a"]),
+            ("reports", lambda c: room.reports(cursor=c), owed_cursor, [True, "[ap:RPT001]"], [float("inf"), "[ap:RPT001]"]),
+            ("program_cards", lambda c: room.program_cards(cursor=c), owed_cursor, [True, "[ap:PRG001]"], [float("nan"), "[ap:PRG001]"]),
+            ("program_cards", lambda c: room.cards(cursor=c), owed_cursor, [True, "[ap:PRG001]"], [float("nan"), "[ap:PRG001]"]),
+            ("fork_reports", lambda c: room.fork_reports(cursor=c), owed_cursor, [True, "", 500.0, "ses_fk1"], [200, "", float("nan"), "ses_fk1"]),
+            ("allocator_directives", lambda c: room.allocator_directives(cursor=c), owed_cursor, [True, "dir-1"], [float("-inf"), "dir-1"]),
+            ("relay_series", lambda c: room.relay_series(cursor=c), owed_cursor, [True, "[ap:SER001]"], [float("nan"), "[ap:SER001]"]),
+            ("relay_test_runs", lambda c: room.relay_test_runs("[ap:SER001]", cursor=c), owed_cursor, [True, "run-1"], [float("inf"), "run-1"]),
+        )
+        for kind, call, wrong_kind_cursor, bad_bool_payload, bad_nan_payload in readers:
+            for bad_cur in (
+                "not-valid-base64!!!",
+                wrong_kind_cursor,
+                _encode_raw_cursor([kind, ["too-short"]]),
+                _encode_raw_cursor([kind, bad_bool_payload]),
+                _encode_raw_cursor([kind, bad_nan_payload]),
+                _encode_raw_cursor([kind, [100.0, 999]]),
+            ):
+                res = call(bad_cur)
+                assert res["ok"] is False and res["code"] == "invalid_argument", (kind, bad_cur, res)
+    finally:
+        store.close()
+
+
+def test_room_list_readers_all_rows_limit_no_sqlite_overflow():
+    """limit=2**63 - 1 (_ALL_ROWS) succeeds across all 7 paged Room readers without SQLite 64-bit overflow."""
+    all_rows = 2**63 - 1
+    store = Store.memory()
+    try:
+        _seed_paging_world(store)
+        room = Room.over(store)
+        checks = (
+            ("owed", room.owed(limit=all_rows), 5),
+            ("reports", room.reports(limit=all_rows), 5),
+            ("program_cards", room.program_cards(limit=all_rows), 6),
+            ("cards", room.cards(limit=all_rows), 6),
+            ("fork_reports", room.fork_reports(limit=all_rows), 5),
+            ("allocator_directives", room.allocator_directives(limit=all_rows), 5),
+            ("relay_series", room.relay_series(limit=all_rows), 5),
+            ("relay_test_runs", room.relay_test_runs("[ap:SER001]", limit=all_rows), 5),
+        )
+        for name, res, expected_count in checks:
+            assert res["ok"] is True, (name, res)
+            assert len(res["items"]) == expected_count, (name, len(res["items"]))
+            assert res["has_more"] is False and res["next_cursor"] is None, (name, res)
+    finally:
+        store.close()
+
