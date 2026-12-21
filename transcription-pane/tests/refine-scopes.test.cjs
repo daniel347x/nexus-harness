@@ -13,15 +13,13 @@ vm.runInContext(read('refine-defaults.js'), ctx);
 vm.runInContext(read('refine-core.js'), ctx);
 const get = name => vm.runInContext(name, ctx);
 
-test('the emoji line is granted in NOTE MODE and in both REPLY MODE forms, word for word the same', () => {
+test('the emoji line is granted in NOTE MODE and unified REPLY MODE, word for word the same', () => {
   const grant = get('REFINE_EMOJI_GRANT').join('\n');
   assert.match(grant, /THE EMOJI LINE IS YOURS HERE TOO/);
   assert.match(grant, /a standing request made earlier, in this text or the\ncontext, counts/);
-  for (const name of ['REFINE_NOTE_MODE_PREAMBLE', 'REPLY_MODE_INSTRUCTION', 'REPLY_MODE_MESSAGE'])
+  for (const name of ['REFINE_NOTE_MODE_PREAMBLE', 'REPLY_MODE_SPEAKING'])
     assert.ok(get(name).includes(grant), name);
-  assert.match(get('REPLY_MODE_MESSAGE'), /with the same two narrow exceptions \(the\nemoji line, and a directive to you about how to format this text\)/);
-  // The source-assignment writer cannot discard an unaccounted line, even a cleanup sign-off.
-  assert.match(get('REPLY_WRITER_SYSTEM_ADDITION'), /Account for all source text/);
+  assert.match(get('BLOCK_PLANNER_SYSTEM_PROMPT'), /line ranges/i);
 });
 
 test('a note\'s NOTE BEFORE carries the heading guidance; NOTE AFTER does not', () => {
@@ -41,25 +39,18 @@ test('a View note\'s Refine says it is about a View history, not a session', () 
   assert.match(core.noteContext({ kind: 'session' }).between.at(-1).text, /one of his sessions/);
 });
 
-test('the note writer and the reply writer keep Dan\'s own words verbatim', () => {
-  const note = get('NOTE_WRITER_SYSTEM_PROMPT'), reply = get('REPLY_WRITER_SYSTEM_ADDITION'), call = get('NOTE_WRITER_CALL_ADDITION');
+test('the legacy note writer and the block planner keep Dan\'s own words verbatim', () => {
+  const note = get('NOTE_WRITER_SYSTEM_PROMPT'), planner = get('BLOCK_PLANNER_SYSTEM_PROMPT'), call = get('NOTE_WRITER_CALL_ADDITION');
   assert.match(note, /3\. HIS OWN WORDS: .*Keep them VERBATIM/);
   assert.match(note, /Never summarize,\n {3}condense, shorten, paraphrase or reorder them, even where a stretch rambles/);
   assert.match(note, /Keep the\n {3}commentary verbatim, as in 3, however long it is/);
   assert.doesNotMatch(note, /A light touch where a stretch rambles/);
   assert.match(call, /his own words come first in it under \*\*Dan's words:\*\* \(verbatim, as in 3\)/);
-  assert.match(reply, /His words stay VERBATIM: his own words, in his order, however long or rambling/);
-  assert.match(reply, /Never summarize,\n {2}condense, shorten, paraphrase, reorder or expand his words/);
-  assert.match(reply, /A tiny stub stays a tiny stub/);
-  assert.match(reply, /New topics are fully supported, even when NONE/);
-  assert.doesNotMatch(reply, /The one exception is a tiny stub|reads thin|fill it in a little|worded for that block/);
+  assert.match(planner, /plan.*not text|exact lines/i);
+  assert.match(planner, /"words"/);
 });
 
-test('a words-only pill selects message Refine mode without borrowing the old topic as a summary', () => {
+test('replyContext always uses the unified REPLY_MODE_SPEAKING preamble', () => {
   const core = get('globalThis.opcRefineCore');
-  const mode = core.replyContext({ turn: 'An earlier topic.', message: true }).between.at(-1).text;
-  assert.match(mode, /when empty, this is his own message on a new topic, with no summary/);
-  assert.match(mode, /<replying-to>\n\n<\/replying-to>/);
-  assert.doesNotMatch(mode, /a second agent/);
-  assert.equal(core.replyContext({ turn: 'An earlier topic.' }).between.at(-1).text, get('REPLY_MODE_INSTRUCTION'));
+  assert.equal(core.replyContext({ turn: 'An earlier topic.' }).between.at(-1).text, get('REPLY_MODE_SPEAKING'));
 });

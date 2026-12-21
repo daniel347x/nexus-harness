@@ -4,7 +4,7 @@
 (() => {
   'use strict';
   const assets = ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js',
-    'edit-records.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js'];
+    'edit-records.js', 'structure-pass.js', 'block-planner.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js'];
   let serial = 0;
   const observations = globalThis.composerNoteObservations = { events: [], scenario: null, stage: null };
   const progress = (stage, detail = {}) => {
@@ -23,8 +23,8 @@
     });
     frame.srcdoc = '<!doctype html><body data-composer-note-frame="ready"></body>'; parent.append(frame); await loaded; return frame;
   };
-  async function actor(storage, writerOnly) {
-    progress('Creating the neutral actor parent', { writerOnly });
+  async function actor(storage) {
+    progress('Creating the neutral actor parent');
     // A neutral intermediate document has no composer. This makes the inner
     // document a standalone owner through the product's ordinary get() rule,
     // rather than borrowing the test page's composer as an application frame.
@@ -61,6 +61,9 @@
       });
       progress('Actor module loaded', { id, file });
     }
+    const metaApi = globalThis.opcAppMetadata;
+    const metaPayload = typeof metaApi?.get === 'function' ? metaApi.get() : metaApi;
+    if (metaPayload) Object.defineProperty(w, 'opcAppMetadata', { configurable: true, value: { get: () => metaPayload, ready: async () => metaPayload, ...metaPayload } });
     const realCore = w.opcRefineCore;
     w.opcRefineCore = { ...realCore, callWithRetry: options => new Promise((resolve, reject) => {
       const request = { options, resolve }; calls.push(request); refineEntered?.(request); refineEntered = null;
@@ -77,8 +80,7 @@
       pill: key => c.state().pills[c.state().shown['note:' + key]],
       saved: id => JSON.parse(connection.getItem('pane_composer_v1')).snapshot.pills.find(p => p.id === id),
       open(key, text = 'saved base', save = value => { saves.push(value); return true; }, afterSave = null) {
-        return E.open({ title: 'Invented composer note', key, text,
-          context: writerOnly ? { item: 'item:composer-note-subject' } : null, message: { text: 'Invented subject.' }, save, afterSave });
+        return E.open({ title: 'Invented composer note', key, text, message: { text: 'Invented subject.' }, save, afterSave });
       },
       type(text) { const box = out.box(); box.value = text; box.dispatchEvent(new w.Event('input', { bubbles: true })); },
       tap(selector) { const node = out.node(selector); assert(node, 'The control is present: ' + selector); node.click(); },
@@ -104,7 +106,7 @@
     const outer = await loadedFrame(document.body);
     outer.style.cssText = 'position:fixed;left:-2000px;width:1000px;height:800px';
     const frame = outer.contentDocument.createElement('iframe');
-    const url = new URL('composer-note-origin.html', location.href); url.hostname = hostname;
+    const url = new URL('u31-p10-note-editor.html?originActor=1', location.href); url.hostname = hostname;
     // postMessage uses the caller's realm as event.source. Requests must leave
     // the neutral parent itself, because the child accepts only its own parent.
     const relay = outer.contentDocument.createElement('script');
@@ -144,15 +146,15 @@
       remove() { outer.contentWindow.removeEventListener('message', message); outer.remove(); },
     };
   }
-  async function runComposerNoteRecovery(record, { writerOnly = false } = {}) {
+  async function runComposerNoteRecovery(record) {
     const originalRecord = record;
     record = (name, passed) => {
       progress('Recording a recovery result', { name, passed });
       return originalRecord(name, passed);
     };
-    const H = globalThis.ConversationHarness, prefix = writerOnly ? 'Composer writer page · ' : 'Composer note page · ';
+    const H = globalThis.ConversationHarness, prefix = 'Composer note page · ';
     const actors = new Set();
-    const make = async storage => { const made = await actor(storage, writerOnly); actors.add(made); return made; };
+    const make = async storage => { const made = await actor(storage); actors.add(made); return made; };
     const scenario = async (name, run) => {
       observations.scenario = name; progress('Starting a recovery scenario', { name });
       try { await run(); record(prefix + name, true); }
@@ -272,17 +274,6 @@
       const b = await make(storage); b.open(key);
       assert(b.box().value === 'The current refined words.' && b.pill(key).undo === 'Exact words before the last Refine.\n ', 'Reload keeps the one current text and one exact Undo');
       b.tap('.opc-note-undo'); assert(b.box().value === 'Exact words before the last Refine.\n ', 'The actual Undo restores its exact preceding text');
-    });
-    if (writerOnly) await scenario('accepted writer text and its one exact Undo survive reload without an old version store', async () => {
-      const storage = H.makeStorage(), a = await make(storage), key = 'session:composer-writer';
-      a.open(key); a.type('Exact writer source words.');
-      const called = a.nextWriter(); a.tap('.opc-note-write'); const request = await called;
-      const picker = nodeWhen(a.d, '.opc-note-picker-ok'); request.resolve('<<<NOTE-BLOCK>>>\nAccepted writer words');
-      (await picker).click(); await a.c.settled(); a.remove(); actors.delete(a);
-      const b = await make(storage); b.open(key);
-      assert(b.box().value === 'Accepted writer words' && b.pill(key).undo === 'Exact writer source words.', 'The core restores writer text and original');
-      b.tap('.opc-note-undo'); assert(b.box().value === 'Exact writer source words.', 'Undo restores the exact original');
-      assert(!Object.keys(storage.snapshot().entries).some(k => k.startsWith('opc_note_draft_v1:')), 'No old note store was written');
     });
     await scenario('desktop and phone keep independent words through Close, reload and Save on distinct browser origins', async () => {
       const key = 'session:composer-distinct-origin';

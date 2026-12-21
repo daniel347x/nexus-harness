@@ -9,7 +9,7 @@ test('message-in-view loads the real composer stack in production order before i
     .map(match => path.posix.basename(match[1]));
   const page = scripts(fs.readFileSync(path.join(__dirname, 'message-in-view.html'), 'utf8'));
   const production = scripts(fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8'));
-  const stack = ['structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js'];
+  const stack = ['structure-pass.js', 'block-planner.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js'];
   assert.deepEqual(production.filter(file => stack.includes(file)), stack);
   const consumer = page.findIndex(file => file === 'note-editor.js' || file === 'reply.js');
   assert.ok(consumer >= stack.length, 'the shared consumer has its real dependencies');

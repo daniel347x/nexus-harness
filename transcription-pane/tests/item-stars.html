@@ -1,5 +1,6 @@
 <!doctype html><meta charset="utf-8"><title>☆ item stars: the phone ☆, the ★ Starred list on both surfaces, the read-only Show in conversation — actual /m page and desktop viewer, inert readers</title>
 <style>body{margin:0}#phone{width:390px;height:844px;border:0}#claude-sessions-frame{width:1100px;height:760px;border:0}pre{white-space:pre-wrap}</style>
+<script src="../static/app-metadata.js"></script>
 <iframe id="phone" title="Actual phone page"></iframe><iframe id="claude-sessions-frame" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
 <!-- stageb:retired-assets --><script>
 /* Stage B: the retired V1 assets answer an empty 200 so a fixture never injects a 404 page as script or markup. */
@@ -20,6 +21,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   // ?shot=phone-both stops the run with the phone's ★ view on screen, both switches lit, for a screenshot.
   const SHOT=new URLSearchParams(location.search).get('shot'),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  await globalThis.opcAppMetadata.ready();
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   // Retired under [ap:BSLQH1] (Dan's ruling): noteDraftKeys inspected deleted opc_note_draft_v1:* version records (edit-records.js).
   // ---- the item store, as /api/item-stars answers (one per page): captures by key + ref, unstar keeps it retained,
@@ -42,6 +44,21 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
   // S.order (a list): each POST is applied at once, its reply frozen as the store stood right after it, and handed over
   // only when the check calls its send(), so replies can arrive in any order (two saves landing at the same moment).
   const route=(S,url,init)=>{
+    if(String(url).includes('/api/item-stars/note-context')){
+      const q=new URL(url,location.href).searchParams,key=q.get('key')||'',session=key.startsWith('session:'),item='A message from the assistant:\nThe noted item, whole.',
+        history=session?'[USER]\nHistory for '+key:'[USER]\nEarlier question for '+key,after=session?'':'[ASSISTANT]\nA later answer.';
+      return {status:200,data:{schemaVersion:1,key,kind:session?'session':'message',item:session?'':item,history,historyBoundaries:[{id:'h1',end:history.length}],
+        historyTurns:1,historyBytes:history.length,after,afterTurns:session?0:1,afterBytes:after.length,users:1,readAt:10,availability:'full',completeness:'full',
+        conversation:{backend:'claude',seq:session?null:7},unavailable:null}};
+    }
+    if(String(url)==='/api/note-writer'){
+      const body=JSON.parse(init?.body||'{}'),user=String(body.user||'');
+      let text='ok';
+      if(user.includes('STRUCTURE MODE'))text='[]';
+      else if(user.includes('<numbered-draft>')){const m=user.match(/<numbered-draft>\n([\s\S]*?)\n<\/numbered-draft>/),count=m?Math.max(1,m[1].split('\n').length):1;
+        text=JSON.stringify({blocks:[{id:'b1',kind:'words',heading:'Note',ranges:[[1,count]],glue:[]}],omit:[],feedback:null});}
+      return {status:200,data:{schemaVersion:1,text}};
+    }
     if(String(url).includes('/api/marks/item-favorites')){
       let next=init;
       if(init?.method==='POST' && init.body){const packed=JSON.parse(init.body);if(packed.set){const key=Object.keys(packed.set)[0];next={...init,body:JSON.stringify({schemaVersion:1,key,...packed.set[key]})};}}
@@ -221,7 +238,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         shaRow.querySelector('.opc-stars-copy-saved').click();await sleep(20);
         shaRow.querySelector('.opc-stars-note-edit').click();await sleep(20);
         const edited=d.querySelector('.opc-note-editor .opc-msg-text')?.textContent.trim();
-        d.querySelector('.opc-note-editor .opc-note-cancel')?.click();
+        d.querySelector('.opc-note-editor .opc-note-close')?.click();
         checks.push({name:'CV-198: exact Copy and Edit Note context use the restored first saved copy',
           passed:copied==='Exact restored first copy'&&edited==='Exact restored first copy',copied,edited});
       }finally{if(clipboard)Object.defineProperty(w.navigator,'clipboard',clipboard);else delete w.navigator.clipboard;}
@@ -272,6 +289,9 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
      const note=key=>item(key)?.querySelector('.opc-stars-note .opc-stars-note-text');
      const menu=key=>item(key).querySelector('.opc-stars-menu'),choose=(key,selector)=>{item(key).querySelector('.opc-stars-more').click();menu(key).querySelector(selector).click();};
     const type=text=>{const box=editor().querySelector('textarea');box.value=text;box.dispatchEvent(new editorWin.Event('input',{bubbles:true}));};
+    const planFor=(call,replacement)=>{const u=call.options.user||'',m=u.match(/<numbered-draft>\n([\s\S]*?)\n<\/numbered-draft>/),lines=m?m[1].split('\n'):[],count=Math.max(1,lines.length),
+      draft=m?lines.map(l=>l.replace(/^\d+ \| ?/,'')).join('\n').trim():'';
+      return {text:JSON.stringify({blocks:[{id:'b1',kind:'words',heading:'Note',ranges:[[1,count]],glue:draft?[{find:draft,replace:replacement}]:[]}],omit:[],feedback:null})};};
     const noteCore=()=>editorWin.opcComposer.get(),failedPill=key=>{const s=noteCore().state();return (s.order['note:'+key]||[]).map(id=>s.pills[id]).find(p=>p.phase==='failed');};
     const edit=key=>item(key).querySelector('.opc-stars-note-edit').click(),save=async()=>{const c=noteCore();editor().querySelector('.opc-note-save').click();if(editor())throw Error('Save did not close at admission');await c.settled();};
     await open(peer);item(peer).querySelector('[data-mode="raw"]').click();item(peer).querySelector('.opc-stars-wrap').click();
@@ -289,15 +309,15 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         JSON.stringify({pending,folded:folded(key),shown:note(key)?.innerText,unchanged:unchanged(top),peerTop,top}),
         pending&&folded(key)&&note(key)?.querySelector('strong')?.textContent==='review'&&note(key)?.innerText.replace(/\n+$/,'')==='Saved review\nnext step'&&unchanged(top)&&peerTop>0&&top>0);
     }
-    for(const action of ['Cancel','Escape','failed Save']){
+    for(const action of ['Close','Escape','failed Save']){
       await open(message);const reader=item(message).querySelector('.opc-stars-reading'),before=api.noteOf(message),posts=S.posts.length;edit(message);type(action+' draft');
       let failed;
-      if(action==='Cancel')editor().querySelector('.opc-note-cancel').click();
+      if(action==='Close')editor().querySelector('.opc-note-close').click();
       else if(action==='Escape')editor().querySelector('textarea').dispatchEvent(new editorWin.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
       else{S.fail=1;editor().querySelector('.opc-note-save').click();await until(()=>editorWin.opcNoteEditor.status(message)==='failed','failed note');failed=failedPill(message);}
       const kept=isOpen(message)&&item(message).querySelector('.opc-stars-reading')===reader&&api.noteOf(message)===before&&
         (action==='failed Save'?!editor()&&failed?.text===action+' draft'&&typeof failed.sendId==='string'&&failed.meta.base===before&&/no longer where/.test(failed.note)&&item(message)?.dataset.notePending==='failed':!editor()&&S.posts.length===posts);
-      if(!editor())edit(message);const restored=editor().querySelector('textarea').value===(action==='Cancel'?before:action+' draft')&&
+      if(!editor())edit(message);const restored=editor().querySelector('textarea').value===action+' draft'&&
         (action!=='failed Save'||failedPill(message)?.id===failed.id&&failedPill(message)?.sendId===failed.sendId&&/no longer where/.test(editor().querySelector('.opc-note-status').textContent));
       await save();record(prefix+': '+action+' keeps the entry and its reader open (failed Save closes the window and keeps its recoverable text, base, id and reason); only a later successful Save folds it',kept&&restored&&folded(message)&&isOpen(peer));
     }
@@ -310,8 +330,8 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     editor().querySelector('.opc-note-save').click();await sleep(10);api.closeList();api.openList({host});await open(message);
     S.holdNote=null;release();await noteCore().settled();const newListOpen=isOpen(message);edit(message);await save();
     record(prefix+': an old list’s successful Save leaves a new list’s open entry alone; its own Note → Save folds it',newListOpen&&folded(message));
-    // RA&S (Refine, then Save) from the inline Note: the window closes at once and the entry folds as though saved (its
-    // afterSave), nothing else moving; the refined note then lands under its head. The model call is held here.
+    // Two-Box Save from the inline Note: the window closes at once and the entry folds only when its save is acknowledged
+    // (afterSave), nothing else moving; the saved note then lands under its head. The structure and plan calls are held here.
     const EW=editorWin,realCore=EW.opcRefineCore,held=[];
     EW.localStorage.setItem('refine_provider','anthropic');EW.localStorage.setItem('refine_anthropic_api_key','sk-test');
     EW.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>held.push({options,resolve,reject}))};
@@ -319,39 +339,41 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       // This list (the old-list check above opened a new one): the peer open beside it, the list scrolled a little.
       await open(peer);await open(message);const list=host.querySelector('.opc-stars-items');list.scrollTop=48;
       const top=list.scrollTop,posts=S.posts.length,shownFilter=host.querySelector('.opc-stars-filter').value;edit(message);type('um refine and save this');
-      editor().querySelector('.opc-note-ras').click();editor().querySelector('.opc-note-ras-refine').click();
+      editor().querySelector('.opc-note-save').click();
       const closed=!editor()&&!folded(message)&&isOpen(peer)&&list.scrollTop===top&&S.posts.length===posts&&host.querySelector('.opc-stars-filter').value===shownFilter;
       const why=JSON.stringify({editor:!!editor(),status:editor()?.querySelector('.opc-note-status')?.textContent,folded:folded(message),peer:isOpen(peer),top,now:list.scrollTop,posts:S.posts.length-posts});
-      await until(()=>held.length,'RA&S refine '+why);const asked=held[0].options.user.includes('um refine and save this');held[0].resolve({text:'Refined **and** saved.'});
-      await until(()=>note(message)?.innerText.replace(/\n+$/,'')==='Refined and saved.','RA&S save');
-      record(prefix+': RA&S from the Note closes the window at once; afterSave waits for that acknowledgement, then folds just that entry; the refined note then lands under its head '+
+      await until(()=>held.length===1,'note structure '+why);const asked=held[0].options.user.includes('um refine and save this');
+      held[0].resolve({text:'[]'});await until(()=>held.length===2,'note plan');held[1].resolve(planFor(held[1],'Refined **and** saved.'));
+      await until(()=>note(message)?.innerText.replace(/\n+$/,'')==='Refined and saved.','note save');
+      record(prefix+': Two-Box Save from the Note closes the window at once; afterSave waits for that acknowledgement, then folds just that entry; the saved note then lands under its head '+
         JSON.stringify({closed,why,asked,post:S.posts.at(-1)}),closed&&asked&&S.posts.at(-1)?.key===message&&S.posts.at(-1).text==='Refined **and** saved.'&&
         folded(message)&&note(message)?.querySelector('strong')?.textContent==='and'&&isOpen(peer)&&!EW.opcNoteEditor.pending().length);
-    }catch(e){record(prefix+': RA&S from the Note: '+(e.message || e),false);}
+    }catch(e){record(prefix+': Save from the Note: '+(e.message || e),false);}
     // The pending outline (the Edit Note window's status, painted by listItem): from the close until the save lands the
     // entry is outlined, through a repaint of the list, then the brief done cue, then nothing; two runs on two entries
     // each on its own; a failed Refine clears it and keeps its red notice. Each block records on its own.
     const mark=key=>item(key)?.dataset.notePending || '',shown=key=>note(key)?.innerText.replace(/\n+$/,'') ?? null;
-    const ras=()=>{editor().querySelector('.opc-note-ras').click();editor().querySelector('.opc-note-ras-refine').click();};
+    const ras=()=>{editor().querySelector('.opc-note-save').click();};
     try{
       held.length=0;
       await open(call);edit(call);type('um outline the call');ras();
       await open(message);edit(message);type('um outline the message');ras();
-      await until(()=>held.length===2,'two RA&S runs');
+      await until(()=>held.length===2,'two note saves');
       const both=!editor()&&mark(call)==='pending'&&mark(message)==='pending'&&mark(peer)==='';
       const was=item(call);S.stars[peer].note='A repaint of the list';S.rev++;await api.refresh();await sleep(20);
       const repainted=item(call)===was&&shown(peer)==='A repaint of the list'&&mark(call)==='pending'&&mark(message)==='pending';
-      held[0].resolve({text:'Outlined call.'});await until(()=>shown(call)==='Outlined call.','the call\'s note landed');
+      held[0].resolve({text:'[]'});await until(()=>held.length===3,'call plan');held[2].resolve(planFor(held[2],'Outlined call.'));
+      await until(()=>shown(call)==='Outlined call.','the call\'s note landed');
       const done=mark(call)==='done'&&mark(message)==='pending';
       await sleep(1700);
       const cleared=mark(call)===''&&mark(message)==='pending';
-      held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));
+      held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));await until(()=>held.length===4,'message plan');held[3].reject(Object.assign(new Error('HTTP 529'),{status:529}));
       const statusText=()=>(ed.getElementById('m-status')||ed.getElementById('sessions-notice'))?.textContent || '';
-      await until(()=>mark(message)==='failed'&&/Refine failed: HTTP 529/.test(statusText()),'red row and status line');await sleep(10);
+      await until(()=>mark(message)==='failed'&&/HTTP 529/.test(statusText()),'red row and status line');await sleep(10);
       // Dan, 2026-11-21: no floating toast — the failure keeps a red outline on the note's row and says why on the page's
       // own status surface (the phone's Status node, the sessions frame's line under the list).
-      const failed=mark(message)==='failed'&&!ed.querySelector('.opc-note-toast')&&!d.querySelector('.opc-note-toast')&&/Refine & Save stopped/.test(statusText());
-      record(prefix+': RA&S outlines each entry while its note refines and saves, through a repaint of the list; then the brief done cue, then nothing; a failed Refine keeps the row marked failed (red) with the reason on the status line, no toast '+
+      const failed=mark(message)==='failed'&&!ed.querySelector('.opc-note-toast')&&!d.querySelector('.opc-note-toast')&&/HTTP 529/.test(statusText())&&/block planner failed/.test(statusText());
+      record(prefix+': Two-Box Save outlines each entry while its structure, plan and save run, through a repaint of the list; then the brief done cue, then nothing; a failed plan keeps the row marked failed (red) with the reason on the status line, no toast '+
         JSON.stringify({both,repainted,done,cleared,failed}),both&&repainted&&done&&cleared&&failed);
     }catch(e){record(prefix+': the pending outline: '+(e.message || e),false);}
     finally{delete S.stars[peer].note;S.rev++;await api.refresh();}
@@ -507,7 +529,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
          wording=/The reply did not arrive/.test(status)&&!/Not saved:/.test(status)&&keptOnReopen;
          same=!!first?.operationId&&first.operationId===second.operationId&&second.retry===true;
          detail=JSON.stringify({status,wording,id:first?.operationId,retry:second?.retry,sameId:first?.operationId===second?.operationId});
-         if(editor())editor().querySelector('.opc-note-cancel').click();
+         if(editor())editor().querySelector('.opc-note-close').click();
        }catch(e){detail=String(e.message||e);}
        record(prefix+': a lost note reply says The reply did not arrive, and Save again resends the same operationId with retry',wording&&same);
      }
@@ -781,7 +803,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       const menuNoteCore=w.opcComposer.get();editor().querySelector('.opc-note-save').click();await menuNoteCore.settled();await sleep(20);
       record(prefix+': Edit note opens the Edit Note window on the closed entry with no question; Save keeps it closed with its new note',
         opened&&S.posts.at(-1).key===keys.noted&&S.posts.at(-1).text==='Edited from the menu'&&api.noteOf(keys.noted)==='Edited from the menu'&&item(keys.noted).dataset.open!=='true');
-      await choose(keys.plain,'.opc-stars-menu-note');const blank=!!editor()&&editor().querySelector('textarea').value==='';editor().querySelector('.opc-note-cancel').click();await sleep(10);
+      await choose(keys.plain,'.opc-stars-menu-note');const blank=!!editor()&&editor().querySelector('textarea').value==='';editor().querySelector('.opc-note-close').click();await sleep(10);
       record(prefix+': Add note opens the same window, empty; Cancel changes nothing',blank&&!editor()&&!api.noteOf(keys.plain));
       // Delete note: always asked, here in This conversation too; declined changes nothing; accepted, the empty-text save.
       answer=false;let n=writes();await choose(keys.noted,'.opc-stars-menu-delete');
@@ -847,7 +869,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const contextService = await read('context-service.js');
     const phoneModel=await (await fetch(new URL('conversation.js',base))).text();
-    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, itemStars, editRecords, noteEditor, noteCSS, glareCSS, marks, opcLoaderStructurePass, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../static/tool-preview-core.js', '../static/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'glare.css', 'marks.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'phone-composer.js', 'composer-delivery.js','drafts.css','dictation-flow.css'].map(read));
+    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, itemStars, editRecords, noteEditor, noteCSS, glareCSS, marks, opcLoaderStructurePass, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss,opcBlockPlanner]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../static/tool-preview-core.js', '../static/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'glare.css', 'marks.js', 'structure-pass.js', 'block-planner.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'phone-composer.js', 'composer-delivery.js','drafts.css','dictation-flow.css'].map(read));
     // U23: a query flag runs one piece's checks over this fixture's real frames instead of the whole suite.
     const piece=new URLSearchParams(location.search).get('u23');
     // U23 T12 conditional bootstrap: the exact conversation-selection.js bytes when the asset exists; absent at the base,
@@ -877,6 +899,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     window.phoneFixture={A,B,EA:CA.E,EB:CB.E,requests:[],errors:[],clip:'',extraSessions:[],packs:{},ocEvents:{}};
     const mock=`
       const fixture=parent.phoneFixture;
+      Object.defineProperty(window,'opcAppMetadata',{configurable:true,value:parent.opcAppMetadata});
       addEventListener('error',e=>fixture.errors.push(e.message));
       addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,300)));
       const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
@@ -888,7 +911,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       window.fetch=async(url,init)=>{
         url=String(url);fixture.requests.push(url);
-         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.itemStarsPhone(url,init);if(r.drop)throw new TypeError('Failed to fetch');return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
+         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites') || url==='/api/note-writer'){const r=await parent.itemStarsPhone(url,init);if(r.drop)throw new TypeError('Failed to fetch');return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
         if(url.startsWith('/api/history/events'))return new Response(JSON.stringify(parent.historyPhone(url)));
         if(url.startsWith('/api/conversation/binding')){
           // T2 (U23-P10): one exact read-only identity to binding, as server.py's Handler._binding_descriptor answers it.
@@ -934,7 +957,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+opcLoaderDraftsCss+noteCSS+opcLoaderFlowCss+glareCSS+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,editRecords,noteEditor,marks,itemStars,...(selectionJs?[selectionJs]:[]),conversationReader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,phoneModel,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,editRecords,noteEditor,marks,itemStars,...(selectionJs?[selectionJs]:[]),conversationReader,opcLoaderStructurePass,opcBlockPlanner,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,phoneModel,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging&&!chat().paintDue;
@@ -1409,6 +1432,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     window.deskFixture={E1:C1.E,E2:C2.E,errors:[],requests:[]};
     const dmock=`
       window.fixture=parent.deskFixture;
+      Object.defineProperty(window,'opcAppMetadata',{configurable:true,value:parent.opcAppMetadata});
       addEventListener('error',e=>fixture.errors.push(e.message));
       addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
       const envelope=x=>({schemaVersion:1,backend:'claude',...x});
@@ -1416,7 +1440,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         executionId:'cc-'+uuid,generation:1,createdAt:created,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+n,label:'main'}]});
       const S=[session(1,'${u1}',1002),session(2,'${u2}',1001)];
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
-         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.itemStarsDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites') || url==='/api/note-writer'){const r=await parent.itemStarsDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
         const q=Object.fromEntries(new URL(url,'http://x').searchParams);
         if(url.startsWith('/api/marks/')){
           const kind=url.split('/api/marks/')[1].split('?')[0];
@@ -1458,7 +1482,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     `;
     const desk=document.getElementById('claude-sessions-frame');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,refineSettings + '\n' + contextService,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,editRecords,noteEditor,marks,itemStars,...(selectionJs?[selectionJs]:[]),conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,refineSettings + '\n' + contextService,opcLoaderStructurePass,opcBlockPlanner,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,editRecords,noteEditor,marks,itemStars,...(selectionJs?[selectionJs]:[]),conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('stars-pane'),dbigHost=de('item-stars'),rect=n=>n.getBoundingClientRect();
@@ -1610,6 +1634,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       window.twoDocRoute=(frame,url,init)=>{TS.actor=frame;try{return route(TS,url,init);}finally{TS.actor=null;}};
       const frameMock=id=>`
         window.__frame='${id}';
+        Object.defineProperty(window,'opcAppMetadata',{configurable:true,value:parent.opcAppMetadata});
         addEventListener('error',e=>parent.twoDocErrors.push('${id}: '+e.message));
         addEventListener('unhandledrejection',e=>parent.twoDocErrors.push('${id}: '+String(e.reason&&e.reason.stack||e.reason).slice(0,300)));
         const store=new Map();
@@ -1622,7 +1647,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         const frame=document.createElement('iframe'); frame.id='two-doc-'+id; frame.style.cssText='width:390px;height:640px;border:0';
         document.body.append(frame);
         const loaded=new Promise(r=>frame.onload=r);
-        frame.srcdoc='<!doctype html><meta charset="utf-8"><body></body>'.replace('</body>',()=>[frameMock(id),defaults,core,refineSettings + '\n' + contextService,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,editRecords,noteEditor,marks,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        frame.srcdoc='<!doctype html><meta charset="utf-8"><body></body>'.replace('</body>',()=>[frameMock(id),defaults,core,refineSettings + '\n' + contextService,opcLoaderStructurePass,opcBlockPlanner,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,editRecords,noteEditor,marks,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
         await loaded;
         return frame.contentWindow;
       };

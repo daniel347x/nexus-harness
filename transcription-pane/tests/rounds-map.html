@@ -143,7 +143,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     // ---------------------------------------------------------------- the phone (/m)
     const contextService = await read('context-service.js');
-    const [html, css, glare, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks, opcLoaderStructurePass, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all(['m.html', 'm.css', 'glare.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../static/tool-preview-core.js', '../static/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'phone-composer.js', 'composer-delivery.js','drafts.css','dictation-flow.css'].map(read));
+    const [html, css, glare, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks, opcLoaderStructurePass, opcLoaderBlockPlanner, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all(['m.html', 'm.css', 'glare.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../static/tool-preview-core.js', '../static/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'structure-pass.js', 'block-planner.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'phone-composer.js', 'composer-delivery.js','drafts.css','dictation-flow.css'].map(read));
     const phoneModel=await (await fetch(new URL('conversation.js',base))).text();
     const uuid='55555555-5555-4555-8555-555555555555',P=conversation();
     const A={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
@@ -240,7 +240,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+opcLoaderDraftsCss+opcLoaderFlowCss+'</style><style>'+glare+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,marks,seenLatest,conversationReader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,phoneModel,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,marks,seenLatest,conversationReader,opcLoaderStructurePass,opcLoaderBlockPlanner,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,phoneModel,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest');
     const chat=()=>api.state.viewing?api.state.viewing.chat:api.state.chat,settled=()=>chat()&&!chat().busy&&!chat().paging&&!chat().paintDue;
@@ -1042,7 +1042,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     try{
       const base=new URL('../static/',location.href),read=async file=>(await fetch(new URL(file,base))).text(),safe=text=>text.replace(/<\/script/gi,'<\\/script');
       const names=['sessions.html','sessions.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
-        'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','edit-records.js','note-editor.js',
+        'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','edit-records.js','block-planner.js','note-editor.js',
         'marks.js','item-stars.js','seen-latest.js','conversation-reader.js','conversation-row.js','conversation.js',
         'conversation-presenter.js','conversation-selection.js','conversation-rounds.js','read-aloud-doc.js','read-aloud.js','sessions.js'];
       const assets=Object.fromEntries(await Promise.all(names.map(async file=>[file,await read(file)])));

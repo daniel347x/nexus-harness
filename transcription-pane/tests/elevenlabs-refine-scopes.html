@@ -7,8 +7,9 @@
   const sleep = ms => new Promise(done => setTimeout(done, ms));
   const until = async (fn, name) => { for (let i = 0; i < 400; i++) { if (fn()) return; await sleep(5); } throw Error(name + ' did not settle'); };
   const read = async name => (await fetch('/transcription-pane/static/' + name)).text(), safe = s => s.replace(/<\/script/gi, '<\\/script');
-  const names = ['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','structure-pass.js',
-    'dictation.js','dictation-flow.js','composer-core.js','composer.js','composer-view.js','note-editor.js','reply.js'];
+  const metadataPayload = await (await fetch('/api/app/metadata')).json();
+  const names = ['app-metadata.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','structure-pass.js',
+    'block-planner.js','dictation.js','dictation-flow.js','composer-core.js','composer.js','composer-view.js','note-editor.js','reply.js'];
   const [noteCss, replyCss, micCss, ...scripts] = await Promise.all(['note-editor.css','reply.css','dictation-flow.css',...names].map(read));
   window.scopeFixtures = {};
   try {
@@ -30,18 +31,20 @@
         class Context { constructor(){this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}}}
           resume(){return Promise.resolve()}close(){this.state='closed';return Promise.resolve()}
           createMediaStreamSource(){return {connect(){},disconnect(){}}}createGain(){return {gain:{value:1},connect(){},disconnect(){}}}}
-        class Worklet { constructor(){this.port={postMessage:m=>{if(m==='flush')queueMicrotask(()=>this.port.onmessage?.({data:'done'}))}};window.testAudio=this}
+        class Worklet { constructor(){this.port={postMessage:m=>{if(m&&m.type==='flush')queueMicrotask(()=>this.port.onmessage?.({data:{type:'done',id:m.id}}))}};window.testAudio=this}
           connect(){}disconnect(){} }
         globalThis.AudioContext=Context;globalThis.AudioWorkletNode=Worklet;
         const json=d=>new Response(JSON.stringify(d));
         window.fetch=async(url,options={})=>{
+          if(String(url)==='/api/app/metadata')return json(${JSON.stringify(metadataPayload).replace(/</g,'\\u003c')});
           if(String(url)==='/api/dictation'){
             const text=f.audio.shift();if(f.hold)await new Promise(done=>f.releases.push(done));
             return json({text,seconds:.1,doubted:[]});
           }
           if(String(url).startsWith('https://openrouter.ai/')){
-            const raw=String(options.body),structure=raw.includes('STRUCTURE MODE');f.calls.push({raw,structure});
-            const text=structure?JSON.stringify([{op:'heading',find:'This is the first dictated chunk.',replace:'# Dictated notes\\n\\nThis is the first dictated chunk.'}]):
+            const raw=String(options.body),structure=raw.includes('STRUCTURE MODE'),plan=raw.includes('numbered-draft');f.calls.push({raw,structure,plan});
+            const text=plan?JSON.stringify({blocks:[{id:'b1',kind:'words',heading:'Dictated notes',summary:'',ranges:[[1,3]],glue:[]}],omit:[],feedback:null}):
+              structure?JSON.stringify([{op:'heading',find:'This is the first dictated chunk.',replace:'# Dictated notes\\n\\nThis is the first dictated chunk.'}]):
               raw.includes('and this is the second dictated chunk')?'This is the second dictated chunk.':'This is the first dictated chunk.';
             return json({choices:[{finish_reason:'stop',message:{content:text}}]});
           }
@@ -56,6 +59,7 @@
         [bootstrap,...scripts].map(source=>'<script>'+safe(source)+'<\/script>').join('');
       await new Promise(done => frame.onload = done);
       const w = frame.contentWindow, d = w.document, sheet = device !== 'desktop';
+      await w.opcAppMetadata?.ready?.();
       w.opcNoteEditor.configure({sheet,notify:(text)=>f.notes.push(text)});
       w.opcReply.configure({sheet,host:{target:()=>null,focus:()=>{}},notify:(text)=>f.notes.push(text)});
       const q = selector => d.querySelector('.opc-note-editor ' + selector);
@@ -68,16 +72,19 @@
           save:async text=>{f.writes.push(text);return {text};}};
         const open = () => isReply ? w.opcReply.open({star:{key},who:'assistant',text:'The exact turn being answered.'}) : w.opcNoteEditor.open(args);
         check(label + ' opens its existing editor',open());
+        const twoBox = isReply || kind==='item' || kind==='call';
         if (kind==='pill') {
-          q('.opc-note-save').click();
-          await until(()=>q('.opc-reply-pill') && q('.opc-note-save').textContent.startsWith('Send'),label+' has a topic pill');
+          q('textarea').value='Topic words.';q('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
+          await until(()=>q('.opc-plan-pill') && q('.opc-note-save').textContent.startsWith('Send'),label+' has a topic pill');
+          check(label + ' has planned pill strip and Send count',!q('.opc-plan-pills').hidden && q('.opc-note-save').textContent==='Send · 1');
+          q('textarea').value='';q('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
         }
         const layer = d.querySelector('.opc-note-editor');
         check(label + ' has one shared microphone control pair',layer.querySelectorAll('.opc-dictation-mic').length===1&&layer.querySelectorAll('.opc-dictation-chunk').length===1);
         const fits = node => { const r=node.getBoundingClientRect(); return r.width>=40 && r.height>=34 &&
           r.left>=0 && r.right<=w.innerWidth+1 && r.top>=0 && r.bottom<=w.innerHeight+1 && node.scrollWidth<=node.clientWidth+1; };
         check(label + ' visibly names Record, identifies ElevenLabs and keeps the label inside its button',
-          q('.opc-dictation-mic').textContent==='🎙 Record' && q('.opc-dictation-mic').title.includes('ElevenLabs') &&
+          q('.opc-dictation-mic').textContent===(twoBox?'🎙 Record and refine':'🎙 Record') && q('.opc-dictation-mic').title.includes('ElevenLabs') &&
           fits(q('.opc-dictation-mic')) && q('.opc-dictation-chunk').hidden);
         f.audio.push('so this is the first dictated chunk');
         q('.opc-dictation-mic').click();
@@ -85,7 +92,7 @@
         check(label + ' keeps both recording controls inside the editor',
           fits(q('.opc-dictation-mic')) && fits(q('.opc-dictation-chunk')) && !q('.opc-dictation-chunk').hidden);
         samples();q('.opc-dictation-chunk').click();
-        await until(()=>q('textarea')?.value==='This is the first dictated chunk.',label+' first Refine');
+        await until(()=>q('textarea')?.value.includes('This is the first dictated chunk.'),label+' first Refine');
         check(label + ' remains writable while recording',!q('textarea').readOnly);
         f.hold=true;f.audio.push('and this is the second dictated chunk');
         samples();q('.opc-dictation-mic').click();
@@ -94,7 +101,7 @@
         const coreBox=(isReply?'reply:'+key:'note:'+args.key),shownPill=()=>w.opcComposer.get().state().shown[coreBox],pillBefore=shownPill();
         q(isReply?'.opc-reply-close':'.opc-note-close').click();
         check(label + ' closes without changing the ordinary chat box',!d.querySelector('.opc-note-editor')&&d.getElementById('ordinary').value==='A quick normal chat message.');
-        check(label + ' reopens its owned words while audio arrives',open()&&q('textarea').value==='This is the first dictated chunk.'&&
+        check(label + ' reopens its owned words while audio arrives',open()&&q('textarea').value.includes('This is the first dictated chunk.')&&
           (isReply||(!!pillBefore&&shownPill()===pillBefore)));
         f.hold=false;for(const done of f.releases.splice(0))done();
         await until(()=>q('textarea')?.value.includes('This is the second dictated chunk.'),label+' second Refine');

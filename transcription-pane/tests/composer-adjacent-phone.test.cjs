@@ -59,25 +59,25 @@ test('actual phone refusal and explicit real-pill retry keep the captured words,
   await f.c.destroy();
 });
 
-test('the older Manager page waits for actual written Reply words, not the empty fresh pill created while the writer runs', async () => {
+test('the older Manager Reply waits for actual planned blocks before sending, never a premature empty delivery', async () => {
   let release;
   const held = new Promise(resolve => { release = resolve; });
   const words = 'My words for the current Manager.';
-  const f = page({beforeWriter: () => held,
-    writerText: '<<<NOTE-BLOCK>>>\n### Topic\nOld decisions summarized.\n<<<REPLY-DRAFT>>>\n' + words}),
-    key = 'item:claude:fixture@adjacent-writer';
+  const f = page({beforePlan: () => held,
+    planText: JSON.stringify({blocks: [{id: 'b1', kind: 'related', heading: 'Topic', summary: 'Old decisions summarized.', ranges: [[1, 1]], glue: []}], omit: [], feedback: null})}),
+    key = 'item:claude:fixture@adjacent-planner';
   f.ctx.opcReply.open({star: {key}, text: 'An earlier settled turn.'});
   f.q('textarea').value = words; f.q('textarea').fire('input');
   const c = f.ctx.opcComposer.get();
-  const blocks = () => Object.values(c.state().pills).filter(p => p.box === f.ctx.opcReply.reply(key).box && p.role !== 'instruction');
-  const ready = () => blocks().some(p => p.text.trim()) && !f.ctx.opcReply.writing(key);
-  f.q('.opc-note-save').click();
+  const id = c.state().shown['reply:' + key];
+  c.dispatch({type: 'planTrigger', pill: id});
   await settle();
-  assert.equal(f.state.writers.length, 1);
-  assert.equal(f.ctx.opcReply.writing(key), true);
-  assert.equal(ready(), false);
+  assert.equal(f.state.plans.length, 1);
+  assert.equal(c.state().pills[id].work.some(j => j.kind === 'plan'), true);
+  assert.equal(f.state.sends.length, 0);
   release(); await c.settled();
-  assert.equal(ready(), true, JSON.stringify({pills: c.state().pills, notices: f.state.notices}));
+  assert.equal(c.state().pills[id].work.length, 0);
+  assert.equal(c.state().pills[id].meta.plan.blocks[0].danText, words);
   assert.equal(f.state.sends.length, 0);
   await c.destroy();
 });

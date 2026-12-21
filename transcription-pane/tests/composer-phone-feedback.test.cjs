@@ -89,13 +89,11 @@ test('refused Reply identifies its exact kept pill without losing words or its r
   const key = 'item:claude:fixture@failed-reply';
   f.ctx.opcReply.open({star: {key}, text: 'Earlier turn.'});
   const c = f.ctx.opcComposer.get();
-  f.q('.opc-note-save').click(); await c.settled();
   f.q('textarea').value = 'The kept answer.'; f.q('textarea').fire('input');
   f.q('.opc-note-save').click(); await c.settled();
   const kept = Object.values(c.state().pills).find(p => p.box === 'reply:' + key && p.phase === 'failed');
   assert.ok(kept?.sendId); assert.match(kept.text, /The kept answer\./);
   f.ctx.opcReply.open({star: {key}});
-  assert.match(f.q('.opc-structure-text').textContent, new RegExp('Kept in the ' + kept.color + ' pill'));
   assert.match(f.q('.opc-structure-text').textContent, /Inert Reply refusal/);
 });
 

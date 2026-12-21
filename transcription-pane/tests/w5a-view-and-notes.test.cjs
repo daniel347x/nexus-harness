@@ -224,8 +224,8 @@ test('note_editor_sends_structured_parts_without_divider_envelope', async () => 
   await settle(8);
   const E = f.ctx.opcNoteEditor, composer = f.ctx.opcComposer.get();
   try {
-    E.open({title: 'A structured note', key: SESSION, text: '',
-      context: {item: ITEM},
+    E.open({title: 'A structured session note', key: SESSION, text: '',
+      context: {session: SESSION},
       save: (value, capture) => notes.set(SESSION, {
         text: value, base: capture.base, operationId: capture.operationId,
         retry: capture.retry, ...(capture.parts ? {parts: plain(capture.parts)} : {}),

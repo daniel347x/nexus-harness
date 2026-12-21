@@ -22,7 +22,7 @@
   const serialized = (storage, key) => JSON.stringify(entries(storage, key).map(entry => [entry.physical, entry.value]).sort());
   root.noteRecoveryFixture = Object.freeze({ entries, latest, clear, serialized });
 
-  async function runOwnedNoteRecovery(record, writerOnly = false) {
+  async function runOwnedNoteRecovery(record) {
     const H = root.ConversationHarness, frames = new Set(), observations = [];
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const until = async (fn, label) => { for (let i = 0; i < 100; i++) { if (fn()) return; await sleep(5); } throw Error(label + ' did not settle'); };
@@ -44,7 +44,7 @@
         if (String(url) === '/api/note-writer') return new Promise((resolve, reject) => { writes.push({ options, resolve: text => resolve(json({ schemaVersion: 1, text })) }); options.signal?.addEventListener('abort', () => reject(new w.DOMException('aborted', 'AbortError')), { once: true }); });
         return Promise.reject(Error('Unexpected inert route ' + url));
       };
-      for (const asset of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'note-editor.js']) {
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'block-planner.js', 'note-editor.js']) {
         if (asset === 'context-service.js') {
           try {
             const response = await fetch(new URL('../static/' + asset, location.href), { cache: 'no-store' });
@@ -64,14 +64,13 @@
       E.configure({ sheet });
       const actor = { frame, w, d, storage, adapter, E, calls, writes, saves,
         node: selector => d.querySelector(selector), box: () => d.querySelector('.opc-note-text'),
-        open(key = 'session:U06', text = 'saved base', save = value => { saves.push(value); return true; }) { return E.open({ title: 'Invented U06 note', key, text, context: writerOnly ? { item: 'item:U06' } : null, message: { text: 'Invented subject.' }, save }); },
+        open(key = 'session:U06', text = 'saved base', save = value => { saves.push(value); return true; }) { return E.open({ title: 'Invented U06 note', key, text, message: { text: 'Invented subject.' }, save }); },
         type(text) { const box = actor.box(); box.value = text; box.dispatchEvent(new w.Event('input', { bubbles: true })); },
         tap(selector) { actor.node(selector).click(); },
         escape() { actor.box().dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); },
         remove() { connection.disconnect(); frame.remove(); frames.delete(actor); } };
       frames.add(actor); return actor;
     }
-    if (!writerOnly) {
       await scenario('§7 two owners same note Save/Cancel with a held ACK', async () => {
         const storage = H.makeStorage(), A = await mount(storage), B = await mount(storage); let ack;
         A.open('session:race', 'saved base', () => new Promise(resolve => ack = resolve)); B.open('session:race');
@@ -344,28 +343,6 @@
           assert(!eligible.length && serialized(storage, 'session:protected') === protectedBytes, 'retirement pruned protected words or left resolved residue');
         }
       });
-    } else {
-      await scenario('§7 pre-writer original survives accepted blocks and reload with Undo', async () => {
-        const storage = H.makeStorage(), A = await mount(storage); A.open(); A.type('full pre-writer words\n '); A.tap('.opc-note-write'); await until(() => A.writes.length, 'writer request');
-        assert(entries(storage, 'session:U06').some(e => e.record.original === 'full pre-writer words\n '), 'pre-writer original is only in memory');
-        A.writes[0].resolve('<<<NOTE-BLOCK>>>\nAccepted writer words'); await until(() => A.node('.opc-note-picker-ok'), 'writer picker'); A.tap('.opc-note-picker-ok'); A.remove();
-        const B = await mount(storage); B.open(); assert(B.box().value === 'Accepted writer words' && !B.node('.opc-note-undo').hidden, 'reload lost blocks or original control');
-        B.tap('.opc-note-undo'); assert(B.box().value === 'full pre-writer words\n ', 'writer original not exact after reload');
-      });
-      await scenario('§7 accepted writer result parks beside later input through reload', async () => {
-        const storage = H.makeStorage(), A = await mount(storage); A.open(); A.type('writer starting words'); A.tap('.opc-note-write'); await until(() => A.writes.length, 'writer request');
-        A.type('later writer input'); A.writes[0].resolve('<<<NOTE-BLOCK>>>\nParked writer result'); await until(() => A.node('.opc-note-picker-ok'), 'writer picker'); A.tap('.opc-note-picker-ok'); A.remove();
-        const B = await mount(storage); B.open(); const recovered = latest(storage, 'session:U06');
-        assert(B.box().value === 'later writer input' && recovered.original === 'writer starting words' && recovered.parked === 'Parked writer result', 'writer tuple lost later/current/original/result words');
-      });
-      await scenario('§7 writer quota failure remains honest and Save remains available', async () => {
-        const storage = H.makeStorage(), A = await mount(storage); A.open(); storage.fail(); A.type('memory writer original'); A.tap('.opc-note-write'); await until(() => A.writes.length, 'writer request');
-        A.writes[0].resolve('<<<NOTE-BLOCK>>>\nMemory writer result'); await until(() => A.node('.opc-note-picker-ok'), 'writer picker'); A.tap('.opc-note-picker-ok');
-        assert(/not kept locally/.test(A.d.body.textContent), 'writer durability failure is hidden'); A.E.close(); A.open();
-        assert(A.box().value === 'Memory writer result', 'writer memory result disappeared'); A.tap('.opc-note-undo'); assert(A.box().value === 'memory writer original', 'writer memory original disappeared');
-        A.tap('.opc-note-save'); await sleep(5); assert(A.saves[0] === 'memory writer original' && !A.E.isOpen(), 'writer local failure blocked Save');
-      });
-    }
     root.u06RecoveryObservations = observations;
   }
   root.runOwnedNoteRecovery = runOwnedNoteRecovery;
@@ -386,7 +363,7 @@
       Object.defineProperty(w, 'localStorage', { configurable: true, value: connection });
       w.confirm = () => true;
       w.fetch = () => Promise.reject(Error('No live transport is permitted in this isolated fixture.'));
-      for (const asset of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'note-editor.js']) {
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'block-planner.js', 'note-editor.js']) {
         if (asset === 'context-service.js') {
           try {
             const response = await fetch(new URL('../static/' + asset, location.href), { cache: 'no-store' });
@@ -480,7 +457,7 @@
       Object.defineProperty(w, 'localStorage', { configurable: true, value: connection });
       w.confirm = () => true;
       w.fetch = () => Promise.reject(Error('No live transport is permitted in this isolated fixture.'));
-      for (const asset of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'note-editor.js']) {
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'block-planner.js', 'note-editor.js']) {
         if (asset === 'context-service.js') {
           try {
             const response = await fetch(new URL('../static/' + asset, location.href), { cache: 'no-store' });

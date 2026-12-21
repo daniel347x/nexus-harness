@@ -6,11 +6,11 @@ require('../static/refine-core.js');
 require('../static/structure-pass.js');
 const C = require('../static/composer-core.js');
 
-function rig(selected = 'Manager A', { backgroundStructure = null } = {}) {
+function rig(selected = 'Manager A', { backgroundStructure = null, autoPlan = null } = {}) {
   let state = C.initial({ selected }), effects = [], serial = 0;
   const event = e => {
     const before = JSON.stringify(state);
-    const out = C.reduce(state, e, { sendId: () => 'saved-send-' + ++serial, backgroundStructure });
+    const out = C.reduce(state, e, { sendId: () => 'saved-send-' + ++serial, backgroundStructure, autoPlan });
     assert.equal(JSON.stringify(state), before, 'the reducer never changes its input');
     if (!out.refused) state = out.state;
     effects = out.effects;
@@ -395,29 +395,42 @@ test('a background single-text Send does not refuse a new edit in the same box',
   assert.equal(r.s.pills[next].text, 'second answer');
 });
 
-test('Reply Send waits for every contributing pill without moving a running callback', () => {
-  const r = rig(); write(r, 'reply:a'); r.type('p2', 'instruction');
-  r.act({ type: 'write', pill: 'p2' }); r.done('p2', ['block one', 'block two']);
-  r.act({ type: 'tapPill', pill: 'p4' }); r.act({ type: 'record' }); r.cut('more');
-  r.act({ type: 'heard', chunk: 1, text: 'more' });
-  const jobId = r.s.pills.p4.work[0].id;
-  r.act({ type: 'send', pill: 'p3' });
-  assert.equal(r.s.pills.p4.work[0].id, jobId);
-  assert.equal(r.s.sendingNow, null);
-  clean(r, 'p4');
-  assert.equal(r.s.sendingNow, 'p3');
-  assert.equal(r.s.pills.p3.text, 'block one\n\n---\n\nblock two\n\nMORE');
-  assert.equal(r.s.pills.p2.text, 'instruction', 'the instruction stays until the Send acknowledgement');
-  r.done('p3', {}); assert.equal(r.s.pills.p2, undefined);
+test('one-pass autoPlan box sequences structure then plan when idle, freezes submittedPayload on clean Send, and splices one final pass on dirty Send', () => {
+  const auto = box => box.kind === 'reply';
+  const r = rig('Manager A', { backgroundStructure: auto, autoPlan: auto });
+  write(r, 'reply:a');
+  const id = r.s.shown['reply:a'];
+  r.act({ type: 'record' }); r.cut('a'); r.act({ type: 'heard', chunk: 1, text: 'first topic words here' });
+  clean(r, id);
+  assert.deepEqual(r.s.pills[id].work.map(j => [j.kind, !!j.background]), [['structure', true]]);
+  r.done(id, []);
+  assert.deepEqual(r.s.pills[id].work.map(j => [j.kind, !!j.background]), [['plan', true]]);
+  const plan1 = { snapshotText: r.s.pills[id].text, blocks: [{ id: 'b1', kind: 'words', heading: 'Topic', summary: '', danText: r.s.pills[id].text, ranges: [[1, 1]] }] };
+  r.done(id, { ok: true, plan: plan1, selectedById: { b1: true }, activeBlockId: 'b1' });
+  assert.deepEqual(r.s.pills[id].work, []);
+  // Clean Send goes immediately with zero extra LLM calls and freezes submittedPayload.
+  r.act({ type: 'send', pill: id, to: 'Manager A' });
+  assert.equal(r.s.sendingNow, id);
+  assert.equal(r.s.pills[id].meta.submittedPayload.snapshotText, plan1.snapshotText);
+  r.done(id, { acknowledged: true });
+  assert.equal(r.s.pills[id], undefined);
 });
 
-test('Reply Cancel send leaves each unjoined pill and its running work intact', () => {
-  const r = rig(); write(r, 'reply:a'); r.type('p2', 'instruction');
-  r.act({ type: 'write', pill: 'p2' }); r.done('p2', ['block one', 'block two']);
-  r.act({ type: 'refine', pill: 'p4' }); r.act({ type: 'send', pill: 'p3' });
-  r.act({ type: 'cancelSend', pill: 'p3' }); assert.equal(r.s.pills.p4.phase, 'writing');
-  r.done('p4', 'Block two.'); assert.equal(r.s.pills.p4.text, 'Block two.');
-  assert.equal(r.s.pills.p3.text, 'block one'); assert.equal(r.s.sendingNow, null);
+test('autoPlan dirty Send splices structure and plan ahead of Send; a failed plan stops Send without losing words', () => {
+  const auto = box => box.kind === 'reply';
+  const r = rig('Manager A', { backgroundStructure: auto, autoPlan: auto });
+  write(r, 'reply:b');
+  const id = r.s.shown['reply:b'];
+  r.type(id, 'edited speaking box words');
+  r.act({ type: 'send', pill: id, to: 'Manager A' });
+  assert.deepEqual(r.s.pills[id].work.map(j => j.kind), ['structure', 'plan', 'send']);
+  r.done(id, []);
+  assert.equal(r.s.pills[id].work[0].kind, 'plan');
+  r.act({ type: 'jobFailed', pill: id, reason: 'planner refused' });
+  assert.equal(r.s.pills[id].text, 'edited speaking box words');
+  assert.equal(r.s.pills[id].phase, 'writing');
+  assert.deepEqual(r.s.pills[id].work, []);
+  assert.equal(r.s.sendingNow, null);
 });
 
 test('manual structure uses the same ordered list and its captured Send waits for the result', () => {
@@ -464,30 +477,28 @@ test('Refine Cancel aborts its exact slot, keeps words and removes the queued Se
   assert.equal(r.s.pills.p1.text, 'rough words');
 });
 
-test('Refine Cancel on a multi-pill Reply RA&S releases joined parts and aborts their continuation Refines', () => {
-  const r = rig();
-  r.act({ type: 'openBox', box: 'reply:turn1', kind: 'reply', title: 'Reply', to: 'mgr' });
-  const instr = r.s.shown['reply:turn1'];
-  r.act({ type: 'write', pill: instr, mode: 'short' });
-  r.done(instr, [{ text: '', meta: { summary: '### One', ticked: true, chosen: true } }, { text: '', meta: { summary: '### Two', ticked: true, chosen: true } }]);
-  const blocks = r.s.order['reply:turn1'].filter(id => r.s.pills[id].role === 'block');
-  r.type(blocks[0], 'first rough');
-  r.type(blocks[1], 'second rough');
-  r.act({ type: 'refine', pill: blocks[0], continuation: true });
-  r.act({ type: 'refine', pill: blocks[1], continuation: true });
-  r.act({ type: 'send', pill: blocks[0], to: 'mgr' });
-  assert.equal(r.s.pills[blocks[0]].phase, 'waiting');
-  assert.equal(r.s.pills[blocks[1]].phase, 'waiting');
-  const job0 = r.s.pills[blocks[0]].work[0].id;
-  const job1 = r.s.pills[blocks[1]].work[0].id;
-  r.act({ type: 'cancelRefine', pill: blocks[0] });
-  const aborted = r.effects.filter(e => e.do === 'abort').map(e => e.jobId);
-  assert.ok(aborted.includes(job0), 'primary pill Refine aborted');
-  assert.ok(aborted.includes(job1), 'joined sibling continuation Refine aborted');
-  assert.equal(r.s.pills[blocks[0]].phase, 'writing');
-  assert.equal(r.s.pills[blocks[1]].phase, 'writing');
-  assert.deepEqual(r.s.pills[blocks[0]].work, []);
-  assert.deepEqual(r.s.pills[blocks[1]].work, []);
+test('togglePlanPill and invalidatePlan clear sendId and submittedPayload while keeping speaking-box words', () => {
+  const auto = box => box.kind === 'reply';
+  const r = rig('Manager A', { backgroundStructure: auto, autoPlan: auto });
+  write(r, 'reply:c');
+  const id = r.s.shown['reply:c'];
+  r.type(id, 'spoken words');
+  r.act({ type: 'planTrigger', pill: id });
+  r.done(id, []);
+  r.done(id, { ok: true, plan: { snapshotText: 'spoken words', blocks: [{ id: 'b1', kind: 'related', heading: 'One', summary: 'S1', danText: 'spoken words', ranges: [[1, 1]] }] }, selectedById: { b1: true }, activeBlockId: 'b1' });
+  r.act({ type: 'send', pill: id, to: 'Manager A' });
+  r.act({ type: 'jobFailed', pill: id, reason: 'network' });
+  assert.ok(r.s.pills[id].sendId);
+  assert.ok(r.s.pills[id].meta.submittedPayload);
+  r.act({ type: 'togglePlanPill', pill: id, blockId: 'b1' });
+  assert.equal(r.s.pills[id].meta.selectedById.b1, false);
+  assert.equal(r.s.pills[id].sendId, null);
+  assert.equal(r.s.pills[id].meta.submittedPayload, undefined);
+  assert.match(r.event({ type: 'send', pill: id, to: 'Manager A' }).refused, /No pills selected/);
+  r.act({ type: 'togglePlanPill', pill: id, blockId: 'b1' });
+  r.act({ type: 'invalidatePlan', pill: id });
+  assert.equal(r.s.pills[id].meta.plan.snapshotText, null);
+  assert.equal(r.s.pills[id].work[0].kind, 'plan');
 });
 
 test('a failed manual Refine stops RA&S without sending or losing its words', () => {
@@ -525,25 +536,6 @@ for (const outcome of ['failed', 'unapplied']) for (const timing of ['before Fin
   r.act({type:'send', pill:'p1'});
   assert.equal(r.s.sendingNow, 'p1');
   assert.equal(r.s.pills.p1.text, kept);
-});
-
-test('a refused contributing Reply chunk stops its joined Send, not an unrelated Send already on its way', () => {
-  const r = rig(); r.type('p1', 'an unrelated message'); r.act({type:'send', pill:'p1'});
-  write(r, 'reply:a'); const instruction = r.s.shown['reply:a'];
-  r.type(instruction, 'instruction'); r.act({type:'write', pill:instruction}); r.done(instruction, ['block one', 'block two']);
-  const [first, second] = r.s.order['reply:a'].filter(id => r.s.pills[id].role === 'block');
-  r.act({type:'tapPill', pill:second}); r.act({type:'record'}); r.cut('raw reply words');
-  r.act({type:'heard', chunk:1, text:'raw reply words'});
-  r.act({type:'send', pill:first});
-  r.act({type:'jobFailed', pill:second, reason:'cleanup refused'});
-  assert.equal(r.s.sendingNow, 'p1');
-  assert.equal(r.s.pills[first].text, 'block one');
-  assert.equal(r.s.pills[second].text, 'block two\n\nraw reply words');
-  assert.equal(r.s.pills[first].phase, 'writing');
-  assert.equal(r.s.pills[second].phase, 'writing');
-  assert.ok(!r.s.pills[first].work.some(j => j.kind === 'send'));
-  r.done('p1', {acknowledged:true});
-  assert.equal(r.s.sendingNow, null, 'settling the unrelated Send cannot restart the refused continuation');
 });
 
 test('Start keeps the existing empty-paragraph launch usable, unlike an empty chat Send', () => {

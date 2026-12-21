@@ -27,7 +27,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
     const [marked,purify]=await Promise.all(['vendor/marked.umd.js','vendor/purify.min.js'].map(read));
     const contextService = await read('context-service.js');
-    const [structurePass,toolReading,defaults,refineCore,refineSettings,editRecords,noteEditor,stars]=await Promise.all(['structure-pass.js','tool-reading.js','refine-defaults.js','refine-core.js','refine-settings.js','edit-records.js','note-editor.js','item-stars.js'].map(read));
+    const [structurePass,blockPlanner,toolReading,defaults,refineCore,refineSettings,editRecords,noteEditor,stars]=await Promise.all(['structure-pass.js','block-planner.js','tool-reading.js','refine-defaults.js','refine-core.js','refine-settings.js','edit-records.js','note-editor.js','item-stars.js'].map(read));
     const mock=`
       window.fixture={errors:[],events:{},epoch:{},generation:{},context:{},reads:{},readPosts:[],readRevision:0,eventReads:[]};
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -63,7 +63,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const markup=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(structurePass)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(toolReading)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings + '\n' + contextService)}<\/script><script>${safe(editRecords)}<\/script><script>${safe(noteEditor)}<\/script><script>${safe(marks)}<\/script><script>${safe(stars)}<\/script><script>${safe(seenLatest)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(structurePass)}<\/script><script>${safe(blockPlanner)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(toolReading)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings + '\n' + contextService)}<\/script><script>${safe(editRecords)}<\/script><script>${safe(noteEditor)}<\/script><script>${safe(marks)}<\/script><script>${safe(stars)}<\/script><script>${safe(seenLatest)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('history');
     let w,d,api;
     // A fresh Programs load starts with its home sections collapsed (3dabcd2); the fixture opens the sections it

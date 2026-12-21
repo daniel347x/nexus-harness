@@ -15,6 +15,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
 <script src="../static/refine-settings.js"></script>
 <script src="../static/context-service.js"></script>
 <script src="../static/edit-records.js"></script>
+<script src="../static/block-planner.js"></script>
 <script src="../static/note-editor.js"></script>
 <script>
 (async()=>{
@@ -23,7 +24,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     (p==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
     (p==='conversation.js'||p==='sessions.css'?await fetch(new URL(p==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):''),safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
-    const [desktop, phone, css, phoneCss, conversationReader, model, viewer, order, core, editRecords, noteJs, noteCss, refineDefaults, refineCore, refineSettings, marksJs, shim]=await Promise.all(['sessions.html', 'm-programs.html', 'sessions.css', 'm-programs.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'manager-order.js', '../static/tool-preview-core.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'marks.js', '../tests/marks-legacy-shim.js'].map(read));
+    const [desktop, phone, css, phoneCss, conversationReader, model, viewer, order, core, editRecords, blockPlanner, noteJs, noteCss, refineDefaults, refineCore, refineSettings, marksJs, shim]=await Promise.all(['sessions.html', 'm-programs.html', 'sessions.css', 'm-programs.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'manager-order.js', '../static/tool-preview-core.js', 'edit-records.js', 'block-planner.js', 'note-editor.js', 'note-editor.css', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'marks.js', '../tests/marks-legacy-shim.js'].map(read));
     const js=model+'\n'+viewer;
     window.favoritesFixture={page:[],calls:[],errors:[],notes:{},notePosts:[],holdNotes:null,holdPost:null};
     const mock=`
@@ -73,7 +74,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+css+(mobile?phoneCss:'')+'</style></head>')
         .replace('</head>',()=>'<style>'+noteCss+'</style></head>')  // both pages link note-editor.css (the note outline, the Markdown note)
-        .replace('</body>',()=>[mock,shim+'\n{const through=legacyMarks(window.fetch);window.fetch=(url,opts)=>{const row=[String(url),opts?.method||"GET"];if(opts&&opts.body){try{row.push(JSON.parse(opts.body));}catch(e){row.push(String(opts.body));}}parent.favoritesFixture.page.push(row);return through(url,opts);};}',core,order,...(mobile?[]:[refineDefaults,refineCore,refineSettings,editRecords,noteJs]),marksJs,conversationReader,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        .replace('</body>',()=>[mock,shim+'\n{const through=legacyMarks(window.fetch);window.fetch=(url,opts)=>{const row=[String(url),opts?.method||"GET"];if(opts&&opts.body){try{row.push(JSON.parse(opts.body));}catch(e){row.push(String(opts.body));}}parent.favoritesFixture.page.push(row);return through(url,opts);};}',core,order,...(mobile?[]:[refineDefaults,refineCore,refineSettings,editRecords,blockPlanner,noteJs]),marksJs,conversationReader,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(100);const w=frame.contentWindow,d=frame.contentDocument,api=w.api,prefix=mobile?'phone':'desktop',el=id=>d.getElementById(id);
       await api.ocList();await api.loadStars();await sleep(50);
       const program=()=>d.querySelector('.program-head[data-anchor="p:FAV001"]'),favorites=()=>program().querySelector('.program-favorites');

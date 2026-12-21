@@ -299,15 +299,17 @@ test('desktop Reply exact reported sequence (record chunks -> Refine without sen
   const srv = await startRealServer();
   try {
     const sendLog = [];
-    const oneBlockWriter = [
-      '<<<NOTE-BLOCK>>>',
-      '### Reply route investigation',
-      'The assistant asked for a check of the exact Reply Send route.',
-      '<<<REPLY-DRAFT>>>',
-      '["Please check the exact Reply Send route for Manager-Session-444."]',
-    ].join('\n');
+    const oneBlockPlan = JSON.stringify({
+      blocks: [{
+        id: 'b1', kind: 'related', heading: 'Reply route investigation',
+        summary: 'The assistant asked for a check of the exact Reply Send route.',
+        ranges: [[1, 1]], glue: [],
+      }],
+      omit: [],
+      feedback: null,
+    });
     const transcription = text => text.match(/<transcription>\n([\s\S]*?)\n<\/transcription>/)?.[1] || text;
-    const f = page({ writerText: oneBlockWriter, refineText: transcription });
+    const f = page({ planText: oneBlockPlan, refineText: transcription });
     mountDesktopDelivery(f, srv, sendLog);
 
     const key = 'item:claude:' + SID_444 + '@turn-444';
@@ -333,12 +335,14 @@ test('desktop Reply exact reported sequence (record chunks -> Refine without sen
     f.talk(); c.pause(); await c.settled();
     c.finish({ send: false }); await c.settled();
 
-    // 3. Refine without sending -> Short blocks (1 block produced, chosen automatically).
-    f.q('.opc-reply-rab-whole-short').click();
-    await c.settled();
-    const made = Object.values(c.state().pills).filter(p => p.role === 'block');
-    assert.equal(made.length, 1, 'expected exactly 1 generated Reply block pill');
-    const blockId = made[0].id;
+    // 3. One-pass autoPlan: background structure -> block plan (1 related block produced, chosen automatically).
+    const r = f.ctx.opcReply.reply(key);
+    const pill = c.state().pills[c.state().shown[r.box]];
+    assert.ok(pill, 'the speaking-box pill stays open after Finish without send');
+    assert.equal(pill.meta.plan.blocks.length, 1, 'expected exactly 1 planned Reply block');
+    assert.equal(pill.meta.plan.blocks[0].kind, 'related');
+    assert.equal(pill.meta.plan.blocks[0].danText, 'Please check the exact Reply Send route for Manager-Session-444.');
+    const blockId = pill.id;
     assert.equal(f.q('.opc-note-save').textContent, 'Send · 1');
 
     // 4. Press Send (1): modal disappears immediately and real deliverCoreReply -> postSendBody -> apiJson hits real server.py.
@@ -354,12 +358,9 @@ test('desktop Reply exact reported sequence (record chunks -> Refine without sen
     // Inspect failure surface if server rejected (pre-fix 493642582 gives HTTP 503 InvalidRecipient + '!' pill).
     const pillAfter = c.state().pills[blockId];
     if (sendLog[0].status !== 200) {
-      f.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Earlier Manager-Session-444 reply.' });
-      const mark = f.q('[data-id="' + blockId + '"]')?.querySelector('.dr-mark')?.textContent;
-      const statusText = f.q('.opc-structure-text')?.textContent;
       assert.fail(
         `Real server.py rejected exact Reply Send: HTTP ${sendLog[0].status} ${JSON.stringify(sendLog[0].data)}; ` +
-        `pill phase=${pillAfter?.phase} mark=${JSON.stringify(mark)} status=${JSON.stringify(statusText)}`
+        `pill phase=${pillAfter?.phase} note=${JSON.stringify(pillAfter?.note)}`
       );
     }
 
@@ -386,15 +387,15 @@ test('phone /m Reply route via real m.js::phoneSendDelivery -> sendBodyFor -> ap
   const srv = await startRealServer();
   try {
     const sendLog = [];
-    const oneBlockWriter = [
-      '<<<NOTE-BLOCK>>>',
-      '### Phone reply check',
-      'Summary of the turn.',
-      '<<<REPLY-DRAFT>>>',
-      '["Phone reply words for Manager-Session-444."]',
-    ].join('\n');
-    const transcription = text => text.match(/<transcription>\n([\s\S]*?)\n<\/transcription>/)?.[1] || text;
-    const f = page({ writerText: oneBlockWriter, refineText: transcription });
+    const oneBlockPlan = JSON.stringify({
+      blocks: [{
+        id: 'b1', kind: 'related', heading: 'Phone reply check', summary: 'Summary of the turn.',
+        ranges: [[1, 1]], glue: [],
+      }],
+      omit: [],
+      feedback: null,
+    });
+    const f = page({ planText: oneBlockPlan });
     mountPhoneDelivery(f, srv, sendLog);
 
     const key = 'item:claude:' + SID_444 + '@turn-phone-444';
@@ -413,8 +414,9 @@ test('phone /m Reply route via real m.js::phoneSendDelivery -> sendBodyFor -> ap
     const box = f.q('textarea');
     box.value = 'Phone reply words for Manager-Session-444.';
     box.fire('input');
-    f.q('.opc-reply-rab-whole-short').click();
-    await c.settled();
+    await f.advance(1600); await c.settled();
+    assert.equal(f.state.plans.length, 1, 'expected one one-pass Reply plan');
+    assert.equal(f.q('.opc-note-save').textContent, 'Send · 1');
     f.q('.opc-note-save').click();
     await c.settled();
 
@@ -437,14 +439,15 @@ test('desktop OpenCode live Room Reply (opencode-manager.js::validate -> roomOpe
   const srv = await startRealServer();
   try {
     const sendLog = [];
-    const oneBlockWriter = [
-      '<<<NOTE-BLOCK>>>',
-      '### OpenCode Reply check',
-      'Summary.',
-      '<<<REPLY-DRAFT>>>',
-      '["Reply directly to OpenCode sub-session."]',
-    ].join('\n');
-    const f = page({ writerText: oneBlockWriter, refineText: t => t });
+    const oneBlockPlan = JSON.stringify({
+      blocks: [{
+        id: 'b1', kind: 'related', heading: 'OpenCode Reply check', summary: 'Summary.',
+        ranges: [[1, 1]], glue: [],
+      }],
+      omit: [],
+      feedback: null,
+    });
+    const f = page({ planText: oneBlockPlan });
     const baseFetch = f.ctx.fetch;
     f.ctx.fetch = async (url, init = {}) => {
       const u = String(url);
@@ -486,8 +489,9 @@ test('desktop OpenCode live Room Reply (opencode-manager.js::validate -> roomOpe
     const box = f.q('textarea');
     box.value = 'Reply directly to OpenCode sub-session.';
     box.fire('input');
-    f.q('.opc-note-write-full').click();
-    await c.settled();
+    await f.advance(1600); await c.settled();
+    assert.equal(f.state.plans.length, 1, 'expected one one-pass Reply plan');
+    assert.equal(f.q('.opc-note-save').textContent, 'Send · 1');
     f.q('.opc-note-save').click();
     await c.settled();
 
@@ -539,14 +543,15 @@ test('desktop Reply to deleted exact session refuses HTTP 409 target_deleted, ke
   const srv = await startRealServer();
   try {
     const sendLog = [];
-    const oneBlockWriter = [
-      '<<<NOTE-BLOCK>>>',
-      '### Deleted session check',
-      'Summary.',
-      '<<<REPLY-DRAFT>>>',
-      '["Keep these words when session is deleted."]',
-    ].join('\n');
-    const f = page({ writerText: oneBlockWriter, refineText: t => t });
+    const oneBlockPlan = JSON.stringify({
+      blocks: [{
+        id: 'b1', kind: 'related', heading: 'Deleted session check', summary: 'Summary.',
+        ranges: [[1, 1]], glue: [],
+      }],
+      omit: [],
+      feedback: null,
+    });
+    const f = page({ planText: oneBlockPlan });
     mountDesktopDelivery(f, srv, sendLog);
 
     const key = 'item:claude:' + SID_DELETED + '@turn-closed';
@@ -567,11 +572,12 @@ test('desktop Reply to deleted exact session refuses HTTP 409 target_deleted, ke
     const box = f.q('textarea');
     box.value = 'Keep these words when session is deleted.';
     box.fire('input');
-    f.q('.opc-note-write-full').click();
-    await c.settled();
-    const made = Object.values(c.state().pills).filter(p => p.role === 'block');
-    assert.equal(made.length, 1);
-    const blockId = made[0].id;
+    await f.advance(1600); await c.settled();
+    assert.equal(f.state.plans.length, 1, 'expected one one-pass Reply plan');
+    const shown = c.state().shown['reply:' + key];
+    const planned = c.state().pills[shown];
+    assert.equal(planned.meta.plan.blocks.length, 1);
+    const blockId = planned.id;
 
     f.q('.opc-note-save').click();
     await c.settled();
@@ -588,7 +594,9 @@ test('desktop Reply to deleted exact session refuses HTTP 409 target_deleted, ke
 
     // Reopening Reply still preserves the failed pill and names the unavailable session.
     assert.equal(f.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Deleted turn.' }), true);
-    assert.equal(f.q('[data-id="' + blockId + '"]').querySelector('.dr-mark').textContent, '!');
+    assert.equal(f.q('.opc-plan-pills').children.length, 1, 'the failed plan pill survives reopen');
+    assert.equal(f.q('.opc-plan-pill-label').textContent, 'Deleted session check');
+    assert.match(f.q('.opc-structure-text').textContent, /! Not sent:/);
     assert.match(f.q('.opc-structure-text').textContent, new RegExp(SID_DELETED));
     // [ap:40QKKD] §5.1: the deleted-target App refusal precedes Mail insertion.
     assert.deepEqual(await srv.messages(), [], '409 target_deleted must write zero Mail rows');

@@ -13,12 +13,24 @@ const readStatic = name => fs.readFileSync(path.join(STATIC, name), 'utf8');
 const key = 'item:claude:sess1@seg-reply';
 const input = (f, text) => { const box = f.q('textarea'); box.value = text; box.fire('input'); };
 const plain = value => JSON.parse(JSON.stringify(value));
-const acceptBlocks = f => {
-  const list = f.q('.opc-note-picker-list');
-  if (list) {
-    for (const row of list.children) row.querySelector('input').checked = true;
-    f.q('.opc-note-picker-ok').click();
-  }
+// One-pass Reply plan for fixtures/reply-brain-dump.cjs: line 1 is related words, lines 3 and 9 are
+// the meta-directions (omitted), lines 5-7 are the new-topic words block.
+const replyPlan = JSON.stringify({
+  blocks: [
+    { id: 'b1', kind: 'related', heading: 'Shipping the fix', summary: 'The Manager proposed shipping the fix.', ranges: [[1, 1]], glue: [] },
+    { id: 'b2', kind: 'words', heading: 'Reading list questions', ranges: [[5, 7]], glue: [] },
+  ],
+  omit: [[3, 3], [9, 9]],
+  feedback: null,
+});
+const singleTurnPlan = JSON.stringify({
+  blocks: [{ id: 'b1', kind: 'related', heading: 'Topic', summary: 'Summary of the item.', ranges: [[1, 1]], glue: [] }],
+  omit: [],
+  feedback: null,
+});
+const draftLineCount = said => {
+  const m = said.match(/<numbered-draft>\n([\s\S]*?)\n<\/numbered-draft>/);
+  return m ? m[1].split('\n').length : 1;
 };
 
 // --------------------------------------------------------------------------- Item A1: Reply segments
@@ -26,22 +38,22 @@ const acceptBlocks = f => {
 test('A1: Reply records quote/dan replySegments through composer-core and composer into delivery adapters', async () => {
   const seen = [];
   const f = page({
-    writerText: source.output,
+    planText: replyPlan,
     beforeSend: context => { seen.push(context); return { acknowledged: true }; },
   });
   assert.equal(f.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Ship the fix.' }), true);
   const c = f.ctx.opcComposer.get();
   input(f, source.source);
-  f.q('.opc-note-write-full').click();
-  await c.settled();
-  acceptBlocks(f);
+  await f.advance(1600); await settle(120);
+  assert.equal(f.state.plans.length, 1, 'expected one one-pass Reply plan');
+  assert.equal(f.q('.opc-note-save').textContent, 'Send · 2');
   f.q('.opc-note-save').click();
   await c.settled();
 
   assert.equal(seen.length, 1);
   const segs = seen[0].replySegments;
   assert.ok(Array.isArray(segs), 'Reply Send context must carry replySegments array');
-  // source.output produces 1 quoted summary block (source.related) + 1 words-only block (source.words).
+  // replyPlan produces 1 quoted summary block (b1 related) + 1 words-only block (b2 words).
   const quotes = segs.filter(s => s.kind === 'quote');
   const dans = segs.filter(s => s.kind === 'dan');
   assert.equal(quotes.length, 1);
@@ -77,7 +89,7 @@ test('A1: Reply failed Send retains exact replySegments across reload and retry;
   const seen = [];
   const f1 = page({
     storage: store,
-    writerText: source.output,
+    planText: replyPlan,
     beforeSend: context => {
       seen.push(context);
       return fail ? { acknowledged: false, reason: 'network down' } : { acknowledged: true };
@@ -86,9 +98,7 @@ test('A1: Reply failed Send retains exact replySegments across reload and retry;
   assert.equal(f1.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Ship the fix.' }), true);
   const c1 = f1.ctx.opcComposer.get();
   input(f1, source.source);
-  f1.q('.opc-note-write-full').click();
-  await c1.settled();
-  acceptBlocks(f1);
+  await f1.advance(1600); await settle(120);
   f1.q('.opc-note-save').click();
   await c1.settled();
   assert.equal(seen.length, 1);
@@ -113,11 +123,14 @@ test('A1: Reply failed Send retains exact replySegments across reload and retry;
   assert.equal(retrySeen.length, 1);
   assert.deepEqual(plain(retrySeen[0].replySegments), plain(firstSegs));
 
-  // Post-join edit on a failed quoted Reply pill invalidates segments to [] (never leaks quotes as null).
+  // Post-join edit on a failed quoted Reply pill invalidates the frozen payload; the fresh plan
+  // decides the new segments (a words-only plan carries none — never a stale quote).
   const editedSeen = [];
   let failOnce = true;
   const f3 = page({
-    writerText: source.output,
+    planText: (body, said) => said.includes('Added after failure.')
+      ? JSON.stringify({ blocks: [{ id: 'b1', kind: 'words', heading: 'Edited after failure', ranges: [[1, draftLineCount(said)]], glue: [] }], omit: [], feedback: null })
+      : replyPlan,
     beforeSend: context => {
       editedSeen.push(context);
       if (failOnce) { failOnce = false; return { acknowledged: false, reason: 'retry later' }; }
@@ -127,17 +140,24 @@ test('A1: Reply failed Send retains exact replySegments across reload and retry;
   assert.equal(f3.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Ship the fix.' }), true);
   const c3 = f3.ctx.opcComposer.get();
   input(f3, source.source);
-  f3.q('.opc-note-write-full').click();
-  await c3.settled();
-  acceptBlocks(f3);
+  await f3.advance(1600); await settle(120);
   f3.q('.opc-note-save').click();
   await c3.settled();
   const failed3 = Object.values(c3.state().pills).find(p => p.phase === 'failed');
+  assert.ok(failed3.meta.submittedPayload, 'the failed quoted Send froze its submitted payload');
+  const firstFailId = failed3.sendId;
   c3.type(failed3.id, failed3.text + '\n\nAdded after failure.');
+  const edited = c3.state().pills[failed3.id];
+  assert.equal(edited.meta.submittedPayload, undefined, 'edit invalidated the frozen payload');
+  assert.equal(edited.sendId, null, 'edit invalidated the retained send id');
   c3.send(failed3.id);
   await c3.settled();
   assert.equal(editedSeen.length, 2);
-  assert.deepEqual(plain(editedSeen[1].replySegments), []);
+  assert.equal(f3.state.plans.length, 2, 'the edited Send ran a fresh plan');
+  assert.notEqual(editedSeen[1].sendId, firstFailId, 'the edited Send uses a new send id');
+  assert.equal(editedSeen[1].replySegments, null, 'a words-only fresh plan carries no quote segments');
+  assert.ok(!editedSeen[1].text.includes('**↩ REPLY TO AN EARLIER MESSAGE.**'), 'stale quote segments leaked after edit');
+  assert.ok(editedSeen[1].text.includes('Added after failure.'));
 });
 
 // --------------------------------------------------------------------------- Item A2: Reply speaker from sender
@@ -177,7 +197,7 @@ test('A2: Reply names the real sender on non-Dan user turns instead of "my messa
   for (const tc of cases) {
     const sent = [];
     const f = page({
-      writerText: `${source.M}\n### Topic\nSummary of the item.\n${source.D}\n["Check this."]`,
+      planText: singleTurnPlan,
       beforeSend: context => { sent.push(context); return { acknowledged: true }; },
     });
     const turnKey = 'item:claude:sess1@' + tc.name.replace(/\W+/g, '-');
@@ -186,8 +206,7 @@ test('A2: Reply names the real sender on non-Dan user turns instead of "my messa
     assert.match(titleText, tc.expectTitle, `${tc.name}: title was ${titleText}`);
     const c = f.ctx.opcComposer.get();
     input(f, 'Check this.');
-    f.q('.opc-note-write-full').click();
-    await c.settled();
+    await f.advance(1600); await settle(120);
     f.q('.opc-note-save').click();
     await c.settled();
     assert.equal(sent.length, 1, tc.name);
@@ -397,7 +416,7 @@ test('ECRB13 F2a: absent/empty sender on user-role turns (including previously-s
     const sent = [];
     const f = page({
       item: 'A message from the user:\n[desk:DR-20261217-001] Desk ruling.',
-      writerText: `${source.M}\n### Topic\nSummary.\n${source.D}\n["Acknowledged."]`,
+      planText: singleTurnPlan,
       beforeSend: context => { sent.push(context); return { acknowledged: true }; },
     });
     const turnKey = 'item:claude:sess1@absent-' + label.replace(/\W+/g, '-');
@@ -411,8 +430,7 @@ test('ECRB13 F2a: absent/empty sender on user-role turns (including previously-s
     assert.doesNotMatch(f.q('.opc-note-title').textContent, /your message/, label);
     const c = f.ctx.opcComposer.get();
     input(f, 'Acknowledged.');
-    f.q('.opc-note-write-full').click();
-    await c.settled();
+    await f.advance(1600); await settle(120);
     f.q('.opc-note-save').click();
     await c.settled();
     assert.equal(sent.length, 1, label);
@@ -425,7 +443,7 @@ test('ECRB13 F2a: absent/empty sender on user-role turns (including previously-s
     const sent = [];
     const f = page({
       item: 'A message from the user:\n<task-notification>done</task-notification>',
-      writerText: `${source.M}\n### Task\nTask completed.\n${source.D}\n["Noted."]`,
+      planText: singleTurnPlan,
       beforeSend: context => { sent.push(context); return { acknowledged: true }; },
     });
     const turnKey = 'item:claude:sess1@task-notif';
@@ -439,8 +457,7 @@ test('ECRB13 F2a: absent/empty sender on user-role turns (including previously-s
     assert.match(f.q('.opc-note-title').textContent, /task notification’s message/);
     const c = f.ctx.opcComposer.get();
     input(f, 'Noted.');
-    f.q('.opc-note-write-full').click();
-    await c.settled();
+    await f.advance(1600); await settle(120);
     f.q('.opc-note-save').click();
     await c.settled();
     assert.match(sent[0].text, /This answers the message from task notification/);
@@ -451,7 +468,6 @@ test('ECRB13 F2a: absent/empty sender on user-role turns (including previously-s
   {
     const f = page({
       item: 'A message from the user:\nOld starred Desk message.',
-      writerText: `${source.M}\n### Old star\nSummary.\n${source.D}\n["Checked."]`,
     });
     const starKey = 'item:claude:sess1@old-star-no-sender';
     f.document.defaultView = f.ctx.window;
@@ -511,12 +527,15 @@ test('ECRB13 F2a: absent/empty sender on user-role turns (including previously-s
   }
 });
 
-test('ECRB13 F2b: readTurn isolates Reply block writer from subjectKind USER_HEAD regex on non-Dan and unrecorded turns', async () => {
-  const DAN_ADDITION = "THIS TIME THE TURN IS DAN'S OWN MESSAGE";
-  const CALL_ADDITION = 'THIS TIME THE TURN IS A TOOL CALL';
+test('ECRB13 F2b: readTurn isolates Reply block planner from subjectKind USER_HEAD regex on non-Dan and unrecorded turns', async () => {
+  const probe = page();
+  const USER_ADDITION = vm.runInContext('BLOCK_PLANNER_USER_TURN_ADDITION.reply', probe.ctx);
+  const CALL_ADDITION = vm.runInContext('BLOCK_PLANNER_CALL_ADDITION', probe.ctx);
+  assert.match(USER_ADDITION, /THE TURN IS DAN'S OWN MESSAGE/);
+  assert.match(CALL_ADDITION, /AT MOST ONE RELATED BLOCK/);
 
   // Non-Dan and unrecorded user-role turns with realistic note_context.py:107 'A message from the user:' header
-  // MUST NOT receive REPLY_WRITER_USER_ADDITION.
+  // MUST NOT receive BLOCK_PLANNER_USER_TURN_ADDITION.
   const nonDanCases = [
     ['Desk turn', { who: 'user', sender: 'cc-desk-1', senderLabel: 'Desk-12', speaker: 'You' }],
     ['watch/job turn', { who: 'user', sender: 'job:oc-check-in', speaker: 'You' }],
@@ -527,76 +546,68 @@ test('ECRB13 F2b: readTurn isolates Reply block writer from subjectKind USER_HEA
   for (const [name, openArgs] of nonDanCases) {
     const f = page({
       item: 'A message from the user:\n[desk:DR-20261217-001] Desk ruling body.',
-      writerText: `${source.M}\n### Topic\nSummary of the item.\n${source.D}\n["Follow up."]`,
+      planText: singleTurnPlan,
     });
     const turnKey = 'item:claude:sess1@writer-' + name.replace(/\W+/g, '-');
     assert.equal(f.ctx.opcReply.open({ star: { key: turnKey }, text: 'Desk body', ...openArgs }), true, name);
-    const c = f.ctx.opcComposer.get();
     input(f, 'Follow up.');
-    f.q('.opc-note-write-full').click();
-    await c.settled();
-    assert.equal(f.state.writers.length, 1, name);
+    await f.advance(1600); await settle(120);
+    assert.equal(f.state.plans.length, 1, name);
     assert.equal(
-      f.state.writers[0].system.includes(DAN_ADDITION),
+      f.state.plans[0].system.includes(USER_ADDITION),
       false,
-      `${name} must NOT receive REPLY_WRITER_USER_ADDITION`
+      `${name} must NOT receive BLOCK_PLANNER_USER_TURN_ADDITION`
     );
-    assert.equal(f.state.writers[0].system.includes(CALL_ADDITION), false, name);
+    assert.equal(f.state.plans[0].system.includes(CALL_ADDITION), false, name);
   }
 
-  // Positive control 1: explicit Dan App sender MUST receive REPLY_WRITER_USER_ADDITION.
+  // Positive control 1: explicit Dan App sender MUST receive BLOCK_PLANNER_USER_TURN_ADDITION.reply.
   {
     const f = page({
       item: 'A message from the user:\nShould we ship Friday?',
-      writerText: `${source.M}\n### Shipping\nDan asked whether to ship Friday.\n${source.D}\n["Yes, Friday."]`,
+      planText: singleTurnPlan,
     });
     const turnKey = 'item:claude:sess1@writer-dan';
     assert.equal(
       f.ctx.opcReply.open({ star: { key: turnKey }, who: 'user', sender: 'app:oc-manager-app', speaker: 'You', text: 'Should we ship Friday?' }),
       true
     );
-    const c = f.ctx.opcComposer.get();
     input(f, 'Yes, Friday.');
-    f.q('.opc-note-write-full').click();
-    await c.settled();
-    assert.equal(f.state.writers.length, 1);
-    assert.equal(f.state.writers[0].system.includes(DAN_ADDITION), true, 'explicit Dan sender receives REPLY_WRITER_USER_ADDITION');
+    await f.advance(1600); await settle(120);
+    assert.equal(f.state.plans.length, 1);
+    assert.equal(f.state.plans[0].system.includes(USER_ADDITION), true, 'explicit Dan sender receives BLOCK_PLANNER_USER_TURN_ADDITION');
   }
 
-  // Positive control 2: tool call (both who === 'call' and data.kind === 'call') receives REPLY_WRITER_CALL_ADDITION.
+  // Positive control 2: tool call (both who === 'call' and data.kind === 'call') receives BLOCK_PLANNER_CALL_ADDITION.
   for (const [label, opts, openArgs] of [
     ['who call', { kind: 'call', item: 'A tool call: Bash · ok\n\nInput:\n{"cmd":"ls"}\n\nOutput:\nok' }, { who: 'call', tool: 'Bash' }],
     ['data kind call', { kind: 'call', item: 'A tool call: Bash · ok\n\nInput:\n{"cmd":"ls"}\n\nOutput:\nok' }, { who: 'assistant' }],
   ]) {
     const f = page({
       ...opts,
-      writerText: `${source.M}\n### Bash call\nRan ls.\n${source.D}\n["Check exit code."]`,
+      planText: singleTurnPlan,
     });
     const turnKey = 'item:claude:sess1@writer-' + label.replace(/\W+/g, '-');
     assert.equal(f.ctx.opcReply.open({ star: { key: turnKey }, text: 'Tool call', ...openArgs }), true, label);
-    const c = f.ctx.opcComposer.get();
     input(f, 'Check exit code.');
-    f.q('.opc-note-write-full').click();
-    await c.settled();
-    assert.equal(f.state.writers.length, 1, label);
-    assert.equal(f.state.writers[0].system.includes(CALL_ADDITION), true, label);
-    assert.equal(f.state.writers[0].system.includes(DAN_ADDITION), false, label);
+    await f.advance(1600); await settle(120);
+    assert.equal(f.state.plans.length, 1, label);
+    assert.equal(f.state.plans[0].system.includes(CALL_ADDITION), true, label);
+    assert.equal(f.state.plans[0].system.includes(USER_ADDITION), false, label);
   }
 
   // Positive control 3: assistant turn receives neither addition.
   {
     const f = page({
       item: 'A message from the assistant:\nShipped the build.',
-      writerText: `${source.M}\n### Build\nAssistant reported shipping.\n${source.D}\n["Thanks."]`,
+      planText: singleTurnPlan,
     });
     const turnKey = 'item:claude:sess1@writer-assistant';
     assert.equal(f.ctx.opcReply.open({ star: { key: turnKey }, who: 'assistant', text: 'Shipped the build.' }), true);
-    const c = f.ctx.opcComposer.get();
     input(f, 'Thanks.');
-    f.q('.opc-note-write-full').click();
-    await c.settled();
-    assert.equal(f.state.writers.length, 1);
-    assert.equal(f.state.writers[0].system.includes(DAN_ADDITION), false);
-    assert.equal(f.state.writers[0].system.includes(CALL_ADDITION), false);
+    await f.advance(1600); await settle(120);
+    assert.equal(f.state.plans.length, 1);
+    assert.equal(f.state.plans[0].system.includes(USER_ADDITION), false);
+    assert.equal(f.state.plans[0].system.includes(CALL_ADDITION), false);
   }
 });

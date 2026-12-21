@@ -50,7 +50,7 @@ test('interactive picker Cancel clears the write job synchronously so an immedia
     const s = String(url);
     if (s.includes('/api/item-stars/note-context')) {
       return Promise.resolve(json({
-        schemaVersion: 1, kind: 'message', item: 'A message from the assistant:\nSubject.', history: '', after: '',
+        schemaVersion: 1, kind: 'message', item: 'A message from the assistant:\nSubject.', history: 'A message from the user:\nSubject.', after: '',
       }));
     }
     if (s === '/api/note-writer') {
@@ -61,8 +61,8 @@ test('interactive picker Cancel clears the write job synchronously so an immedia
     }
     return Promise.reject(new Error('unexpected ' + s));
   };
-  const E = f.ctx.opcNoteEditor, c = f.ctx.opcComposer.get(), key = 'item:sync-picker-cancel';
-  E.open({ title: '📝 Note · sync cancel', key, text: 'pricing', context: { item: key }, save: async () => true });
+  const E = f.ctx.opcNoteEditor, c = f.ctx.opcComposer.get(), key = 'session:claude:sync-picker-cancel';
+  E.open({ title: '📝 Note · sync cancel', key, text: 'pricing', context: { session: 'session:claude:sess1' }, save: async () => true });
   f.q('.opc-note-write').click();
   await settle(10);
   assert.equal(writes.length, 1);
@@ -97,7 +97,7 @@ test('interactive picker Cancel clears the write job synchronously so an immedia
   assert.equal(E.status(key), '');
 
   // Closing the window while the picker is open must not mark the row failed either.
-  E.open({ title: '📝 Note · sync cancel', key, text: 'pricing', context: { item: key }, save: async () => true });
+  E.open({ title: '📝 Note · sync cancel', key, text: 'pricing', context: { session: 'session:claude:sess1' }, save: async () => true });
   f.q('.opc-note-write').click();
   await settle(10);
   writes[3].reply({ schemaVersion: 1, text: '<<<NOTE-BLOCK>>>\nClose block.' });
@@ -117,7 +117,7 @@ test('open-window writer server refusal uses plain wording while closed backgrou
     const s = String(url);
     if (s.includes('/api/item-stars/note-context')) {
       return Promise.resolve(json({
-        schemaVersion: 1, kind: 'message', item: 'A message from the assistant:\nSubject.', history: '', after: '',
+        schemaVersion: 1, kind: 'message', item: 'A message from the assistant:\nSubject.', history: 'A message from the user:\nSubject.', after: '',
       }));
     }
     if (s === '/api/note-writer') {
@@ -129,8 +129,8 @@ test('open-window writer server refusal uses plain wording while closed backgrou
   };
   const E = f.ctx.opcNoteEditor, c = f.ctx.opcComposer.get();
   E.configure({ notify: (text, error) => said.push({ text, error }) });
-  const key1 = 'item:writer-409';
-  E.open({ title: '📝 Note · 💬 Answer', subtitle: 'This conversation', key: key1, text: 'pricing', context: { item: key1 }, save: async () => true });
+  const key1 = 'session:claude:writer-409';
+  E.open({ title: '📝 Note · 💬 Answer', subtitle: 'This conversation', key: key1, text: 'pricing', context: { session: 'session:claude:sess1' }, save: async () => true });
   f.q('.opc-note-write').click();
   await settle(10);
   writes[0].reply({ schemaVersion: 1, status: 'switching', error: 'a Claude account switch is in progress; try again once it settles' }, 409);
@@ -139,8 +139,8 @@ test('open-window writer server refusal uses plain wording while closed backgrou
   assert.equal(f.q('.opc-note-status').dataset.error, 'true');
   E.close();
 
-  const key2 = 'item:writer-bg-500';
-  E.open({ title: '📝 Note · 💬 Answer', subtitle: 'This conversation', key: key2, text: 'kept', context: { item: key2 }, save: async () => true });
+  const key2 = 'session:claude:writer-bg-500';
+  E.open({ title: '📝 Note · 💬 Answer', subtitle: 'This conversation', key: key2, text: 'kept', context: { session: 'session:claude:sess1' }, save: async () => true });
   f.q('.opc-note-ras').click();
   f.q('.opc-note-ras-write-full').click();
   await settle(10);
@@ -152,7 +152,7 @@ test('open-window writer server refusal uses plain wording while closed backgrou
   }
   await c.settled();
   assert.equal(E.status(key2), 'failed');
-  assert.match(said.at(-1).text, /^📝 Note · 💬 Answer \(This conversation\): The note writer failed: boom · words kept\. Open the note to save it again\.$/);
+  assert.match(said.at(-1).text, /^📝 Note · 💬 Answer: The note writer failed: boom · words kept\. Open the note to save it again\.$/);
   await c.destroy();
 });
 
@@ -166,8 +166,8 @@ test('background RA&S Refine failure prepends Refine & Save stopped while failed
   };
   f.ctx.opcRefineSettings = () => ({ provider: 'anthropic', model: 'fixture', apiKey: 'sk-test', thinking: 'medium', historyMode: 'whole', budgetKb: 50 });
 
-  const rasKey = 'item:ras-529';
-  E.open({ title: '📝 Note · item:ras-529', subtitle: 'Where it is', key: rasKey, text: 'saved before', context: { item: rasKey }, save: async () => true });
+  const rasKey = 'session:claude:ras-529';
+  E.open({ title: '📝 Note · session:ras-529', subtitle: 'Where it is', key: rasKey, text: 'saved before', context: { session: 'session:claude:sess1' }, save: async () => true });
   f.q('.opc-note-text').value = 'um failing note';
   f.q('.opc-note-text').fire('input');
   f.q('.opc-note-ras').click();
@@ -177,7 +177,7 @@ test('background RA&S Refine failure prepends Refine & Save stopped while failed
   await c.settled();
   assert.equal(E.status(rasKey), 'failed');
   assert.equal(said.at(-1).error, true);
-  assert.match(said.at(-1).text, /^Refine & Save stopped · 📝 Note · item:ras-529 \(Where it is\): Refine failed: HTTP 529 · words kept\. Open the note to save it again\.$/);
+  assert.match(said.at(-1).text, /^Refine & Save stopped · 📝 Note · session:ras-529: Refine failed: HTTP 529 · words kept\. Open the note to save it again\.$/);
   await c.destroy();
 });
 

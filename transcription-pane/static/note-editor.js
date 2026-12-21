@@ -168,6 +168,7 @@
   //   comment=The shared read-only message beside a note or Reply. Render the caller text or read the exact item independently of Refine; keep the established phone grow and keyboard-focus rules. Large text remains bounded for display only and never changes composer words.,
   // ]
   function messageView({ key, ref = null, text = '', excerpt = '', box, sheet = config.sheet, onText = null }) {
+    let boxEl = box || null;
     const node = el('section', 'opc-msg'), body = el('div', 'opc-msg-body'), content = el('div', 'opc-msg-content'), lead = el('div', 'opc-msg-lead'), said = el('p', 'opc-msg-said'), shown = el('div', 'opc-msg-text');
     const controller = new AbortController(), { signal } = controller;
     node.setAttribute('aria-label', 'The message'); node.dataset.state = 'reading'; node.dataset.opcNoHandles = ''; lead.hidden = said.hidden = true;
@@ -190,13 +191,13 @@
       });
     }
     body.addEventListener('pointerdown', event => {
-      if (sheet) { if (keyboardUp(box) && !event.target.closest?.('a')) event.preventDefault(); }
+      if (sheet) { if (boxEl && keyboardUp(boxEl) && !event.target.closest?.('a')) event.preventDefault(); }
       else if (event.target === body && event.offsetX >= body.clientWidth) event.preventDefault();
     });
     if (!sheet) body.addEventListener('click', event => {
       const range = body.ownerDocument.getSelection?.();
       if (event.target.closest?.('a') || (range && !range.isCollapsed)) return;
-      try { box.focus({ preventScroll: true }); } catch (_) {}
+      try { boxEl?.focus({ preventScroll: true }); } catch (_) {}
     });
     let grow = null;
     if (sheet) {
@@ -207,15 +208,15 @@
         grow.setAttribute('aria-label', large ? 'Smaller view of the message' : 'Larger view of the message');
       };
       grow.type = 'button'; paint(false);
-      grow.addEventListener('pointerdown', event => { if (keyboardUp(box)) event.preventDefault(); });
+      grow.addEventListener('pointerdown', event => { if (boxEl && keyboardUp(boxEl)) event.preventDefault(); });
       grow.addEventListener('click', () => {
         const panel = node.closest('.opc-note-panel'), large = panel.dataset.message !== 'large';
         panel.dataset.message = large ? 'large' : 'small'; paint(large);
-        if (box.selectionEnd === box.value.length) box.scrollTop = box.scrollHeight;
+        if (boxEl && boxEl.selectionEnd === boxEl.value.length) boxEl.scrollTop = boxEl.scrollHeight;
       });
       node.append(grow);
     }
-    return { node, lead, grow, top() { body.scrollTop = 0; }, abort() { controller.abort(); } };
+    return { node, lead, grow, setBox(el) { boxEl = el; }, top() { body.scrollTop = 0; }, abort() { controller.abort(); } };
   }
   function refineSettings() {
     for (const w of [globalThis, globalThis.parent]) {
@@ -831,13 +832,12 @@
     // session, saved-view, and plain notes stay untouched on the legacy Edit Note path below.
     if (noteContext?.item && globalThis.opcBlockPlanner?.mountTwoBox) {
       const counter = el('span', 'opc-note-count');
-      let boxRef = null;
       const shown = messageView({
         key: noteContext.item,
         ref: message?.ref,
         text: message?.text,
         excerpt: message?.excerpt,
-        get box() { return boxRef; },
+        box: null,
         onText: t => { state.messageText = t; },
       });
       const state = {
@@ -913,7 +913,7 @@
           }
         },
       });
-      boxRef = twoBox.textarea;
+      shown.setBox(twoBox.textarea);
       state.twoBox = twoBox;
       state.box = twoBox.textarea;
       state.layer = twoBox.layer;

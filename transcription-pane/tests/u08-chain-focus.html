@@ -18,7 +18,7 @@
     leafRef: null, fileEpoch: null, leafUuid: null, contextIdentity: null, status: 'authority', uuid: '11111111-1111-4111-8111-111111111111', source: 'host', scope: 'main',
     title: 'Inert chain Manager', executionId: 'cc-11111111-1111-4111-8111-111111111111', generation: 1, role: 'Manager', lifecycle: 'live', capabilities: {nativeInput: true, controls: true}};
   const libraries = ['vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'refine-view.js',
-    'opencode-manager.js', 'drafts.js', 'manager-order.js', 'edit-records.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js', 'reply.js'];
+    'opencode-manager.js', 'drafts.js', 'manager-order.js', 'edit-records.js', 'structure-pass.js', 'block-planner.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js', 'reply.js'];
   const json = (body, status = 200) => new Response(JSON.stringify(body), {status});
   async function boot(options = {}) {
     const frame = document.createElement('iframe'); document.body.append(frame); frames.push(frame);
@@ -92,7 +92,7 @@
     let hostWindow = e.w;
     if (host === 'framed session note') {
       hostWindow = e.child.contentWindow;
-      for (const name of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js']) { const s = hostWindow.document.createElement('script'); s.textContent = await asset(name); hostWindow.document.body.append(s); }
+      for (const name of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'structure-pass.js', 'block-planner.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js']) { const s = hostWindow.document.createElement('script'); s.textContent = await asset(name); hostWindow.document.body.append(s); }
     }
     hostWindow.opcNoteEditor.open({title: 'Chain note', text: '', key: host === 'framed session note' ? 'session:chain' : 'item:opencode:ses_chain001@msg_1', save: async () => true});
     return hostWindow.document.querySelector('.opc-note-editor textarea');

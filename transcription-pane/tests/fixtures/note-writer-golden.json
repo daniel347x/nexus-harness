@@ -50,26 +50,6 @@
         "sha256": "ab7037cbfa4039d9cccb27b98c970e5423353cb552f2b07128618e9c843462de",
         "bytes": 1868
       }
-    },
-    "reply-blank": {
-      "system": {
-        "sha256": "faa1303ae78b12f3f42811835898f5dc360a18ddf510f7dc954afd51fec565bc",
-        "bytes": 8787
-      },
-      "user": {
-        "sha256": "5a44fea3fa217769b3fbb0319b235a89369a920546c3d63b1bb18071bae60d52",
-        "bytes": 2266
-      }
-    },
-    "reply-instruction": {
-      "system": {
-        "sha256": "faa1303ae78b12f3f42811835898f5dc360a18ddf510f7dc954afd51fec565bc",
-        "bytes": 8787
-      },
-      "user": {
-        "sha256": "01c70883fa4cce24a065364a931034d0b482d9208566892bb5bc531f9ebe2587",
-        "bytes": 2309
-      }
     }
   }
 }

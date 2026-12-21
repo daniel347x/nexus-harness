@@ -30,18 +30,6 @@
       "open": { "context": { "session": "session:opencode:ses_golden2", "title": "  " } },
       "data": { "item": "", "history": "[USER]\nWhat is left?\n---\n[ASSISTANT]\nOnly the docs." },
       "existing": "just the open questions"
-    },
-    "reply-blank": {
-      "kind": "reply",
-      "key": "item:opencode:ses_replyGolden@msg_7",
-      "data": { "item": "A message from the assistant:\nThe retry bug is fixed. Pricing is open. We ship Friday unless the restart slips.", "history": "[USER]\nWhere are we?", "after": "[USER]\nThanks." },
-      "existing": ""
-    },
-    "reply-instruction": {
-      "kind": "reply",
-      "key": "item:opencode:ses_replyGolden@msg_7",
-      "data": { "item": "A message from the assistant:\nThe retry bug is fixed. Pricing is open. We ship Friday unless the restart slips.", "history": "", "after": "" },
-      "existing": "pricing and the retry fix; Friday, too soon?"
     }
   }
 }

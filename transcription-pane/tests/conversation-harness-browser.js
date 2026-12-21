@@ -44,8 +44,34 @@
     w.confirm=()=>true;
     // This exact provider URL becomes an in-memory fixture event, never a network request.
     // Every other nonfixture origin is rejected by makeReader.
-    w.fetch=(input,options)=>String(input)==='https://openrouter.ai/api/v1/chat/completions'?
-      transport.fetch('/__fixture__/refine',options):transport.fetch(input,options);
+    w.fetch=(input,options)=>{
+      const url=String(input);
+      if(url.startsWith('/api/item-stars/note-context')){
+        const q=Object.fromEntries(new URL(url,location.href).searchParams),key=q.key||'',session=key.startsWith('session:');
+        const item='A message from the assistant:\nThe noted item, whole.',history='[USER]\nEarlier turn.\n\n[ASSISTANT]\nEarlier answer.',after='[USER]\nA later turn.';
+        return Promise.resolve(new Response(JSON.stringify({schemaVersion:1,key,kind:session?'session':'message',item:session?'':item,
+          history,historyBoundaries:[{id:'h1',end:history.length}],historyTurns:1,historyBytes:history.length,
+          after:session?'':after,afterTurns:session?0:1,afterBytes:session?0:after.length,users:1,readAt:10,availability:'full',completeness:'full',
+          conversation:{backend:'claude',seq:session?null:7},unavailable:null}),{status:200,headers:{'Content-Type':'application/json'}}));
+      }
+      if(url!=='https://openrouter.ai/api/v1/chat/completions')return transport.fetch(input,options);
+      const raw=String(options?.body||'');
+      return transport.fetch('/__fixture__/refine',options).then(async res=>{
+        const data=await res.json().catch(()=>({}));
+        const body=JSON.parse(raw||'{}'),content=body?.messages?.at(-1)?.content;
+        const user=typeof content==='string'?content:(Array.isArray(content)?content.map(p=>p.text||'').join(''):'');
+        let text=data?.choices?.[0]?.message?.content ?? 'Refined fixture note — complete inert response.';
+        if(user.includes('STRUCTURE MODE'))text='[]';
+        else if(user.includes('<numbered-draft>')){
+          const m=user.match(/<numbered-draft>\n([\s\S]*?)\n<\/numbered-draft>/);
+          const lines=m?m[1].split('\n'):[],count=Math.max(1,lines.length);
+          const draft=m?lines.map(line=>line.replace(/^\d+ \| ?/,'')).join('\n').trim():'';
+          const glue=draft?[{find:draft,replace:'Refined fixture note — complete inert response.'}]:[];
+          text=JSON.stringify({blocks:[{id:'b1',kind:'words',heading:'Note',ranges:[[1,count]],glue}],omit:[],feedback:null});
+        }
+        return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:text}}]}),{status:res.status||200,headers:{'Content-Type':'application/json'}});
+      });
+    };
     // Startup's lazy frame request is recorded, then this same actual frame is populated by loadActualPage.
     // Nothing navigates to a production route or substitutes another page.
     const sessions=d.getElementById('claude-sessions-frame');
@@ -321,9 +347,19 @@
           if(action.text!==undefined){box.value=action.text;box.dispatchEvent(new box.ownerDocument.defaultView.Event('input',{bubbles:true}));}
         }else if(action.type==='noteSave'||action.type==='noteCancel'||action.type==='noteRefine'||action.type==='noteRAS'){
           const doc=device==='desktop'?editor.d:d;
-          const selector={noteSave:'.opc-note-save',noteCancel:'.opc-note-cancel',noteRefine:'.opc-note-refine',noteRAS:'.opc-note-ras'}[action.type];
-          const button=doc.querySelector(selector);if(!button)throw Error('actual note action missing: '+selector);button.click();
-          if(action.type==='noteRAS')doc.querySelector('.opc-note-ras-refine').click();
+          const twoBox=!!doc.querySelector('.opc-note-editor.opc-two-box');
+          if(action.type==='noteRefine'&&twoBox){
+            // The chat-turn note's Two-Box keeps manual Refine on the Alt+R shortcut only.
+            const box=doc.querySelector('.opc-note-text');if(!box)throw Error('actual note text box missing');
+            box.dispatchEvent(new box.ownerDocument.defaultView.KeyboardEvent('keydown',{key:'r',altKey:true,bubbles:true,cancelable:true}));
+          }else if(action.type==='noteRAS'&&twoBox){
+            // The chat-turn note's Two-Box Save runs the same background structure -> plan -> save flow.
+            const button=doc.querySelector('.opc-note-save');if(!button)throw Error('actual note action missing: .opc-note-save');button.click();
+          }else{
+            const selector={noteSave:'.opc-note-save',noteCancel:twoBox?'.opc-note-close':'.opc-note-cancel',noteRefine:'.opc-note-refine',noteRAS:'.opc-note-ras'}[action.type];
+            const button=doc.querySelector(selector);if(!button)throw Error('actual note action missing: '+selector);button.click();
+            if(action.type==='noteRAS')doc.querySelector('.opc-note-ras-refine').click();
+          }
           await sleep(10);
         }
         else if(action.type==='note'){

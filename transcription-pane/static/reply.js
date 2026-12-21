@@ -433,16 +433,12 @@
     destination.append(el('div', 'opc-reply-destination-text', 'This is an older Manager session. Do you still want to target it?'), destinationSwitch, destinationName);
 
     const help = config.sheet ? helpButton() : null;
-    // messageView needs the textarea reference; mountTwoBox creates textarea inside, so we wire a lightweight proxy or attach after?
-    // Even cleaner: create messageView with a getter or pass box after! Wait: messageView uses `box` only inside event handlers,
-    // so let's pass a tiny boxHolder or create messageView with a forward ref! Actually let's check messageView: it reads `box` inside pointerdown/click/grow handlers, never synchronously at construction.
-    let boxRef = null;
     const message = engine().messageView({
       key,
       ref: r.ref,
       text: texts.get(key),
       excerpt: r.turn.excerpt,
-      get box() { return boxRef; },
+      box: null,
       sheet: config.sheet,
       onText: t => texts.set(key, t),
     });
@@ -484,7 +480,7 @@
       },
       onPaintExtra: () => { if (view) paint(); },
     });
-    boxRef = twoBox.textarea;
+    message.setBox(twoBox.textarea);
 
     view = { key, box, twoBox, message, destination, destinationSwitch, destinationName, help: null };
     document.body.classList.add('opc-note-open');

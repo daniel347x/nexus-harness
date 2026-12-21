@@ -582,8 +582,8 @@ test('✕ Cancel send in each of its three paths: nothing is sent, the draft sta
 
 // The standard Refine's exact request (built request and HTTP body), hashed; recorded on main c453bfa0 before Leg 5,
 // re-recorded for the deliberate prompt changes since (heading guidance, the emoji grant, the "gonna" and "gotta" spelling fixes).
-// Re-recorded for Revision 2 ([ap:0WJZ5O]): request itself is unchanged; /api/note-writer body.user now carries semantic text blocks.
-const GOLDEN = { whole: '722ea065dddc03a6', chunk: 'e277ce0104a83e02', reply: '693506249cd339c3', note: 'e6515e122aae9a16', view: '11904e99697bcee3' };
+// Re-recorded for One-pass Refine ([ap:QXYKQJ]): reply uses unified REPLY_MODE_SPEAKING; whole, chunk, note, view unchanged.
+const GOLDEN = { whole: '722ea065dddc03a6', chunk: 'e277ce0104a83e02', reply: 'ea7672c2d981c98d', note: 'e6515e122aae9a16', view: '11904e99697bcee3' };
 test('the standard Refine request is byte for byte what main sent before the structure pass', async () => {
   const fresh = load(), c = fresh.core, p = fresh.parts;
   const turns = ['[USER]\nPlease look at the cache.', '[ASSISTANT]\nThe cache reads 97% from the second call 😀.', '[USER]\nGood; now the structure pass.'];
@@ -637,11 +637,11 @@ test('the structure request with a box\'s own context (Leg 15): the turn or the 
     assert.deepEqual(plain(S.request({ core, parts, draft, ...input, between: [] })), plain(req), name + ': an empty between is none');
   }
   const mode = vm.runInContext('REFINE_STRUCTURE_MODE_PREAMBLE', ctx);
-  const reply = core.replyContext({ turn: turns[1], after: turns[2], summary: 'The block he replies to.' });
+  const reply = core.replyContext({ turn: turns[1], after: turns[2] });
   const note = core.noteContext({ item: turns[1], after: turns[2], kind: 'item' });
   const cases = {
     // Reply-to's adapter: THE TURN and CHAT AFTER IT; REPLY MODE (its last block, how to clean the text) left out.
-    reply: { between: reply.between.slice(0, -1), has: ['THE TURN BEING REPLIED TO', 'CHAT AFTER THE TURN'], not: ['REPLY MODE', 'The block he replies to.'] },
+    reply: { between: reply.between.slice(0, -1), has: ['THE TURN BEING REPLIED TO', 'CHAT AFTER THE TURN'], not: ['REPLY MODE'] },
     // The note editor's: THE NOTED ITEM, CHAT AFTER IT and NOTE MODE (its heading guidance for notes is a structure rule).
     note: { between: note.between, has: ['THE NOTED ITEM', 'CHAT AFTER THE NOTED ITEM', 'NOTE MODE', 'HEADINGS IN A NOTE'], not: [] },
     // A string block works too.

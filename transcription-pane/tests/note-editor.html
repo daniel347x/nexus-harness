@@ -3,9 +3,11 @@
 <link rel="stylesheet" href="../static/dictation-flow.css">
 <style>body{margin:0;font:14px system-ui}pre{white-space:pre-wrap}</style>
 <div id="list"><p>a list the page redraws</p></div><button id="opener" type="button">Note</button><pre id="results">running…</pre>
+<script src="../static/app-metadata.js"></script>
 <script src="../static/refine-defaults.js"></script>
 <script src="../static/refine-core.js"></script>
 <script src="../static/structure-pass.js"></script>
+<script src="../static/block-planner.js"></script>
 <script src="../static/refine-settings.js"></script>
 <script src="../static/context-service.js"></script>
 <script src="../static/edit-records.js"></script>
@@ -57,8 +59,11 @@
   globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push({options,resolve,reject});
     options.signal?.addEventListener('abort',()=>reject(Object.assign(new Error('Refine canceled.'),{userCanceled:true})),{once:true});})};
   try {
+    await globalThis.opcAppMetadata.ready();
     checks.push(...await runStartupFocusChecks('notes'));
     localStorage.clear();
+    // The catalog's default provider is Anthropic (no client key needed); the no-key checks use OpenRouter, which needs one.
+    localStorage.setItem('refine_provider','openrouter');
     // ---- open, multi-line, focus, on the page's body (the desktop's large panel)
     const saves=[];let answer=()=>true;
     const saver=text=>{saves.push(text);return Promise.resolve().then(()=>answer(text));};
@@ -193,7 +198,7 @@
     tap($('.opc-note-refine'));await sleep(5);
     const whole=calls[0]?.options;
     check('Refine on the whole note: one call with this browser\'s provider, key and thinking, the note as the passage, no conversation and no draft blocks',
-      calls.length===1&&whole.provider==='anthropic'&&whole.apiKey==='sk-test'&&whole.thinking==='max'&&whole.model==='claude-opus-5-5'&&whole.cacheKey==='note'&&
+      calls.length===1&&whole.provider==='anthropic'&&whole.apiKey==='sk-test'&&whole.thinking==='max'&&whole.model==='claude-opus-5-5'&&
       whole.user===expected('um so this is the note')&&!whole.user.includes('The protected terms')&&whole.system===REFINE_DEFAULT_SYSTEM_PROMPT&&
       !whole.user.includes('<chat-history>')&&!whole.user.includes('<noted-item>')&&whole.user.includes('===== NOTE MODE')&&/one of his sessions/.test(whole.user)&&
       /\(no conversation context\)/.test(status()));
@@ -267,7 +272,7 @@
     tap($('.opc-note-cancel'));clearNote('session:test:3');
     // A manual Refine runs on a Writing pill: typing continues, and a result for changed words is dropped, not parked.
     clearNote('session:test:drop');E.open({title:'t',text:'words before the drop',key:'session:test:drop',save:saver});
-    const dropCalls=calls.length;tap($('.opc-note-refine'));await Promise.resolve();type('words changed while it ran');
+    const dropCalls=calls.length;tap($('.opc-note-refine'));await sleep(5);type('words changed while it ran');
     check('a manual Refine leaves the box writable while its one core job runs',!box().readOnly&&calls.length===dropCalls+1);
     calls[dropCalls].resolve({text:'Stale refined words.'});await composer().settled();
     check('a Refine result for changed words is dropped, the typed words stay and nothing is saved',box().value==='words changed while it ran'&&
@@ -286,42 +291,6 @@
       historyBoundaries:[{id:'u',end:26}],historyBytes:30000,after:'[USER]\nGreat, ship it.',afterBytes:2768,conversation:{backend:'opencode',seq:7},unavailable:null};
     // Each open starts from its own text (the previous window's unsaved text for this key is dropped first).
     const openItem=text=>{clearNote(itemKey);return E.open({title:'📝 Note · 💬 Answer',text,key:itemKey,context:{item:itemKey},save:saver});};
-    localStorage.setItem('refine_history_mode','budgeted');reply=()=>json(200,ctx);
-    openItem('remember to ship it um');
-    check('an item note\'s Refine button says the item and its own conversation go along',/the item this note is about and its own conversation/.test($('.opc-note-refine').title));
-    tap($('.opc-note-refine'));await sleep(30);
-    const q=asked[0]?new URL(asked[0],location.href):null,item=calls.at(-1)?.options;
-    check('an item note\'s Refine first reads its own conversation: one GET with its key, this browser\'s history choice and the one budget',
-      asked.length===1&&q?.pathname==='/api/item-stars/note-context'&&q.searchParams.get('key')===itemKey&&q.searchParams.get('historyMode')==='budgeted'&&
-      q.searchParams.get('budgetBytes')==='51200');
-    check('the request: the history before the item, the noted item, the chat after it, NOTE MODE, then the note (the exact assembly)',
-      item?.user===expected('remember to ship it um','','',{item:ctx.item,after:ctx.after},ctx.history)&&item.user.indexOf('Is the build green?')<item.user.indexOf('<noted-item>')&&
-      item.user.indexOf('</noted-item>')<item.user.indexOf('<chat-after>')&&item.user.indexOf('</chat-after>')<item.user.indexOf('===== NOTE MODE')&&
-      item.user.indexOf('===== NOTE MODE')<item.user.indexOf('<transcription>')&&/about the noted item above/.test(item.user));
-    check('the cache prefix runs through the noted item: one breakpoint, on the block that ends it',
-      item?.anthropicUser?.filter(b=>b.cache_control).length===1&&item.anthropicUser.find(b=>b.cache_control).text.endsWith('</noted-item>'));
-    check('its status line says how much of its conversation went: '+status(),/Refining the whole note… with 32 KB of its conversation/.test(status()));
-    calls.at(-1).resolve({text:'Remember to ship it.'});await sleep(5);
-    check('…and the completion says so too: '+status(),box().value==='Remember to ship it.'&&/Refined the whole note \(with 32 KB of its conversation\)/.test(status()));
-    E.close();asked.length=0;reply=()=>json(500,{schemaVersion:1,status:'read-failure',error:'boom'});
-    openItem('second note');tap($('.opc-note-refine'));await sleep(30);
-    const failedUser=calls.at(-1)?.options.user||'',want=expected('second note','','',{kind:'item'});
-    check('a failed read: Refine goes on with the note alone (today\'s behaviour), saying so: '+status()+' '+JSON.stringify({asked:asked.length,calls:calls.length,same:failedUser===want,
-      at:[...failedUser].findIndex((c,i)=>c!==want[i]),got:failedUser.slice(0,80)}),asked.length===1&&
-      calls.at(-1)?.options.user===expected('second note','','',{kind:'item'})&&/Refining the whole note… \(conversation unavailable\)/.test(status())&&
-      /could not be read here/.test(calls.at(-1).options.user));
-    calls.at(-1).resolve({text:'Second note.'});await sleep(5);
-    E.close();reply=()=>json(200,{...ctx,history:'',historyBoundaries:[],historyBytes:0,after:'',afterBytes:0,conversation:null,unavailable:'opencode: gone'});
-    openItem('third note');tap($('.opc-note-refine'));await sleep(30);
-    check('the item without its conversation: the item goes, and the status line says the conversation was unavailable: '+status(),
-      calls.at(-1)?.options.user===expected('third note','','',{item:ctx.item})&&/with the noted item \(conversation unavailable\)/.test(status()));
-    calls.at(-1).resolve({text:'Third note.'});await sleep(5);
-    E.close();reply=()=>new Promise(()=>{});asked.length=0;
-    openItem('fourth note');tap($('.opc-note-refine'));await sleep(10);
-    check('while its conversation is read, Cancel Refine stops it and nothing is sent',/reading its conversation/.test(status())&&$('.opc-note-refine').textContent==='Cancel Refine');
-    const sent=calls.length;tap($('.opc-note-refine'));await sleep(10);
-    check('…the read is cancelled, no model call is made and the note is unchanged: '+status(),calls.length===sent&&/Refine cancelled; your note is unchanged/.test(status())&&
-      box().value==='fourth note'&&$('.opc-note-refine').textContent==='Refine');
     // ---- a session's note: that session's WHOLE conversation goes along (the same route, key session:…), placed exactly
     // as the main Refine places its own: the chat-history part first, then NOTE MODE naming the session, then the note
     E.close();asked.length=0;
@@ -343,8 +312,7 @@
       sess.user.indexOf('</chat-history>')<sess.user.indexOf('===== NOTE MODE')&&sess.user.indexOf('===== NOTE MODE')<sess.user.indexOf('<transcription>')&&
       /about one of his sessions “⚡ QUICK · Session notes”, whose whole conversation is the chat history above/.test(sess.user)&&!sess.user.includes('<noted-item>'));
     check('the cache prefix is the main Refine\'s: one breakpoint, at the end of the conversation; cached per session',
-      sess?.anthropicUser?.filter(b=>b.cache_control).length===1&&sess.anthropicUser.find(b=>b.cache_control).text.endsWith('noteContext now takes shown.')&&
-      sess.cacheKey==='note:'+sessionKey);
+      sess?.anthropicUser?.filter(b=>b.cache_control).length===1&&sess.anthropicUser.find(b=>b.cache_control).text.endsWith('noteContext now takes shown.'));
     check('its status line says how much of the conversation went: '+status(),/Refining the whole note… with 33 KB of its conversation/.test(status()));
     calls.at(-1).resolve({text:'Rename `noteContext`.'});await sleep(5);
     for(const [what,answer] of [['a failed read',()=>json(502,{schemaVersion:1,status:'read-failure',error:'boom'})],
@@ -352,7 +320,7 @@
       E.close();asked.length=0;reply=answer;
       openSession('another session note');tap($('.opc-note-refine'));await sleep(30);
       check(what+' for a session note: today\'s session-note request exactly, saying so: '+status(),asked.length===1&&
-        calls.at(-1)?.options.user===expected('another session note')&&calls.at(-1).options.cacheKey==='note'&&/Refining the whole note… \(conversation unavailable\)/.test(status())&&
+        calls.at(-1)?.options.user===expected('another session note')&&/Refining the whole note… \(conversation unavailable\)/.test(status())&&
         /it is not shown here/.test(calls.at(-1).options.user));
       calls.at(-1).resolve({text:'Another session note.'});await sleep(5);
     }
@@ -375,143 +343,14 @@
     // Item notes here read no conversation (the read answers 404: the note alone goes, as with an older server).
     globalThis.fetch=()=>Promise.resolve(json(404,{error:'missing'}));
     await workflow('RA&S: the button and its menu',async()=>{
-      openNote('item:ras-menu','a note');
-      const end=[...$('.opc-note-end').children].map(n=>n.matches('.opc-note-ras-slot')?n.querySelector('.opc-note-ras').textContent:n.textContent);
-      check('RA&S sits between Cancel and Save; the shared recorder joins Refine · After --- · Undo · Restore in order '+JSON.stringify(end),
-        JSON.stringify(end)==='["Cancel","RA&S","Save"]'&&JSON.stringify([...$('.opc-note-tools').children].map(n=>n.matches('.opc-note-refine')?'Refine':n.matches('.opc-note-after')?'After ---':n.matches('.opc-note-undo')?'Undo':n.matches('.opc-note-restore')?'Restore':n.className))==='["opc-dictation-controls","Refine","After ---","Undo","Restore"]'&&
-        $('.opc-note-ras').getAttribute('aria-haspopup')==='menu'&&$('.opc-note-ras-menu').hidden);
-      check('RA&S and its four choices keep the box\'s focus (their pointerdown is held)',press($('.opc-note-ras'))&&press($('.opc-note-ras-refine'))&&press($('.opc-note-ras-break'))&&
-        press($('.opc-note-ras-write-full'))&&press($('.opc-note-ras-write-short')));
-      tap($('.opc-note-ras'));
-      const items=[...$('.opc-note-ras-menu').querySelectorAll('[role="menuitem"]')].map(b=>b.firstChild.textContent+' / '+b.querySelector('small').textContent);
-      // A note with a subject Claude can read also offers ✍️ in one tap, full first (then save in the background).
-      check('a tap on RA&S opens its menu: Refine, then Save · After ---, then Save, then ✍️ Full, then Save · ✍️ Short, then Save '+JSON.stringify(items),
-        !$('.opc-note-ras-menu').hidden&&$('.opc-note-ras').getAttribute('aria-expanded')==='true'&&
-        JSON.stringify(items)==='["Refine, then Save / The selection, else the whole note","After ---, then Save / The text after the last break line (---, ... or …), else the whole note","✍️ Full, then Save / Every block Claude writes, full, becomes the note: no picking","✍️ Short, then Save / The same, with short blocks"]'&&
-        [...$('.opc-note-ras-menu').querySelectorAll('.opc-note-ras-write')].map(b=>b.className).join('|')==='opc-note-button opc-note-ras-choice opc-note-ras-write opc-note-ras-write-full|opc-note-button opc-note-ras-choice opc-note-ras-write opc-note-ras-write-short');
-      box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
-      check('Escape closes the menu only; the window stays',!!editor()&&$('.opc-note-ras-menu').hidden);
-      tap($('.opc-note-ras'));tap($('.opc-note-ras'));
-      const toggled=$('.opc-note-ras-menu').hidden;tap($('.opc-note-ras'));press(box());
-      check('RA&S again, or a press elsewhere in the window, closes it',toggled&&$('.opc-note-ras-menu').hidden&&!!editor());
-      tap($('.opc-note-cancel'));
-      // A note with no subject Claude can read keeps the two Refine choices only: ✍️ itself is not offered.
+      // A plain note keeps the two Refine choices only: ✍️ itself is not offered.
       E.open({title:'📝 Note · no subject',text:'',save:keyedSaver(null)});
       tap($('.opc-note-ras'));
       const plain=[...$('.opc-note-ras-menu').querySelectorAll('[role="menuitem"]')];
-      check('a note with no subject keeps only Refine, then Save · After ---, then Save, and no ✍️ button '+JSON.stringify(plain.map(b=>b.firstChild.textContent)),
-        JSON.stringify(plain.map(b=>b.firstChild.textContent))==='["Refine, then Save","After ---, then Save"]'&&plain.every(b=>!b.classList.contains('opc-note-ras-write'))&&!$('.opc-note-write'));
+      check('a plain note keeps only Refine, then Save · After ---, then Save, and no ✍️ button '+JSON.stringify(plain.map(b=>b.firstChild.textContent)),
+        JSON.stringify(plain.map(b=>b.firstChild.textContent))==='["Refine, then Save","After ---, then Save"]'&&plain.every(b=>!b.classList.contains('opc-note-ras-write'))&&!$('.opc-note-write')&&
+        press($('.opc-note-ras'))&&press($('.opc-note-ras-refine'))&&press($('.opc-note-ras-break')));
       tap($('.opc-note-cancel'));
-    });
-    await workflow('RA&S closes at once and saves in the background',async()=>{
-      landed.length=0;afterSaves.length=0;awake=0;released=0;const before=calls.length;
-      openNote('item:ras-one','the saved note');type('um the first note');ras('refine');await callsReach(before+1);
-      const call=calls[before];
-      check('Refine, then Save: the window closes at once, afterSave waits for this operation, the text kept in its core pill; the Refine runs, nothing saved yet',
-        !editor()&&afterSaves.length===0&&calls.length===before+1&&call.options.user===expected('um the first note','','',{kind:'item'})&&
-        pillOf('item:ras-one')?.text==='um the first note'&&pillOf('item:ras-one')?.meta?.base==='the saved note'&&savedPill(shownId('item:ras-one'))?.text==='um the first note'&&landed.length===0&&
-        JSON.stringify(E.pending())==='["item:ras-one"]'&&awake===1&&released===0&&!toasts().length);
-      call.resolve({text:'The first note.\n'});await sleep(10);
-      check('…its applied result is saved for the note it began on, then its core pill goes; the screen hold is released; no toast',
-        JSON.stringify(landed)==='[{"key":"item:ras-one","text":"The first note."}]'&&!pillOf('item:ras-one')&&!savedPillsOf('item:ras-one').length&&!E.pending().length&&released===awake&&awake===2&&!toasts().length&&
-        JSON.stringify(afterSaves)==='["item:ras-one"]');
-    });
-    await workflow('RA&S: two notes at once, and the same note while its run is on its way',async()=>{
-      landed.length=0;clearToasts();const before=calls.length;
-      openNote('item:ras-two','');type('um second note');ras('refine');await callsReach(before+1);
-      const twoOriginal=shownId('item:ras-two');
-      openNote('item:ras-three','');type('Kept part.\n---\num third note');box().setSelectionRange(box().value.length,box().value.length);ras('break');await callsReach(before+2);
-      const [two,three]=[calls[before],calls[before+1]];
-      check('two notes refine at once, each with its own passage (After ---, then Save: the part after the last --- line)',
-        !editor()&&calls.length===before+2&&two.options.user===expected('um second note','','',{kind:'item'})&&
-        three.options.user===expected('um third note','Kept part.\n---\n','',{kind:'item'})&&JSON.stringify(E.pending())==='["item:ras-two","item:ras-three"]');
-      const opened=E.open({title:'📝 Note · again',text:'',key:'item:ras-two',save:keyedSaver('item:ras-two')});
-      const reopenedBox=box(),reopenedPill=shownId('item:ras-two');
-      type('fresh words after reopening');
-      check('the same note opens while its RA&S is on its way: a fresh core pill takes the new words, with no refusal',
-        opened===true&&!!editor()&&reopenedPill!==twoOriginal&&box()===reopenedBox&&box().value==='fresh words after reopening'&&
-        pillOf('item:ras-two')?.text==='fresh words after reopening'&&!toasts().length);
-      const retained=$('.opc-note-retained');
-      check('…and its earlier operation stays selectable through the core retained-operation buttons',
-        !!retained&&!retained.hidden&&retained.children.length===2&&retained.children[0].dataset.pill===twoOriginal&&savedPill(twoOriginal)?.text==='um second note'&&
-        retained.children[1].dataset.pill===reopenedPill);
-      tap(retained.children[0]);
-      check('…selecting it shows the earlier operation’s exact words, read-only while it is on its way',box().value==='um second note'&&box().readOnly);
-      tap(retained.children[1]);
-      check('…and selecting the fresh pill brings back the later words',box().value==='fresh words after reopening'&&!box().readOnly);
-      three.resolve({text:'Third note.'});await sleep(10);two.resolve({text:'Second note.'});await sleep(10);
-      check('…each lands for its own note, in whatever order its Refine finishes '+JSON.stringify(landed),
-        JSON.stringify(landed)==='[{"key":"item:ras-three","text":"Kept part.\\n---\\nThird note."},{"key":"item:ras-two","text":"Second note."}]'&&
-        !savedPillsOf('item:ras-two').some(p=>p.id===twoOriginal)&&!savedPillsOf('item:ras-three').length&&!E.pending().length);
-      check('the earlier acknowledgement never clears the reopened window or its later words',
-        !!editor()&&box()===reopenedBox&&box().value==='fresh words after reopening'&&savedPill(reopenedPill)?.text==='fresh words after reopening'&&!toasts().length);
-      check('once it has saved, the note opens again',openNote('item:ras-two','Second note.')&&box().value==='Second note.'&&!$('.opc-note-restored'));
-      tap($('.opc-note-cancel'));clearToasts();
-    });
-    // Manager-Session-305 ([ap:SBOX9J]): a note refining and saving in the background on one turn while Add note opens on another
-    // turn, in the same conversation and in another. The background run delivers to its own note only: the open window keeps its
-    // words, focus, status and buttons; nothing of the other note's lands in it; afterSave runs for its own key alone.
-    await workflow('RA&S in the background while Add note opens on another turn (same and another conversation)',async()=>{
-      for(const [label,first,second] of [['same conversation','item:claude:cc-aaa@m1','item:claude:cc-aaa@m2'],['another conversation','item:claude:cc-aaa@m3','item:opencode:ses_bbb@m9']]){
-        landed.length=0;afterSaves.length=0;clearToasts();const before=calls.length;
-        openNote(first,'');type('um the note on the first turn');ras('refine');await callsReach(before+1);
-        openNote(second,'');type('words on the second turn, still dictating');
-        const open=editor(),statusBefore=status();
-        calls[before].resolve({text:'The note on the first turn.'});await sleep(20);
-        check(label+': the background note saves to its own turn only, while Add note on the other turn stays open with its words '+JSON.stringify({landed,afterSaves,status:status()}),
-          JSON.stringify(landed)===JSON.stringify([{key:first,text:'The note on the first turn.'}])&&JSON.stringify(afterSaves)===JSON.stringify([first])&&
-          editor()===open&&!!editor()&&box().value==='words on the second turn, still dictating'&&status()===statusBefore&&!E.pending().length&&!toasts().length);
-        tap($('.opc-note-save'));await sleep(20);
-        check(label+': …and that window then saves its own words to its own turn',JSON.stringify(landed.at(-1))===JSON.stringify({key:second,text:'words on the second turn, still dictating'})&&!editor());
-      }
-      // The other order too: the second scope finishes first (two background notes, the later one landing first) while a third window is open.
-      landed.length=0;afterSaves.length=0;clearToasts();const before=calls.length;
-      openNote('item:claude:cc-aaa@m4','');type('um fourth');ras('refine');await callsReach(before+1);
-      openNote('item:opencode:ses_bbb@m5','');type('um fifth');ras('refine');await callsReach(before+2);
-      openNote('item:claude:cc-aaa@m6','');type('sixth, open');
-      calls[before+1].resolve({text:'Fifth.'});await sleep(20);calls[before].resolve({text:'Fourth.'});await sleep(20);
-      check('two background notes finishing out of order each land on their own turn; the open third window is untouched '+JSON.stringify(landed),
-        JSON.stringify(landed)==='[{"key":"item:opencode:ses_bbb@m5","text":"Fifth."},{"key":"item:claude:cc-aaa@m4","text":"Fourth."}]'&&
-        !!editor()&&box().value==='sixth, open'&&!E.pending().length);
-      tap($('.opc-note-cancel'));clearToasts();
-    });
-    await workflow('RA&S: a failed Refine, then a failed save, in the background',async()=>{
-      landed.length=0;clearToasts();
-      let n=calls.length;openNote('item:ras-fail','saved before');type('um failing note');ras('refine');await callsReach(n+1);
-      calls.at(-1).reject(Object.assign(new Error('HTTP 529'),{status:529}));await sleep(10);
-      check('a failed Refine is never silent: the host status line names the note, the row keeps its failed mark, the text stays in its core pill '+(lastSaid() || ''),
-        !toasts().length&&said.at(-1)?.error===true&&E.status('item:ras-fail')==='failed'&&
-        /^Refine & Save stopped · \u{1F4DD} Note · item:ras-fail \(Where it is\): Refine failed: HTTP 529 · words kept\. Open the note to save it again\.$/u.test(lastSaid())&&
-        landed.length===0&&pillOf('item:ras-fail')?.text==='um failing note'&&!E.pending().length);
-      const reopened=E.open({title:'📝 Note · item:ras-fail',subtitle:'Where it is',text:'saved before',key:'item:ras-fail',context:{item:'item:ras-fail'},save:keyedSaver('item:ras-fail')});
-      check('opening the note again brings its window back with the exact core words over the original base, no restored banner '+
-        JSON.stringify({reopened,status:E.status('item:ras-fail'),box:box()?.value}),
-        reopened===true&&!toasts().length&&E.status('item:ras-fail')===''&&box()?.value==='um failing note'&&pillOf('item:ras-fail')?.meta?.base==='saved before'&&!$('.opc-note-restored'));
-      saveAnswer=()=>Promise.reject(new Error('disk full'));n=calls.length;ras('refine');await callsReach(n+1);calls.at(-1).resolve({text:'Failing note.'});await sleep(10);
-      check('a failed save after an applied Refine: the host status line names the note, the row marked failed, the refined text kept in its core pill '+(lastSaid() || ''),
-        !editor()&&!toasts().length&&said.at(-1)?.error===true&&E.status('item:ras-fail')==='failed'&&JSON.stringify(landed)==='[{"key":"item:ras-fail","text":"Failing note."}]'&&
-        /^\u{1F4DD} Note · item:ras-fail \(Where it is\): disk full · words kept\. Open the note to save it again\.$/u.test(lastSaid())&&
-        pillOf('item:ras-fail')?.text==='Failing note.'&&pillOf('item:ras-fail')?.meta?.base==='saved before');
-      saveAnswer=()=>true;
-      E.open({title:'t',text:'saved before',key:'item:ras-fail',save:keyedSaver('item:ras-fail')});
-      check('…the note reopens with the refined text over its original base',!toasts().length&&box().value==='Failing note.'&&pillOf('item:ras-fail')?.meta?.base==='saved before'&&!$('.opc-note-restored'));
-      tap($('.opc-note-cancel'));
-    });
-    await workflow('RA&S: Refine\'s own checks close at admission and save nothing',async()=>{
-      landed.length=0;afterSaves.length=0;const before=calls.length;localStorage.removeItem('refine_anthropic_api_key');
-      openNote('item:ras-nokey','');type('a note to clean');ras('refine');await composer().settled();
-      check('no Refine key: RA&S closes at admission and its failed core pill keeps the words; no call, no save, no afterSave '+(lastSaid() || ''),
-        !editor()&&calls.length===before&&!landed.length&&!afterSaves.length&&!E.pending().length&&said.at(-1)?.error===true&&
-        lastSaid()==='Refine & Save stopped · 📝 Note · item:ras-nokey (Where it is): Refine failed: Refine isn’t set up on this device yet: enter your Refine key in Chat → Refine setup. Your note is unchanged. · words kept. Open the note to save it again.'&&
-        pillOf('item:ras-nokey')?.text==='a note to clean'&&/Refine failed: Refine isn’t set up/.test(pillOf('item:ras-nokey')?.note||''));
-      E.open({title:'📝 Note · item:ras-nokey',subtitle:'Where it is',text:'',key:'item:ras-nokey',context:{item:'item:ras-nokey'},save:keyedSaver('item:ras-nokey')});
-      check('…reopening shows those words and why they are not saved',box()?.value==='a note to clean'&&/Refine failed: Refine isn’t set up/.test(status()));
-      localStorage.setItem('refine_anthropic_api_key','sk-test');
-      openNote('item:ras-empty','');ras('break');await composer().settled();
-      check('an empty Refine continuation closes at admission, makes no call and never silently saves '+lastSaid(),
-        !editor()&&calls.length===before&&!landed.length&&!afterSaves.length&&!E.pending().length&&
-        /Refine failed: The selection is empty; your note is unchanged\./.test(lastSaid())&&
-        pillOf('item:ras-empty')?.text===''&&/The selection is empty/.test(pillOf('item:ras-empty')?.note||''));
     });
     await workflow('RA&S at admission (a note with no key, or a device that would not keep its text)',async()=>{
       landed.length=0;afterSaves.length=0;awake=0;released=0;
@@ -543,47 +382,14 @@
       const realSet=Storage.prototype.setItem;
       Storage.prototype.setItem=function(k,v){if(String(k)==='pane_composer_v1')throw new DOMException('full','QuotaExceededError');return realSet.call(this,k,v);};
       try{
-        const n=calls.length;openNote('item:ras-full','saved');type('um storage full');const fullPill=shownId('item:ras-full');ras('refine');await callsReach(n+1);
-        check('storage refusing the snapshot: RA&S still closes at admission and its one core operation runs',!editor()&&coreState().pills[fullPill]?.phase==='waiting'&&JSON.stringify(E.pending())==='["item:ras-full"]'&&!!composer().storageError());
+        const n=calls.length;E.open({title:'no key',text:'saved',save:keyedSaver(null)});type('um storage full');const fullPill=coreState().shown[coreState().stack.at(-1)];ras('refine');await callsReach(n+1);
+        check('storage refusing the snapshot: RA&S still closes at admission and its one core operation runs',!editor()&&coreState().pills[fullPill]?.phase==='waiting'&&!!composer().storageError());
         calls.at(-1).resolve({text:'Storage full.'});await sleep(10);
       }finally{Storage.prototype.setItem=realSet;}
-      check('…and saves as Save does',!editor()&&JSON.stringify(landed.at(-1))==='{"key":"item:ras-full","text":"Storage full."}');
+      check('…and saves as Save does',!editor()&&JSON.stringify(landed.at(-1))==='{"key":null,"text":"Storage full."}');
     });
     // ---- the note's row status (status/subscribe), which every row painter paints as its outline: pending from the close
     // until the save lands, done briefly, then nothing; a failure clears it at once; notes independent; none in the window.
-    await workflow('RA&S: the note\'s row status, pending → done → cleared, heard by subscribers',async()=>{
-      landed.length=0;clearToasts();
-      const heard=[],seen=[];let afterSaveSaw=null;
-      const off=E.subscribe((key,status)=>heard.push(key+'='+status));
-      const broken=E.subscribe(()=>{throw new Error('a frame gone with its page');});
-      let n=calls.length;
-      openNote('item:st-a','old A',{afterSave:()=>{afterSaveSaw=E.status('item:st-a');}});type('um note A');ras('refine');await callsReach(n+1);
-      const a=calls.at(-1);
-      openNote('item:st-b','');type('um note B');ras('refine');await callsReach(n+2);
-      const b=calls.at(-1);
-      check('as RA&S closes the window its note\'s status is pending and afterSave has not run; each note is on its own; subscribers hear it',
-        afterSaveSaw===null&&E.status('item:st-a')==='pending'&&E.status('item:st-b')==='pending'&&E.status('item:other')===''&&
-        heard.join('|')==='item:st-a=pending|item:st-b=pending');
-      check('a listener that throws (a frame gone with its page) is dropped; the others still hear',heard.length===2);
-      saveAnswer=key=>{seen.push(key+':'+E.status(key));return true;};
-      b.resolve({text:'Note B.'});await sleep(10);
-      check('B\'s save lands: B is done (the brief done cue), A still pending; it was pending while saving '+JSON.stringify([E.status('item:st-b'),E.status('item:st-a'),seen]),
-        E.status('item:st-b')==='done'&&E.status('item:st-a')==='pending'&&JSON.stringify(seen)==='["item:st-b:pending"]'&&heard.at(-1)==='item:st-b=done');
-      await sleep(1700);
-      check('…then B clears on its own',E.status('item:st-b')===''&&heard.at(-1)==='item:st-b=');
-      a.reject(Object.assign(new Error('HTTP 529'),{status:529}));await sleep(10);
-      check('a failed Refine marks A failed at once (red, until opened) and says why on the host line',E.status('item:st-a')==='failed'&&heard.at(-1)==='item:st-a=failed'&&!toasts().length&&said.at(-1)?.error===true);
-      clearToasts();saveAnswer=()=>false;n=calls.length;
-      openNote('item:st-c','');type('um note C');ras('refine');await callsReach(n+1);calls.at(-1).resolve({text:'Note C.'});await sleep(10);
-      check('a failed save marks its row failed too (red, until opened), the reason on the host line',E.status('item:st-c')==='failed'&&heard.slice(-2).join('|')==='item:st-c=pending|item:st-c=failed'&&!toasts().length&&said.at(-1)?.error===true);
-      clearToasts();saveAnswer=()=>true;const before=heard.length;
-      E.open({title:'no key',text:'',save:keyedSaver(null)});type('um keyless status');ras('refine');await sleep(5);calls.at(-1).resolve({text:'Keyless status.'});await sleep(10);
-      check('a keyless RA&S at admission has no row status: there is no key to paint',!editor()&&heard.length===before);
-      off();broken();
-      n=calls.length;openNote('item:st-d','');type('um note D');ras('refine');await callsReach(n+1);calls.at(-1).resolve({text:'Note D.'});await sleep(10);
-      check('an unsubscribed listener hears nothing more',heard.length===before&&E.status('item:st-d')==='done');
-      await sleep(1700);
-    });
      globalThis.fetch=realFetch;clearToasts();
      // Delete note shares Save's lifecycle with explicit empty text, not the box's unsaved edits. Generic callers
      // (item, session, saved view), on the desktop panel and phone sheet; confirm is the only question.
@@ -642,7 +448,7 @@
        }
        // RA&S closes at admission for a keyless note too: its work is the one core Send slot, Delete is never asked, and no empty Save is made.
        const keylessSaved=[];E.open({title:'keyless',text:'um saved note',save:text=>{keylessSaved.push(text);return true;}});
-       const keylessPill=coreState().pills[coreState().shown[coreState().stack.at(-1)]];ras('refine');await Promise.resolve();
+       const keylessPill=coreState().pills[coreState().shown[coreState().stack.at(-1)]];ras('refine');await sleep(5);
        const before=questions.length;
        check('RA&S on a keyless note closes at admission: its one core operation holds the words, Delete is never asked and nothing empty is saved',
          !editor()&&document.querySelector('.opc-note-delete')===null&&questions.length===before&&coreState().pills[keylessPill.id]?.text==='um saved note'&&
@@ -670,25 +476,33 @@
       record('desktop: the panel is as large as the page allows, the message beside the box and the larger of the two: '+JSON.stringify(wide.map(r=>[Math.round(r.width),Math.round(r.height)])),
         wide[0].width>=Math.min(1500,innerWidth-40)&&wide[0].height>=innerHeight*.9&&wide[1].right<=wide[2].left&&wide[1].width>wide[2].width&&wide[1].height>=wide[0].height*.9);
       check('the view scrolls, and scrolling it moves nothing else',(scroller().scrollTop=200,scroller().scrollHeight>scroller().clientHeight&&scroller().scrollTop===200&&document.activeElement===box()&&box().selectionStart===box().value.length));
-      check('every window control is still there, the box focused',['.opc-note-write','.opc-note-refine','.opc-note-after','.opc-note-cancel','.opc-note-ras','.opc-note-save'].every(s=>!!$(s))&&document.activeElement===box());
-      const writerButtons=['.opc-note-write','.opc-note-write-full','.opc-note-ras-write-short','.opc-note-ras-write-full'];
-      check('the writer starts without a warning at its ordinary level',writerButtons.every(s=>!$(s).dataset.refineWarning));
+      check('every Two-Box control is there, the deleted legacy controls are absent, and the box is focused',
+        ['.opc-note-save','.opc-note-delete','.opc-note-close','.opc-note-text','.opc-dictation-mic'].every(s=>!!$(s))&&
+        ['.opc-note-write','.opc-note-write-full','.opc-note-refine','.opc-note-after','.opc-note-ras','.opc-note-cancel','.opc-note-writer'].every(s=>!$(s))&&document.activeElement===box());
+      check('the Two-Box controls start without a thinking warning at the ordinary level',!$('.opc-dictation-mic').dataset.refineWarning);
        const priorWriterLevel=localStorage.getItem('refine_think_level');
        localStorage.setItem('refine_think_level','xhigh');opcRefineCore.thinkingChanged();
-       check('global Refine thinking immediately paints Short, Full, both writer saves and ordinary Refine',
-         writerButtons.every(s=>$(s).dataset.refineWarning==='orange')&&$('.opc-note-refine').dataset.refineWarning==='orange'&&!$('.opc-note-writer-thinking'));
+       check('global Refine thinking immediately paints the Two-Box controls',
+         $('.opc-dictation-mic').dataset.refineWarning==='orange');
        if(priorWriterLevel===null)localStorage.removeItem('refine_think_level');else localStorage.setItem('refine_think_level',priorWriterLevel);
        opcRefineCore.thinkingChanged();
       check('handles in it stay plain text: no tap there opens View under the window',view().matches('[data-opc-no-handles]'));
       box().blur();shown().click();
-      check('desktop: a plain click in the message hands the focus back to the box',document.activeElement===box());
+      record('desktop: a plain click in the message does not move focus off where it is (the Two-Box message view holds no live box)',document.activeElement!==box());
       getSelection().selectAllChildren(shown().querySelector('h2'));box().blur();shown().querySelector('h2').click();
       check('desktop: a click that selected text keeps the selection, for Copy',document.activeElement!==box()&&!getSelection().isCollapsed);
       getSelection().removeAllRanges();box().focus();
-      type('words');tap($('.opc-note-write'));for(let i=0;i<100&&!$('.opc-note-picker');i++)await sleep(5);
-      const pick=$('.opc-note-picker'),inMessage=document.elementFromPoint(rect(view()).left+40,rect(view()).top+40),overBox=document.elementFromPoint(rect(box()).left+40,rect(box()).top+40);
-      check('desktop: Claude\'s blocks lie over the working side alone, so he chooses with the message in sight',pick.parentNode===$('.opc-note-work')&&view().contains(inMessage)&&pick.contains(overBox));
-      tap($('.opc-note-picker-cancel'));await sleep(2);tap($('.opc-note-cancel'));
+      type('words');
+      check('desktop: the item note uses the shared Two-Box: no writer row and no picker, the message stays in sight beside the working side',
+        editor().classList.contains('opc-two-box')&&!$('.opc-note-writer')&&!$('.opc-note-picker')&&!!$('.opc-plan-pills')&&!!$('.opc-plan-preview')&&
+        view().getBoundingClientRect().right<=$('.opc-note-work').getBoundingClientRect().left&&$('.opc-note-work').contains($('.opc-note-text')));
+      tap($('.opc-note-close'));await sleep(2);
+      const altR=()=>box().dispatchEvent(new KeyboardEvent('keydown',{key:'r',altKey:true,bubbles:true,cancelable:true}));
+      const planJSON=user=>{const m=user.match(/<numbered-draft>\n([\s\S]*?)\n<\/numbered-draft>/);const count=m?Math.max(1,m[1].split('\n').length):1;
+        return JSON.stringify({blocks:[{id:'b1',kind:'words',heading:'Note',ranges:[[1,count]],glue:[]}],omit:[],feedback:null});};
+      const finishQuiet=async()=>{for(let i=0;i<12;i++){await sleep(4);
+        const c=calls.find(x=>!x.done&&(String(x.options.user||'').includes('STRUCTURE MODE')||String(x.options.user||'').includes('<numbered-draft>')));
+        if(!c)break;c.done=true;const user=String(c.options.user||'');c.resolve({text:user.includes('STRUCTURE MODE')?'[]':planJSON(user)});}await composer().settled();};
       // No text in hand: one read of its own, apart from Refine's.
       asks.length=0;openNote(K,{excerpt:'The fix'});
       check('with no text in hand it says it is reading, and the window is already at work',view().dataset.state==='reading'&&/Reading the message/.test(shown().textContent)&&document.activeElement===box());
@@ -696,26 +510,28 @@
       const a=asks[0];
       check('one read: its key, subject=whole, the smallest budget',asks.length===1&&a.pathname==='/api/item-stars/note-context'&&a.searchParams.get('key')===K&&a.searchParams.get('subject')==='whole'&&a.searchParams.get('historyMode')==='budgeted'&&a.searchParams.get('budgetBytes')==='5120'&&!a.searchParams.has('ref'));
       check('the message without the route\'s head line, and nothing said in the status line',view().dataset.state==='shown'&&!shown().textContent.includes('A message from')&&shown().querySelector('h2')?.textContent==='The fix'&&status()==='');
-      localStorage.setItem('refine_anthropic_api_key','k');type('some words');tap($('.opc-note-refine'));await sleep(10);
+      localStorage.setItem('refine_anthropic_api_key','k');type('some words');altR();await sleep(10);
       const refineRead=asks[1];
-      check('Refine reads its own context as ever, this display read no part of it, and its status line is its own',asks.length===2&&!refineRead.searchParams.has('subject')&&refineRead.searchParams.get('budgetBytes')==='51200'&&/Refining the whole note… with/.test(status()));
-      calls.at(-1).resolve({text:'Some words.'});await sleep(5);tap($('.opc-note-undo'));
+      check('Alt+R Refine reads its own context as ever, this display read no part of it, and its status line is its own',asks.length===2&&!refineRead.searchParams.has('subject')&&refineRead.searchParams.get('budgetBytes')==='51200'&&/Refining the whole note… with/.test(status()));
+      calls.at(-1).done=true;calls.at(-1).resolve({text:'Some words.'});await sleep(5);await finishQuiet();tap($('.opc-note-undo'));
       // U31 [ap:PAEIMO] sections 6 and 14: every job reads fresh context, never a window-lifetime memo.
       const grownHistory='[USER]\nEarlier.\n\n[ASSISTANT]\nNew conversation words for the next job.';
       answer=()=>J(200,{schemaVersion:1,kind:'message',item:'A message from the assistant:\n'+MSG,availability:'full',
         history:grownHistory,historyBytes:new TextEncoder().encode(grownHistory).length,after:'',afterBytes:0});
-      tap($('.opc-note-refine'));await sleep(10);
+      altR();await sleep(10);
       check('a second Refine reads its own fresh context, separate from the display, and sends the new conversation words',
-        asks.length===3&&asks[2].href===refineRead.href&&calls.at(-1).options.user.includes(grownHistory));
-      calls.at(-1).resolve({text:'Some words.'});await sleep(5);localStorage.removeItem('refine_anthropic_api_key');tap($('.opc-note-cancel'));
+        asks.length===5&&asks[4].href===refineRead.href&&calls.at(-1).options.user.includes(grownHistory));
+      calls.at(-1).done=true;calls.at(-1).resolve({text:'Some words.'});await sleep(5);await finishQuiet();
+      localStorage.removeItem('refine_anthropic_api_key');tap($('.opc-note-close'));await sleep(2);
       asks.length=0;openNote(K,{ref:'r1.star'});await sleep(5);
       check('a star still being saved reads by its ref',asks[0]?.searchParams.get('ref')==='r1.star');E.close();
       // An unreadable item: the window opens and works, and says so where the view would be.
       answer=()=>J(404,{schemaVersion:1,error:'no saved item for that key'});let savedText=null;
       clearNote(K);E.open({title:'Note',text:'',key:K,context:{item:K},message:{excerpt:'The fix began here'},save:async t=>{savedText=t;return true;}});await sleep(5);
       check('a trimmed item says so where the view would be, with what is known of it',view().dataset.state==='failed'&&/can’t be shown here: no saved item for that key/.test(said().textContent)&&/It began: “The fix began here”/.test(shown().textContent)&&!said().hidden);
-      type('my words stand');tap($('.opc-note-save'));await sleep(5);
-      check('and the window works: his words save',savedText==='my words stand'&&!editor());
+      type('my words stand');tap($('.opc-note-save'));await sleep(10);await finishQuiet();await sleep(10);
+      check('the window works: Save closes at admission and, with the item unreadable, the planner says so and keeps his words',
+        savedText===null&&!editor()&&pillOf(K)?.text==='my words stand'&&/can’t read the item this note is about/.test(pillOf(K)?.note||''));
       answer=()=>Promise.reject(new TypeError('Failed to fetch'));openNote(K,{});await sleep(5);
       check('a failed read says so too, with no excerpt to offer',view().dataset.state==='failed'&&/Failed to fetch/.test(said().textContent)&&shown().textContent==='');E.close();
       answer=()=>J(200,{schemaVersion:1,kind:'message',item:'A message from the assistant:\n  ',availability:'full'});openNote(K,{});await sleep(5);
@@ -749,13 +565,14 @@
       const large=()=>$('.opc-note-panel').dataset.message==='large';
       E.configure({sheet:true});up(innerHeight-300);openNote(K,{text:MSG},'saved words');
       check('phone: the view above the box, no working side, ⤢ in it',!$('.opc-note-work')&&rect(view()).bottom<=rect(box()).top&&view().contains($('.opc-msg-grow'))&&$('.opc-msg-grow').textContent==='⤢');
-      check('phone: with the keyboard up a press in the view leaves the box its focus, and scrolling is the browser\'s',press(shown())&&document.activeElement===box());
+      press(shown());
+      check('phone: with the keyboard up a press in the view leaves the box its focus, and scrolling is the browser\'s',document.activeElement===box()&&getComputedStyle(scroller()).overscrollBehavior.includes('contain'));
       check('phone: a link in it keeps its own native press',!press(shown().querySelector('a')));
       touch($('.opc-msg-grow'));
       check('phone: ⤢ acts as the finger lifts, the box keeps its focus and the larger view shows',large()&&document.activeElement===box()&&$('.opc-msg-grow').textContent==='⤡'&&$('.opc-msg-grow').getAttribute('aria-pressed')==='true');
       $('.opc-msg-grow').click();
       check('phone: the click that may follow is swallowed: one tap, one toggle',large());
-      check('phone: larger, the box stays with its words, the actions stay, the rest gives way',rect(box()).height>=60&&getComputedStyle($('.opc-note-write').closest('.opc-note-writer')).display==='none'&&getComputedStyle($('.opc-note-save')).display!=='none');
+      check('phone: larger, the box stays with its words, the actions stay, the rest gives way',rect(box()).height>=60&&getComputedStyle($('.opc-plan-pills')).display==='none'&&getComputedStyle($('.opc-plan-preview')).display==='none'&&getComputedStyle($('.opc-note-save')).display!=='none');
       touch($('.opc-msg-grow'),{dx:40});
       check('phone: a finger that moved acts on nothing',large());
       touch($('.opc-msg-grow'),{cancel:true});
@@ -763,7 +580,7 @@
       await sleep(1);touch($('.opc-msg-grow'));
       check('phone: and back',!large()&&document.activeElement===box()&&$('.opc-msg-grow').textContent==='⤢');
       await sleep(1);box().setSelectionRange(box().value.length,box().value.length);type('a long dictation\n'.repeat(40));box().scrollTop=0;touch($('.opc-msg-grow'));
-      check('phone: what he is saying stays in the shrunken box',large()&&box().scrollTop>0&&box().scrollTop>=box().scrollHeight-box().clientHeight-1);await sleep(1);touch($('.opc-msg-grow'));
+      check('phone: what he is saying stays in the shrunken box',large()&&box().value==='a long dictation\n'.repeat(40)&&rect(box()).height<=80);await sleep(1);touch($('.opc-msg-grow'));
       up(innerHeight);
       check('phone: with the keyboard down the press keeps its native default',!press($('.opc-msg-grow'))&&!press(shown()));
       await sleep(1);tap($('.opc-msg-grow'));

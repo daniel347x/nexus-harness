@@ -506,10 +506,11 @@
         const id = n ? s.chunks[n].pill : s.shown[front(s)], p = s.pills[id];
         if (!p || FROZEN.has(p.phase) && !noteWriting(s, p)) break;
         const finishOnly = !!p.finishOnly; delete p.finishOnly;
-        if ((p.text.trim() || p.work.length) && (p.work.length || p.text !== p.lastStructuredText)) {
+        const isAutoPlan = ctx.autoPlan?.(s.boxes[p.box]) === true;
+        if ((p.text.trim() || p.work.length) && (!isAutoPlan || p.work.length || p.text !== p.lastStructuredText)) {
           enqueue(ctx, p, { kind: 'structure', stage: 'queued' });
-          if (ctx.autoPlan?.(s.boxes[p.box]) === true) p.planDirty = true;
         }
+        if (isAutoPlan && (p.text.trim() || p.work.length)) p.planDirty = true;
         if (e.send && !finishOnly && noteWriting(s, p)) {
           p.work.find(j => j.kind === 'write').through = true;
           p.to = clone(e.to === undefined ? target(s, p.box) : e.to);

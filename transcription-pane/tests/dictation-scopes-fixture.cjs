@@ -97,7 +97,7 @@ function page(options = {}) {
     history: options.history ?? HISTORY, item: options.item ?? ITEM, after: options.after ?? AFTER,
     refineText: options.refineText ?? 'The cleaned dictated words are here.',
     structureOps: options.structureOps ?? [], saved: [], sends: [], notices: [], bodies: [], fetches: [],
-    dictation: [], tracks: [], nodes: [], contexts: [], gum: 0, writers: [], sendOptions: [], events: [],
+    dictation: [], tracks: [], nodes: [], contexts: [], gum: 0, writers: [], plans: [], sendOptions: [], events: [],
   };
   const document = { activeElement: null, hidden: false, addEventListener() {}, removeEventListener() {} };
   document.body = element('body', document); document.activeElement = document.body;
@@ -127,15 +127,24 @@ function page(options = {}) {
   } };
   const userText = body => (body.messages || []).map(m => typeof m.content === 'string' ? m.content : (m.content || []).map(b => b.text || '').join('')).join('\n')
     || (Array.isArray(body.user) ? body.user.map(b => b.text || '').join('') : String(body.user ?? ''));
-  // Read the real writer prompt prefixes after boot. Output allowance is shared by
-  // all inference jobs, so it cannot distinguish Refine from a block writer.
-  let writerSystems = [];
+  // Read the real writer and block-planner prompt prefixes after boot. Output allowance is shared by
+  // all inference jobs, so it cannot distinguish Refine from a block writer or block planner.
+  let writerSystems = [], plannerSystem = '';
   const systemText = body => {
     const content = body.system ?? body.messages?.find(message => message.role === 'system')?.content ?? '';
     return typeof content === 'string' ? content : content.map(part => part.text || '').join('');
   };
   const kindOf = body => userText(body).includes('STRUCTURE MODE') ? 'structure'
+    : plannerSystem && systemText(body).startsWith(plannerSystem) ? 'plan'
     : writerSystems.some(prefix => systemText(body).startsWith(prefix)) ? 'writer' : 'refine';
+  const defaultPlanFor = said => {
+    const m = said.match(/<numbered-draft>\n([\s\S]*?)\n<\/numbered-draft>/);
+    const count = m ? Math.max(1, m[1].split('\n').length) : 1;
+    return JSON.stringify({
+      blocks: [{ id: 'b1', kind: 'related', heading: 'Topic', summary: 'The assistant says the keyboard button stays big while idle.', ranges: [[1, count]], glue: [] }],
+      omit: [], feedback: null,
+    });
+  };
   const runKind = async (kind, said) => {
     if (kind === 'structure') {
       state.events.push('structure entered');
@@ -157,6 +166,12 @@ function page(options = {}) {
     if (u.startsWith('/api/note-writer') || u.startsWith('https://')) {
       const routed = u.startsWith('https://');
       const body = JSON.parse(text), said = userText(body), kind = kindOf(body);
+      if (kind === 'plan') {
+        state.plans.push(body); state.bodies.push({ kind: 'plan', text: said, body }); state.events.push('plan');
+        await options.beforePlan?.(body);
+        return { ok: true, status: 200, json: async () => envelope(routed,
+          typeof options.planText === 'function' ? options.planText(body, said) : options.planText ?? defaultPlanFor(said)) };
+      }
       if (kind === 'writer') {
         state.writers.push(body); state.events.push('writer');
         await options.beforeWriter?.(body);
@@ -185,14 +200,9 @@ function page(options = {}) {
     models: JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8')) } } };
   vm.createContext(ctx);
   vm.runInContext(['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'structure-pass.js',
-    'dictation.js', 'dictation-flow.js', 'note-editor.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'reply.js'].map(name => {
-      const source = read(name);
-      // Argument-contract tests expose the exact existing function; no production function body is replaced.
-      return name === 'reply.js' && options.exposeReplyChain
-        ? source.replace('globalThis.opcReply = Object.freeze({', 'globalThis.replyChainForTest = refineAndBlocks; globalThis.opcReply = Object.freeze({')
-        : source;
-    }).join('\n;\n'), ctx);
-  writerSystems = vm.runInContext('[NOTE_WRITER_SYSTEM_PROMPT, REPLY_WRITER_SYSTEM_ADDITION].map(text => text.split("{{block_mark}}")[0])', ctx);
+    'block-planner.js', 'dictation.js', 'dictation-flow.js', 'note-editor.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'reply.js'].map(name => read(name)).join('\n;\n'), ctx);
+  writerSystems = vm.runInContext('[NOTE_WRITER_SYSTEM_PROMPT].map(text => text.split("{{block_mark}}")[0])', ctx);
+  plannerSystem = vm.runInContext('BLOCK_PLANNER_SYSTEM_PROMPT.split("\\n")[0]', ctx);
   const structureClock = { now: () => c.t, timers: c };
   ctx.opcNoteEditor.configure({ structureClock, notify: (text, error) => state.notices.push({ text, error }) });
   ctx.opcReply.configure({ structureClock, prefix: 'test_replies_v1:',

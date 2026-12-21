@@ -26,14 +26,13 @@ vm.createContext(ctx);
 const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8'));
 vm.runInContext(read('refine-defaults.js') + '\n' + read('refine-settings.js'), ctx);
 ctx.opcModelDescriptors.hydrate({ schema_version: 1, models: catalog });
-vm.runInContext(read('context-service.js') + '\n' + read('edit-records.js') + '\n' + read('note-editor.js') + '\n' + read('reply.js') + '\n;globalThis.__texts = { addition: NOTE_WRITER_SHORT_ADDITION, ' +
-  'reminder: NOTE_WRITER_SHORT_REMINDER, system: NOTE_WRITER_SYSTEM_PROMPT, reply: REPLY_WRITER_SYSTEM_ADDITION, mark: NOTE_WRITER_BLOCK_MARK, draft: REPLY_DRAFT_MARK, ' +
-  'userNote: NOTE_WRITER_USER_ADDITION, userReply: REPLY_WRITER_USER_ADDITION, callNote: NOTE_WRITER_CALL_ADDITION, callReply: REPLY_WRITER_CALL_ADDITION, ' +
-  'callReminder: NOTE_WRITER_CALL_REMINDER, replyCallReminder: REPLY_WRITER_CALL_REMINDER, itemPreamble: NOTE_WRITER_ITEM_PREAMBLE, replyItemPreamble: REPLY_WRITER_ITEM_PREAMBLE };', ctx);
-const E = ctx.opcNoteEditor.engine, R = ctx.opcReply, T = ctx.__texts;
-// Each case as its own writer sends it: the note by writeNote's call, the reply by writeBlocks's (no mode: the call before short mode).
-const request = (c, mode) => c.kind === 'reply' ? R.blocksRequest(c.key, c.data, c.existing, mode)
-  : mode === undefined ? E.writerRequest(c.open, c.data, c.existing) : E.writerRequest(c.open, c.data, c.existing, { mode });
+vm.runInContext(read('context-service.js') + '\n' + read('edit-records.js') + '\n' + read('block-planner.js') + '\n' + read('note-editor.js') + '\n;globalThis.__texts = { addition: NOTE_WRITER_SHORT_ADDITION, ' +
+  'reminder: NOTE_WRITER_SHORT_REMINDER, system: NOTE_WRITER_SYSTEM_PROMPT, mark: NOTE_WRITER_BLOCK_MARK, ' +
+  'userNote: NOTE_WRITER_USER_ADDITION, callNote: NOTE_WRITER_CALL_ADDITION, ' +
+  'callReminder: NOTE_WRITER_CALL_REMINDER, itemPreamble: NOTE_WRITER_ITEM_PREAMBLE };', ctx);
+const E = ctx.opcNoteEditor.engine, T = ctx.__texts;
+// Each kept note-writer case (session/view/plain note path).
+const request = (c, mode) => mode === undefined ? E.writerRequest(c.open, c.data, c.existing) : E.writerRequest(c.open, c.data, c.existing, { mode });
 const digest = text => ({ sha256: crypto.createHash('sha256').update(text, 'utf8').digest('hex'), bytes: Buffer.byteLength(text, 'utf8') });
 
 if (process.env.GOLDEN === 'write') {
@@ -45,7 +44,7 @@ const GOLDEN = JSON.parse(fs.readFileSync(GOLDEN_FILE, 'utf8'));
 
 test('every case has its golden, and the golden no case', () => {
   assert.deepEqual(Object.keys(GOLDEN.cases).sort(), Object.keys(CASES).sort());
-  assert.ok(Object.keys(CASES).length >= 7);
+  assert.ok(Object.keys(CASES).length >= 5);
 });
 
 test('full mode is the base request byte for byte against its deliberately maintained golden', () => {
@@ -69,31 +68,12 @@ test('short mode is the full request plus exactly the two short texts, and nothi
 test('any mode but short is full', () => {
   const c = CASES['note-item-empty'], full = request(c, 'full');
   for (const mode of ['', 'SHORT', 'medium', null]) assert.deepEqual(E.writerRequest(c.open, c.data, c.existing, { mode }), full, String(mode));
-  assert.deepEqual(R.blocksRequest(CASES['reply-blank'].key, CASES['reply-blank'].data, '', 'tiny'), request(CASES['reply-blank'], 'full'));
 });
 
-test('a reply\'s short request keeps its source-backed rules without inheriting note classification, then the short addition', () => {
-  const short = request(CASES['reply-instruction'], 'short'), at = text => short.system.indexOf(text);
-  assert.equal(at(T.system.replaceAll('{{block_mark}}', T.mark)), -1);
-  assert.equal(at('THIS TIME THE BLOCKS ARE FOR A REPLY'), 0);
-  assert.ok(at('THIS TIME THE BLOCKS ARE FOR A REPLY') < at('THIS TIME: SHORT SUMMARIES'));
-  assert.ok(short.system.endsWith(T.addition) && short.system.includes('EVERY content block opens with its own heading') && short.system.includes(T.draft));
-  assert.ok(short.user.includes(T.mark + '\n### A few words naming the first topic') && short.user.endsWith(T.reminder));
-  // The shared short text is conditional: a note keeps its labels, a reply its heading and draft marker instead.
-  const words = short.system.replace(/\s+/g, ' ');
-  assert.ok(words.includes('A NOTE keeps its three fixed label lines exactly as given') &&
-    words.includes('A REPLY keeps its own shape instead: its ### heading, words-only marker when present') &&
-    words.includes('no note label lines at all') && words.includes('A reply\'s blocks are not notes: they carry no label lines'));
-});
-
-test('a reply\'s call reminder names its own first line, never a note\'s label', () => {
+test('a note call reminder names its label after the task', () => {
   const data = { kind: 'call', item: 'A tool call: Bash\n\nOutput:\n12 passed', history: '', after: '' }, reminder = T.callReminder.replaceAll('{{block_mark}}', T.mark);
-  const replyCall = R.blocksRequest(REPLY_KEY, data, 'does it hurt us?', 'short', 'call'), noteCall = sent({ open: NOTE_OPEN, data, existing: '' }, 'short', 'call');
-  const replyReminder = T.replyCallReminder.replaceAll('{{block_mark}}', T.mark);
-  for (const [r, tail] of [[replyCall, replyReminder], [noteCall, reminder]]) assert.ok(r.user.includes(tail) && r.user.indexOf(tail) > r.user.indexOf('===== YOUR TASK'), 'the subject-specific reminder, after the task');
-  assert.match(replyReminder, /If his entire message is on new\ntopics, write only words-only blocks, with no call summary/);
-  assert.ok(reminder.includes('a note\'s label line, or a reply\'s ### heading') && !reminder.includes('beginning with its label line'), reminder);
-  assert.ok(replyCall.system.includes('A reply\'s blocks are not notes: they carry no label lines'));
+  const noteCall = sent({ open: NOTE_OPEN, data, existing: '' }, 'short', 'call');
+  assert.ok(noteCall.user.includes(reminder) && noteCall.user.indexOf(reminder) > noteCall.user.indexOf('===== YOUR TASK'), 'the subject-specific reminder, after the task');
 });
 
 test('the short addition is one short addition asking what Dan asked, never a copy of the prompt', () => {
@@ -107,8 +87,8 @@ test('the short addition is one short addition asking what Dan asked, never a co
 
 // ---- The subject's kind: an assistant's message, Dan's own message, a tool call.
 // As writeNote and writeBlocks now call the composer: the kind read from the context (a session's note has none).
-const kindOf = c => c.kind === 'reply' ? E.subjectKind(c.data) : c.open.context.session ? null : E.subjectKind(c.data);
-const sent = (c, mode, kind = kindOf(c)) => c.kind === 'reply' ? R.blocksRequest(c.key, c.data, c.existing, mode, kind) : E.writerRequest(c.open, c.data, c.existing, { mode, kind });
+const kindOf = c => c.open.context.session ? null : E.subjectKind(c.data);
+const sent = (c, mode, kind = kindOf(c)) => E.writerRequest(c.open, c.data, c.existing, { mode, kind });
 // The server's own layout of a tool call's item (note_context.item_text, pinned by tests/test_note_context.py).
 const CALL_ITEM = 'A tool call: Bash · completed\nSummary: command: pytest -q tests\n\nInput:\n{"command":"pytest -q tests","timeout":600}\n\nOutput:\n12 passed in 3.2s';
 const CALL = { kind: 'call', item: CALL_ITEM, history: '[USER]\nRun the tests now.', after: '[ASSISTANT]\nAll twelve are green.' };
@@ -140,21 +120,16 @@ test('the subject\'s kind comes from the context the writer reads: a tool call, 
   assert.equal(E.subjectKind(null), 'assistant');
 });
 
-test('Dan\'s own message is the same request plus its one section, in the note and in the reply', () => {
+test('Dan\'s own message is the same request plus its one section in the note writer', () => {
   const note = E.writerRequest(NOTE_OPEN, USER, '', { mode: 'full' }), noteUser = sent({ open: NOTE_OPEN, data: USER, existing: '' }, 'full');
   assert.equal(E.subjectKind(USER), 'user');
   assert.deepEqual(plain(noteUser), { system: note.system + T.userNote, user: note.user });
   assert.ok(noteUser.user.includes('[ASSISTANT]\nThe retry fix is in.') && noteUser.user.includes('<subject>\nA message from the user:'), 'the conversation and the message as ever');
   const shortNote = sent({ open: NOTE_OPEN, data: USER, existing: '' }, 'short');
   assert.deepEqual(plain(shortNote), { system: note.system + T.userNote + T.addition, user: note.user + '\n\n' + T.reminder }, 'short: its addition last');
-  const reply = R.blocksRequest(REPLY_KEY, USER, 'Friday, too soon?', 'full'), replyUser = R.blocksRequest(REPLY_KEY, USER, 'Friday, too soon?', 'full', 'user');
-  assert.deepEqual(plain(replyUser), { system: reply.system + T.userReply, user: reply.user });
-  assert.ok(replyUser.system.indexOf(T.reply) === 0 && replyUser.system.endsWith(T.userReply));
   const words = s => s.replace(/\s+/g, ' ');
   for (const asked of ['DAN\'S OWN MESSAGE', 'what DAN said', '"Dan asked whether …"', 'Never word it as something the assistant or the Manager said', 'never answer or carry out'])
     assert.ok(words(T.userNote).includes(asked), 'note: ' + asked);
-  for (const asked of ['FOLLOWING IT UP', 'a follow-up to it', 'what DAN said', 'never "You said …"', 'which of his own earlier words he is coming back to', 'in its draft'])
-    assert.ok(words(T.userReply).includes(asked), 'reply: ' + asked);
 });
 
 test('a tool call: its input where the conversation before goes, its output where what followed goes, around the call; no conversation; one block', () => {
@@ -173,20 +148,14 @@ test('a tool call: its input where the conversation before goes, its output wher
   // Dan's own text still goes, as his words, before the task.
   const own = sent({ open: NOTE_OPEN, data: CALL, existing: 'flaky?' }, 'full');
   assert.ok(own.user.indexOf('<existing-note>\nflaky?\n</existing-note>') > own.user.indexOf(output) && own.user.indexOf('<existing-note>') < own.user.indexOf(task) && own.user.endsWith(reminder));
-  // The reply: its own forms, the same wrappers, one block with its heading and any draft.
-  const reply = R.blocksRequest(REPLY_KEY, CALL, 'does it hurt us?', 'full', 'call'), message = R.blocksRequest(REPLY_KEY, CALL, 'does it hurt us?', 'full');
-  assert.equal(reply.system, message.system + T.callReply);
-  assert.ok(reply.user.indexOf(input) >= 0 && reply.user.indexOf(input) < reply.user.indexOf('===== THE SUBJECT: the tool call Dan is replying to') && reply.user.indexOf(output) > reply.user.indexOf(subject) &&
-    reply.user.includes('<existing-note>\ndoes it hurt us?\n</existing-note>') && reply.user.includes('### A few words naming the first topic') && reply.user.endsWith(T.replyCallReminder.replaceAll('{{block_mark}}', T.mark)) &&
-    !reply.user.includes(T.replyItemPreamble.split('\n')[0]) && !reply.user.includes('Run the tests now.'), 'the reply\'s call request');
   const words = s => s.replace(/\s+/g, ' ');
   for (const asked of ['Never split a tool call into blocks', 'INPUT', 'OUTPUT', 'no conversation is sent', 'They are not background', 'never for you'])
-    for (const [name, text] of [['note', T.callNote], ['reply', T.callReply]]) assert.ok(words(text).includes(asked), name + ': ' + asked);
-  assert.ok(words(T.callNote).includes('Write EXACTLY ONE block') && words(T.callReply).includes('Write EXACTLY ONE summary block'));
-  assert.ok(words(T.callNote).includes('his own words come first in it') && words(T.callReply).includes('its ### heading first, and a draft of Dan\'s words'));
+    assert.ok(words(T.callNote).includes(asked), 'note: ' + asked);
+  assert.ok(words(T.callNote).includes('Write EXACTLY ONE block'));
+  assert.ok(words(T.callNote).includes('his own words come first in it'));
   // Neither section copies the prompt it adds to.
-  for (const line of [...T.system.split('\n'), ...T.reply.split('\n')].filter(l => l.length > 40))
-    for (const text of [T.userNote, T.userReply, T.callNote, T.callReply]) assert.ok(!text.includes(line), 'copied: ' + line);
+  for (const line of T.system.split('\n').filter(l => l.length > 40))
+    for (const text of [T.userNote, T.callNote]) assert.ok(!text.includes(line), 'copied: ' + line);
 });
 
 test('a tool call\'s parts are read from the server\'s layout, either section missing, and an output that mentions an Output section stays the output', () => {

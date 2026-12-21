@@ -1,20 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const {page, settle} = require('./dictation-scopes-fixture.cjs');
-
-test('the conversation Note page writer fixture uses exact source quotations and produces its one retained heading block', () => {
-  const source = fs.readFileSync(path.join(__dirname, 'conversation-notes.html'), 'utf8');
-  const literal = source.match(/phoneFixture\.writerText=('(?:[^'\\]|\\.)*');/)[1];
-  const output = Function('return ' + literal)(), f = page();
-  const blocks = f.ctx.opcReply.writerBlocks(output, 'thanks for the fix');
-  assert.deepEqual(JSON.parse(JSON.stringify(blocks)), [{
-    summary: '### The retry fix\n**What this answers:** the retry fix.',
-    draft: 'thanks for the fix',
-  }]);
-});
 
 test('the real Note Save closes at admission while its existing saver waits and keeps the exact one-snapshot submission until acknowledgement', async () => {
   const f = page(), key = 'item:claude:sess1@note-admission', c = f.ctx.opcComposer.get();

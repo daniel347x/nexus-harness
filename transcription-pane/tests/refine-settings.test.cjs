@@ -236,14 +236,14 @@ test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same 
     } };
   vm.createContext(phoneCtx);
   vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + SETTINGS_SOURCE
-    + '\n' + __u23Selection + '\n' + readSource('structure-pass.js') + '\n' + readSource('dictation.js') + '\n' + readSource('composer-core.js') + '\n' + readSource('composer.js') + '\n' + readSource('composer-view.js') + '\n' + readSource('phone-composer.js') + '\n' + readSource('composer-delivery.js') + '\n' + readSource('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', phoneCtx);
+    + '\n' + __u23Selection + '\n' + readSource('structure-pass.js') + '\n' + readSource('block-planner.js') + '\n' + readSource('dictation.js') + '\n' + readSource('composer-core.js') + '\n' + readSource('composer.js') + '\n' + readSource('composer-view.js') + '\n' + readSource('phone-composer.js') + '\n' + readSource('composer-delivery.js') + '\n' + readSource('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', phoneCtx);
   const phoneSettings = vm.runInContext('opcRefineResolver.resolveRefineSettings(resolverStorageLike(), "m")', Object.assign(phoneCtx, {
     resolverStorageLike: () => ({ getItem: (k) => phoneCtx.localStorage.getItem(k) }) }));
   // (m.js's own resolverStorage is internal; the same keys through the same resolver give the same answer.)
 
   // Note/Reply and Read Aloud: the engines' delegates over the same storage.
   const engineCtx = vm.createContext({ TextEncoder, console, localStorage: plainStorage(saved) });
-  vm.runInContext(readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + SETTINGS_SOURCE + '\n' + readSource('note-editor.js'), engineCtx);
+  vm.runInContext(readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + SETTINGS_SOURCE + '\n' + readSource('block-planner.js') + '\n' + readSource('note-editor.js'), engineCtx);
   const note = vm.runInContext('opcNoteEditor.engine.refineSettings()', engineCtx);
   const raCtx = vm.createContext({ btoa, localStorage: plainStorage(saved), crypto: globalThis.crypto, TextEncoder,
     AbortController, URLSearchParams, setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},

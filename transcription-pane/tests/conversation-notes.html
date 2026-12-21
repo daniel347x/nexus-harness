@@ -1,5 +1,6 @@
 <!doctype html><meta charset="utf-8"><title>Notes in the conversation: a starred or retained item's note on its own row and tool bar, the ✎ to the Edit Note window, the 📝 that starts one on a starred item, the reading position and Following kept — actual /m page and desktop viewer, inert stores</title>
 <style>body{margin:0}#phone{width:390px;height:844px;border:0}#desk{width:1100px;height:760px;border:0}pre{white-space:pre-wrap}</style>
+<script src="../static/app-metadata.js"></script>
 <iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
 <!-- stageb:retired-assets --><script>
 /* Stage B: the retired V1 assets answer an empty 200 so a fixture never injects a 404 page as script or markup. */
@@ -25,10 +26,18 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
 (async()=>{
   const checks=[],progress=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,running:true,checks},null,2);},record=(name,ok)=>{checks.push({name,passed:!!ok});progress();},check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  await globalThis.opcAppMetadata.ready();
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   // ---- the item store, as /api/item-stars answers: the active index, retained entries' notes, a note on either.
   const store=()=>({stars:{},retained:{},posts:[],gets:[],rev:1,archives:{},meta:{},gate:null});
   const route=(S,url,init)=>{
+    if(String(url).includes('/api/item-stars/note-context')){
+      const q=new URL(url,location.href).searchParams,key=q.get('key')||'',session=key.startsWith('session:'),item='A message from the assistant:\nThe noted item, whole.',
+        history=session?'[USER]\nHistory for '+key:'[USER]\nEarlier question for '+key,after=session?'':'[ASSISTANT]\nA later answer.';
+      return {status:200,data:{schemaVersion:1,key,kind:session?'session':'message',item:session?'':item,history,historyBoundaries:[{id:'h1',end:history.length}],
+        historyTurns:1,historyBytes:history.length,after,afterTurns:session?0:1,afterBytes:after.length,users:1,readAt:10,availability:'full',completeness:'full',
+        conversation:{backend:'claude',seq:session?null:7},unavailable:null}};
+    }
     if(String(url).includes('/api/marks/item-favorites')){
       let next=init;
       if(init?.method==='POST' && init.body){const packed=JSON.parse(init.body);if(packed.set){const key=Object.keys(packed.set)[0];next={...init,body:JSON.stringify({schemaVersion:1,key,...packed.set[key]})};}}
@@ -105,7 +114,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const contextService = await read('context-service.js');
-    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, conversationModel, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marksJs, itemStars, editRecords, noteEditor, noteCSS, draftsJs, replyJs, replyCSS, opcLoaderStructurePass, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'conversation.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../static/tool-preview-core.js', '../static/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'drafts.js', 'reply.js', 'reply.css', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'phone-composer.js', 'composer-delivery.js', 'drafts.css', 'dictation-flow.css'].map(read));
+    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, conversationModel, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marksJs, itemStars, editRecords, noteEditor, noteCSS, draftsJs, replyJs, replyCSS, opcLoaderStructurePass, opcBlockPlanner, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'conversation.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../static/tool-preview-core.js', '../static/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'drafts.js', 'reply.js', 'reply.css', 'structure-pass.js', 'block-planner.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'phone-composer.js', 'composer-delivery.js', 'drafts.css', 'dictation-flow.css'].map(read));
     // ================================================================ the phone (/m): Manager A (noted rows), Manager B
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ub='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const manager=(uuid,title,created)=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
@@ -119,6 +128,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     window.phoneFixture={A,B,EA:CA.E,EB:CB.E,requests:[],errors:[],writerText:''};
     const mock=`
       const fixture=parent.phoneFixture;
+      Object.defineProperty(window,'opcAppMetadata',{configurable:true,value:parent.opcAppMetadata});
       addEventListener('error',e=>fixture.errors.push(e.message));
       addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,300)));
       const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
@@ -151,7 +161,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+opcLoaderDraftsCss+noteCSS+opcLoaderFlowCss+replyCSS+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,editRecords,noteEditor,replyJs,marksJs,itemStars,draftsJs,conversationReader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,conversationModel,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,editRecords,noteEditor,replyJs,marksJs,itemStars,draftsJs,conversationReader,opcLoaderStructurePass,opcBlockPlanner,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,conversationModel,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
@@ -340,29 +350,34 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       const realCore=w.opcRefineCore,held=[];w.localStorage.setItem('refine_anthropic_api_key','sk-test');
       w.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>held.push({options,resolve,reject}))};
       const ras=text=>{const box=editor().querySelector('textarea');box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));
-        editor().querySelector('.opc-note-ras').click();editor().querySelector('.opc-note-ras-refine').click();};
+        editor().querySelector('.opc-note-save').click();};
+      const planFor=(call,replacement)=>{const u=call.options.user||'',m=u.match(/<numbered-draft>\n([\s\S]*?)\n<\/numbered-draft>/),lines=m?m[1].split('\n'):[],count=Math.max(1,lines.length),
+        draft=m?lines.map(l=>l.replace(/^\d+ \| ?/,'')).join('\n').trim():'';
+        return {text:JSON.stringify({blocks:[{id:'b1',kind:'words',heading:'Note',ranges:[[1,count]],glue:[{find:draft,replace:replacement}]}],omit:[],feedback:null})};};
       const style=node=>node?w.getComputedStyle(node).outlineStyle:'';
       try{
         const k3=CB.E[3].star.key,k1=CB.E[1].star.key,r3=()=>rowOf('B message 3'),r1=()=>rowOf('B message 1');
         const add3=()=>headAdd(r3()),line3=()=>r3()?.querySelector(':scope > .opc-item-note'),line1=()=>r1()?.querySelector(':scope > .opc-item-note');
         r3().querySelector(':scope > .m-head > .m-star').click();await until(()=>PS.stars[k3]&&shownAdd(add3()),'B 3 starred');
-        add3().click();await until(()=>editor(),'B 3 window');ras('um a first note on B three');await until(()=>held.length===1,'B 3 refine');
+        add3().click();await until(()=>editor(),'B 3 window');ras('um a first note on B three');await until(()=>held.length===1,'B 3 structure');
         const pending=!editor()&&add3().dataset.notePending==='pending'&&style(add3())==='dashed'&&shownAdd(add3())&&!shownLine(line3());
         const was=add3();
         el('managers').querySelector('[data-execution-id="'+A.executionId+'"]').click();await until(()=>settled()&&rowOf('last answer'),'Manager A again');
         el('managers').querySelector('[data-execution-id="'+B.executionId+'"]').click();await until(()=>settled()&&r3(),'Manager B again');await sleep(30);
         const rebuilt=add3()!==was&&add3().dataset.notePending==='pending'&&style(add3())==='dashed'&&shownAdd(add3());
         await change(w,PS,()=>{PS.stars[k1]={kind:'message',role:'assistant',session:CB.session,label:{title:'Manager B'},pinned_at:1760000700,excerpt:'B message 1',note:'B one, before'};});
-        line1().querySelector('.opc-item-note-edit').click();await until(()=>editor(),'B 1 window');ras('um B one, refined');await until(()=>held.length===2,'B 1 refine');
+        line1().querySelector('.opc-item-note-edit').click();await until(()=>editor(),'B 1 window');ras('um B one, refined');await until(()=>held.length===2,'B 1 structure');
         const two=line1().dataset.notePending==='pending'&&style(line1())==='dashed'&&add3().dataset.notePending==='pending'&&!rowOf('B message 5').querySelector('[data-note-pending]');
-        held[0].resolve({text:'Note on B three.'});await until(()=>shownLine(line3())&&noteText(line3())==='Note on B three.','B 3 landed');
+        held[0].resolve({text:'[]'});await until(()=>held.length===3,'B 3 plan');held[2].resolve(planFor(held[2],'Note on B three.'));
+        await until(()=>shownLine(line3())&&noteText(line3())==='Note on B three.','B 3 landed');
         const done=line3().dataset.notePending==='done'&&style(line3())==='solid'&&!shownAdd(add3())&&line1().dataset.notePending==='pending';
         await sleep(1700);
         const cleared=!line3().dataset.notePending&&style(line3())==='none'&&line1().dataset.notePending==='pending';
-        held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));await until(()=>line1().dataset.notePending==='failed','red failed row');await sleep(10);
+        held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));await until(()=>held.length===4,'B 1 plan');held[3].reject(Object.assign(new Error('HTTP 529'),{status:529}));
+        await until(()=>line1().dataset.notePending==='failed','red failed row');await sleep(10);
         const phoneStatus=(d.getElementById('m-status')||d.getElementById('status')||d.getElementById('sessions-notice'))?.textContent||'';
-        const failed=line1().dataset.notePending==='failed'&&noteText(line1())==='B one, before'&&!d.querySelector('.opc-note-toast')&&/HTTP 529/.test(phoneStatus);
-        record('phone: RA&S outlines the row\'s 📝 (a first note) or note line while it refines and saves, also once the row is rebuilt; each row on its own; the brief done cue, then nothing; a failed Refine keeps the row marked failed (red) with the reason on the status line, no toast '+
+        const failed=line1().dataset.notePending==='failed'&&noteText(line1())==='B one, before'&&!d.querySelector('.opc-note-toast')&&/HTTP 529/.test(phoneStatus)&&/block planner failed/.test(phoneStatus);
+        record('phone: Two-Box Save in a chat-turn note outlines the row\'s 📝 (a first note) or note line while structure, plan and save run, also once the row is rebuilt; each row on its own; the brief done cue, then nothing; a failed plan keeps the row marked failed (red) with the reason on the status line, no toast '+
           JSON.stringify({pending,rebuilt,two,done,cleared,failed}),pending&&rebuilt&&two&&done&&cleared&&failed);
       }catch(e){record('phone: the pending outline on conversation rows: '+(e.message || e),false);}
       finally{w.opcRefineCore=realCore;w.localStorage.removeItem('refine_anthropic_api_key');if(editor())w.opcNoteEditor.close();}
@@ -464,6 +479,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     window.deskFixture={E1:C1.E,E2:C2.E,errors:[],requests:[],history:url=>archivePage(DS,url),archive:H1};
     const dmock=`
       window.fixture=parent.deskFixture;
+      Object.defineProperty(window,'opcAppMetadata',{configurable:true,value:parent.opcAppMetadata});
       addEventListener('error',e=>fixture.errors.push(e.message));
       addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
       Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
@@ -496,7 +512,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     `;
     const desk=document.getElementById('desk');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,seenLatest,defaults,core,refineSettings + '\n' + contextService,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,editRecords,noteEditor,marksJs,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,seenLatest,defaults,core,refineSettings + '\n' + contextService,opcLoaderStructurePass,opcBlockPlanner,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,editRecords,noteEditor,marksJs,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),vp=de('history-viewport');
@@ -615,7 +631,10 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       const realCore=dw.opcRefineCore,held=[];dw.localStorage.setItem('refine_anthropic_api_key','sk-test');
       dw.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>held.push({options,resolve,reject}))};
       const ras=text=>{const box=deditor().querySelector('textarea');box.value=text;box.dispatchEvent(new dw.Event('input',{bubbles:true}));
-        deditor().querySelector('.opc-note-ras').click();deditor().querySelector('.opc-note-ras-refine').click();};
+        deditor().querySelector('.opc-note-save').click();};
+      const planFor=(call,replacement)=>{const u=call.options.user||'',m=u.match(/<numbered-draft>\n([\s\S]*?)\n<\/numbered-draft>/),lines=m?m[1].split('\n'):[],count=Math.max(1,lines.length),
+        draft=m?lines.map(l=>l.replace(/^\d+ \| ?/,'')).join('\n').trim():'';
+        return {text:JSON.stringify({blocks:[{id:'b1',kind:'words',heading:'Note',ranges:[[1,count]],glue:[{find:draft,replace:replacement}]}],omit:[],feedback:null})};};
       const style=node=>node?dw.getComputedStyle(node).outlineStyle:'';
       const savedList=dd.createElement('section');
       savedList.style.cssText='position:fixed;left:-1000px;top:0;width:300px;height:500px';
@@ -626,7 +645,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         r3().querySelector('.event-label > .opc-rail > .event-star').click();await until(()=>DS.stars[k3]&&dshown(add3()),'E 3 starred');
         dw.opcItemStars.openList({host:savedList,scope:'all'});
         const saved=k=>savedList.querySelector('[data-key="'+k+'"]'),listRow=saved(k3);
-        add3().click();await until(()=>deditor(),'E 3 window');ras('um a first note on E three');await until(()=>held.length===1,'E 3 refine');
+        add3().click();await until(()=>deditor(),'E 3 window');ras('um a first note on E three');await until(()=>held.length===1,'E 3 structure');
         const pending=!deditor()&&add3().dataset.notePending==='pending'&&style(add3())==='dashed'&&dshown(add3())&&!shownLine(line3());
         const listPending=saved(k3)===listRow&&listRow?.dataset.notePending==='pending'&&!listRow.querySelector('.opc-stars-note-text');
         const was=add3();
@@ -634,20 +653,22 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u2));await until(()=>dapi.state.session?.uuid===u2&&!dapi.state.loading&&r3(),'session 2 again');await sleep(40);
         const rebuilt=add3()!==was&&add3().dataset.notePending==='pending'&&style(add3())==='dashed'&&dshown(add3());
         await change(dw,DS,()=>{DS.stars[k1]={kind:'message',role:'assistant',session:C2.session,label:{title:'Manager-Session-2'},pinned_at:1760000700,excerpt:'E message 1',note:'E one, before'};});
-        line1().querySelector('.opc-item-note-edit').click();await until(()=>deditor(),'E 1 window');ras('um E one, refined');await until(()=>held.length===2,'E 1 refine');
+        line1().querySelector('.opc-item-note-edit').click();await until(()=>deditor(),'E 1 window');ras('um E one, refined');await until(()=>held.length===2,'E 1 structure');
         const two=line1().dataset.notePending==='pending'&&style(line1())==='dashed'&&add3().dataset.notePending==='pending';
         const peer=saved(k1);
-        held[0].resolve({text:'Note on E three.'});await until(()=>shownLine(line3())&&noteText(line3())==='Note on E three.','E 3 landed');
+        held[0].resolve({text:'[]'});await until(()=>held.length===3,'E 3 plan');held[2].resolve(planFor(held[2],'Note on E three.'));
+        await until(()=>shownLine(line3())&&noteText(line3())==='Note on E three.','E 3 landed');
         const done=line3().dataset.notePending==='done'&&style(line3())==='solid'&&!dshown(add3())&&line1().dataset.notePending==='pending';
-        record('U19 matrix: a background RA&S acknowledgement changes just its keyed saved note, while the other run stays pending',
+        record('U19 matrix: a background Two-Box Save acknowledgement changes just its keyed saved note, while the other run stays pending',
           listPending&&saved(k3)===listRow&&saved(k1)===peer&&listRow.querySelector('.opc-stars-note-text')?.textContent.includes('Note on E three.')&&
           listRow.dataset.notePending==='done'&&peer?.dataset.notePending==='pending');
         await sleep(1700);
         const cleared=!line3().dataset.notePending&&line1().dataset.notePending==='pending';
-        held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));await until(()=>line1().dataset.notePending==='failed','red failed row');await sleep(10);
+        held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));await until(()=>held.length===4,'E 1 plan');held[3].reject(Object.assign(new Error('HTTP 529'),{status:529}));
+        await until(()=>line1().dataset.notePending==='failed','red failed row');await sleep(10);
         const deskStatus=(dd.getElementById('m-status')||dd.getElementById('status')||dd.getElementById('sessions-notice'))?.textContent||'';
-        const failed=line1().dataset.notePending==='failed'&&noteText(line1())==='E one, before'&&!dd.querySelector('.opc-note-toast')&&/HTTP 529/.test(deskStatus);
-        record('desktop: RA&S outlines the row\'s 📝 (a first note) or note line while it refines and saves, also once the rows are rebuilt; each row on its own; the brief done cue, then nothing; a failed Refine keeps the row marked failed (red) with the reason on the status line, no toast '+
+        const failed=line1().dataset.notePending==='failed'&&noteText(line1())==='E one, before'&&!dd.querySelector('.opc-note-toast')&&/HTTP 529/.test(deskStatus)&&/block planner failed/.test(deskStatus);
+        record('desktop: Two-Box Save in a chat-turn note outlines the row\'s 📝 (a first note) or note line while structure, plan and save run, also once the rows are rebuilt; each row on its own; the brief done cue, then nothing; a failed plan keeps the row marked failed (red) with the reason on the status line, no toast '+
           JSON.stringify({pending,rebuilt,two,done,cleared,failed}),pending&&rebuilt&&two&&done&&cleared&&failed);
       }catch(e){record('desktop: the pending outline on conversation rows: '+(e.message || e),false);}
       finally{dw.opcItemStars.closeList();savedList.remove();dw.opcRefineCore=realCore;dw.localStorage.removeItem('refine_anthropic_api_key');if(deditor())dw.opcNoteEditor.close();}
@@ -656,7 +677,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     // fixture has not had; the test page stands in for it, with the real Edit Note engine, loaded after the viewer's own
     // checks (their rows were built without a reply view, as a frame with no editor page builds them).
     check('desktop: with no reply view in the page around the frame, no row carries an ↩',!dd.querySelector('.event-reply'));
-    for(const src of [defaults,core,refineSettings + '\n' + contextService,editRecords,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,noteEditor,replyJs]){const s=document.createElement('script');s.textContent=src;document.head.append(s);}
+    for(const src of [defaults,core,refineSettings + '\n' + contextService,editRecords,opcBlockPlanner,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,noteEditor,replyJs]){const s=document.createElement('script');s.textContent=src;document.head.append(s);}
     document.head.insertAdjacentHTML('beforeend','<style>'+noteCSS+replyCSS+'</style>');
     const DR=globalThis.opcReply;
     await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u1));

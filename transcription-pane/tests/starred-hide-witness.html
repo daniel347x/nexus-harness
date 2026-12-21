@@ -81,10 +81,10 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const contextService = await read('context-service.js');
-    const [html,conversationReader,app,defaults,refineCore,refineSettings,refineView,historyHTML,model,viewer,historyCSS,marksJs,itemStars,marked,purify,markdown,seenLatest,toolReading,managerOrder,mhtml,mcss,mapp,editRecords,noteEditor,noteCSS,glareCSS,highlighter,diffView,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all([
+    const [html,conversationReader,app,defaults,refineCore,refineSettings,refineView,historyHTML,model,viewer,historyCSS,marksJs,itemStars,marked,purify,markdown,seenLatest,toolReading,managerOrder,mhtml,mcss,mapp,editRecords,noteEditor,noteCSS,glareCSS,highlighter,diffView,opcLoaderStructurePass,opcLoaderBlockPlanner,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all([
       'index.html','conversation-reader.js','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','sessions.html','conversation.js','sessions.js','sessions.css','marks.js','item-stars.js',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','seen-latest.js','tool-reading.js','manager-order.js',
-      'm.html','m.css','m.js','edit-records.js','note-editor.js','note-editor.css','glare.css','vendor/highlight.min.js','diff-view.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','drafts.css','dictation-flow.css'].map(read));
+      'm.html','m.css','m.js','edit-records.js','note-editor.js','note-editor.css','glare.css','vendor/highlight.min.js','diff-view.js','structure-pass.js','block-planner.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','drafts.css','dictation-flow.css'].map(read));
     const historyJS=model+'\n'+viewer;
     const sharedBase=new URL('../static/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
@@ -216,7 +216,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const phone=document.getElementById('phone');
     phone.srcdoc=mhtml.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+mcss+opcLoaderDraftsCss+noteCSS+opcLoaderFlowCss+glareCSS+'</style></head>')
       .replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[witnessScript('phone'),phoneMock,marked,purify,markdown,shared,preview,toolReading,highlighter,diffView,defaults,refineCore,refineSettings + '\n' + contextService,refineView,seenLatest,editRecords,noteEditor,marksJs,itemStars,conversationReader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,model,
+      .replace('</body>',()=>[witnessScript('phone'),phoneMock,marked,purify,markdown,shared,preview,toolReading,highlighter,diffView,defaults,refineCore,refineSettings + '\n' + contextService,refineView,seenLatest,editRecords,noteEditor,marksJs,itemStars,conversationReader,opcLoaderStructurePass,opcLoaderBlockPlanner,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,model,
         mapp+'\nfixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     await new Promise(r=>phone.onload=r);await sleep(120);
     const pw=phone.contentWindow,pd=pw.document;

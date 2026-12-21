@@ -93,7 +93,11 @@ function deepFreeze(value) {
 function apply(p, event, label) {
   if (p.state) deepFreeze(p.state);
   const before = p.state;
-  const out = ComposerCore.reduce(before, event, { sendId: () => 'saved-id-' + (++p.sends) });
+  const out = ComposerCore.reduce(before, event, {
+    sendId: () => 'saved-id-' + (++p.sends),
+    backgroundStructure: box => box.kind === 'reply',
+    autoPlan: box => box.kind === 'reply',
+  });
   if (out.refused && out.state !== before) throw new Error('A refusal changed the state: ' + out.refused);
   const entry = {
     label,
@@ -134,6 +138,22 @@ function answer(p, act) {
   if (job.kind === 'chunk') return { type: 'jobDone', pill: pill.id, jobId: job.id, result: tidy(job.passage) };
   if (job.kind === 'refine') return { type: 'jobDone', pill: pill.id, jobId: job.id, result: tidyAll(job.passage) };
   if (job.kind === 'structure') return { type: 'jobDone', pill: pill.id, jobId: job.id, result: structureOps(pill.text) };
+  if (job.kind === 'plan') {
+    const snap = job.base ?? pill.text;
+    const n = Math.max(1, snap.split('\n').length);
+    return {
+      type: 'jobDone', pill: pill.id, jobId: job.id,
+      result: {
+        ok: true,
+        plan: {
+          snapshotText: snap,
+          blocks: [{ id: 'b1', kind: 'related', heading: 'The cache', summary: 'the cache missed because the prompt prefix changed.', danText: snap, ranges: [[1, n]] }],
+        },
+        selectedById: { b1: true },
+        activeBlockId: 'b1',
+      },
+    };
+  }
   if (job.kind === 'write') return { type: 'jobDone', pill: pill.id, jobId: job.id, result: WRITER_BLOCKS.slice() };
   if (job.kind === 'send') {
     const already = deliver(p, pill);
@@ -308,22 +328,20 @@ const WALKTHROUGHS = [
       { label: '⏎ Send this chunk', ev: { type: 'chunk' } },
       { label: 'Run all background work', world: { do: 'all' } },
     ] },
-  { id: 'reply', title: '7 · Reply: dictation feeds the reply',
-    story: 'Today Reply’s 🎙 acts like a normal chat message. Here Reply is one more box: its pills are its instruction and its blocks, the one recorder writes into the pill in front, and Send goes to the turn’s Manager as one reply.',
-    watch: 'The main chat’s yellow pill never gets a word. Words said while the block writer runs open their own pill in the Reply, so the old holding box needs no code of its own. Send joins the Reply’s pills into one message.',
+  { id: 'reply', title: '7 · Reply: dictation feeds one-pass speaking box and planner',
+    story: 'Reply is one uncropped speaking-box pill: the one recorder writes chunks into it, idle structure and block-planner passes keep its planned pills current, and Send delivers to the turn’s Manager as one reply.',
+    watch: 'The main chat’s yellow pill never gets a word. Later spoken chunks append into the same speaking box and re-plan when idle; Send goes at once when clean.',
     steps: [
       { label: '↩ Open Reply on the 10:41 message', ev: MAIN_REPLY },
       { label: '🎙 Record', ev: { type: 'record' } },
       { label: 'Say “summarize the caching part and ask why it missed”', ev: { type: 'say', words: 'summarize the caching part and ask why it missed' } },
       { label: '⏸ Pause', ev: { type: 'pause' } },
       { label: 'Run all background work', world: { do: 'all' } },
-      { label: '✍️ Write blocks', ev: { type: 'write', pill: 'p2' } },
       { label: '▶ Resume', ev: { type: 'resume' } },
       { label: 'Say “and thank it for the fix”', ev: { type: 'say', words: 'and thank it for the fix' } },
       { label: '⏸ Pause', ev: { type: 'pause' } },
-      { label: 'The block writer finishes', world: { do: 'finish', pill: 'p2' } },
       { label: 'Run all background work', world: { do: 'all' } },
-      { label: 'Send the reply', ev: { type: 'send', pill: 'p3' } },
+      { label: 'Send the reply', ev: { type: 'send', pill: 'p2' } },
       { label: 'The Manager receives it', world: { do: 'all' } },
     ] },
   { id: 'note', title: '8 · A note while recording',

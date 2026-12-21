@@ -21,8 +21,8 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const names=['index.html','m.html','conversation.js','conversation-reader.js','app.js','m.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','opencode-manager.js',
       'drafts.js','status-toast.js','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','manager-order.js','seen-latest.js','edit-records.js','note-editor.js','reply.js','conversation-selection.js'];
     const assets=Object.fromEntries(await Promise.all(names.map(async n=>[n,await read(n)])));
-    const loaderPhoneDeps=await Promise.all(['structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js'].map(n=>read(n)));
-    const desktopReplyNames=['structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','composer-delivery.js'];
+    const loaderPhoneDeps=await Promise.all(['structure-pass.js','block-planner.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js'].map(n=>read(n)));
+    const desktopReplyNames=['structure-pass.js','block-planner.js','dictation.js','composer-core.js','composer.js','composer-view.js','composer-delivery.js'];
     const desktopReplyAssets=Object.fromEntries(await Promise.all(desktopReplyNames.map(async n=>[n,await read(n)])));
     const uuid='11111111-1111-4111-8111-111111111111',sid='ses_aaaaaaaaaaaaAAAAAAAAAAAAAA';
     const native={schemaVersion:1,backend:'claude',source:'host',role:'Manager',scope:'main',uuid,executionId:'cc-'+uuid,generation:1,

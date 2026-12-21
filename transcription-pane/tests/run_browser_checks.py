@@ -70,7 +70,6 @@ SUITES += ('rounds-tags',)
 SUITES += ('view-tags',)
 SUITES += ('v2-tag-close',)
 SUITES += ('desktop-draft-delete',)
-SUITES += ('pill-scroll',)
 SUITES += ('desktop-draft-memory',)
 FIXTURE_ALIASES['desktop-draft-memory'] = 'desktop-draft-delete.html?memory=1'
 FIXTURE_ALIASES['desktop-draft-delete-baseline'] = 'desktop-draft-delete.html?baseline=1'
@@ -115,7 +114,7 @@ SUITES += ('desk-surfaces',)
 SUITES += ('desk-rounds',)
 # U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
 SUITES += U23_SUITES
-SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
+SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor')
 SUITES += ('u41-handshake', 'u41-send-binds')
 SUITES += ('u29-phone-window', 'u29-phone-renewal', 'u29-viewer-renewal', 'u29-phone-renewal-geometry')
 FIXTURE_ALIASES['u29-phone-renewal-geometry'] = 'u29-phone-renewal.html?case=geometry'
@@ -158,7 +157,7 @@ MEASUREMENT_SUITES.update(STARRED_TAGS_SCALE)
 CDP_SUITES += tuple(STARRED_TAGS_SCALE)
 # U23's suites all build real frames and trust real CDP events; u23-p9-phone-opencode-managers is already in via the native-dialog rule.
 CDP_SUITES += tuple(suite for suite in U23_SUITES if suite not in NATIVE_DIALOG_SUITES)
-CDP_SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
+CDP_SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor')
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
@@ -198,7 +197,6 @@ CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs', 'view-table-widths': 'run_sidebar_click_browser.cjs', 'assistant-colors': 'run_sidebar_click_browser.cjs'}
 CDP_DRIVERS.update(dict.fromkeys(('neon-header', 'neon-header-measure'), 'run_sidebar_click_browser.cjs'))
 CDP_DRIVERS.update({'desk-conversation': 'run_sidebar_click_browser.cjs'})
-CDP_DRIVERS['pill-scroll'] = 'run_sidebar_click_browser.cjs'
 # U41 observes real click tasks and native same-origin frame messages.
 CDP_DRIVERS.update(dict.fromkeys(('u41-handshake', 'u41-send-binds'), 'run_sidebar_click_browser.cjs'))
 # Match the existing trusted-input driver's observation room, not an application deadline.

@@ -40,7 +40,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
   const replyCross=(e,id)=>replyChip(e,id)?.parentElement.querySelector(':scope > .dr-delete');
   const savedPill=(e,id)=>{try{return JSON.parse(e.fx.store.get('pane_composer_v1')||'null')?.snapshot?.pills?.find(p=>p.id===id)||null;}catch(_){return null;}};
   try{
-    const libFiles=['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','opencode-manager.js','drafts.js','edit-records.js','note-editor.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','composer-delivery.js','reply.js','manager-order.js','status-toast.js'];
+    const libFiles=['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','opencode-manager.js','drafts.js','edit-records.js','note-editor.js','structure-pass.js','block-planner.js','dictation.js','composer-core.js','composer.js','composer-view.js','composer-delivery.js','reply.js','manager-order.js','status-toast.js'];
     const [viewerHtml, conversationReader, model, sessionSource, seen]=await Promise.all(['sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'seen-latest.js'].map(read));
     const viewerJs=model+'\n'+sessionSource;
     const [desktop, phone, app, m, ...libs]=await Promise.all(['index.html','m.html','app.js','m.js',...libFiles].map(read));
@@ -140,7 +140,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
           fx.unknown.push(url);throw Error('No live IO: '+url);
         };
       }`;
-      const loaderPhoneDeps=isPhone?await Promise.all(['structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js'].map(read)):[];
+      const loaderPhoneDeps=isPhone?await Promise.all(['structure-pass.js','block-planner.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js'].map(read)):[];
       const boot=isPhone?loaderPhoneDeps.join('\n')+'\n'+model+'\n'+m+'\nwindow.page=phoneManager;':app.replace(/main\(\);\s*$/,'')+`\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify({...ocTarget,title:ocRow.title})+';':'state.claudeTarget='+JSON.stringify(manager('1'))+';'}wire();window.page={state,drafts:()=>drafts,send,switchDraft,pollReceipts:pollClaudeManager,select:ref=>acceptClaudeTarget(ref,state.targetRevision,()=>true)};`;
       const frame=document.createElement('iframe');frame.id='pane';frame.style.width=isPhone?'390px':'1400px';document.body.append(frame);
       const markup=draftCss&&isPhone?phone.replaceAll('href="/','href="'):isPhone?phone:desktop;

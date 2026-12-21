@@ -277,7 +277,7 @@ test('an ordinary strict-label reply stays a plain note: no server note_parts me
   await settle(8);
   const E = f.ctx.opcNoteEditor, composer = f.ctx.opcComposer.get();
   try {
-    E.open({title: 'A plain note', key: SESSION, text: '', context: {item: ITEM},
+    E.open({title: 'A plain session note', key: SESSION, text: '', context: {session: SESSION},
       save: (value, capture) => notes.set(SESSION, {text: value, ...(capture.parts ? {parts: plain(capture.parts)} : {})})});
     const id = composer.state().shown['note:' + SESSION];
     assert.equal(composer.write(id, {mode: 'full', through: true}).refused, null);

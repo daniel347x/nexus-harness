@@ -38,7 +38,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       '../static/tool-preview-core.js','tool-reading.js','vendor/highlight.min.js','diff-view.js','refine-defaults.js','refine-core.js','refine-settings.js',
       'context-service.js',
       'read-aloud-doc.js','read-aloud.js','refine-view.js','edit-records.js','note-editor.js','reply.js','marks.js','item-stars.js','seen-latest.js','quota-halt.js','manager-order.js',
-      'older-manager.js','status-toast.js','opencode-manager.js','drafts.js','conversation.js','conversation-reader.js','conversation-selection.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js'];
+      'older-manager.js','status-toast.js','opencode-manager.js','drafts.js','conversation.js','conversation-reader.js','conversation-selection.js','structure-pass.js','block-planner.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js'];
     const [html,app,...rest]=await Promise.all(['m.html',Q.get('app')||'m.js',...styles,...libs].map(read));
     const css=rest.slice(0,styles.length),scripts=rest.slice(styles.length);
     record('the fixture loaded the actual m.html, its styles and '+(Q.get('app')||'m.js')+' with marks.js, item-stars.js, reply.js and read-aloud.js at '+innerWidth+'×'+innerHeight,

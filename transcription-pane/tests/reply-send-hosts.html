@@ -17,7 +17,8 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
   const checks=[],check=(name,ok,details)=>checks.push({name,passed:!!ok,...(!ok?{details}: {})}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what)=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw Error(what+' did not settle');};
   const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
-  const KEY='item:opencode:ses_replyhosts@msg_1',M='<<<NOTE-BLOCK>>>',DM='<<<REPLY-DRAFT>>>';
+  const metadataPayload=await (await fetch('/api/app/metadata')).json();
+  const KEY='item:opencode:ses_replyhosts@msg_1';
   const SID='ses_'+'a'.repeat(12)+'A'.repeat(14),WIT='a'.repeat(64),ocTarget={backend:'opencode',sessionId:SID,witness:WIT};
   const ocRow={id:SID,sessionId:SID,backend:'opencode',kind:'manager',role:'Manager',manager:true,title:'Manager-Session-302',
     agent:'manager',model:'openai/gpt-6.1',createdAt:'2026-11-04T04:00:00Z',busy:false,directory:'/w/manager-sessions'};
@@ -26,10 +27,13 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     targetRef:'T'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),scopes:[{label:'main',scopeRef:'M'.repeat(32)}],
     title:'Manager-Session-301',createdAt:'2026-11-04T04:00:00Z',capabilities:{nativeInput:true,controls:true,reconnect:true}};
   try{
-    const [desktop,phone,model,reader,selection,app,m,...libs]=await Promise.all(['index.html', 'm.html', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js', 'app.js', 'm.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'opencode-manager.js', 'drafts.js', 'edit-records.js', 'note-editor.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'composer-delivery.js', 'reply.js', 'manager-order.js'].map(read));
+    const [desktop,phone,model,reader,selection,app,m,...libs]=await Promise.all(['index.html', 'm.html', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js', 'app.js', 'm.js', 'app-metadata.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'opencode-manager.js', 'drafts.js', 'edit-records.js', 'note-editor.js', 'structure-pass.js', 'block-planner.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'composer-delivery.js', 'reply.js', 'manager-order.js'].map(read));
     async function page(device,backend){
       document.getElementById('pane')?.remove();
       const fx=window.hostFixture={errors:[],unknown:[],providers:[],writers:[],posts:[],store:new Map(),ops:new Map()},isPhone=device==='phone';
+      const v2row=backend==='opencode'
+        ? {id:SID,sessionId:SID,engine:'opencode',backend:'opencode',title:ocRow.title,is_manager:true,role:'manager',is_primary:true,holds_seat:true,live_state:'idle',state:'live',context:{state:'unknown'},created_at:1762248000}
+        : {id:target.executionId,sessionId:target.executionId,engine:'claude',backend:'claude',title:target.title,is_manager:true,role:'manager',is_primary:true,holds_seat:true,live_state:'idle',state:'live',context:{state:'unknown'},created_at:1762248000};
       const mock=`{
         const fx=parent.hostFixture,t=${JSON.stringify(target)};
         addEventListener('error',e=>fx.errors.push(e.message));addEventListener('unhandledrejection',e=>fx.errors.push(String(e.reason?.stack||e.reason)));
@@ -44,6 +48,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
           live:JSON.parse(JSON.stringify(opcComposer.get().state()))});
         window.fetch=async(url,init={})=>{
           url=String(url);const u=new URL(url,parent.location.href),body=init.body?JSON.parse(init.body):null;
+          if(u.pathname==='/api/app/metadata')return json(${JSON.stringify(metadataPayload).replace(/</g,'\\u003c')});
           if(url.startsWith('https://openrouter.ai/'))return new Promise((resolve,reject)=>{fx.providers.push({body,resolve:text=>resolve(json({choices:[{finish_reason:'stop',message:{content:text}}]}))});init.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});});
           if(u.pathname==='/api/note-writer')return new Promise((resolve,reject)=>{fx.writers.push({body,resolve:text=>resolve(json({schemaVersion:1,text}))});init.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});});
           if(u.pathname==='/api/item-stars/note-context')return json({schemaVersion:1,item:'A message from the assistant: first and second topics.',history:'[USER] Earlier words.',after:'',historyBytes:20});
@@ -64,6 +69,16 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
           if(u.pathname==='/api/opencode/receipt')return json(oc(fx.ops.get(u.searchParams.get('operationId'))));
           if(u.pathname==='/api/claude/events')return json(env({fileEpoch:'epoch',events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'}));
           if(u.pathname==='/api/claude/state')return json(env({liveState:{native_session_state:'idle',primary_turn_open:false,owner:'live',pending_message_uuids:[]}}));
+          if(u.pathname==='/api/send'){
+            fx.posts.push({body,journals:[...fx.store].filter(([k])=>k.includes('composer')),admission:admission()});
+            return json({schemaVersion:1,message:{uuid:'msg-ack-'+fx.posts.length,accepted:true}});
+          }
+          if(u.pathname==='/api/v2/managers')return json({ok:true,available:true,managers:[${JSON.stringify(v2row)}]});
+          if(u.pathname.startsWith('/api/v2/sessions/')){
+            const id=decodeURIComponent(u.pathname.slice('/api/v2/sessions/'.length).split('/')[0]);
+            if(u.pathname.endsWith('/turns'))return json({ok:true,session:{...${JSON.stringify(v2row)},id},engine:${JSON.stringify(backend)},copy:'live',turns:[],turn_count:0,rev:1,reset_epoch:0});
+            return json({ok:true,session:{...${JSON.stringify(v2row)},id}});
+          }
           if(u.pathname==='/api/claude/send'){
             const prefix=${JSON.stringify(isPhone?'pane_m_v1:send:':'pane_claude_send_v1:')};
             fx.posts.push({body,journals:[...fx.store].filter(([k])=>k.startsWith(prefix)),admission:admission()});
@@ -73,7 +88,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
           fx.unknown.push(url);throw Error('No live IO: '+url);
         };
       }`;
-      const loaderPhoneDeps=isPhone?await Promise.all(['structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js'].map(read)):[];
+      const loaderPhoneDeps=isPhone?await Promise.all(['structure-pass.js','block-planner.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js'].map(read)):[];
       const boot=isPhone?loaderPhoneDeps.join('\n')+'\n'+m+'\nwindow.page=phoneManager;':app.replace(/main\(\);\s*$/,'')+`\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify({...ocTarget,title:ocRow.title})+';':'state.claudeTarget='+JSON.stringify(target)+';'}wire();window.page={state,drafts:()=>drafts,send};`;
       const frame=document.createElement('iframe');frame.id='pane';frame.style.width=isPhone?'390px':'1400px';document.body.append(frame);
       frame.srcdoc=(isPhone?phone:desktop).replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
@@ -90,49 +105,46 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         box.value=main;box.dispatchEvent(new w.Event('input',{bubbles:true}));
         const mainId=isPhone?core.state().shown.main:legacyMain.activeId(),
           mainBefore=isPhone?[...core.state().order.main]:legacyMain.list().map(p=>p.id);
+        const words='My answer is yes to the first topic,\nand no to the second.';
         w.opcReply.open({star:{key:KEY,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First and second topics.'});
-        const rb=e.$('textarea');rb.value='Both topics: my answer is yes to the first and no to the second.';rb.dispatchEvent(new w.Event('input',{bubbles:true}));
-        e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short-send').click();
-        // → Send closes the view at once; these scenarios watch the chain from the view, so it is reopened (and closed again at the point
+        const rb=e.$('textarea');rb.value=words;rb.dispatchEvent(new w.Event('input',{bubbles:true}));
+        e.$('.opc-note-save').click();
+        // Send closes the view at once; these scenarios watch the chain from the view, so it is reopened (and closed again at the point
         // each one names) exactly as a closed view can be.
         const closedAtOnce=!w.opcReply.isOpen();
         w.opcReply.open({star:{key:KEY}});
-        await until(()=>fx.providers.length===1,'instruction Refine');
-        check(name+' · → Send closed the view at once',closedAtOnce);
-        const replyBox='reply:'+KEY,sourceId=core.state().order[replyBox].find(id=>core.state().pills[id].role==='instruction'),
-          meanwhileId=core.state().shown[replyBox];
-        check(name+' · reopened, the empty meanwhile pill awaits, distinct from the frozen instruction, no provider or writer duplication',
-          meanwhileId!==sourceId&&core.state().pills[meanwhileId].text===''&&core.state().pills[sourceId].phase==='waiting'&&
-          e.$('.opc-reply-pills [data-id="'+meanwhileId+'"]')?.getAttribute('aria-pressed')==='true'&&fx.providers.length===1&&fx.writers.length===0&&fx.posts.length===0);
+        await until(()=>fx.providers.length===1,'structure pass');
+        check(name+' · Send closed the view at once',closedAtOnce);
+        const replyBox='reply:'+KEY,frozenPill=Object.values(core.state().pills).find(q=>q.box===replyBox&&['waiting','sending'].includes(q.phase)&&q.text===words);
+        check(name+' · reopened while the Send waits, the frozen reply pill keeps my exact words and the fresh speaking box is empty; no writer or POST yet',
+          !!frozenPill&&frozenPill.phase==='waiting'&&e.$('textarea')?.value===''&&!!w.opcReply.isOpen()&&fx.providers.length===1&&fx.writers.length===0&&fx.posts.length===0);
         if(closedAt==='refine')e.$('.opc-reply-close').click();
-        fx.providers[0].resolve('Both topics: my answer is yes to the first and no to the second.');
-        await until(()=>fx.writers.length===1,'block writer');
+        fx.providers[0].resolve('[]');
+        await until(()=>fx.providers.length===2,'block planner');
+        check(name+' · the planner gets the numbered draft after the structure pass',
+          JSON.stringify(fx.providers[1].body).includes('numbered-draft')&&JSON.stringify(fx.providers[1].body).includes('My answer is yes to the first topic,')&&fx.posts.length===0);
         if(closedAt==='writer')e.$('.opc-reply-close').click();
-        const laterEmpty=closedAt==='open'
-          ?core.state().pills[meanwhileId]?.text===''&&meanwhileId!==sourceId
-          :!core.state().pills[meanwhileId]&&!core.state().order[replyBox].includes(meanwhileId)&&
-            !core.state().order[replyBox].some(id=>core.state().pills[id].role!=='instruction'&&core.state().pills[id].text!=='');
-        check(name+' · the writer gets my instruction, the meanwhile pill stays empty',
-          fx.writers[0].body.user.includes('my answer is yes')&&laterEmpty&&
-          core.state().pills[sourceId].text==='Both topics: my answer is yes to the first and no to the second.'&&
-          core.state().pills[sourceId].phase==='waiting'&&fx.providers.length===1&&fx.writers.length===1&&fx.posts.length===0);
-        fx.writers[0].resolve(`${M}\n### First\nFirst summary.\n${DM}\n${JSON.stringify([blocks===2?'my answer is yes to the first':'my answer is yes to the first and no to the second.'])}`+(blocks===2?`\n${M}\n### Second\nSecond summary.\n${DM}\n${JSON.stringify(['and no to the second.'])}`:'')+`\n${M}\n<<<REPLY-INSTRUCTIONS>>>\n["Both topics:"]`);
-        await until(()=>!w.opcReply.writing(KEY)&&!w.page.state.sending,'chain finish');await core.settled();await sleep(25);
+        fx.providers[1].resolve(JSON.stringify(blocks===2?{blocks:[
+            {id:'b1',kind:'related',heading:'First',summary:'First summary.',ranges:[[1,1]],glue:[]},
+            {id:'b2',kind:'related',heading:'Second',summary:'Second summary.',ranges:[[2,2]],glue:[]}],omit:[],feedback:null}
+          :{blocks:[{id:'b1',kind:'related',heading:'Both topics',summary:'Both summaries.',ranges:[[1,2]],glue:[]}],omit:[],feedback:null}));
+        await until(()=>fx.posts.length===1&&!w.page.state.sending,'chain finish');await core.settled();await sleep(25);
         const p=fx.posts[0],sendId=p?.body.messageUuid||p?.body.operationId,
-          saved=p?.admission.snapshot.pills.find(p=>p.sendId===sendId),live=p?.admission.live.pills[saved?.id],
-          captured=saved?.to?.origin?.target||saved?.to?.origin,
-          mainAfter=isPhone?[...core.state().order.main]:legacyMain.list().map(p=>p.id),
+          saved=p?.admission.snapshot.pills.find(q=>q.sendId===sendId),live=p?.admission.live.pills[saved?.id],
+          captured=saved?.to?.origin||saved?.to?.target||saved?.to,
+          capturedOk=backend==='claude'?captured?.target?.executionId===target.executionId||captured?.executionId===target.executionId||captured?.id===target.executionId
+            :captured?.sessionId===SID||captured?.id===SID||captured?.target?.sessionId===SID||captured?.target?.id===SID,
+          mainAfter=isPhone?[...core.state().order.main]:legacyMain.list().map(q=>q.id),
           diagnostic={posts:fx.posts,status:d.getElementById(device==='phone'?'m-status':'status')?.textContent,
-          reply:w.opcReply.reply(KEY),mainBefore,mainAfter,errors:fx.errors,unknown:fx.unknown};
+          reply:w.opcReply.reply(KEY),mainBefore,mainAfter,errors:fx.errors,unknown:fx.unknown,providers:fx.providers.length,captured};
         check(name+' · one real retained-id Reply Send is persisted at admission and removed only after its own acknowledgement, with no main staging',
-          fx.posts.length===1&&saved?.text===p.body.original&&saved.sendId===sendId&&saved.box===replyBox&&
-          saved.phase==='sending'&&live?.phase==='sending'&&live.text===p.body.original&&
-          (backend==='claude'?captured?.executionId===target.executionId:captured?.sessionId===SID)&&
+          fx.posts.length===1&&saved?.text===words&&saved.sendId===sendId&&saved.box===replyBox&&
+          saved.phase==='sending'&&live?.phase==='sending'&&live.text===words&&capturedOk&&
           !core.state().pills[saved.id]&&JSON.stringify(mainAfter)===JSON.stringify(mainBefore)&&
-          p.body.submitted.includes('**User says:**\n\nmy answer is yes to the first')&&(blocks===1||p.body.submitted.includes('**User says:**\n\nand no to the second.'))&&
-          (isPhone?saved.id!==mainId:!legacyMain.list().some(d=>d.text===p.body.original)),diagnostic);
-        check(name+' · no re-Refine after blocks, no extra tap, active main draft kept',fx.providers.length===1&&fx.writers.length===1&&
-          !w.opcReply.waiting(KEY)&&!w.opcReply.isOpen()&&(isPhone?core.state().shown.main:legacyMain.activeId())===mainId&&box.value===main&&fx.errors.length===0&&fx.unknown.length===0,diagnostic);
+          p.body.submitted.includes('**User says:**\n\nMy answer is yes to the first topic,')&&(blocks===1||p.body.submitted.includes('**User says:**\n\nand no to the second.'))&&
+          (isPhone?saved.id!==mainId:!legacyMain.list().some(q=>q.text===p.body.original)),diagnostic);
+        check(name+' · no re-Refine after plan, no extra tap, active main draft kept',fx.providers.length===2&&fx.writers.length===0&&
+          !w.opcReply.waiting(KEY)&&(closedAt==='open'||!w.opcReply.isOpen())&&(isPhone?core.state().shown.main:legacyMain.activeId())===mainId&&box.value===main&&fx.errors.length===0&&fx.unknown.length===0,diagnostic);
       }catch(err){check(name+' · threw',false,{error:String(err.stack||err),fixture:e?.fx});}
     }
   }catch(err){check('fixture setup',false,String(err.stack||err));}

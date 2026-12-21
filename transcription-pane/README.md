@@ -2383,10 +2383,11 @@ and size checks run as for typing. Ctrl+V still pastes plain text. A copy that p
 ### Several drafts, each refining in the background (desktop and phone)
 
 One page owns every unsent word. On `/m` the main composer (with the ↳ reason and ＋ New Manager
-paragraphs), ↩ Reply's instruction, blocks and meanwhile words, and every shared note window
+paragraphs), ↩ Reply's single speaking box, and every shared note window
 are views of one composer: `static/composer-core.js` (the pure state and its effects),
 `static/composer.js` (the page shell), `static/composer-view.js` (one box: its textarea, strip, recorder
-controls and status) and `static/composer-delivery.js` (the Send adapters the phone boxes and the desktop
+controls and status), `static/block-planner.js` (the shared one-pass Two-Box block planner for Reply and
+chat-turn notes) and `static/composer-delivery.js` (the Send adapters the phone boxes and the desktop
 Reply call). Its one snapshot is `pane_composer_v1`. A box never holds words of its own; it shows the pill
 the composer gives it.
 
@@ -2410,14 +2411,15 @@ adopted by the real `targetRef`, `lifecycle` or `sessionRef` change with a non-d
 (never a bare local generation bump), on the phone and on the desktop, so a waiting Send follows the
 Manager's new identity when it is the same Manager.
 
-**Refine, the structure pass and Undo run on the pill's one work list**, one job at a time, in the order
-they were asked for: a chunk landing and its cleanup, Refine, the structure pass, a Reply or note writer,
-then the Send. A Refine applies its result only if the text is still the text it was given; an edit made
-while it ran drops the result and keeps the words, with a note, never a parked copy. **Cancel** stops a
-manual Refine and keeps the words; a dictated chunk still landing is not a manual Refine and does not put
-Cancel on the box. The one **Undo** holds the complete text from before the last applied Refine or
-structure pass on that pill. The structure pass runs at Finish (or an explicit Structure choice), not on a
-timer.
+**Refine, the structure pass, the block planner and Undo run on the pill's one work list**, one job at a time,
+in the order they were asked for: a chunk landing and its cleanup, Refine, the structure pass, `plan` (for
+`autoPlan` Reply and chat-turn-note boxes) or `write` (for session/view/plain notes), then the Send. A Refine
+applies its result only if the text is still the text it was given; an edit made while it ran drops the result
+and keeps the words, with a note, never a parked copy. **Cancel** stops a manual Refine and keeps the words;
+a dictated chunk still landing is not a manual Refine and does not put Cancel on the box. The one **Undo**
+holds the complete text from before the last applied Refine or structure pass on that pill. On `/m`'s main box,
+Reply and chat-turn notes, background structure runs when chunks drain (`autoPlan` boxes follow immediately
+with the block planner); other boxes run structure at Finish or an explicit Structure choice.
 
 **Chunks are cut, not copied.** The one recorder belongs to the page and holds no pill. At every cut
 (⏎, ⏸, 📤, or a change of the pill or box in front) it asks the composer which pill is shown right now and
@@ -3062,37 +3064,29 @@ models/targets in another client during Send. Nothing edits CodeNomad's installe
 
 ## Refine
 
-**🎙 in every Refine box, desktop and phone.** The main draft, Reply's instruction and topic pills, the Edit Note
-window (messages, calls, Programs session notes, saved views and Recent roots), New Manager and sub-session extra
+**🎙 in every Refine box, desktop and phone.** The main draft, Reply's speaking box, the Edit Note
+window (chat-turn messages/calls, Programs session notes, saved views and Recent roots), New Manager and sub-session extra
 words use the shared microphone engine. The phone main and session-start
-boxes and shared note windows now use the composer directly; the deferred desktop main/start
+boxes, Reply, and shared note windows use the composer directly; the deferred desktop main/start
 paths retain `static/dictation-flow.js` over `opcDictation.create`.
-The shared control says **🎙 Record** while idle (the phone main box keeps its large 🎙). In Reply it is the leftmost
-button under the edit box; its **?** help identifies ElevenLabs, separate from Wispr's keyboard. Tap **🎙 Record** to
+The shared control says **🎙 Record** while idle (**🎙 Record and refine** in Reply and chat-turn notes; the phone main box keeps its large 🎙). In Reply it is the leftmost
+button under the edit box; its **?** help identifies ElevenLabs, separate from Wispr's keyboard. Tap to
 start; the second button then appears: **⏎** submits a chunk while recording continues. **⏸** submits and pauses;
 **▶** resumes. While paused, the second button finishes. Each chunk is appended and kept by that box's existing text owner, then
 its ordinary Refine cleans only that chunk with the earlier words as context. Scribe's doubted words use one shared
 block in `refine-core.js`, from `refine-defaults.js`; manual typed and Wispr requests carry no such block.
-The phone core structures at Finish, at an explicit Structure action and, in the `/m` main box only, between chunks
-(below: *the background pass on the phone core*). The legacy
+The core structures between chunks on `/m`'s main box, Reply and chat-turn notes (the latter two immediately follow with the block planner; below: *the background pass on the phone core*), and at Finish / explicit Structure elsewhere. The legacy
 `opcStructure` lane still supplies Finish and idle work for the unmigrated surfaces.
 
 | Box | Refine context | Paused finish action |
 |---|---|---|
 | Desktop main draft | Its existing selected conversation | **■ Finish**, no Send |
 | Phone main draft | Its existing selected conversation and captured Finish-and-send binding | Existing **📤 Finish and send**, or hold for Finish |
-| Reply instruction or topic pill | The replied-to turn and its own conversation; a pill also has its summary | **📤 Continue Reply**: Short blocks from an instruction, the existing Reply Send from a topic pill; hold for Finish only |
-| Edit Note | Its item or session; a View note's Refine reads no context | **📤 Save note** finishes and saves; hold for Finish only |
+| Reply & chat-turn (`context.item`) note | The replied-to/noted turn and its own conversation (`autoPlan` runs idle `structure -> plan` on one uncropped speaking box) | **📤 Finish and send / save** (hold for Finish only) |
+| Session / View / plain Edit Note | Its session (View/plain: no conversation) | **📤 Save note** finishes and saves; hold for Finish only |
 | New Manager or sub-session extra words | The existing selected conversation; the opening template is not refined | **■ Finish**, then the existing Start or Send |
 
-**Reply follows its own stages.** The recorder uses the main composer's **PAUSED** face and **hold: finish** hint.
-After dictating an instruction, pause and tap **📤** for Short blocks; **✍️ Full** chooses Full blocks. The last chunk
-and final structure pass complete before either existing writer starts. Choose the blocks, open their drafted words,
-then **Send**; recording on a topic pill and tapping its paused **📤** takes that same Reply Send, with the topic
-summary and earlier-turn identity, never plain chat. **RA&B** keeps its Short/Full choices and optional → Send chain.
-An exact completed cleanup is reused rather than refining the whole instruction again; later edits, a stale snapshot
-or an unprocessed typed prefix still take the ordinary cleanup. **Hold 📤 → Finish** only finishes and structures:
-the status line names the next Reply action. Close, page hiding and Read Aloud never advance a Reply stage.
+**One-pass Reply and chat-turn notes.** All agent instructions for Chunk, Structure and Block Planner live in one file (`static/refine-defaults.js`, Sections 1–3). Reply and chat-turn (`context.item`) notes use one uncropped editable speaking box below and planned topic pills + read-only preview above (`static/block-planner.js`). Chunks refine in parallel as spoken; when idle, Structure adds headings and the Block Planner reads `<numbered-draft>` over the 1-hour cached prefix and returns a compact JSON plan (line ranges, small break-only glue, quote summaries or `"keep"`). The App slices Dan's lines byte-exact (unplaced substantive lines go to a final visible pill). Only **Record and refine** and **Send · N** / **Save · N** remain; clean Send/Save delivers at once with zero extra LLM calls, dirty Send/Save runs one final `structure -> plan` pass first. Close, page hiding and Read Aloud never send.
 
 **Close keeps a draft.** The Edit Note window has **✕ Close** as well as Cancel. Close keeps the core's current words,
 one Undo and pending dictated cuts. Reopening a pending Save takes a fresh pill; the earlier acknowledgement never
@@ -3125,7 +3119,7 @@ protected-terms list, which an old export may still carry — it is quietly igno
 Unavailable browser storage resolves to the shared defaults and says so. The deprecated dictionary protect-list
 itself is gone (Dan's ruling, 2026-11-01).
 
-**The block writers use that same selection.** Reply and Add note's Short / Full writers read the existing
+**The block planner and session/view note writer use that same selection.** The one-pass Block Planner (Reply and chat-turn notes) and the session/view note writer (`NOTE_WRITER_*`) read the existing
 `refineSettings()` port and call `opcRefineCore.callWithRetry`, carrying the selected provider, model, thinking,
 output allowance and router key. OpenRouter and DeepInfra go directly to their selected endpoints; only selected
 Claude uses the shared `/api/note-writer` subscription transport. There are no separate writer settings or fallback
@@ -3734,7 +3728,9 @@ never the hidden main box. **Delete note**, available for a saved note, asks **D
 text through the same Save slot. A failed Delete keeps its pre-delete words in Undo; Undo restores them and retires that
 empty Send id. Declining changes nothing.
 
-**RA&S** queues Refine of the selection or whole note, or **After ---**, then Save in the same work list.
+**Chat-turn notes (`context.item`, messages and tool calls) use the shared one-pass Two-Box Block Planner** (`static/block-planner.js`, [ap:QXYKQJ]): one uncropped speaking box below, planned topic pills and a read-only preview above, and only two controls (**Record and refine** and **Save · N**; `Alt+R` runs manual Refine). Idle `structure -> plan` keeps pills current over the 1-hour cached prefix and builds deterministic `mark_note_parts` (`buildNoteSubmission`: `**Topic summary:**` + `**Dan's words:**` when any selected pill is `related`, or Dan's text alone for `words`-only notes; `parts.map(p => p.text).join('') === text` byte-exact, preserving C8 3-way merge `base`, retained `operationId` and `note_limit`). **Session (`context.session`), saved-view (`context.view`) and plain (`context: null`) notes remain untouched** on the existing Edit Note controls below (**Refine**, **After ---**, **RA&S**, **✍️ Short / Full** and the block picker).
+
+**RA&S** (session, saved-view and plain notes) queues Refine of the selection or whole note, or **After ---**, then Save in the same work list.
 It closes immediately; a failed or cancelled Refine keeps words and never Saves. **The pending outline** remains
 on message, call, Programs and View rows: `status(key)` and `subscribe(fn)` derive pending and failed operations
 from the core, then show the brief green done cue after acknowledgement. Background errors go to the host's Status
@@ -3781,9 +3777,7 @@ Only explicit Finish runs the final structure pass. Nothing is saved until Save 
 Send. On a router with no key it says plainly that Refine is not set up and where the key goes (phone: Chat → Refine
 setup; desktop: the editor's ⚙ Refine settings); Claude needs none.
 
-**✍️ Write the note** (`writeNote`, at the top of the window wherever the note has a readable subject: a starred or
-retained item's note, from the conversation, the ★ list, the rounds list or its full view, and a session's note in Programs;
-and shared saved-view or Recent-root notes, whose subjects are their View renders) asks the globally selected Refine
+**✍️ Write the note** (`writeNote`, at the top of the window for untouched session notes in Programs and shared saved-view or Recent-root notes, whose subjects are their View renders) asks the globally selected Refine
 provider to write the note itself. It is two buttons, one per mode, so each tap says which and no mode is kept: **✍️ Short**
 (first, in the writer's purple) collapses each block to the topic and the one fact that places it, about a quarter of what it
 summarizes, a loose guide (nearly verbatim for a few sentences, a tenth for pages), since the item is one click away; **✍️ Full**
@@ -3870,167 +3864,19 @@ never fetches a huge output. An item that cannot be read (trimmed, gone, a faile
 works on. A session's note has no one message and keeps its window. **Cost:** drawn once per window, at once up to 32 KiB and 40 ms after the tap beyond it, so the
 keyboard comes first; past 1 MiB its exact text; `contain: content` keeps its layout out of what he dictates beside it, and nothing he says touches it.
 
-### ↩ Reply to an earlier turn (`static/reply.js`, `reply.css`)
+### ↩ Reply to an earlier turn (`static/block-planner.js`, `static/reply.js`, `reply.css`)
 
-A **↩** on the head of every settled message that has an identity (`m.js` `makeRow` on the phone; on the desktop the first slot of
-its rail, built by `conversation-presenter.js` `mountRow`, which `sessions.js` `makeRow` calls; desktop on hover; shown where
-the row has a stamped star, starred or not), and on every tool call whose input is final (desktop: in the first slot of the rail on
-its bar's line, after the bar and before its 📝, ☆ and ⋯, on hover; phone: in the opened bar's top row beside its ☆, so the closed bar keeps its one line; `paintCallReply`), opens one dedicated view in the page that holds the text box
-(`opcReply.open`; the sessions frame reaches it through `parent.opcReply`), so it covers that box and there are never two. A row with no
-identity has no ↩: old 📦 History turns without native ids and host-embedded non-main agent scopes. A starred message's or tool call's ↩ **Reply** is in its ★ entry's **⋯**
-(the saved copy in hand, no ref needed; gold while a reply waits). It uses the Edit Note window's layer:
-the whole visible screen above the keyboard on the phone, a large panel on the desktop, and one textarea throughout, which stays editable
-and keeps the focus through all three phases, so nothing asks the keyboard to drop. The message stays in view throughout (*The message in view*, above; it replaces the
-old excerpt). On the phone its scroller is the one reading area: on a pill the block's summary heads it in the pill's colour, a new pill reading from the top, and the
-pills share one row with the tick and Drop; on the desktop the card keeps the summary beside the message. With the phone's keyboard up a press on a control is
-cancelled to keep that focus, so every control acts as the finger lifts (`wireLift` on `note-editor.js` `liftTaps`, `m.js` `wireTapOnLift`'s rule): one activation whether or
-not a click follows, nothing for a finger that moved; with the keyboard down, and on the desktop, the native click stands. While the view is open it owns the screen: on the
-desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Alt+Shift+Enter) is its go action and Alt+R its Refine, as is the page's RA&S key Ctrl+Alt+Shift+R
-(`opcReply.shortcut`), nothing in that handler reaches the main box, and a main-box Refine or legacy Send that ends underneath leaves the
-focus in the view. Closing it leaves the main draft and caret as they were and, on the desktop, gives the main box the focus back.
+A **↩** on the head of every settled message with an identity (desktop: first slot of the rail on hover; phone: row head), at the bottom right of every assistant message (`placeReadEnd`), beside every settled tool call (`paintCallReply`), and in ★ Starred's **⋯ → ↩ Reply** opens the shared one-pass Two-Box Reply view (`opcReply.open` → `opcBlockPlanner.mountTwoBox`, identical JavaScript on desktop `sheet: false` and `/m` `sheet: true`). A row with no identity has no ↩. While open it owns keyboard shortcuts (`Ctrl/Cmd+Enter` sends, `Alt+R` runs manual Refine, `Escape` closes help/view) and keeps the message in view (*The message in view*, above) plus phone **⤢**, **⌨** and **?**.
 
-Every assistant message with that head-row ↩ also has **↩ at its bottom right**, just left of its read/unread circle where
-there is one, and alone where there is none (including non-Manager conversations). It opens the same turn through the
-head's own reply path and turns gold with it while a reply waits. `placeReadEnd` (`conversation-presenter.js` on the desktop, `m.js` on the phone) gives both controls the existing last-line
-room: they share the free space at the end of the final paragraph, heading, list item or quote; only when it will not fit
-do they take a new line, as they do below code, tables, boards or rules. No earlier line is rewrapped.
+**One uncropped speaking box + Block Planner ([ap:QXYKQJ]).**
+1. **Speaking box (below):** holds everything Dan dictates or types in one core pill (`KINDS.reply.multi = false`, `pane_composer_v1`). Chunks transcribe in parallel and clean via `REPLY_MODE_SPEAKING` (sharing `REPLY_EMOJI_GRANT` with Structure so both reuse one cached prefix).
+2. **Idle `structure -> plan` (`backgroundStructure: true, autoPlan: true`):** when chunks drain (or 1.5 s after a manual edit), Structure adds headings via edit operations and the Block Planner (`opcBlockPlanner.buildRequest` → `opcRefineCore.buildRequest` → `/api/note-writer`, 1-hour `cache_control` on the stable `<chat-history> + <replied-turn>` prefix) returns a compact JSON plan (`blocks` with `id`, `kind: 'related'|'words'`, `heading`, `summary` or `"keep"` from `<previous-plan>`, 1-based `ranges`, break-only `glue`, plus `omit` and optional witnessed emoji `feedback`).
+3. **Deterministic assembly (`opcBlockPlanner.assemble`):** slices each pill's `danText` byte-exact from the frozen `snapshotText` (never live `p.text`, so mid-text edits never corrupt line numbers), applies guarded break-only glue via `opcStructure.locate` (Teams-break blocks protected), collapses multi-`related` tool-call blocks, and puts any unclaimed substantive line verbatim in a final visible fallback pill (`__unplaced__`).
+4. **Planned pills, preview & two controls:** pills appear in `.opc-plan-pills` above a read-only `.opc-plan-preview` and start selected; **tap** previews, **press and hold** (450 ms, >12 px scroll cancels) or **desktop right-click** (`Space` on keyboard) toggles selection (`togglePlanPill`). Only two controls remain: **🎙 Record and refine** and **Send · N**. Clean Send (`p.text === plan.snapshotText`) delivers at once with zero extra LLM calls; dirty Send splices one final `structure + plan` pass first; failed `plan` stops delivery and keeps all words intact.
 
-The phone's box has the same **⌨ Keyboard at the end** as the main draft and the Edit Note window, throughout all three
-phases: while the keyboard is down, at its lower right, a tap puts the caret and inner scroll at the very end and focuses
-inside the trusted lift (even if iOS sends no click), without blurring. A focus alone never hides it.
+**Older Manager switch (desktop and `/m`):** on an older registered Manager's turn (`older-manager.js`), **Target older Manager** starts on; switching it off targets the current Manager at the top of Programs, calls `invalidatePlan`, and requests whole-conversation topic summaries (`wholeConversation`).
 
-**Reply from an older Manager to the current one (desktop and `/m`).** An older registered Manager's Reply shows a
-non-blocking warning, using the same older-Manager rule as the amber banner. **Target older Manager** starts on: the Reply
-goes to the Manager whose turn you opened. Switch it **off** to address the current Manager at the top of Programs, even
-when the main box is still talking to the older one. The displayed destination belongs to this Reply; the main box keeps
-its Manager and draft. There is no Manager picker. Switch off **before writing blocks** for a handoff: the same writer reads
-the whole source conversation's prose before and after the turn and gives each chosen topic a full summary, then drafts
-your words as usual. Short stays concise; a tool call stays one block. Already written pills are not rewritten. History
-copies and other Replies do not get the older-Manager switch. Activate with the guarded pane restart, then reload the
-desktop page and `/m`.
-
-1. **Instruction.** Refine uses the selection, else the whole pill. After --- uses the selection,
-   else the text after the last break line. Undo is the core's one saved preceding text.
-   **RA&B** keeps the four Refine/After --- × Short/Full choices, each with **→ Send**.
-   **✍️ Short** and **✍️ Full** call the existing writer without another initial Refine.
-   Empty instructions still mean the whole turn.
-2. **Writer.** The existing Refine settings and `opcRefineCore.callWithRetry` select the endpoint, model, thinking
-   and output allowance, keeping `blocksRequest` and `REPLY_WRITER_*` prompts. Short changes summaries only.
-   `writerBlocks` remains the single source-accounting
-   boundary: `<<<REPLY-DRAFT>>>` cites exact source passages, `<<<REPLY-INSTRUCTIONS>>>`
-   identifies explicitly removed agent directions, and unmatched passages become
-   `<<<REPLY-WORDS>>>` blocks with `kind: 'words'`. Model paraphrases or reasoning cannot
-   erase source. Calls combine related summaries only; unrelated words stay separate.
-   The instruction remains a core pill until its accounted submission is acknowledged.
-   **Explicit emoji feedback remains separate from source attribution.** Either Reply agent
-   may be addressed by role or name. Cleanup can supply a final emoji-only line; direct Short
-   or Full can supply a machine-only `<<<REPLY-FEEDBACK>>>` object with an exact source
-   `request` and emoji-only `answer`. `writerBlocks` makes one ordinary checked words block
-   headed **Reply agent feedback**. Bare marker lines work without another block delimiter.
-   Missing or malformed feedback invents no answer. The exact source request and an existing
-   trailing emoji stay; an existing answer suppresses a second generated answer.
-3. **Blocks.** Each result is a core pill with its summary and kind beside its one text.
-   Several blocks retain a checkbox sheet, rendered directly from those pills; words-only
-   choices start checked. Related drafts count for Send after being opened; exact source
-   words-only blocks need no additional opening tap. Send joins the selected, read pills.
-   Unselected summary blocks stay available even before you add words to them.
-   RA&S refines changed pills, using the selected passage only in the box in front.
-   Completed unchanged cleanup is reused; later edits make it dirty again.
-    A dropped result keeps current words, not a parked alternate.
-    **＋** opens an empty instruction for another Short/Full request without overwriting
-    an earlier source or block. That earlier instruction stays until its own accounted
-    submission is acknowledged.
-
-**Words said meanwhile have their own pill.** Starting a writer freezes its instruction
-and advances the same box, cutting the recorder first. Later chunks and typing go to that
-fresh pill, not the instruction and not a holding store. They join a later Reply Send as
-their own words. Cancel removes the waiting writer or Send continuation; its source and
-later words stay. A late cancelled result cannot create blocks.
-
-**Closing cuts and preserves work.** The turn's gold ↩ reopens its current core pills.
-While its writer is still waiting, reopening shows a fresh pill for later words; the
-captured instruction stays frozen and selectable in the same strip.
-Stopped or failed background work reports its actual reason through the existing page
-status owner, never a toast; writer completion is not delivery.
-After a reload words and metadata return, but no job or Send restarts. Main-strip Reply
-chips remain LATER. The shared recorder's paused 📤 waits for chunks and final structure,
-then writes Short blocks from an instruction or Sends from a block; hold 📤 → Finish does
-only the final pass. Refused or unapplied chunk cleanup keeps the plain-Finish downgrade.
-
-**RA&B → Send** continues only when every resulting block has words and no words arrived
-on the fresh pill meanwhile. Otherwise the blocks and later words stay for an explicit
-Send. The writer, Refine and Send occupy the same ordered core work lists; there is no
-second automatic-chain queue.
-
-**Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them. A **words-only** section is just his text:
-no earlier-turn wrapper, generated heading, quote or summary above it. Each **related** section says it replies to an earlier
-message and not the latest one, names the turn (whose, when, this conversation or which other one, how it began, its item key), quotes the
-block and heads his words *User says:*. On Dan's own message it *follows up on my message* and quotes *what I am following up on*; a
-tool call's is a **↩ REPLY TO AN EARLIER TOOL CALL** naming its tool (*your `Bash` tool call*, or *the `Bash` tool call from …* in
-another conversation) and how its input began. The block's heading stays inside the quote (`> ### …`): it renders as a heading in the quote on both
-conversation views and reads plainly as raw text for the Manager. The core joins these
-sections after contributing jobs finish, freezes the joined words and captures the destination.
-One page Send slot runs the actual Claude or OpenCode Manager adapter with the pill's retained
-id. Selection never redirects it. Only its exact acknowledgement removes its pill and the
-matching accounted instruction; a later instruction edit is never cleared. Failure or
-uncertainty keeps the assembled words and id on Reply's own surface for explicit retry.
-
-**Not built yet: desktop Reply to a non-Manager OpenCode session hands its words over to the
-legacy desktop store until the desktop migration.** Accepted staging, not native delivery,
-is that explicit transfer boundary. Failed staging keeps the core pill. No retained-id
-delivery guarantee is claimed for the old text-only `/api/send` bridge.
-
-On the desktop, a Reply waits in the core until an earlier legacy main-box Send
-settles, whether it succeeds or fails. Its id and transport start only after that
-completion; the main Send keeps its synchronous call and original promise.
-A refused or uncertain Send keeps its words and id but releases its slot; a
-later Reply may therefore arrive before an earlier uncertain Send. There is no
-peer-receipt wait or automatic retry.
-**Not built yet:** a desktop main-box Send started while a Reply is sending can
-go out alongside it, until the desktop migration. The legacy main Send is not
-given a new wait or refusal.
-
-Each phase-3 Refine request contains the conversation before the turn, THE TURN (a message whole; a call's name/status,
-input and output), CHAT AFTER, REPLY MODE with that pill's summary, the draft before the passage, the selected/whole/After
-`---` passage, and any draft after it, plus this browser's four saved prompt parts. The prefix
-before `---` is draft-before, not discarded; a selection's suffix is draft-after. The browser forwards every piece the
-reader returned. Existing reader bounds still apply: Budgeted history explicitly budgets the earlier prose; CHAT AFTER is
-at most 20% of the context budget and 10 KiB even in Whole mode, and a call's input/output retain the note reader's 8/16 KiB
-head-and-tail cuts. Thus this is not a promise of 100% of an arbitrarily long later chat or tool payload. Those bounds need
-a separately authorized server change; this browser update changes no route and needs only a desktop and `/m` reload.
-
-**Help and storage.** The phone's **?** lists the current instruction, block or picker
-actions with their live labels and descriptions, without taking the textarea's focus.
-Typing, changing the shown pill or step, and Escape close it; desktop keeps the same
-descriptions on hover. The picker previews exact drafts below their summaries and returns
-focus on OK. Block chips keep their heading labels and unread **✎** marks; a new long
-draft opens at its head with the caret ready at its end. Later pill selections keep their
-own reading position.
-Instruction, block metadata, tick/read state, words and Undo live only in `pane_composer_v1`.
-Nothing expires, no old Reply key is imported, and tabs never merge. The one-tab owner is
-shared with `/m`; legacy desktop main words keep their separate unchanged owner until their
-migration. A pill's ✕ asks once when it holds words, the labelled Delete is direct, and
-Restore returns the one core bin slot.
-
-Snapshot failure remains visible without blocking typing or Send. **Accepted storage-failure
-/ reload duplicate limitation:** durable words without an id can return after every later write
-failed through acknowledged delivery; a later explicit Send then mints a new id and can
-duplicate those words. The guarantee is per retained id, with no alternate store or persistence gate.
-
-Reply has no whole-reply delete: pills are deleted one at a time and only the last deleted
-pill can be restored. Close or switching cuts and cleans the chunk but does not run the final
-structure pass; Finish structures only the pill that got the last words. Background structure
-remains LATER.
-
-**A turn needs no star:** `GET /api/item-stars/note-context` takes the row's `ref`, reading a turn never starred fresh through `_item_capture`,
-stored nowhere. A stale ref is not his problem: the turn is found again by its key, in the live conversation then in 📦 History, before anything fails.
-**The turn goes whole:** `subject=whole` (the view's `context.whole`) lifts the note's 20 KiB head + 8 KiB tail crop, for a message
-only; the note flow is unchanged. Refine's history budget, in either mode, shapes the conversation around the turn and never the turn, and neither
-Refine nor the block writer cuts it. What remains is said where he reads it, never cropped silently: a message over the readers' 8 MiB goes as far as
-it can with *only part of this turn could be read*, and so does a span the reader could not prove (its reason) or a preview; a conversation over the route's 16 MiB gives *conversation unavailable* with its reason and
-the row's own text; a request over the 8 MiB one writer call can take is refused before it goes, with its size and *choose Budgeted history*; the
-model's own limit comes back as its error, his words kept. Without the route's new parameters (a server not yet restarted) the context read fails
-and the row's own text stands in, without its conversation. Activation: the guarded pane restart, then reload the desktop pane and `/m`.
+**Send, `replySegments`, emoji feedback & one owner:** `buildReplySubmission` formats each selected `related` pill via `reply.js::section` (recording `{ kind: 'quote' }` + `{ kind: 'dan' }` segments) and emits each `words` pill (new topic, `__unplaced__`, witnessed `__feedback__`) as Dan's text alone, joined with `---`. Delivery uses the one page Send slot (`deliverCoreReply` / `composer-delivery.js`, waiting on an unresolved legacy desktop main Send) with retained `sendId` and frozen `submittedPayload` (cleared on edit or selection toggle). Only exact acknowledgement removes the pill (deselected Reply pills leave with the box). Reload restores words, pills and selection with zero auto-run; one tab owns `pane_composer_v1` with explicit **Take the pills back**. Activation: guarded pane-server restart (`bash transcription-pane/start.sh restart`) FIRST, then desktop and `/m` reload.
 
 ## Read Aloud (🔊 on a conversation turn)
 
@@ -6171,8 +6017,7 @@ normal Refine's system prompt (a saved override too), the conversation, then the
 the main box gets the same pass about 9 s after a region Refine (a selection or After ---) that applied, never after a
 whole-box Refine; Send, its keys and RA&S's Send wait for a running pass in the bar under the box (Send now, ✕ Cancel
 send), which then shows what changed with ↶ (`app.js` `desktopStructure`, `tests/desktop-structure.test.cjs`; a desktop
-reload). Core-backed Reply and shared note boxes instead run structure at explicit Finish on that pill's work
-list, with no idle pass. **The background pass on the phone core** (2026-12-13, Dan's ruling): the `/m` main box, whose
+reload). Core-backed Reply and chat-turn (`context.item`) note boxes opt into `backgroundStructure: true, autoPlan: true` so drained chunks run idle `structure -> plan` (`block-planner.js`); session/view/plain notes and Boom still structure only at explicit Finish. **The background pass on the phone core** (2026-12-13, Dan's ruling): the `/m` main box, whose
 adapter registers `backgroundStructure: true` (`m.js` `registerPhoneComposers`), queues one structure pass on its
 pill's own work list the moment every chunk that landed since the last pass has drained (no chunk cut, transcribing or
 cleaning; words still being spoken are not a chunk), with no timer and no delay (`composer-core.js` `pump`). A chunk
@@ -6515,11 +6360,11 @@ active registry ids, viewed labels, phone shading and Neon header risk. Python r
 are `tests/test_usage_truth_surfaces_wo2.py`, `tests/test_f1_usage_route.py` and `tests/test_pane_tokens.py`,
 run through the repository's targeted test runner. These are offline fixtures, not live-account acceptance.
 
-`block-writer-refine-routing.test.cjs` exercises the real resolver, inference transport and Reply / note composer ports
-with inert HTTP answers on desktop and phone. It checks OpenRouter, DeepInfra and selected Claude, global thinking
-and output allowance, billing, source-backed Reply Send, note Save, explicit server-typed note parts, Cancel and
-failure without a provider fallback. Old private writer settings are deliberately seeded and must have no effect.
-It does not spend live credentials or claim physical iPhone / WebKit acceptance.
+`block-planner.test.cjs` and `one-pass-composer.test.cjs` exercise the one-pass Block Planner pure core
+(`buildRequest`, `parsePlan`, `applyGlue`, `assemble`, byte-exact wording, `__unplaced__` fallback, `keep`
+reuse, 1h cache boundary, `buildReplySubmission`, `buildNoteSubmission`) and end-to-end desktop/phone Two-Box
+Reply and chat-turn-note flows (`chunk -> structure -> plan`, snapshot rule on mid-text edits, clean vs dirty
+Send/Save, tap vs press-and-hold, retained-id retry, older-Manager `invalidatePlan`, untouched session/view/plain notes).
 
 Refresh observation checks are the `refresh_activity` selections in `test_glimpse_client.py`
 and `test_glimpse_routes.py`, plus `glimpse-view.test.cjs` and the existing `glimpse-view`,
@@ -6557,10 +6402,6 @@ actual page while keeping its recording, deletion, scrolling and cancellation ch
 
 The universal dictation checks are `dictation-flow.test.cjs`, `refine-dictation-scopes.test.cjs`,
 `desktop-dictation.test.cjs` and the added-region/structure cases in `session-start-refine.test.cjs`.
-`reply-source.test.cjs` exercises source-backed block assembly, malformed or missing attribution, exact repeats and order,
-words-only persistence, manual Send and RA&B auto-send with synthetic data in `fixtures/reply-brain-dump.cjs`.
-`REPLY_SOURCE_FIXTURE` can name an external evidence fixture with the same fields; real incident text stays outside Git.
-These checks prove the writer boundary with inert responses, not a live model's semantic instruction classification.
 The targeted `mobile-reply-dictation` browser suite loads complete `m.html` at top level, preserving every
 production script and its initialization order. Trusted touches open a chat turn's Reply and exercise idle,
 recording, chunk, pause and Finish controls at phone and short viewport sizes, including the observed 428 × 748 window,

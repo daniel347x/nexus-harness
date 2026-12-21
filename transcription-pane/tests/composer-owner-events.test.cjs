@@ -94,7 +94,7 @@ test('take-back of an open box whose last pill was deleted supplies an empty vie
   assert.ok(shown);
   assert.notEqual(shown.id, id);
   assert.equal(shown.text, '');
-  assert.equal(shown.role, 'instruction');
+  assert.equal(shown.role, null);
   assert.equal(s.bin, id);
   assert.equal(s.pills[id].text, 'Words deliberately deleted.');
   assert.equal(s.order[box].includes(id), false);

@@ -30,7 +30,7 @@ const chunkCount = p => Object.keys(p.state.chunks).length;
 test('the twelve walkthroughs are preserved in order, with their steps', () => {
   assert.deepEqual(WALKTHROUGHS.map(w => w.id),
     ['plus', 'where', 'delete', 'stale', 'turns', 'frozen', 'reply', 'note', 'reload', 'illegal', 'tabs', 'retry']);
-  assert.deepEqual(WALKTHROUGHS.map(w => w.steps.length), [8, 10, 6, 7, 14, 8, 13, 11, 7, 10, 5, 9]);
+  assert.deepEqual(WALKTHROUGHS.map(w => w.steps.length), [8, 10, 6, 7, 14, 8, 11, 11, 7, 10, 5, 9]);
   for (const w of WALKTHROUGHS) {
     assert.ok(w.title && w.story && w.watch, w.id + ' keeps its title, story and watch text');
     for (const step of w.steps) assert.ok(step.label, w.id + ' has a labelled step');
@@ -239,45 +239,37 @@ test('walkthrough 6: tapping a sending pill while recording opens a fresh pill f
 });
 
 // ---- 7 · Reply.
-test('walkthrough 7: Reply is one more box, and its pills join into one message', () => {
+test('walkthrough 7: Reply is one uncropped speaking-box pill that structures, plans and sends cleanly', () => {
   const p = play('reply');
   assert.deepEqual(refusals(p), []);
-  assert.deepEqual(plain(p.state.order['reply:t1']), [], 'the Reply’s pills all left with the sent reply');
+  assert.deepEqual(plain(p.state.order['reply:t1']), [], 'the Reply pill left after acknowledgement');
   const sent = at(p, 'Send the reply')[0];
-  assert.deepEqual(plain(sent.order['reply:t1']), ['p2', 'p4'], 'the blocks joined into one pill that went on its way, with the instruction');
+  assert.deepEqual(plain(sent.order['reply:t1']), ['p2'], 'one speaking-box pill went on its way');
   assert.deepEqual(plain(p.state.order.main), ['p1']);
   assert.equal(pillText(p, 'p1'), '', 'the main chat’s pill never took a word of it');
 
   assert.equal(p.inbox.length, 1, 'one reply was delivered');
   const message = p.inbox[0];
   assert.equal(message.to, REPLY_TO, 'the destination captured when Reply opened is where it went');
-  assert.ok(message.text.startsWith(WRITER_BLOCKS[0]), 'the first block starts the reply');
-  assert.match(message.text, /\n\n---\n\n### The fix\n> Summary: the prefix is now pinned\.\n\nThanks for the fix\.\n\n---\n\nAnd thank it for the fix\.$/);
-  assert.equal((message.text.match(/\n\n---\n\n/g) || []).length, 2, 'three parts, two joins');
+  assert.match(message.text, /Summarize the caching part and ask why it missed\./);
+  assert.match(message.text, /And thank it for the fix\.$/);
   assert.equal(message.sendId, 'saved-id-1');
   assert.equal(p.state.stack.includes('reply:t1'), false, 'the Reply closed when it sent');
-  assert.equal(p.state.pills.p2, undefined, 'the instruction left with the sent reply');
+  assert.equal(p.state.pills.p2, undefined, 'the Reply pill left after acknowledgement');
 });
 
-test('walkthrough 7: words said while the block writer runs open their own pill in the Reply', () => {
+test('walkthrough 7: later spoken chunks append into the same Reply box and update the plan when idle', () => {
   const p = play('reply');
-  assert.equal(stepOf(p, '✍️ Write blocks').refused, null);
-  // The instruction was frozen for the writer, so ▶ resumed into a fresh arrow of the Reply.
-  const resumed = stepOf(p, '▶ Resume');
-  assert.equal(resumed.refused, null);
-  const notes = p.log.flatMap(entry => entry.notes).join('\n');
-  assert.match(notes, /is frozen; a fresh .*pill takes the new words/, 'the core opened a fresh pill rather than holding words out of view');
-  // The run after the cut: the fresh pill is shown in the Reply and holds the later words.
-  const landed = at(p, 'Run all background work')[1];
-  assert.equal(landed.shown['reply:t1'], 'p3');
-  assert.equal(landed.pills.p3.text, 'And thank it for the fix.');
-  assert.equal(landed.pills.p2.phase, 'writing', 'the instruction is free again once the writer finished');
-  // The writer made exactly two block pills, between the instruction and the later words.
-  const afterWriter = at(p, 'The block writer finishes')[0];
-  assert.deepEqual(plain(afterWriter.order['reply:t1']), ['p2', 'p4', 'p5', 'p3']);
-  assert.equal(afterWriter.pills.p4.role, 'block');
-  assert.equal(afterWriter.pills.p5.role, 'block');
-  assert.equal(afterWriter.pills.p3.role, null, 'the later words are not a block');
+  const afterFirst = at(p, 'Run all background work')[0];
+  assert.equal(afterFirst.shown['reply:t1'], 'p2');
+  assert.equal(afterFirst.pills.p2.meta.plan.blocks.length, 1);
+  assert.equal(afterFirst.pills.p2.meta.plan.snapshotText, afterFirst.pills.p2.text);
+  const afterSecond = at(p, 'Run all background work')[1];
+  assert.deepEqual(plain(afterSecond.order['reply:t1']), ['p2'], 'no extra multi-pill split');
+  assert.match(afterSecond.pills.p2.text, /And thank it for the fix\.$/);
+  assert.equal(afterSecond.pills.p2.meta.plan.snapshotText, afterSecond.pills.p2.text);
+  const sent = at(p, 'Send the reply')[0];
+  assert.equal(sent.pills.p2.phase, 'sending', 'clean box sends immediately with zero extra LLM pass');
 });
 
 // ---- 8 · A note while recording.

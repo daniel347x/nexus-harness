@@ -35,7 +35,7 @@ test('opcRefineTotal.add puts a window\'s cost on the total and repaints the lin
 function page(script = '') {
   const ctx = { TextEncoder, console, added: [] };
   vm.createContext(ctx);
-  vm.runInContext(read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' + read('refine-settings.js') + '\n' + read('context-service.js') + '\n' + read('edit-records.js') + '\n' + read('note-editor.js') + '\n' + script, ctx);
+  vm.runInContext(read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' + read('refine-settings.js') + '\n' + read('context-service.js') + '\n' + read('edit-records.js') + '\n' + read('block-planner.js') + '\n' + read('note-editor.js') + '\n' + script, ctx);
   return ctx;
 }
 const spent = (ctx, result) => vm.runInContext('opcNoteEditor.engine.spent(' + JSON.stringify(result) + ')', ctx);

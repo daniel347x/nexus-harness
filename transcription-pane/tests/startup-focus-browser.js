@@ -31,11 +31,12 @@ async function disposeStartupFocus(entry) {
 }
 globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
   const checks = [], frames = [], base = new URL('../static/', location.href), cache = new Map();
+  let metadataText = null;
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const until = async (fn, name) => { for (let i = 0; i < 300; i++) { if (fn()) return; await sleep(5); } throw Error(name + ' did not settle'); };
   const record = (name, passed, detail) => checks.push({name: 'U08 ' + name, passed: !!passed, ...(detail ? {detail} : {})});
   const asset = name => { if (!cache.has(name)) cache.set(name, fetch(new URL(name, base)).then(r => { if (!r.ok) throw Error('Missing fixture asset: ' + name); return r.text(); })); return cache.get(name); };
-  const libraries = ['vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'opencode-manager.js', 'drafts.js', 'edit-records.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js', 'reply.js'];
+  const libraries = ['vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'opencode-manager.js', 'drafts.js', 'edit-records.js', 'structure-pass.js', 'block-planner.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js', 'reply.js'];
   const target = {schemaVersion: 1, backend: 'claude', targetRef: 'T'.repeat(32), storeRef: 'S'.repeat(32), sessionRef: 'J'.repeat(32), scopeRef: 'M'.repeat(32),
     leafRef: null, fileEpoch: null, leafUuid: null, contextIdentity: null, status: 'authority', uuid: '11111111-1111-4111-8111-111111111111', source: 'host', scope: 'main',
     title: 'Fixture Manager', executionId: 'cc-11111111-1111-4111-8111-111111111111', generation: 1, role: 'Manager', lifecycle: 'live', capabilities: {nativeInput: true, controls: true}};
@@ -63,10 +64,15 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
     const json = (body, status = 200) => new Response(JSON.stringify(body), {status});
     w.fetch = async (input, init = {}) => {
       const url = String(input); probe.requests.push({url, method: init.method || 'GET'});
-      if (url.startsWith('/api/claude/target?')) return new Promise(resolve => probe.held.push({release: (kind = 'valid') => {
+      if (url === '/api/app/metadata') {
+        if (metadataText === null) metadataText = fetch(url).then(r => r.text());
+        return metadataText.then(text => new Response(text, {status: 200, headers: {'Content-Type': 'application/json'}}));
+      }
+      if (url.startsWith('/api/v2/sessions/') || url.startsWith('/api/claude/target?')) return new Promise(resolve => probe.held.push({release: (kind = 'valid') => {
         const t = {...target, generation: kind === 'generation' ? 2 : 1};
-        resolve(kind === 'failure' ? json({error: 'Fixture validation failed'}, 503) : json({schemaVersion: 1, backend: 'claude', status: 'authority', targetRef: t.targetRef,
-          sessionRef: t.sessionRef, scopeRef: t.scopeRef, targetInfo: t}));
+        if (kind === 'failure') return resolve(json({error: 'Fixture validation failed'}, 503));
+        const targetInfo = {...t, status: 'authority', leafRef: null, fileEpoch: null, leafUuid: null, contextIdentity: null};
+        resolve(json({schemaVersion: 1, backend: 'claude', ...t, status: 'authority', sessionRef: t.sessionRef, scopeRef: t.scopeRef, targetInfo}));
       }}));
       if (url.startsWith('/api/claude/sessions')) return json({schemaVersion: 1, backend: 'claude', sessions: [], hasMore: false});
       if (url.startsWith('/api/claude/state')) return json({schemaVersion: 1, backend: 'claude', targetRef: target.targetRef, executionId: target.executionId,
@@ -82,13 +88,13 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
     const reader = d.createElement('script'); reader.textContent = await asset('conversation-reader.js'); d.body.append(reader);
     const script = d.createElement('script'); script.textContent = await asset('app.js'); d.body.append(script);
     const state = w.eval('state'), main = d.getElementById('transcript');
-    await until(() => saved ? probe.held.length === 1 : probe.intervals.includes(700), 'actual main startup');
-    return {frame, lifetime, w, d, probe, main, state, child, async finish(kind) { probe.held[0]?.release(kind); await until(() => probe.intervals.includes(700), 'main after validation'); await sleep(5); }};
+    await until(() => !!state.editorId && state.modelCatalog !== undefined && (saved ? probe.held.length === 1 : (state.targetValidationAbort === null && !state.pendingTarget)), 'actual main startup');
+    return {frame, lifetime, w, d, probe, main, state, child, async finish(kind) { probe.held[0]?.release(kind); await until(() => state.targetValidationAbort === null && !state.pendingTarget && (!!state.claudeTarget || !!state.claudeTargetError), 'main after validation'); await sleep(5); }};
   }
   function observe(e, box) {
     const doc = box.ownerDocument;
     return {active: doc.activeElement === box && (doc === e.d || e.d.activeElement === e.child), tag: doc.activeElement?.tagName, start: box.selectionStart, end: box.selectionEnd, text: box.value,
-      main: e.main.value, mainStart: e.main.selectionStart, mainEnd: e.main.selectionEnd, mainReady: e.probe.intervals.includes(700), held: e.probe.held.length};
+      main: e.main.value, mainStart: e.main.selectionStart, mainEnd: e.main.selectionEnd, mainReady: e.probe.held.length > 0 && e.state.targetValidationAbort === null && !e.state.pendingTarget, held: e.probe.held.length};
   }
   function dictate(e, text) {
     let doc = e.d;
@@ -100,7 +106,7 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
     let w = e.w;
     if (host === 'session note') {
       w = e.child.contentWindow;
-      for (const name of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js']) { const s = w.document.createElement('script'); s.textContent = await asset(name); w.document.body.append(s); }
+      for (const name of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'structure-pass.js', 'block-planner.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js']) { const s = w.document.createElement('script'); s.textContent = await asset(name); w.document.body.append(s); }
     }
     w.opcNoteEditor.open({title: 'Fixture note', key: host === 'session note' ? 'session:fixture' : key, text: '', save: async () => true});
     if (w.opcNoteEditor.isOpen()) e.lifetime.core = e.w.opcComposer.get();
