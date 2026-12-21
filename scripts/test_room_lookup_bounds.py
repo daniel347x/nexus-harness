@@ -72,8 +72,13 @@ def test_wait_steer_reads_only_exact_message_identity(session_world, monkeypatch
                    "returned_why, claims) VALUES ('target-message', 'steer', 'job:fixture', 'role:primary', 'now', "
                    "'steer', 1, 'returned', '[ap:STEER1]', 'dropped', 0)")
     target = room._sql_read("SELECT id FROM messages WHERE key = 'target-message'")[0]["id"]
-    projected = []
-    project = room_module._project_message
+    projected, plans = [], []
+    project, sql_read = room_module._project_message, room._sql_read
+
+    def sql(sql, args=(), **kwargs):
+        if sql.startswith("SELECT * FROM messages WHERE"):
+            plans.extend(row["detail"] for row in sql_read("EXPLAIN QUERY PLAN " + sql, args, **kwargs))
+        return sql_read(sql, args, **kwargs)
 
     def projection(row):
         projected.append(row["id"])
@@ -87,9 +92,12 @@ def test_wait_steer_reads_only_exact_message_identity(session_world, monkeypatch
         yield Watch()
 
     monkeypatch.setattr(room_module, "_project_message", projection)
+    monkeypatch.setattr(room, "_sql_read", sql)
     monkeypatch.setattr(room, "open_state_watch", watch)
     output = []
     assert oc_peek.wait_steer("[ap:PROG01]", str(target) if identity == "number" else "[ap:STEER1]",
                               room=room, out=output.append) == 1
     assert output and "returned" in output[-1]
     assert projected == [target, target]
+    assert any("INTEGER PRIMARY KEY" in plan for plan in plans)
+    assert not any("TEMP B-TREE" in plan for plan in plans)

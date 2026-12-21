@@ -31,10 +31,14 @@ class FakeRoom:
                 return {"ok": True, "data": dict(p)}
         return {"ok": False, "error": {"code": "not_found", "message": f"missing {handle}"}}
 
-    def programs(self, *, include_sealed=False, live=True, limit=100, cursor=None):
+    def programs(self, *, include_sealed=False, text=None, live=True, limit=100, cursor=None):
         if self._error:
             return {"ok": False, "error": self._error}
-        return {"ok": True, "items": list(self._programs), "has_more": False, "next_cursor": None}
+        needle = text.strip().casefold() if text is not None else ""
+        return {"ok": True, "items": [row for row in self._programs
+                                     if needle in str(row.get("title") or "").casefold()
+                                     or needle in str(row.get("id") or "").casefold()],
+                "has_more": False, "next_cursor": None}
 
     def resolve_boom_program(self, handle):
         return {"ok": False, "error": {"code": "not_found", "message": "not in boom"}}

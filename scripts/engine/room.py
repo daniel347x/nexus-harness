@@ -1743,7 +1743,7 @@ class Room:
     #   id=engine-room@Room.programs,
     #   slice_labels=opc-room-api,opc-data-map,opc-program-core,
     #   kind=ast,
-    #   comment=Keyset-paged programs PK listing with held leads and optional activity-window or active program-mark selection through existing indexes. with_activity batches MAX(last_activity_at) and recorded running membership for only the returned page (at most 500 programs), never projects stopped sessions or scans unrelated history. Preserve lifecycle, kind, include_sealed, strict running=True and at most one batched OpenCode active-list read.,
+    #   comment=Page programs with stored lifecycle, kind, missing-title, activity and mark selection before projection. Raw title/id text matching keeps exact Unicode casefold semantics at Room; preserve keysets, complete defaults, derived running classification and one batched OpenCode active observation.,
     # ]
     @_query
     def programs(
@@ -1756,12 +1756,14 @@ class Room:
         activity_since: float | None = None,
         mark: str | None = None,
         with_activity: bool = False,
+        text: str | None = None,
+        title_missing: bool = False,
         limit: int = 100,
         cursor: str | None = None,
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Keyset-paged programs; optionally select recent/running or marked programs and batch their activity."""
+        """Select stored program facts and exact casefold text before projection, with unchanged keyset paging."""
         limit = _limit(limit)
         if with_activity and limit > 500:
             raise ValueError("with_activity pages must contain at most 500 programs")
@@ -1773,11 +1775,16 @@ class Room:
             raise ValueError(f"lifecycle must be one of {', '.join(_PROGRAM_LIFECYCLES)}")
         if kind is not None and kind not in _PROGRAM_KINDS:
             raise ValueError(f"kind must be one of {', '.join(_PROGRAM_KINDS)}")
+        if text is not None and not isinstance(text, str):
+            raise ValueError("text must be a string or None")
         after_id = self._text_cursor("programs", cursor)
         now = float(self.clock())
         live_enabled = bool(live and tx is None)
         selection: list[str] = []
         selection_args: list[Any] = []
+        needle = text.strip().casefold() if text is not None else None
+        if title_missing:
+            selection.append("title IS NULL")
         if activity_since is not None:
             selection.append(
                 "id IN ("
@@ -1843,6 +1850,11 @@ class Room:
                     if lifecycle is None and not include_sealed and prow["lifecycle"] == "sealed":
                         continue
                     if kind is not None and prow["kind"] != kind:
+                        continue
+                    if needle is not None and not (
+                        needle in str(prow["title"] or "").casefold()
+                        or needle in str(prow["id"] or "").casefold()
+                    ):
                         continue
                     if running:
                         if prow["lifecycle"] != "open" or _is_paused(prow["paused_until"], now):
@@ -4152,7 +4164,7 @@ class Room:
     #   id=engine-room@Room.messages,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Index-bounded message queries over the existing address, state, carry, supersession, ref and sender paths. Native-id sets preserve exact stored values and select before paging/projection, beside optional presence and carry predicates. Keep default coverage, pending away exclusions and existing query refusals without a result cap.,
+    #   comment=Select messages by existing address, state, carry, supersession, ref and sender paths, or exact record identity. Native-id sets and record filters apply before paging/projection with unchanged pending away exclusions, complete defaults and no total-result cap.,
     # ]
     @_query
     def messages(
@@ -4167,6 +4179,7 @@ class Room:
         carry_of: int | str | None = None,
         supersedes: int | str | None = None,
         ref: str | None = None,
+        record: str | None = None,
         generation: int | None = None,
         after_seq: int | None = None,
         after_id: int | str | None = None,
@@ -4179,7 +4192,7 @@ class Room:
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Mail rows selected before projection, including exact native-turn joins without a bind-count cap."""
+        """Mail rows selected before projection, including exact record and native-turn identities."""
         if state is not None and state not in _MESSAGE_STATES:
             raise ValueError(f"state must be one of {', '.join(_MESSAGE_STATES)}")
         if kind is not None and kind not in _MESSAGE_KINDS:
@@ -4240,6 +4253,9 @@ class Room:
             if kind is not None:
                 clauses.append("kind = ?")
                 args.append(kind)
+            if record is not None:
+                clauses.append("record = ?")
+                args.append(record)
             if include_sender and sender is not None:
                 clauses.append("sender = ?")
                 args.append(sender)
@@ -4444,6 +4460,19 @@ class Room:
                 + " AND ".join(clauses)
                 + f" ORDER BY id {direction}"
             )
+            if limit is not None:
+                sql += " LIMIT ?"
+                args.append(limit + 1)
+            return finish(self._sql_read(sql, args, tx=tx))
+
+        # An exact recorded identity also bounds a historical question without an address.
+        if record is not None:
+            clauses, args = ["record IS NOT NULL"], []
+            if state is not None:
+                clauses.append("state = ?")
+                args.append(state)
+            extra_clauses(clauses, args)
+            sql = "SELECT * FROM messages WHERE " + " AND ".join(clauses) + f" ORDER BY id {direction}"
             if limit is not None:
                 sql += " LIMIT ?"
                 args.append(limit + 1)

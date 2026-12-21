@@ -55,10 +55,13 @@ class _FakeRoom:
                     "error": {"code": "not_recorded", "message": handle}}
         return {"ok": True, "data": {"program": handle, "kind": row["kind"]}}
 
-    def programs(self, *, include_sealed: bool = False, running: bool = False, limit: int = 200, cursor=None) -> dict:
+    def programs(self, *, include_sealed: bool = False, running: bool = False, text=None, limit: int = 200, cursor=None) -> dict:
         del limit, cursor
         items = []
         for row in self._programs.values():
+            if text is not None and not any(text.strip().casefold() in str(row.get(key) or "").casefold()
+                                            for key in ("title", "id")):
+                continue
             if not include_sealed and row.get("lifecycle") == "sealed":
                 continue
             if running and row.get("shows") != "running":

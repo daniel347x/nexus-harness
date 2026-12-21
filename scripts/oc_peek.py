@@ -85,31 +85,27 @@ def _sid_name(handle: str) -> str:
 #   id=oc-peek@wait_steer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Wait for a recorded steer's reply strictly through Room messages and Room.open_state_watch() (I-10) with no sleep loops, wall-clock deadlines, or prefix heuristics.,
+#   comment=Find a steer by its exact message primary key or stored record at Room, then follow its existing answer chain through the armed state watch. No global steer drain, sleep loop, wall-clock deadline or identity heuristic.,
 # ]
 def wait_steer(program: str, steer: str, *, room: Any = None, out: Any = print) -> int:
-    """Wait on the steer's Room message/answer row via `Room.open_state_watch()` (zero sleep, zero deadline)."""
+    """Wait on an exact stored steer identity and its Room answer chain through the existing armed watch."""
     owned = room is None
     active_room = _open_room() if owned else room
     try:
         def _find_steer() -> dict[str, Any] | None:
-            cursor: str | None = None
-            seen: set[str] = set()
-            while True:
-                ans = active_room.messages(kind="steer", limit=200, cursor=cursor)
+            if steer.isdecimal():
+                ans = active_room.message(steer)
+                if isinstance(ans, dict) and (ans.get("error") or {}).get("code") == "not_found":
+                    return None
                 if not isinstance(ans, dict) or ans.get("error"):
-                    raise RuntimeError(f"Room.messages(kind='steer') failed: {(ans or {}).get('error')}")
-                for row in ans.get("items") or ():
-                    if isinstance(row, Mapping) and (row.get("record") == steer or str(row.get("id")) == steer):
-                        return dict(row)
-                if not ans.get("has_more"):
-                    break
-                nxt = ans.get("next_cursor")
-                if not isinstance(nxt, str) or not nxt or nxt in seen:
-                    break
-                seen.add(nxt)
-                cursor = nxt
-            return None
+                    raise RuntimeError(f"Room.message({steer}) failed: {(ans or {}).get('error')}")
+                row = ans.get("data")
+                return dict(row) if isinstance(row, Mapping) and row.get("kind") == "steer" else None
+            ans = active_room.messages(kind="steer", record=steer, limit=1)
+            if not isinstance(ans, dict) or ans.get("error"):
+                raise RuntimeError(f"Room.messages(record={steer}) failed: {(ans or {}).get('error')}")
+            items = ans.get("items") or []
+            return dict(items[0]) if items else None
 
         def _check_reply(msg_row: Mapping[str, Any]) -> tuple[str, dict[str, Any] | None]:
             ans = active_room.active_answer_for(msg_row["id"])

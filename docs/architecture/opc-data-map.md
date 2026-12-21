@@ -86,6 +86,10 @@ The Neon capture read selects recorded purge engine and rowed targets through
 `Room.purges_active` before hydration, without narrowing the genuine stopped-Neon inventory.
 Optimizer status asks `Room.running_sessions(rows=...)` for its exact stored codebook rows;
 an omitted set keeps the complete running default and an empty set selects nothing.
+Program lookup passes its exact Unicode casefold substring question to the raw-row program
+selection loop before projection. Null-title enumeration uses `title IS NULL` before paging
+and stops consuming at the caller's requested count. Steer following uses the existing message
+primary-key read or exact stored `record` selection, then its unchanged answer/watch owner.
 Rev 6 changes no schema: F5 issues no further deadline rings for `ended_by_act`
 subjects, attested non-session lifecycle escalations are notices, and
 `Desk.commit_ruling(deliver='recorded')` admits stored non-session asks without

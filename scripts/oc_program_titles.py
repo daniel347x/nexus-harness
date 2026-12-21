@@ -326,7 +326,7 @@ def _drain_null_title_programs(
     program: str | None,
     limit: int | None,
 ) -> tuple[list[str] | None, tuple[str, str] | None]:
-    """Drain selected null-title program handles from Room into memory before any Workflowy call."""
+    """Read null-title handles selected at Room, stopping at the already requested count before Workflowy work."""
     if program is not None:
         ans = room.program(program, live=False)
         if not ans.get("ok"):
@@ -344,7 +344,10 @@ def _drain_null_title_programs(
     cursor: str | None = None
     seen_cursors: set[str] = set()
     while True:
-        ans = room.programs(include_sealed=True, live=False, limit=200, cursor=cursor)
+        if limit is not None and len(selected) >= limit:
+            break
+        page_limit = min(200, limit - len(selected)) if limit is not None else 200
+        ans = room.programs(include_sealed=True, title_missing=True, live=False, limit=page_limit, cursor=cursor)
         if not ans.get("ok"):
             err = ans.get("error") or {}
             return None, (
@@ -352,7 +355,7 @@ def _drain_null_title_programs(
                 str(err.get("message") or "Room.programs failed"),
             )
         for row in ans.get("items") or ():
-            if row.get("title") is None and isinstance(row.get("id"), str):
+            if isinstance(row.get("id"), str):
                 selected.append(row["id"])
         if not ans.get("has_more"):
             break

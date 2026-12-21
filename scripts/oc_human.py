@@ -92,14 +92,14 @@ def _check_room_answer(answer: Any, verb: str) -> dict[str, Any]:
     return answer
 
 
-def _room_programs(room: Any) -> list[dict[str, Any]]:
-    """Drain all programs from Room.programs(include_sealed=True, live=False), failing visibly on error."""
+def _room_programs(room: Any, *, text: str | None = None) -> list[dict[str, Any]]:
+    """Drain Room's selected program text matches, including sealed programs, with visible failures."""
     items: list[dict[str, Any]] = []
     cursor: str | None = None
     seen: set[str] = set()
     while True:
         ans = _check_room_answer(
-            room.programs(include_sealed=True, live=False, limit=100, cursor=cursor),
+            room.programs(include_sealed=True, text=text, live=False, limit=100, cursor=cursor),
             "programs",
         )
         batch = ans.get("items")
@@ -212,7 +212,7 @@ async def _resolve_uuid(wf: Any, handle: str) -> str:
 
 
 def lookup_programs(room: Any, query: str) -> list[Program]:
-    """Resolve one or more programs strictly from Room.programs() / Room.program() (zero Workflowy scan)."""
+    """Resolve exact identities or Room's raw title/id casefold matches, without a client-side inventory scan."""
     q = query.strip()
     ap = _normalize_ap(q)
     if ap is not None:
@@ -243,15 +243,7 @@ def lookup_programs(room: Any, query: str) -> list[Program]:
         if not (isinstance(err, dict) and err.get("code") in ("not_found", "invalid_argument")):
             _check_room_answer(boom_ans, "resolve_boom_program")
 
-    all_progs = _room_programs(room)
-    needle = q.casefold()
-    matched: list[Program] = []
-    for row in all_progs:
-        pid = str(row.get("id") or "")
-        title = str(row.get("title") or "")
-        if needle in title.casefold() or needle in pid.casefold():
-            matched.append(_program_from_room_row(row))
-    return matched
+    return [_program_from_room_row(row) for row in _room_programs(room, text=q)]
 
 
 def is_result_page(name: str) -> bool:
