@@ -1981,8 +1981,9 @@ required `--exclusions` and `--authority` or `--authority-file`, non-empty `--jo
 `--route {fork,fresh,scouted}` (on `fork`, `--fork-from` names the Manager's own session id and
 `--before` defaults to the first message after its latest user message so the fork holds Dan's request and none of the
 turn in progress), `--parent` and every `--map` handle (repeatable, multiple values or comma lists, deduplicated;
-omitted maps infer from repositories named in the job via `project_maps_location`, `--no-map` skips inference;
-`policy.maps` stores all and `policy.map` keeps the first or null), optional `SkyView:` line in the job file (under
+current quick roots record the resolved list in `quick_state.maps`; omitted maps or `--no-map` record an empty
+list, without repository-map inference). Automatic repository-map discovery and complete authored-map delivery
+remain requirements. Other checks include the optional `SkyView:` line in the job file (under
 `## Purpose` or above the first heading; resolves to `seed.skyview`, placeholder/none records none, unknown or two
 different handles refuse), Purpose/Owed card limits, and Claude host / quota / seat-cap checks for Claude workers
 (`quick-opus55-*`, `quick-fable51-*`, `quick-fable52-*`) or Claude Conductors (`--model anthropic/claude-…`). Writes
