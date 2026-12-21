@@ -2,15 +2,18 @@
 
 **Beacon tag:** `opc-desk-rulings`.
 **Related diagrams:** [Desk intake and run flow](opc-desk.md) (`opc-desk-delivery`, `opc-memory`), [memory stores](opc-memory.md) (`opc-memory`), [nexus-data export](opc-export.md) (`opc-export`), [addressing and identity](opc-addressing.md) (`opc-addressing`).
-**Status:** Joined lifecycle After view, [ap:40QKKD] rev 3. Preserve Desk v4 tables, the single owner-backed ruling hydration path, X18 custody, exact retries and delegated Desk-run authority. The sender refusal now reads only purged deletion; stopped sessions remain resumable.
+**Status:** Joined lifecycle After view, [ap:40QKKD] rev 6 ([ap:ZRARMH]). Preserve Desk v4 tables, the single owner-backed ruling hydration path, X18 custody, exact retries and delegated Desk-run authority. The sender refusal reads purged deletion; stopped sessions remain resumable, and stored non-session asks can be recorded without an answer.
 
 Every Desk ruling and its delivering message commit together in **one** `Store.write(("desk", "state"))` transaction under the calling session's `I-3` identity. `desk` schema step 4 drops legacy delivery, proxy, and import-error tables and introduces `desk_relays` with exactly six closed `transfer_kind` values. There is no post-commit sweep, no Docket table, no legacy proxy table, no stateful explanation-claim lifecycle, and no multi-hop answer-revision chain.
 
-**Lifecycle After:** [ap:40QKKD] rev 3 replaces the closed-sender distinction
+**Lifecycle After:** [ap:40QKKD] rev 6 replaces the closed-sender distinction
 below with the stored purge fact. Stopped askers receive answers and wake.
 Only `purged` produces `ask_sender_deleted` or `recorded_sender_deleted`.
-Incoming `lifecycle-unsettled:S:g:reason` asks use the existing Desk custody
-path, not another queue. This is a source contract, not activation evidence.
+Incoming `lifecycle-unsettled:S:g:reason` items use the existing Desk custody
+path: attested non-session callers send notices, while session callers send
+answerable asks. Historical non-session asks admit `deliver='recorded'` with no
+active answer. No new queue or delivery mode is added. This is a source contract,
+not activation evidence.
 
 ## 1. Single-transaction `("desk", "state")` writers, `X18` custodian gate, and `Room` readers
 
@@ -18,7 +21,7 @@ path, not another queue. This is a source contract, not activation evidence.
 flowchart TB
     subgraph ACTS["Desk CLI & Store Acts · scripts/oc_desk.py + scripts/engine/desk/store.py"]
         A_RUN["Desk run -> Tx1 and X8<br/>require running, unpurged desk-run child<br/>insert open run and exact items by root"]
-        A_RULE["Desk.commit_ruling<br/>answer: running or stopped sender; purged alone refuses ask_sender_deleted<br/>recorded: deleted asker may have NULL answer and found ids<br/>Room.active_answer_for owns the answer chain; revisions and recipient disposition preserved<br/>post-commit memory ingest remains"]
+        A_RULE["Desk.commit_ruling<br/>answer: running or stopped sender; purged alone refuses ask_sender_deleted<br/>recorded: deleted or non-session asker may have NULL answer and found ids<br/>Room.active_answer_for owns the answer chain; revisions and recipient disposition preserved<br/>post-commit memory ingest remains"]
         A_FATE["oc.sh desk fate -> Desk.record_fate (close | confirm | overrule | wipe)<br/>close/confirm never touch messages;<br/>overrule/wipe with ruling_message_id sends superseding notice desk:fate:<id>:<rev>"]
         A_FIN["finish or run-close<br/>preserve ruled items, release unexited items and surviving cards<br/>run-close: mark_stopped cause act with X22 in the Desk transaction"]
         A_REL["Desk.record_inbox_relay · Desk.relay_from_primary<br/>writes custody-validated steer + desk_relays(seq)"]
@@ -66,5 +69,5 @@ flowchart TB
 - **Simple report-page rule (`[ap:95BZJ7]`):** `desk_rulings` carries one `report_ap` column (`NULL` until written) plus read-only `pre_c7_report` JSON for `legacy_imported = 1` rows. `Room.desk_explanations_active` pages `desk_rulings WHERE report_ap IS NULL` over `desk_rulings_explain_owed`.
 - **Single writer (`Desk.record_report_ap`):** validates a canonical `[ap:CORE]` handle, sets `report_ap` once (idempotent on exact repeat; refuses `report_ap_already_set` on conflict), advances `ruling_seq`, and never touches `pre_c7_report`.
 - **Single owner-backed ruling hydration (`engine.desk.store.hydrate_rulings` + `ruling_to_dict`, `[ap:TDTYRZ]` rev 4 Range 4A):** Both `Desk._hydrate` and `Room._hydrate_desk_rulings` are one-line delegates to `hydrate_rulings(reader, rows)` (exported from `engine.desk`), giving byte-identical ruling dicts across all five Room ruling verbs (`rulings`, `desk_ruling`, `desk_settled_since`, `desk_history`, `desk_changes_since`) and kept Desk readers. Each 200-row chunk fetches child tables and executes at most one bounded PK query on `messages` when any row carries a non-null `answer_message_id` or `ruling_message_id` (`found_answer_id` is never coerced into `sent`, `NULL` IDs run zero `messages` queries, missing linked rows project honest `state='not known'`, real SQL errors propagate and fail closed as `unknown_coverage` in `Room`, `sent.at` is derived strictly from non-null `passed_at`, and `sent.returned_why` appears only when set). `scripts/memory/desk_records.py::render_ruling_record` and `transcription-pane/static/desk-history.js::sentText`/`times` render real `state`, `M-<message_id>`, `returned_why`, `(not known)`, and `deliver='recorded'` disposition while preserving `to-dan` and legacy pre-C7 wording.
-- **Deleted-sender forms and one answer-chain owner:** `Desk.commit_ruling` reads the sender through transactional `Room.session`. Running and stopped senders accept `answer`; a purged sender refuses `ask_sender_deleted` before allocation. With no active answer, `recorded` admits only the deleted-sender form with NULL answer ids, no manufactured message and `sender_deleted=True`, including exact retries. `Room.ask_obligation` projects `recorded_sender_deleted` while retaining any returned-answer evidence. Existing active-answer and `answer_found` checks, custody, revisions and explicit program delivery are unchanged.
+- **Sender forms and one answer-chain owner:** `Desk.commit_ruling` reads the sender through transactional `Room.session`. Running and stopped senders accept `answer`; a purged sender refuses `ask_sender_deleted` before allocation. With no active answer, `recorded` admits deleted or non-session senders with NULL answer ids and no manufactured message. Only the purged form reports `sender_deleted=True`, including exact retries; `Room.ask_obligation` retains its `recorded_sender_deleted` projection and returned-answer evidence. Session-sent unanswered asks still require an active answer. Existing active-answer and `answer_found` checks, custody, revisions and explicit program delivery are unchanged.
 - **Zero removed machinery:** legacy Docket, Desk sweep, Desk delivery and proxy tables, `mirror_mail`, prose asker/recipient parsers, detached Level-5 ingest, stateful explanation claim/takeover columns, retry rings, multi-hop answer-revision chains, duplicated Desk/Room ruling hydrators, and `desk/store._active_answer_in_tx` are all deleted.

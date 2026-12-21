@@ -264,22 +264,22 @@ def test_recovery_started_generation_dying_again_reported_not_resumed(
         ]
         assert "cc-loop g2: refused already_auto_recovered" in buf.getvalue()
 
-        # Verify ONE keyed Desk ask sent to role:desk as job:oc-session-recover (§5.4 / §5.6)!
-        asks = eng.read("SELECT key, kind, sender, \"to\" FROM messages WHERE kind = 'ask'")
+        # Verify one keyed Desk notice sent to role:desk as job:oc-session-recover (§5.4 / §5.6).
+        asks = eng.read("SELECT key, kind, sender, \"to\" FROM messages WHERE kind = 'notice'")
         assert len(asks) == 1
         assert dict(asks[0]) == {
             "key": "lifecycle-unsettled:cc-loop:2:crash_loop",
-            "kind": "ask",
+            "kind": "notice",
             "sender": "job:oc-session-recover",
             "to": "role:desk",
         }
 
-        # Re-running the pass is idempotent on the keyed Desk ask (still exactly 1 ask row!).
+        # Re-running the pass is idempotent on the keyed Desk notice (still exactly 1 notice row).
         rc2, _ = oc_session_recover.run_once(
             store=eng, client=client, proc=fake_proc, boot_id_path=boot_file, env={}, out=io.StringIO()
         )
         assert rc2 == 0
-        assert eng.read("SELECT COUNT(*) AS n FROM messages WHERE kind = 'ask'")[0]["n"] == 1
+        assert eng.read("SELECT COUNT(*) AS n FROM messages WHERE kind = 'notice'")[0]["n"] == 1
     finally:
         eng.close()
 

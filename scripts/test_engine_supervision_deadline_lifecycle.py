@@ -807,6 +807,121 @@ def test_waiting_stop_preserves_explicit_long_deadline(tmp_path: Path) -> None:
         store.close()
 
 
+def _p15_subject(store, engine, state):
+    sid = "subject-p15"
+    if engine == "claude":
+        # A recorded native subject, not a new subscription admission or a live login fixture.
+        row = _core_row(sid, engine=engine, role="helper", parent="ses-primary", started_at=1050.0)
+        row.update(
+            holds_seat=0, covered_seq=0, live_state="running", last_activity_at=1050.0,
+            pid=_WITNESS["pid"], pid_start=_WITNESS["pid_start"], excluded_families="[]",
+        )
+        with store.write("state") as tx:
+            tx.execute(
+                f"INSERT INTO sessions ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                tuple(row.values()),
+            )
+        with store.write(("state", "supervision")) as tx:
+            Deadlines.issue(
+                tx, sid, 2000.0, "Recorded native deadline fixture.",
+                ctx=identity.load_extension_fillers().context_for("F5"), sender="engine", now=1050.0,
+            )
+    else:
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx, core_row=_core_row(sid, engine=engine, role="helper", parent="ses-primary", started_at=1050.0),
+                caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                start_args={"until": 2000.0}, now=1050.0,
+            )
+    inputs = []
+    for number in (1, 2):
+        message, _ = Mail(store).send(
+            kind="steer", body="Work remains owed.", key=f"p15:work:{number}", to=sid,
+            env=_env_oc("ses-primary"), now=1060.0 + number,
+        )
+        inputs.append(message["id"])
+        deliver = _deliver_oc if engine == "opencode" else _deliver_host
+        deliver(store, message["id"], now=1070.0 + number)
+    before = Room.over(store).deadline(sid)["data"]
+    assert before["message"]["state"] == "waiting"
+    if state != "running":
+        with store.write(close_write_modules()) as tx:
+            state_sessions.mark_stopped(
+                tx, session=sid, cause="act" if state == "act" else "gone",
+                by="ses-primary", env=_env_oc("ses-primary"), now=1100.0,
+            )
+        # P12a: X22 keeps the already-armed alarm while work remains owed.
+        assert Room.over(store).deadline(sid)["data"]["deadline_id"] == before["deadline_id"]
+        assert Room.over(store).message(before["deadline_id"])["data"]["state"] == "waiting"
+    with store.write("purge") as tx:
+        tx.execute(
+            "INSERT INTO purges(target, engine, state) VALUES (?, ?, 'pending')", (sid, engine),
+        )
+    assert Room.over(store).session(sid, live=False)["data"]["owes_work"]
+    return sid, before, inputs
+
+
+@pytest.mark.parametrize("engine,state", (
+    ("opencode", "act"), ("claude", "act"), ("opencode", "running"), ("claude", "crash"),
+))
+def test_p15_report_coverage_does_not_rearm_act_stopped_subjects(tmp_path, engine, state):
+    with _open_full_store(tmp_path / "p15-coverage.sqlite3") as store:
+        _bootstrap_primary_and_inbox(store)
+        sid, before, _inputs = _p15_subject(store, engine, state)
+        _deliver_oc(store, before["deadline_id"], now=2100.0)
+        state_sessions.stop(
+            store, caller="ses-primary", covers=before["deadline_id"], kind="waiting",
+            env=_env_oc("ses-primary"), now=2110.0,
+        )
+        after = Room.over(store).deadline(sid)["data"]
+        assert after["deadline_n"] == before["deadline_n"] + int(state != "act")
+        assert (after["deadline_id"] == before["deadline_id"]) == (state == "act")
+        if engine == "opencode" and state == "act":
+            wake, _ = Mail(store).send(
+                kind="steer", body="Resume with this new input.", key="p15:wake", to=sid,
+                env=_env_oc("ses-primary"), now=2120.0,
+            )
+            _deliver_oc(store, wake["id"], now=2121.0)
+            assert Room.over(store).session(sid, live=False)["data"]["live_state"] == "running"
+            assert Room.over(store).deadline(sid)["data"]["deadline_n"] == before["deadline_n"] + 1
+
+
+@pytest.mark.parametrize("engine,state", (
+    ("opencode", "act"), ("claude", "act"), ("opencode", "running"), ("claude", "crash"),
+))
+def test_p15_startup_adoption_does_not_rearm_act_stopped_subjects(tmp_path, engine, state):
+    with _open_full_store(tmp_path / "p15-adoption.sqlite3") as store:
+        _bootstrap_primary_and_inbox(store)
+        sid, before, _inputs = _p15_subject(store, engine, state)
+        _deliver_oc(store, before["deadline_id"], now=2100.0)
+        report = Room.over(store).message(before["deadline_id"])["data"]
+        # Historical coverage is a stored fixture fact, without invoking current X5 recurrence.
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE sessions SET covered_seq = ? WHERE id = 'ses-primary'", (report["passed_seq"],),
+            )
+        ctx = identity.load_extension_fillers().context_for("F5")
+        adopted = Deadlines.adopt_covered_reports(store, ctx=ctx, now=2200.0)
+        assert {row["session"] for row in adopted} == (set() if state == "act" else {sid})
+        after = Room.over(store).deadline(sid)["data"]
+        assert after["deadline_n"] == before["deadline_n"] + int(state != "act")
+
+
+@pytest.mark.parametrize("state", ("act", "running"))
+def test_p15_x5_fresh_issue_obeys_the_recorded_stop_cause(tmp_path, state):
+    with _open_full_store(tmp_path / "p15-x5.sqlite3") as store:
+        _bootstrap_primary_and_inbox(store)
+        sid, before, inputs = _p15_subject(store, "opencode", state)
+        _deliver_oc(store, before["deadline_id"], now=2100.0)
+        state_sessions.stop(
+            store, caller=sid, covers=inputs[0], kind="waiting", close=state == "act",
+            env=_env_oc(sid), now=2110.0,
+        )
+        after = Room.over(store).deadline(sid)["data"]
+        assert Room.over(store).session(sid, live=False)["data"]["owes_work"]
+        assert after["deadline_n"] == before["deadline_n"] + int(state != "act")
+
+
 def test_waiting_stop_preserves_earlier_and_due_intent(tmp_path: Path) -> None:
     """A2: While owes_work is true, earlier and already-due waiting intentions stay exact; idle waiting cancels as covered."""
     store = _open_full_store(tmp_path / "a2.sqlite3")
@@ -1246,8 +1361,11 @@ def test_new_checkin_or_subject_finish_wins_before_report_coverage(tmp_path: Pat
 
         assert Room(store).deadline("ses-w-fin")["data"]["deadline_n"] == 1
         stopped = Room(store).deadline("ses-w-cls")["data"]
-        assert stopped["deadline_n"] == 2  # Locked §5.5: stopping does not forgive owed work.
-        assert stopped["message"]["state"] == "waiting"
+        # Rev 6 §5.5: owed work survives, but an act-stopped subject gets no successor ring.
+        assert stopped["deadline_n"] == 1
+        assert stopped["deadline_id"] == r_cls
+        assert stopped["message"]["state"] == "passed"
+        assert Room(store).session("ses-w-cls", live=False)["data"]["owes_work"]
     finally:
         store.close()
 

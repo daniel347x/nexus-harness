@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-session-lifecycle`.
 **Related diagrams:** [seat lifecycle](opc-seat-lifecycle.md), [data map](opc-data-map.md), [History](opc-trim.md), [usage](opc-usage-store.md), [Claude host](opc-claude-host-sessions.md), [Neon host](opc-neon-host.md), [OpenCode](opc-opencode-sessions.md), [Desk](opc-desk-rulings.md).
-**Contract:** [ap:40QKKD] rev 5, locked by [ap:79K9AU] (rev 4 idle override [ap:Y832I8] / [ap:0G71TF]; `retention_days = 7` in `config/session-history.json` per [ap:RIDRPO]). State steps 14–16 and floors 16/16 follow the carrier's step 13 ([ap:YO65YU]). This is the joined source contract, not a publication or activation receipt.
+**Contract:** [ap:40QKKD] rev 6, locked by [ap:ZRARMH] (rev 4 idle override [ap:Y832I8] / [ap:0G71TF]; `retention_days = 7` in `config/session-history.json` per [ap:RIDRPO]). State steps 14–16 and floors 16/16 follow the carrier's step 13 ([ap:YO65YU]). This is the joined source contract, not a publication or activation receipt.
 
 ## 1. The three session facts and one deletion owner
 
@@ -15,10 +15,10 @@ flowchart TB
     end
     PURGE[("purges.state<br/>pending, planned, deleting, purged and existing recovery states")]
     LOOP["job:oc-lifecycle · every five minutes<br/>one loop for all three engines"]
-    RECON["Phase 1: running rows, native act-stopped undrained rows,<br/>and OpenCode active ids<br/>observed alive corrects stopped; observed gone corrects running<br/>reconcile admits no new process and preserves the stop cause"]
+    RECON["Phase 1: running rows, native act-stopped undrained rows excluding purged,<br/>and OpenCode active ids<br/>observed alive corrects stopped; observed gone corrects running<br/>reconcile admits no new process and preserves the stop cause"]
     RULES["Phase 2 on running rows, in order<br/>A: replace a stuck standing holder through oc_standing<br/>B: stop an overdue unseated desk-run<br/>C: stop idle sessions past their idle limit (Claude 3 h override; else role limit), unless mid-turn or retained warm bases"]
     STOP["oc_seat.stop_session<br/>mark_stopped cause act; wait for passing writes; always stop engine<br/>Claude and Neon: stop_generation · OpenCode: oc_interrupt<br/>already stopped remains stopped"]
-    DESK["one keyed ask to role:desk<br/>lifecycle-unsettled:S:g:reason<br/>existing sender attestation; no guessed substitute fact"]
+    DESK["one keyed item to role:desk<br/>lifecycle-unsettled:S:g:reason<br/>attested non-session caller: notice; session caller: ask<br/>existing sender attestation; no guessed substitute fact"]
     LOOP --> RECON --> RULES --> STOP
     RECON --> LS
     STOP --> LS & CAUSE
@@ -32,6 +32,12 @@ An unknown process or overdue unknown turn is a Desk item, not an inferred idle
 proof. OpenCode makes one active-roster call, then one recent-message call per
 running session. An unreachable server is skipped for that pass and gets its
 existing daily keyed Desk item.
+
+`Room.stopped_undrained_sessions` excludes only recorded `purges.state = 'purged'`
+through the stopped-undrained index and a purge primary-key join, projecting
+`purge_state`; missing purge coverage fails as `unknown_coverage`. Pending and
+unpurged unknown-process rows retain their per-session escalation. No process
+witness is reinterpreted, and no new cohort writer or throttle is introduced.
 
 In `config/seat_roles.toml`, `[lifecycle.idle_s]` sets 900 seconds for workers
 and equivalent short roles and 10,800 seconds for Conductors, Managers and
@@ -57,11 +63,12 @@ flowchart LR
     RECOVER -->|"ended_by_act and due mail"| ORDINARY["ordinary wake<br/>no X20; no recovered_generations row"]
     RECOVER -->|"not ended_by_act, process gone, due mail or owed work"| CRASH["existing X20 crash gate<br/>one-shot guard; standing crash goes to replacement owner"]
     ORDINARY & CRASH --> NEXT["next_generation<br/>keep drain, cwd, effort and snapshot checks<br/>set running, clear cause, touch activity"] --> DELIVER
-    CRASH -. "crash loop or missing wake facts" .-> DESK["one lifecycle-unsettled ask"]
+    CRASH -. "crash loop or missing wake facts" .-> DESK["one lifecycle-unsettled notice from the attested recovery job"]
 ```
 
 An act-stopped session with owed work alone does not wake, avoiding an
-eviction-and-wake cycle. Its F5 deadline still reaches its supervisor. `gone:`
+eviction-and-wake cycle. Its already-armed F5 deadline still reaches its supervisor
+once, without further recurrence while act-stopped. `gone:`
 and `covered:` rings fire `gone` only for a native crash, and `deleted` for a
 purged subject; an ordinary act stop does not forgive uncovered input.
 
@@ -77,11 +84,12 @@ flowchart TB
     CARD["sessions.stop<br/>coverage, stop_kind, stopped_at, current stop_note<br/>lead stance and stop-done; quick auto-seal unchanged"] --> ACTIVITY["touch last_activity_at"]
     CARD -->|"closing card"| ACT["mark_stopped cause act"]
     ACT --> X22["F5 X22: retire waiting base_gone_id as retired<br/>retire waiting deadline_id when nothing is owed; keep it while owes_work holds"]
-    CARD --> X5["F5 X5: arm or preserve while owing work<br/>cancel only when coverage leaves no owed work"]
+    CARD --> X5["F5 X5: preserve an armed deadline while owing work<br/>fresh issue only when not ended_by_act<br/>cancel when coverage leaves no owed work"]
     SEAL["programs._seal_attested<br/>seal lifecycle, release tenure, return member and program mail"] --> X7["F5 X7: retire each member's waiting deadline and base-gone rings as sealed"]
     X7 --> MEMBERS["mark running members stopped by act"]
     MEMBERS --> FINISH["oc_seal.finish: post-commit engine stops<br/>failed stops remain warnings; committed writes remain"]
     CAUSE["Room ended_by_act or purge state"] --> FENCE["suppress late-generation failure notices and Neon error-reply effects"]
+    CAUSE -->|"ended_by_act"| NO_REARM["no new deadline rings from report coverage, startup adoption or X5<br/>already-armed owed-work alarm may fire once; resume or claim re-arms normally"]
 ```
 
 A closing done lead that did not seal retires its waiting program-seat gone
@@ -98,6 +106,11 @@ program continues, and uses `--done` only when the whole program is finished
 Failure routing keeps stopped senders and waiters on their own addresses; only
 purged subjects are rerouted. F5 no longer reissues reports after recipient
 close: stopped recipients keep their mail and wake to take it.
+
+Report coverage, startup adoption and X5's fresh-issue arm read the existing
+`sessions.ended_by_act` predicate and issue no further deadline for an act-stopped
+subject. Running and crashed subjects keep recurrence; X22's one-shot owed-work
+alarm and the ordinary resume/claim re-arm remain unchanged.
 
 ## 4. Deletion stays orthogonal
 

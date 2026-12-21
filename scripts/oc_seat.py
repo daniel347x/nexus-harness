@@ -5442,7 +5442,7 @@ def cmd_resume(
 #   id=oc-seat@escalate_unsettled,
 #   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Send one keyed lifecycle-unsettled ask through the acting caller's existing Mail attestation. Record the exact subject, witness and failure without waiting, retrying or creating a second sending path.,
+#   comment=Send one keyed lifecycle-unsettled item through the acting caller's existing Mail attestation: notice for attested non-session actors, answerable ask for I-3 session callers. Record the exact subject, witness and failure without waiting, retrying or creating a second sending path.,
 # ]
 def escalate_unsettled(
     sid: str,
@@ -5455,7 +5455,7 @@ def escalate_unsettled(
     attested_actor: bool = False,
     door: str | None = None,
 ) -> str:
-    """Use the caller's existing sender authority for one durable Desk item."""
+    """Use existing sender authority for a durable Desk notice from an actor or an ask from a session."""
     from engine.msg.store import Mail
 
     key = f"lifecycle-unsettled:{sid}:{row.get('generation')}:{reason}"
@@ -5463,7 +5463,7 @@ def escalate_unsettled(
         "engine", "role", "program", "seat", "pid", "pid_start", "boot_id", "run_scope",
     )}
     Mail(store).send(
-        kind="ask", to="role:desk", key=key,
+        kind="notice" if attested_actor else "ask", to="role:desk", key=key,
         body=(
             f"Session {sid}, generation {row.get('generation')}: {reason}.\n"
             f"Recorded facts: {json.dumps(facts, sort_keys=True)}\n"
@@ -5480,7 +5480,7 @@ def escalate_unsettled(
 #   id=oc-seat@stop_session,
 #   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=The one idempotent stop door: preserve close authority and the App Dan door, commit Core mark_stopped cause act with X22 and read Room.session(sid, tx=tx, live=False) in the same transaction so the committed generation is stopped after wait_for_no_passing. Structured unsettled outcomes file one keyed Desk ask and return without retrying or refusing an unknown process.,
+#   comment=The one idempotent stop door: preserve close authority and the App Dan door, commit Core mark_stopped cause act with X22 and read Room.session(sid, tx=tx, live=False) in the same transaction so the committed generation is stopped after wait_for_no_passing. Structured unsettled outcomes file one keyed Desk item and return without retrying or refusing an unknown process.,
 # ]
 def stop_session(
     sid: str,

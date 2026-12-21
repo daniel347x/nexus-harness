@@ -96,10 +96,10 @@ def _birth_default_auto_resume(
 #   id=engine.supervision.hooks@build_f5_fillers,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=F5 preserves its own deadline, base-gone and crash-recovery pointers and gates. X22 retires base_gone_id on our act and retires deadline_id when owes_work is false; X7 retires both heads at seal. Deletion reads use Room.purge and propagate coverage failures, with no private purge reader or recipient-close reissue.,
+#   comment=F5 preserves its own deadline, base-gone and crash-recovery pointers and gates. X5 issues no fresh deadline for ended_by_act subjects. X22 retires base_gone_id on our act and retires deadline_id when owes_work is false, keeping an already-armed owed-work alarm; X7 retires both heads at seal. Deletion reads use Room.purge and propagate coverage failures, with no private purge reader or recipient-close reissue.,
 # ]
 def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
-    """Build F5's bound Core hooks, using Room for deletion facts."""
+    """Build F5's bound Core hooks, using Room deletion facts and Core's cause for fresh deadline issuance."""
 
     def x1_start_or_resume(
         tx: Any,
@@ -400,7 +400,8 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         )
 
         srow = tx.execute(
-            "SELECT role, seat, started_by_job FROM sessions WHERE id = ?",
+            "SELECT engine, live_state, generation, stop_act_generation, role, seat, started_by_job "
+            "FROM sessions WHERE id = ?",
             (caller,),
         ).fetchone()
         if srow is None:
@@ -412,6 +413,8 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             return None
 
         if owes_work:
+            if state_sessions.ended_by_act(srow):
+                return None
             if srow["seat"] == "role:primary":
                 return None
             if Deadlines.has_live_deadline(tx, caller):

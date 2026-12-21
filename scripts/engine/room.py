@@ -2764,20 +2764,25 @@ class Room:
     #   id=engine-room@Room.stopped_undrained_sessions,
     #   slice_labels=opc-room-api,opc-data-map,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=The bounded lifecycle reconciliation population of act-stopped undrained Claude or Neon rows, read through idx_sessions_stopped_undrained. A witnessed gone mark does not enter this cohort.,
+    #   comment=The bounded lifecycle reconciliation population of act-stopped undrained Claude or Neon rows, read through idx_sessions_stopped_undrained and the purge primary key. Exclude recorded purged rows, project purge_state and fail unknown_coverage without purge coverage. A witnessed gone mark does not enter this cohort.,
     # ]
     @_query
     def stopped_undrained_sessions(self, engine: str, *, tx: Any = None) -> dict[str, Any]:
-        """Read the stop acts whose generations have not yet drained."""
+        """Read unpurged stop acts whose generations have not yet drained, with their purge state."""
         if engine not in ("claude", "antigravity"):
             raise ValueError("engine must be claude or antigravity")
         rows = self._sql_read(
-            "SELECT * FROM sessions INDEXED BY idx_sessions_stopped_undrained "
-            "WHERE live_state = 'stopped' AND engine IN ('claude', 'antigravity') "
-            "AND stop_act_generation IS generation AND (drained_generation IS NULL OR drained_generation < generation) "
-            "AND engine = ? ORDER BY id", (engine,), tx=tx,
+            "SELECT s.*, p.state AS _purge_state FROM sessions AS s INDEXED BY idx_sessions_stopped_undrained "
+            "LEFT JOIN purges AS p ON p.target = s.id "
+            "WHERE s.live_state = 'stopped' AND s.engine IN ('claude', 'antigravity') "
+            "AND s.stop_act_generation IS s.generation "
+            "AND (s.drained_generation IS NULL OR s.drained_generation < s.generation) "
+            "AND s.engine = ? AND (p.state IS NULL OR p.state != 'purged') ORDER BY s.id", (engine,), tx=tx,
         )
-        return self._answer(items=[_project_session_core(row) for row in rows], more=False, cursor=None)
+        return self._answer(
+            items=[{**_project_session_core(row), "purge_state": row["_purge_state"]} for row in rows],
+            more=False, cursor=None,
+        )
 
     # @beacon[
     #   id=engine-room@Room.stood_down,

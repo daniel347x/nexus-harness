@@ -178,7 +178,7 @@ def _evaluate_adoption_candidate(
     session_id: str,
     expected_deadline_id: int,
 ) -> dict[str, Any] | None:
-    """Evaluate adoption inside the transaction or snapshot, with deletion read through Room.purge."""
+    """Evaluate adoption on unpurged subjects not ended by our act, inside the transaction or snapshot."""
     head = tx.execute(
         "SELECT * FROM session_supervision WHERE session = ?",
         (session_id,),
@@ -204,13 +204,15 @@ def _evaluate_adoption_candidate(
     if subject["id"] != session_id or int(report["head"]["deadline_id"]) != expected_deadline_id:
         return None
 
-    # Condition 1: open, not automatically primary-exempt, and actually owes work.
+    # Condition 1: not purged or ended by our act, not primary-exempt, and actually owes work.
     from ..room import Room
 
     purge_ans = Room.over(tx.store).purge(session_id, tx=tx)
     if not purge_ans["ok"] and purge_ans["code"] != "not_found":
         raise StateRefused(purge_ans["code"], purge_ans["message"])
     if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
+        return None
+    if state_sessions.ended_by_act(subject):
         return None
     if subject["seat"] == "role:primary":
         return None
@@ -297,7 +299,7 @@ def _evaluate_adoption_candidate(
 #   id=engine.supervision.deadlines@Deadlines,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Single F5 owner of deadline and base-gone pointers and check-in time. Preserve recognition, coverage recurrence, routing and finite startup adoption. Read deletion through Room.purge with its coverage refusal; stopped subjects still owe work and stopped recipients take mail. No recipient-close recurrence remains.,
+#   comment=Single F5 owner of deadline and base-gone pointers and check-in time. Preserve recognition, routing and finite startup adoption; issue no further coverage or adoption rings for ended_by_act subjects. Read deletion through Room.purge with its coverage refusal; stopped recipients take mail, and already-armed owed-work alarms remain. No recipient-close recurrence remains.,
 # ]
 class Deadlines:
     """Single-owner writer of `session_supervision` deadline & base-gone rings (`supervision` + `state`)."""
@@ -460,7 +462,7 @@ class Deadlines:
         ctx: BoundFillerContext,
         now: float,
     ) -> list[dict[str, Any]]:
-        """Re-arm still-owed subjects whose current deadline reports fell in `(after_seq, through_seq]`."""
+        """Re-arm still-owed subjects not ended by our act whose reports fell in `(after_seq, through_seq]`."""
         if not isinstance(recipient, str) or not recipient.strip():
             raise StateRefused("invalid_argument", f"recipient must be a non-empty string, got {recipient!r}")
         if isinstance(after_seq, bool) or not isinstance(after_seq, int):
@@ -510,6 +512,8 @@ class Deadlines:
                 raise StateRefused(purge_ans["code"], purge_ans["message"])
             if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
                 continue
+            if state_sessions.ended_by_act(subject):
+                continue
             if subject["seat"] == "role:primary":
                 continue
             if not state_sessions.owes_work(tx, subject_id):
@@ -537,7 +541,7 @@ class Deadlines:
     #   id=engine.supervision.deadlines@Deadlines.adopt_covered_reports,
     #   slice_labels=opc-session-lifecycle,opc-mail,
     #   kind=ast,
-    #   comment=Finite F5 startup adoption of handled current report sets; read each current root and its indexed carries, require actual member coverage without pending/uncertain/current uncovered work, recheck the complete set and holds in owner transactions, and issue at the original due time without changing last_checkin_at.,
+    #   comment=Finite F5 startup adoption of handled current report sets whose subjects are not purged or ended_by_act; read each current root and its indexed carries, require actual member coverage without pending/uncertain/current uncovered work, recheck the complete set and holds in owner transactions, and issue at the original due time without changing last_checkin_at.,
     # ]
     @staticmethod
     def adopt_covered_reports(
@@ -546,7 +550,7 @@ class Deadlines:
         ctx: BoundFillerContext,
         now: float,
     ) -> list[dict[str, Any]]:
-        """Finite F5 startup adoption of quiet handled current deadline report sets (§2.8)."""
+        """Adopt quiet handled current reports only for subjects not purged or ended by our act (§2.8)."""
         if not isinstance(ctx, BoundFillerContext):
             raise StateRefused(
                 "required_piece_missing:F5",

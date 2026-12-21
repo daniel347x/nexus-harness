@@ -1178,7 +1178,7 @@ class Desk:
     #   id=engine-desk@Desk.commit_ruling,
     #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=Commits ruling and declared delivery atomically with exact retry and Room-owned answer chains. Running and stopped askers accept answers; only purged askers refuse ask_sender_deleted or admit recorded delivery without a fake answer. Preserve X18 custody, CQ-2 revisions, recipient disposition, ruling children and the sequence witness.,
+    #   comment=Commits ruling and declared delivery atomically with exact retry and Room-owned answer chains. Running and stopped askers accept answers; purged askers refuse ask_sender_deleted. Recorded delivery without an active answer admits purged or non-session senders without a fake answer. Preserve X18 custody, CQ-2 revisions, recipient disposition, ruling children and the sequence witness.,
     # ]
     def commit_ruling(
         self,
@@ -1196,7 +1196,7 @@ class Desk:
         env: Mapping[str, Any] | None = None,
         now: float | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
-        """Commit one ruling and its declared delivery atomically in one `("desk", "state")` transaction."""
+        """Commit one ruling and delivery atomically; recorded asks without an answer need a purged or non-session sender."""
         root_id = _parse_msg_id(root_message_id)
         if deliver not in VALID_DELIVERS:
             raise StateRefused(
@@ -1437,8 +1437,8 @@ class Desk:
                         sender_deleted = (
                             sender_data is not None and sender_data.get("purge_state") == "purged"
                         )
-                        if sender_deleted and found_ans_id is None:
-                            recorded_sender_deleted = True
+                        if found_ans_id is None and (sender_data is None or sender_deleted):
+                            recorded_sender_deleted = sender_deleted
                         elif sender_deleted:
                             raise StateRefused(
                                 "answer_not_found",

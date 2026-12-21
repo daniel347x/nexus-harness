@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-data-map`, `opc-engine`, `opc-room-api`.
 **Related diagrams:** [stores and retention](opc-stores.md) (`opc-stores`), [program core](opc-program-core.md) (`opc-program-core`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Desk rulings](opc-desk-rulings.md) (`opc-desk-rulings`), [seat allocator](opc-allocator.md) (`opc-allocator`), [host store](opc-host-store.md) (`opc-host-store`).
-**Status:** Joined lifecycle After view, locked [ap:40QKKD] rev 3. The carrier's state step 13 is followed by lifecycle steps 14–16 and floors 16/16, as ruled in [ap:YO65YU]. This describes source, not publication, migration or resident activation.
+**Status:** Joined lifecycle After view, locked [ap:40QKKD] rev 6 ([ap:ZRARMH]). The carrier's state step 13 is followed by lifecycle steps 14–16 and floors 16/16, as ruled in [ap:YO65YU]. This describes source, not publication, migration or resident activation.
 **WAL file-size policy:** `[ap:D6Q8XM]` rev 3 adds `Store.open`'s 64 MiB reset limit without changing the busy bound or SQLite's checkpoint ownership. This source view does not claim live activation.
 
 One SQLite file (`engine.sqlite3`, WAL, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `Store.open` F1 live-store refusals and U8-P9 shared or exclusive `<store>.maintenance.lock` flock) holds every managed-state table under single-module write authorization (`Store.write`). Write-lock waiting has one bound, `BUSY_SECONDS` = 30 s, on every engine connection. `Store.open` sets it through `sqlite3.connect(timeout=BUSY_SECONDS)` and `PRAGMA busy_timeout`, and then runs its WAL, `synchronous = FULL`, `journal_size_limit = WAL_LIMIT` (64 MiB) and `foreign_keys` pragmas. `Store.reader` sets it through `sqlite3.connect(timeout=BUSY_SECONDS)` alone and runs none of `Store.open`'s pragmas. `patience()` is a per-process override with no production caller. A `BEGIN IMMEDIATE` that cannot take the writer lock within that bound raises `database is locked`. Checkpointing is SQLite's automatic PASSIVE checkpoint (default `wal_autocheckpoint`, 1,000 pages), run after COMMIT by whichever connection committed. No engine code checkpoints the store; the reused WAL file is truncated to at most 64 MiB at each log reset. This is file-size policy, not a fairness guarantee. Every managed-state read flows through **one** read path (`scripts/engine/room.py` `Room`, `131` public methods, `I-4`). There is **zero** `records` table (`[ap:ERM79I]`), **zero** Switchboard or Docket table (`[ap:U2PV19]`), and **zero** removed `[ap:95BZJ7]` or `[ap:CDRNX9]` table.
@@ -32,7 +32,7 @@ flowchart TB
     end
 
     subgraph READ["One Read Path · scripts/engine/room.py (I-4 · 131 public methods)"]
-        ROOM["Room.open / Room.over(store)<br/>running_sessions · stopped_sessions · stopped_undrained_sessions · wake_candidates<br/>sessions_overlapping uses running or stopped activity overlap<br/>session projects live state, activity, ended_by_act and purge_state; no retired facts"]
+        ROOM["Room.open / Room.over(store)<br/>running_sessions · stopped_sessions · stopped_undrained_sessions · wake_candidates<br/>stopped_undrained_sessions: indexed purge PK join, exclude purged, project purge_state<br/>sessions_overlapping uses running or stopped activity overlap<br/>session projects live state, activity, ended_by_act and purge_state; no retired facts"]
         ROOM_LIVE["Single-session live (b) overlays (Context revision 5 · never stored in engine.sqlite3)<br/>Room.session(live=True) & Room.opencode_live_context; Room.opencode_input_turn (off-snapshot OpenCode HTTP)<br/>Room.neon_input_turn(message_id): per-input PK snapshot over messages.replied_at / reply_error + sessions.drained_generation<br/>off-snapshot I-9 read_process only when undrained; zero writes and zero HTTP<br/>n=10 assistant + optional idle; executed model → exact oc_session → validated current location.directory<br/>only oc_models(directory=directory), native string unchanged; input + cache.read + cache.write<br/>same JSON and partial tokens/model/time on unavailable denominator; no Location mirror or fallback<br/>current Location is not historical assistant attribution; bulk gains zero per-session context HTTP<br/>independent last_turn_outcome (OpenCode idle/assistant error + Neon messages.reply_error)"]
     end
 
@@ -56,6 +56,10 @@ flowchart TB
 ```
 
 Lifecycle migration uses the carrier's existing rebuild owner, in one `Store.schema` transaction.
+Rev 6 changes no schema: F5 issues no further deadline rings for `ended_by_act`
+subjects, attested non-session lifecycle escalations are notices, and
+`Desk.commit_ruling(deliver='recorded')` admits stored non-session asks without
+an answer. Session-sent unanswered asks retain their active-answer requirement.
 
 ```mermaid
 flowchart TB
@@ -63,7 +67,7 @@ flowchart TB
     ADD --> REBUILD["step 15: Store-owned RebuildTable messages<br/>returned_why admits session_deleted; rang_on admits deleted<br/>same ids, allocation, 12 indexes and four inbound foreign keys"]
     REBUILD --> BACKFILL["step 16: deterministic backfills; clear retired six columns<br/>rebuild running indexes; add stopped and program indexes; floors 16/16"]
     BACKFILL --> ACTS["start / next_generation / mark_running / mark_stopped<br/>touch_activity and record_output activity_at"]
-    ACTS --> X22["act stop: F5 X22 retires base_gone_id only<br/>seal: F5 X7 retires member deadline_id and base_gone_id"]
+    ACTS --> X22["act stop: F5 X22 retires base_gone_id and unowed deadline_id<br/>keep an already-armed owed-work alarm once; no further rings while ended_by_act<br/>seal: F5 X7 retires member deadline_id and base_gone_id"]
     ACTS --> CAPS["F1 / F3 count running; admitting resume runs X1<br/>observed reconcile runs no new cap admission"]
     BACKFILL --> TIMER["job:oc-lifecycle replaces the park and seat-cutoff jobs"]
 ```

@@ -1,4 +1,4 @@
-"""LOCKED lifecycle rev 4, lane L2: P3, P8, P10b and P13.
+"""LOCKED lifecycle rev 6: P3, P8, P10b, P13, P14 and P16.
 
 These proofs use private production schemas, Room reads, Core writers and Mail.
 Only engine HTTP, the cross-lane stop door and standing-seat launch are
@@ -453,7 +453,7 @@ def test_p8_unknown_turn_stays_running_and_files_one_keyed_desk_item(
     rows = _desk_items(store, "lifecycle-unsettled:cc-unknown-turn:3:turn_not_known")
     assert len(rows) == 1
     assert (rows[0]["sender"], rows[0]["to"], rows[0]["kind"]) == (
-        "job:oc-lifecycle", "role:desk", "ask",
+        "job:oc-lifecycle", "role:desk", "notice",
     )
     assert "cc-unknown-turn" in rows[0]["body"]
     assert str(child.pid) in rows[0]["body"]
@@ -469,7 +469,7 @@ def test_unknown_process_is_not_guessed_and_does_not_block_other_rows(
     assert _row(store, "cc-unknown-process")["live_state"] == "running"
     assert external.stops == ["ses_other"]
     rows = _desk_items(store, "lifecycle-unsettled:cc-unknown-process:3:process_not_known")
-    assert len(rows) == 1 and rows[0]["to"] == "role:desk" and rows[0]["kind"] == "ask"
+    assert len(rows) == 1 and rows[0]["to"] == "role:desk" and rows[0]["kind"] == "notice"
 
 
 def test_open_code_active_roster_corrects_stopped_mark_and_touches_activity(
@@ -511,7 +511,7 @@ def test_open_code_unreachable_skips_both_phases_but_not_the_other_engines(
     assert "cc-still-evaluated" in external.stops
     date = datetime.fromtimestamp(NOW, timezone.utc).date().isoformat()
     rows = _desk_items(store, f"lifecycle-unsettled:opencode-server:{date}:unreachable")
-    assert len(rows) == 1 and rows[0]["kind"] == "ask"
+    assert len(rows) == 1 and rows[0]["kind"] == "notice"
     assert _row(store, "ses_unreachable")["live_state"] == "running"
 
 
@@ -538,7 +538,7 @@ def test_unsettled_stop_is_keyed_once_and_the_pass_continues(
     assert _row(store, "cc-unsettled-stop")["live_state"] == "stopped"
     assert _row(store, "cc-unsettled-stop")["ended_by_act"] is True
     rows = _desk_items(store, f"lifecycle-unsettled:cc-unsettled-stop:3:stop_{status}")
-    assert len(rows) == 1 and rows[0]["kind"] == "ask" and rows[0]["to"] == "role:desk"
+    assert len(rows) == 1 and rows[0]["kind"] == "notice" and rows[0]["to"] == "role:desk"
     assert str(child.pid) in rows[0]["body"] and status in rows[0]["body"]
 
 
@@ -860,7 +860,7 @@ def test_j4_01_loop_uses_oc_seat_escalate_unsettled_with_no_second_helper(
     turn_rows = _desk_items(store, "lifecycle-unsettled:cc-j4-turn:3:turn_not_known")
     assert len(turn_rows) == 1
     assert (turn_rows[0]["sender"], turn_rows[0]["to"], turn_rows[0]["kind"]) == (
-        "job:oc-lifecycle", "role:desk", "ask",
+        "job:oc-lifecycle", "role:desk", "notice",
     )
     _assert_oc_seat_body_shape(
         turn_rows[0]["body"],
@@ -879,7 +879,7 @@ def test_j4_01_loop_uses_oc_seat_escalate_unsettled_with_no_second_helper(
     proc_rows = _desk_items(store, "lifecycle-unsettled:cc-j4-proc:3:process_not_known")
     assert len(proc_rows) == 1
     assert (proc_rows[0]["sender"], proc_rows[0]["to"], proc_rows[0]["kind"]) == (
-        "job:oc-lifecycle", "role:desk", "ask",
+        "job:oc-lifecycle", "role:desk", "notice",
     )
     _assert_oc_seat_body_shape(
         proc_rows[0]["body"],
@@ -892,7 +892,7 @@ def test_j4_01_loop_uses_oc_seat_escalate_unsettled_with_no_second_helper(
     server_rows = _desk_items(store, f"lifecycle-unsettled:opencode-server:{utc_date}:unreachable")
     assert len(server_rows) == 1
     assert (server_rows[0]["sender"], server_rows[0]["to"], server_rows[0]["kind"]) == (
-        "job:oc-lifecycle", "role:desk", "ask",
+        "job:oc-lifecycle", "role:desk", "notice",
     )
     _assert_oc_seat_body_shape(
         server_rows[0]["body"],
@@ -964,7 +964,7 @@ def test_j4_02_stop_door_raise_files_stop_not_known_and_continues_to_next_row(
     rows = _desk_items(store, key)
     assert len(rows) == 1
     assert (rows[0]["sender"], rows[0]["to"], rows[0]["kind"]) == (
-        "job:oc-lifecycle", "role:desk", "ask",
+        "job:oc-lifecycle", "role:desk", "notice",
     )
     _assert_oc_seat_body_shape(
         rows[0]["body"],
@@ -1010,7 +1010,7 @@ def test_j4_02_real_stop_session_opencode_non_2xx_isolates_row_and_stops_next(
     rows = _desk_items(store, key)
     assert len(rows) == 1
     assert (rows[0]["sender"], rows[0]["to"], rows[0]["kind"]) == (
-        "job:oc-lifecycle", "role:desk", "ask",
+        "job:oc-lifecycle", "role:desk", "notice",
     )
     _assert_oc_seat_body_shape(
         rows[0]["body"],
@@ -1052,3 +1052,242 @@ def test_j4_02_store_and_config_failures_from_stop_door_stay_fatal(
     assert external.stops == []
     assert _row(store, "ses_never_reached")["live_state"] == "running"
     assert _desk_items(store, "lifecycle-unsettled:cc-fatal-stop:3:stop_not_known") == []
+
+
+def _p14_purge_state(store, sid, engine, state):
+    with store.write("purge") as tx:
+        tx.execute(
+            "INSERT INTO purges(target, engine, state, members_json) VALUES (?, ?, ?, '[]')",
+            (sid, engine, state),
+        )
+
+
+@pytest.mark.parametrize("engine", ("claude", "antigravity"))
+def test_p14a_purged_act_stopped_undrained_rows_are_excluded(store, engine):
+    _seed(store, "legacy-purged", engine=engine, live_state="stopped", act_stopped=True)
+    _p14_purge_state(store, "legacy-purged", engine, "purged")
+    answer = Room.over(store).stopped_undrained_sessions(engine)
+    assert answer["ok"], answer
+    assert answer["items"] == []
+
+
+def test_p14a_purged_cohort_has_no_probes_escalations_or_desk_writes(
+    lifecycle, store, external, monkeypatch,
+):
+    for engine in ("claude", "antigravity"):
+        sid = f"purged-{engine}"
+        _seed(store, sid, engine=engine, live_state="stopped", act_stopped=True)
+        _p14_purge_state(store, sid, engine, "purged")
+    probes, escalations = [], []
+    real_read, real_escalate = lifecycle.read_process, oc_seat.escalate_unsettled
+
+    def read(*args, **kwargs):
+        probes.append(args)
+        return real_read(*args, **kwargs)
+
+    def escalate(*args, **kwargs):
+        escalations.append(args)
+        return real_escalate(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "read_process", read)
+    monkeypatch.setattr(oc_seat, "escalate_unsettled", escalate)
+    result = _pass(lifecycle, store)
+    assert probes == [] and escalations == []
+    assert result["desk"] == []
+    assert store.read("SELECT COUNT(*) FROM messages")[0][0] == 0
+
+
+@pytest.mark.parametrize("engine", ("claude", "antigravity"))
+def test_p14b_recorded_purge_fact_preserves_pending_and_new_unknown_processes(
+    lifecycle, store, external, monkeypatch, engine,
+):
+    current_boot = process_state._read_boot_id(process_state.BOOT_ID_PATH)
+    assert current_boot is not None
+    with store.write("state") as tx:
+        tx.execute("INSERT INTO cutover(id, boot_id, recorded_at) VALUES (1, 'boot-old', ?)", (NOW - 1000,))
+    for sid in ("old-purged", "old-pending", "new-stopped", "new-running"):
+        _seed(
+            store, sid, engine=engine, activity=NOW,
+            live_state="running" if sid == "new-running" else "stopped",
+            act_stopped=sid != "new-running",
+        )
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET boot_id = ? WHERE id LIKE 'new-%'", (current_boot,))
+    _p14_purge_state(store, "old-purged", engine, "purged")
+    _p14_purge_state(store, "old-pending", engine, "pending")
+    answer = Room.over(store).stopped_undrained_sessions(engine)
+    assert answer["ok"], answer
+    assert {row["id"]: row["purge_state"] for row in answer["items"]} == {
+        "old-pending": "pending", "new-stopped": None,
+    }
+    probes = []
+    real_read = lifecycle.read_process
+
+    def read(*args, **kwargs):
+        probes.append(args)
+        result = real_read(*args, **kwargs)
+        assert result == "not known"
+        return result
+
+    monkeypatch.setattr(lifecycle, "read_process", read)
+    first = _pass(lifecycle, store)
+    keys = {
+        f"lifecycle-unsettled:{sid}:3:process_not_known"
+        for sid in ("old-pending", "new-stopped", "new-running")
+    }
+    assert set(first["desk"]) == keys
+    assert len(probes) == 3
+    assert {row["key"] for row in store.read("SELECT key FROM messages")} == keys
+    assert all(row["kind"] == "notice" for row in store.read("SELECT kind FROM messages"))
+    with store.write("purge") as tx:
+        tx.execute("UPDATE purges SET state = 'purged' WHERE target = 'old-pending'")
+    second_answer = Room.over(store).stopped_undrained_sessions(engine)
+    assert {row["id"] for row in second_answer["items"]} == {"new-stopped"}
+    probes.clear()
+    second = _pass(lifecycle, store)
+    assert set(second["desk"]) == keys - {"lifecycle-unsettled:old-pending:3:process_not_known"}
+    assert len(probes) == 2
+    assert store.read("SELECT COUNT(*) FROM messages")[0][0] == 3
+    assert all(_row(store, sid)["live_state"] == state for sid, state in (
+        ("old-pending", "stopped"), ("new-stopped", "stopped"), ("new-running", "running"),
+    ))
+
+
+def test_p14c_missing_purge_schema_is_unknown_coverage():
+    with Store.memory() as private:
+        state_schema.ensure(private)
+        answer = Room.over(private).stopped_undrained_sessions("antigravity")
+        assert answer["ok"] is False
+        assert answer["code"] == "unknown_coverage"
+
+
+def test_p14c_actual_reader_sql_uses_both_indexes_without_scan_or_sort(store, monkeypatch):
+    room = Room.over(store)
+    statements = []
+    real_read = room._sql_read
+
+    def read(sql, params=(), **kwargs):
+        statements.append((sql, params))
+        return real_read(sql, params, **kwargs)
+
+    monkeypatch.setattr(room, "_sql_read", read)
+    assert room.stopped_undrained_sessions("antigravity")["ok"]
+    sql, params = statements[-1]
+    plan = " ".join(str(row["detail"]) for row in store.read("EXPLAIN QUERY PLAN " + sql, params))
+    assert "idx_sessions_stopped_undrained" in plan
+    assert "sqlite_autoindex_purges_1" in plan
+    assert "LEFT-JOIN" in plan
+    assert "SCAN" not in plan and "TEMP B-TREE" not in plan
+
+
+@pytest.mark.parametrize("unit", ("oc-lifecycle", "oc-session-recover"))
+def test_p16_attested_escalation_is_a_notice_recordable_by_the_real_desk(
+    tmp_path, monkeypatch, unit,
+):
+    from test_desk_closed_sender_ruling import (
+        _draft_payload, _open_world, _patch_opencode_sessions, _start_run,
+    )
+
+    _attest(tmp_path, monkeypatch, unit)
+    store, room, desk, _cfg = _open_world(tmp_path)
+    try:
+        _patch_opencode_sessions(monkeypatch)
+        row = room.session("ses_asker_open", live=False)["data"]
+        key = oc_seat.escalate_unsettled(
+            row["id"], "snapshot_missing", store=store, row=row,
+            env={}, attested_actor=True,
+        )
+        message = dict(store.read("SELECT * FROM messages WHERE key = ?", (key,))[0])
+        assert (message["kind"], message["sender"], message["to"]) == (
+            "notice", f"job:{unit}", "role:desk",
+        )
+        # Seed the Desk's already-passed intake before invoking its real run and ruling owners.
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to='ses_desk', passed_seq=1, claims=1 WHERE id=?",
+                (message["id"],),
+            )
+        run = "DK-20261221-000016"
+        worker = _start_run(desk, run, [message["id"]])
+        payload = _draft_payload(root_message_id=message["id"], program=None)
+        ruling, sent, created = desk.commit_ruling(
+            run, message["id"], payload, deliver="recorded",
+            caller=worker, env={"OPENCODE_SESSION_ID": worker}, now=310.0,
+        )
+        assert created and sent is None
+        retry, retry_sent, retry_created = desk.commit_ruling(
+            run, message["id"], payload, deliver="recorded",
+            caller=worker, env={"OPENCODE_SESSION_ID": worker}, now=311.0,
+        )
+        assert not retry_created and retry_sent is None
+        assert retry["id"] == ruling["id"]
+    finally:
+        store.close()
+
+
+def test_p16_session_escalation_remains_an_answerable_ask(tmp_path, monkeypatch):
+    from test_desk_closed_sender_ruling import (
+        _draft_payload, _open_world, _patch_opencode_sessions, _start_run,
+    )
+
+    store, room, desk, _cfg = _open_world(tmp_path)
+    try:
+        _patch_opencode_sessions(monkeypatch)
+        row = room.session("ses_asker_open", live=False)["data"]
+        key = oc_seat.escalate_unsettled(
+            row["id"], "snapshot_missing", store=store, row=row,
+            env={"OPENCODE_SESSION_ID": row["id"]},
+        )
+        message = dict(store.read("SELECT * FROM messages WHERE key = ?", (key,))[0])
+        assert (message["kind"], message["sender"]) == ("ask", row["id"])
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to='ses_desk', passed_seq=1, claims=1 WHERE id=?",
+                (message["id"],),
+            )
+        run = "DK-20261221-000017"
+        worker = _start_run(desk, run, [message["id"]])
+        _ruling, sent, created = desk.commit_ruling(
+            run, message["id"], _draft_payload(root_message_id=message["id"], program=None),
+            deliver="answer", caller=worker, env={"OPENCODE_SESSION_ID": worker}, now=310.0,
+        )
+        assert created and sent["kind"] == "answer"
+        assert sent["to"] == row["id"] and sent["reply_to"] == message["id"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("sender", ("job:oc-lifecycle", "job:oc-session-recover", "ses_asker_open"))
+def test_p16_historical_non_session_ask_records_but_unanswered_session_ask_does_not(
+    tmp_path, monkeypatch, sender,
+):
+    from test_desk_closed_sender_ruling import (
+        _draft_payload, _insert_passed_message, _open_world, _patch_opencode_sessions, _start_run,
+    )
+
+    store, _room, desk, _cfg = _open_world(tmp_path)
+    try:
+        _patch_opencode_sessions(monkeypatch)
+        mid = _insert_passed_message(
+            store, key="historical-lifecycle-ask", kind="ask", sender=sender,
+            to="role:desk", passed_to="ses_desk", passed_seq=1,
+        )
+        run = "DK-20261221-000018"
+        worker = _start_run(desk, run, [mid])
+        kwargs = dict(
+            deliver="recorded", caller=worker, env={"OPENCODE_SESSION_ID": worker}, now=310.0,
+        )
+        payload = _draft_payload(root_message_id=mid, program=None)
+        if sender == "ses_asker_open":
+            with pytest.raises(StateRefused) as error:
+                desk.commit_ruling(run, mid, payload, **kwargs)
+            assert error.value.code == "answer_not_found"
+        else:
+            ruling, sent, created = desk.commit_ruling(run, mid, payload, **kwargs)
+            assert created and sent is None
+            assert ruling["found_answer_id"] is None and not ruling.get("sender_deleted")
+            retry, retry_sent, retry_created = desk.commit_ruling(run, mid, payload, **kwargs)
+            assert not retry_created and retry_sent is None
+            assert retry["id"] == ruling["id"]
+    finally:
+        store.close()

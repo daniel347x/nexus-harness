@@ -847,19 +847,20 @@ def test_desk_commit_ruling_recorded_admits_closed_sender_ask_without_fake_answe
             )
         assert exc_open.value.code == "answer_not_found"
 
-        # (e) Non-session ask sender (absent from sessions) MUST STILL refuse answer_not_found (no guessed close).
-        with pytest.raises(StateRefused) as exc_nonsess:
-            desk.commit_ruling(
-                "DK-20261218-004201",
-                ask_nonsession,
-                _draft_payload(outcome="parked", program="[ap:PRGOPN]", root_message_id=ask_nonsession),
-                deliver="recorded",
-                answer_found=None,
-                caller=w1,
-                env=_env(w1),
-                now=319.0,
-            )
-        assert exc_nonsess.value.code == "answer_not_found"
+        # Rev 6 §5.6: record a non-session ask without an answer or a fabricated deletion fact.
+        ruling_n, sent_n, created_n = desk.commit_ruling(
+            "DK-20261218-004201",
+            ask_nonsession,
+            _draft_payload(outcome="parked", program="[ap:PRGOPN]", root_message_id=ask_nonsession),
+            deliver="recorded",
+            answer_found=None,
+            caller=w1,
+            env=_env(w1),
+            now=319.0,
+        )
+        assert created_n and sent_n is None
+        assert ruling_n["answer_message_id"] is None and ruling_n["found_answer_id"] is None
+        assert not ruling_n.get("sender_deleted")
     finally:
         store.close()
 
