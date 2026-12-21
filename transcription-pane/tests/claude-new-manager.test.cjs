@@ -18,7 +18,7 @@ function oldTarget() {
     cwd:'/w',executionId:'cc-'+OLD,generation:3,role:'Manager',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
 }
 
-function setup({launchError = null, launchReply = {}, managerNames = [], primarySeatNumber = 219, order = true, storage, defaults = null, holdLaunch = null} = {}) {
+function setup({launchError = null, launchReply = {}, managerNames = [], siblingLabels = [], primarySeatNumber = 219, order = true, storage, defaults = null, holdLaunch = null} = {}) {
   const f = pane({storage});
   if (order) vm.runInContext(ORDER, f.ctx);
   vm.runInContext('Object.assign(this.api,{openNewSub,launchNewSub,launchNewManagerBox,closeNewBox,saveFirstMessages,wireNewManager})', f.ctx);
@@ -56,7 +56,7 @@ function setup({launchError = null, launchReply = {}, managerNames = [], primary
       const sid = decodeURIComponent(url.slice('/api/v2/sessions/'.length));
       return response({schemaVersion:1,session:{id:sid,state:'ready',runtime:'claude'}});
     }
-    if (url === '/api/v2/managers') return response({schemaVersion:1, primary_seat_number:primarySeatNumber,
+    if (url === '/api/v2/managers') return response({schemaVersion:1, primary_seat_number:primarySeatNumber, sub_session_labels:siblingLabels,
       managers:managerNames.map(names => ({manager_session:names[0], title:names[1]}))});
     throw new Error('unexpected request '+url);
   };
@@ -238,6 +238,12 @@ test('↳ supports a closed latest primary with no open Manager rows', async () 
   await f.api.launchNewSub();
   assert.equal(server.launches[0].subSessionOf, 220);
   assert.equal(server.launches[0].name, 'Manager-Session-220-a');
+});
+
+test('desktop naming uses explicit sibling labels, not the bounded pills list', async () => {
+  const {f} = setup({managerNames:[], primarySeatNumber:220, siblingLabels:['220-d']});
+  await f.api.openNewSub();
+  assert.equal(f.el('claude-new-sub-form').dataset.name, 'Manager-Session-220-e');
 });
 
 test('↳ clears a prior binding when the next Room read fails, without using a title fallback', async () => {

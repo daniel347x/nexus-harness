@@ -162,7 +162,7 @@ function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Sessio
 
   const nowSec = Math.floor(Date.now() / 1000);
   const managersPayload = {
-    ok: true, available: true, primary_seat_number:primarySeatNumber,
+    ok: true, available: true, primary_seat_number:primarySeatNumber, sub_session_labels:closed ? [] : ['318-a'],
     managers: [
       { id: CC_1, runtime: 'claude', state: 'open', phase: 'idle', turn_live: false, generation: 2,
         manager_session: primaryTitle, display_name: primaryTitle, display: { actual_model: 'claude-opus-5-5', actual_effort: 'xhigh' },
@@ -321,6 +321,30 @@ test('phone ↳ supports the closed latest primary when no Manager is open', asy
   assert.equal((await env.api.launchNewSub()).acknowledged, true);
   assert.equal(env.launches[0].subSessionOf, 220);
   assert.equal(env.launches[0].name, 'Manager-Session-220-a');
+});
+
+test('phone pills keep the Room population and order, without inserting an unlisted selection or touching its draft', async () => {
+  const env = createPhoneEnv();
+  env.managersPayload.managers = [
+    {...env.managersPayload.managers[0], manager_session:'Manager-Session-318', recency:2, started_at:1},
+    {...env.managersPayload.managers[1], state:'closed', manager_session:'Manager-Session-100-a', recency:1, started_at:1},
+  ];
+  env.api.state.selected = 'cc-unlisted-selected';
+  env.byId.get('m-draft').value = 'Keep these unsent words.';
+  await env.api.loadManagers();
+  assert.deepEqual(Array.from(env.api.state.managers, row => row.id), [CC_1, CC_SUB_EXISTING]);
+  assert.deepEqual(Array.from(env.byId.get('m-managers').children, el => el.dataset.id), [CC_1, CC_SUB_EXISTING]);
+  assert.equal(env.api.state.selected, 'cc-unlisted-selected');
+  assert.equal(env.byId.get('m-draft').value, 'Keep these unsent words.');
+  assert.ok(env.requests.some(row => row.url.includes('/api/v2/sessions/cc-unlisted-selected')));
+});
+
+test('phone naming uses explicit sibling labels even when a closed sibling is not a pill', async () => {
+  const env = createPhoneEnv({closed:true});
+  env.managersPayload.sub_session_labels = ['318-d'];
+  await env.api.openNewSub();
+  assert.equal(env.byId.get('m-sub-form').dataset.name, 'Manager-Session-318-e');
+  assert.equal(env.api.state.managers.length, 0);
 });
 
 test('phone ↳ visibly reports a missing Room number even with a numbered title', async () => {
