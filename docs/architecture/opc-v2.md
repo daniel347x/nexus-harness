@@ -28,7 +28,7 @@ flowchart TB
     subgraph AUTH["Authoritative Data Sources"]
         ROOM[("engine.sqlite3 · Room (I-4) & engine.mark.MarkStore<br/>programs · sessions · prog_* · mark_{marks,notes,meta} · desk_rulings<br/>marks(subjects) and messages(native_ids) select before projection")]
         DEC["Pure Engine Decoders (opc-v2-reader)<br/>scripts/claude_records.py · scripts/agy_records.py · scripts/opencode_records.py"]
-        HIST["transcription-pane/history_archive.py::select_copy()<br/>labelled historical copy chosen strictly from recorded purge/close/archive facts"]
+        HIST["transcription-pane/history_archive.py::select_copy()<br/>copy chosen from recorded purge, engine, live_state and transcript_path facts;<br/>an unrowed id requires its verified History record"]
     end
 
     SHELL --> V2JS --> GATE --> V2SRV
@@ -71,18 +71,18 @@ sets are bound as JSON arrays in Room, so selection introduces no bind-count or 
 
 ## 3. Programs-pane provenance, times, and on-demand closed sessions
 
-`Room.programs()` and `Room.open_sessions()` feed `GET /api/v2/programs` with zero eager closed-session scan; `session_meta()` projects raw engine-confirmed `model` (never sourced from `session_context`), `requested_model`, `effort`, `row`, `holds_seat`, `is_primary`, and recorded timestamps with explicit `last_recorded_basis`; `GET /api/v2/programs/<handle>/sessions?scope=closed&limit=…&cursor=…` (`program_sessions_payload()`) serves keyset-paged closed sessions strictly on explicit user tap via `Room.sessions(close_requested=True)`; `v2-programs-pane.js` renders unambiguous `N open` / `M open · N closed` counts, confirmed vs `(req)` model, `effort`, `display_name` on seat cards, recorded times, and ephemeral per-view closed paging; and `history_archive.select_copy()` keeps unpurged OpenCode sessions live even after close.
+`Room.programs(with_activity=True, …)` and `Room.running_sessions(programs=…)` feed the selected `GET /api/v2/programs` view without an eager stopped-session inventory; `session_meta()` projects raw engine-confirmed `model` (never sourced from `session_context`), `requested_model`, `effort`, `row`, `holds_seat`, `is_primary`, and recorded timestamps with explicit `last_recorded_basis`; `GET /api/v2/programs/<handle>/sessions?scope=closed&limit=…&cursor=…` (`program_sessions_payload()`) serves keyset-paged stopped sessions strictly on explicit user tap via `Room.sessions(program=handle, live_state="stopped", …)`; `v2-programs-pane.js` retains `N open` / `M open · N closed` UI counts for the running / stopped populations, confirmed vs `(req)` model, `effort`, `display_name` on seat cards, recorded times, and ephemeral per-view closed paging; and `history_archive.select_copy()` keeps unpurged OpenCode sessions live even when stopped. The wire scopes remain `open` / `closed`, mapped to `running` / `stopped` facts rather than a close flag.
 
 ```mermaid
 flowchart LR
-    ROOM_P["Room.programs() + Room.open_sessions()<br/>(default poll: open sessions + program timestamps ONLY;<br/>ZERO eager closed-session scan)"]
-    ROOM_C["Room.sessions(program=P, close_requested=True, limit<=500, cursor)<br/>idx_sessions_program_close_requested (ONLY on explicit user tap)"]
+    ROOM_P["Room.programs(with_activity=True, ...) + Room.running_sessions(programs=...)<br/>selected request: running members + batched activity;<br/>no eager stopped-session inventory"]
+    ROOM_C["Room.sessions(program=P, live_state='stopped', limit=limit, cursor=cursor)<br/>idx_sessions_program_live_state · limit at most 500 (ONLY on explicit user tap)"]
     MARKS["marks_bridge.read_global_marks() / session marks<br/>name · starred · pinned · tags"]
-    META["manager-v2/reader.py::session_meta() (After)<br/>raw model (confirmed or null) · requested_model · effort · holds_seat · is_primary<br/>role · row · started_at · stopped_at · stop_kind · context_at · close_requested_at<br/>last_recorded_at + last_recorded_basis · display_name"]
+    META["manager-v2/reader.py::session_meta() (After)<br/>raw model (confirmed or null) · requested_model · effort · holds_seat · is_primary<br/>role · row · started_at · stopped_at · stop_kind · context_at<br/>live_state · last_activity_at · stop_act_generation · ended_by_act · purge_state<br/>last_recorded_at + last_recorded_basis · display_name"]
     PROG["GET /api/v2/programs -> programs_payload()<br/>open_count · first_recorded_* · last_recorded_* (program + open sessions)<br/>capabilities.program_sessions = true · sessions[] (open only)"]
-    LAZY["GET /api/v2/programs/‹P›/sessions?scope=closed&limit=..&cursor=..<br/>program_sessions_payload(): verifies Room.program(P) (404 if absent),<br/>pages Room.sessions(close_requested=True) through session_meta"]
+    LAZY["GET /api/v2/programs/‹P›/sessions?scope=closed&limit=..&cursor=..<br/>program_sessions_payload(): verifies Room.program(P) (404 if absent),<br/>maps scope=closed to Room.sessions(program=P, live_state='stopped', ...) through session_meta"]
     UI["manager-v2/static/v2-programs-pane.js (After)<br/>Cards: 'N open' (never '0s') · seat_cards display_name + role/row/model/effort/age<br/>Program times: Started + Last recorded (basis) · Per-program Closed tap button<br/>Detail: Open (M) + explicit 'Load closed sessions' looping cursor to has_more=false<br/>(ephemeral per-view state · zero eager poll · visible errors & pre-C7 History note)"]
-    COPY["history_archive.select_copy (After)<br/>purged -> historical (archive.sqlite3)<br/>unpurged OpenCode -> live (opencode_records)<br/>Claude/Neon recorded path -> live; closed without path -> historical"]
+    COPY["history_archive.select_copy (After)<br/>purged -> historical (archive.sqlite3)<br/>unpurged OpenCode -> live (opencode_records)<br/>Claude/Neon recorded path -> live; stopped without path -> historical"]
 
     ROOM_P --> META --> PROG --> UI
     MARKS --> META
@@ -96,8 +96,8 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    ROOM_CORE["Room._project_session_core (room.py)<br/>exports 49 non-secret cols incl.<br/>seat · seat_number · holds_seat (bool) · close_requested_at<br/>(UNIQUE idx_sessions_seat_held)"]
-    ROOM_SEAT["Room.seat('role:primary') & Room.open_sessions(role)<br/>held primary holder + seat_number<br/>(fallback Room.seat_latest_number when no_holder)"]
+    ROOM_CORE["_project_session_core (scripts/engine/room.py)<br/>projects current non-secret facts incl. seat · seat_number · holds_seat (bool)<br/>live_state · last_activity_at · stop_act_generation · ended_by_act;<br/>omits binding_sha256 and retired close / park fields"]
+    ROOM_SEAT["Room.manager_pills(roles=manager_conversation_roles())<br/>running Managers + recent stopped primaries + non-purged sub-sessions<br/>primary_id · primary_seat_number · sub_session_labels"]
     S_META["manager-v2/reader.py::session_meta()<br/>projects id, runtime, role, row, seat, seat_number,<br/>holds_seat: bool | None, is_primary: (seat=='role:primary' and holds_seat is True),<br/>state, process, turn, turn_live, context, model, label, is_manager"]
     H_META["manager-v2/reader.py::history_meta()<br/>archived unrowed fallback: honest None for<br/>seat, seat_number, holds_seat, is_primary (copy='historical', archived=True)"]
     S_PAY["session_payload() -> GET /api/v2/sessions/‹sid›<br/>returns {ok, session, context, source, copy, rev}<br/>(single live Room contract; never emits retired target, top-level title, or witness)"]
