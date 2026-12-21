@@ -33,7 +33,7 @@ const SID_SUB_NEON = 'agy-446a0000-5555-4555-8555-555555555555';
 const SID_OC_PRI = 'ses_ocprimary00001';
 const SID_OC_SUB = 'ses_ocsubsess00002';
 const SID_OC_WORKER = 'ses_ocworker000003';
-const SID_CLOSED_CLAUDE = 'cc-44300000-6666-4666-8666-666666666666';
+const SID_PURGED_CLAUDE = 'cc-44300000-6666-4666-8666-666666666666';
 const SID_ARCHIVED = 'cc-40000000-7777-4777-8777-777777777777';
 
 function roomSessionPayload(overrides) {
@@ -53,7 +53,11 @@ function roomSessionPayload(overrides) {
     seat_number: overrides.seat_number !== undefined ? overrides.seat_number : null,
     holds_seat: overrides.holds_seat !== undefined ? overrides.holds_seat : false,
     is_primary: overrides.is_primary !== undefined ? overrides.is_primary : false,
-    state: overrides.state !== undefined ? overrides.state : 'open',
+    // [ap:40QKKD] §2.2: Room projects lifecycle facts; V2's state mirrors live_state.
+    state: overrides.state !== undefined ? overrides.state : overrides.live_state === 'stopped' ? 'closed' : 'open',
+    live_state: overrides.live_state !== undefined ? overrides.live_state : 'running',
+    ended_by_act: overrides.ended_by_act !== undefined ? overrides.ended_by_act : false,
+    purge_state: overrides.purge_state !== undefined ? overrides.purge_state : null,
     shows: 'alive',
     process: overrides.process !== undefined ? overrides.process : 'alive',
     turn: overrides.turn !== undefined ? overrides.turn : 'idle',
@@ -66,7 +70,6 @@ function roomSessionPayload(overrides) {
     generation: overrides.generation !== undefined ? overrides.generation : 1,
     started_at: 1800000000,
     created_at: 1800000000000,
-    close_requested_at: overrides.close_requested_at !== undefined ? overrides.close_requested_at : null,
     transcript_path: null,
     run_dir: null,
     manager_session: null,
@@ -90,6 +93,10 @@ function managerListItem(sess) {
     id: sess.id,
     runtime: sess.runtime,
     state: sess.state,
+    // [ap:40QKKD] §2.2: list fixtures carry the same first-class lifecycle facts.
+    live_state: sess.live_state,
+    ended_by_act: sess.ended_by_act,
+    purge_state: sess.purge_state,
     shows: sess.shows,
     turn_live: sess.turn_live,
     generation: sess.generation,
@@ -546,6 +553,8 @@ test('Test 3a (FAIL 1 proof): strict single live Room OpenCode contract across s
 });
 
 test('Test 3b: desktop Claude & Neon primary vs former primary vs sub-session defaults, sticky overrides, and same-session demotion', async () => {
+  // [ap:40QKKD] §§4.3, 5.1: keep the running former-primary checks and repeat them stopped.
+  for (const liveState of ['running', 'stopped']) {
   const priClaude = roomSessionPayload({
     id: SID_PRI_CLAUDE, runtime: 'claude', role: 'manager', seat: 'role:primary', seat_number: 445,
     holds_seat: true, is_primary: true, title: 'Manager-Session-445',
@@ -553,6 +562,8 @@ test('Test 3b: desktop Claude & Neon primary vs former primary vs sub-session de
   const formerClaude = roomSessionPayload({
     id: SID_FORMER_CLAUDE, runtime: 'claude', role: 'manager', seat: 'role:primary', seat_number: 444,
     holds_seat: false, is_primary: false, title: 'Manager-Session-444',
+    // [ap:40QKKD] §§4.3, 5.1: a stopped former primary still accepts exact-session Send.
+    live_state: liveState, ended_by_act: liveState === 'stopped', process: liveState === 'stopped' ? 'gone' : 'alive',
   });
   const subClaude = roomSessionPayload({
     id: SID_SUB_CLAUDE, runtime: 'claude', role: 'manager_sub', seat: null,
@@ -590,7 +601,7 @@ test('Test 3b: desktop Claude & Neon primary vs former primary vs sub-session de
     assert.equal(f.api.sendTargetValue(), override, 'manual override ' + override + ' must stick on current primary');
   }
 
-  // Open former primary (seat='role:primary', holds_seat=false, is_primary=false) -> defaults to exact session:<sid>
+  // [ap:40QKKD] §5.1: running or stopped former primary -> exact session:<sid>, with the existing Send checks.
   await f.api.acceptClaudeTarget(SID_FORMER_CLAUDE, f.api.state.targetRevision, () => true);
   assert.equal(f.api.state.claudeTarget.holdsSeat, false);
   assert.equal(f.api.state.claudeTarget.isPrimary, false);
@@ -639,6 +650,7 @@ test('Test 3b: desktop Claude & Neon primary vs former primary vs sub-session de
   }));
   await f.api.refreshRoomState(SID_PRI_CLAUDE);
   assert.equal(f.api.sendTargetValue(), 'role:inbox', 'manual override must survive same-session demotion');
+  }
 });
 
 test('Test 3c: desktop press-time intent (RA&S, sendWithStructure), Move-to-current, exact Reply, pendingTarget guard, and read-only isolation', async () => {
@@ -650,9 +662,10 @@ test('Test 3c: desktop press-time intent (RA&S, sendWithStructure), Move-to-curr
     id: SID_SUB_CLAUDE, runtime: 'claude', role: 'manager_sub', seat: null,
     holds_seat: false, is_primary: false, title: 'Manager-Session-445-a',
   });
-  const closed = roomSessionPayload({
-    id: SID_CLOSED_CLAUDE, runtime: 'claude', role: 'manager', seat: 'role:primary', seat_number: 443,
-    holds_seat: true, is_primary: true, state: 'closed', close_requested_at: 1800000100, title: 'Manager-Session-443',
+  // [ap:40QKKD] §§5.1, 6.2: purge, not stopping, removes the exact Send option.
+  const purged = roomSessionPayload({
+    id: SID_PURGED_CLAUDE, runtime: 'claude', role: 'manager', seat: 'role:primary', seat_number: 443,
+    holds_seat: true, is_primary: true, live_state: 'stopped', ended_by_act: true, purge_state: 'purged', process: 'gone', title: 'Manager-Session-443',
   });
   const archived = roomSessionPayload({
     id: SID_ARCHIVED, runtime: 'claude', role: 'manager', seat: null,
@@ -663,7 +676,7 @@ test('Test 3c: desktop press-time intent (RA&S, sendWithStructure), Move-to-curr
     sessions: new Map([
       [SID_PRI_CLAUDE, pri],
       [SID_SUB_CLAUDE, sub],
-      [SID_CLOSED_CLAUDE, closed],
+      [SID_PURGED_CLAUDE, purged],
       [SID_ARCHIVED, archived],
     ]),
     refineGate: () => new Promise(resolve => { releaseRefine = text => resolve(jsonReply({ schemaVersion: 1, text })); }),
@@ -761,22 +774,22 @@ test('Test 3c: desktop press-time intent (RA&S, sendWithStructure), Move-to-curr
   assert.equal(f.posts.at(-1).target, 'session:' + SID_SUB_CLAUDE, 'moveToCurrentManager to non-primary top must post session:<id>');
   f.api.state.pendingTarget = null;
 
-  // 6. Honest null absence on archived history_meta & read-only/closed exclusion
+  // 6. Honest null absence on archived history_meta & read-only/purged exclusion.
   const archTarget = f.api.roomTargetFromSession(archived, SID_ARCHIVED);
   assert.equal(archTarget.holdsSeat, null);
   assert.equal(archTarget.isPrimary, null);
   assert.equal(archTarget.archived, true);
-  // Closed Manager cannot be selected as sendable option; stale session:* resets to role:primary while role:inbox survives
+  // [ap:40QKKD] §§5.1, 6.2: purged Manager has no Send option; stale defaults and overrides retain their rules.
   await f.api.acceptClaudeTarget(SID_SUB_CLAUDE, f.api.state.targetRevision, () => true);
   assert.equal(f.api.sendTargetValue(), 'session:' + SID_SUB_CLAUDE);
-  await f.api.acceptClaudeTarget(SID_CLOSED_CLAUDE, f.api.state.targetRevision, () => true);
-  assert.equal(f.el('send-target-select').options.some(o => o.value.startsWith('session:')), false, 'closed Manager must not appear as sendable option');
-  assert.equal(f.api.sendTargetValue(), 'role:primary', 'stale session:* resets to role:primary when unselected/closed');
+  await f.api.acceptClaudeTarget(SID_PURGED_CLAUDE, f.api.state.targetRevision, () => true);
+  assert.equal(f.el('send-target-select').options.some(o => o.value.startsWith('session:')), false, 'purged Manager must not appear as sendable option');
+  assert.equal(f.api.sendTargetValue(), 'role:primary', 'stale session:* resets to role:primary when unselected/purged');
   // Standing role:inbox survives deselection
   await f.api.acceptClaudeTarget(SID_SUB_CLAUDE, f.api.state.targetRevision, () => true);
   f.el('send-target-select').value = 'role:inbox';
   f.api.renderTarget();
-  await f.api.acceptClaudeTarget(SID_CLOSED_CLAUDE, f.api.state.targetRevision, () => true);
+  await f.api.acceptClaudeTarget(SID_PURGED_CLAUDE, f.api.state.targetRevision, () => true);
   assert.equal(f.api.sendTargetValue(), 'role:inbox', 'standing role:inbox survives deselection');
 });
 
@@ -883,6 +896,8 @@ test('Test 4a: phone sessionTarget/managerRow use Room holds_seat & is_primary (
 });
 
 test('Test 4b: phone selector defaults, sticky overrides, honest target tooltip, Move-to-current, Launch, read-only viewing, press-time capture, and zero turnLive delivery driver', async () => {
+  // [ap:40QKKD] §§4.3, 5.1: retain the running phone schedule and also exercise the stopped holder.
+  for (const liveState of ['running', 'stopped']) {
   const mSrc = readStatic('m.js');
   assert.equal(/sendDeliveryFor/.test(mSrc), false, 'm.js::sendDeliveryFor must be deleted');
   assert.equal(/meta\.seat\s*===\s*['"]role:primary['"]/.test(mSrc), false, 'meta.seat primary inference must be deleted');
@@ -894,6 +909,8 @@ test('Test 4b: phone selector defaults, sticky overrides, honest target tooltip,
   const former = roomSessionPayload({
     id: SID_FORMER_CLAUDE, runtime: 'claude', role: 'manager', seat: 'role:primary', seat_number: 444,
     holds_seat: false, is_primary: false, title: 'Manager-Session-444', turn_live: false,
+    // [ap:40QKKD] §§4.3, 5.1: the phone also keeps a stopped Manager selectable.
+    live_state: liveState, ended_by_act: liveState === 'stopped', process: liveState === 'stopped' ? 'gone' : 'alive',
   });
   const sub = roomSessionPayload({
     id: SID_SUB_CLAUDE, runtime: 'claude', role: 'manager_sub', seat: null,
@@ -1014,4 +1031,5 @@ test('Test 4b: phone selector defaults, sticky overrides, honest target tooltip,
   await f.composer.settled();
   assert.equal(f.posts.at(-1).target, 'role:primary', 'phoneMoveToCurrent must post role:primary to current primary');
   assert.equal(f.posts.at(-1).delivery, 'steer');
+  }
 });

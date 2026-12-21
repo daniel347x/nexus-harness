@@ -73,13 +73,20 @@ test('a live turn moving on never blocks host Refine: the pinned read decides, t
   }
 });
 test('startup never silently accepts changed Room generation, role or capabilities under a saved session ID',async()=>{
+  // [ap:40QKKD] §§5.1, 6.2: purge removes capabilities; a stopped Manager remains resumable.
   for(const patch of [{generation:2},{role:'worker',is_manager:false},
-    {state:'closed',close_requested_at:1792000000}]){
+    {state:'closed',live_state:'stopped',ended_by_act:true,purge_state:'purged',process:'gone'}]){
     const f=pane(),record=U41.manager('A'),saved=f.api.validatedClaudeTarget(U41.authority(record),record.id);
     f.storage.set(f.api.K.backend,'claude');f.storage.set(f.api.K.claudeTarget,JSON.stringify(saved));
     f.box.value='Words retained during saved target validation';const requests=[];
     f.ctx.fetch=async url=>{requests.push(url);
-      if(url===roomPath(record))return response(U41.authority({...record,...patch}));
+      if(url===roomPath(record)){
+        const authority=U41.authority({...record,...patch});
+        // [ap:40QKKD] §2.2: this local reply carries facts the shared U41 fixture predates.
+        Object.assign(authority.session,{live_state:patch.live_state??'running',
+          ended_by_act:patch.ended_by_act??false,purge_state:patch.purge_state??null});
+        return response(authority);
+      }
       throw new Error('unexpected saved target request: '+url);};
     await f.api.initializeTargetState();assert.equal(f.api.state.claudeTarget,null);
     assert.match(f.el('status').textContent,/generation\/role\/capabilities changed/);assert.equal(f.api.state.claudeTargetError,'host session generation/role/capabilities changed; reselect current Manager');
