@@ -74,7 +74,8 @@
 // Keep every line true of today's code: when a way of handing an agent work, asking it or telling it something changes,
 // change it here with the other documentation (❓ IN-APP HELP [ap:41RJSJ] in the Manager App's Dock [ap:3FAH7A]).
 window.opcHelpContent = {
-  checked: '2026-12-18 · delete-guard Desk review, approved decisions and live mode checked against scripts/claude_headless/delete_guard.py, scripts/oc_delete_guard.py and docs/delete-guard.md; '
+  checked: '2026-12-21 · direct agent Q&A examples checked against oc_ask.ask, oc_room._mail_answer, Mail and the approved Part A workflow; interactive CLI observers and Boom waits remain supported; this is not whole-Help verification; '
+    + '2026-12-18 · delete-guard Desk review, approved decisions and live mode checked against scripts/claude_headless/delete_guard.py, scripts/oc_delete_guard.py and docs/delete-guard.md; '
     + '2026-12-18 · Conductor handoff and Manager resume entries checked against scripts/oc_handoff.py and scripts/oc_launch.py; '
     + '2026-12-18 · fork launch, reporting, ring and Room wording checked against scripts/oc_seat.py, scripts/oc_ring.py, scripts/oc_room.py, scripts/oc_fork_packet.py and scripts/engine/seats/forks.py; '
     + '2026-12-15 · Destination 2 help-content cleanup: retired internal symbols removed, affected entries updated for the Room-recorded `engine` field, the daily archive in `scripts/oc_archive_daily.py`, and the stateless native-onset backup warning against `docs/backup.md` and `static/backup-warning.js`; 2026-12-08 · one-line phone warning strip and scrollable overlay against `phone-warning-stack.js`, `phone-warning-stack.css` and `backup-warning.js`; '
@@ -214,13 +215,14 @@ window.opcHelpContent = {
             '# 4 · one look at each program: its state, its Conductor, its card, what was asked, and every move open now',
             'oc.sh engage "[ap:PROG]"',
             '# 5 · it chooses, program by program: read the record, ask an agent, ask the boom, tell, follow up, offer, resume, start',
-            'oc.sh ask "[ap:PROG]" --wait --max 540',
+            'oc.sh ask "[ap:PROG]" --file F',
+            '# agent Q&A: send once, cover your own current input with card --waiting --covers M-current, and receive room answer directly; no answer observer or ask ring',
             'oc.sh view "[ap:PROG]" -v --no-modal --hint-file - --wait 3000 --keep-under "[ap:RESULT]"',
             '# 6 · it saves its report, with a Programs: line for every program it touched, and its For the human page',
             'oc.sh seat report --receipt "[ap:RESULT]" --report-json REPORT_JSON --human-file HUMAN_FILE',
-            '# 7 · the completion ring wakes the Manager; it reads the report, puts each program in its list, and tells you',
+            '# 7 · retain the required terminal notice after a pause: a single-shot launch ring spent on waiting will not fire again; the Manager reads the report and tells you',
             '# 8 · later: the same fork can be asked again, and its page is found again',
-            'oc.sh ask ‹fork id› --wait --max 540',
+            'oc.sh ask ‹fork id› --file F',
             'oc.sh view --find "the fork that looked at phone paging"',
           ]},
           {group: 'Who does what', sub: 'you, the Manager, the fork, a program, the boom', cat: 'forklift'},
@@ -325,14 +327,14 @@ window.opcHelpContent = {
                 '- **To do:** more work for a program, as a follow-up or an offer (below); a sealed program reopened only on your words; new work with no home, a new quick program.',
               ]},
               {title: 'Follow-up or offer', lines: [
-                '**A program you named takes your request as its follow-up.** **A program the fork chose is offered it**, and may decline: its Conductor is asked whether it takes it. TAKE: the fork writes the follow-up and steers it. DECLINE, or no answer within the wait: the request is still the fork\'s, and it starts a new quick program, tries another program, or brings it back to the Manager with what it tried and why. With no live Conductor there is no offer.',
+                '**A program you named takes your request as its follow-up.** **A program the fork chose is offered it**, and may decline: its Conductor is asked whether it takes it. TAKE: the fork writes the follow-up and steers it. DECLINE, or an offer still unanswered when the fork must choose its next route: the request is still the fork\'s, and it starts a new quick program, tries another program, or brings it back to the Manager with what it tried and why. With no live Conductor there is no offer.',
               ]},
             ],
             run: [
               '# one look at each program first: seconds, no model; it sends and writes nothing',
               'oc.sh engage "[ap:A]" "[ap:B]"',
               '# the offer, to a program the fork chose:',
-              'oc.sh ask "[ap:PROG]" --wait --max 540 <<\'EOF\'',
+              'oc.sh ask "[ap:PROG]" --socket "[ap:PROG]" --file - <<\'EOF\'',
               'Offer from fork ‹sid› (Manager-Session-NNN): Dan did not name your program; I chose it for his request below. Reply TAKE and I record it as your follow-up, or DECLINE: ‹your reason›.',
               '‹your words, verbatim›',
               'EOF',
@@ -347,7 +349,7 @@ window.opcHelpContent = {
               ['Where it is written', 'PROGRAM ENGAGEMENT [ap:FWSV8B] (§1 which programs, §3 to know, §4 to tell, §5 to do and the offer, §6 before you report); `start_manager_fork` in `scripts/oc_seat.py`; ⚡ QUICK PROGRAM [ap:XUWU84], *Follow-ups*; 🚦 PARALLEL PROGRAMS [ap:8TRTVQ] for a program whose current work the request overlaps.'],
             ],
             fine: [
-              '- The offer has no code of its own: it is an ordinary `oc.sh ask` with a fixed text, so its 💬 Q&A is filed in the program offered.',
+              '- The offer is one ordinary correlated ask with fixed text. The explicit --socket files its Q&A in the program offered. The fork covers its own actual current handled input with `oc.sh card --waiting --covers M-‹current›`; the Conductor answers the actual ask through `oc.sh room answer M-‹ask› --file F`, and Mail delivers the answer directly. No --wait / --wait-on observer or ring on the ask is used; an unanswered offer has not been taken.',
               '- An agent of a program being engaged never uses this page: it asks the boom directly. {{questions/boom-inside|The boom, from inside a program}}',
               '- A running program whose current work the request overlaps gets it relayed by 🚦 PARALLEL PROGRAMS, which lets its Conductor absorb, schedule or decline it.',
               '- Everything here is a guideline, not a requirement: the fork has wide latitude. The `Programs:` lines are the one fixed duty.',
@@ -502,7 +504,7 @@ window.opcHelpContent = {
               '- When the rest of the work would be better split, or needs the full procedure, the Conductor promotes the program in place, without asking: same root, same contract, same results.',
               '- `--authority-file A` carries your launch words (a file; `--authority` stays for a short line): who asked for it, in which session, and when.',
               '- `--row CODE` is optional classification. ROUTE is the caller\'s actual fresh, scouted or fork choice; the fork route needs its actual source. EXCLUSIONS is the explicit chosen policy, such as none or the actual family list, never a value inferred from the title.',
-              '- A worker asks its Conductor with `oc.sh ask "[ap:PROG]" --wait --max 540` (asks use steering delivery through Mail, so a busy Conductor receives the question at the next supported native pause). `--wait` observes the correlated answer; it does not delay delivery. Explicit `--queue` requests delivery after the current turn ends. The Conductor asks the Manager with `oc.sh steer --manager --asks --file F`.',
+              '- A worker asks its Conductor with `oc.sh ask "[ap:PROG]" --file F` (asks use steering delivery through Mail, so a busy Conductor receives the question at the next supported native pause). Send once without --wait / --wait-on observation or a ring on the ask. The worker covers its own actual current handled input with `oc.sh card --waiting --covers M-‹current›`; the Conductor answers the actual ask with `oc.sh room answer M-‹ask› --file A`, and Mail delivers the correlated answer directly into the worker\'s next turn. Explicit `--queue` requests delivery after the current turn ends. Interactive CLI answer observers remain supported. The Conductor asks the Manager with `oc.sh steer --manager --asks --file F` through the same correlated Mail route.',
               '- A quick program takes no second job: a new job is a new program. Your next request to the same program is a follow-up, which continues it as a new leg, even when it is done.',
               '- A fork names each program it starts with a descriptive phrase of 4 to 20 words, on a `created` line of its report; the Manager uses that phrase with you.',
             ],
@@ -739,20 +741,20 @@ window.opcHelpContent = {
               ]},
             ],
             run: [
-              '# the Manager, in the background, with your words:',
-              'oc.sh ask ‹fork id, from its report\'s Worker: line› --wait --max 540 <<\'EOF\'',
+              '# the Manager sends your words once, then covers its own current input with waiting:',
+              'oc.sh ask ‹fork id, from its report\'s Worker: line› --file - <<\'EOF\'',
               '‹your words›',
               'EOF',
             ],
             fields: [
               ['The prompt goes in', 'Your words, as an ordinary question (`oc.sh ask`). {{questions/ask|Ask}}'],
-              ['The long answer lives', 'In the call\'s output, whole, and in a [[💬 Q&A]], filed by the same rules as any ask.'],
-              ['What comes back', 'Every message of the fork\'s turn. A re-used fork owns the request again, and ends its reply with its `Programs:` lines.'],
+              ['The long answer lives', 'In the correlated Mail answer and its [[💬 Q&A]] when recorded. The fork answers the actual ask with `oc.sh room answer M-‹ask› --file F`; interactive CLI observation can also print that body.'],
+              ['What comes back', 'The whole correlated answer, delivered directly into the Manager\'s next turn, not every surrounding message of the fork\'s turn. A re-used fork owns the request again and includes its `Programs:` lines in that answer.'],
               ['Where it is written', 'PROGRAM ENGAGEMENT [ap:FWSV8B], *For the Manager*; the Manager\'s side: *What comes back* in `NATIVE_RUNTIME`, `scripts/claude_headless/manager.py`. The ask: `scripts/oc_ask.py`.'],
             ],
             fine: [
               '- A fork whose conversation has been [[trimmed]] to History can be read, not asked: start a new fork.',
-              '- A fork\'s own page names the line to use: `oc.sh view "[ap:RESULT]"` ends with `oc.sh ask ‹fork id› --wait --max 540`.',
+              '- A fork\'s own page supplies a question-file synopsis using its recorded id: `oc.sh ask ‹fork id› --file QUESTION_FILE`. The page alone does not establish a current recipient. Agent callers use direct Mail Q&A without --wait / --wait-on or an ask ring; the Manager covers its own actual current handled input with `oc.sh card --waiting --covers M-‹current›`.',
             ],
           },
           {
@@ -842,7 +844,7 @@ window.opcHelpContent = {
               ]},
               {title: 'The same next-pause delivery as a steer', lines: [
                 '`ask` commits one keyed Mail row with `kind=\'ask\'` and the steering delivery default. A busy agent receives it at the next supported pause between tool calls; it does not wait for the whole working turn to finish.',
-                'Pass `--wait --max 540` to observe Room read-only until the correlated answer lands, or re-attach later with `oc.sh ask --wait-on M-‹n› --wait` without resending. Without `--wait`, the command returns after sending.',
+                'Agent callers send once without --wait / --wait-on observation or a ring on the ask, cover their own actual current handled input with `oc.sh card --waiting --covers M-‹current›`, and receive the recipient\'s room answer directly through Mail. Interactive CLI callers may pass `--wait --max 540` to observe Room read-only, or re-attach later with `oc.sh ask --wait-on M-‹n› --wait` without resending.',
                 'Explicit `--queue` requests delivery after the current turn ends, just as it does for a steer. Delivery timing never changes the question into an untracked message.',
               ]},
               {title: 'An answer names its question', lines: [
@@ -850,30 +852,31 @@ window.opcHelpContent = {
               ]},
             ],
             run: [
-              'oc.sh ask ‹cc-… | ses_… | "[ap:SOCKET]" | "[ap:PROG]"› --wait --max 540 <<\'EOF\'',
+              'oc.sh ask ‹cc-… | ses_… | "[ap:SOCKET]" | "[ap:PROG]"› --file - <<\'EOF\'',
               'Your question.',
               'EOF',
-              '# omit --wait to return after sending; re-attach with --wait-on M-<n> --wait without resending',
+              '# agent caller: cover your own current handled input with card --waiting --covers M-current; room answer delivers the reply directly',
+              '# interactive CLI only: --wait --max 540 observes the answer; --wait-on M-<n> reattaches without resending',
             ],
             fields: [
               ['Who can be asked', 'A registered session, standing seat or program; `"[ap:PROG]"` addresses the program\'s current Conductor. A socket handle must resolve to one open session. Busy agents use the same native steering route as idle agents.'],
               ['Who can ask', 'The caller\'s recorded session supplies the sender through I-3. The original ask keeps that sender as its answer address.'],
               ['The prompt goes in', 'The question, on stdin through a quoted heredoc or with `--file F`. Delivery includes its `M-‹n›` number and the exact command for answering it.'],
-              ['The long answer lives', 'In the correlated Mail answer row. With `--wait`, the command prints that body. The ordinary room-answer command also appends the answer to the ask\'s Q&A record when one is set.'],
-              ['What comes back', 'With `--wait`, the correlated answer, not a scrape of the recipient\'s surrounding conversation or all messages in its turn. Without it, a send receipt.'],
-              ['The wake', 'Use `oc.sh ring --on M-‹n›` when a covering-stop wake is needed. A covering stop and an answer are separate facts; `--wait` observes the answer.'],
+              ['The long answer lives', 'In the correlated Mail answer row, delivered directly into the asking agent\'s next turn. An interactive CLI --wait observer also prints that body. The ordinary room-answer command appends the answer to the ask\'s Q&A record when one is set.'],
+              ['What comes back', 'A send receipt first, then the correlated answer through Mail; the asker covers its own current handled input while waiting. Interactive CLI --wait observation returns the same recorded answer, not surrounding conversation or all messages in the turn.'],
+              ['The wake', 'The correlated answer is delivered directly by Mail; do not arm a ring on the ask. Actual launched-work completion rings and chosen timers remain separate, using their real input or time facts.'],
               ['Where it is written', 'Code: `scripts/oc_ask.py` (`ask`, `observe_answer`, `context_guard`), `scripts/oc_room.py` (`_mail_answer`) and the Mail owner. THE SIDE CHANNEL [ap:RIXJ62], who may reach whom.'],
             ],
             fine: [
               '- Every `oc.sh ask` uses `Mail.send` with the same steering default as `oc.sh steer`. Explicit `--queue` remains available; no ask-specific full-turn wait or idle-polling loop is involved. An unrecorded session, ambiguous or empty socket, malformed handle or target past its context line can still be refused.',
-              '- With `--wait`, `oc.sh ask` observes Room read-only for up to `--max` seconds (default `540`) until an answer row lands (`exit 0`), returns `exit 2` with a ready-to-run `oc.sh ask --wait-on M-‹n›` line if still waiting, or `exit 4` if the ask was returned.',
+              '- For interactive CLI observation, `--wait` reads Room for up to `--max` seconds (default `540`) until an answer row lands (`exit 0`), returns `exit 2` with a ready-to-run `oc.sh ask --wait-on M-‹n›` line if still waiting, or `exit 4` if the ask was returned. Agent Q&A uses direct Mail delivery instead of this observer.',
               '- An agent near the end of its context: at its handoff line (60% of its window for Claude and most models) one ⚠️ line, then it sends; at its refusal line (65%; 70% for GPT-6, 90% for Grok) it refuses (exit 4), because an answer cut off mid-turn is what this guards against. `--force-context` sends anyway.',
               '- Mail retains the question for its recorded recipient under the existing lifecycle rules. A send receipt does not certify that the recipient is able to answer.',
               '- An answer over 40,000 bytes prints its first 4,000 characters and the path of a file holding all of it. The 💬 Q&A still holds the whole answer.',
               '- **Where the Q&A goes.** Use `--socket "[ap:X]"` for an explicit parent; otherwise the asker\'s recorded socket is required. A caller without one must pass an explicit parent or `--no-record`. There is no fallback filing location.',
               '- **The offer travels as an ask.** A fork offering your request to a program it chose asks that program\'s Conductor with a fixed text beginning `Offer from fork`, so its Q&A is filed in the program offered. {{jobs/fork-programs|The offer}}',
               '- **A fork can be asked again** by its id, from its report\'s `Worker:` line. {{later/fork-again|The same fork again}}',
-              '- At once it prints `📨 sent → ‹to› (‹state›) · message M-‹n›`. With `--wait`, exit 0 means answered, exit 2 means still waiting (re-attach with `oc.sh ask --wait-on M-‹n›`, never resend), and exit 4 means refused or returned (`⚠️ NEEDS ATTENTION`).',
+              '- At once it prints `📨 sent → ‹to› (‹state›) · message M-‹n›`. For an interactive CLI --wait observer, exit 0 means answered, exit 2 means still waiting (re-attach with `oc.sh ask --wait-on M-‹n›`, never resend), and exit 4 means refused or returned (`⚠️ NEEDS ATTENTION`). The asking agent retains the actual ask M number and awaits the directly delivered answer, not another observation result.',
               '- Ask for an answer with `oc.sh ask` or `oc.sh steer --asks`; send an instruction with `oc.sh steer --writes`, a ruling with `--rules`, or one-way information with `--notice` (no answer expected). All share the steering delivery default. A steer is not a cancellation of the tool call already running.',
             ],
           },
@@ -1183,7 +1186,7 @@ window.opcHelpContent = {
               'asked: ‹the newest five questions, as --asked prints them›',
               'company-facing: no',
               'You can, now:',
-              'ask · bash …/scripts/oc.sh ask "[ap:ROOT]" --wait --max 540 · ‹note›',
+              'ask · bash …/scripts/oc.sh ask "[ap:ROOT]" --file - · ‹note›',
               'closed · reopen · ‹what would open it›',
             ],
             fields: [
@@ -1286,13 +1289,13 @@ window.opcHelpContent = {
             id: 'steer-manager', cat: 'steer', name: '🙋 An agent asks the Manager', cmd: 'oc.sh ask --manager inbox --file F --key KEY',
             in: 'Nothing: a Conductor, a worker or a fork asks. The Manager may bring the question to you.',
             lives: 'Choose the actual role or registered session. The question is a correlated Mail ask; the original M number identifies its answer.',
-            back: 'The committed ask and actual delivery observation. The recipient records the answer with room answer; chat prose alone is not the answer relation.',
+            back: 'The committed ask, followed by the correlated answer delivered directly through Mail. The recipient records it with room answer; chat prose alone is not the answer relation.',
             brief: [
               {title: 'What it is', lines: [
                 'Both ask and steer with asks support a real Manager recipient. Bare steer `--manager` addresses role:inbox; explicit primary addresses role:primary; desk addresses role:desk. A directory status does not redirect the question.',
               ]},
-              {title: 'Observation is optional', lines: [
-                'The send returns after commit unless observation is requested. Ask `--wait --max SECONDS` observes the correlated answer; `--wait-on M-<n>` reattaches to the existing ask without resending. Continue independent work when the answer is still pending.',
+              {title: 'Direct agent questions and interactive observers', lines: [
+                'The agent sends once, without --wait / --wait-on observation or a ring on the ask. Continue independent work while the answer is pending; when yielding, cover your own actual current handled input with `oc.sh card --waiting --covers M-‹current›`. The recipient answers the actual ask with room answer, and Mail delivers it directly into the next turn. Interactive CLI --wait / --wait-on observers remain supported without resending.',
               ]},
             ],
             run: [
@@ -1337,11 +1340,11 @@ window.opcHelpContent = {
             'oc.sh view --running --records',
             'oc.sh engage "[ap:PAGING]" "[ap:ARCHIVE]"',
             '# paging, which you named: its Conductor is idle, so the fork asks it; the Q&A is filed in that program',
-            'oc.sh ask "[ap:PAGING]" --wait --max 540',
+            'oc.sh ask "[ap:PAGING]" --socket "[ap:PAGING]" --file F',
             '# the timer: you named no program; the fork chose the archiving program, and offers it your request',
-            'oc.sh ask "[ap:ARCHIVE]" --wait --max 540',
+            'oc.sh ask "[ap:ARCHIVE]" --socket "[ap:ARCHIVE]" --file F',
             'Offer from fork cc-… (Manager-Session-NNN): Dan did not name your program; I chose it for his request below. Reply TAKE and I record it as your follow-up, or DECLINE: ‹your reason›.',
-            '# its Conductor answers:  DECLINE: this program only cuts records; the timer is not its work',
+            '# the fork covers its own current input with waiting; room answer returns DECLINE directly: this program only cuts records; the timer is not its work',
             '# so the request stays the fork\'s: it checks posture, then starts a quick program for the timer',
             'oc.sh posture',
             '# A holds Dan\'s words, P the Purpose: words go in files, never in the command\'s quotes',
@@ -1350,7 +1353,7 @@ window.opcHelpContent = {
             'oc.sh card "[ap:ROOT]" --purpose-file P',
             '# last, its report and its For the human page, together',
             'oc.sh seat report --receipt "[ap:R7K2QF]" --report-json REPORT_JSON --human-file HUMAN_FILE',
-            '# the completion ring wakes the Manager; it reads the page, adds the three programs to its list, and tells you',
+            '# retain the required terminal notice after a pause; the spent launch ring will not fire again; the Manager reads the page and tells you',
           ]},
           {group: 'The report\'s authored head', sub: 'an outline, not literal renderer output', cat: 'forklift'},
           {code: [
@@ -1373,7 +1376,7 @@ window.opcHelpContent = {
             'oc.sh view "[ap:R7K2QF]"',
             'oc.sh human "[ap:R7K2QF]"',
             '# you:  "Has paging moved since?"  The same fork can be asked again, by its Worker id:',
-            'oc.sh ask cc-… --wait --max 540',
+            'oc.sh ask cc-… --file F',
             '# or the boom: a compatible answer within its hour is reused; a due request builds a full answer',
             'oc.sh view "[ap:PAGING]" -v --no-modal --hint-file - --wait 3000',
           ]},
@@ -1484,7 +1487,7 @@ window.opcHelpContent = {
             rows: [
               ['`oc.sh ring --on M-‹n›`: the actual input to a worker or Conductor', 'that input is covered or has a terminal gone, closed or returned outcome', 'the actual input and outcome; read the authorized Result page'],
               ['A fork call (`oc.sh seat quick --fork-self`, any fork or fork boom)', 'when the fork\'s first input `M-‹n›` is covered, gone, closed or returned (via its recorded `covered:M-‹n›` ring, or `oc.sh ring --on M-‹n›`)', 'the completion wake naming the fork session and `M-‹n›`; read its `🍴 Result` page and `oc.sh room fork get ‹fork id›`'],
-              ['`oc.sh ask TARGET --file F --wait`', 'the correlated answer is recorded, or observation reports its actual terminal or unresolved state', 'the recorded answer relation, not every message in the turn'],
+              ['Interactive CLI observer: `oc.sh ask TARGET --file F --wait`', 'the correlated answer is recorded, or observation reports its actual terminal or unresolved state', 'the recorded answer relation, not every message in the turn; agents receive answers directly through Mail'],
               ['`oc.sh view … --wait` or `oc.sh view --find …`', 'that command\'s own observation finishes', 'the owner\'s returned answer or explicit unresolved outcome'],
               ['A steer', 'its actual M number can be observed with a ring', 'commit or delivery is not proof of handling; an ask needs its correlated answer'],
             ],
@@ -1512,10 +1515,10 @@ window.opcHelpContent = {
         ],
         items: [
           {list: [
-            ['Asking an agent that is in the middle of its work', '`oc.sh ask` reaches a busy agent at its next native pause, like a steer. Pass `--wait --max 540` to observe the correlated answer in Room, or re-attach with `oc.sh ask --wait-on M-‹n› --wait` without resending. The recipient answers the original M number through `oc.sh room answer M-<n> --file A`, then continues its work.'],
+            ['Asking an agent that is in the middle of its work', '`oc.sh ask` reaches a busy agent at its next native pause, like a steer. Agent callers send once without --wait / --wait-on or a ring on the ask, cover their own actual current handled input with `oc.sh card --waiting --covers M-‹current›`, and receive the correlated answer directly through Mail. The recipient answers the original M number through `oc.sh room answer M-<n> --file A`, then continues its work. Interactive CLI observers remain supported.'],
             ['A fork still at work', 'While a fork prepares, usually for a few minutes, a change of mind goes to the fork itself, as a steer. Once it has launched, steer the program\'s Conductor instead; `oc.sh seat list --role manager_fork` lists open forks. A steer brings nothing back by itself: the fork\'s report still comes at the end, with its ring.'],
             ['A fork that stopped to ask you', 'Answer the actual original ask with `oc.sh room answer M-<n> --file A`. A separate work instruction uses the actual file and caller-chosen kind, for example `oc.sh steer --sid SID --writes --file F`. Read the actual new input M number before arming a completion ring; a native generation resume alone sends no input.'],
-            ['A program the fork chose said no', 'Its Conductor declined the offer, with a reason, or did not answer within the wait. Your request stays the fork\'s: it starts a new quick program, tries another program that fits, or brings it back to the Manager with what it tried. The report says so on a `declined` line.'],
+            ['A program the fork chose said no', 'Its Conductor declined the offer, with a reason, or the offer remains unanswered when the fork must choose its next route. Your request stays the fork\'s: it starts a new quick program, tries another program that fits, or brings it back to the Manager with what it tried. An unanswered offer has not been taken. The report says so on a `declined` line.'],
             ['A fork that stopped before reporting', 'Its result page holds only its first line, `Created by …`, after the fork has ended, with no committed report in `oc.sh room fork get ‹id›`. Read its history (`oc.sh peek --sid ‹id›`), and start a new fork for what is left.'],
             ['A ring that fires before the program is done', 'A ring on a quick program\'s Conductor (`oc.sh ring --on M-‹n›`) fires when that Conductor stops. A Conductor that hands over to a successor, because its context is full or after promoting the job to a full program, stops while the program goes on.'],
             ['Asking an agent that finished long ago', 'A finished agent can still be asked, until its conversation is [[trimmed]] to History. After that it can be read, not asked.'],
@@ -1554,7 +1557,7 @@ window.opcHelpContent = {
               ['`oc.sh engage "[ap:PROG]" …`', 'One look at each program, with every move open now.', 'A fork; the Manager'],
               ['`oc.sh seat report --receipt "[ap:R]" …`', 'Commits a fork\'s structured report and mirrors its summary and For the human page.', 'A fork'],
               ['`oc.sh room fork get ‹id›` · `list`', 'Reads committed fork reports and their `Programs:` rows from Room.', 'The Manager; anyone'],
-              ['`oc.sh ask ‹id› | "[ap:PROG]" --wait --max 540`', 'A question to one agent (steering delivery through Mail); an offer; the same fork again.', 'Anyone (a Manager is never asked: it is steered)'],
+              ['`oc.sh ask ‹id› | "[ap:PROG]" --file F`', 'One correlated agent question, an offer or the same fork again; the recipient answers through room answer and Mail delivers the reply directly.', 'An admitted caller; Manager questions can use the actual inbox, desk or primary selector'],
               ['`oc.sh view …`', 'The boom: a look, a question, `--asked`, `--answer RUN`, `--find`, a program or a fork\'s page.', 'The Manager, a fork, a program\'s agents'],
               ['`oc.sh human "[ap:RESULT]"`', 'Prints a fork\'s For the human page (or a program\'s).', 'Anyone'],
               ['`oc.sh seat quick --agent … --socket "[ap:JOB]"`', 'Starts a quick worker on a socket.', 'The Manager; a worker, for its helpers'],
@@ -2779,11 +2782,11 @@ window.opcHelpContent = {
             in: 'Seed advice for a program a fork is launching, when it asks.',
             lives: 'The same block the launching fork would write itself: a priced recipe, seats, lines, a cost.',
             back: '**The allocator**, when asked; the launching fork never has to ask.',
-            run: ['oc.sh ask ACTUAL_ALLOCATOR_ID --file F --wait --max 540'],
+            run: ['oc.sh ask ACTUAL_ALLOCATOR_ID --file F'],
             fields: [
               ['The block', '{{al-obeys/al-o-seed|A launching fork\'s seed step}}'],
               ['Question input', 'F contains the actual question. The parser also supports default stdin: provide the nonempty question with a quoted heredoc instead of --file F. This example chooses a file, not a new universally required flag.'],
-              ['Recipient and observation', 'Resolve the actual allocator session id through Room before using ACTUAL_ALLOCATOR_ID. The 540 seconds are a read-only observation budget, not a deadline for the allocator or proof of an answer; retain the actual ask M number and its correlated answer.'],
+              ['Recipient and reply', 'Resolve the actual allocator session id through Room before using ACTUAL_ALLOCATOR_ID. The launching fork sends once without --wait / --wait-on or a ring on the ask, covers its own actual current handled input with `oc.sh card --waiting --covers M-‹current›`, and receives the allocator\'s room answer directly through Mail. Retain the actual ask M number. Interactive CLI observers remain supported: 540 seconds is their read-only observation budget, not an answer deadline or proof of delivery.'],
             ],
             fine: ['- None has been asked yet.'],
           },
@@ -2942,7 +2945,7 @@ window.opcHelpContent = {
             fields: [
               ['The menu', '[ap:XSCRU6]: 14 recipes in three families (Q one worker · S research and spec · B build) and 5 modifiers, each priced at one decimal in points from real programs. It prices a choice; it never forecasts a program.'],
               ['The queue', '`oc.sh allocator_queue add "[ap:PROG]" --class CLASS --care CARE --note-file F` records a new entry. Use the real program, chosen class and care, and your actual words; the launch CLI does not supply a queue-note channel.'],
-              ['Asking the allocator', 'Optional: `oc.sh ask ‹allocator id› --wait --max 540`.'],
+              ['Asking the allocator', 'Optional: `oc.sh ask ‹allocator id› --file F`, using its actual Room identity. The fork covers its own current input with waiting; the allocator answers the actual ask through room answer, delivered directly by Mail.'],
             ],
             fine: [
               '- The seed step is in every fork\'s launch reads (`scripts/oc_fork_packet.py`), and in ⚡ QUICK PROGRAM\'s *For the Manager*; the block\'s rules are the job page\'s §P5a.',
@@ -5037,17 +5040,17 @@ window.opcHelpContent = {
           {
             id: 'cd-r-asks', cat: 'cd-both', name: '🙋 It asks the Manager', cmd: 'oc.sh steer --manager --asks --file …',
             in: 'A Conductor that is unsure asks instead of [[HALT|halting]], and keeps working on whatever does not depend on the answer.',
-            lives: 'A message, not a call that waits: the question and its own recommendation, at most 1,500 characters. The answer comes back as a steer.',
+            lives: 'A correlated Mail ask: the question and its own recommendation, at most 1,500 characters. The recipient answers the actual ask with `oc.sh room answer M-‹ask› --file F`; Mail delivers the answer directly.',
             back: '**The Conductor** asks; the Manager answers, or brings the question to you.',
             brief: [
               {title: 'Why a message, and not a question that waits', lines: [
-                'The answer may need you, and that can take a while. So the Conductor does not hold its turn open. It gets a delivery confirmation, carries on with the rest, and is woken by the steer that brings the answer.',
+                'The answer may need you, and that can take a while. The Conductor sends once without --wait / --wait-on or a ring on the ask, continues independent work, then covers its own actual current handled input with `oc.sh card --waiting --covers M-‹current›` when yielding. The correlated room answer arrives directly through Mail; a send receipt is not handling or an answer.',
               ]},
               {title: 'What the Manager may answer', lines: [
                 'Anything your launch words or a standing delegation already cover. A decision that is new and yours it never invents: it tells the Conductor to carry on with the rest, and brings you the question, drafted for your *"send it"*.',
               ]},
               {title: 'And if nobody answers', lines: [
-                'A quick program\'s Conductor with nothing else to do sets a 30-minute timer and ends its turn. No answer by then, or an answer that keeps the question for you: it halts, with the one question and its recommendation. It never sends the question twice.',
+                'A quick program\'s Conductor with nothing else to do sets its existing 30-minute timer and covers its own actual current handled input with waiting before ending its turn. The timer is separate from the ask, not a ring on it. No answer by then, or an answer that keeps the question for you: it halts, with the one question and its recommendation. It never sends the question twice.',
               ]},
             ],
             fields: [
@@ -5058,9 +5061,9 @@ window.opcHelpContent = {
             ],
           },
           {
-            id: 'cd-r-worker', cat: 'cd-both', small: true, name: '💬 A worker asks it', cmd: 'oc.sh ask "[ap:ROOT]" --wait --max 540',
+            id: 'cd-r-worker', cat: 'cd-both', small: true, name: '💬 A worker asks it', cmd: 'oc.sh ask "[ap:ROOT]" --file F',
             in: 'A worker with a question for its Conductor asks, and waits for the answer.',
-            lives: 'It arrives as `Question from worker on [ap:S] (not Dan).`, only between the Conductor\'s turns, never into one. The Conductor answers at once, in chat, in a few sentences.',
+            lives: 'The correlated ask reaches the Conductor at its next supported native pause. The worker sends once without --wait / --wait-on or an ask ring and covers its own actual current handled input with `oc.sh card --waiting --covers M-‹current›`. The Conductor answers that actual ask with `oc.sh room answer M-‹ask› --file A`, not chat alone, then makes its role-appropriate covering stop. Mail delivers the answer directly into the worker\'s next turn.',
             back: '**A worker** asks; the Conductor answers.',
             fields: [
               ['An answer that changes the contract', 'Is a ruling: the Conductor records it like any other.'],
@@ -5544,7 +5547,7 @@ window.opcHelpContent = {
               ['`oc.sh seat quick | dispatch | fork | resume | info`', 'Start a quick worker or program worker; fork a completed reading base with its own socket; start a native generation with no input; inspect a session. Completion uses a ring on its actual input M number.', 'The Conductor'],
               ['`oc.sh steer "[ap:ROOT]" --rules | --asks --file F`', 'A message into the Conductor\'s conversation.', 'The Manager'],
               ['`oc.sh steer --manager --asks --file F`', 'A question to the Manager on duty.', 'The Conductor; a worker'],
-              ['`oc.sh ask "[ap:ROOT]" --wait --max 540`', 'A worker\'s question to its Conductor (steering delivery through Mail; `--wait` observes the correlated answer).', 'A worker'],
+              ['`oc.sh ask "[ap:ROOT]" --file F`', 'A worker\'s direct correlated question to its Conductor; current-input waiting and room answer replace an agent answer observer or ask ring.', 'A worker'],
               ['`oc.sh card "[ap:ROOT]" --result-file F`', 'Writes the Result on the program\'s 📇 Card, at a done or halted stop; Owed goes beside it as typed items (`--owed-item` with `--owed-owners`, or `--owed-json`), and `--owed-close ID` closes one. The card\'s Workflowy note is a one-way copy of the engine\'s `prog.cards` rows; an unmigrated engine refuses with exit 75 and nothing written.', 'The Conductor'],
               ['`oc.sh card "[ap:ROOT]" --owed-item T --owed-owners dan`', 'Adds one open Owed item to the program\'s 📇 Card: `--owed-owners` names who owes it (`dan` by default, comma-separated), `--owed-kind` and `--owed-urgency` its kind and pace. Only open items that carry Dan count in *Needs you*; `--owed none` clears them all as withdrawn, and prose `Dan:` lines are no longer parsed.', 'The Conductor; the Manager on Dan\'s word'],
               ['`oc.sh card "[ap:ROOT]" --progress-file F`', 'Writes the program\'s rough progress on its 📇 Card at each worker return (an unchanged line is not rewritten). A finished line reads `100% · done — ‹the Conductor\'s one-sentence account of the outcome›`; with no explicit Progress, a done Result supplies its opening sentence, shortened, as a best-effort fallback. Older finished cards get that fallback on read, including a bare `100% · done`; halted leaves the estimate alone. Running and Recently finished show it under the program\'s name: a small bar and the number when it starts with a percentage, then the words, ellipsized; hover for the whole line.', 'The Conductor'],
@@ -5568,7 +5571,7 @@ window.opcHelpContent = {
               ['A consolidator at about three results; a frontier wall-clock optimizer in clock mode every few hours', 'The Universal Brief Template [ap:CDRDBM]: *The Pieces block*, §6 and §7.'],
               ['A question to a Manager: at most 1,500 characters', 'THE SIDE CHANNEL [ap:RIXJ62], *Who may reach whom*.'],
               ['A quick Conductor\'s 30-minute timer while it waits for an answer', '⚡ QUICK PROGRAM [ap:XUWU84], step 5.'],
-              ['A worker\'s question: `--wait --max 540`', '⚡ QUICK PROGRAM [ap:XUWU84], *For the Conductor*; the Program Interface [ap:O2QNOF] §6c.'],
+              ['A worker\'s question: direct Mail ask, current-input waiting and room answer', '⚡ QUICK PROGRAM [ap:XUWU84], *For the Conductor*; the Program Interface [ap:O2QNOF] §6c. Interactive CLI observers remain separate.'],
               ['Waits: `--max 540` in the foreground, `--max 3000` in the background', '⚡ QUICK PROGRAM [ap:XUWU84], *For the Conductor*; SEATS [ap:H7FOFB] §7.'],
               ['About 200K tokens for a full Conductor\'s start-up reads', '⚡ QUICK PROGRAM [ap:XUWU84], *Promotion to the full procedure*, step 5: an estimate, not a limit.'],
               ['A quick pre-pass lands below about 0.3 of its window; a question to the boom takes about 12 to 25 minutes', 'BOOM-FED AUTHOR [ap:A1WY8J] §1 and §2.'],

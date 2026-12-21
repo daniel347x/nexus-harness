@@ -212,7 +212,7 @@ def test_allocator_seed_ask_names_question_input_and_read_only_wait_budget():
     assert "--file F" in command
     args = oc_ask.build_parser().parse_args(shlex.split(command)[2:])
     assert args.file == "F"
-    assert args.wait is True
+    assert args.wait is False
     assert args.max == 540
     text = " ".join(strings)
     assert "default stdin" in text
@@ -836,10 +836,10 @@ def test_quick_program_help_teaches_steering_and_explicit_answer_observation() -
     text = worker_asks[0]
     assert "every ask queues" not in text
     assert "between turns" not in text
-    assert 'oc.sh ask "[ap:PROG]" --wait --max 540' in text
+    assert 'oc.sh ask "[ap:PROG]" --file F' in text
     assert "steering delivery" in text
     assert "next supported native pause" in text
-    assert "`--wait` observes the correlated answer" in text
+    assert "Mail delivers the correlated answer directly" in text
     assert "Explicit `--queue`" in text
     assert "oc.sh steer --manager --asks" in text
 
