@@ -356,7 +356,7 @@
   //   id=opc-v2@mountV2Programs,
   //   slice_labels=opc-v2,opc-v2-programs,opc-programs,opc-cards-reports,
   //   kind=ast,
-  //   comment=Shared desktop/phone/standalone Programs pane: 24h default with 1h/6h/7d/All and independent mark pills selecting Room views on request, server-owned running-first activity order, full wrapping program titles with waiting-on lines beneath, Last active + open count row, bottom-row actions/reports/arrow, and four persisted expandable sections (Running Programs, Running Seats, Recent Programs, Recent Seats) keeping (none) headers when empty. Reads on opening, refresh, filter and relevant actions only (no polling timer); newest request owns publication. Preserve lazy closed paging, provenance, marks, reports and lifecycle controls.,
+  //   comment=Shared desktop/phone/standalone Programs pane: 24h default with 1h/6h/7d and independent mark pills (no unbounded All) selecting bounded Room views on request, server-owned running-first activity order, full wrapping program titles with waiting-on lines beneath, Last active + open count row, bottom-row actions/reports/arrow, four persisted expandable sections (Running Programs, Running Seats, Recent Programs, Recent Seats) keeping (none) headers when empty, and honest visible cap notices when Room results are capped. Reads on opening, refresh, filter and relevant actions only (no polling timer); newest request owns publication. Preserve lazy closed paging, provenance, marks, reports and lifecycle controls.,
   // ]
   function mountV2Programs(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Programs requires a host element');
@@ -545,7 +545,6 @@
       ['6h', '6 h', 'Active in the last six hours, plus running programs'],
       ['24h', '24 h', 'Active in the last 24 hours, plus running programs (default)'],
       ['7d', '1 week', 'Active in the last week, plus running programs'],
-      ['all', 'All', 'All programs in this listing, without an activity window'],
       ['starred', '★', 'Starred programs'],
       ['pinned', '📌', 'Pinned programs'],
       ['bookmarked', '🔖', 'Bookmarked programs'],
@@ -574,6 +573,11 @@
     const legendTxt = doc.createElement('span');
     legendTxt.textContent = 'Yellow border = active turn right now';
     legend.append(swatch, legendTxt);
+
+    const capNoticeEl = doc.createElement('div');
+    capNoticeEl.className = 'v2-prog-cap-notice';
+    capNoticeEl.setAttribute('role', 'status');
+    capNoticeEl.hidden = true;
 
     const listScroll = doc.createElement('div');
     listScroll.className = 'v2-programs-scroll';
@@ -624,10 +628,11 @@
         toggle,
         body,
         setOpen: open => { applyOpen(open); saveSectionFolds(); },
-        setCount: n => {
+        setCount: (n, { capped = false } = {}) => {
           const empty = !n;
           sec.dataset.empty = String(empty);
-          countEl.textContent = empty ? '(none)' : `(${n})`;
+          sec.dataset.capped = String(Boolean(capped));
+          countEl.textContent = empty ? '(none)' : (capped ? `(${n} · capped)` : `(${n})`);
         },
       };
     }
@@ -638,7 +643,7 @@
     const recentSeatsSec = makeSection('recent_seats', 'Recent Seats', 'v2-recent-seats-list');
     listScroll.append(runningProgsSec.sec, runningSeatsSec.sec, recentProgsSec.sec, recentSeatsSec.sec);
 
-    listView.append(sideMeta, filterBar, legend, listScroll);
+    listView.append(sideMeta, filterBar, legend, capNoticeEl, listScroll);
 
     // ---- Program detail view ----
     const detailView = doc.createElement('div');
@@ -1299,7 +1304,7 @@
     function updateFilterButtons(programs) {
       const labels = {
         '1h': '1 h', '6h': '6 h', '24h': '24 h', '7d': '1 week',
-        all: 'All', starred: '★', pinned: '📌', bookmarked: '🔖',
+        starred: '★', pinned: '📌', bookmarked: '🔖',
       };
       for (const [key, btn] of filterButtons.entries()) {
         btn.textContent = (labels[key] || key) + (programs && state.programFilter === key ? ` (${programs.length})` : '');
@@ -2076,9 +2081,25 @@
       recentProgsSec.setCount(recentPrograms.length);
       recentProgsSec.body.replaceChildren(recProgFrag);
 
+      const capLines = [];
+      if (data.programs_capped === true) {
+        const lim = Number.isInteger(data.programs_limit) ? data.programs_limit : allPrograms.length;
+        capLines.push(`Programs capped at ${lim} — more matching programs exist in this view.`);
+      }
+      if (data.recent_seats_capped === true) {
+        capLines.push(`Recent Seats shows the newest ${recentSeats.length} closed freestanding seats — more exist in this window.`);
+      }
+      if (capLines.length) {
+        capNoticeEl.textContent = capLines.join(' ');
+        capNoticeEl.hidden = false;
+      } else {
+        capNoticeEl.textContent = '';
+        capNoticeEl.hidden = true;
+      }
+
       const recSeatsFrag = doc.createDocumentFragment();
       for (const s of recentSeats) recSeatsFrag.append(buildSessionRow(s));
-      recentSeatsSec.setCount(recentSeats.length);
+      recentSeatsSec.setCount(recentSeats.length, { capped: data.recent_seats_capped === true });
       recentSeatsSec.body.replaceChildren(recSeatsFrag);
     }
 

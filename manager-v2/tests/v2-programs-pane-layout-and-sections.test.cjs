@@ -586,3 +586,60 @@ test('Clicking a purged session whose transcript is unavailable fails quietly wi
   convCtrl.destroy();
   h.ctrl.destroy();
 });
+
+test('Part B filter pills omit All completely and show honest cap notices when programs or recent seats are capped', async () => {
+  const cappedPayload = makePayload();
+  cappedPayload.programs_capped = true;
+  cappedPayload.programs_limit = 1000;
+  cappedPayload.recent_seats = [
+    {
+      id: 'cc-77777777-7777-7777-7777-777777777777',
+      runtime: 'claude',
+      role: 'worker',
+      state: 'closed',
+      live_state: 'stopped',
+      display_name: 'Closed Seat 1',
+      marks: { starred: false, pinned: false, name: null, tags: [] },
+    },
+    {
+      id: 'cc-88888888-8888-8888-8888-888888888888',
+      runtime: 'claude',
+      role: 'worker',
+      state: 'closed',
+      live_state: 'stopped',
+      display_name: 'Closed Seat 2',
+      marks: { starred: false, pinned: false, name: null, tags: [] },
+    },
+  ];
+  cappedPayload.recent_seats_capped = true;
+  cappedPayload.recent_seats_limit = 200;
+  cappedPayload.recent_seats_next_cursor = 'cur-more';
+
+  const h = mountHarness({ mode: 'desktop', payload: cappedPayload });
+  await flush();
+  await flush();
+
+  const filters = h.host.querySelectorAll('.v2-filter-btn').map(b => b.dataset.filter);
+  assert.deepEqual(filters, ['1h', '6h', '24h', '7d', 'starred', 'pinned', 'bookmarked']);
+  assert.equal(filters.includes('all'), false, 'All pill must be completely removed');
+
+  const capNotice = h.host.querySelector('.v2-prog-cap-notice');
+  assert.ok(capNotice && !capNotice.hidden, 'Visible cap notice must render when capped');
+  assert.match(capNotice.textContent, /1,000|1000/);
+  assert.match(capNotice.textContent, /2/);
+
+  const recentSeatsSec = h.host.querySelectorAll('.v2-prog-section')[3];
+  assert.equal(recentSeatsSec.querySelector('.v2-section-count').textContent, '(2 · capped)');
+  h.ctrl.destroy();
+
+  // Uncapped payload hides cap notice and uses plain counts.
+  const uncapped = makePayload();
+  uncapped.programs_capped = false;
+  uncapped.recent_seats_capped = false;
+  const h2 = mountHarness({ mode: 'desktop', payload: uncapped });
+  await flush();
+  await flush();
+  const notice2 = h2.host.querySelector('.v2-prog-cap-notice');
+  assert.ok(!notice2 || notice2.hidden, 'Uncapped payload must hide cap notice');
+  h2.ctrl.destroy();
+});

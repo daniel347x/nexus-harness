@@ -192,10 +192,10 @@ def test_programs_payload_zero_closed_scan_and_truthful_times(monkeypatch):
                     "INSERT INTO sessions (id, engine, role, program, program_kind, holds_seat, covered_seq, close_on_done, "
                     "started_at, live_state, last_activity_at) "
                     "VALUES (?, 'antigravity', 'worker', '[ap:PRG203]', 'program', 0, 0, 1, ?, 'stopped', ?)",
-                    (f"agy_closed_203_{idx}", 1790000000.0 + idx, 1790000100.0 + idx),
+                    (f"agy_closed_203_{idx}", 1799998000.0 + idx, 1799999000.0 + idx),
                 )
 
-        room = Room.over(store)
+        room = Room.over(store, clock=lambda: 1800001500.0)
         closed_calls: list[Any] = []
         orig_sessions = room.sessions
 
@@ -204,7 +204,7 @@ def test_programs_payload_zero_closed_scan_and_truthful_times(monkeypatch):
             return orig_sessions(*args, **kwargs)
 
         monkeypatch.setattr(room, "sessions", spy_sessions)
-        payload = reader.programs_payload(room, view="all")
+        payload = reader.programs_payload(room, view="24h")
 
         assert closed_calls == [], "GET /api/v2/programs must NEVER call Room.sessions(close_requested=True)"
         assert payload["capabilities"]["program_sessions"] is True

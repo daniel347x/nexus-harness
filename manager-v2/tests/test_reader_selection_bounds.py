@@ -115,7 +115,7 @@ def test_selected_payload_does_not_drain_global_marks(large_world, monkeypatch, 
     with _room() as room:
         observed = _record_mark_projection(room, monkeypatch)
         if surface == "programs":
-            payload = reader.programs_payload(room, view="all")
+            payload = reader.programs_payload(room, view="24h")
             allowed = {f"program:{PROGRAM}", f"session:{CLAUDE_SID}", f"session:{MEMBER}"}
             assert [row["handle"] for row in payload["programs"]] == [PROGRAM]
         elif surface == "program_sessions":

@@ -42,6 +42,8 @@ import seat_roles  # noqa: E402
 from .marks_bridge import MarkBridgeError  # noqa: E402
 
 PAGE_SIZE = 500
+PROGRAMS_CAP = 1000
+RECENT_SEATS_LIMIT = 200
 PREVIEW_CHARS = 120
 DETAIL_BYTES = 2 * 1024 * 1024
 TIME_SPARK_BINS = 16
@@ -106,6 +108,28 @@ def drain(room: Room, method: str, **kwargs: Any) -> list[dict[str, Any]]:
         if not isinstance(cursor, str) or not cursor or cursor in seen:
             raise MarkBridgeError(503, "unknown_coverage", f"Room.{method} page cursor is not usable")
         seen.add(cursor)
+
+
+def drain_bounded(room: Room, method: str, *, max_items: int, **kwargs: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Page one Room keyset listing up to max_items; reports honestly whether more rows remain."""
+    cap = max(1, int(max_items))
+    items: list[dict[str, Any]] = []
+    cursor: str | None = None
+    seen: set[str] = set()
+    while len(items) < cap:
+        page_limit = min(PAGE_SIZE, cap - len(items))
+        answer = getattr(room, method)(**kwargs, limit=page_limit, cursor=cursor)
+        page = answer_items(answer, f"Room.{method}")
+        items.extend(page)
+        if not answer.get("has_more"):
+            return items[:cap], False
+        if len(items) >= cap:
+            return items[:cap], True
+        cursor = answer.get("next_cursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise MarkBridgeError(503, "unknown_coverage", f"Room.{method} page cursor is not usable")
+        seen.add(cursor)
+    return items[:cap], False
 
 
 def session_row(room: Room, sid: str) -> dict[str, Any] | None:
@@ -1084,27 +1108,45 @@ def _time_spark(rows: list[dict[str, Any]]) -> dict[str, Any]:
 #   id=opc-v2@programs_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,
 #   kind=ast,
-#   comment=Build the selected Programs view through indexed Room selection and batched activity, with marks restricted to those programs and returned running sessions. Preserve activity ordering, unknowns and provenance; no global mark or stopped-session drain, per-program fan-out, cache or polling owner.,
+#   comment=Build the selected Programs view (1h/6h/24h/7d or starred/pinned/bookmarked; no unbounded all) through indexed Room selection including sealed programs with a local 1,000-program pager cap and one bounded newest-first Room.stopped_sessions read (200 cap, live=False) for closed freestanding seats in timed views. Restrict marks to returned programs and sessions; report programs_capped and recent_seats_capped/next_cursor honestly without global drains, per-program fan-out, cache or polling.,
 # ]
 def programs_payload(room: Room, *, view: str = "24h") -> dict[str, Any]:
-    """Selected Room programs and their most recent session activity; mark views remain independent of windows."""
+    """Selected Room programs (incl. sealed, capped locally) and bounded closed freestanding seats for timed views."""
     windows = {"1h": 3600, "6h": 6 * 3600, "24h": 24 * 3600, "7d": 7 * 86400}
     mark_kinds = {"starred": "star", "pinned": "showcase", "bookmarked": "bookmark"}
-    if view not in windows and view not in mark_kinds and view != "all":
+    if view not in windows and view not in mark_kinds:
         raise MarkBridgeError(400, "schema", f"unknown program view: {view!r}")
-    programs = drain(
-        room, "programs", with_activity=True,
-        activity_since=(float(room.clock()) - windows[view] if view in windows else None),
+    activity_since = float(room.clock()) - windows[view] if view in windows else None
+    programs, programs_capped = drain_bounded(
+        room, "programs", max_items=PROGRAMS_CAP,
+        with_activity=True,
+        include_sealed=True,
+        activity_since=activity_since,
         mark=mark_kinds.get(view),
     )
     sessions = answer_items(
         room.running_sessions(programs=[None, *(program["id"] for program in programs)]),
         "Room.running_sessions",
     )
+    stopped_free: list[dict[str, Any]] = []
+    recent_seats_capped = False
+    recent_seats_next_cursor: str | None = None
+    if activity_since is not None:
+        stopped_answer = room.stopped_sessions(
+            activity_since=activity_since,
+            freestanding=True,
+            newest_first=True,
+            limit=RECENT_SEATS_LIMIT,
+            live=False,
+        )
+        stopped_free = answer_items(stopped_answer, "Room.stopped_sessions")
+        recent_seats_capped = bool(stopped_answer.get("has_more"))
+        next_cur = stopped_answer.get("next_cursor")
+        recent_seats_next_cursor = next_cur if isinstance(next_cur, str) and next_cur else None
     marks = marks_bridge.read_global_marks(
         marks_bridge.USE_DEFAULT_ENGINE_DB, room=room,
         program_ids=[program["id"] for program in programs],
-        session_ids=[row["id"] for row in sessions],
+        session_ids=[row["id"] for row in sessions] + [row["id"] for row in stopped_free],
     )
     session_marks = marks.get("sessions") or {}
     program_marks = marks.get("programs") or {}
@@ -1186,11 +1228,18 @@ def programs_payload(room: Room, *, view: str = "24h") -> dict[str, Any]:
     ))
     recent = [session_meta(row, session_marks.get(row.get("id"))) for row in sessions if not row.get("program")]
     recent.sort(key=lambda item: (-(item.get("created_at") or 0), str(item.get("id") or "")))
+    recent_seats = [session_meta(row, session_marks.get(row.get("id"))) for row in stopped_free]
     payload = {
         "ok": True,
         "view": view,
         "programs": entries,
+        "programs_capped": programs_capped,
+        "programs_limit": PROGRAMS_CAP,
         "recent": recent,
+        "recent_seats": recent_seats,
+        "recent_seats_capped": recent_seats_capped,
+        "recent_seats_limit": RECENT_SEATS_LIMIT,
+        "recent_seats_next_cursor": recent_seats_next_cursor,
         "tag_defs": marks.get("tag_defs") or [],
         "round_reads_since": marks.get("round_reads_since"),
         "capabilities": {"card": True, "program_cards": True, "reports": True, "owed": True,

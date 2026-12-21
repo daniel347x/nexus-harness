@@ -86,7 +86,7 @@
 :root[data-glare="on"] .v2-conv-mount :is(.v2-thinking-body, .v2-tool-detail pre, .v2-phone-tool-details pre) { font-size: 14.5px; }
 :root[data-glare="on"] .v2-rounds-mount :is(.v2-round-body, .v2-round-tail, .v2-round-note-summary, .v2-round-note-body, .v2-round-saved-body, .v2-desk-chip-row, .v2-desk-disc-body) { font-size: 14.5px; }
 :root[data-glare="on"] .v2-programs-mount :is(.v2-prog-name, .v2-sess-title, .v2-detail-title) { font-size: 14.5px; color: #fff; }
-:root[data-glare="on"] .v2-programs-mount :is(.v2-prog-summary, .v2-seat-line, .v2-sess-sub, .v2-prog-meta, .v2-side-meta, .v2-prog-legend, .v2-filter-btn, .v2-prog-waiting-line, .v2-section-toggle) { font-size: 13.5px; }
+:root[data-glare="on"] .v2-programs-mount :is(.v2-prog-summary, .v2-seat-line, .v2-sess-sub, .v2-prog-meta, .v2-side-meta, .v2-prog-legend, .v2-filter-btn, .v2-prog-waiting-line, .v2-section-toggle, .v2-prog-cap-notice) { font-size: 13.5px; }
 :root[data-glare="on"] .v2-programs-mount .v2-prog-waiting-line { color: #c9e0ff; }
 :root[data-glare="on"] .v2-mount :is(.v2-conv-status, .v2-rounds-banner), :root[data-glare="on"] .v2-boot-unavail { font-size: 14px; }
 

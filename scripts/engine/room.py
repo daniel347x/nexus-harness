@@ -2817,7 +2817,7 @@ class Room:
     #   id=engine-room@Room.stopped_sessions,
     #   slice_labels=opc-room-api,opc-data-map,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Stopped-session activity/id keyset with optional engine, role, program and inactivity predicates selected in SQL before full projection. Preserve unknown activity, cursor order and complete unfiltered retention/capture inventories through the existing stopped activity index, without a park or close predicate.,
+    #   comment=Stopped-session activity/id keyset with optional engine, role, program/freestanding, activity_since, inactive_before, and newest_first predicates selected in SQL before full projection. Preserve default ASC order, unknown activity, cursor paging, and complete unfiltered retention/capture inventories through the existing stopped activity index, without a park or close predicate.,
     # ]
     @_query
     def stopped_sessions(
@@ -2826,49 +2826,74 @@ class Room:
         engine: str | None = None,
         role: str | None = None,
         program: str | None = None,
+        freestanding: bool = False,
+        activity_since: float | None = None,
         inactive_before: float | None = None,
+        newest_first: bool = False,
         limit: int = 200,
         cursor: str | None = None,
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Stopped members selected by stored role/program facts before activity/id paging and projection."""
+        """Stopped members selected by stored role/program/window facts before activity/id paging and projection."""
         if engine is not None and engine not in _ENGINES:
             raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
         if role is not None:
             role = _non_empty_str(role, "role")
+        if freestanding and program is not None:
+            raise ValueError("freestanding cannot be combined with program")
         if program is not None:
             program = _ap_handle(program)
+        if activity_since is not None:
+            activity_since = _finite_number(activity_since, "activity_since")
+        if inactive_before is not None:
+            inactive_before = _finite_number(inactive_before, "inactive_before")
+        if activity_since is not None and inactive_before is not None and activity_since > inactive_before:
+            raise ValueError("activity_since must be <= inactive_before")
         limit = _limit(limit)
         if limit > 500:
             raise ValueError("limit must be at most 500")
-        after = _uncursor("stopped_sessions", cursor)
+        cursor_kind = "stopped_sessions_desc" if newest_first else "stopped_sessions"
+        after = _uncursor(cursor_kind, cursor)
         where = ["live_state = 'stopped'"]
         args: list[Any] = []
+        if activity_since is not None:
+            where.append("last_activity_at >= ?")
+            args.append(activity_since)
         if inactive_before is not None:
             where.append("last_activity_at <= ?")
-            args.append(_finite_number(inactive_before, "inactive_before"))
+            args.append(inactive_before)
         if engine is not None:
             where.append("engine = ?")
             args.append(engine)
         if role is not None:
             where.append("role = ?")
             args.append(role)
-        if program is not None:
+        if freestanding:
+            where.append("program IS NULL")
+        elif program is not None:
             where.append("program = ?")
             args.append(program)
         if after is not None:
             if not isinstance(after, list) or len(after) != 2 or not isinstance(after[1], str):
                 raise ValueError("invalid cursor for this question")
-            if after[0] is None:
+            if newest_first:
+                if after[0] is None:
+                    where.append("(last_activity_at IS NULL AND id < ?)")
+                    args.append(after[1])
+                else:
+                    where.append("(last_activity_at < ? OR (last_activity_at = ? AND id < ?) OR last_activity_at IS NULL)")
+                    args.extend([after[0], after[0], after[1]])
+            elif after[0] is None:
                 where.append("(last_activity_at IS NOT NULL OR (last_activity_at IS NULL AND id > ?))")
                 args.append(after[1])
             else:
                 where.append("(last_activity_at > ? OR (last_activity_at = ? AND id > ?))")
                 args.extend([after[0], after[0], after[1]])
+        order_sql = "ORDER BY last_activity_at DESC, id DESC" if newest_first else "ORDER BY last_activity_at ASC, id ASC"
         sql = (
             "SELECT * FROM sessions INDEXED BY idx_sessions_stopped_activity "
-            f"WHERE {' AND '.join(where)} ORDER BY last_activity_at ASC, id ASC LIMIT ?"
+            f"WHERE {' AND '.join(where)} {order_sql} LIMIT ?"
         )
         args.append(limit + 1)
         live_enabled = bool(live and tx is None)
@@ -2884,7 +2909,7 @@ class Room:
                 )
                 items.append(item)
             next_cursor = (
-                _cursor("stopped_sessions", [page[-1]["last_activity_at"], page[-1]["id"]])
+                _cursor(cursor_kind, [page[-1]["last_activity_at"], page[-1]["id"]])
                 if (more and page) else None
             )
             return self._answer(items=items, more=more, cursor=next_cursor)

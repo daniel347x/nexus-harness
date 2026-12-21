@@ -94,7 +94,7 @@ def test_owned_hot_doors_use_serialized_operations_and_leave_native_work_unlocke
                 assert len(reader.managers_payload(room)["managers"]) == 5
                 reader.turns_payload(room, "ses_pillsboundary00005")
                 reader.rounds_payload(room, scope="conversation", session_id="ses_pillsboundary00005")
-                reader.programs_payload(room, view="all")
+                reader.programs_payload(room, view="24h")
                 # Exercise the real usage route at its existing inert provider-reader seam.
                 def provider_read(_args):
                     native_gates.append(pane_room.SQLITE_READ_LOCK._is_owned())

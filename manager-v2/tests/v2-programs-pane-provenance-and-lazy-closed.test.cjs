@@ -332,7 +332,7 @@ for (const mode of ['desktop', 'phone', 'standalone']) {
     assert.match(line.title, /UTC/);
     const handles = h.host.querySelectorAll('.v2-prog-card').map(n => n.dataset.handle);
     assert.deepEqual(handles, payload.programs.map(p => p.handle), 'Use the server order without another browser sort');
-    for (const view of ['1h', '6h', '24h', '7d', 'all', 'starred', 'pinned', 'bookmarked']) {
+    for (const view of ['1h', '6h', '24h', '7d', 'starred', 'pinned', 'bookmarked']) {
       const button = h.host.querySelectorAll('.v2-filter-btn').find(b => b.dataset.filter === view);
       assert.ok(button, `Missing ${view} pill`);
       await button.onclick();
@@ -352,13 +352,13 @@ test('activity listing: a late previous-window answer cannot replace the current
     return { ...sampleProgramsPayload(), view: parsed.searchParams.get('view') };
   } });
   await flush();
-  const all = h.host.querySelectorAll('.v2-filter-btn').find(b => b.dataset.filter === 'all');
-  await all.onclick();
+  const week = h.host.querySelectorAll('.v2-filter-btn').find(b => b.dataset.filter === '7d');
+  await week.onclick();
   await flush();
   release({ ...sampleProgramsPayload(), view: '24h', programs: [] });
   await flush();
   await flush();
-  assert.equal(h.ctrl.getState().programFilter, 'all');
+  assert.equal(h.ctrl.getState().programFilter, '7d');
   assert.equal(h.ctrl.getState().programsCount, sampleProgramsPayload().programs.length);
   h.ctrl.destroy();
 });
