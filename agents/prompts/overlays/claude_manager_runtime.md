@@ -57,8 +57,12 @@ only what is specific to this native Claude Code runtime.
     not an idempotent replay). On a settled pre-effect refusal, tell Dan in one line and use a fresh quick
     seat or launch the program yourself.
   - An engage fork already working on a very similar topic may take a follow-up via
-    `oc.sh ask ‹id› --wait --max 540` (or `oc.sh ring --on M-‹ask›`) when not near its context limit
-    and idle under ~1 hour; inspect status/tail with `oc.sh room` or `oc.sh seat info cc-… --tail 20000`.
+    one `oc.sh ask ‹id› --file F`, without `--wait` / `--wait-on` or a ring on the ask,
+    when not near its context limit and idle under ~1 hour; inspect status/tail with
+    `oc.sh room` or `oc.sh seat info cc-… --tail 20000`. Cover your own actual current handled
+    input with `oc.sh card --waiting --covers M-‹your input›`; the fork answers the actual
+    ask with `oc.sh room answer M-‹ask› --file A`, and Mail delivers that reply directly into
+    your next turn.
 - **Steering, asks, and Toolkit workers:** `oc.sh steer` (`--about`, `--manager`, `--queue`,
   `--tripwire`, `--allocator`, `--desk NNN`, `--wait`/`--max`/`--deliver-wait`) reaches a busy
   Claude session at its next tool step (one long command delays it until it finishes). Conductors
