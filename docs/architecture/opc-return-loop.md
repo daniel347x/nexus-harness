@@ -4,6 +4,7 @@
 **Related diagrams:** [fork lane](opc-fork-lane.md) (`opc-fork-lane`), [Desk flow](opc-desk.md) (`opc-desk-delivery`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [program core](opc-program-core.md) (`opc-program-core`), [data map](opc-data-map.md) (`opc-data-map`).
 **Status:** Updated with Keeper flood guard (`[ap:0PMKJE]` rev 2, Dan M-30413, `operations.flood_holds` step 3 / v3, floors 1/1) over `origin/main` `7aa379de2`, preserving Range 2A/2B (`[ap:TDTYRZ]` rev 4), `M2`/`M3`/`O1`/`O5`, Wave 30 Unit 4 Chain 1 cuts, `[ap:SDBV8V]` `38d5b2e59` next-pause delivery, and the run-on safeguard.
 **Away seam After (`[ap:KAP9LR]` rev 1):** Built over Before `978a31df3` and carrier integration `d2f3e6e7c` (`[ap:H4SQYT]` rev 2). `ManagerAway.retry_catch_up(operation, expected_revision)` appends an attested retry revision on the existing carrier while the report is absent; `Room.manager_away` projects `revision`, `control_id`, `control_sender` and `control_created_at`. The immutable descriptor and shared passed transition are unchanged. Product report production and user controls remain separate work; publication follows the Floor-13 carrier.
+**Completion wake:** `[ap:XDW0MR]` rev 3 uses the existing Core pass, coverage and Part C administrative-close facts; waiting retains the one ring, with the selected-input predicate below.
 
 All message passing, worker-return wakes, timers, standing-seat check-ins, and Conductor handoffs run through **one** table (`state.messages`), **one** send/loop path (`Mail.send` + `Mail.step`, with `MailWorker.pass_one` / `settle_one` units and in-loop dead-claim settlement), **one** wake verb (`oc.sh ring`), and **one** page-blind Conductor dispatch step (`oc.sh step`). Switchboard, legacy bookkeeping, G-U10-12 automatic PAGE/COMMITMENT starts (`[ap:U2PV19]`), and Dan's Cuts 1/2/3/5/7 (`[ap:CDRNX9]`) are removed; the `fork_return` lane, Dan's 5-minute Desk intake flow, and the rebuilt run-on safeguard (`plugins/runon-safeguard.ts`, `runon_detector.py`, `oc_runon_alert.py`, `config/runon-vocabulary.json`) stay intact.
 
@@ -18,14 +19,14 @@ flowchart TB
         STEP["scripts/oc_step.py + conductor_loads.py (C3) · scripts/oc_relay.py (O5)<br/>oc.sh step [ap:P] --return [ap:R] --jobs-file F (page-blind keyed dispatch)<br/>oc.sh relay start | step | wait (ring-and-exit) | status | cancel"]
         INB["scripts/oc_inbox_agent.py (M1) · scripts/oc_standing.py (O1)<br/>inbox_agent: status | beat | show | queue | log | relay (Desk.record_inbox_relay)<br/>standing (6 kept verbs): holder | hand-over | recover | stop | wait-on | check-in"]
         RUNON["Kept Run-On Safeguard (NOT cut [ap:CDRNX9] · O21)<br/>plugins/runon-safeguard.ts + runon_detector.py + config/runon-vocabulary.json<br/>-> scripts/oc_runon_alert.py (M2: validate repair_status, admit declared writers, notify)"]
-        STOP["Worker Stop & Return (Unit 5 oc_card.py)<br/>oc.sh card --done|--partial|--failed|--halted|--waiting|--handoff --covers M1<br/>triggers covered:M1 ring -> waiting Conductor / fork_return lane"]
+        STOP["Worker Stop & Return (Unit 5 oc_card.py)<br/>card --waiting keeps the launch ring armed<br/>later non-waiting outcome cover releases it once with --note<br/>covered:M1 ring -> waiting Conductor / fork_return lane"]
     end
 
     subgraph MAIL["Core Mail Engine · engine/msg/{vocab,store,worker,away,flood}.py + oc_engine.py (M3)"]
         SEND["Mail.send (I-5 · Store.write('state'))<br/>public kinds: steer | ask | answer | ring | notice · kind='answer' -> messages.resolve_answer_target (recorded sessions.seat when seated, else sender)<br/>deliveries: steer | queue · existing wakes and F4/F6 gates<br/>emergency=True -> send_message -> emergency_key after attestation"]
         AWAY["ManagerAway.set_hold · begin_catch_up · retry_catch_up · insert_report<br/>explicit attested acts (explicit door for app: callers) -> state.messages sole INSERT<br/>kind away controls and descriptors; notice catch-up report"]
         FLOOD_N["FloodGuard (scripts/engine/msg/flood.py · §3b)<br/>operations.flood_holds (v3, floors 1/1) · reconcile · O(1) delivery_hold<br/>is_flood_exempt + co-located waiting_exempt_rows · active_hold_summary · release"]
-        TBL[("engine.sqlite3 · state.messages (state v16)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
+        TBL[("engine.sqlite3 · state.messages (state v17)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
         LOOP["scripts/oc_engine.py (M3 · oc-engine.service · Type=notify WatchdogSec=3600 [ap:GFLHZS] · Range 2B)<br/>run | pass | pass-one | settle-one | stop-pass | stopped | alert | status | capture | daily<br/>Step 2a: superseded &amp; purged session_deleted returns · Step 2b: fail-closed FloodGuard.reconcile<br/>Step 2c: program-blocked: notices (skipping flood-held targets) · Step 3: waiting_exempt_rows when held<br/>checks read_halt_lock + F8 X21 while halted -> spawns per-claim unit"]
         DUTIES["M3 Scheduled Units & Windows Duties (engine/windows_duties.py + config/windows_watch.toml)<br/>oc-lifecycle (pause, lifecycle run: reconciliation, standing replacement, unseated Desk cutoff and inactivity) · oc-infra-watch (run, [[units]] registry)<br/>oc-access-heal (run, Tailscale fail-closed empty_serve_status_output) ·<br/>oc-workflowy-tab (run) · oc-windows-watch (run) · oc-standing-recover & oc-check-in (O1)"]
         WORK["MailWorker (scripts/engine/msg/worker.py)<br/>claim: away_internal first · existing recipient/native gates · wake · ManagerAway · FloodGuard.delivery_hold · FIFO<br/>inspect_recipient + format_delivery_disposition (incl. flood_held / flood_global_stop) remain the recipient owner<br/>pass_one · settle_one · shared _record_passed (§2)"]
@@ -68,6 +69,30 @@ flowchart LR
     DEDUP -->|"true & kind == 'ask'"| OPEN["leave record_ap unfrozen (same as oc.sh ask)"]
     OPEN --> ANS["oc_room._mail_answer -> _append_answer_display<br/>node.append_note '## Answer (M-<id>)' (initial & revised/superseding)<br/>zero target_frozen / zero answer-time freeze"]
 ```
+
+### Covered-input wake predicate
+
+```mermaid
+flowchart TD
+    R["Existing covered:M ring in state.messages"] --> E["evaluate_wake: resolve root and newest carry"]
+    E --> T{"Selected target returned?"}
+    T -->|yes| RET["Due: returned"]
+    T -->|no| C{"Passed target covered, with non-waiting stop?"}
+    C -->|yes| COV["Due: covered:kind"]
+    C -->|no| P{"Room.purge records purged?"}
+    P -->|yes| DEL["Due: deleted"]
+    P -->|no| A{"Existing current-generation ended_by_act fact?"}
+    A -->|yes| X{"explicit_closed is 1 AND selected target has a recorded pass to this session?"}
+    X -->|yes| CLS["Due: closed"]
+    X -->|no| HOLD["Keep the ring waiting"]
+    A -->|no| G{"Qualifying Claude or Neon I-9 gone?"}
+    G -->|yes| GONE["Due: gone, with existing detail"]
+    G -->|no| HOLD
+    RET & COV & DEL & CLS & GONE --> W["Existing Mail claim and passed transition"]
+    W --> N["Existing delivery annotation; covering wakes carry current stop_note"]
+```
+
+The close guard reads the same selected target as coverage: `state='passed'`, `passed_to == session.id` and non-NULL `passed_seq`. Those are Mail's existing delivery facts, not completion. A warm resume's waiting or passing input cannot reuse the previous run's close. Time and separate `gone:` wakes, recipient gates and Mail ownership are unchanged. No second completion sender is needed.
 
 ## 2. Dead-claim outcomes through one passed transition
 

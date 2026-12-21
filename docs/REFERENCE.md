@@ -1307,7 +1307,7 @@ It reads the actual message and answer relation rather than scraping a native tu
 **Completion of the actual fork input** (`_start_self_fork`, `dispatch_two_tx`, `oc_ring.ring_on`).
 The start prints its actual session and first-input M number and registers a `covered:<n>` Mail ring.
 Keep that actual first-input identity; no duplicate ring is needed when the start already registered it.
-The core wake evaluator follows the current input/carry and recorded coverage, return, close or native process-gone facts.
+The core wake evaluator follows the selected input/carry and recorded non-waiting coverage, return, administrative-close or native process-gone facts; intermediate waiting keeps the ring armed.
 A wake is not proof of success, a rendered report or whole-program completion. Inspect the actual Room session,
 message and committed fork report, then the receipt page; a missing fact stays not known.
 The launcher contains no final-message parser that validates the report's presentation. It returns after dispatch
@@ -1333,8 +1333,11 @@ oc.sh checkin [--until TIME] [--json]
 ```
 
 - `ring --on M-‹n›` arms a `kind='ring'` wake (`wake='covered:‹n›'`) addressed to the I-3 caller's held seat (or
-  session if unseated); covering M-‹n› via `oc.sh card --‹outcome› --covers M-‹n›` (or closing the target session) fires
-  it without holding a waiting shell open.
+  session if unseated). It stays armed across intermediate `card --waiting` pauses, then fires once on a non-waiting
+  covering outcome, carrying its `--note`. A later handled input can cover the original watched sequence.
+  Administrative close requires both the current act-ended fact and affirmative `explicit_closed`, plus the selected
+  target's recorded pass to that session; enqueue or passing alone cannot consume an earlier close. Returned, deleted
+  and qualifying gone exits remain distinct. No waiting shell or separate terminal completion steer is needed.
 - `ring --at TIME` arms a timer ring (`wake='at:‹canonical›'`, accepting `+<N><s|m|h|d>`, ISO-8601, or positive epoch
   seconds).
 - `checkin [--until TIME]` is the sole explicit `O22` supervision deadline setter and sole `last_checkin_at` writer

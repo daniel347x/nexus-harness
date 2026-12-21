@@ -786,7 +786,7 @@ def _program_prompt_context(
 #   id=oc-optimizer@compose_prompt,
 #   slice_labels=opc-optimizer-clock,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes clock-mode, Tower-mode, or side-channel veto prompts strictly from Room facts and explicit flags; clock mode sends one-way Manager notices through steer --notice and ends with `oc.sh optimizer done` followed by Core I-7 `oc.sh card --done --covers M-‹n› --close` (CQ-1/CQ-2 [ap:VT71R3]); Tower and veto prompts carry the SkyView line plus Dan's taut rope and three permanent architecture rules in priority order (actively failing/blocking top-heavy edge-case over-design with a delete route, no ordinary feature cuts, and no core-model side channels), require a terminal `oc.sh steer "<program>" --writes` notice after `## Result` before `card --done` (because pausing on `card --waiting` spends the single-shot launch ring), and never call `optimizer done`.,
+#   comment=Composes clock, Tower and veto prompts from Room facts and explicit flags. Clock keeps Manager notices and optimizer done followed by the closing covering stop. Tower and veto retain the SkyView and three architecture rules, finish with a covering done stop carrying the verdict note, and keep the one launch ring armed across intermediate waiting; they never call optimizer done.,
 # ]
 def compose_prompt(
     *,
@@ -801,7 +801,7 @@ def compose_prompt(
     note: str | None,
     mode: str = "clock",
 ) -> str:
-    """Compose the socket prompt for clock, Tower, or side-channel veto mode."""
+    """Compose mode-specific prompts; reviewer outcomes ride the existing launch ring."""
     plan = records.get("plan")
     plan_line = (f"the job {plan}" if records.get("quick") else f"brief {plan}") if plan else "none recorded"
     maps = ", ".join(records.get("maps") or []) or "none recorded"
@@ -847,11 +847,11 @@ def compose_prompt(
             "sits, the feature or edge case it touches, and the route — either the first-class route that keeps the "
             "feature, `delete: keep simple behavior (at most one Tolerated line)`, or `no clean fit` — nothing else.",
             (
-                f'After writing `## Result`, send one terminal notice via `bash {oc_path} steer "{program}" --writes --file F` '
-                "(or `--file - <<'EOF' … EOF`) naming this socket and your verdict (`pass` or `fail`), then end your "
-                "handled input with `oc.sh card --done --covers M-‹n›` (without `--close` while kept open; use "
-                "`oc.sh card --waiting --covers M-‹n›` while waiting on the Desk — pausing spends the single-shot "
-                "launch ring, so the terminal `steer --writes` notice is what wakes the program when you rule)."
+                f'After writing `## Result`, cover your newest handled input with `bash {oc_path} '
+                'card --done --covers M-‹n› --note "[ap:SOCK]: <pass|fail>"`, using this socket and your verdict '
+                "(without `--close` while kept open). That done stop fires the program's launch ring once with "
+                "the verdict. While waiting on the Desk, pause with `oc.sh card --waiting --covers M-‹n›`; "
+                "intermediate waiting keeps the launch ring armed until you rule."
             ),
         ]) + "\n"
 
@@ -912,12 +912,11 @@ def compose_prompt(
             "above every other decision; never overwrite the clock-mode `🏎️ Wall-clock hot list` and never call "
             "`oc.sh optimizer done`.",
             (
-                f'After writing `## Result`, send one terminal notice via `bash {oc_path} steer "{program}" --writes --file F` '
-                "(or `--file - <<'EOF' … EOF`) naming this socket, stage, and verdict (`cleared` or `not cleared`), "
-                "then end your handled input with `oc.sh card --done --covers M-‹n›` (without `--close` while kept "
-                "open; use `oc.sh card --waiting --covers M-‹n›` while waiting on an author answer — pausing spends "
-                "the single-shot launch ring, so the terminal `steer --writes` notice is what wakes the program when "
-                "you rule)."
+                f'After writing `## Result`, cover your newest handled input with `bash {oc_path} '
+                'card --done --covers M-‹n› --note "[ap:SOCK] <stage>: <cleared|not cleared>"`, using this socket, '
+                "stage and verdict (without `--close` while kept open). That done stop fires the program's "
+                "launch ring once with the verdict. While waiting on an author answer, pause with "
+                "`oc.sh card --waiting --covers M-‹n›`; intermediate waiting keeps the launch ring armed until you rule."
             ),
         ]) + "\n"
 
@@ -1202,20 +1201,18 @@ def format_completion_wake(
     message_id: int | None,
     ring_id: int | None,
     ring_to: str | None,
-    multi_round: bool = False,
 ) -> str:
-    """Format truthful single-shot input-wake output or runnable oc.sh ring --on command from typed receipt/tx facts."""
-    multi_suffix = "; multi-round final Result arrives via oc.sh steer --writes" if multi_round else ""
+    """Format the one outcome ring or its idempotent arming command from typed receipt facts."""
     if message_id is not None and ring_id is not None and ring_to:
         return (
             f"🛎️ Input wake armed for {sid}: ring M-{ring_id} -> {ring_to} "
-            f"(single-shot on M-{message_id} cover, incl. covered:waiting{multi_suffix}; "
+            f"(single-shot outcome for M-{message_id}; waiting keeps it armed; "
             f"idempotent: oc.sh ring --on M-{message_id})"
         )
     if message_id is not None:
         return (
             f"🛎️ Input wake for {sid}: oc.sh ring --on M-{message_id} "
-            f"(single-shot on M-{message_id} cover, incl. covered:waiting{multi_suffix})"
+            f"(single-shot outcome for M-{message_id}; waiting keeps it armed)"
         )
     return (
         f"🛎️ Input wake for {sid}: first-input message_id unavailable in receipt; "
@@ -1230,7 +1227,7 @@ def format_completion_wake(
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Start a clock pass, Tower or veto seat after snapshot authority, declared Neon policy and clock-slot checks; choose through choose_seat with quick preference and qualified ladder forwarding, resolve the explicit or recorded capture parent, and launch through typed start_seat receipts without stdout scraping. A blocking clock notice includes the required release reason file; it releases nothing. Tower/veto keep open, clock does not; existing skip_clear and single-shot input-wake acts remain distinct.,
+#   comment=Start a clock pass, Tower or veto after existing authority, policy and slot checks; choose through choose_seat, resolve the capture parent and use typed launch receipts. A blocking clock notice only teaches the release reason. Tower/veto keep open and their one outcome ring stays armed across waiting; clock and skip_clear behavior is unchanged.,
 # ]
 def cmd_start(
     program: str,
@@ -1531,7 +1528,6 @@ def cmd_start(
             message_id=started.get("message_id"),
             ring_id=started.get("ring_id"),
             ring_to=started.get("ring_to"),
-            multi_round=keep_open,
         )
         if veto:
             print(f"🚀 Veto seat started: {sid} · {seat['agent']} · socket {socket}")
@@ -1552,7 +1548,7 @@ def cmd_start(
 #   id=oc-optimizer@cmd_resume,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Resume a running or stopped Tower or veto seat, refusing only a purged target. Keep the Core authority preflight, exact program and mode checks, recorded capture-parent resolution, and the one-transaction authority-checked steer plus single-shot input-wake ring through sessions.waiter_address_for.,
+#   comment=Resume a running or stopped Tower or veto with unchanged authority, program, mode and purge checks. Preserve capture-parent resolution and the one-transaction steer plus outcome ring through waiter_address_for; intermediate waiting retains that ring and only authoritative outcomes release it.,
 # ]
 def cmd_resume(
     program: str,
@@ -1680,7 +1676,6 @@ def cmd_resume(
                 message_id=res["message_id"],
                 ring_id=res["ring_id"],
                 ring_to=res["ring_to"],
-                multi_round=True,
             )
         )
         return 0

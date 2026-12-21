@@ -32,21 +32,21 @@ def _cover(store, sid, mid, kind="waiting", *, note=None, now=NOW + 10):
     )
 
 
-def _lead_input(store, *, covered=True):
+def _lead_input(store, *, covered=True, sid=LEAD):
     """Fixture setup for the parent's existing seat-input gate, not the tested child."""
     with store.write("state") as tx:
         initial, _ = messages.insert_message(
-            tx, key="wake-proof:parent-input", kind="steer", sender=MANAGER,
-            to=LEAD, body="Conductor assignment", delivery="steer", now=NOW,
+            tx, key=f"wake-proof:parent-input:{sid}", kind="steer", sender=AUTHOR,
+            to=sid, body="Parent assignment", delivery="steer", now=NOW,
         )
         mid = int(initial["id"])
         tx.execute(
             "UPDATE messages SET state='passed', passed_to=?, passed_seq=1, passed_at=? WHERE id=?",
-            (LEAD, NOW, mid),
+            (sid, NOW, mid),
         )
-        tx.execute("UPDATE sessions SET seat_input=? WHERE id=?", (mid, LEAD))
+        tx.execute("UPDATE sessions SET seat_input=? WHERE id=?", (mid, sid))
     if covered:
-        _cover(store, LEAD, mid, now=NOW + 1)
+        _cover(store, sid, mid, now=NOW + 1)
     return mid
 
 
@@ -198,6 +198,7 @@ def test_resume_enqueue_and_passing_cannot_spend_the_previous_administrative_clo
 @pytest.mark.parametrize("arm_after_waiting", [False, True])
 def test_manager_ring_on_a_continuing_conductor_waits_for_outcome(store, tmp_path, arm_after_waiting):
     """P4: [ap:5DJH9A], where Manager M-32862 used to spend on the first pause."""
+    _lead_input(store, sid=MANAGER)
     mid = _lead_input(store, covered=arm_after_waiting)
     delivered = []
     ring = oc_ring.ring_on(store, mid, env={"OPENCODE_SESSION_ID": MANAGER})

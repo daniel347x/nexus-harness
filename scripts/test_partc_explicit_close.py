@@ -131,8 +131,8 @@ def test_c02_first_close_after_rule_c_retires_x22_once_and_touches_activity_once
     assert _row(store, "cc-idle")["last_activity_at"] == 50.0
 
 
-@pytest.mark.parametrize("kind", ["partial", "waiting"])
-def test_c03_tower_counterexample_retains_ring_outcome_note_and_later_cover(world, kind):
+@pytest.mark.parametrize("kind,expected", [("partial", "covered:partial"), ("waiting", "closed")])
+def test_c03_tower_counterexample_retains_ring_outcome_note_and_later_cover(world, kind, expected):
     store, room, host = world
     with store.write("state") as tx:
         _seed(tx, "ses-sub", engine="opencode", role="manager_sub")
@@ -141,9 +141,10 @@ def test_c03_tower_counterexample_retains_ring_outcome_note_and_later_cover(worl
     with store.write("state") as tx:
         rid = _message(tx, "ring:subject", "role:inbox", kind="ring", wake=f"covered:{mid}", body="Observe coverage.")
         ring = dict(tx.execute("SELECT * FROM messages WHERE id = ?", (rid,)).fetchone())
-        assert messages.evaluate_wake(tx, ring, now=50.0)[:2] == (True, f"covered:{kind}")
-        text = compose_delivered_text(ring, ring, rang_on=f"covered:{kind}", tx=tx)
-        assert f"rang_on: covered:{kind}" in text and f"Genuine {kind} covering note." in text
+        assert messages.evaluate_wake(tx, ring, now=50.0)[:2] == (True, expected)
+        text = compose_delivered_text(ring, ring, rang_on=expected, tx=tx)
+        assert f"rang_on: {expected}" in text
+        assert (f"Genuine {kind} covering note." in text) is expected.startswith("covered:")
         assert "covered:done" not in text and "covered:close" not in text
     # A real later covering act is still legal; the close marker is final for pills only.
     _cover(store, "ses-sub", "done", seq=2)
