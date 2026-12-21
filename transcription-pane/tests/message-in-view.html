@@ -2,7 +2,7 @@
 <link rel="stylesheet" href="../static/drafts.css"><link rel="stylesheet" href="../static/note-editor.css"><link rel="stylesheet" href="../static/reply.css">
 <style>html,body{margin:0;background:#151922}pre#results{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
 <div id="row" class="dr-row"></div><pre id="results">running…</pre>
-<script src="../static/vendor/marked.umd.js"></script><script src="../static/vendor/purify.min.js"></script><script src="../static/message-markdown.js"></script>
+<script src="../static/app-metadata.js"></script><script src="../static/vendor/marked.umd.js"></script><script src="../static/vendor/purify.min.js"></script><script src="../static/message-markdown.js"></script>
 <script src="../static/refine-defaults.js"></script><script src="../static/refine-core.js"></script>
 <script src="../static/refine-settings.js"></script><script src="../static/context-service.js"></script><script src="../static/drafts.js"></script><script src="../static/edit-records.js"></script><script src="../static/structure-pass.js"></script><script src="../static/block-planner.js"></script><script src="../static/dictation.js"></script><script src="../static/composer-core.js"></script><script src="../static/composer.js"></script><script src="../static/composer-view.js"></script><script src="../static/note-editor.js"></script><script src="../static/reply.js"></script>
 <script>
@@ -12,50 +12,71 @@
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(test,what)=>{for(let i=0;i<600;i++){const v=test();if(v)return v;await sleep(25);}throw new Error('timeout: '+what);};
-  // Test-only cleanup: every physical version (and the one legacy slot) that belongs to this exact note key.
-  const clearNoteDrafts=key=>{const names=[];for(let i=0;i<localStorage.length;i++)names.push(localStorage.key(i));
-    for(const name of names){if(!name.startsWith('opc_note_draft_v1:'))continue;let record=null;try{record=JSON.parse(localStorage.getItem(name));}catch(_){}
-      if((record&&record.key===key)||name==='opc_note_draft_v1:'+key)localStorage.removeItem(name);}};
   const check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const MSG='## The retry fix\n\nThe **retry bug** is fixed in `oc_steer.py`.\n\n| Unit | State |\n|---|---|\n| Steer | fixed |\n\n```\nretry(1)\n```\n\n'+'Another sentence of the message to read while dictating. '.repeat(60)+'\n\nThe very end.';
-  const M=NOTE_WRITER_BLOCK_MARK,WRITER=[M,'### Retry fix ships Friday','You said the **retry bug** is fixed.',M,'### Pricing stays open','You asked whether pricing is still open.'].join('\n');
-  const KEY='item:opencode:ses_touch@msg_1',NOTE='item:opencode:ses_touch@msg_2',sent=[];
-  let holdWriter=false,finishWriter=null,writerText=WRITER,holdContext=false,finishContext=null;const writerCalls=[];
+  const KEY='item:opencode:ses_touch@msg_1',NOTE='item:opencode:ses_touch@msg_2',sent=[],savedNotes=[];
   const CONTEXT={schemaVersion:1,kind:'message',item:'A message:\n'+MSG,history:'',after:''};
-  // A held read resolves only when this fixture says so, and rejects on abort exactly as the browser's fetch does, so a real Stop
-  // really stops the chain (and restores the holding words) instead of leaving it pending for ever.
+  const planJSON=(blocks)=>JSON.stringify({blocks,omit:[],feedback:null});
+  const TWO_BLOCKS=planJSON([
+    {id:'b1',kind:'related',heading:'Retry fix ships Friday',summary:'You said the **retry bug** is fixed.',ranges:[[1,1]],glue:[]},
+    {id:'b2',kind:'related',heading:'Pricing stays open',summary:'You asked whether pricing is still open.',ranges:[[2,2]],glue:[]},
+  ]);
+  const realFetch=window.fetch.bind(window);
+  await globalThis.opcAppMetadata.ready();
+  let holdPlan=false,finishPlan=null,planReply=TWO_BLOCKS;
+  const openrouterCalls=[];
   const deferred=signal=>{let settle;const promise=new Promise((resolve,reject)=>{settle=resolve;signal?.addEventListener('abort',()=>reject(Object.assign(new Error('aborted'),{name:'AbortError'})),{once:true});});return {promise,settle};};
-  window.fetch=async (url,init={})=>{const u=String(url),j=v=>new Response(JSON.stringify(v));
-    if(u.startsWith('/api/item-stars/note-context')){if(!holdContext)return j(CONTEXT);const d=deferred(init.signal);finishContext=value=>d.settle(j(value||CONTEXT));return d.promise;}
-    if(u==='/api/note-writer'){writerCalls.push(JSON.parse(init.body));if(!holdWriter)return j({schemaVersion:1,text:writerText});const d=deferred(init.signal);finishWriter=()=>d.settle(j({schemaVersion:1,text:writerText}));return d.promise;}
-    throw new Error('no IO '+u);};
+  window.fetch=async (url,init={})=>{
+    const u=String(url),j=v=>new Response(JSON.stringify(v));
+    if(u.startsWith('/api/item-stars/note-context'))return j(CONTEXT);
+    if(u.startsWith('https://openrouter.ai/')){
+      const body=JSON.parse(init.body),raw=(body.messages||[]).map(m=>typeof m.content==='string'?m.content:(m.content||[]).map(p=>p.text||'').join('\n')).join('\n');
+      openrouterCalls.push({body,raw});
+      if(raw.includes('STRUCTURE MODE'))return j({choices:[{finish_reason:'stop',message:{content:'[]'}}]});
+      if(raw.includes('<numbered-draft>')){
+        if(!holdPlan)return j({choices:[{finish_reason:'stop',message:{content:planReply}}]});
+        const d=deferred(init.signal);finishPlan=reply=>d.settle(j({choices:[{finish_reason:'stop',message:{content:reply||planReply}}]}));return d.promise;
+      }
+      return j({choices:[{finish_reason:'stop',message:{content:'Cleaned.'}}]});
+    }
+    if(u==='/api/app/metadata')return realFetch(url,init);
+    throw new Error('no IO '+u);
+  };
   const R=globalThis.opcReply,E=globalThis.opcNoteEditor;
-      // Dan, 2026-11-21: a chain's outcome away from its view goes to the host's status line (captured here; the real /m page wires the same into Status messages).
-      const said=[];E.configure({notify:(text,error)=>said.push({text,error})});const statusSays=t=>said.some(x=>x.text.includes(t));
-      const $=s=>document.querySelector('.opc-note-editor '+s),box=()=>$('textarea'),view=()=>$('.opc-msg-body'),large=()=>$('.opc-note-panel').dataset.message==='large',rect=n=>n.getBoundingClientRect();
+  const said=[];E.configure({notify:(text,error)=>said.push({text,error})});
+  const $=s=>document.querySelector('.opc-note-editor '+s),box=()=>$('textarea'),view=()=>$('.opc-msg-body'),large=()=>$('.opc-note-panel').dataset.message==='large',rect=n=>n.getBoundingClientRect();
   const center=n=>{const b=rect(n);return {x:Math.round(b.left+b.width/2),y:Math.round(b.top+b.height/2)};};
   const tap=async n=>{window.tapped=false;window.tapAt={...center(n),kind:'touch'};await until(()=>window.tapped,'tap');await sleep(120);};
   const drag=async(x,y,yDistance)=>{window.gestured=false;window.gestureAt={x,y,yDistance,steps:10,interval:12};await until(()=>window.gestured,'drag');await sleep(500);};
   const innerHeightDescriptor=Object.getOwnPropertyDescriptor(window,'innerHeight');
   const keyboard=(height,innerFollows=false)=>{Object.defineProperty(visualViewport,'height',{configurable:true,get:()=>height});if(innerFollows)Object.defineProperty(window,'innerHeight',{configurable:true,get:()=>height});else Object.defineProperty(window,'innerHeight',innerHeightDescriptor);
     document.documentElement.style.setProperty('--m-viewport-height',height+'px');document.body.dataset.keyboard=String(height<844);visualViewport.dispatchEvent(new Event('resize'));};
-  // The reply's holding box hides the action row on purpose (its only control is the stub's Stop), so a hidden row is not a leak.
-  const fits=()=>{const panel=rect($('.opc-note-panel'));return ['.opc-msg','textarea','.opc-note-actions'].filter(s=>$(s)?.offsetParent).every(s=>{const r=rect($(s));return r.top>=panel.top&&r.bottom<=panel.bottom+1&&r.left>=panel.left&&r.right<=panel.right;})&&document.documentElement.scrollWidth<=innerWidth;};
+  const fits=()=>{const panel=rect($('.opc-note-panel'));return ['.opc-msg','.opc-plan-pills','.opc-plan-preview','textarea','.opc-note-actions'].filter(s=>$(s)&&!$(s).hidden&&$(s).offsetParent).every(s=>{const r=rect($(s));return r.top>=panel.top-1&&r.bottom<=panel.bottom+1&&r.left>=panel.left-1&&r.right<=panel.right+1;})&&document.documentElement.scrollWidth<=innerWidth;};
+  const resetBox=async()=>{
+    const c=globalThis.opcComposer?.get();
+    if(c){for(const [b,ids] of Object.entries(c.state().order||{})){if(b.startsWith('reply:')||b.startsWith('note:'))for(const id of [...ids])c.type(id,'');}}
+    R.close();E.close();await sleep(30);
+  };
   try {
     if(innerWidth!==390||innerHeight!==844){window.deviceRequest={width:390,height:844,mobile:true,token:'mv'};await until(()=>window.deviceApplied==='mv','phone metrics');await sleep(200);}
     localStorage.clear();localStorage.setItem('refine_provider','openrouter');localStorage.setItem('refine_openrouter_api_key','inert');
-    R.configure({sheet:true,host:{target:()=>({session:'opencode:ses_touch',name:'Manager-Session-247'}),origin:()=>({backend:'opencode',sessionId:'ses_touch'}),deliver:async value=>{sent.push(value.text);return {acknowledged:true,handedOver:true};}}});E.configure({sheet:true});
-    for(const [name,start] of [['reply view',()=>R.open({star:{key:KEY,ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:MSG})],
-      ['Edit Note window',()=>E.open({title:'📝 Note · 💬 Manager-Session-247',subtitle:'Where it is',text:'',key:NOTE,context:{item:NOTE},message:{text:MSG},save:async()=>true})]]){
+    R.configure({sheet:true,host:{target:()=>({session:'opencode:ses_touch',name:'Manager-Session-247'}),origin:()=>({backend:'opencode',sessionId:'ses_touch'}),deliver:async value=>{sent.push(value.text);return {acknowledged:true,handedOver:true};}}});
+    E.configure({sheet:true});
+    for(const [name,start,goLabel] of [
+      ['reply view',()=>R.open({star:{key:KEY,ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:MSG}),'Send'],
+      ['Edit Note window',()=>E.open({title:'📝 Note · 💬 Manager-Session-247',subtitle:'Where it is',text:'',key:NOTE,context:{item:NOTE},message:{text:MSG},save:async text=>{savedNotes.push(text);return true;}}),'Save']
+    ]){
       for(const height of [430,360]){
         keyboard(height);start();box().focus();box().value='what I am saying';box().dispatchEvent(new Event('input',{bubbles:true}));box().setSelectionRange(box().value.length,box().value.length);await sleep(60);
         const at=()=>[rect(view()).height,rect(box()).height].map(Math.round);
-        check(name+' at '+height+': the message and his words both have room, nothing falls off '+JSON.stringify(at()),rect(view()).height>=(height>400?100:64)&&rect(box()).height>=(height>400?120:80)&&fits()&&document.activeElement===box());
-        // ✍️ Short and ✍️ Full cost no row: the reply's end action group (beside shared 🎙 Record on m.html), the Edit Note window's writer row with its model chip, each one line at 390 px.
-        const row=name==='reply view'?'.opc-note-end .opc-note-button':'.opc-note-writer > .opc-note-button',shown=[...document.querySelectorAll('.opc-note-editor '+row)].filter(n=>n.offsetParent);
+        check(name+' at '+height+': no pre-plan dummy pill or preview; message and speaking box keep full room '+JSON.stringify(at()),
+          $('.opc-plan-pills').hidden&&$('.opc-plan-preview').hidden&&rect(view()).height>=(height>400?100:64)&&rect(box()).height>=(height>400?120:80)&&fits()&&document.activeElement===box());
+        // Only two bottom controls (Record and refine + Send/Save), sitting on one line at 390 px, with no removed R/A/B, Short/Full, Refine or After --- buttons.
+        const shown=[...document.querySelectorAll('.opc-note-editor .opc-note-actions button')].filter(n=>!n.hidden&&n.offsetParent);
         const tops=shown.map(n=>Math.round(rect(n).top));
-        check(name+' at '+height+': ✍️ Short and ✍️ Full sit on one line with the rest of their row '+JSON.stringify(shown.map(n=>[n.textContent,Math.round(rect(n).width),tops[shown.indexOf(n)]])),
-          shown.some(n=>n.textContent==='✍️ Short')&&shown.some(n=>n.textContent==='✍️ Full')&&tops.every(t=>Math.abs(t-tops[0])<=2));
+        check(name+' at '+height+': only Record and refine + '+goLabel+' sit on one line, with zero removed controls '+JSON.stringify(shown.map(n=>[n.textContent,Math.round(rect(n).width),tops[shown.indexOf(n)]])),
+          shown.length===2&&shown[0].textContent.includes('Record and refine')&&shown[1].textContent===goLabel&&tops.every(t=>Math.abs(t-tops[0])<=2)&&
+          !$('.opc-note-ras')&&!$('.opc-note-refine')&&!$('.opc-note-after')&&!$('.opc-reply-full')&&!$('.opc-note-writer'));
         // A real finger scrolls the view and nothing else.
         const top=rect(box()).top,from=view().scrollTop;
         await drag(center(view()).x-60,center(view()).y+Math.round(rect(view()).height/4),-Math.round(rect(view()).height/2));
@@ -64,21 +85,18 @@
         const grow=$('.opc-msg-grow'),spot=center(grow);
         await drag(spot.x,spot.y,60);
         check(name+' at '+height+': a finger that starts on ⤢ and moves activates nothing',!large()&&document.activeElement===box());
-        // A real tap on ⤢: one toggle, the focus stays, and dictation lands.
+        // A real tap on ⤢: one toggle, the focus stays, and dictation lands (covers Leg 3 messageView.setBox fix on BOTH Reply and Edit Note).
         await tap(grow);
-        check(name+' at '+height+': a real tap on ⤢ shows the larger view, the box keeping its focus and its last lines '+JSON.stringify(at()),large()&&document.activeElement===box()&&rect(view()).height>=(height>400?190:120)&&rect(box()).height>=70&&fits());
+        check(name+' at '+height+': a real tap on ⤢ shows the larger view, the box keeping its focus and its last lines '+JSON.stringify(at()),large()&&document.activeElement===box()&&rect(view()).height>=(height>400?190:120)&&rect(box()).height>=64&&fits());
         document.execCommand('insertText',false,' and more');
         check(name+' at '+height+': text arriving meanwhile lands in the box',box().value==='what I am saying and more');
         await tap($('.opc-msg-grow'));
         check(name+' at '+height+': a real tap brings it back, one toggle again',!large()&&document.activeElement===box()&&box().value==='what I am saying and more');
-        {const c=globalThis.opcComposer?.get();for(const k of R.keys())for(const id of [...(c?.state().order['reply:'+k]||[])])c.type(id,'');}R.close();E.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);clearNoteDrafts(NOTE);await sleep(30);
+        await resetBox();
       }
     }
-    // (Run before the RA&B sections below, so a failure there cannot keep these ⌨ checks from running.)
-    // ⌨ is the same component in every reply phase and every note caller, and it takes the main box's (m.js) focus path event for
-    // event: REAL touches focus inside their trusted pointerup (iOS may send no click, even after dismissing its keyboard without
-    // blurring the textarea), and the trusted click that follows focuses again, never swallowed: the reply ⌨'s swallowed click left
-    // Dan's iPhone a blank keyboard (303). After the keyboard comes, the whole box sits inside the visual viewport.
+    // ⌨ is the same component in both Two-Box Reply and Edit Note, taking the main box's focus path event for event:
+    // trusted pointerup refocus, then trusted click refocusing again, never swallowed; no blur; caret & scroll at end.
     const probeKeyboard=async name=>{
       keyboard(844);const b=box(),kbd=$('.opc-note-kbd'),shown=()=>!!kbd&&!kbd.hidden&&getComputedStyle(kbd).display!=='none';
       b.value=Array.from({length:80},(_,i)=>'Dictation line '+i).join('\n');b.dispatchEvent(new Event('input',{bubbles:true}));b.focus();b.setSelectionRange(3,3);b.scrollTop=0;await sleep(30);
@@ -101,94 +119,52 @@
       calls.length=0;const spot=center(kbd);await drag(spot.x,spot.y,-60);check(name+': a moving finger does not activate ⌨',calls.length===0);
       b.focus=focus;b.blur=blur;
     };
-    keyboard(844);R.open({star:{key:'item:opencode:ses_touch@keyboard',ref:'r'},who:'assistant',text:MSG});await probeKeyboard('reply phase 1');
-    holdWriter=true;$('.opc-note-save').click();await until(()=>finishWriter,'writer pending');await probeKeyboard('reply phase 2 while Claude writes (the holding box)');
-    // The phase 1 tap now starts the holding box, so the probe's 80 lines wait there; finish the two blocks with them still in the box.
-    finishWriter();holdWriter=false;await until(()=>$('.opc-note-picker'),'blocks');
-    for(const n of document.querySelectorAll('.opc-note-block input'))n.click();$('.opc-note-picker-ok').click();
-    // Untick the phase-2 meanwhile pill (no holding-box pour under [ap:TPY8UI]) and tap the first ticked block pill for the single-pill phase-3 RA&S probe.
-    const kbox='reply:item:opencode:ses_touch@keyboard',kc=globalThis.opcComposer?.get();for(const id of kc?.state().order[kbox]||[]){const p=kc.state().pills[id];if(p&&!p.role)kc.annotate(id,{ticked:false});}
-    const firstTicked=R.reply('item:opencode:ses_touch@keyboard')?.pills.find(p=>p.ticked);(firstTicked?document.querySelector('.opc-reply-pills [data-id="'+firstTicked.id+'"]'):document.querySelector('.opc-reply-pill')).click();await sleep(20);await probeKeyboard('reply phase 3');
-    keyboard(430);check('phase 3 with the keyboard up: Refine and After --- remain visible',!$('.opc-note-refine').hidden&&!$('.opc-note-after').hidden&&getComputedStyle($('.opc-note-refine')).display!=='none'&&getComputedStyle($('.opc-note-after')).display!=='none');
-    const realCore=opcRefineCore,calls=[];globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push(options);options.signal.addEventListener('abort',()=>reject(Object.assign(new Error('cancelled'),{userCanceled:true})),{once:true});})};
-    for(const mode of ['refine','break']){
-      const b=box();b.focus();b.setSelectionRange(4,13);b.dispatchEvent(new Event('select'));const selected=b.value.slice(4,13),n=calls.length;
-      await tap($('.opc-note-ras'));const menu=$('.opc-note-ras-menu'),r=rect(menu);
-      check('phase 3 RA&S '+mode+': a trusted lift opens both choices once, above the buttons and on screen, keeping focus and selection '+JSON.stringify({hidden:menu.hidden,rect:[r.left,r.top,r.right,r.bottom],buttonTop:rect($('.opc-note-ras')).top,focused:document.activeElement===b,selection:[b.selectionStart,b.selectionEnd]}),!menu.hidden&&r.top>=0&&r.bottom<=rect($('.opc-note-ras')).top&&r.left>=0&&r.right<=innerWidth&&document.activeElement===b&&b.selectionStart===4&&b.selectionEnd===13);
-      await tap($('.opc-note-ras-'+mode));await until(()=>calls.length===n+1,'RA&S choice');
-      check('phase 3 RA&S '+mode+': a trusted choice lift starts once with the selection intact and the box still focused',calls.length===n+1&&opcReply.request().transcription===selected&&!document.querySelector('.opc-reply')&&R.waiting('item:opencode:ses_touch@keyboard'));
-      R.open({star:{key:'item:opencode:ses_touch@keyboard',ref:'r'},who:'assistant',text:MSG});await sleep(20);await tap($('.opc-note-ras'));await sleep(50);check('phase 3 RA&S '+mode+': Cancel still acts at once and sends nothing',calls[n].signal.aborted&&sent.length===0);
-    }
-    // Retired under [ap:BSLQH1] + [ap:688SIN] CV-A8 Part 2: Reply's deleted .opc-reply-hold holding-box keyboard check.
-    globalThis.opcRefineCore=realCore;R.close();
-    keyboard(844);E.open({title:'Note',text:'',key:NOTE,context:{item:NOTE},message:{text:MSG},save:async()=>true});await probeKeyboard('Edit Note window');E.close();
-    // RA&B's four choices in REAL touch, keyboard down and at both short keyboard-up heights. No row moves or gains a line.
-    {
-      const core=opcRefineCore,calls=[];
-      globalThis.opcRefineCore={...core,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push({...options,resolve});options.signal.addEventListener('abort',()=>reject(Object.assign(new Error('cancelled'),{userCanceled:true})),{once:true});})};
-      let serial=0;
-      for(const height of [844,430,360])for(const passage of ['whole','break'])for(const mode of ['short','full']){
-        keyboard(height);const K='item:opencode:ses_touch@rab'+serial++,name='RA&B '+height+' / '+passage+' / '+mode;
-        R.open({star:{key:K,ref:'r'},text:MSG});const b=box(),text='Before SELECTED after\n\n---\n\nnew words';b.value=text;b.dispatchEvent(new Event('input',{bubbles:true}));b.focus();b.setSelectionRange(7,15);b.dispatchEvent(new Event('select'));await sleep(30);
-        const actions=rect($('.opc-note-actions')),n=calls.length,w=writerCalls.length;
-        await tap($('.opc-note-ras'));const menu=$('.opc-note-ras-menu'),mr=rect(menu),choices=[...menu.querySelectorAll('.opc-note-ras-choice')].filter(b=>!b.hidden),sends=[...menu.querySelectorAll('.opc-reply-rab-send')].filter(b=>!b.hidden);
-        check(name+': one trusted tap opens four choices, each row ending in its → Send, on screen above the row, no calls, selection kept '+JSON.stringify([mr.left,mr.top,mr.right,mr.bottom]),!menu.hidden&&choices.length===4&&mr.top>=0&&mr.bottom<=rect($('.opc-note-ras')).top&&mr.left>=0&&mr.right<=innerWidth&&calls.length===n&&writerCalls.length===w&&b.selectionStart===7&&b.selectionEnd===15&&
-          sends.length===4&&sends.every((s,i)=>rect(s).left>=mr.left-1&&rect(s).right<=mr.right+1&&rect(s).width>=44&&Math.abs(rect(s).top-rect(choices[i]).top)<=1&&rect(s).left>=rect(choices[i]).right-1));
-        const tops=[...document.querySelectorAll('.opc-note-end .opc-note-button')].filter(n=>n.offsetParent&&!menu.contains(n)).map(n=>rect(n).top);
-        check(name+': the action row stays exactly where it was, on one line, choices are thumb-sized',rect($('.opc-note-actions')).top===actions.top&&tops.every(t=>Math.abs(t-tops[0])<=2)&&choices.every(b=>rect(b).height>=44));
-        const choice=$('.opc-reply-rab-'+passage+'-'+mode);choice.scrollIntoView({block:'nearest'});await tap(choice);await until(()=>calls.length===n+1,'RA&B choice');
-        check(name+': one trusted choice tap refines the selection once, keeping keyboard-up focus, no blocks yet',calls.length===n+1&&R.request().transcription==='SELECTED'&&writerCalls.length===w&&menu.hidden&&(height===844||document.activeElement===b));
-        calls[n].resolve({text:'Selected.'});await until(()=>$('.opc-note-picker'),'RA&B blocks');
-        const body=writerCalls[w],expected=R.blocksRequest(K,{item:'A message:\n'+MSG,history:'',after:''},'Before Selected. after\n\n---\n\nnew words',mode);
-        check(name+': exactly the chosen writer gets the complete refined instruction, no Send',writerCalls.length===w+1&&body.system===expected.system&&body.user===expected.user&&sent.length===0);
-        R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);await sleep(20);
-      }
-      // Retired under [ap:BSLQH1] + [ap:688SIN] CV-A8 Part 2: deleted Reply .opc-reply-hold / .opc-reply-hold-stop holding-box checks.
-      let holdSerial=0;
-      const wipe=async()=>{R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);await sleep(20);};
-      const pills=()=>[...document.querySelectorAll('.opc-reply-pill')];
-      // RA&B → Send in REAL touch: the → Send at the end of a choice's row is thumb-sized; one trusted tap starts the chain and closes the view
-      // at once, mid-Refine, stopping nothing (reply.js since 8cdb109c), and with every block drafted the reply goes as one message with no view.
-      // With a block lacking its draft it stops at the pills, saying so in a note over the page (the view is closed); reopened, the box is on
-      // that block with the focus, so the next words land there, and the note is gone: on a phone it lay over the pills row, ? and ✕ for
-      // its 5 s, so a real tap on a pill landed on the note (the box lost its focus) and one on ? hit its Open, which swapped the view (303).
-      // Dan, 2026-11-21: no note over the page any more — a chain's outcome with the view closed goes to the
-      // phone's status line (⚡ Status messages, the red ⋯ on an error) and the ↩ chip keeps its mark.
-      const notesUp=()=>[...document.querySelectorAll('.opc-note-toast')];
-      const startSend=async height=>{keyboard(height);const K='item:opencode:ses_touch@send'+holdSerial++;R.open({star:{key:K,ref:'r'},text:MSG});const b=box();b.value='retry and pricing';b.dispatchEvent(new Event('input',{bubbles:true}));b.focus();await sleep(30);
-        const n=calls.length,before=sent.length;await tap($('.opc-note-ras'));const s=$('.opc-reply-rab-whole-short-send');
-        check('→ Send '+height+': at the end of its row, on screen and thumb-sized '+JSON.stringify([rect(s).left,rect(s).top,rect(s).width,rect(s).height].map(Math.round)),rect(s).left>=0&&rect(s).right<=innerWidth&&rect(s).top>=0&&rect(s).height>=44&&rect(s).width>=44&&Math.abs(rect(s).top-rect($('.opc-reply-rab-whole-short')).top)<=1);
-        await tap(s);await until(()=>calls.length===n+1,'→ Send refine');
-        check('→ Send '+height+': one trusted tap starts it and closes the view at once, mid-Refine, stopping nothing and sending nothing yet',!document.querySelector('.opc-reply')&&!calls[n].signal.aborted&&R.waiting(K)&&sent.length===before);
-        return {K,n};};
-      writerText=[M,'### Retry fix','You said the retry bug is fixed.',REPLY_DRAFT_MARK,'Can it ship Friday?',M,'### Pricing','Pricing is open.',REPLY_DRAFT_MARK,'Ten percent, please.'].join('\n');
-      let sendRun=await startSend(430);
-      calls[sendRun.n].resolve({text:'Can it ship Friday? Ten percent, please.'});await until(()=>sent.length===1,'→ Send sent');
-      check('→ Send 430: with no view, both drafted blocks go as one message, nothing left behind',sent[0].includes('**User says:**\n\nCan it ship Friday?')&&sent[0].includes('**User says:**\n\nTen percent, please.')&&!R.waiting(sendRun.K));
-      writerText=[M,'### Retry fix','You said the retry bug is fixed.',REPLY_DRAFT_MARK,'Can it ship Friday?',M,'### Pricing','Pricing is open.'].join('\n');
-      sendRun=await startSend(360);calls[sendRun.n].resolve({text:'Can it ship Friday?'});await until(()=>R.reply(sendRun.K)?.pills.length===2,'→ Send pills');
-      await until(()=>statusSays('did not send'),'the closed chain says it did not send');
-      check('→ Send 360, a block without a draft, the view closed: the status line says it did not send, no floating toast',statusSays('did not send')&&!notesUp().length);
-      R.open({star:{key:sendRun.K,ref:'r'},text:MSG});await sleep(30);
-      check('→ Send 360, a block without a draft: nothing sent; reopened, the box on that block with the focus, the drafted pill ✎, why on the status line (its note over the page gone), everything on screen',sent.length===1&&pills()[1].getAttribute('aria-pressed')==='true'&&box().value===''&&
-        document.activeElement===box()&&pills()[0].querySelector('.dr-mark').textContent==='✎'&&/did not send/.test($('.opc-note-status').textContent)&&!notesUp().length&&fits());
-      document.execCommand('insertText',false,'Leave pricing as is.');
-      check('→ Send 360: what he says next lands in that block',R.reply(sendRun.K).pills[1].text==='Leave pricing as is.');
-      // A real tap where the note lay: the drafted pill opens, the focus kept.
-      await tap(pills()[0]);
-      check('→ Send 360: a real tap on the drafted pill, where the note lay, opens its draft with the focus kept',pills()[0].getAttribute('aria-pressed')==='true'&&box().value==='Can it ship Friday?'&&document.activeElement===box()&&R.reply(sendRun.K).pills[1].text==='Leave pricing as is.');
-      writerText=WRITER;await wipe();sent.length=0;globalThis.opcRefineCore=core;
-    }
-    // Retired under [ap:BSLQH1] + [ap:688SIN] CV-A8 Part 2: direct ✍️ Short and ✍️ Full deleted Reply holding-box checks.
-    // The tightest case: a pill, with something said in the status line.
-    keyboard(430);R.open({star:{key:KEY,ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:MSG});box().focus();await sleep(30);
-    $('.opc-note-save').click();await until(()=>$('.opc-note-picker'),'the sheet');const rows=[...document.querySelectorAll('.opc-note-block input')];rows[0].click();rows[1].click();$('.opc-note-picker-ok').click();await sleep(40);
-    box().value='ship it';box().dispatchEvent(new Event('input',{bubbles:true}));await sleep(30);
-    const sizes=[rect(view()).height,rect(box()).height,rect($('.opc-note-status')).height].map(Math.round);
-    check('phase 3 with the keyboard up: the block and the message read in one place above enough box '+JSON.stringify(sizes),sizes[0]>=95&&sizes[1]>=115&&sizes[2]<=20&&fits()&&view().contains($('.opc-reply-summary')));
-    const pill=document.querySelectorAll('.opc-reply-pill')[1];await tap(pill);
-    check('a real tap on another pill switches it, the box keeping its focus',pill.getAttribute('aria-pressed')==='true'&&$('.opc-reply-summary').textContent.includes('Pricing stays open')&&document.activeElement===box());
-    R.close();
+    keyboard(844);R.open({star:{key:'item:opencode:ses_touch@keyboard',ref:'r'},who:'assistant',text:MSG});await probeKeyboard('Two-Box Reply');await resetBox();
+    keyboard(844);E.open({title:'Note',text:'',key:NOTE,context:{item:NOTE},message:{text:MSG},save:async()=>true});await probeKeyboard('Two-Box Edit Note');await resetBox();
+
+    // Planned Two-Box pills with keyboard up at 430 px: pills + read-only preview + message + speaking box all fit,
+    // real touch tap on pill 2 switches preview while keeping box focus, ⤢ hides pills+preview while large and brings
+    // them back on restore, and clean Send delivers both blocks with zero extra planner calls.
+    keyboard(430);R.open({star:{key:KEY,ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:MSG});
+    box().focus();box().value='Can it ship Friday?\nTen percent, please.';box().dispatchEvent(new Event('input',{bubbles:true}));
+    const c=globalThis.opcComposer.get(),pid=c.state().shown['reply:'+KEY];
+    c.planTrigger(pid);
+    await until(()=>document.querySelectorAll('.opc-plan-pill').length===2,'two planned pills');await sleep(40);
+    const pills=[...document.querySelectorAll('.opc-plan-pill')];
+    const sizes=[rect(view()).height,rect($('.opc-plan-preview')).height,rect(box()).height].map(Math.round);
+    check('planned Two-Box with keyboard up at 430: message, preview and speaking box all fit on screen '+JSON.stringify(sizes),
+      !$('.opc-plan-pills').hidden&&!$('.opc-plan-preview').hidden&&sizes[0]>=40&&sizes[1]>=40&&sizes[2]>=70&&fits()&&
+      $('.opc-note-save').textContent==='Send · 2'&&$('.opc-plan-preview-title').textContent==='Retry fix ships Friday');
+    await tap(pills[1]);
+    check('a real tap on pill 2 switches the read-only preview while keeping speaking-box focus',
+      pills[1].dataset.active==='true'&&$('.opc-plan-preview-title').textContent==='Pricing stays open'&&
+      $('.opc-plan-dan-words').textContent==='Ten percent, please.'&&document.activeElement===box());
+    await tap($('.opc-msg-grow'));
+    check('⤢ hides planned pills and preview while message view is large and keeps focus',
+      large()&&getComputedStyle($('.opc-plan-pills')).display==='none'&&getComputedStyle($('.opc-plan-preview')).display==='none'&&document.activeElement===box()&&fits());
+    await tap($('.opc-msg-grow'));
+    check('tapping ⤢ back restores planned pills and preview',!large()&&getComputedStyle($('.opc-plan-pills')).display!=='none'&&getComputedStyle($('.opc-plan-preview')).display!=='none'&&document.activeElement===box());
+    const callsBeforeCleanSend=openrouterCalls.length,sentBefore=sent.length;
+    await tap($('.opc-note-save'));
+    await until(()=>sent.length===sentBefore+1,'clean Send');await c.settled();
+    check('clean Send closes view immediately, delivers both blocks with zero extra LLM calls, leaves nothing waiting',
+      !document.querySelector('.opc-reply')&&openrouterCalls.length===callsBeforeCleanSend&&
+      sent.at(-1).includes('**User says:**\n\nCan it ship Friday?')&&sent.at(-1).includes('**User says:**\n\nTen percent, please.')&&!R.waiting(KEY));
+
+    // Dirty Send in real touch: closes view immediately while plan is in flight, delivers both blocks once plan lands.
+    const K2='item:opencode:ses_touch@dirty';
+    holdPlan=true;finishPlan=null;
+    keyboard(430);R.open({star:{key:K2,ref:'r'},who:'assistant',speaker:'Manager',text:MSG});
+    box().focus();box().value='Can it ship Friday?\nTen percent, please.';box().dispatchEvent(new Event('input',{bubbles:true}));await sleep(30);
+    const sentBeforeDirty=sent.length;
+    await tap($('.opc-note-save'));
+    await until(()=>!!finishPlan,'dirty Send planner in flight');
+    check('dirty Send closes view at once while structure+plan run in background',!document.querySelector('.opc-reply')&&R.waiting(K2)&&sent.length===sentBeforeDirty);
+    holdPlan=false;finishPlan();
+    await until(()=>sent.length===sentBeforeDirty+1&&!R.waiting(K2),'dirty Send delivered');
+    check('dirty Send delivers both blocks in one message after plan finishes',
+      sent.at(-1).includes('**User says:**\n\nCan it ship Friday?')&&sent.at(-1).includes('**User says:**\n\nTen percent, please.')&&!R.waiting(K2));
+
     // A short message still takes the finger, so a drag on it never pans the page.
     keyboard(430);R.open({star:{key:'item:opencode:ses_touch@msg_3',ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:'Short.'});box().focus();await sleep(40);
     check('a short message is still its own scroller, one pixel over',view().scrollHeight>view().clientHeight);

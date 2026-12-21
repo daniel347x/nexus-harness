@@ -742,3 +742,50 @@ test('phoneV2InspectTool refreshes summary from server tool.name, surfaces avail
   const errEl = det2.querySelector('.v2-phone-tool-error');
   assert.ok(errEl && errEl.textContent.includes('Archived copy holds preview only.'));
 });
+
+test('phone opcReply.configure matches engine-prefixed session keys in managerPair and phoneHoldManager runs without ReferenceError', async () => {
+  const replyConfigs = [];
+  const env = createPhoneEnv({
+    fetchHandler: async (url) => {
+      if (url === '/api/v2/managers') {
+        return jsonResp(200, {
+          ok: true, available: true,
+          managers: [
+            { id: CC_1, engine: 'claude', title: 'Manager-Session-318', is_primary: true, holds_seat: true, live_state: 'idle', state: 'open' },
+            { id: OC_3, engine: 'opencode', title: 'Manager-Session-317', is_primary: false, holds_seat: false, live_state: 'idle', state: 'open' },
+          ],
+        });
+      }
+      if (url.startsWith('/api/v2/sessions/')) {
+        const id = decodeURIComponent(url.slice('/api/v2/sessions/'.length));
+        const isOc = id === OC_3;
+        return jsonResp(200, { ok: true, session: { id, engine: isOc ? 'opencode' : 'claude', title: isOc ? 'Manager-Session-317' : 'Manager-Session-318', is_primary: !isOc, holds_seat: !isOc, live_state: 'idle', state: 'open' } });
+      }
+      return jsonResp(200, { ok: true });
+    },
+  });
+  env.ctx.opcReply = { configure(cfg) { replyConfigs.push(cfg); }, refreshDestination() {} };
+  await env.api.start();
+  await env.api.loadManagers();
+  await env.api.selectManager(CC_1);
+
+  assert.equal(replyConfigs.length, 1);
+  const host = replyConfigs[0].host;
+  assert.equal(host.target().session, 'claude:' + CC_1, 'target.session carries engine prefix to match reply.js turn.session');
+
+  const pair = host.managerPair('opencode:' + OC_3);
+  assert.ok(pair, 'managerPair resolves engine-prefixed older Manager session');
+  assert.equal(pair.here.session, 'opencode:' + OC_3);
+  assert.equal(pair.current.session, 'claude:' + CC_1);
+  assert.equal(pair.here.row.id, OC_3);
+  assert.equal(pair.current.row.id, CC_1);
+
+  // Triggering pointerdown on a Manager chip must not throw ReferenceError: HOLD_MS is not defined.
+  const chip = env.byId.get('m-managers').children[0];
+  assert.ok(chip, 'manager chip rendered');
+  assert.doesNotThrow(() => {
+    chip.dispatchEvent({ type: 'pointerdown', isPrimary: true, button: 0, clientX: 10, clientY: 10 });
+    chip.dispatchEvent({ type: 'pointermove', clientX: 25, clientY: 10 });
+    chip.dispatchEvent({ type: 'pointerup' });
+  });
+});

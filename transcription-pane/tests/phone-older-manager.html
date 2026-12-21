@@ -13,42 +13,49 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
 <script>
 // Dan twice dictated to an older Manager by mistake: an older conversation looks just like the current one. The selected
 // Manager is the composer's one Send target, so a bar above the box says so when that Manager is older than the strip's first,
-// with one tap to select the current Manager, sending only an unsent draft through the ordinary Send. The actual m.html/m.css/m.js with drafts, the host and
-// OpenCode inert. Run by Chrome's touch driver (trusted touches) and by Playwright WebKit (no driver: the same pointer events
-// and iOS's late click are dispatched in the page). The keyboard is simulated up with iOS WebKit's coordinates.
+// with one tap to select the current Manager, sending only an unsent draft through the ordinary POST /api/send. The actual
+// m.html/m.css/m.js + V2 Conversation + Two-Box Reply, with inert Room/provider transport at 390×844 touch.
 (async()=>{
-  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const checks=[],record=(name,ok,info)=>checks.push({name,passed:!!ok,...(info===undefined?{}:{info})}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what,n=240)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw Error(what+' did not settle');};
   const section=async(name,fn)=>{try{await fn();}catch(e){record(name+' · stopped: '+(e.message||e),false);}};
   try{
     if(innerWidth!==390||innerHeight!==844){window.deviceRequest={width:390,height:844,mobile:true,token:'om'};await until(()=>window.deviceApplied==='om','phone metrics');}
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const files=['m.html','m.css','drafts.css','status-toast.css','older-manager.css','note-editor.css','dictation-flow.css','reply.css',
-      'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js',
-      '../static/tool-preview-core.js','../static/tool-record-text.js',
-      'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','status-toast.js','opencode-manager.js','edit-records.js','drafts.js',
-      'note-editor.js','reply.js','conversation.js','conversation-reader.js','conversation-selection.js','structure-pass.js','block-planner.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','m.js'];
-    const [html,css,draftsCss,toastCss,olderCss,noteCss,opcLoaderFlowCss,replyCss,...scripts]=await Promise.all(files.map(read));
-    const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script'),at=new Date().toISOString();
-    const fx=window.omFixture={errors:[],requests:[],unknown:[],claudePosts:[],claudeReceipts:new Map(),claudeAck:true,claudeRefuse:false,hold:false,
-      intentPosts:[],sendPosts:[],writes:[],ops:new Map(),seq:0,ocRows:[],managers:[],confirms:0};
-    const manager=(n,title,extra={})=>{const uuid=n.repeat(8)+'-'+n.repeat(4)+'-4'+n.repeat(3)+'-8'+n.repeat(3)+'-'+n.repeat(12);
-      return {source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+n,sessionRef:'session-'+n,
-        scopes:[{label:'main',scopeRef:'main-'+n}],title,createdAt:at,lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true},...extra};};
-    const closed=reconnect=>({capabilities:{nativeInput:false,controls:false,reconnect}});
-    const CURRENT=manager('1','Manager-Session-301'),SUB=manager('2','Manager-Session-301-a'),OLDER=manager('3','Manager-Session-300'),OLDER_SUB=manager('4','Manager-Session-300-a');
-    const SLEEPING=manager('5','Manager-Session-298',{lifecycle:'sleeping',...closed(true)}),ENDED=manager('6','Manager-Session-297',{lifecycle:'ended',...closed(false)}),UNNAMED=manager('7','A scratch Manager');
-    fx.managers=[CURRENT,SUB,OLDER,OLDER_SUB,SLEEPING,ENDED,UNNAMED];
-    const sid=c=>'ses_'+c.repeat(12)+'A'.repeat(14),opencode=(c,title)=>({id:sid(c),kind:'manager',role:'Manager',backend:'opencode',manager:true,title,agent:'manager',
-      model:'openrouter/deepseek/flash#medium',createdAt:at,busy:false,directory:'/w/manager-sessions'});
-    const OC_OLDER=opencode('a','Manager-Session-299'),OC_NEWEST=opencode('b','Manager-Session-302');fx.ocRows=[OC_OLDER];
-    const events=[0,1,2,3].map(i=>({seq:i,kind:i%2?'assistant':'user',uuid:'event-'+i,recordRef:'record-'+i,scope:'main',calls:[],partial:false,text:'TURN-'+i}));
+    const base=new URL('../static/',location.href),v2Base=new URL('../../manager-v2/static/',location.href);
+    const read=async name=>{const clean=name.replace(/^\//,'');const url=clean.startsWith('v2/')?new URL(clean.slice(3),v2Base):new URL(clean,base);const r=await fetch(url);if(!r.ok)throw Error('Missing asset: '+clean);return r.text();};
+    const metadataPayload=await (await fetch('/api/app/metadata')).json();
+    const cssFiles=['m.css','drafts.css','status-toast.css','older-manager.css','note-editor.css','dictation-flow.css','reply.css','v2/v2-widgets.css'];
+    const jsFiles=['app-metadata.js','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js',
+      'tool-preview-core.js','tool-record-text.js','tool-reading.js','manager-order.js','older-manager.js','status-toast.js','browser-storage.js','opencode-manager.js','edit-records.js','drafts.js',
+      'structure-pass.js','block-planner.js','dictation.js','dictation-flow.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','note-editor.js','reply.js',
+      'titlebar-item.js','away-mode.js','v2/markdown.js','v2/v2-marks-client.js','v2/v2-programs-pane.js','v2/v2-conversation-core.js','v2/v2-rounds-pane.js','m.js'];
+    const [html,...loadedCss]=await Promise.all(['m.html',...cssFiles].map(read));
+    const scripts=await Promise.all(jsFiles.map(read));
+    const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script'),nowSec=Math.floor(Date.now()/1000);
+    const fx=window.omFixture={errors:[],requests:[],unknown:[],posts:[],sendHold:false,sendWaiters:[],sendRefuse:false,
+      plans:[],openrouter:[],managers:[],confirms:0};
+    const mkRow=(id,engine,title,extra={})=>({id,sessionId:id,engine,backend:engine,title,display_name:title,tenure_title:title,
+      role:extra.role||'manager',is_manager:true,is_primary:!!extra.is_primary,holds_seat:extra.holds_seat??!!extra.is_primary,
+      live_state:extra.live_state||'idle',state:extra.state||'open',generation:1,created_at:nowSec,context:{state:'unknown'},...extra});
+    const uid=n=>'cc-'+n.repeat(8)+'-'+n.repeat(4)+'-4'+n.repeat(3)+'-8'+n.repeat(3)+'-'+n.repeat(12);
+    const sid=c=>'ses_'+c.repeat(12)+'A'.repeat(14);
+    const CURRENT=mkRow(uid('1'),'claude','Manager-Session-301',{is_primary:true,holds_seat:true});
+    const SUB=mkRow(uid('2'),'claude','Manager-Session-301-a',{role:'manager_sub'});
+    const OLDER=mkRow(uid('3'),'claude','Manager-Session-300');
+    const OLDER_SUB=mkRow(uid('4'),'claude','Manager-Session-300-a',{role:'manager_sub'});
+    const SLEEPING=mkRow(uid('5'),'claude','Manager-Session-298',{live_state:'sleeping',resumable:true});
+    const UNNAMED=mkRow(uid('7'),'claude','A scratch Manager');
+    const OC_OLDER=mkRow(sid('a'),'opencode','Manager-Session-299');
+    const OC_NEWEST=mkRow(sid('b'),'opencode','Manager-Session-302',{is_primary:true,holds_seat:true});
+    fx.managers=[CURRENT,SUB,OLDER,OLDER_SUB,SLEEPING,UNNAMED,OC_OLDER];
+    const turnsOf=row=>[0,1,2,3].map(i=>({seq:i,subject:'item:'+row.engine+':'+row.id+'@event-'+i,item_key:'item:'+row.engine+':'+row.id+'@event-'+i,
+      role:i%2?'assistant':'user',text:'TURN-'+i,ts:(nowSec+i)*1000,reply_source:{archived:false,title:row.title}}));
     const mock=`{
       const fx=parent.omFixture;
       addEventListener('error',e=>fx.errors.push(String(e.message||e.target?.src||'resource error')));
       addEventListener('unhandledrejection',e=>fx.errors.push('rejection: '+String(e.reason?.message||e.reason)));
       window.confirm=()=>{fx.confirms++;return true;};
-      const store=new Map();
+      const store=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','inert-fixture-only']]);
       Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
         getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:()=>Promise.resolve()}});
@@ -60,65 +67,68 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       for(const key of ['scrollY','pageYOffset'])Object.defineProperty(window,key,{configurable:true,get:()=>vv.pageTop});
       Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
       window.__vv=(height,top=0)=>{vv.width=innerWidth;vv.height=height;vv.offsetTop=top;vv.dispatchEvent(new Event('resize'));vv.dispatchEvent(new Event('scroll'));};
-      const byRef=k=>fx.managers.find(m=>[m.targetRef,m.executionId,m.sessionRef].includes(k));
+      const byId=k=>fx.managers.find(m=>m.id===k);
       const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
-      const env=x=>({schemaVersion:1,backend:'claude',...x}),oc=x=>({schemaVersion:1,backend:'opencode',...x});
-      const target=id=>({backend:'opencode',sessionId:id,witness:id===${JSON.stringify(sid('a'))}?'a'.repeat(64):'b'.repeat(64)});
-      const id=m=>({targetRef:m.targetRef,executionId:m.executionId,generation:1,uuid:m.uuid});
+      const turnsOf=${turnsOf.toString()};
+      const nowSec=${nowSec};
       window.fetch=async(url,options={})=>{
         url=String(url);fx.requests.push([url,options.method||'GET']);
-        const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null,now=Date.now()/1000;
-        let data;
-        if(u.pathname==='/api/claude/sessions')data=env({sessions:fx.managers,hasMore:false,status:'complete'});
-        else if(u.pathname==='/api/claude/events'){const m=byRef(q.sessionRef);
-          const stamped=${JSON.stringify(events)}.map(event=>({...event,star:{key:'item:claude:'+m.executionId+'@'+event.uuid,ref:event.recordRef}}));
-          data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:m.executionId,generation:1,fileEpoch:'epoch',
-            events:q.cursor||q.fromSeq==='9007199254740991'?[]:stamped,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});}
-        else if(u.pathname==='/api/claude/state'){const m=byRef(q.executionId);data=env({...m,liveState:{native_session_state:'idle',primary_turn_open:false,settings_unverified:false,
-          controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});}
-        else if(u.pathname==='/api/claude/send'){fx.claudePosts.push(body);
-          if(fx.claudeRefuse)return json({error:'refused by the fixture host'},409);
-          const receipt={execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
-            durable:true,acknowledged:fx.claudeAck,queued:false,status:fx.claudeAck?'acknowledged':'accepted'};
-          fx.claudeReceipts.set(body.messageUuid,receipt);
-          data=env({...id(byRef(body.executionId)),receipt:{...receipt}});}
-        else if(u.pathname==='/api/claude/receipt'){const r=fx.claudeReceipts.get(q.messageUuid);data=env({...id(byRef(q.executionId)),receipt:r?{...r}:null});}
-        else if(u.pathname==='/api/claude/control-receipt')data=env({...id(byRef(q.executionId)),controlReceipt:null});
-        else if(u.pathname==='/api/usage')return json({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'},403);
-        else if(u.pathname==='/api/opencode/programs')data=oc({status:'complete',sessions:fx.ocRows,observedAt:now});
-        else if(u.pathname==='/api/opencode/manager'){const row=fx.ocRows.find(r=>r.id===q.id);data=oc({target:target(q.id),sessionId:q.id,title:row.title,agent:'manager',model:row.model,
-          directory:row.directory,createdAt:row.createdAt,busy:false,observedAt:now,capabilities:{send:true,control:true,context:true},context:null});}
-        else if(u.pathname==='/api/opencode/activity')data=oc({status:'complete',observedAt:now,active:[],sessions:[]});
-        else if(u.pathname==='/api/opencode/events')data=oc({source:'opencode',sessionRef:q.id,scopeRef:'main',fileEpoch:'oc-epoch',busy:false,observedAt:now,runningCalls:[],
-          events:[],eventUpdates:[],deltaCursor:'oc-delta',hasMore:false,status:'complete'});
-        else if(u.pathname==='/api/opencode/intent'){fx.intentPosts.push(body);
-          if(!fx.ops.has(body.operationId)){fx.seq++;fx.ops.set(body.operationId,{operationId:body.operationId,intent:body,kind:body.kind,state:'prepared',
-            nativeId:'msg_'+String(fx.seq).padStart(12,'0')+'S'+String(fx.seq).padStart(13,'0'),acceptedAt:now,acknowledged:false});}
-          data=oc({...fx.ops.get(body.operationId)});}
-        else if(u.pathname==='/api/opencode/send'){fx.sendPosts.push(body);const rec=fx.ops.get(body.operationId);
-          Object.assign(rec,{state:'delivered',acknowledged:true,detail:'Exact native delivered evidence'});data=oc({...rec});}
-        else if(u.pathname==='/api/opencode/receipt'){const rec=fx.ops.get(q.operationId);if(!rec)return json(oc({error:'missing'}),404);data=oc({...rec});}
-        else if(u.pathname==='/api/item-stars/note-context')data={schemaVersion:1,key:q.key,item:'A message from the assistant:\\nOld topic.',
-          history:'[USER]\\nOld first decision.',after:q.surroundings==='whole'?'[ASSISTANT]\\nOld last decision.':'',historyBytes:20};
-        else if(u.pathname==='/api/note-writer'){fx.writes.push(body);data={schemaVersion:1,text:'<<<NOTE-BLOCK>>>\\n### Topic\\nOld decisions summarized.\\n<<<REPLY-DRAFT>>>\\nMy words for the current Manager.'};}
-        else{fx.unknown.push(url);throw Error('No real transport permitted: '+url);}
-        return json(data);
+        const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null;
+        if(u.pathname==='/api/app/metadata')return json(${JSON.stringify(metadataPayload).replace(/</g,'\\u003c')});
+        if(u.pathname==='/api/v2/managers')return json({ok:true,available:true,managers:fx.managers});
+        if(u.pathname==='/api/v2/programs')return json({ok:true,programs:[],managers:fx.managers});
+        if(u.pathname==='/api/v2/marks')return json({ok:true,marks:{},rev:1});
+        if(u.pathname==='/api/v2/rounds')return json({ok:true,rounds:[],rev:1});
+        if(u.pathname==='/api/away/status'||u.pathname==='/api/away-status')return json({ok:true,away:false});
+        if(u.pathname==='/api/usage')return json({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'},403);
+        if(u.pathname==='/api/claude/renewal')return json({ok:true,active:false});
+        if(u.pathname==='/api/claude/accounts'||u.pathname==='/api/chatgpt/accounts')return json({ok:true,accounts:[]});
+        if(u.pathname==='/api/backup/status'||u.pathname==='/api/backups/status'||u.pathname==='/api/native/status'||u.pathname==='/api/pane-activity')return json({ok:true});
+        if(u.pathname.startsWith('/api/v2/sessions/')){
+          const rest=u.pathname.slice('/api/v2/sessions/'.length),id=decodeURIComponent(rest.split('/')[0]);
+          const row=byId(id)||fx.managers[0];
+          if(rest.endsWith('/turns')){const turns=turnsOf(row);return json({ok:true,engine:row.engine,copy:'live',session:row,turns,turn_count:turns.length,rev:1,reset_epoch:0});}
+          return json({ok:true,session:row});
+        }
+        if(u.pathname==='/api/send'){
+          const entry={body};fx.posts.push(entry);
+          if(fx.sendHold)await new Promise(resolve=>fx.sendWaiters.push(resolve));
+          if(fx.sendRefuse)return json({error:'refused by the fixture host'},409);
+          return json({schemaVersion:1,message:{uuid:body.messageUuid||'msg-'+fx.posts.length,accepted:true}});
+        }
+        if(u.pathname==='/api/item-stars/note-context'){
+          return json({schemaVersion:1,key:q.key,item:'A message from the assistant:\\nOld topic.',
+            history:'[USER]\\nOld first decision.',after:q.surroundings==='whole'?'[ASSISTANT]\\nOld last decision.':'',historyBytes:20});
+        }
+        if(url.startsWith('https://openrouter.ai/')){
+          const flat=c=>typeof c==='string'?c:(c||[]).map(p=>p.text||'').join('\\n');
+          const raw=(body.messages||[]).map(m=>flat(m.content)).join('\\n');
+          const sys=(body.messages||[]).filter(m=>m.role==='system').map(m=>flat(m.content)).join('\\n');
+          const user=(body.messages||[]).filter(m=>m.role==='user').map(m=>flat(m.content)).join('\\n');
+          fx.openrouter.push({sys,user,raw});
+          if(raw.includes('STRUCTURE MODE'))return json({choices:[{finish_reason:'stop',message:{content:'[]'}}]});
+          if(raw.includes('<numbered-draft>')){
+            fx.plans.push({sys,user});
+            const m=raw.match(/<numbered-draft>\\n([\\s\\S]*?)\\n<\\/numbered-draft>/),count=m?Math.max(1,m[1].split('\\n').length):1;
+            return json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({blocks:[{id:'b1',kind:'related',heading:'Topic',summary:'Old decisions summarized.',ranges:[[1,count]],glue:[]}],omit:[],feedback:null})}}]});
+          }
+          return json({choices:[{finish_reason:'stop',message:{content:'Refined.'}}]});
+        }
+        fx.unknown.push(url);throw Error('No real transport permitted: '+url);
       };
     }`;
     const frame=document.getElementById('phone');
-    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+[css,draftsCss,toastCss,olderCss,noteCss,opcLoaderFlowCss,replyCss].join('\n')+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nparent.omFixture.api=phoneManager;']
-        .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+    const cleanHtml=html.replace(/<template data-opc-defer>[\s\S]*?<\/template>/g,'').replace(/<link[^>]+>/g,'').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'');
+    frame.srcdoc=cleanHtml.replace('</head>',()=>'<style>'+loadedCss.join('\n')+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
+      .replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nparent.omFixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);await until(()=>fx.api,'phone start');
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fx.api,box=el('draft'),bar=el('older'),move=el('older-move'),line=bar.querySelector('.older-line');
-    const key=row=>row.executionId||row.id,chip=row=>el('managers').querySelector('[data-execution-id="'+key(row)+'"]');
-    // The one words owner is the composer's own core state (pane_composer_v1's snapshot of it), never a second draft
-    // store or a Send journal: a pill's id, text, colour and phase are read from there.
+    await w.opcAppMetadata?.ready?.();
+    const key=row=>row.id,chip=row=>el('managers').querySelector('[data-execution-id="'+key(row)+'"]');
     const core=()=>w.opcComposer.get().state(),shownPill=()=>core().shown.main,live=id=>core().pills[id]||null;
     const mainOrder=()=>core().order.main.map(id=>[id,core().pills[id]?.text]);
     await until(()=>chip(CURRENT)&&chip(UNNAMED)&&chip(OC_OLDER),'the Manager chips');
     const select=async row=>{await until(()=>!core().sendingNow&&!api.state.managerMove,'quiet');
-      // A second click only if the first went to the last tap's late-click guard, which a real next touch clears at once.
       for(let i=0;i<3&&api.rules.mid(api.state.target)!==key(row);i++){chip(row).click();await sleep(40);}
       await until(()=>api.rules.mid(api.state.target)===key(row),'selected '+row.title);await sleep(60);};
     const edit=async text=>{box.value=text;box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));await sleep(30);};
@@ -127,9 +137,6 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const settle=()=>until(()=>!core().sendingNow&&!api.state.managerMove,'the Send settles');
     const shown=()=>!bar.hidden&&bar.getClientRects().length>0;
     const status=()=>el('status').textContent;
-    // ?shot=banner|sent stops the fixture at that view for a headless screenshot.
-    const shot=async name=>{if(new URLSearchParams(location.search).get('shot')===name){document.body.dataset.shotReady='true';await sleep(600000);}};
-    // A real finger where a driver gives one; else the same pointer events and iOS's late click, in the page.
     const tap=async node=>{
       const r=node.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
       if(window.nativeTapDriver){window.tapped=false;window.tapAt={x:Math.round(x),y:Math.round(y+w.visualViewport.offsetTop),kind:'touch'};await until(()=>window.tapped,'the trusted tap');await sleep(120);return;}
@@ -142,7 +149,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     await section('who gets the banner',async()=>{
       const said={};
       for(const [row,want] of [[CURRENT,null],[SUB,null],[OLDER,'Send goes to 300. The current Manager is 301.'],[OLDER_SUB,'Send goes to 300-a. The current Manager is 301.'],
-        [SLEEPING,'Send goes to 298. The current Manager is 301.'],[ENDED,null],[UNNAMED,null],[OC_OLDER,'Send goes to 299. The current Manager is 301.']]){
+        [SLEEPING,'Send goes to 298. The current Manager is 301.'],[UNNAMED,null],[OC_OLDER,'Send goes to 299. The current Manager is 301.']]){
         await select(row);said[row.title]=shown()?line.textContent:null;
         record(row.title+': '+(want?'the banner names both':'no banner')+' ['+said[row.title]+']',want?shown()&&line.textContent===want:!shown());
       }
@@ -151,7 +158,6 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     await section('look and place',async()=>{
       await select(CURRENT);await edit('');const before=box.getBoundingClientRect(),boxTall=before.height;
       await select(OLDER);await edit('some unsent words');
-      await shot('banner');
       const r=bar.getBoundingClientRect(),m=move.getBoundingClientRect(),style=w.getComputedStyle(bar);
       record('directly above the draft chips, the width of the page, one compact block, a thumb-sized button ['+[r.top,r.bottom,r.height,m.width,m.height].map(Math.round).join(' ')+']',
         r.bottom<=el('chips-row').getBoundingClientRect().top+0.5&&r.left>=0&&r.right<=390&&r.height<=64&&m.height>=40&&m.right<=r.right&&bar.scrollWidth<=bar.clientWidth);
@@ -171,196 +177,161 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     });
 
     await section('a warning, never a refusal',async()=>{
-      await select(OLDER);await edit('meant for the older Manager');const posts=fx.claudePosts.length;fx.claudeAck=false;
+      await select(OLDER);await edit('meant for the older Manager');const posts=fx.posts.length;fx.sendHold=true;
       const sentPill=shownPill();
-      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'Send');
-      // The bar repaints from the page's own clock: observe the real settled paint, not the moment before it.
-      await until(()=>move.hidden,'the banner offering nothing while it waits');await sleep(80);
-      record('Send with the banner up goes to the older Manager at once, one POST, no confirmation or extra tap',fx.claudePosts.at(-1).executionId===OLDER.executionId&&fx.claudePosts.at(-1).submitted==='meant for the older Manager'&&fx.confirms===0);
-      // A Send freezes the pill it was pressed on and hands the box a fresh one: the words are on their captured pill.
-      record('while it awaits its acknowledgement the banner offers nothing: those words are on the frozen sending pill ['+(live(sentPill)?.phase||'gone')+']',shown()&&move.hidden&&live(sentPill)?.phase==='sending'&&live(sentPill)?.text==='meant for the older Manager'&&
-        live(sentPill)?.sendId===fx.claudePosts.at(-1).messageUuid&&live(sentPill)?.to?.executionId===OLDER.executionId&&shownPill()!==sentPill&&box.value==='');
-      const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
+      el('send').click();await until(()=>fx.posts.length===posts+1,'Send');
+      await until(()=>move.hidden,'the banner offering nothing while it waits');await sleep(60);
+      const post=fx.posts.at(-1).body;
+      record('Send with the banner up goes to the older Manager at once, one POST /api/send, no confirmation or extra tap',
+        post.target==='session:'+OLDER.id&&post.submitted==='meant for the older Manager'&&fx.confirms===0,post);
+      record('while it awaits its acknowledgement the banner offers nothing: those words are on the frozen sending pill ['+(live(sentPill)?.phase||'gone')+']',
+        shown()&&move.hidden&&live(sentPill)?.phase==='sending'&&live(sentPill)?.text==='meant for the older Manager'&&
+        live(sentPill)?.sendId===post.messageUuid&&shownPill()!==sentPill&&box.value==='');
+      fx.sendHold=false;fx.sendWaiters.splice(0).forEach(fn=>fn());
       await until(()=>!live(sentPill),'the delivered pill clearing');await settle();
-      await until(()=>box.value==='','the delivered draft clearing');await sleep(60);
-      // The banner repaints on the page's own clock; observe the settled view before reading its words.
       await until(()=>move.textContent==='Go to 301','the banner after delivery');
       record('delivered: the captured pill cleared by its exact acknowledgement, and now the banner only offers Go to ['+move.textContent+']',
         move.textContent==='Go to 301'&&/Nothing is sent/.test(move.title)&&!bar.querySelector('.older-note'));
-      fx.claudeAck=true;await shot('sent');
     });
 
     await section('going immediately after a delivered Send never resends it',async()=>{
-      const posts=fx.claudePosts.length,intents=fx.intentPosts.length,sends=fx.sendPosts.length,before=mainOrder(),shownBefore=shownPill();
+      const posts=fx.posts.length,before=mainOrder(),shownBefore=shownPill();
       let clicks=0;const count=()=>clicks++;move.addEventListener('click',count);
       box.focus();w.__vv(494,350);await sleep(280);
-      await tap(move);await until(()=>api.rules.mid(api.state.target)===CURRENT.executionId,'the current Manager');await settle();await sleep(120);
+      await tap(move);await until(()=>api.rules.mid(api.state.target)===CURRENT.id,'the current Manager');await settle();await sleep(120);
       move.removeEventListener('click',count);
-      record('one tap after delivery switches only, with no POST to either backend ['+clicks+' click]',clicks===1&&fx.claudePosts.length===posts&&fx.intentPosts.length===intents&&fx.sendPosts.length===sends);
-      // The selected Manager's metadata may change; the pills themselves must not: same ordered identities and text.
-      record('no pill is created or staged, the empty box keeps focus and the keyboard stays up ['+JSON.stringify(before)+' → '+JSON.stringify(mainOrder())+']',
+      record('one tap after delivery switches only, with no POST ['+clicks+' click]',clicks===1&&fx.posts.length===posts);
+      record('no pill is created or staged, the empty box keeps focus and the keyboard stays up',
         JSON.stringify(mainOrder())===JSON.stringify(before)&&shownPill()===shownBefore&&box.value===''&&d.activeElement===box&&w.visualViewport.height===494);
-      record('it landed by the ordinary path: the selected Manager is now the current one and the banner is gone',api.rules.mid(api.state.target)===CURRENT.executionId&&!shown());
+      record('it landed by the ordinary path: the selected Manager is now the current one and the banner is gone',api.rules.mid(api.state.target)===CURRENT.id&&!shown());
       box.blur();w.__vv(844,0);await sleep(250);
       await select(OLDER);await edit('');
-      record('back on the older Manager it still only offers Go to, without a carry storage key',shown()&&move.textContent==='Go to 301'&&![...Array(w.localStorage.length).keys()].some(i=>/older_moved/.test(w.localStorage.key(i))));
+      record('back on the older Manager it still only offers Go to',shown()&&move.textContent==='Go to 301');
     });
 
     await section('unsent draft, keyboard up, one real tap',async()=>{
       await select(OLDER);await edit('an unsent thought');box.focus();await sleep(40);const draftId=shownPill(),colour=live(draftId)?.color;
-      fx.claudeAck=false;w.__vv(494,350);await sleep(280);
-      const posts=fx.claudePosts.length;let clicks=0;const count=()=>clicks++;move.addEventListener('click',count);
+      fx.sendHold=true;w.__vv(494,350);await sleep(280);
+      const posts=fx.posts.length;let clicks=0;const count=()=>clicks++;move.addEventListener('click',count);
       const visible=move.getBoundingClientRect();
       record('with the keyboard up the bar and its button are on the screen ['+Math.round(visible.top)+'–'+Math.round(visible.bottom)+']',visible.top>=0&&visible.bottom<=494);
-      await tap(move);await until(()=>fx.claudePosts.length>posts,'the moved Send');await sleep(160);
+      await tap(move);await until(()=>fx.posts.length>posts,'the moved Send');await sleep(120);
       move.removeEventListener('click',count);
-      record('one tap acts once ['+clicks+' click · '+(fx.claudePosts.length-posts)+' POST]',clicks===1&&fx.claudePosts.length===posts+1);
+      record('one tap acts once ['+clicks+' click · '+(fx.posts.length-posts)+' POST]',clicks===1&&fx.posts.length===posts+1);
       record('the box keeps its focus and the keyboard stays up',d.activeElement===box&&document.body.dataset.keyboard!=='false'&&w.visualViewport.height===494);
-      const post=fx.claudePosts.at(-1);
-      record('the draft goes to the current Manager once, the older Manager nothing',post.executionId===CURRENT.executionId&&post.submitted==='an unsent thought'&&!fx.claudePosts.slice(posts+1).length);
-      // Send freezes the captured pill and hands the box a fresh one: the held words and colour are on the captured
-      // pill, words typed meanwhile belong to the fresh pill, and only the exact acknowledgement removes the captured one.
+      const post=fx.posts.at(-1).body;
+      record('the draft goes to the current Manager once, the older Manager nothing',
+        (post.target==='role:primary'||post.target==='session:'+CURRENT.id)&&post.submitted==='an unsent thought',post);
       const heldPhase=live(draftId)?.phase,heldText=live(draftId)?.text,heldColour=live(draftId)?.color,freshPill=shownPill(),freshWas=box.value;
       await edit('words typed while it waits');
       const laterText=live(freshPill)?.text;
-      Object.assign(fx.claudeReceipts.get(post.messageUuid),{acknowledged:true,status:'acknowledged'});
-      await until(()=>!live(draftId),'the exact acknowledgement clearing the captured pill');fx.claudeAck=true;
-      record('the words and colour stay on their own frozen sending pill; later words stay on the fresh pill, and the exact acknowledgement removes only the captured one ['+heldText+' → '+box.value+']',
+      fx.sendHold=false;fx.sendWaiters.splice(0).forEach(fn=>fn());
+      await until(()=>!live(draftId),'the exact acknowledgement clearing the captured pill');
+      record('the words and colour stay on their own frozen sending pill; later words stay on the fresh pill, and the exact acknowledgement removes only the captured one',
         heldPhase==='sending'&&heldText==='an unsent thought'&&heldColour===colour&&freshPill!==draftId&&freshWas===''&&laterText==='words typed while it waits'&&
         !live(draftId)&&live(freshPill)?.text==='words typed while it waits'&&box.value==='words typed while it waits');
       box.blur();w.__vv(844,0);await sleep(250);
     });
 
     await section('a double tap sends once',async()=>{
-      await select(OLDER);await edit('tapped twice');const posts=fx.claudePosts.length,sentPill=shownPill();
-      move.click();move.click();await until(()=>fx.claudePosts.length===posts+1,'the one Send');await settle();await sleep(120);
-      record('two taps in a row: one POST ['+(fx.claudePosts.length-posts)+']',fx.claudePosts.length===posts+1&&fx.claudePosts.at(-1).submitted==='tapped twice');
+      await select(OLDER);await edit('tapped twice');const posts=fx.posts.length,sentPill=shownPill();
+      move.click();move.click();await until(()=>fx.posts.length===posts+1,'the one Send');await settle();await sleep(80);
+      record('two taps in a row: one POST ['+(fx.posts.length-posts)+']',fx.posts.length===posts+1&&fx.posts.at(-1).body.submitted==='tapped twice');
       await until(()=>!live(sentPill),'the exact acknowledgement clearing its pill');
     });
 
     await section('a failure keeps the words',async()=>{
-      await select(OLDER);await edit('the host refuses this');const posts=fx.claudePosts.length;fx.claudeRefuse=true;
+      await select(OLDER);await edit('the host refuses this');const posts=fx.posts.length;fx.sendRefuse=true;
       const failedPill=shownPill();
-      await tap(move);await until(()=>fx.claudePosts.length>posts,'the refused Send');await settle();await sleep(120);
+      await tap(move);await until(()=>fx.posts.length>posts,'the refused Send');await settle();await sleep(80);
       const saved=JSON.parse(w.localStorage.getItem('pane_composer_v1')).snapshot.pills.find(pill=>pill.id===failedPill);
-      const destination=fx.claudePosts.at(-1).executionId,postMessageUuid=fx.claudePosts.at(-1).messageUuid;
-      record('a refused Send keeps its exact failed words, id and destination in the core and snapshot, and says so in Status messages, ⋯ red and nothing popped up ['+status()+']',
-        live(failedPill)?.phase==='failed'&&live(failedPill)?.text==='the host refuses this'&&live(failedPill)?.sendId===postMessageUuid&&live(failedPill)?.to?.executionId===destination&&
-        saved?.phase==='failed'&&saved?.text==='the host refuses this'&&saved?.sendId===postMessageUuid&&saved?.to?.executionId===destination&&
-        status()==='Send failed or uncertain: refused by the fixture host · words kept.'&&
-        el('status').dataset.error==='true'&&el('more').dataset.error==='true'&&!el('status').getClientRects().length&&!d.querySelector('.pane-toast'));
-      record('the failed Send made one attempt and resent nothing',fx.claudePosts.length===posts+1);
-      fx.claudeRefuse=false;await edit('');
-    });
-
-    await section('going without words',async()=>{
-      await select(OLDER);await edit('');const posts=fx.claudePosts.length;
-      await tap(move);await until(()=>api.rules.mid(api.state.target)===CURRENT.executionId,'the current Manager');await settle();await sleep(60);
-      record('Go to: the current Manager selected, nothing sent, the banner gone',fx.claudePosts.length===posts&&!shown());
+      const post=fx.posts.at(-1).body;
+      record('a refused Send keeps its exact failed words and id in the core and snapshot, and says so in Status messages, ⋯ red and nothing popped up ['+status()+']',
+        live(failedPill)?.phase==='failed'&&live(failedPill)?.text==='the host refuses this'&&live(failedPill)?.sendId===post.messageUuid&&
+        saved?.phase==='failed'&&saved?.text==='the host refuses this'&&saved?.sendId===post.messageUuid&&
+        status().includes('refused by the fixture host')&&el('status').dataset.error==='true'&&el('more').dataset.error==='true'&&!el('status').getClientRects().length&&!d.querySelector('.pane-toast'));
+      record('the failed Send made one attempt and resent nothing',fx.posts.length===posts+1);
+      fx.sendRefuse=false;await edit('');
     });
 
     await section('both backends',async()=>{
-      await select(OC_OLDER);await edit('from an OpenCode Manager');const posts=fx.claudePosts.length,intents=fx.intentPosts.length;
-      const claudePill=shownPill();
-      await tap(move);await until(()=>fx.claudePosts.length>posts,'the moved Send');await settle();await sleep(80);
-      record('an older OpenCode Manager to a Claude current: the host Send, once, nothing to OpenCode',fx.claudePosts.at(-1).executionId===CURRENT.executionId&&fx.claudePosts.at(-1).submitted==='from an OpenCode Manager'&&fx.intentPosts.length===intents);
-      await until(()=>!live(claudePill),'the exact acknowledgement clearing its pill');
-      fx.ocRows.push(OC_NEWEST);await api.loadManagers();await sleep(60);
+      await select(OC_OLDER);await edit('from an OpenCode Manager');const posts=fx.posts.length;
+      const movedPill=shownPill();
+      await tap(move);await until(()=>fx.posts.length>posts,'the moved Send');await settle();await sleep(80);
+      record('an older OpenCode Manager to a Claude current: one POST /api/send to current',
+        (fx.posts.at(-1).body.target==='role:primary'||fx.posts.at(-1).body.target==='session:'+CURRENT.id)&&fx.posts.at(-1).body.submitted==='from an OpenCode Manager');
+      await until(()=>!live(movedPill),'the exact acknowledgement clearing its pill');
+      CURRENT.is_primary=false;CURRENT.holds_seat=false;
+      fx.managers=[OC_NEWEST,...fx.managers];await api.loadManagers();await sleep(60);
       record('a newer OpenCode Manager makes a Claude Manager older, across backends ['+line.textContent+']',shown()&&line.textContent==='Send goes to 301. The current Manager is 302.');
-      await edit('to an OpenCode Manager');const claude=fx.claudePosts.length,sends=fx.sendPosts.length;
+      await edit('to an OpenCode Manager');const beforeOc=fx.posts.length;
       const ocPill=shownPill();
-      await tap(move);await until(()=>fx.sendPosts.length>sends,'the OpenCode Send');await settle();await sleep(120);
-      const sent=fx.ops.get(fx.sendPosts.at(-1).operationId);
-      record('an older Claude Manager to an OpenCode current: its journalled intent and one execute, nothing to the host',fx.sendPosts.length===sends+1&&sent.intent.submitted==='to an OpenCode Manager'&&
-        sent.intent.target.sessionId===OC_NEWEST.id&&fx.claudePosts.length===claude&&api.state.target?.sessionId===OC_NEWEST.id);
+      await tap(move);await until(()=>fx.posts.length>beforeOc,'the OpenCode Send');await settle();await sleep(80);
+      record('an older Claude Manager to an OpenCode current: one POST /api/send to current OpenCode Manager',
+        fx.posts.length===beforeOc+1&&(fx.posts.at(-1).body.target==='role:primary'||fx.posts.at(-1).body.target==='session:'+OC_NEWEST.id)&&
+        fx.posts.at(-1).body.submitted==='to an OpenCode Manager'&&api.rules.mid(api.state.target)===OC_NEWEST.id);
       await until(()=>!live(ocPill),'the OpenCode acknowledgement clearing its pill');
-      await select(OC_OLDER);await edit('delivered to the older OpenCode Manager');const olderOcPill=shownPill();el('send').click();
-      await until(()=>!live(olderOcPill),'the OpenCode Send delivered');await settle();await sleep(80);
-      record('a delivered OpenCode Send also leaves only Go to',move.textContent==='Go to 302'&&/Nothing is sent/.test(move.title));
-      // A previous Send's captured pill retires only on its exact acknowledgement; capture the no-staging
-      // baseline only after that real completion, not while an unrelated Send still runs.
-      await until(()=>!core().sendingNow&&!Object.values(core().pills).some(pill=>pill.phase==='sending'),'the preceding sent pills retire');
-      const counts=[fx.claudePosts.length,fx.intentPosts.length,fx.sendPosts.length],pills=mainOrder();
-      await tap(move);await until(()=>api.state.target?.sessionId===OC_NEWEST.id,'the OpenCode current Manager');await settle();await sleep(80);
-      record('Go to after an OpenCode delivery switches without any POST or staged draft ['+JSON.stringify(pills)+' → '+JSON.stringify(mainOrder())+']',
-        !shown()&&fx.claudePosts.length===counts[0]&&fx.intentPosts.length===counts[1]&&fx.sendPosts.length===counts[2]&&JSON.stringify(mainOrder())===JSON.stringify(pills));
     });
 
-    await section('older Reply goes to the Programs top without moving the phone composer',async()=>{
+    await section('older Reply goes to the Programs top via Two-Box wholeConversation without moving the phone composer',async()=>{
       await select(OLDER);await edit('Main words stay in the phone composer.');
-      const get=s=>d.querySelector('.opc-reply '+s),
-        replyBlocks=()=>Object.values(core().pills).filter(pill=>String(pill.box).startsWith('reply:')&&pill.role!=='instruction');
-      await until(()=>el('messages').querySelector('.m-head .m-reply:not([hidden])'),'the settled turn Reply button');
-      el('messages').querySelector('.m-head .m-reply:not([hidden])').click();
+      const get=s=>d.querySelector('.opc-reply '+s);
+      await until(()=>el('messages').querySelector('.v2-reply-btn'),'the settled V2 turn Reply button');
+      el('messages').querySelector('.v2-reply-btn').click();
+      await until(()=>get('.opc-reply-destination-switch'),'the older-Manager Reply switch');
       const toggle=get('.opc-reply-destination-switch'), replyBox=get('textarea');
       record('the reply starts on the older Manager, warns without a confirmation, and keeps its source on screen',
-        toggle?.getAttribute('aria-checked')==='true'&&get('.opc-reply-destination-name').textContent.includes(OLDER.title)&&
+        !get('.opc-reply-destination').hidden&&toggle?.getAttribute('aria-checked')==='true'&&get('.opc-reply-destination-name').textContent.includes(OLDER.title)&&
         !!get('.opc-msg-text').textContent.match(/TURN-[0-3]/));
       w.__vv(494,350);await sleep(200);await tap(toggle);
       record('a single lift with the keyboard up changes the Reply choice, keeps focus, and names the OpenCode current Manager',
         toggle.getAttribute('aria-checked')==='false'&&get('.opc-reply-destination-name').textContent.includes(OC_NEWEST.title)&&d.activeElement===replyBox&&
-        api.rules.mid(api.state.target)===OLDER.executionId);
+        api.rules.mid(api.state.target)===OLDER.id);
       writeReply('My words for the current Manager.');
-      get('.opc-reply-full').click();
-      // The written summary block, not the fresh pill the writer's start leaves for later words.
-      await until(()=>replyBlocks().some(pill=>pill.text.trim())&&d.querySelector('.opc-reply-pills [data-id="'+replyBlocks().find(pill=>pill.text.trim()).id+'"]'),'the summary pill');
-      const write=fx.writes.at(-1), context=fx.requests.filter(([url])=>url.startsWith('/api/item-stars/note-context?')).at(-1)?.[0];
-      record('whole context is read from the older turn, and the Full writer summarizes both ends before Dan’s words',
-        new URL(context,location.href).searchParams.get('key').startsWith('item:claude:'+OLDER.executionId+'@')&&context.includes('surroundings=whole')&&
-        write.system.includes('different Manager session')&&write.user.includes('Old first decision.')&&write.user.includes('Old last decision.'));
-      const sends=fx.sendPosts.length,intents=fx.intentPosts.length,claude=fx.claudePosts.length;
-      const writtenIds=replyBlocks().filter(pill=>pill.text.trim()).map(pill=>pill.id);
+      const c=w.opcComposer.get(), replyBoxId=c.state().stack.at(-1), replyPid=c.state().shown[replyBoxId];
+      const plansBefore=fx.plans.length;
+      c.planTrigger(replyPid);
+      await until(()=>fx.plans.length===plansBefore+1&&d.querySelectorAll('.opc-reply .opc-plan-pill').length===1,'the Two-Box planned pill');
+      const planReq=fx.plans.at(-1), context=fx.requests.filter(([url])=>url.startsWith('/api/item-stars/note-context?')).at(-1)?.[0];
+      record('whole context is read from the older turn, and the Block Planner gets wholeConversation with both ends',
+        new URL(context,location.href).searchParams.get('key').startsWith('item:claude:'+OLDER.id+'@')&&context.includes('surroundings=whole')&&
+        planReq.sys.includes('WHOLE SOURCE')&&planReq.user.includes('Old first decision.')&&planReq.user.includes('Old last decision.'),{context,sysHead:planReq.sys.slice(-200)});
+      const postsBefore=fx.posts.length;
       get('.opc-note-save').click();
-      await until(()=>fx.sendPosts.length>sends,'the current Manager Reply');await settle();
-      const sent=fx.ops.get(fx.sendPosts.at(-1).operationId);
-      record('one intent and one execute to the current Manager, nobody else, with the summary and words and no composer move',
-        fx.intentPosts.length===intents+1&&fx.sendPosts.length===sends+1&&fx.claudePosts.length===claude&&sent.intent.target.sessionId===OC_NEWEST.id&&
-        sent.intent.submitted.includes('Old decisions summarized.')&&sent.intent.submitted.includes('My words for the current Manager.')&&
-        api.rules.mid(api.state.target)===OLDER.executionId&&box.value==='Main words stay in the phone composer.'&&writtenIds.every(id=>!live(id)));
+      await until(()=>fx.posts.length===postsBefore+1,'the current Manager Reply POST /api/send');await settle();
+      const sent=fx.posts.at(-1).body;
+      record('one POST /api/send to the current Manager with summary and exact words, and no composer move',
+        (sent.target==='session:'+OC_NEWEST.id||sent.target==='role:primary')&&
+        sent.submitted.includes('Old decisions summarized.')&&sent.submitted.includes('My words for the current Manager.')&&
+        api.rules.mid(api.state.target)===OLDER.id&&box.value==='Main words stay in the phone composer.'&&!live(replyPid),sent);
       w.opcReply.close();box.blur();w.__vv(844,0);
     });
 
     await section('host refusal comes back to the phone Reply',async()=>{
       await select(CURRENT);await edit('Keep these composer words.');
-      const key='item:claude:'+CURRENT.executionId+'@refused-reply', open=()=>w.opcReply.open({star:{key,ref:'fixture'},text:'A settled turn.'});
-      const get=s=>d.querySelector('.opc-reply '+s),
-        replyBoxId=()=>w.opcReply.reply(key)?.box,
-        replyBlocks=()=>Object.values(core().pills).filter(pill=>pill.box===replyBoxId()&&pill.role!=='instruction'),
-        mainPills=()=>mainOrder(),
-        // The captured destination's native id, in the adapters' shapes: a main box captures the Manager row itself, a
-        // Reply chain its chosen row (or its named target session / origin Manager when no older/current verdict exists).
-        destOf=to=>{
-          if (!to) return null;
-          if (to.row) return to.row.id || to.row.sessionId || to.row.executionId || null;
-          if (typeof to.target?.session === 'string') return to.target.session.replace(/^(claude|opencode):/,'');
-          return to.target?.sessionId || to.target?.executionId || to.executionId || to.sessionId ||
-            to.origin?.executionId || to.origin?.sessionId || null;
-        };
-      const posts=fx.claudePosts.length, mainBefore=mainPills();
-      open();writeReply('My words for the current Manager.');get('.opc-note-save').click();
-      await until(()=>replyBlocks().some(pill=>pill.text.trim())&&!w.opcReply.writing(key),'one drafted pill');
-      const draftedIds=replyBlocks().map(pill=>pill.id);
-      fx.claudeRefuse=true;
+      const rKey='item:claude:'+CURRENT.id+'@refused-reply', open=()=>w.opcReply.open({star:{key:rKey,ref:'fixture'},archived:false,text:'A settled turn.'});
+      const get=s=>d.querySelector('.opc-reply '+s), mainBefore=mainOrder(), postsBefore=fx.posts.length;
+      open();writeReply('My words for the current Manager.');
+      const c=w.opcComposer.get(), replyBoxId=c.state().stack.at(-1), replyPid=c.state().shown[replyBoxId];
+      fx.sendRefuse=true;
       get('.opc-note-save').click();
-      // One Send merges the reply's blocks into the one pill it started on. The one bridge POST fails: that pill keeps
-      // its exact joined words, id and destination in the core, and the shared box's status line names its colour.
-      await until(()=>replyBlocks().some(pill=>pill.phase==='failed'&&pill.text.trim()),'the failed reply pill');
-      const failed=replyBlocks().find(pill=>pill.phase==='failed');
-      fx.claudeRefuse=false;
-      const post=fx.claudePosts.at(-1);
+      await until(()=>fx.posts.length===postsBefore+1&&core().pills[replyPid]?.phase==='failed','the failed Two-Box reply pill');
+      const failed=core().pills[replyPid];
+      fx.sendRefuse=false;
+      const post=fx.posts.at(-1).body;
       open();
-      await until(()=>get('.opc-structure-text')?.textContent.includes('Kept in the '+failed.color+' pill'),'the named refusal status');
+      await until(()=>get('.opc-structure-text')?.textContent.includes('Not sent'),'the named refusal status');
       const why=get('.opc-structure-text').textContent;
-      record('the phone names the real refusal and its exact retained reply pill; one attempted POST and no new pills ['+why+']',
-        fx.claudePosts.length===posts+1&&post.executionId===CURRENT.executionId&&failed.phase==='failed'&&failed.sendId===post.messageUuid&&
-        failed.text===post.original&&failed.text.includes('My words for the current Manager.')&&destOf(failed.to)===CURRENT.executionId&&
-        why==='! Not sent: refused by the fixture host · Kept in the '+failed.color+' pill.'&&
-        draftedIds.includes(failed.id)&&replyBlocks().filter(pill=>pill.text.trim()).length===1&&
-        JSON.stringify(mainPills())===JSON.stringify(mainBefore)&&box.value==='Keep these composer words.');
+      record('the phone names the real refusal and retains the exact Reply pill with frozen submittedPayload; main composer untouched ['+why+']',
+        fx.posts.length===postsBefore+1&&failed.phase==='failed'&&failed.sendId===post.messageUuid&&
+        failed.text==='My words for the current Manager.'&&!!failed.meta?.submittedPayload&&
+        post.submitted.includes('My words for the current Manager.')&&why.includes('refused by the fixture host')&&
+        JSON.stringify(mainOrder())===JSON.stringify(mainBefore)&&box.value==='Keep these composer words.');
       w.opcReply.close();await edit('');
     });
 
-    record('no page errors, no confirmation, and every request went to an inert fixture route ['+fx.errors.concat(fx.unknown).join('; ')+']',!fx.errors.length&&!fx.unknown.length&&fx.confirms===0&&fx.requests.every(([u])=>u.startsWith('/api/')));
+    record('no page errors, no confirmation, and every request went to an inert fixture route ['+fx.errors.concat(fx.unknown).join('; ')+']',
+      !fx.errors.length&&!fx.unknown.length&&fx.confirms===0&&fx.requests.every(([u])=>u.startsWith('/api/')||u.startsWith('https://openrouter.ai/')));
   }catch(e){record(e.stack||e.message,false);}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));

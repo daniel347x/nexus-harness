@@ -1674,6 +1674,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   comment=Press and hold (480 ms, finger still) on a Manager chip opens its model/thinking sheet without selecting it: the chip's following tap is swallowed, a scroll or lift cancels, iOS callout/selection is off in CSS; a right-click or Android long-press contextmenu opens it too.,
   // ]
   function phoneHoldManager(button) {
+    const HOLD_MS=480, HOLD_SLOP=10;
     let timer=null, start=null;
     const cancel=()=>{ clearTimeout(timer); timer=null; button.dataset.holding='false'; };
     button.addEventListener('pointerdown',event=>{
@@ -3833,13 +3834,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       notify:(text,error)=>notice(text,error)});
     globalThis.opcMarksNote=(text,error)=>notice(text,error);
     // Reply owns pills on this same page core. Its adapter goes directly to the explicit-target phone Send.
+    const replySession=t=>{ const id=mid(t), e=engineOf(t); return id ? (e ? e+':'+id : id) : null; };
     globalThis.opcReply?.configure({sheet:true,setup:'Chat → Refine setup (under the text box)',prefix:NS+'replies:',host:{
-      target:()=>{ const t=state.target; if (!t) return null; return {session:mid(t),name:t.title || 'the Manager'}; },
+      target:()=>{ const t=state.target; if (!t) return null; return {session:replySession(t),name:t.title || 'the Manager'}; },
       origin:()=>state.target ? {...state.target} : null,
       managerPair(session) {
-        const row=state.managers[0], here=state.managers.find(t=>mid(t) === session) ||
-          (state.target && mid(state.target) === session ? state.target : null);
-        const choice=t=>({session:mid(t),names:managerNames(t),row:t});
+        const bare=typeof session === 'string' && session.includes(':') ? session.split(':',2)[1] : session;
+        const row=state.managers[0], here=state.managers.find(t=>replySession(t) === session || mid(t) === bare) ||
+          (state.target && (replySession(state.target) === session || mid(state.target) === bare) ? state.target : null);
+        const choice=t=>({session:replySession(t),names:managerNames(t),row:t});
         return here && row ? {here:choice(here),current:choice(row)} : null;
       },
       async managerOrigin(row) { return {...row,scope:'main'}; },
