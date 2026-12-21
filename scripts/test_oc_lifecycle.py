@@ -1928,3 +1928,272 @@ def test_p21_seven_row_pending_legacy_neon_cohort_via_single_session_settle(
     ledger = _pass(lifecycle, store, now=NOW)
     assert ledger["desk"] == []
     assert any(item["session"] == "agy-695c90f0" for item in ledger["suppressed"])
+
+
+@pytest.mark.parametrize("stop_mode", ["handoff", "card_close", "close_on_done"])
+def test_stop_act_opencode_handoff_and_card_close_survive_reconcile_and_settle_after_turn(
+    lifecycle, store, external, stop_mode: str,
+) -> None:
+    """Defect A ([ap:MTAN2E] rev 2): OpenCode act stops survive mid-stop reconcile and settle after the turn ends."""
+    from engine.state import seat_write_modules
+
+    prog = f"[ap:SA{stop_mode[:4].upper()}]"
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO programs(id, kind, title, started_at, started_by, excluded_families, lifecycle) "
+            "VALUES (?, 'full', 'Stop Act Proof', ?, 'ses_pri', '[]', 'open')",
+            (prog, NOW - 500),
+        )
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, role, holds_seat, seat, seat_number, covered_seq, close_on_done,
+                started_at, program_kind, live_state, last_activity_at
+            ) VALUES ('ses_pri', 'opencode', 'manager', 1, 'role:primary', 1, 0, 0, ?, 'freestanding', 'running', ?)""",
+            (NOW - 500, NOW - 10),
+        )
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, program, role, holds_seat, seat, seat_number, covered_seq, close_on_done,
+                started_at, program_kind, live_state, last_activity_at
+            ) VALUES ('ses_out', 'opencode', ?, 'conductor', 1, ?, 1, 0, ?, ?, 'program', 'running', ?)""",
+            (prog, f"program:{prog}", 1 if stop_mode == "close_on_done" else 0, NOW - 400, NOW - 10),
+        )
+        if stop_mode == "handoff":
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, program, role, holds_seat, covered_seq, close_on_done,
+                    started_at, program_kind, live_state, last_activity_at
+                ) VALUES ('ses_succ', 'opencode', ?, 'conductor', 0, 0, 0, ?, 'program', 'running', ?)""",
+                (prog, NOW - 5, NOW - 5),
+            )
+            external.recent["ses_succ"] = [{"info": {"time": {"created": int(NOW * 1000)}}}]
+        else:
+            m_row, _ = messages.insert_message(
+                tx,
+                key=f"sa-input:{stop_mode}",
+                kind="steer",
+                sender="ses_pri",
+                to="ses_out",
+                body="Complete the assigned step.",
+                delivery="steer",
+                wake="now",
+                now=NOW - 20,
+            )
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'ses_out', passed_seq = 1, passed_at = ?, claims = 1 WHERE id = ?",
+                (NOW - 15, m_row["id"]),
+            )
+            mid = int(m_row["id"])
+
+    external.recent["ses_pri"] = [{"info": {"time": {"created": int(NOW * 1000)}}}]
+
+    if stop_mode == "handoff":
+        with store.write(seat_write_modules()) as tx:
+            sessions.seat(
+                tx,
+                seat=f"program:{prog}",
+                session="ses_succ",
+                expect_holder="ses_out",
+                first_input={
+                    "key": "sa-handoff-boot",
+                    "kind": "steer",
+                    "sender": "ses_pri",
+                    "body": "Handoff boot.",
+                    "delivery": "steer",
+                },
+                caller="ses_pri",
+                env={"OPENCODE_SESSION_ID": "ses_pri"},
+                handoff_close_outgoing=True,
+                now=NOW,
+            )
+    else:
+        sessions.stop(
+            store,
+            caller="ses_out",
+            covers=mid,
+            kind="done",
+            close=(stop_mode == "card_close"),
+            env={"OPENCODE_SESSION_ID": "ses_out"},
+            now=NOW,
+        )
+
+    stopped_row = _row(store, "ses_out")
+    assert stopped_row["live_state"] == "stopped"
+    assert stopped_row["stop_act_generation"] == 0
+    assert stopped_row["ended_by_act"] is True
+
+    # Tick 1 (mid-stop window, before oc_interrupt / native turn end): still active in OpenCode.
+    external.active["ses_out"] = {}
+    ledger1 = _pass(lifecycle, store, now=NOW + 5)
+    assert "ses_out" in ledger1["reconciled"]
+    reconciled_row = _row(store, "ses_out")
+    assert reconciled_row["live_state"] == "running"
+    assert reconciled_row["stop_act_generation"] == 0
+    assert reconciled_row["ended_by_act"] is True
+
+    # Tick 2 (300 s later, far below 10,800 s conductor idle limit): no longer active -> settles back to stopped.
+    external.active.clear()
+    external.recent_calls.clear()
+    external.recent["ses_out"] = [{"info": {"time": {"created": int((NOW + 5) * 1000)}}}]
+    ledger2 = _pass(lifecycle, store, now=NOW + 300)
+    assert "ses_out" in ledger2["reconciled"]
+    settled_row = _row(store, "ses_out")
+    assert settled_row["live_state"] == "stopped"
+    assert settled_row["stop_act_generation"] == 0
+    assert settled_row["ended_by_act"] is True
+    running_in_prog = {r["id"] for r in Room(store).running_sessions(program=prog, live=False)["items"]}
+    assert "ses_out" not in running_in_prog
+    assert external.stops == []
+    assert "ses_out" not in external.recent_calls
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ConnectionError("OpenCode socket refused."),
+        oc_client.OpenCodeError(503, "unavailable", "OpenCode temporarily down."),
+    ],
+)
+def test_stop_act_opencode_unreachable_observation_never_settles(
+    lifecycle, store, external, monkeypatch: pytest.MonkeyPatch, exc: Exception,
+) -> None:
+    """Defect A ([ap:MTAN2E] rev 2): failed oc_status stays not known with zero settlement and one Desk notice."""
+    _seed(store, "ses_pri_unr", engine="opencode", role="manager", seat="role:primary", activity=NOW)
+    _seed(store, "ses_unr_act", engine="opencode", role="conductor", activity=NOW)
+    with store.write(park_write_modules()) as tx:
+        sessions.mark_stopped(
+            tx, session="ses_unr_act", cause="act", by="ses_pri_unr",
+            env={"OPENCODE_SESSION_ID": "ses_pri_unr"}, now=NOW,
+        )
+    external.active["ses_unr_act"] = {}
+    external.recent["ses_pri_unr"] = [{"info": {"time": {"created": int(NOW * 1000)}}}]
+    _pass(lifecycle, store, now=NOW + 5)
+    assert _row(store, "ses_unr_act")["live_state"] == "running"
+    assert _row(store, "ses_unr_act")["stop_act_generation"] == 0
+    assert _row(store, "ses_unr_act")["ended_by_act"] is True
+
+    def fail_get(path: str, *args, **kwargs):
+        assert path == "/api/session/active"
+        raise exc
+
+    monkeypatch.setattr(oc_client, "oc_get", fail_get)
+    _pass(lifecycle, store, now=NOW + 300)
+    still = _row(store, "ses_unr_act")
+    assert still["live_state"] == "running"
+    assert still["stop_act_generation"] == 0
+    assert still["ended_by_act"] is True
+    date = datetime.fromtimestamp(NOW + 300, timezone.utc).date().isoformat()
+    notices = _desk_items(store, f"lifecycle-unsettled:opencode-server:{date}:unreachable")
+    assert len(notices) == 1 and notices[0]["kind"] == "notice"
+
+
+def test_stop_act_opencode_404_cause_gone_sets_no_stop_act(
+    lifecycle, store, external,
+) -> None:
+    """Defect A ([ap:MTAN2E] rev 2): OpenCode HTTP 404 (cause='gone') never sets stop_act_generation or ended_by_act."""
+    _seed(store, "ses_gone_404", engine="opencode", role="worker", activity=NOW - 10)
+    external.recent["ses_gone_404"] = oc_client.OpenCodeError(404, "not found", "Session deleted.")
+    _pass(lifecycle, store, now=NOW)
+    row = _row(store, "ses_gone_404")
+    assert row["live_state"] == "stopped"
+    assert row["stop_act_generation"] is None
+    assert row["ended_by_act"] is False
+    assert external.stops == []
+
+
+def test_stop_act_opencode_mail_and_settlement_serialization(
+    lifecycle, store, external, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect A ([ap:MTAN2E] rev 2): Mail pass_one and Phase 1 settlement preserve admission in every ordering."""
+    from engine.msg.worker import pass_one
+
+    _seed(store, "ses_pri_ser", engine="opencode", role="manager", seat="role:primary", activity=NOW)
+    _seed(store, "ses_adm_first", engine="opencode", role="conductor", activity=NOW)
+    _seed(store, "ses_settle_first", engine="opencode", role="conductor", activity=NOW)
+    _seed(store, "ses_race_tx", engine="opencode", role="conductor", activity=NOW)
+    with store.write(park_write_modules()) as tx:
+        for sid in ("ses_adm_first", "ses_settle_first", "ses_race_tx"):
+            sessions.mark_stopped(
+                tx, session=sid, cause="act", by="ses_pri_ser",
+                env={"OPENCODE_SESSION_ID": "ses_pri_ser"}, now=NOW,
+            )
+
+    # Reconcile all three to running while still active in OpenCode.
+    external.active.update({"ses_adm_first": {}, "ses_settle_first": {}, "ses_race_tx": {}})
+    external.recent["ses_pri_ser"] = [{"info": {"time": {"created": int(NOW * 1000)}}}]
+    _pass(lifecycle, store, now=NOW + 5)
+    for sid in ("ses_adm_first", "ses_settle_first", "ses_race_tx"):
+        row = _row(store, sid)
+        assert (row["live_state"], row["stop_act_generation"], row["ended_by_act"]) == ("running", 0, True)
+
+    sent_prompts: list[str] = []
+
+    def _deliver_oc(sid: str, body: str, delivery: Any = None, *, id: Any = None):
+        sent_prompts.append(sid)
+        return 200, {"id": id or f"msg_{len(sent_prompts)}"}
+
+    # (a) Admission before settlement: Mail pass_one clears stop_act_generation on reconciled-running row.
+    with store.write("state") as tx:
+        m_adm, _ = messages.insert_message(
+            tx, key="ser:adm-first", kind="steer", sender="ses_pri_ser",
+            to="ses_adm_first", body="New turn.", delivery="steer", wake="now", now=NOW + 10,
+        )
+    p_adm = pass_one(
+        store, m_adm["id"], halt_lock_path=tmp_path / "no-halt.lock",
+        opencode_prompt=_deliver_oc, read_proc=lambda *_a, **_kw: "alive",
+        capture_self_witness=lambda _c: {"pid": 100, "pid_start": 1, "boot_id": "b1"},
+        catalog={"models": {}, "rules": {}}, clock=lambda: NOW + 11,
+    )
+    assert p_adm["outcome"] == "passed", p_adm
+    adm_row = _row(store, "ses_adm_first")
+    assert (adm_row["live_state"], adm_row["stop_act_generation"], adm_row["ended_by_act"]) == ("running", None, False)
+
+    # (b) Settlement before admission + (c) inside-tx re-check race on ses_race_tx.
+    from engine.state import resume_write_modules
+
+    external.active.clear()
+    external.recent["ses_adm_first"] = [{"info": {"time": {"created": int((NOW + 290) * 1000)}}}]
+    external.recent["ses_race_tx"] = [{"info": {"time": {"created": int((NOW + 290) * 1000)}}}]
+    real_write = store.write
+    raced = {"done": False}
+
+    def racing_write(modules, *args, **kwargs):
+        if modules == "state" and not raced["done"]:
+            raced["done"] = True
+            with real_write(resume_write_modules()) as rtx:
+                sessions.mark_running(rtx, session="ses_race_tx", actor="engine", reconcile=False, now=NOW + 299)
+        return real_write(modules, *args, **kwargs)
+
+    monkeypatch.setattr(store, "write", racing_write)
+    _pass(lifecycle, store, now=NOW + 300)
+    monkeypatch.setattr(store, "write", real_write)
+
+    # ses_adm_first stayed running (admission won before tick).
+    assert (_row(store, "ses_adm_first")["live_state"], _row(store, "ses_adm_first")["ended_by_act"]) == ("running", False)
+    # ses_race_tx stayed running (concurrent admission observed inside settlement tx skipped settlement).
+    assert raced["done"] is True
+    race_row = _row(store, "ses_race_tx")
+    assert (race_row["live_state"], race_row["stop_act_generation"], race_row["ended_by_act"]) == ("running", None, False)
+    # ses_settle_first settled to stopped, then Mail pass_one immediately resumes it cleanly.
+    settled_row = _row(store, "ses_settle_first")
+    assert (settled_row["live_state"], settled_row["stop_act_generation"], settled_row["ended_by_act"]) == ("stopped", 0, True)
+
+    with store.write("state") as tx:
+        m_after, _ = messages.insert_message(
+            tx, key="ser:after-settle", kind="steer", sender="ses_pri_ser",
+            to="ses_settle_first", body="Resume after settlement.", delivery="steer", wake="now", now=NOW + 305,
+        )
+    p_after = pass_one(
+        store, m_after["id"], halt_lock_path=tmp_path / "no-halt.lock",
+        opencode_prompt=_deliver_oc, read_proc=lambda *_a, **_kw: "alive",
+        capture_self_witness=lambda _c: {"pid": 100, "pid_start": 1, "boot_id": "b1"},
+        catalog={"models": {}, "rules": {}}, clock=lambda: NOW + 306,
+    )
+    assert p_after["outcome"] == "passed", p_after
+    resumed_row = _row(store, "ses_settle_first")
+    assert (resumed_row["live_state"], resumed_row["stop_act_generation"], resumed_row["ended_by_act"]) == ("running", None, False)
+
+    # Subsequent tick with ses_settle_first inactive leaves the newly admitted session running.
+    external.recent["ses_settle_first"] = [{"info": {"time": {"created": int((NOW + 350) * 1000)}}}]
+    _pass(lifecycle, store, now=NOW + 360)
+    assert (_row(store, "ses_settle_first")["live_state"], _row(store, "ses_settle_first")["ended_by_act"]) == ("running", False)
