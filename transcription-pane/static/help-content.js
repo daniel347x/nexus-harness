@@ -5026,9 +5026,9 @@ window.opcHelpContent = {
             ],
             fields: [
               ['Not a second job, not a promotion', 'A request you make of a program is a follow-up. A request you did not make of it is a new job, however close its subject.'],
-              ['A sealed program', 'A [[seal|sealed]] program takes none until you reopen it: 🔓 Unseal in the App, or `oc.sh seal "[ap:ROOT]" --reopen`.'],
-              ['The status page', 'The steer may carry your words for the allocator in `--queue-note-file` (or `--queue-note` for a short note; `--queue-class`, `--queue-care-file`, `--queue-hold-file`), which adds or updates the program\'s entry. Delivered, the `follow-up [ap:F]:` line lifts a hold whose release is `resume`; `--keep-hold` keeps it.'],
-              ['Not the Follow-up of the Jobs tab', 'There, a follow-up is one more message to an idle agent (`oc.sh seat resume`). That is a tool a Conductor may use to run your request. {{jobs/follow-up|Follow-up}} · {{cd-next|The next worker}}'],
+              ['A sealed program', 'A [[seal|sealed]] program takes none until you reopen it: 🔓 Unseal in the App, or the current primary Manager\'s `oc.sh room reopen "[ap:ROOT]"`.'],
+              ['Allocator settings and holds', 'The steer takes no queue-overlay flags. Authorized allocator changes use its separate typed declaration or queue command; the status page is a one-way mirror. Mail delivery alone is not proof that a resume-release hold was lifted.'],
+              ['Not the Follow-up of the Jobs tab', 'For further work, send an actual Mail assignment to the eligible session: `oc.sh steer --sid SID --writes --file F`. `oc.sh seat resume SID` is a separate no-input act and does not change the recorded socket. {{jobs/follow-up|Follow-up}} · {{cd-next|The next worker}}'],
               ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *Follow-ups: Dan\'s next request*.'],
             ],
             fine: [

@@ -1547,7 +1547,9 @@ def test_quick_program_start_help_names_exclusions_and_separate_purpose() -> Non
 
 
 def test_follow_up_help_separates_generation_resume_from_input_delivery() -> None:
+    import oc_room
     import oc_seat
+    import oc_steer
 
     strings = _load_help_strings(entry_id="follow-up")
     text = "\n".join(strings)
@@ -1566,6 +1568,25 @@ def test_follow_up_help_separates_generation_resume_from_input_delivery() -> Non
         args = oc_seat.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh seat ")))
         assert args.cmd == "resume"
         assert not hasattr(args, "socket")
+
+    program_strings = _load_help_strings(entry_id="cd-r-followup")
+    sealed = program_strings[program_strings.index("A sealed program") + 1]
+    reopen_commands = re.findall(r"`(oc\.sh room reopen [^`]+)`", sealed)
+    assert reopen_commands
+    for command in reopen_commands:
+        args = oc_room.parser().parse_args(shlex.split(command.removeprefix("oc.sh room ")))
+        assert args.verb == "reopen" and args.target == "[ap:ROOT]"
+
+    assignment = program_strings[program_strings.index("Not the Follow-up of the Jobs tab") + 1]
+    commands = re.findall(r"`(oc\.sh steer [^`]+)`", assignment)
+    assert commands
+    for command in commands:
+        args = oc_steer.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh steer ")))
+        assert args.sid == "SID" and args.writes and args.file == "F"
+    assert "separate no-input act" in assignment
+    settings = program_strings[program_strings.index("Allocator settings and holds") + 1]
+    for removed in ("--queue-note", "--queue-class", "--queue-care-file", "--queue-hold-file", "--keep-hold"):
+        assert removed not in settings
 
 
 def test_prepass_help_uses_ordinary_dispatch_and_explicit_extension_inputs() -> None:
