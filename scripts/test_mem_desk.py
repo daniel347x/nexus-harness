@@ -1364,18 +1364,43 @@ def test_first_message_tight_multi_program_feed_rebudgets_cleanly_without_silent
 
     monkeypatch.setattr(manager_turns, "desk_feed", _spy_desk_feed)
 
-    # Create 4 items for the 4 programs, plus a large 90 KB desk_page so default ~108 KB feed triggers _select_desk_feed re-selection!
+    # Create 4 items for the 4 programs from real program sessions, plus a large 90 KB desk_page so default ~108 KB feed triggers _select_desk_feed re-selection!
+    from engine.state import programs as state_programs
+
+    with desk.store.write("state") as tx:
+        for sid, prog_id, title in (
+            ("ses_prog_cc", "[ap:PROGCC]", "Fixture program CC"),
+            ("ses_prog_dd", "[ap:PROGDD]", "Fixture program DD"),
+        ):
+            tx.execute(
+                """INSERT INTO sessions
+                   (id, engine, role, program, program_kind, seat, holds_seat, close_on_done, covered_seq, started_at)
+                   VALUES (?, 'opencode', 'conductor', ?, 'program', ?, 1, 0, 0, ?)""",
+                (sid, prog_id, f"program:{prog_id}", NOW / 1000),
+            )
+            state_programs.birth(
+                tx,
+                id=prog_id,
+                kind="full",
+                title=title,
+                started_by="ses_primary",
+                excluded_families=[],
+                env=PRIMARY_ENV,
+                now=NOW / 1000,
+            )
+
+    prog_senders = ("ses_prog_aa", "ses_prog_31", "ses_prog_cc", "ses_prog_dd")
     tight_page = "## DESK PAGE\n" + ("Standing Desk instruction — keep human context.\n" * 1850)  # ~90 KB
     tight_ids = [
         _insert_desk_message(
             desk.store,
             key=f"tight-feed:{idx}",
             kind="ask",
-            sender=f"program:{ph}",
+            sender=sender_sid,
             body=f"Item {idx} for {ph}: " + ("Please rule on this. " * 250),  # ~5.3 KB each -> 21 KB total
             passed_seq=400 + idx,
         )
-        for idx, ph in enumerate(prog_handles, start=1)
+        for idx, (ph, sender_sid) in enumerate(zip(prog_handles, prog_senders), start=1)
     ]
 
     # Dry-run with conversation=None (uses real _select_desk_feed -> manager_turns.desk_feed).
@@ -1425,7 +1450,7 @@ def test_first_message_tight_multi_program_feed_rebudgets_cleanly_without_silent
         assert all(p["body_complete"] is True for p in payloads)
 
     # Equal-input parity check: calling _select_desk_feed twice with identical inputs returns byte-identical feed.
-    eq_mid = _insert_desk_message(desk.store, key="tight-feed:eq", kind="ask", sender="program:[ap:PROGAA]", body="Short ask.", passed_seq=450)
+    eq_mid = _insert_desk_message(desk.store, key="tight-feed:eq", kind="ask", sender="ses_prog_aa", body="Short ask.", passed_seq=450)
     eq_items = oc_desk._preview_batch_items(oc_desk.Room.over(desk.store), desk.store, [eq_mid])
     f1 = oc_desk._select_desk_feed("DK-eq", "Desk-eq", "ses_eq", eq_items, cfg, modes(), ["[ap:PROGAA]"], desk_page=tight_page)
     f2 = oc_desk._select_desk_feed("DK-eq", "Desk-eq", "ses_eq", eq_items, cfg, modes(), ["[ap:PROGAA]"], desk_page=tight_page)
