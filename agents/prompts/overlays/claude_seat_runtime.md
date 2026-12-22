@@ -20,8 +20,9 @@ role, Workflowy and the work applies unchanged; this section adapts the harness.
   `mcp__workflowy__node`, `mcp__workflowy__anchor`, `mcp__workflowy__glimpse` and so on (the same
   prefix for each), with the same `{verb, params}` form; use each family's `describe` before
   guessing a nested payload. WebFetch and WebSearch reach the web; there is no OpenCode `subagent`,
-  `shell`, `read`, `grep` or `glob` tool. If the Workflowy or context tools are missing, say so in
-  one line and stop; never substitute another tool's result.
+  `shell`, `read`, `grep` or `glob` tool. Never substitute another tool's result if Workflowy or
+  context tools are missing; any failure stop still covers its delivered input via `oc.sh card`
+  (for Workflowy, follow **Missing Workflowy MCP stop** below when present).
 - **Bash:** paths are WSL paths (`/mnt/e/…`). There is no working-directory parameter: put
   `cd /absolute/path && …` in the same command. Give every command that may run long an explicit
   `timeout`.

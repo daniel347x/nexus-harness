@@ -57,7 +57,11 @@ runtime = "opencode"
 role = "worker"
 kind = "worker-doctrine"
 doctrine = "worker_doctrine"
-parts = [{ doc = "worker_doctrine" }]
+ending = "\n"
+parts = [
+  { doc = "worker_doctrine", trim = "rstrip_newlines" },
+  { path = "agents/prompts/fragments/missing_workflowy_mcp_stop.md", before = "\n\n", trim = "strip" },
+]
 [profiles.opencode_worker_doctrine.slots.worker_doctrine]
 worker_only_1 = "keep_default"
 worker_only_2 = "keep_default"
@@ -75,7 +79,11 @@ runtime = "opencode"
 role = "quick_worker"
 kind = "quick-worker-doctrine"
 doctrine = "quick_worker_doctrine"
-parts = [{ doc = "quick_worker_doctrine" }]
+ending = "\n"
+parts = [
+  { doc = "quick_worker_doctrine", trim = "rstrip_newlines" },
+  { path = "agents/prompts/fragments/missing_workflowy_mcp_stop.md", before = "\n\n", trim = "strip" },
+]
 [profiles.opencode_quick_doctrine.slots.quick_worker_doctrine]
 native_workdir = "keep_default"
 native_workflowy_tools = "keep_default"
@@ -141,6 +149,7 @@ parts = [
   { path = "agents/prompts/quick_worker.md", before = "\n\n---\n\n", trim = "strip", check_residuals = true },
   { doc = "quick_worker_doctrine", before = "\n\n---\n\n", trim = "strip" },
   { path = "agents/prompts/overlays/claude_seat_runtime.md", before = "\n\n---\n\n", trim = "strip" },
+  { path = "agents/prompts/fragments/missing_workflowy_mcp_stop.md", before = "\n\n", trim = "strip" },
   { path = "agents/prompts/overlays/claude_native_context_runtime.md", before = "\n\n" },
 ]
 [profiles.claude_quick_worker.slots.quick_worker_doctrine]
@@ -164,6 +173,7 @@ parts = [
   # Legacy assembly stripped before D-MARKERS removed the final worker-only end
   # comment. Its preceding blank line therefore survives in the frozen prompt.
   { path = "agents/prompts/overlays/claude_cast_runtime.md", before = "\n\n\n---\n\n", trim = "strip" },
+  { path = "agents/prompts/fragments/missing_workflowy_mcp_stop.md", before = "\n\n", trim = "strip" },
   { path = "agents/prompts/overlays/claude_native_context_runtime.md", before = "\n\n" },
 ]
 [profiles.claude_cast_worker.slots.worker_doctrine]
@@ -238,6 +248,7 @@ parts = [
   { path = "agents/prompts/overlays/agy_quick_preamble.md", trim = "strip" },
   { doc = "quick_worker_doctrine", before = "\n\n---\n\n", trim = "strip" },
   { path = "agents/prompts/overlays/agy_quick_runtime.md", before = "\n\n---\n\n", trim = "strip" },
+  { path = "agents/prompts/fragments/missing_workflowy_mcp_stop.md", before = "\n\n", trim = "strip" },
 ]
 [profiles.agy_quick_worker.slots.quick_worker_doctrine]
 native_workdir = { action = "replace", fragment = "agents/prompts/fragments/antigravity/quick_native_workdir.md" }
@@ -307,6 +318,7 @@ parts = [
   { path = "agents/prompts/overlays/claude_desk_preamble.md", trim = "strip" },
   { doc = "desk", before = "\n\n---\n\n", trim = "strip" },
   { path = "agents/prompts/overlays/claude_seat_runtime.md", before = "\n\n---\n\n", trim = "strip" },
+  { path = "agents/prompts/fragments/missing_workflowy_mcp_stop.md", before = "\n\n", trim = "strip" },
   { path = "agents/prompts/overlays/claude_native_context_runtime.md", before = "\n\n" },
 ]
 [profiles.claude_desk_run.slots.desk]
@@ -322,6 +334,7 @@ parts = [
   { path = "agents/prompts/overlays/agy_desk_preamble.md", trim = "strip" },
   { doc = "desk", before = "\n\n---\n\n", trim = "strip" },
   { path = "agents/prompts/overlays/agy_quick_runtime.md", before = "\n\n---\n\n", trim = "strip" },
+  { path = "agents/prompts/fragments/missing_workflowy_mcp_stop.md", before = "\n\n", trim = "strip" },
 ]
 [profiles.agy_desk_run.slots.desk]
 
@@ -358,7 +371,11 @@ runtime = "opencode"
 role = "desk_run"
 kind = "desk-run"
 doctrine = "desk"
-parts = [{ doc = "desk" }]
+ending = "\n"
+parts = [
+  { doc = "desk", trim = "rstrip_newlines" },
+  { path = "agents/prompts/fragments/missing_workflowy_mcp_stop.md", before = "\n\n", trim = "strip" },
+]
 [profiles.opencode_desk_run.slots.desk]
 
 [profiles.opencode_desk_grill]
@@ -381,6 +398,7 @@ parts = [
   { path = "agents/prompts/cast_worker.md", before = "\n\n---\n\n", trim = "strip", check_residuals = true },
   { doc = "worker_doctrine", before = "\n\n---\n\n", trim = "strip" },
   { path = "agents/prompts/overlays/agy_quick_runtime.md", before = "\n\n---\n\n", trim = "strip" },
+  { path = "agents/prompts/fragments/missing_workflowy_mcp_stop.md", before = "\n\n", trim = "strip" },
 ]
 [profiles.agy_cast_worker.slots.worker_doctrine]
 worker_only_1 = "keep_default"
@@ -389,7 +407,7 @@ worker_only_3 = "keep_default"
 worker_only_4 = "keep_default"
 worker_only_5 = "keep_default"
 worker_only_6 = "keep_default"
-native_workflowy_tools = { action = "replace", fragment = "agents/prompts/fragments/antigravity/quick_native_workflowy_tools.md" }
+native_workflowy_tools = { action = "replace", fragment = "agents/prompts/fragments/antigravity/worker_native_workflowy_tools.md" }
 native_grep_glob = { action = "replace", fragment = "agents/prompts/fragments/antigravity/quick_native_grep_glob.md" }
 native_context = { action = "replace", fragment = "agents/prompts/fragments/antigravity/quick_native_context.md" }
 native_oversized_output = { action = "replace", fragment = "agents/prompts/fragments/antigravity/quick_native_oversized_output.md" }

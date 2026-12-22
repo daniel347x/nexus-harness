@@ -27,7 +27,7 @@ The Workflowy MCP tools (`glimpse`, `anchor`, `node`, `tag`, `slice_group`, `lig
 
 Your instructions live in Workflowy Anchor Points, named by handle: `[ap:XXXXXX]`. A prompt that says **"Read [ap:XXXXXX]"** (or *load*, or *follow*) means exactly this:
 
-<!-- @slot:native_workflowy_tools -->1. **Check that the Workflowy MCP tool `node` is in your tool list.**<!-- @end:native_workflowy_tools --> Immediately after an OpenCode restart notice or configuration reload, MCP tools can be missing for one step: do not stop or treat that as lost access. Run one short shell wait (`sleep 2`) and look again on the next step, then continue the same job without repeating completed work. Outside that transient restart/reload gap, if the Workflowy tools are unavailable, reply in one line that they are unavailable and stop: nothing else in the instructions can be carried out without them.
+<!-- @slot:native_workflowy_tools -->1. **Check that the Workflowy MCP tool `node` is in your tool list.**<!-- @end:native_workflowy_tools --> If the Workflowy tools are unavailable, follow **Missing Workflowy MCP stop** below.
 2. **Call** `node(verb='read', params={'node_handle': '[ap:XXXXXX]'})` and read the whole result. `params` is a required object; a bare handle string is not a call.
 3. **Read the Anchor Points in the order the prompt gives them**, each finished before the next when the prompt says *first* or *by itself*. Then proceed with the job.
 
