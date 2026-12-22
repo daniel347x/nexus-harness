@@ -1459,33 +1459,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneV2ReadAloud,
   //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-read-aloud,
   //   kind=ast,
-  //   comment=Bridges phone V2 Conversation and Rounds clicks onto the shared opcReadAloud player using phoneResolved Refine settings. Today sends contextQuery {backend, id: sid} (causing 400 on Claude and Neon), keys conversation as sid, falls back to truncated excerpt from Rounds, and omits playlist/next.,
+  //   comment=Thin phone V2 host adapter delegating Conversation and Rounds clicks to shared opcReadAloud.openV2Turn (canonical conversationKey, unified {session} context, explicit sourceKind, full-text loadText, and phoneResolved Refine settings).,
   // ]
-  function phoneV2ReadAloud(turnOrItem) {
-    if (!globalThis.opcReadAloud?.open || !turnOrItem) return false;
-    const textBody=String(turnOrItem.text || turnOrItem.excerpt || '').trim();
-    if (!textBody) return false;
-    const sid=String(turnOrItem.session_id || activeV2SessionId() || '');
-    const engine=(typeof turnOrItem.engine === 'string' && turnOrItem.engine) || (typeof turnOrItem.runtime === 'string' && turnOrItem.runtime) ||
-      (state.target && mid(state.target) === sid ? engineOf(state.target) : state.viewing && v2CanonicalId(state.viewing) === sid ? engineOf(state.viewing) : null);
-    if (!engine || !sid) return false;
-    const backend=engine;
-    const msgId=(typeof turnOrItem.subject === 'string' && turnOrItem.subject.includes('@'))
-      ? turnOrItem.subject.split('@').slice(1).join('@') : String(turnOrItem.seq ?? '');
-    const contextQuery={backend,id:sid};
-    const who=turnOrItem.role === 'user' ? 'user' : 'assistant';
-    const whoName=state.viewing ? state.viewing.title : (state.target?.title || turnOrItem.session_name || 'Manager');
-    return globalThis.opcReadAloud.open({
-      backend,conversation:sid,message:msgId,part:'text',text:textBody,
-      time:turnOrItem.ts ? Math.floor(turnOrItem.ts/1000) : null,
-      speaker:who === 'user' ? 'the user' : 'the assistant ('+whoName+')',
-      title:[who === 'user' ? 'You' : whoName,turnOrItem.ts ? clockTime(turnOrItem.ts/1000) : ''].filter(Boolean).join(' · '),
-      contextQuery,
-      contextNote:contextQuery ? '' : 'no conversation context (this view has no conversation path)',
-      settings:()=>{ const r=phoneResolved(); return {provider:r.provider,model:r.model,
-        apiKey:(setting('refine_'+r.provider+'_api_key','') || '').trim(),
-        thinking:r.thinking,historyMode:r.historyMode,budgetKb:r.budget}; },
-    });
+  function phoneV2ReadAloud(turnOrItem, opts = {}) {
+    if (!globalThis.opcReadAloud?.openV2Turn || !turnOrItem) return false;
+    const host = {
+      doc: document,
+      marksClient: v2MarksClient,
+      activeSessionId: activeV2SessionId(),
+      engineFor: sid => (state.target && mid(state.target) === sid ? engineOf(state.target)
+        : state.viewing && v2CanonicalId(state.viewing) === sid ? engineOf(state.viewing) : null),
+      titleFor: (it, sid) => (state.viewing && v2CanonicalId(state.viewing) === sid ? state.viewing.title
+        : state.target && mid(state.target) === sid ? state.target.title
+        : it.session_name || state.viewing?.title || state.target?.title || 'Manager'),
+      settings: () => { const r = phoneResolved(); return { provider: r.provider, model: r.model,
+        apiKey: (setting('refine_' + r.provider + '_api_key', '') || '').trim(),
+        thinking: r.thinking, historyMode: r.historyMode, budgetKb: r.budget }; },
+    };
+    try { return globalThis.opcReadAloud.openV2Turn(turnOrItem, host, opts); }
+    catch (e) { if (e?.reason === 'engine_not_known') { notice(e.message, true); return false; } throw e; }
   }
   async function phoneV2OpenDecision(rulingId, anchorOrData) {
     if (!rulingId || !v2MarksClient) return;

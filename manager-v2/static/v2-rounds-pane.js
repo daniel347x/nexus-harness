@@ -707,6 +707,10 @@
           }
 
           if (typeof callbacks.onReadAloud === 'function') {
+            const rowReadAloudOpts = {
+              sourceKind: state.scope === 'all' ? 'starred' : 'conversation',
+              sessionId: state.scope === 'all' ? (it.session_id || null) : (state.sessionId || it.session_id || null),
+            };
             const abtn = doc.createElement('button');
             abtn.type = 'button';
             abtn.className = 'v2-mark-btn';
@@ -714,7 +718,7 @@
             abtn.title = 'Read aloud';
             abtn.onclick = e => {
               e.stopPropagation();
-              callbacks.onReadAloud(it);
+              callbacks.onReadAloud(it, rowReadAloudOpts);
             };
             acts.append(abtn);
           }

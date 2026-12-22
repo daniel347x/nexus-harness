@@ -442,10 +442,113 @@
     const query = original ? original.contextQuery : spec.contextQuery;
     const contextQuery = query ? { ...query, ...(!Object.hasOwn(query, 'before') && key ? { before: key.message } : {}) } : null;
     const time = rawTime(original ? original.time : spec.time);
-    const captured = { ...spec, time, contextQuery, ...(spec.document ? { document: { ...spec.document } } : {}) };
+    const text = typeof spec.text === 'string' ? spec.text : '';
+    const loadText = typeof spec.loadText === 'function' ? spec.loadText : null;
+    const captured = { ...spec, text, loadText, time, contextQuery, ...(spec.document ? { document: { ...spec.document } } : {}) };
     if (key) captured.native = { key, time, contextQuery, itemKey: original?.itemKey ?? spec.itemKey ?? null, readKey: original?.readKey ?? spec.readKey ?? null };
     else delete captured.native; // A generic document has semantic identity, not a fabricated native message/cursor.
     return captured;
+  }
+
+  // @beacon[
+  //   id=opc-read-aloud@readAloudOpenV2Turn,
+  //   slice_labels=opc-pane,opc-read-aloud,
+  //   kind=ast,
+  //   comment=Single pure V2 turn-to-spec translator (buildV2TurnSpec), canonical conversationKey (bare uuid for claude/antigravity, : for subagents, ses_ for opencode), shared AbortSignal-aware resolveText(target, signal), and thin openV2Turn wrapper shared by phone and desktop Chat/Rounds; requires explicit sourceKind ('conversation'|'starred') and never falls back to excerpt.,
+  // ]
+  function conversationKey(backend, sid) {
+    let key = String(sid || '').trim();
+    if (backend === 'claude' && key.startsWith('cc-')) key = key.slice(3);
+    else if (backend === 'antigravity' && key.startsWith('agy-')) key = key.slice(4);
+    return key.replace(/\//g, ':');
+  }
+  async function resolveText(target, signal) {
+    if (typeof target.text === 'string' && target.text.trim()) return target.text;
+    if (typeof target.loadText !== 'function') throw plain('Read Aloud: message text is unavailable.');
+    const loaded = await target.loadText(signal);
+    if (signal?.aborted) throw plain('cancelled', { name: 'AbortError' });
+    const text = typeof loaded === 'string' ? loaded : '';
+    if (!text.trim()) throw plain('Read Aloud: loaded message text was empty.');
+    return text;
+  }
+  function buildV2TurnSpec(turnOrItem, host = {}, opts = {}) {
+    if (!turnOrItem) return null;
+    const sourceKind = opts?.sourceKind;
+    if (sourceKind !== 'conversation' && sourceKind !== 'starred') {
+      throw plain('Read Aloud requires explicit sourceKind ("conversation" or "starred")');
+    }
+    const activeSid = typeof host?.activeSessionId === 'function' ? host.activeSessionId() : host?.activeSessionId;
+    const sid = String(turnOrItem.session_id || opts.sessionId || activeSid || '').trim();
+    const rawEngine = (typeof turnOrItem.runtime === 'string' && turnOrItem.runtime)
+      || (typeof turnOrItem.engine === 'string' && turnOrItem.engine)
+      || (typeof host?.engineFor === 'function' ? host.engineFor(sid) : null);
+    const normEngine = typeof rawEngine === 'string' ? rawEngine.trim().toLowerCase() : '';
+    const backend = normEngine === 'neon' ? 'antigravity'
+      : (normEngine === 'claude' || normEngine === 'opencode' || normEngine === 'antigravity' ? normEngine : null);
+    if (!backend) throw plain('Read Aloud: session engine not known for ' + (sid || 'this turn'), { reason: 'engine_not_known' });
+    if (!sid) throw plain('Read Aloud: session id not known for this turn');
+    const subject = typeof turnOrItem.subject === 'string' ? turnOrItem.subject : '';
+    const atIdx = subject.indexOf('@');
+    const msgId = atIdx >= 0 ? subject.slice(atIdx + 1)
+      : (typeof turnOrItem.native_turn_id === 'string' && turnOrItem.native_turn_id
+        ? turnOrItem.native_turn_id
+        : (turnOrItem.seq !== undefined && turnOrItem.seq !== null ? String(turnOrItem.seq) : ''));
+    if (!msgId) throw plain('Read Aloud: message id not known for ' + sid);
+    const part = typeof opts.part === 'string' && opts.part.trim() ? opts.part.trim() : 'text';
+    const tsNum = typeof turnOrItem.ts === 'number' ? turnOrItem.ts
+      : (typeof turnOrItem.ts === 'string' && turnOrItem.ts.trim() ? Number(turnOrItem.ts) : NaN);
+    const time = Number.isFinite(tsNum) && tsNum > 0 ? Math.floor(tsNum / 1000) : null;
+    const who = turnOrItem.role === 'user' ? 'user' : 'assistant';
+    const label = (typeof host?.titleFor === 'function' ? host.titleFor(turnOrItem, sid) : null) || turnOrItem.session_name || sid;
+    const speaker = who === 'user' ? 'the user' : (label ? 'the assistant (' + label + ')' : 'the assistant');
+    const title = [label, who === 'user' ? 'You' : 'Assistant', time !== null ? localDate(time) : ''].filter(Boolean).join(' · ');
+    const directText = typeof opts.text === 'string' && opts.text.trim() ? opts.text
+      : (typeof turnOrItem.text === 'string' && turnOrItem.text.trim() ? turnOrItem.text : '');
+    let loadText = null;
+    if (!directText) {
+      const marksClient = host?.marksClient || null;
+      const fetchV2 = (path, signal) => (marksClient && typeof marksClient.fetchJson === 'function')
+        ? marksClient.fetchJson(path, { signal })
+        : api('GET', path, null, signal);
+      if (sourceKind === 'conversation') {
+        loadText = async signal => {
+          const data = await fetchV2('/api/v2/sessions/' + encodeURIComponent(sid) + '/turns/' + encodeURIComponent(msgId), signal);
+          const body = data?.turn?.text ?? data?.text;
+          if (typeof body !== 'string' || !body.trim()) throw plain('Read Aloud: full message text unavailable.');
+          return body;
+        };
+      } else {
+        loadText = async signal => {
+          const noteId = subject.startsWith('turn:') ? subject.slice('turn:'.length) : (sid + '@' + msgId);
+          const encodedId = String(noteId).split('/').map(encodeURIComponent).join('/');
+          const data = await fetchV2('/api/v2/notes/turn/' + encodedId + '?include_captured=1', signal);
+          const body = data?.note?.captured_body?.text;
+          if (typeof body !== 'string' || !body.trim()) throw plain('Read Aloud: saved text unavailable for this starred item.');
+          return body;
+        };
+      }
+    }
+    return {
+      ...(host?.doc ? { doc: host.doc } : {}),
+      backend,
+      conversation: conversationKey(backend, sid),
+      message: msgId,
+      part,
+      text: directText,
+      ...(loadText ? { loadText } : {}),
+      time,
+      speaker,
+      title,
+      ...(typeof turnOrItem.item_key === 'string' && turnOrItem.item_key ? { itemKey: turnOrItem.item_key } : {}),
+      contextQuery: sourceKind === 'conversation' ? { session: sid } : null,
+      contextNote: sourceKind === 'starred' ? 'without the conversation (a starred item)' : '',
+      ...(host?.settings ? { settings: host.settings } : {}),
+      ...(opts.playlist ? { playlist: opts.playlist } : {}),
+    };
+  }
+  function openV2Turn(turnOrItem, host, opts) {
+    const spec = buildV2TurnSpec(turnOrItem, host, opts);
+    return spec ? open(spec) : false;
   }
   // @beacon[
   //   id=opc-pane@readAloudPlaylist,
@@ -735,7 +838,7 @@
   //   id=opc-pane@readAloudPrepare,
   //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
-  //   comment=One bounded future reading with the listening session's explicit voice when supplied: preserve the full requested key/source while a long uncached native source normalizes once to A4's first section. A complete saved reading wins without rewriting. Warm only part zero; readiness does not suspend rewrite passes. No open/jump/mark mutation; cancel drops only unhanded preparation-started work; aborted jobs are never reused.,
+  //   comment=One bounded future reading with the listening session's explicit voice when supplied: resolves missing full text via shared resolveText(spec, signal) fenced on abort/active, preserves the full requested key/source while a long uncached native source normalizes once to A4's first section. A complete saved reading wins without rewriting. Warm only part zero; readiness does not suspend rewrite passes. No open/jump/mark mutation; cancel drops only unhanded preparation-started work; aborted jobs are never reused.,
   // ]
   function prepare(spec, active = () => true, voiceChoice = null) {
     spec = captureSpec(spec);
@@ -752,6 +855,12 @@
       job.replies.add(land); job.promise.then(() => { job.replies.delete(land); resolve(job.reply); }, () => { job.replies.delete(land); resolve(null); });
     });
     const done = (async () => {
+      if (!spec.document && (!spec.text || !spec.text.trim())) {
+        const loadedText = await resolveText(spec, controller.signal);
+        if (controller.signal.aborted || !active()) return null;
+        spec.text = loadedText;
+      }
+      if (controller.signal.aborted || !active()) return null;
       const held = liveJob(key);
       if (held) return warm(await firstPass(held));  // already rewriting (a player opened on it): its own
       const got = spec.document && !spec[SECTION] ? { found: false } : await api('GET', '/api/read-aloud/item?' + new URLSearchParams(itemKey(spec)), null, controller.signal);
@@ -792,17 +901,18 @@
   //   id=opc-pane@readAloudPlayer,
   //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
-  //   comment=One generation-pinned audio/load/timeline owner with bounded URLs and explicit per-request voice. Live switches keep block and fractional position using the new source duration; voice epochs and playback tickets reject obsolete audio. New voices discard old measurements. Pause close recovery and playlist intent retain their owners; ordinary zero-offset blocks do not await metadata. Every audible play retains microphone/session handoff and only genuine body completion reaches playlist policy.,
+  //   comment=One generation-pinned audio/load/timeline owner with bounded URLs, ticket-scoped waitingPlay, source-bound dur()/resumeOffset(), synchronous audio.load() on ended/error reset, explicit per-request voice, and honest event-only recovery. Zero-offset play skips metadata wait ([ap:4CSY6G]) and skips currentTime on new src; load(i)===null fails cleanly; -10s/+10s clamp cleanly. Pause close recovery and playlist intent retain their owners; only genuine body completion reaches playlist policy.,
   // ]
   function createPlayer(view, item) {
     const audio = view.audio, count = () => item.chunks.length;
     const generation = { createdAt: item.createdAt, sourceHash: item.sourceHash };
     // intent: whether the switch in progress (switching) will play; a skip or seek made during it keeps that intent.
     // more: the rewrite is still adding parts; held: playback reached the end of what is ready ({play}: carry on by itself).
-    const P = { index: 0, offset: 0, playing: false, ended: false, switching: false, intent: false, ticket: 0, destroyed: false, loaded: new Map(), pending: new Map(),
+    const P = { index: 0, offset: 0, playing: false, ended: false, switching: false, intent: false, ticket: 0, waitingPlay: 0, destroyed: false, loaded: new Map(), pending: new Map(),
       more: item.complete === false, failed: false, held: null, audible: null, ahead: null, started: false, interrupted: null,
       voiceId: view.voiceChoice?.voiceId || null, targetVoice: view.voiceChoice || item.voice || view.config || null,
       activeVoice: item.voice || view.config || null, voiceVersion: 0, fraction: null, rollback: null };
+    const waiting = () => P.waitingPlay === P.ticket;
     const clearTimings = chunk => { delete chunk.seconds; delete chunk.measured; chunk.cached = false; };
     if (P.voiceId && P.voiceId !== item.voice?.voiceId) item.chunks.forEach(clearTimings);
     const of = i => 'part ' + (i + 1) + ' of ' + count() + (P.more ? '+' : '');
@@ -815,13 +925,14 @@
     const length = i => known(i) || item.chunks[i].chars / cps();
     const startOf = i => { let t = 0; for (let j = 0; j < i; j++) t += length(j); return t; };
     const total = () => startOf(count());
-    const position = () => startOf(P.index) + (P.switching ? P.offset : (audio.currentTime || 0));
+    const position = () => startOf(P.index) + (P.switching ? Math.max(0, P.offset) : Math.max(0, audio.currentTime || 0));
     const currentSource = () => P.audible === P.index && audio.src === P.loaded.get(P.index)?.url;
+    const resumeOffset = () => (currentSource() && !P.switching && Number.isFinite(audio.currentTime) && audio.currentTime > 0 ? audio.currentTime : Math.max(0, P.offset));
     function measure() {
-      if (!currentSource() || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+      if (!currentSource() || audio.readyState < 1 || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
       const chunk = item.chunks[P.index], entry = P.loaded.get(P.index);
       if (!chunk.measured) { chunk.seconds = audio.duration; chunk.measured = true; }
-      entry.seconds = known(P.index);
+      if (entry) entry.seconds = known(P.index);
     }
     const measured = () => { if (!P.destroyed) { measure(); view.paint(); } };
     audio.addEventListener?.('loadedmetadata', measured);
@@ -864,10 +975,12 @@
       P.pending.set(i, promise);
       try { return await promise; } finally { if (P.pending.get(i) === promise) P.pending.delete(i); }
     }
-    async function playFrom(i, offset = 0, play = true, interrupt = false, lead = null, fraction = null) {
+    async function playFrom(i, offset = 0, play = true, interrupt = false, lead = null, fraction = null, forceReload = false) {
       const playback = view.interruptCue?.(false);
       const ticket = ++P.ticket;
-      P.index = i; P.fraction = fraction; P.offset = fraction === null ? offset : fraction * length(i);
+      const wantFraction = fraction !== null;
+      offset = Math.max(0, offset);
+      P.index = i; P.fraction = fraction; P.offset = !wantFraction ? offset : fraction * length(i);
       P.ended = false; P.switching = true; P.intent = play; P.held = null;
       if (interrupt) { audio.pause(); P.playing = false; }
       trim();
@@ -879,35 +992,42 @@
           entry = await load(i);
         }
         if (ticket !== P.ticket || P.destroyed) return;
+        if (!entry) throw plain('Audio part ' + (i + 1) + ' could not be loaded.');
         if (lead) await view.speakLead?.(lead, playback);
         if (ticket !== P.ticket || P.destroyed) return;
         play = P.intent;
-        // A target past this part's real end (a skip or seek made from estimated lengths) carries into the next part.
-        const past = () => entry.seconds && offset >= entry.seconds;
-        if (past() && i + 1 < count()) return playFrom(i + 1, offset - entry.seconds, play);
-        if (audio.src !== entry.url) { P.audible = i; P.started = false; audio.src = entry.url; }
+        // Pre-swap past() checks strictly index i's own metadata, never audio.duration from the previous source.
+        const preDur = known(i) || entry.seconds;
+        if (preDur && offset >= preDur && i + 1 < count()) return playFrom(i + 1, offset - preDur, play);
+        const wasEnded = !!audio.ended, hasError = !!audio.error, srcChanged = audio.src !== entry.url;
+        if (srcChanged) { P.audible = i; P.started = false; audio.src = entry.url; }
+        const needLoad = (srcChanged && wasEnded) || forceReload || (!srcChanged && (wasEnded || hasError));
+        if (needLoad) { P.audible = i; P.started = false; try { audio.load?.(); } catch (_) {} }
         // A normal block starts at zero. Calling play first lets WebKit activate loading in the background; waiting
-        // for loadedmetadata first can leave an ended element with no new play request at all. Nonzero seeks still
-        // need metadata before assigning their exact position, and paused preparation never starts speech.
-        if ((offset > 0 || fraction !== null || !play) && audio.readyState < 1 && !audio.error) await metadata(audio);
+        // for loadedmetadata first can leave an ended element with no new play request at all ([ap:4CSY6G]). Nonzero
+        // seeks still need metadata before assigning their exact position, and paused preparation never starts speech.
+        if ((offset > 0 || wantFraction || !play) && audio.readyState < 1 && !audio.error) await metadata(audio);
         if (ticket !== P.ticket || P.destroyed) return;
         play = P.intent;
         // A refetch must not replace a previously measured duration with the server's MP3 byte estimate.
         measure();
-        if (fraction !== null) offset = fraction * (known(i) || entry.seconds || length(i));
+        const postDur = known(i) || entry.seconds || (currentSource() && audio.readyState >= 1 && Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null);
+        if (wantFraction) offset = fraction * (postDur || length(i));
         P.offset = offset; P.fraction = null;
         P.activeVoice = P.targetVoice;
         view.voiceReady?.(P.activeVoice);
-        if (past()) {
-          if (i + 1 < count()) return playFrom(i + 1, offset - entry.seconds, play);
+        if (postDur && offset >= postDur) {
+          if (i + 1 < count()) return playFrom(i + 1, offset - postDur, play);
           // Past the very end by seek/skip: finish or hold, but never report a genuinely played end.
           audio.pause();
-          try { audio.currentTime = entry.seconds; } catch (_) {}
+          try { audio.currentTime = postDur; } catch (_) {}
           P.switching = false; P.playing = false;
           return P.more ? hold(play, true) : finished();
         }
-        try { audio.currentTime = Math.max(0, Math.min(offset, (entry.seconds || offset) - 0.05)); } catch (_) {}
-        audio.defaultPlaybackRate = audio.playbackRate = view.rate; // a new src resets playbackRate to the default (Safari)
+        if (!(srcChanged && offset === 0 && !wantFraction)) {
+          try { audio.currentTime = Math.max(0, Math.min(offset, postDur ? Math.max(0, postDur - 0.05) : offset)); } catch (_) {}
+        }
+        audio.defaultPlaybackRate = audio.playbackRate = view.rate; // a new src/load resets playbackRate to default (Safari)
         P.switching = false;
         if (play) await startAudio(ticket);
         else { P.switching = false; P.playing = false; view.ready('Paused · ' + of(i)); }
@@ -923,9 +1043,9 @@
       }
     }
     async function startAudio(ticket) {
-      P.waitingPlay = true;
+      P.waitingPlay = ticket;
       try {
-        await playAudio(audio, () => ticket === P.ticket && !P.destroyed && P.intent, () => { P.waitingPlay = false; });
+        await playAudio(audio, () => ticket === P.ticket && !P.destroyed && P.intent, () => { if (P.waitingPlay === ticket) P.waitingPlay = 0; });
         if (ticket !== P.ticket || P.destroyed) return;
         if (!P.intent) audio.pause(); // a deliberate pause also wins an already-pending play promise
         P.playing = !audio.paused;
@@ -939,7 +1059,7 @@
           P.interrupted = 'play';
           view.ready('Playback interrupted · returns with this page; ▶ retries if the browser needs a tap');
         } else { P.intent = false; P.interrupted = null; view.fail(error); }
-      } finally { if (ticket === P.ticket && !P.destroyed) { P.waitingPlay = false; view.paint(); } }
+      } finally { if (P.waitingPlay === ticket) P.waitingPlay = 0; if (ticket === P.ticket && !P.destroyed) view.paint(); }
     }
     // played: the reading genuinely played out (its last part ended while playing, or a playing hold met a complete
     // rewrite), not a skip/seek, paused hold or failed/cancelled generation. Failure is sticky across later ends/replay;
@@ -1008,8 +1128,10 @@
     audio.onended = ended;
     audio.onpause = () => {
       // Media events are queued. An old source's pause can arrive after the next source has started.
-      if (!P.destroyed && !P.switching && audio.paused && !audio.ended && currentSource()) {
-        P.playing = false; if (P.intent) P.interrupted = 'pause'; view.paint();
+      if (!P.destroyed && !P.switching && audio.paused && currentSource()) {
+        P.playing = false;
+        if (P.intent && !audio.ended) P.interrupted = 'pause';
+        view.paint();
       }
     };
     audio.onplay = () => {
@@ -1029,12 +1151,20 @@
     function resume() {
       if (P.destroyed) return;
       view.interruptCue?.();
+      const interrupted = P.interrupted;
       P.intent = true; P.interrupted = null;
       if (P.held) { P.held.play = true; view.status('Waiting for the next part of the rewrite…'); view.paint(); return; }
-      if (P.switching || P.waitingPlay) { view.paint(); return; }
-      if (P.playing && !audio.paused) return;
-      if (P.ended) return run(playFrom(0));
-      if (!currentSource()) return run(playFrom(P.index, P.offset));
+      if (P.switching || waiting()) { view.paint(); return; }
+      if (P.playing && !audio.paused && !audio.ended) return;
+      if (P.ended) return run(playFrom(0, 0, true, false, null, null, true));
+      if (audio.ended && currentSource()) {
+        if (P.index + 1 < count()) return run(playFrom(P.index + 1, 0, true));
+        if (P.more) return hold(true);
+        return run(playFrom(0, 0, true, false, null, null, true));
+      }
+      if (!currentSource() || !!audio.error || interrupted === 'load' || interrupted === 'play' || (!P.started && audio.paused && audio.readyState === 0)) {
+        return run(playFrom(P.index, resumeOffset(), true, true, null, null, true));
+      }
       audio.defaultPlaybackRate = audio.playbackRate = view.rate;
       run(startAudio(P.ticket).then(prefetch));
     }
@@ -1042,13 +1172,20 @@
     //   id=opc-pane@readAloudRecoverPlayback,
     //   slice_labels=opc-pane,opc-read-aloud,
     //   kind=ast,
-    //   comment=Event-driven recovery only: a foreground return resumes an intended paused source at its current position or retries the captured interrupted load target. No timer replay no producer restart and no new element. Paused finished held switching closed and superseded work is not replayed; a real end continues through the ordinary completion owner.,
+    //   comment=Event-driven recovery only (visibilitychange, pageshow, audioSession interrupted->active): advances an ended current source, reloads errored/unloaded sources at resumeOffset(), or resumes an interrupted paused source at its current position. No timer replay, no producer restart, and never overrides Pause or Stop.,
     // ]
     function recover() {
-      if (P.destroyed || !P.intent || P.ended || P.held || P.switching || P.waitingPlay || P.recovering === P.ticket) return;
-      if (audio.ended && P.started && currentSource()) return ended();
-      if (!audio.paused && !P.interrupted) return;
-      const work = P.interrupted === 'load' || !currentSource() ? playFrom(P.index, P.offset) : startAudio(P.ticket).then(prefetch);
+      if (P.destroyed || !P.intent || P.ended || P.held || P.switching || waiting() || P.recovering === P.ticket) return;
+      if (audio.ended && currentSource()) {
+        if (P.started) return ended();
+        if (P.index + 1 < count()) return run(playFrom(P.index + 1, 0, true));
+        if (P.more) return hold(true);
+        return finished(false);
+      }
+      if (!audio.paused && !P.interrupted && !audio.error) return;
+      const work = (!currentSource() || !!audio.error || P.interrupted === 'load')
+        ? playFrom(P.index, resumeOffset(), true, false, null, null, true)
+        : startAudio(P.ticket).then(prefetch);
       const ticket = P.recovering = P.ticket;
       run(work.finally(() => { if (P.recovering === ticket) P.recovering = null; }));
     }
@@ -1084,7 +1221,7 @@
         view.paint();
       },
       toggle() {
-        if (P.switching || P.waitingPlay || P.held ? P.intent : P.playing) pause(); else resume();
+        if (P.switching || waiting() || P.held ? P.intent : (P.playing && !audio.ended)) pause(); else resume();
       },
       restart() { view.interruptCue?.(); run(playFrom(0, 0, true)); },
       seek(seconds) {
@@ -1099,17 +1236,23 @@
       // while more is coming).
       skip(delta) {
         view.interruptCue?.();
-        let i = P.index, at = (P.switching ? P.offset : audio.currentTime || 0) + delta;
+        if (P.ended && delta > 0) return;
+        let i = P.index, at = (P.switching ? Math.max(0, P.offset) : (P.ended ? length(P.index) : Math.max(0, audio.currentTime || 0))) + delta;
         while (at < 0 && i > 0) { i--; at += length(i); }
         while (i + 1 < count() && known(i) && at >= known(i)) { at -= known(i); i++; }
         run(playFrom(i, Math.max(0, at), wants()));
       },
-      jump(i) { view.interruptCue?.(); run(playFrom(Math.max(0, Math.min(count() - 1, i)), 0, true, true)); },
+      jump(i) {
+        view.interruptCue?.();
+        const target = Math.max(0, Math.min(count() - 1, i));
+        const forceReload = P.loaded.get(target)?.url === audio.src && (audio.ended || !!audio.error || (!P.started && audio.paused && audio.readyState === 0));
+        run(playFrom(target, 0, true, true, null, null, forceReload));
+      },
       rate(r) { audio.defaultPlaybackRate = audio.playbackRate = r; },
       destroy() {
         if (P.destroyed) return;
         view.interruptCue?.();
-        P.destroyed = true; P.ticket++;
+        P.destroyed = true; P.ticket++; P.waitingPlay = 0;
         audio.removeEventListener?.('loadedmetadata', measured);
         audio.removeEventListener?.('durationchange', measured);
         audio.onended = audio.onpause = audio.onplay = null;
@@ -1191,7 +1334,7 @@
   //   id=opc-pane@readAloudPlayerVoice,
   //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
-  //   comment=Direct live voice picker uses the same account catalogue and serialized private settings writer as the save-only settings panels. Selection and inline status distinguish the active reading voice from pending synthesis or a separately saved preference. Catalogue save and switch failures stay explicit without blocking another choice.,
+  //   comment=Direct live voice picker uses the same account catalogue and serialized private settings writer as the save-only settings panels, diffing option signatures so 250ms ticks never rebuild <select> DOM. Selection and inline status distinguish the active reading voice from pending synthesis or a separately saved preference. Catalogue save and switch failures stay explicit without blocking another choice.,
   // ]
   function playerVoiceControl(view) {
     voicePreferenceUpdates();
@@ -1200,7 +1343,7 @@
     const refresh = element(doc, 'button', '↻', 'ra-voice-refresh', { type: 'button', 'aria-label': 'Reload account voices', title: 'Reload account voices' });
     const status = element(doc, 'div', '', 'ra-voice-status', { role: 'status' });
     box.append(select, refresh, status);
-    let settings = settingsSnapshot, listError = '', saveError = '', saving = 0;
+    let settings = settingsSnapshot, listError = '', saveError = '', saving = 0, optionSig = '';
     const name = voice => voice?.voiceName || voice?.voiceId || 'not yet loaded';
     function paint(got = settings) {
       if (got) settings = got;
@@ -1208,8 +1351,13 @@
       const chosen = view.voicePending || active || (settings && { voiceId: settings.voiceId, voiceName: settings.voiceName });
       const voices = (settings?.voices || []).slice();
       for (const v of [active, chosen]) if (v?.voiceId && !voices.some(x => x.id === v.voiceId)) voices.unshift({ id: v.voiceId, name: name(v) });
-      select.replaceChildren(...voices.map(v => { const o = element(doc, 'option', v.name || v.id); o.value = v.id; return o; }));
-      select.value = chosen?.voiceId || '';
+      const sig = voices.map(v => v.id + '\0' + (v.name || v.id)).join('\n');
+      if (sig !== optionSig) {
+        optionSig = sig;
+        select.replaceChildren(...voices.map(v => { const o = element(doc, 'option', v.name || v.id); o.value = v.id; return o; }));
+      }
+      const nextVal = chosen?.voiceId || '';
+      if (select.value !== nextVal) select.value = nextVal;
       select.disabled = !voices.length;
       const audible = active ? (view.player?.playing ? 'Playing: ' : 'Reading voice: ') + name(active) + '.' : 'Waiting for the reading.';
       status.textContent = [audible, view.voicePending ? 'Switching to ' + name(view.voicePending) + '…' : '',
@@ -1477,7 +1625,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
-  //   comment=One unlocked sheet and media element with a direct live voice picker beside phone output and in desktop playback. Explicit audition carries across sections and playlist handovers including voice-pinned preparation; a fresh open retains captured voice. Output details stay reachable. Save-only settings capture release route handoff recovery native intents cues and generation identity retain their existing owners.,
+  //   comment=One unlocked sheet and media element with synchronous unlock before optional AbortSignal-fenced resolveText, deferred beginLead() after /item hit or /context success, active-cue-preserving recoverPlayback, lower-bound clamped paint(), and direct option-diffed live voice picker. Explicit audition carries across sections and playlist handovers including voice-pinned preparation; a fresh open retains captured voice.,
   // ]
   // The optional playlist is the only new public adapter. Legacy next is normalized once; internal section state
   // is display/playback-only and never impersonates its captured native outer round. prepared is private handover state.
@@ -1606,7 +1754,7 @@
       play.disabled = !p && !planned; restart.disabled = !p && !planned; back.disabled = !p; forward.disabled = !p; seek.disabled = !p;
       play.textContent = p && p.playing ? '⏸' : '▶'; play.setAttribute('aria-label', p && p.playing ? 'Pause' : 'Play');
       if (!p) { time.textContent = '0:00 / 0:00'; return; }
-      const total = p.total(), at = Math.min(total, p.position());
+      const total = p.total(), at = Math.max(0, Math.min(total, p.position()));
       seek.max = String(Math.max(0.1, total).toFixed(1));
       if (!view.dragging) seek.value = String(at.toFixed(1));
       time.textContent = clock(view.dragging ? Number(seek.value) : at) + ' / ' + clock(total) + (p.more ? '+' : '');
@@ -1801,7 +1949,10 @@
       if (waitingLead) { URL.revokeObjectURL(waitingLead); waitingLead = null; }
       leadController = new AbortController();
       const controller = leadController;
+      let leadStarted = false;
       const beginLead = () => {
+        if (leadStarted) return;
+        leadStarted = true;
         const words = leadInsOn() ? leadInText(factsFor(target)) : '';
         lead = words ? cueAudio(words, controller.signal).then(url => {
           if (url && (view.closed || generation !== view.generation || !leadInsOn())) { URL.revokeObjectURL(url); return null; }
@@ -1809,21 +1960,26 @@
         }) : null;
       };
       lead = null;
-      if (!documentInput(target)) beginLead(); // an admitted source's first actual section, not a throwaway whole-source cue
       view.detach?.(); view.detach = null;
       view.startedAt = Date.now(); view.readyAt = null; view.item = null;
       showText(null); info.textContent = ''; jobLine(''); bare.hidden = true; regen.disabled = true; copy.disabled = true;
       view.paint();
       try {
+        if (!target.document && (!target.text || !target.text.trim())) {
+          if (typeof target.loadText === 'function') setState('Loading message text…');
+          const loadedText = await resolveText(target, controller.signal);
+          if (generation !== view.generation || view.closed || controller.signal.aborted) return;
+          target.text = loadedText;
+        }
         if (target.document && !target[SECTION]) { await admit(target, generation); return; }
         if (!regenerate && !liveJob(keyString(target))) {
           setState('Looking for a saved reading…');
           const got = await api('GET', '/api/read-aloud/item?' + new URLSearchParams(itemKey(target)));
-          if (generation !== view.generation) return;
+          if (generation !== view.generation || view.closed) return;
           view.config = got.config;
           // A reading whose rewrite stopped part-way (its page closed, a failure, Cancel) is rewritten again.
           if (got.found && got.item.complete !== false) {
-            if (documentInput(target)) beginLead(); // complete old long saved readings still replay as-is
+            beginLead();
             return show(got.item, got.config, generation, target);
           }
         }
@@ -1831,13 +1987,16 @@
         const job = rewrite(target, { noContext, replace: regenerate });
         job.handed = true; // Even an independently opened player takes a prepared rewrite over; close must not cancel it later.
         view.job = job;
+        // Defer beginLead() until /context succeeds (or immediately when no /context call will run) so failed /context bills zero /cue.
+        if (noContext || !target.contextQuery) beginLead();
         // Until the first pass lands the rewrite's progress is the status line; once the voice plays, the line beneath.
         const listen = (phase, text) => {
           if (generation !== view.generation) return;
+          if (phase === 'rewrite' || phase === 'save' || job.reply) beginLead();
           if (view.item) jobLine(text + (phase === 'rewrite' ? ' · More blocks become tappable when this pass arrives.' : '')); else setState(text);
           cancel.hidden = !['context', 'rewrite'].includes(phase);
         };
-        const land = reply => show(reply.item, reply.config, generation, target);
+        const land = reply => { beginLead(); show(reply.item, reply.config, generation, target); };
         job.listeners.add(listen); job.replies.add(land);
         const detach = () => { job.listeners.delete(listen); job.replies.delete(land); };
         view.detach = detach;
@@ -1851,7 +2010,7 @@
         jobLine('');
         show(reply.item, reply.config, generation, target);
       } catch (e) {
-        if (generation !== view.generation || view.closed) return;
+        if (generation !== view.generation || view.closed || controller.signal.aborted) return;
         if (e && e.contextFailed) bare.hidden = false;
         if (view.item) { // the passes already rewritten keep playing; the failure (or Cancel) is said beneath them
           view.player?.finish(false); jobLine((e && e.message) || String(e), 'error'); regen.disabled = false;
@@ -2055,7 +2214,7 @@
     const recoverPlayback = (resetPolicy = true) => {
       if (view.closed || doc.hidden) return;
       if (!view.handoff) applyAudioRoute(false, !!resetPolicy);
-      if (cue || pendingSpeech) view.interruptCue(false);
+      if ((cue || pendingSpeech) && audio.paused) view.interruptCue(false);
       view.player?.recover();
     };
     view.recoverPlayback = recoverPlayback;
@@ -2177,7 +2336,7 @@
     if (e.key === ROUTE_KEY || e.key === null) { routeChoice = null; if (current && !current.handoff) applyAudioRoute(); else paintRoutes(); }
   });
 
-  globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, prepare, ownSettings, ownThinking, itemKey, sha256, createPlayer,
+  globalThis.opcReadAloud = Object.freeze({ open, close, conversationKey, buildV2TurnSpec, openV2Turn, request, parts, rewrite, prepare, ownSettings, ownThinking, itemKey, sha256, createPlayer,
     settingsPanel, mountSettings, refineModels, withChoice, warnRewrite, splitPasses, continueHeadings, PASSES,
     audioRoute, chooseAudioRoute, applyAudioRoute,
     get current() { return current; }, get jobs() { return jobs; } });

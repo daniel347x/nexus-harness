@@ -1241,41 +1241,21 @@
     //   id=opc-read-aloud@desktopV2ReadAloud,
     //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-read-aloud,
     //   kind=ast,
-    //   comment=Bridges desktop V2 Conversation and Rounds clicks onto the shared opcReadAloud player. Today sends contextQuery {backend:'opencode', id:sid} for OpenCode and {backend, targetRef:state.target} when sameHostManager matches the selected live host Manager (checking curSid===sid and targetRef===state.target, including Neon which /context 400s; other non-OpenCode cases send null; /item 400s all Neon), keys conversation as bare uuid, passes time as ISO string instead of epoch seconds, falls back to Rounds excerpt, and omits playlist/next.,
+    //   comment=Thin desktop V2 host adapter delegating Conversation and Rounds clicks to shared opcReadAloud.openV2Turn (canonical conversationKey, unified {session} context for every live/archived engine, epoch-second time, explicit sourceKind, and full-text loadText).,
     // ]
-    function desktopV2ReadAloud(turnOrItem) {
-      if (!globalThis.opcReadAloud?.open || !turnOrItem) return false;
-      const textBody = String(turnOrItem.text || turnOrItem.excerpt || '').trim();
-      if (!textBody) return false;
-      const sid = turnOrItem.session_id || state.v2SelectedId || '';
+    function desktopV2ReadAloud(turnOrItem, opts = {}) {
+      if (!globalThis.opcReadAloud?.openV2Turn || !turnOrItem) return false;
       const curSid = v2CanonicalId(state.session);
-      const selected = !!state.session && curSid === sid;
-      const backend = selected ? engineOf(state.session) : (engineOf({ engine: turnOrItem.runtime, backend: turnOrItem.engine }) || null);
-      if (!backend) { notice('Read Aloud: session engine not known for ' + (sid || 'this turn'), true); return false; }
-      const convId = backend === 'opencode' ? sid : (selected ? (state.session.uuid || state.session.native_id || sid) : (turnOrItem.native_session_id || sid));
-      const msgId = (typeof turnOrItem.subject === 'string' && turnOrItem.subject.includes('@')) ? turnOrItem.subject.split('@').slice(1).join('@') : String(turnOrItem.seq ?? '');
-      const sameHostManager = !!state.session && !isOpenCode(state.session) && !archived(state.session)
-        && state.session.source === 'host' && role(state.session) === 'manager'
-        && ref(state.target) && state.session.targetRef === state.target
-        && !!sid && curSid === sid && hostBackend(state.session) === backend;
-      const contextQuery = backend === 'opencode' ? { backend: 'opencode', id: sid } : sameHostManager ? { backend, targetRef: state.target } : null;
-      const who = turnOrItem.role === 'user' ? 'user' : 'assistant';
-      const sessionLabel = (state.session && (!sid || curSid === sid)) ? sessionName(state.session) : (turnOrItem.session_name || sid);
-      const title = [sessionLabel, who === 'user' ? 'You' : 'Assistant', turnOrItem.ts ? fullTime(Math.floor(turnOrItem.ts / 1000)) : ''].filter(Boolean).join(' · ');
-      return globalThis.opcReadAloud.open({
+      const host = {
         doc,
-        backend,
-        conversation: convId || backend,
-        message: msgId,
-        part: 'text',
-        text: textBody,
-        time: turnOrItem.ts ? new Date(turnOrItem.ts).toISOString() : null,
-        speaker: who === 'user' ? 'the user' : 'the assistant',
-        title,
-        contextQuery,
-        contextNote: contextQuery ? '' : 'no conversation context (this view is not a main conversation path)',
+        marksClient: v2MarksClient,
+        activeSessionId: state.v2SelectedId || curSid || '',
+        engineFor: sid => (state.session && curSid === sid ? engineOf(state.session) : null),
+        titleFor: (it, sid) => (state.session && (!sid || curSid === sid) ? sessionName(state.session) : (it.session_name || sid)),
         settings: readAloudSettings,
-      });
+      };
+      try { return globalThis.opcReadAloud.openV2Turn(turnOrItem, host, opts); }
+      catch (e) { if (e?.reason === 'engine_not_known') { notice(e.message, true); return false; } throw e; }
     }
     function desktopV2InspectTool({ sessionId, turn, tool }) {
       const insp = parentEditor?.opcToolInspector;

@@ -31,7 +31,7 @@ function storage() {
 
 // The real createPlayer over a saved reading: URL create/revoke is instrumented, each loaded chunk has its own
 // measured audio duration, and a fetch, blob, metadata event or play() can be held and released by the test.
-function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true } = {}) {
+function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true, globals = null } = {}) {
   const estimates = seconds || Array.from({ length: parts }, () => 10);
   const measured = real || estimates;
 
@@ -78,13 +78,16 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
 
   class Audio {
     constructor() {
-      this._src = ''; this.readyState = 0; this.duration = NaN; this.currentTime = 0; this.paused = true;
+      this._src = ''; this.readyState = 0; this.duration = NaN; this._currentTime = 0; this.paused = true;
       this.ended = false; this.error = null; this.playbackRate = 1; this.defaultPlaybackRate = 1;
       this.listeners = {}; this.onended = null; this.onpause = null; this.onplay = null;
+      this.loads = 0; this.currentTimeSets = [];
     }
+    get currentTime() { return this._currentTime; }
+    set currentTime(value) { this.currentTimeSets.push({ value, src: this._src, readyState: this.readyState }); this._currentTime = value; }
     get src() { return this._src; }
     set src(value) {
-      this._src = value; this.readyState = 0; this.currentTime = 0; this.ended = false; this.paused = true;
+      this._src = value; this.readyState = 0; this._currentTime = 0; this.ended = false; this.paused = true;
       const chunk = urlChunk.get(value);
       this.duration = NaN;
       const fire = () => { this.readyState = 1; this.duration = chunk !== undefined && urlAudio.get(value).seconds != null ? urlAudio.get(value).seconds : NaN;
@@ -96,7 +99,7 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
     removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(other => other !== fn); }
     play() {
-      plays.push({ chunk: urlChunk.get(this.src), at: this.currentTime });
+      plays.push({ chunk: urlChunk.get(this.src), at: this.currentTime, ended: this.ended });
       if (playErrors.length) return Promise.reject(playErrors.shift());
       const go = () => { this.paused = false; this.ended = false; if (typeof this.onplay === 'function') this.onplay(); };
       if (playHolds > 0) { playHolds--; return new Promise(resolve => playWaiters.push({ resolve: () => { go(); resolve(); } })); }
@@ -105,7 +108,7 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
     }
     pause() { this.paused = true; }
     removeAttribute() { this._src = ''; this.readyState = 0; this.duration = NaN; }
-    load() {}
+    load() { this.loads += 1; this.ended = false; this.error = null; }
   }
 
   const audio = new Audio(), statuses = [], failures = [], highlights = [];
@@ -117,7 +120,7 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
     chunks: Array.from({ length: parts }, (_, index) => ({ text: 'Part ' + index + '.', chars: 450,
       seconds: estimates[index] == null ? null : estimates[index], cached: false })) };
 
-  const context = { btoa, localStorage: storage(), fetch, URL, URLSearchParams, setTimeout, clearTimeout };
+  const context = { btoa, localStorage: storage(), fetch, URL, URLSearchParams, setTimeout, clearTimeout, ...(globals || {}) };
   vm.createContext(context);
   vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + contextService + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
   const player = context.opcReadAloud.createPlayer(view, item);
@@ -671,4 +674,190 @@ test('U58 S7: incomplete growing holds resume on full-item growth; only genuinel
     r.player.destroy();
     assert.equal(r.liveCount(), 0);
   }
+});
+
+test('Piece (a): ticket-scoped waitingPlay never wedges Play when superseded during preparePlayback', async () => {
+  const gates = [];
+  const r = lifetimeRig({
+    parts: 3,
+    globals: {
+      opcDictation: {
+        preparePlayback: () => new Promise(resolve => gates.push(resolve)),
+      },
+    },
+  });
+  r.player.start();
+  await settle();
+  assert.equal(gates.length, 1, 'part 0 waiting in preparePlayback before beforePlay');
+
+  // Supersede with a paused seek(15) (part 1, play=false -> does NOT enter startAudio/beforePlay),
+  // then let stale part 0's preparePlayback resolve. On base code, boolean P.waitingPlay stays latched true forever!
+  r.player.pause();
+  r.player.seek(15);
+  await settle();
+  gates[0]();
+  await settle();
+  assert.deepEqual([r.player.index, r.player.playing], [1, false]);
+
+  // Pressing Play (toggle() -> resume()) must NOT be wedged by stale P.waitingPlay
+  r.player.toggle();
+  await settle();
+  assert.equal(gates.length, 2, 'Play entered startAudio instead of staying wedged on stale waitingPlay');
+  gates[1]();
+  await settle();
+  assert.equal(r.player.playing, true);
+  r.player.destroy();
+});
+
+test('Piece (a): audio.ended && !P.ended updates onpause and resume() advances instead of wedging Play', async () => {
+  const r = lifetimeRig({ parts: 3, seconds: [5, 5, 5] });
+  r.player.start();
+  await settle();
+  assert.deepEqual([r.player.index, r.player.playing], [0, true]);
+
+  // Simulate iOS/browser ended state where onended was missed so P.ended stayed false, and onpause fired
+  r.audio.currentTime = 5;
+  r.audio.paused = true;
+  r.audio.ended = true;
+  r.audio.onpause();
+  assert.equal(r.player.playing, false, 'onpause clears P.playing even when audio.ended is true');
+
+  const playsBefore = r.plays.length;
+  r.player.resume();
+  await settle();
+  assert.equal(r.player.index, 1, 'resume() advances to part 1 instead of calling play() on ended part 0');
+  assert.equal(r.player.playing, true);
+  assert.ok(r.plays.length > playsBefore);
+  assert.equal(r.plays.at(-1).chunk, 1);
+
+  // On the final part, audio.ended && !P.ended restarts from part 0 via forceReload
+  r.player.jump(2);
+  await settle();
+  r.audio.currentTime = 5;
+  r.audio.paused = true;
+  r.audio.ended = true;
+  r.audio.onpause();
+  const loadsBefore = r.audio.loads;
+  r.player.resume();
+  await settle();
+  assert.equal(r.player.index, 0, 'resume() on ended final part replays from part 0');
+  assert.equal(r.player.playing, true);
+  assert.ok(r.audio.loads > loadsBefore, 'forceReload called synchronous audio.load()');
+  r.player.destroy();
+});
+
+test('Piece (a): load(i) returning null surfaces a plain load error instead of TypeError into interrupted=load', async () => {
+  const r4 = lifetimeRig({ parts: 14 });
+  r4.holdBlob(1);
+  r4.player.start();
+  await settle(); // part 0 plays -> prefetches part 1 (held in blob)
+  r4.player.jump(12); // P.audible becomes 12, so retained(1) is false while pending.get(1) is still held
+  await settle();
+  // Release blob(1), let the inner async IIFE check !retained(1) and fulfill with null,
+  // while pending.get(1) is still in P.pending before finally deletes it, then jump(1) awaits that null result!
+  r4.releaseBlob(1);
+  for (let t = 0; t < 3; t++) await Promise.resolve();
+  r4.player.jump(1);
+  await settle();
+  assert.equal(r4.failures.length, 1, 'null load surfaced an explicit error');
+  assert.notEqual(r4.failures[0].name, 'TypeError', 'never throws TypeError dereferencing null.seconds');
+  assert.equal(r4.player.playing, false);
+  // Because it is not misclassified as interrupted=load, recover() does NOT loop-retry it
+  const fetchesAfter = r4.fetchCount(1);
+  r4.player.recover();
+  await settle();
+  assert.equal(r4.fetchCount(1), fetchesAfter, 'null load error does not set P.interrupted=load');
+  r4.player.destroy();
+});
+
+test('Piece (a) L2: forward skip from short part 0 into unmeasured longer part 1 never uses part 0 duration', async () => {
+  // Part 0 is short (3s); part 1 is unmeasured (seconds: null) with real duration 25s; part 2 is 10s
+  const r = lifetimeRig({ parts: 3, seconds: [3, null, 10], real: [3, 25, 10] });
+  r.player.start();
+  await settle();
+  assert.deepEqual([r.player.index, r.audio.duration], [0, 3]);
+
+  // Skip +10s from t=1 on part 0 -> offset 8s into part 1 (which is > part 0's 3s, < part 1's 25s)
+  r.audio.currentTime = 1;
+  r.player.skip(10);
+  await settle();
+  assert.equal(r.player.index, 1, 'part 0 duration (3s) must NOT skip unmeasured part 1 (25s)');
+  assert.equal(r.audio.currentTime, 8, 'lands at 8s inside part 1');
+  assert.equal(r.player.playing, true);
+  r.player.destroy();
+});
+
+test('Piece (a) L2: +10s on unmeasured final chunk clamps to end and +10s while already ended is a no-op', async () => {
+  const r = lifetimeRig({ parts: 1, seconds: [null], real: [5] });
+  r.holdNextMetadata(0);
+  r.player.start();
+  await settle();
+  assert.equal(r.player.index, 0);
+  assert.equal(r.player.playing, true, 'zero-offset play starts without awaiting metadata ([ap:4CSY6G])');
+
+  // Tap +10s while final chunk is still unmeasured (seconds: null, readyState: 0)
+  r.audio.currentTime = 2;
+  r.player.skip(10);
+  await settle();
+  r.releaseMetadata(0);
+  await settle();
+  assert.equal(r.player.playing, false, '+10s past unmeasured final chunk finishes cleanly');
+  assert.equal(r.endedCount(), 0, 'skip past end is not a genuine played end');
+  assert.match(r.statuses.at(-1), /^Finished/);
+
+  // +10s when already P.ended is a no-op at end
+  const playsBefore = r.plays.length;
+  const statusesBefore = r.statuses.length;
+  r.player.skip(10);
+  await settle();
+  assert.equal(r.plays.length, playsBefore, '+10s when already ended does not call play');
+  assert.equal(r.statuses.length, statusesBefore, '+10s when already ended is a no-op');
+  r.player.destroy();
+});
+
+test('Piece (a) L2/L7: interrupted partial play (14.2 s) resumes at 14.2 s on resume() and recover()', async () => {
+  const r = lifetimeRig({ parts: 2, seconds: [30, 30] });
+  r.player.start();
+  await settle();
+  assert.equal(r.player.playing, true);
+
+  // Play reaches 14.2s, then element errors (or load/play interrupts)
+  r.audio.currentTime = 14.2;
+  r.audio.paused = true;
+  r.audio.error = { code: 2 };
+  const loadsBefore = r.audio.loads;
+  r.player.recover();
+  await settle();
+  assert.ok(r.audio.loads > loadsBefore, 'recover() forceReloads errored element');
+  assert.equal(r.audio.currentTime, 14.2, 'recover() resumes at 14.2 s, not rewound to 0');
+  assert.equal(r.player.playing, true);
+
+  // Now simulate NotAllowedError / play interruption at 14.2s followed by user Play (resume())
+  r.audio.currentTime = 14.2;
+  r.audio.paused = true;
+  r.audio.error = { code: 3 };
+  const loadsBefore2 = r.audio.loads;
+  r.player.resume();
+  await settle();
+  assert.ok(r.audio.loads > loadsBefore2, 'resume() forceReloads broken element');
+  assert.equal(r.audio.currentTime, 14.2, 'resume() resumes at 14.2 s, not rewound to 0');
+  assert.equal(r.player.playing, true);
+  r.player.destroy();
+});
+
+test('Piece (a): zero-offset src swap skips currentTime assignment and calls audio.load() on ended element', async () => {
+  const r = lifetimeRig({ parts: 2, seconds: [5, 5] });
+  r.player.start();
+  await settle();
+  const setsOnPart0 = r.audio.currentTimeSets.filter(s => s.src === r.audio.src && s.readyState === 0);
+  assert.equal(setsOnPart0.length, 0, 'skips writing currentTime on new src at offset 0');
+
+  const loadsBefore = r.audio.loads;
+  r.finish(); // part 0 ends (audio.ended = true) -> transitions to part 1 (srcChanged && wasEnded)
+  await settle();
+  assert.equal(r.player.index, 1);
+  assert.ok(r.audio.loads > loadsBefore, 'calls synchronous audio.load() when swapping src from an ended element');
+  const setsOnPart1 = r.audio.currentTimeSets.filter(s => s.src === r.audio.src && s.readyState === 0);
+  assert.equal(setsOnPart1.length, 0, 'skips writing currentTime on part 1 new src at offset 0');
+  r.player.destroy();
 });

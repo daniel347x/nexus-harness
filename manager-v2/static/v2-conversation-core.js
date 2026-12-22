@@ -146,7 +146,7 @@
   //   id=opc-v2@patchTurnNode,
   //   slice_labels=opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Keyed in-place turn DOM builder and patcher: never replaces an unchanged turn element, patches streaming prose/thinking/tools/marks in place without collapsing open thinking details or open tool drawers, defers prose replacement while text is selected, and renders Desk-stamped turns via renderDeskMessage.,
+  //   comment=Keyed in-place turn DOM builder and patcher: never replaces an unchanged turn element, patches streaming prose/thinking/tools/marks in place without collapsing open thinking details or open tool drawers, defers prose replacement while text is selected, passes explicit sourceKind:'conversation' to onReadAloud, and renders Desk-stamped turns via renderDeskMessage.,
   // ]
   function patchTurnNode(existingEl, sid, turn, ctx) {
     const doc = ctx.doc;
@@ -329,7 +329,7 @@
           aloudBtn.title = 'Read turn aloud';
           aloudBtn.onclick = e => {
             e.stopPropagation();
-            ctx.onReadAloud(el._v2TurnData || turn, { sessionId: sid });
+            ctx.onReadAloud(el._v2TurnData || turn, { sessionId: sid, sourceKind: 'conversation' });
           };
           s.marksWrap.append(aloudBtn);
         }

@@ -3777,3 +3777,310 @@ test("U60 P7 the items Auto-play switch's title names no mark", async () => {
     assert.equal(rounds.audio, view.audio); assert.equal(rig.page.audios.length, 1);
   } finally { await u60Close(rig); }
 });
+
+// --------------------------------------------------------------------------- Piece (a) tests
+
+test('Piece (a): conversationKey canonicalizes Claude, subagent, Neon and OpenCode to match disk and starReadingKey', () => {
+  const f = boot();
+  assert.equal(typeof f.api.conversationKey, 'function');
+  assert.equal(f.api.conversationKey('claude', 'cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67'), '4251fe6b-a1ac-402e-8ed2-8f6108da1c67');
+  assert.equal(f.api.conversationKey('claude', 'cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67/agent-a12b'), '4251fe6b-a1ac-402e-8ed2-8f6108da1c67:agent-a12b');
+  assert.equal(f.api.conversationKey('antigravity', 'agy-286296d3-1111-4222-8333-444455556666'), '286296d3-1111-4222-8333-444455556666');
+  assert.equal(f.api.conversationKey('opencode', 'ses_manager0001'), 'ses_manager0001');
+});
+
+test('Piece (a): buildV2TurnSpec is pure, enforces explicit sourceKind, normalizes all 3 engines, shares key, never falls back to excerpt', async () => {
+  const rig = documentRig();
+  const calls = [];
+  const marksClient = {
+    async fetchJson(path, init = {}) {
+      calls.push({ path, aborted: init.signal?.aborted ?? null, hasSignal: !!init.signal });
+      if (path.startsWith('/api/v2/sessions/')) return { ok: true, turn: { text: 'Full turn body from server.' } };
+      if (path.startsWith('/api/v2/notes/turn/')) return { ok: true, note: { captured_body: { text: 'Full starred body from note.' } } };
+      throw new Error('unexpected ' + path);
+    },
+  };
+  const host = {
+    doc: rig.page.doc,
+    settings: () => ({ provider: 'anthropic' }),
+    marksClient,
+    activeSessionId: 'cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67',
+    engineFor: () => null,
+    titleFor: (it, sid) => it.session_name || sid,
+  };
+  try {
+    // Missing or invalid sourceKind fails loudly (both buildV2TurnSpec and openV2Turn)
+    const sampleTurn = { session_id: 'cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67', runtime: 'claude', subject: 'turn:cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67@msg_1', text: 'Hello.', ts: 1794050100123 };
+    for (const badOpts of [undefined, {}, { sourceKind: '' }, { sourceKind: 'rounds' }]) {
+      assert.throws(() => rig.api.buildV2TurnSpec(sampleTurn, host, badOpts), /sourceKind/);
+      assert.throws(() => rig.api.openV2Turn(sampleTurn, host, badOpts), /sourceKind/);
+    }
+    // Missing engine refuses loudly (never guessed from cc-/agy-/ses_ prefix)
+    assert.throws(() => rig.api.buildV2TurnSpec(
+      { session_id: 'cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67', subject: 'turn:cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67@msg_1', text: 'Hi' },
+      host, { sourceKind: 'conversation' }
+    ), /engine not known/);
+
+    // Pure: zero opening side effects (no audio, no overlay, no requests)
+    const audiosBefore = rig.page.audios.length;
+    const reqsBefore = rig.requests.length;
+
+    // 1. Claude conversation turn
+    const claudeSpec = rig.api.buildV2TurnSpec(sampleTurn, host, { sourceKind: 'conversation', part: 'thinking:0' });
+    assert.equal(rig.page.audios.length, audiosBefore, 'buildV2TurnSpec opens nothing');
+    assert.equal(rig.requests.length, reqsBefore);
+    assert.equal(rig.api.current, null);
+    assert.equal(claudeSpec.backend, 'claude');
+    assert.equal(claudeSpec.conversation, '4251fe6b-a1ac-402e-8ed2-8f6108da1c67');
+    assert.equal(claudeSpec.message, 'msg_1');
+    assert.equal(claudeSpec.part, 'thinking:0');
+    assert.equal(claudeSpec.time, 1794050100);
+    assert.equal(typeof claudeSpec.time, 'number');
+    assert.deepEqual(plain(claudeSpec.contextQuery), { session: 'cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67' });
+    assert.equal(claudeSpec.text, 'Hello.');
+
+    // 2. Neon ('neon' normalized to 'antigravity') & OpenCode
+    const neonSpec = rig.api.buildV2TurnSpec(
+      { session_id: 'agy-286296d3-1111-4222-8333-444455556666', runtime: 'neon', subject: 'turn:agy-286296d3-1111-4222-8333-444455556666@step-2', excerpt: 'truncated only', ts: 1794050200999 },
+      host, { sourceKind: 'conversation' }
+    );
+    assert.equal(neonSpec.backend, 'antigravity');
+    assert.equal(neonSpec.conversation, '286296d3-1111-4222-8333-444455556666');
+    assert.equal(neonSpec.message, 'step-2');
+    assert.equal(neonSpec.time, 1794050200);
+    assert.deepEqual(plain(neonSpec.contextQuery), { session: 'agy-286296d3-1111-4222-8333-444455556666' });
+    assert.equal(neonSpec.text, '', 'excerpt is NEVER used as text');
+    assert.equal(typeof neonSpec.loadText, 'function');
+    const ac = new AbortController();
+    assert.equal(await neonSpec.loadText(ac.signal), 'Full turn body from server.');
+    assert.equal(calls.at(-1).path, '/api/v2/sessions/agy-286296d3-1111-4222-8333-444455556666/turns/step-2');
+    assert.equal(calls.at(-1).hasSignal, true);
+
+    // 3. OpenCode & Starred sourceKind -> note_payload with captured_body.text, null contextQuery
+    const ocStarSpec = rig.api.buildV2TurnSpec(
+      { session_id: 'ses_abc12345', runtime: 'opencode', subject: 'turn:ses_abc12345@msg_9', excerpt: 'short excerpt', ts: 0 },
+      host, { sourceKind: 'starred' }
+    );
+    assert.equal(ocStarSpec.backend, 'opencode');
+    assert.equal(ocStarSpec.conversation, 'ses_abc12345');
+    assert.equal(ocStarSpec.message, 'msg_9');
+    assert.equal(ocStarSpec.time, null, 'ts=0 produces null time, not epoch 0');
+    assert.equal(ocStarSpec.contextQuery, null);
+    assert.equal(ocStarSpec.contextNote, 'without the conversation (a starred item)');
+    assert.equal(ocStarSpec.text, '', 'starred item never falls back to excerpt');
+    assert.equal(await ocStarSpec.loadText(ac.signal), 'Full starred body from note.');
+    assert.equal(calls.at(-1).path, '/api/v2/notes/turn/ses_abc12345%40msg_9?include_captured=1');
+  } finally { rig.close(); }
+});
+
+test('Piece (a): real phoneV2ReadAloud (m.js) and desktopV2ReadAloud (sessions.js) share openV2Turn, conversationKey, epoch time and {session}', () => {
+  const mSource = fs.readFileSync(path.join(staticDir, 'm.js'), 'utf8');
+  const sSource = fs.readFileSync(path.join(staticDir, 'sessions.js'), 'utf8');
+  const convSource = fs.readFileSync(path.join(__dirname, '../../manager-v2/static/v2-conversation-core.js'), 'utf8');
+  const roundsSource = fs.readFileSync(path.join(__dirname, '../../manager-v2/static/v2-rounds-pane.js'), 'utf8');
+
+  // Verify V2 callers explicitly pass sourceKind at point of call
+  assert.match(convSource, /onReadAloud\([^)]*sourceKind:\s*'conversation'/);
+  assert.match(roundsSource, /sourceKind:\s*state\.scope\s*===\s*'all'\s*\?\s*'starred'\s*:\s*'conversation'/);
+  // Verify retired shims are deleted from m.js and sessions.js
+  assert.doesNotMatch(sSource, /sameHostManager/);
+  assert.doesNotMatch(sSource, /toISOString\(\)[\s\S]{0,120}contextQuery/);
+  assert.doesNotMatch(mSource, /turnOrItem\.text\s*\|\|\s*turnOrItem\.excerpt/);
+  assert.doesNotMatch(sSource, /turnOrItem\.text\s*\|\|\s*turnOrItem\.excerpt/);
+
+  // Extract and execute the real phoneV2ReadAloud and desktopV2ReadAloud functions against real opcReadAloud.buildV2TurnSpec
+  const extractFn = (src, name) => {
+    const start = src.indexOf('function ' + name + '(');
+    assert.ok(start >= 0, 'found ' + name);
+    let paren = 0, p = src.indexOf('(', start);
+    for (; p < src.length; p++) {
+      if (src[p] === '(') paren++;
+      else if (src[p] === ')') { paren--; if (paren === 0) break; }
+    }
+    let depth = 0, i = src.indexOf('{', p);
+    for (; i < src.length; i++) {
+      if (src[i] === '{') depth++;
+      else if (src[i] === '}') { depth--; if (depth === 0) return src.slice(start, i + 1); }
+    }
+    throw new Error('unterminated ' + name);
+  };
+  const phoneFnSrc = extractFn(mSource, 'phoneV2ReadAloud');
+  const desktopFnSrc = extractFn(sSource, 'desktopV2ReadAloud');
+
+  const f = boot();
+  const opened = [];
+  const fakeOpc = {
+    conversationKey: f.api.conversationKey,
+    buildV2TurnSpec: f.api.buildV2TurnSpec,
+    openV2Turn(turnOrItem, host, opts) {
+      const spec = f.api.buildV2TurnSpec(turnOrItem, host, opts);
+      opened.push(spec);
+      return !!spec;
+    },
+    open: () => true,
+  };
+  const phoneCtx = {
+    globalThis: null, opcReadAloud: fakeOpc, document: { id: 'phone-doc' },
+    v2MarksClient: { fetchJson: async () => ({}) },
+    activeV2SessionId: () => 'cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67',
+    state: { target: { id: 'cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67', engine: 'claude', title: 'Mgr-1' }, viewing: null },
+    mid: r => r?.id, v2CanonicalId: r => r?.id, engineOf: r => r?.engine || r?.runtime || null,
+    phoneResolved: () => ({ provider: 'anthropic', model: 'm', thinking: 'low', historyMode: 'whole', budget: 50 }),
+    setting: () => '', notice: () => {},
+  };
+  phoneCtx.globalThis = phoneCtx;
+  vm.createContext(phoneCtx);
+  vm.runInContext(phoneFnSrc, phoneCtx);
+
+  const desktopCtx = {
+    globalThis: null, opcReadAloud: fakeOpc, doc: { id: 'desktop-doc' },
+    v2MarksClient: { fetchJson: async () => ({}) },
+    state: { v2SelectedId: 'cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67', session: { id: 'cc-other', engine: 'claude', title: 'Other' } },
+    v2CanonicalId: r => r?.id || '', engineOf: r => r?.engine || r?.runtime || null,
+    sessionName: r => r?.title || '', readAloudSettings: () => ({ provider: 'anthropic' }), notice: () => {},
+  };
+  desktopCtx.globalThis = desktopCtx;
+  vm.createContext(desktopCtx);
+  vm.runInContext(desktopFnSrc, desktopCtx);
+
+  for (const turn of [
+    { session_id: 'cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67', runtime: 'claude', subject: 'turn:cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67@msg_1', text: 'Body', ts: 1794050100000, session_name: 'Mgr-1' },
+    { session_id: 'agy-286296d3-1111-4222-8333-444455556666', runtime: 'antigravity', subject: 'turn:agy-286296d3-1111-4222-8333-444455556666@step-1', text: 'Body', ts: 1794050100000, session_name: 'Neon-1' },
+    { session_id: 'ses_opencode0001', runtime: 'opencode', subject: 'turn:ses_opencode0001@msg_2', text: 'Body', ts: 1794050100000, session_name: 'OC-1' },
+  ]) {
+    opened.length = 0;
+    assert.equal(phoneCtx.phoneV2ReadAloud(turn, { sourceKind: 'conversation' }), true);
+    assert.equal(desktopCtx.desktopV2ReadAloud(turn, { sourceKind: 'conversation' }), true);
+    assert.equal(opened.length, 2);
+    const [pSpec, dSpec] = opened;
+    assert.deepEqual(plain(f.api.itemKey(pSpec)), plain(f.api.itemKey(dSpec)), 'phone and desktop share exact cache key for ' + turn.runtime);
+    assert.deepEqual(plain(pSpec.contextQuery), { session: turn.session_id });
+    assert.deepEqual(plain(dSpec.contextQuery), { session: turn.session_id }, 'desktop sends {session} even for non-selected session');
+    assert.equal(pSpec.time, 1794050100);
+    assert.equal(dSpec.time, 1794050100, 'desktop sends epoch seconds, not ISO string');
+  }
+});
+
+test('Piece (a): resolveText(signal) aborts on close/supersede/cancel and discards late stale text in start() and prepare()', async () => {
+  const rig = documentRig();
+  try {
+    // 1. start(): abort on close() + post-await stale discard when custom loader ignores signal
+    let capturedSignal = null, resolveLate = null;
+    const spec1 = {
+      backend: 'claude', conversation: 'c-load-1', message: 'm-load-1', part: 'text',
+      text: '', doc: rig.page.doc,
+      loadText: signal => {
+        capturedSignal = signal;
+        return new Promise(resolve => { resolveLate = resolve; });
+      },
+    };
+    const view = rig.api.open(spec1);
+    await settle();
+    assert.ok(capturedSignal, 'loadText received AbortSignal');
+    assert.equal(capturedSignal.aborted, false);
+    assert.equal(rig.page.body.querySelector('.ra-state').textContent, 'Loading message text…');
+    assert.equal(rig.requests.filter(r => r.path.startsWith('/api/read-aloud/item')).length, 0);
+
+    // Close player while loadText is pending -> aborts signal
+    rig.api.close();
+    assert.equal(capturedSignal.aborted, true, 'close() aborts loadText signal');
+    // Loader ignores signal and resolves late -> stale text must be discarded without calling /item or mutating spec
+    resolveLate('Stale late text that must never start.');
+    await settle();
+    assert.equal(rig.requests.filter(r => r.path.startsWith('/api/read-aloud/item')).length, 0, 'stale text never triggers /item');
+    assert.equal(spec1.text, '', 'original spec.text not mutated after close');
+
+    // 2. prepare(): abort on cancel() + post-await stale discard
+    let prepSignal = null, resolvePrepLate = null;
+    const spec2 = {
+      backend: 'claude', conversation: 'c-load-2', message: 'm-load-2', part: 'text',
+      text: '',
+      loadText: signal => {
+        prepSignal = signal;
+        return new Promise(resolve => { resolvePrepLate = resolve; });
+      },
+    };
+    const handle = rig.api.prepare(spec2, () => true);
+    await settle();
+    assert.ok(prepSignal && prepSignal.aborted === false);
+    handle.cancel();
+    assert.equal(prepSignal.aborted, true, 'prepare.cancel() aborts loadText signal');
+    resolvePrepLate('Late prepared text.');
+    const res = await handle.done;
+    assert.equal(res, null);
+    assert.equal(rig.requests.filter(r => r.path.includes('m-load-2')).length, 0, 'cancelled prepare never hits /item or rewrite');
+  } finally { rig.close(); }
+});
+
+test('Piece (a): beginLead() is deferred so /context HTTP 400 bills zero /api/read-aloud/cue requests', async () => {
+  const rig = documentRig({ saved: { pane_read_aloud_lead_ins_v1: 'on' } });
+  const origFetch = rig.context.fetch;
+  rig.context.fetch = async (url, init) => {
+    if (String(url).startsWith('/api/read-aloud/context?')) {
+      rig.requests.push({ path: String(url), body: null });
+      return { ok: false, status: 400, json: async () => ({ error: 'context failed 400' }) };
+    }
+    return origFetch(url, init);
+  };
+  try {
+    rig.api.open({
+      doc: rig.page.doc, backend: 'claude', conversation: 'c-400', message: 'm-400', part: 'text',
+      text: 'Some text.', time: 1794050100, contextQuery: { session: 'cc-c-400' },
+    });
+    await settle();
+    assert.equal(rig.requests.filter(r => r.path === '/api/read-aloud/cue').length, 0, 'failed /context bills ZERO /cue requests');
+    assert.match(rig.page.body.querySelector('.ra-state').textContent, /context failed 400/);
+  } finally { rig.close(); }
+});
+
+test('Piece (a): pageshow/recoverPlayback preserves an actively playing lead-in cue', async () => {
+  const rig = documentRig({ saved: { pane_read_aloud_lead_ins_v1: 'on' }, seconds: 30 });
+  const spec = { ...NATIVE, text: 'Body words.', part: 'text' };
+  rig.save(spec);
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
+    assert.equal(view.audio.paused, false, 'lead-in cue is actively playing');
+    const cueSrc = view.audio.src;
+    // Fire pageshow while cue is actively playing (NOT paused!)
+    rig.page.win.fire('pageshow');
+    await settle();
+    assert.equal(view.audio.src, cueSrc, 'pageshow must NOT kill an actively playing lead-in cue');
+    assert.equal(view.audio.paused, false);
+  } finally { rig.close(); await settle(); }
+});
+
+test('Piece (a): playerVoiceControl diffs option signature so 250ms tick does not churn <select> DOM', async () => {
+  const rig = documentRig({ settingsView: LIVE_VOICES });
+  const spec = { ...NATIVE, text: 'Voice diffing check.', part: 'text' };
+  const item = rig.save(spec);
+  item.voice = { voiceId: 'voice-a', voiceName: 'Alpha' };
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await settle();
+    const select = rig.page.body.querySelector('.ra-voice');
+    assert.ok(select);
+    let replaceCalls = 0;
+    const origReplace = select.replaceChildren.bind(select);
+    select.replaceChildren = (...args) => { replaceCalls++; return origReplace(...args); };
+    await rig.tick();
+    await rig.tick();
+    await rig.tick();
+    assert.equal(replaceCalls, 0, '250ms tick with unchanged voice list must NOT call select.replaceChildren');
+  } finally { rig.close(); }
+});
+
+test('Piece (a): view.paint() clamps negative audio.currentTime to 0:00 and seek value 0.0', async () => {
+  const rig = documentRig({ seconds: 20 });
+  const spec = { ...NATIVE, text: 'Clamp test.', part: 'text' };
+  rig.save(spec);
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await settle();
+    view.audio.currentTime = -2.5;
+    view.paint();
+    assert.equal(rig.page.body.querySelector('.ra-seek').value, '0.0');
+    assert.match(rig.page.body.querySelector('.ra-time').textContent, /^0:00 \//);
+    assert.equal(view.player.position(), 0);
+  } finally { rig.close(); }
+});
