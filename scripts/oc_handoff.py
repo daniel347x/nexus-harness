@@ -45,6 +45,7 @@ import oc_receipt  # noqa: E402
 import oc_seat  # noqa: E402
 from engine import identity, state as engine_state  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
+from engine.operations import fillers as ops_fillers  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused, sessions as state_sessions  # noqa: E402
 from engine.store import Store, StoreError  # noqa: E402
@@ -305,6 +306,7 @@ def execute_handoff(
         # ---- Step 3: Start successor with NO input (role='conductor', parent=outgoing, seat=program:P, holds_seat=0)
         prior_num = int(seat_data.get("seat_number") or 0)
         succ_title = f"{prog_id}-{prior_num + 1:03d} · {prog_row.get('title') or prog_id}"
+        caller_check = oc_seat._ipc_caller_check(caller_id, env)
         succ_id, host_reply = oc_launch._start_conductor_no_input(
             engine=succ_engine,
             choice=choice,
@@ -315,11 +317,13 @@ def execute_handoff(
             parent=caller_id,
             target=None,
             excluded_families=excluded_families,
+            caller_check=caller_check,
             host=host,
         )
 
         # For OpenCode, commit the successor's `sessions` row now (with holds_seat=0, no input).
         if succ_engine == "opencode":
+            halt_pf = ops_fillers.read_halt_recovery_preflight()
             try:
                 with target_store.write(engine_state.start_write_modules()) as tx:
                     start_res = state_sessions.start(
@@ -337,6 +341,7 @@ def execute_handoff(
                             "close_on_done": 0,
                         },
                         caller_check={"caller": caller_id, "env": env},
+                        preflight={"halt_lock": halt_pf},
                         start_args={
                             "role": oc_launch.CONDUCTOR_AGENT,
                             "row": "CONDUCTOR",
@@ -536,7 +541,7 @@ def parser() -> argparse.ArgumentParser:
 #   id=oc-handoff@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=CLI entry point for Design §10.2's cutover Conductor handoff: pre-effect I-3/lifecycle/X11 refusals (reading no program kind), outgoing handoff stop, no-input successor start recording row='CONDUCTOR' and OpenCode canonical effort=variant with per-engine protected confirmation, atomic sessions.seat(case 1, handoff_close_outgoing=True, M1), Desk D-648 point 2 M1 delivery watch, and I-8 outgoing engine stop.,
+#   comment=CLI entry point for Design §10.2's cutover Conductor handoff: pre-effect I-3/lifecycle/X11 refusals (reading no program kind), outgoing handoff stop, no-input successor start forwarding caller_check on Claude/Neon and reading halt.lock outside SQLite for OpenCode (recording row='CONDUCTOR' and OpenCode canonical effort=variant with per-engine protected confirmation), atomic sessions.seat(case 1, handoff_close_outgoing=True, M1), Desk D-648 point 2 M1 delivery watch, and I-8 outgoing engine stop.,
 # ]
 def main(
     argv: list[str] | None = None,

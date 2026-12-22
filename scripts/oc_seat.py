@@ -44,6 +44,7 @@ import session_ids  # noqa: E402
 from engine import identity, state as state_pkg  # noqa: E402
 from engine.alloc import fillers as f3_fillers  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
+from engine.operations import fillers as ops_fillers  # noqa: E402
 from engine.refusals.store import record_refusal_after_rollback  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import (  # noqa: E402
@@ -1562,11 +1563,32 @@ def _walk_choose_seat_and_start(
         return choice, res
 
 
+def _ipc_caller_check(
+    caller_id: str | None,
+    env: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Build host IPC caller_check carrying only attested session identity and binding env keys."""
+    if caller_id is None:
+        return None
+    identity_env = os.environ if env is None else env
+    identity_keys = (
+        *identity.SESSION_ENV_VARS,
+        "CC_CONTEXT_GENERATION",
+        "CC_CONTEXT_BINDING",
+        "AGY_CONTEXT_GENERATION",
+        "AGY_CONTEXT_BINDING",
+    )
+    return {
+        "caller": caller_id,
+        "env": {key: identity_env[key] for key in identity_keys if key in identity_env},
+    }
+
+
 # @beacon[
 #   id=oc-seat@_start_engine_session,
 #   slice_labels=opc-seat-lifecycle,opc-claude-seats,opc-opencode-sessions,opc-agents-prompts,
 #   kind=ast,
-#   comment=Create through the engine owner with explicit row/context_target and caller checks; OpenCode records transmitted or inherited effort, forwards prepared directory without native parentID, and installs explicit launch-doctrine through the one native InstructionEntry adapter before Tx1/M1, preserving existing 204/failure cleanup. Claude carries attested app_act and native engines receive the prepared prompt; genuine forks stay native.,
+#   comment=Create through the engine owner with explicit row/context_target, caller checks (via shared _ipc_caller_check), and optional halt_recovery flag; OpenCode unconditionally reads halt.lock outside SQLite via ops_fillers.read_halt_recovery_preflight() (never letting caller preflight win), records transmitted or inherited effort, forwards prepared directory without native parentID, and installs explicit launch-doctrine through the one native InstructionEntry adapter before Tx1/M1, preserving existing 204/failure cleanup. Claude carries attested app_act and native engines receive the prepared prompt; genuine forks stay native.,
 # ]
 def _start_engine_session(
     *,
@@ -1598,6 +1620,7 @@ def _start_engine_session(
     fork_base: str | None = None,
     before: str | None = None,
     override_context: bool = False,
+    halt_recovery: bool = False,
     cwd: str | None = None,
     system_prompt: str | None = None,
     require_seat: str | None = None,
@@ -1718,6 +1741,8 @@ def _start_engine_session(
     }
     if fork_base is not None:
         start_args["fork_from"] = fork_base
+    if halt_recovery:
+        start_args["halt_recovery"] = True
     if pool is not None:
         start_args["pool"] = pool
     if pool_read is not None:
@@ -1727,6 +1752,7 @@ def _start_engine_session(
 
     if engine == "opencode":
         eff_preflight: dict[str, Any] = dict(preflight) if isinstance(preflight, Mapping) else {}
+        eff_preflight["halt_lock"] = ops_fillers.read_halt_recovery_preflight()
         if pool is not None and "pool" not in eff_preflight:
             eff_preflight["pool"] = pool
         if pool_read is not None and "pool_read" not in eff_preflight:
@@ -2019,6 +2045,8 @@ def _start_engine_session(
     }
     if fork_base is not None:
         wire_start_args["fork_from"] = fork_base
+    if halt_recovery:
+        wire_start_args["halt_recovery"] = True
     if until is not None:
         wire_start_args["until"] = float(until)
     elif check_in_s is not None:
@@ -2054,14 +2082,9 @@ def _start_engine_session(
             )
         rpc_params["attested_job_start"] = True
     elif caller_id is not None:
-        identity_env = os.environ if env is None else env
-        identity_keys = (*identity.SESSION_ENV_VARS,
-                         "CC_CONTEXT_GENERATION", "CC_CONTEXT_BINDING",
-                         "AGY_CONTEXT_GENERATION", "AGY_CONTEXT_BINDING")
-        rpc_params["caller_check"] = {
-            "caller": caller_id,
-            "env": {key: identity_env[key] for key in identity_keys if key in identity_env},
-        }
+        caller_check = _ipc_caller_check(caller_id, env)
+        if caller_check is not None:
+            rpc_params["caller_check"] = caller_check
         if require_seat is not None:
             rpc_params["require_seat"] = require_seat
     if fork_base is None and system_prompt is not None:
@@ -2293,7 +2316,7 @@ def _actuate_session_engine(
 #   id=oc-seat@dispatch_two_tx,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=Admitted two-transaction dispatch with I-3/X11 authority and explicit successfully attested app_act; _start_engine_session installs explicit OpenCode directory and InstructionEntry before Tx1/M1. Normalizes standing_role via _normalize_standing_role_cli to exact role:<name> without double-prefixing. Core sessions.waiter_address_for owns default auto-ring destination (held seat when seated, else raw caller id), with ring_to returned on every path. Optional OpenCode fork --base --variant override executes begin/complete_opencode_model_switch and shared oc_client.oc_switch_model inside try: after Tx1 and before M1, retaining close/interrupt cleanup on failure, standing binds, refusal cleanup, and sealed Claude writer typed body (str or validated semantic text blocks) passthrough and close.,
+#   comment=Admitted two-transaction dispatch with I-3/X11 authority, halt_recovery forwarding and explicit successfully attested app_act; _start_engine_session installs explicit OpenCode directory and InstructionEntry before Tx1/M1. Normalizes standing_role via _normalize_standing_role_cli to exact role:<name> without double-prefixing. Core sessions.waiter_address_for owns default auto-ring destination (held seat when seated, else raw caller id), with ring_to returned on every path. Optional OpenCode fork --base --variant override executes begin/complete_opencode_model_switch and shared oc_client.oc_switch_model inside try: after Tx1 and before M1, retaining close/interrupt cleanup on failure, standing binds, refusal cleanup, and sealed Claude writer typed body (str or validated semantic text blocks) passthrough and close.,
 # ]
 def dispatch_two_tx(
     *,
@@ -2333,6 +2356,7 @@ def dispatch_two_tx(
     fork_base: str | None = None,
     before: str | None = None,
     override_context: bool = False,
+    halt_recovery: bool = False,
     ring_to: str | None = None,
     ring_key: str | None = None,
     dispatch_args: Mapping[str, Any] | None = None,
@@ -2851,6 +2875,7 @@ def dispatch_two_tx(
         fork_base=fork_base,
         before=before,
         override_context=override_context,
+        halt_recovery=halt_recovery,
         cwd=cwd,
         system_prompt=system_prompt,
         require_seat=require_seat,
@@ -3653,7 +3678,7 @@ def _active_manager_forks(store: Store, tx: Any, caller_id: str) -> list[dict[st
 #   id=oc-seat@_run_opencode_self_fork,
 #   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=LOCKED R22 / F1+F3 §3.13 four-step OpenCode self-fork: enforces --before <messageID> and R9 fill check, commits pre_effect_start, forks natively, inherits caller_row.get('effort') strictly (never an untransmitted --variant), forwards explicit row (or None when omitted) in start_args, and inserts the child via sessions.start.,
+#   comment=LOCKED R22 / F1+F3+F8 §3.13 four-step OpenCode self-fork: enforces --before <messageID> and R9 fill check, reads halt.lock outside SQLite via ops_fillers.read_halt_recovery_preflight() into preflight_info['halt_lock'] and threads halt_recovery into start_args, commits pre_effect_start, forks natively, inherits caller_row.get('effort') strictly (never an untransmitted --variant), forwards explicit row (or None when omitted) in start_args, and inserts the child via sessions.start.,
 # ]
 def _run_opencode_self_fork(
     *,
@@ -3673,6 +3698,7 @@ def _run_opencode_self_fork(
     ring_to: str | None = None,
     provider_data_path: Path | str | None = None,
     openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
+    halt_recovery: bool = False,
 ) -> dict[str, Any]:
     """LOCKED R22 / F1+F3 §3.13 four-step OpenCode self-fork; bare shell without --before refuses by name."""
     caller_id = caller_row["id"]
@@ -3720,10 +3746,13 @@ def _run_opencode_self_fork(
     }
     if caller_pool is not None:
         start_args["pool"] = caller_pool
+    if halt_recovery:
+        start_args["halt_recovery"] = True
     preflight_info: dict[str, Any] = {
         "used_fraction": used,
         "override_context": override_context,
         "before": before_id,
+        "halt_lock": ops_fillers.read_halt_recovery_preflight(),
     }
     if used_tokens is not None and fill_window is not None:
         preflight_info["fork_context"] = {"tokens": used_tokens, "window": fill_window}
@@ -4028,7 +4057,7 @@ def _covering_stop_instruction(close_on_done: int) -> str:
 #   id=oc-seat@_start_self_fork,
 #   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=Unified native Manager/Conductor self-fork with explicit row and warm close_on_done=0: M1 requires Manager seat report before the explicit covering stop, or the Conductor covering stop, without closing warm forks. Default completion-ring addressing delegates to core sessions.waiter_address_for through ring_to=None on both native routes.,
+#   comment=Unified native Manager/Conductor self-fork with explicit row, halt_recovery forwarding and warm close_on_done=0: M1 requires Manager seat report before the explicit covering stop, or the Conductor covering stop, without closing warm forks. Default completion-ring addressing delegates to core sessions.waiter_address_for through ring_to=None on both native routes.,
 # ]
 def _start_self_fork(
     *,
@@ -4038,6 +4067,7 @@ def _start_self_fork(
     note: str | None = None,
     before: str | None = None,
     override_context: bool = False,
+    halt_recovery: bool = False,
     variant: str | None = None,
     model: str | None = None,
     cwd: str | None = None,
@@ -4135,6 +4165,7 @@ def _start_self_fork(
                 ring_to=None,
                 provider_data_path=provider_data_path,
                 openrouter_preflight_reader=openrouter_preflight_reader,
+                halt_recovery=halt_recovery,
             )
             out.setdefault("program", caller_row.get("program"))
             return out
@@ -4195,6 +4226,7 @@ def _start_self_fork(
             host=host,
             fork_base=caller_id,
             override_context=override_context,
+            halt_recovery=halt_recovery,
             ring_to=None,
             cwd=cwd,
         )
@@ -4208,13 +4240,14 @@ def _start_self_fork(
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Manager self-fork (role=manager_fork) across Claude, Neon, and OpenCode: attests caller via I-3, routes primary Manager covered: wake rings to role:primary so hand-overs never strand wakes, enforces LOCKED R9 fork_context_limit + --override-context, forwards caller.pool and OpenRouter preflight on OpenCode with zero dead alloc widening, and surfaces Claude host parent_login_not_kept.,
+#   comment=Manager self-fork (role=manager_fork) across Claude, Neon, and OpenCode: attests caller via I-3, routes primary Manager covered: wake rings to role:primary so hand-overs never strand wakes, enforces LOCKED R9 fork_context_limit + --override-context, threads halt_recovery for F8 X1 admission, forwards caller.pool and OpenRouter preflight on OpenCode with zero dead alloc widening, and surfaces Claude host parent_login_not_kept.,
 # ]
 def start_manager_fork(
     *,
     title: str,
     before: str | None = None,
     override_context: bool = False,
+    halt_recovery: bool = False,
     variant: str | None = None,
     model: str | None = None,
     cwd: str | None = None,
@@ -4236,6 +4269,7 @@ def start_manager_fork(
         title=title,
         before=before,
         override_context=override_context,
+        halt_recovery=halt_recovery,
         variant=variant,
         model=model,
         cwd=cwd,
@@ -4776,7 +4810,7 @@ def cmd_dispatch(
 #   id=oc-seat@cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start quick workers/helpers and standing holders through the existing chooser and shared prepared quick fields; preserve parent/row/pool facts, native fork paths, canonical standing role/seat and typed receipts, with M1 covering-stop guidance matching close_on_done.,
+#   comment=Start quick workers/helpers, standing holders and Manager --fork-self (threading --halt-recovery into start_manager_fork for F8 X1 admission) through the existing chooser and shared prepared quick fields; preserve parent/row/pool facts, native fork paths, canonical standing role/seat and typed receipts, with M1 covering-stop guidance matching close_on_done.,
 # ]
 def cmd_quick(
     a: argparse.Namespace,
@@ -4801,6 +4835,7 @@ def cmd_quick(
             title=getattr(a, "title", None) or "",
             before=getattr(a, "before", None),
             override_context=bool(getattr(a, "override_context", False)),
+            halt_recovery=bool(getattr(a, "halt_recovery", False)),
             variant=getattr(a, "variant", None),
             model=getattr(a, "model", None),
             cwd=getattr(a, "cwd", None),
@@ -6283,7 +6318,7 @@ def cmd_rows(a: argparse.Namespace) -> int:
 #   id=oc-seat@parser,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the Destination 2 oc_seat CLI parser for create/dispatch/quick (with --after-refusal, zero --login per R15/CQ-1), fork (--base/--self with --before and --override-context), engine-specific resume (--follow-up, no --socket or input), stop-door close, state, info, cancel, list, socket, forks, resolve, rows, and report.,
+#   comment=Build the Destination 2 oc_seat CLI parser for create/dispatch/quick (with --halt-recovery on --fork-self, --after-refusal, zero --login per R15/CQ-1), fork (--base/--self with --before and --override-context), engine-specific resume (--follow-up, no --socket or input), stop-door close, state, info, cancel, list, socket, forks, resolve, rows, and report.,
 # ]
 def build_parser() -> argparse.ArgumentParser:
     """Construct the seat CLI parser with distinct stop-door close and engine-specific resume teaching."""
@@ -6333,6 +6368,11 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--socket", help="prompt socket (required unless --fork-self)")
     q.add_argument("--fork-self", action="store_true", help="Manager self-fork")
     q.add_argument("--override-context", action="store_true", help="with --fork-self: override fork_context_limit / not known")
+    q.add_argument(
+        "--halt-recovery",
+        action="store_true",
+        help="with --fork-self by role:primary during an active tripwire halt: admit halt-recovery session via F8 X1",
+    )
     q.add_argument("--fork-from", help="OpenCode session id to fork")
     q.add_argument("--before", help="message id to cut before (required for --fork-from and OpenCode --fork-self)")
     maps = q.add_mutually_exclusive_group()

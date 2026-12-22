@@ -731,7 +731,7 @@ def x11_prove_protected_seating(
 #   id=engine.state.sessions@pre_effect_start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode pre-effect transaction before native load or fork: verifies X1/X12 tx.modules, requires executable F1 X1 on manager_fork, and runs bound X12 pre_effect before X1 hooks.,
+#   comment=OpenCode pre-effect transaction before native load or fork: verifies X1/X12 tx.modules, requires executable F1 X1 on manager_fork and F8 X1 when start_args.halt_recovery is true, and runs bound X12 pre_effect before X1 hooks.,
 # ]
 def pre_effect_start(
     tx: Any,
@@ -756,6 +756,8 @@ def pre_effect_start(
     reqs: list[tuple[str, str]] = []
     if role == "manager_fork":
         reqs.append(("F1", "X1"))
+    if args_map.get("halt_recovery"):
+        reqs.append(("F8", "X1"))
     exts = _load_extensions_requiring_all(reqs)
     check_tx_modules(tx, exts, ("X1", "X12"))
 
@@ -817,7 +819,7 @@ _DAILY_COUNTED_SESSIONS_SQL: str = (
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core birth writer preserves identity, cwd/effort, X11, caps and X1/X12 admission. Listed jobs retain their existing attestation routes. Daily concurrency diagnostics distinguish a running row from a stopped row's native-process evidence. Birth requires explicit_closed NULL and never authors administrative closure; successful birth records running/activity and failed OpenCode admission records stopped with no X6.,
+#   comment=Core birth writer preserves identity, cwd/effort, X11, caps and X1/X12 admission (requiring F1 X1 on Claude/manager_fork and F8 X1 whenever start_args.halt_recovery is true). Listed jobs retain their existing attestation routes. Daily concurrency diagnostics distinguish a running row from a stopped row's native-process evidence. Birth requires explicit_closed NULL and never authors administrative closure; successful birth records running/activity and failed OpenCode admission records stopped with no X6.,
 # ]
 def start(
     tx: Any,
@@ -1075,10 +1077,12 @@ def start(
             raise StateRefused("invalid_argument", "listed-job start requires parent to be None")
         started_by_job = f"job:{bare_unit}"
 
-    # Rule 7: F1 X1 for Claude/manager_fork.
+    # Rule 7: F1 X1 for Claude/manager_fork; F8 X1 whenever start_args.halt_recovery is requested.
     start_reqs: list[tuple[str, str]] = []
     if engine == "claude" or role == "manager_fork":
         start_reqs.append(("F1", "X1"))
+    if isinstance(start_args, Mapping) and start_args.get("halt_recovery"):
+        start_reqs.append(("F8", "X1"))
     exts = _load_extensions_requiring_all(start_reqs)
     check_tx_modules(tx, exts, ("X1", "X12"))
 

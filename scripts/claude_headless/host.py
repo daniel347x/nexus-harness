@@ -44,6 +44,8 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 import allocator_providers
+from engine.operations import fillers as ops_fillers
+from engine.operations.fillers import DEFAULT_HALT_LOCK
 from engine.room import Room
 from engine.state import StateRefused, sessions as session_writers
 from engine.state.process import BOOT_ID_PATH, PROC, _read_boot_id, capture_witness, read_process
@@ -1735,7 +1737,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Load config/allocator-providers.json via allocator_providers.load_provider_data() when model_catalog is None (failing loudly before private_dir/host.lock), then initialize the two-table host restart store and Core engine store with one max_workers=1 host-db executor, shut down before closing Core. Preserve F1 reader DI, host.lock, C7 transfer, Runtime and metrics, and signal-free I-9 adoption. Startup warm buckets distinguish adopted writable streams from input_not_known deaf streams, ended and uncertain.,
+    #   comment=Load config/allocator-providers.json via allocator_providers.load_provider_data() when model_catalog is None (failing loudly before private_dir/host.lock), then initialize the two-table host restart store and Core engine store with one max_workers=1 host-db executor, shut down before closing Core. Preserve F1 reader DI, halt_lock_path DI forwarded to AntigravityRuntime, host.lock, C7 transfer, Runtime and metrics, and signal-free I-9 adoption. Startup warm buckets distinguish adopted writable streams from input_not_known deaf streams, ended and uncertain.,
     # ]
     def __init__(
         self,
@@ -1757,6 +1759,7 @@ class Host:
         proc: Path = PROC,
         boot_id_path: Path = BOOT_ID_PATH,
         cgroup_root: Path = Path("/sys/fs/cgroup"),
+        halt_lock_path: str | os.PathLike[str] = DEFAULT_HALT_LOCK,
     ) -> None:
         from .host_start import _identity_from_file
 
@@ -1769,6 +1772,7 @@ class Host:
         self.proc = Path(proc)
         self.boot_id_path = Path(boot_id_path)
         self.cgroup_root = Path(cgroup_root)
+        self.halt_lock_path = Path(halt_lock_path)
 
         self.host_lock = owner_lock(self.root / "host.lock", inherited_fd=host_lock_fd)
         self.start_operation = operation_id
@@ -1820,6 +1824,7 @@ class Host:
             proc=self.proc,
             boot_id_path=self.boot_id_path,
             cgroup_root=self.cgroup_root,
+            halt_lock_path=self.halt_lock_path,
         )
         self.metrics = metrics.attach(self)
 
@@ -2171,7 +2176,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Launch Claude generation 1 with pre-effect role_policy validation (non-sealed launches when launch_builder is None), host-owned bound preflight and atomic session birth: accept an explicit app_act only from the established peer-attested App, pass it through F1 X1 for immutable recording, validate typed one_shot_user (plain string or semantic text-block list with <=1 cache mark) for sealed writers, and preserve caller checks, job starts, snapshots, FIFO spawn and initialization.,
+    #   comment=Launch Claude generation 1 with pre-effect role_policy validation (non-sealed launches when launch_builder is None), host-owned bound preflight plus halt.lock preflight read outside launch_lock and SQLite, and atomic session birth: accept an explicit app_act only from the established peer-attested App, pass it through F1 X1 for immutable recording, validate typed one_shot_user (plain string or semantic text-block list with <=1 cache mark) for sealed writers, and preserve caller checks, job starts, snapshots, FIFO spawn and initialization.,
     # ]
     async def launch(
         self,
@@ -2298,6 +2303,11 @@ class Host:
             role=role,
             canonical_model=canonical_model,
             app_act=app_act,
+        )
+        eff_preflight = dict(eff_preflight)
+        eff_preflight["halt_lock"] = await asyncio.to_thread(
+            ops_fillers.read_halt_recovery_preflight,
+            self.halt_lock_path,
         )
 
         async with self.launch_lock:
@@ -2680,7 +2690,7 @@ class Host:
     #   id=claude-headless@Host.fork,
     #   slice_labels=opc-claude-host-sessions,opc-host-core,
     #   kind=ast,
-    #   comment=Fork Claude from Room.session and the verified root birth snapshot, refusing purged bases with session_deleted, inheriting model/effort/cwd/prompt and computing host-owned F1 affinity/quota preflight outside launch_lock and SQLite; pass caller_check, require_seat, start_args (incl. row and context_target) and X12 native_source into sessions.start, then preserve the child snapshot, admitted account, native fork flags, failed-start distinction and initialization.,
+    #   comment=Fork Claude from Room.session and the verified root birth snapshot, refusing purged bases with session_deleted, inheriting model/effort/cwd/prompt and computing host-owned F1 affinity/quota preflight plus halt.lock preflight outside launch_lock and SQLite; pass caller_check, require_seat, start_args (incl. row, context_target and halt_recovery) and X12 native_source into sessions.start, then preserve the child snapshot, admitted account, native fork flags, failed-start distinction and initialization.,
     # ]
     async def fork(
         self,
@@ -2786,6 +2796,11 @@ class Host:
             role=role,
             canonical_model=canonical_model,
             base_session=base,
+        )
+        eff_preflight = dict(eff_preflight)
+        eff_preflight["halt_lock"] = await asyncio.to_thread(
+            ops_fillers.read_halt_recovery_preflight,
+            self.halt_lock_path,
         )
 
         async with self.launch_lock:

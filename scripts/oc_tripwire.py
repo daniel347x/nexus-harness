@@ -1739,7 +1739,7 @@ def interrupted_sessions_from_incident(incident: dict[str, Any]) -> dict[str, li
 #   id=oc-tripwire@compose_messages,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Formats popup and Manager trip notice from the durable incident WAL with Opus 5.6 max recovery commands; preserves DAN_WORDS verbatim and all recovery authority, recorded notice outcomes, per-scope freeze, X-13 mail gating and explicit skipped-stop evidence.,
+#   comment=Formats popup and Manager trip notice from the durable incident WAL with Claude-only Opus 5.6 max --halt-recovery fork commands and a one-line non-Claude primary note (with --halt-recovery, naming no nonexistent tool); preserves DAN_WORDS verbatim and all recovery authority, recorded notice outcomes, per-scope freeze, X-13 mail gating and explicit skipped-stop evidence.,
 # ]
 def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, str]:
     """Format recorded trip outcomes and current recovery commands, preserving Dan's quoted words."""
@@ -1883,6 +1883,10 @@ def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, s
         )
         m.append('Fork: ' + fork_commands(cfg, iid)[0])
         m.append('Program-launch fork: ' + fork_commands(cfg, iid)[1])
+        m.append(
+            'Note: the fork commands above target a Claude role:primary; a non-Claude primary uses its own way '
+            'of forking itself, with --halt-recovery.'
+        )
         m.append(f"Dan's words ({FOLLOW_UP}):\n" + DAN_WORDS)
     else:
         m.append(

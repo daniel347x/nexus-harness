@@ -517,7 +517,7 @@ def _write_fake_claude_recovery_script(tmp_path: Path) -> Path:
         "        rid = msg['request_id']\n"
         "        sub = msg['request']['subtype']\n"
         "        if sub == 'initialize':\n"
-        "            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{'hooks_ok':True}}}), flush=True)\n"
+        "            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{'hooks_ok':True,'account':{'email':'recovery@example.invalid'},'stored_login_organization_uuid':'org-rec-1'}}}), flush=True)\n"
         "        elif sub == 'get_settings':\n"
         "            body = {'applied':{'model':'claude-opus-5-6','effort':'max'},'errors':[],'withheld':False,'apiProvider':'firstParty'}\n"
         "            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':body}}), flush=True)\n"
@@ -619,6 +619,10 @@ class _InProcessHostAdapter:
                     await self.host.stop_session(sess.execution_id, sess.generation, stop_grace_s=1.0, kill_grace_s=1.0)
                 except Exception:
                     pass
+                try:
+                    await asyncio.wait_for(sess.drained_event.wait(), timeout=2.0)
+                except Exception:
+                    pass
             for sid, sess in list(self.host.antigravity.sessions.items()):
                 try:
                     await self.host.antigravity.close(
@@ -629,8 +633,17 @@ class _InProcessHostAdapter:
                     )
                 except Exception:
                     pass
+                try:
+                    await asyncio.wait_for(sess.drained_event.wait(), timeout=2.0)
+                except Exception:
+                    pass
             self._tail_task.cancel()
             await asyncio.gather(self._tail_task, return_exceptions=True)
+            pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
         try:
             asyncio.run_coroutine_threadsafe(_shutdown(), self._loop).result(timeout=15.0)
@@ -662,6 +675,7 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
     from claude_headless import host as host_mod
     from engine.msg.store import Mail
     from engine.msg.worker import pass_one
+    from engine.state.process import BOOT_ID_PATH, _read_boot_id
 
     store, room = _make_recovery_store(tmp_path / "engine.sqlite3")
     f1_cfg_path, auth_reader, bound_usage_reader = _stage_recovery_f1(store, tmp_path, monkeypatch)
@@ -690,8 +704,8 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
         "CC_CONTEXT_GENERATION": "1",
         "CC_CONTEXT_BINDING": primary_binding,
     }
-    boot_path = tmp_path / "boot_id"
-    boot_path.write_text("boot-rec-e2e\n", encoding="utf-8")
+    real_boot_id = _read_boot_id(BOOT_ID_PATH)
+    assert real_boot_id is not None
 
     with store.write("state") as tx:
         tx.execute(
@@ -704,7 +718,7 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
                 run_dir, cwd, effort, close_on_done, excluded_families
             ) VALUES (
                 ?, 'claude', 'manager', 'anthropic/claude-opus-5-6', 'anthropic/claude-opus-5-6',
-                1, 4242, 9001, 'boot-rec-e2e', ?,
+                1, 4242, 9001, ?, ?,
                 'role:primary', 466, 1, 0,
                 20000, 200000, 100.0,
                 100.0, 'running', ?, 'freestanding',
@@ -712,6 +726,7 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
             )""",
             (
                 primary_id,
+                real_boot_id,
                 hashlib.sha256(primary_binding.encode("utf-8")).hexdigest(),
                 primary_uuid,
                 str(primary_dir),
@@ -753,12 +768,11 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
         auth_reader=auth_reader,
         bound_usage_reader=bound_usage_reader,
         f1_config_path=f1_cfg_path,
-        boot_id_path=boot_path,
         model_catalog=catalog,
         launch_builder=_claude_builder,
     )
     adapter = _InProcessHostAdapter(real_host)
-    witness = {"pid": os.getpid(), "pid_start": 9999, "boot_id": "boot-rec-e2e"}
+    witness = {"pid": os.getpid(), "pid_start": 9999, "boot_id": real_boot_id}
     try:
         # 1. Parse unchanged printed fork_commands()[1] and run oc_seat.cmd_quick through real Host.fork.
         cfg = make_cfg(tmp_path)
@@ -788,9 +802,8 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
 
         # Mail.step picks fork M1 via oc-pass-recovery-* and holds unrelated mail; pass_one delivers M1.
         launched_1: list[list[str]] = []
-        mail = Mail(store, clock=lambda: 200.0)
+        mail = Mail(store)
         step_1 = mail.step(
-            now=200.0,
             halt_lock_path=lock_path,
             launch_unit=lambda cmd: launched_1.append(list(cmd)),
             catalog=catalog,
@@ -808,9 +821,7 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
             halt_lock_path=lock_path,
             host_send=adapter.send,
             capture_self_witness=lambda _pid: dict(witness),
-            boot_id_path=boot_path,
             catalog=catalog,
-            clock=lambda: 205.0,
         )
         assert pass_fork["outcome"] == "passed"
         assert pass_fork["passed_to"] == fork_id
@@ -879,7 +890,6 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
         # Mail.step & pass_one deliver Conductor M1 and worker M1 during halt; unrelated mail stays halt_in_force.
         launched_2: list[list[str]] = []
         step_2 = mail.step(
-            now=220.0,
             halt_lock_path=lock_path,
             launch_unit=lambda cmd: launched_2.append(list(cmd)),
             catalog=catalog,
@@ -895,9 +905,7 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
             halt_lock_path=lock_path,
             host_send=adapter.send,
             capture_self_witness=lambda _pid: dict(witness),
-            boot_id_path=boot_path,
             catalog=catalog,
-            clock=lambda: 225.0,
         )
         assert pass_cond["outcome"] == "passed"
         assert pass_cond["passed_to"] == cond_id
@@ -909,9 +917,7 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
             halt_lock_path=lock_path,
             host_send=adapter.send,
             capture_self_witness=lambda _pid: dict(witness),
-            boot_id_path=boot_path,
             catalog=catalog,
-            clock=lambda: 226.0,
         )
         assert pass_worker["outcome"] == "passed"
         assert pass_worker["passed_to"] == worker_id
@@ -923,9 +929,7 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
             halt_lock_path=lock_path,
             opencode_prompt=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not deliver unrelated mail")),
             capture_self_witness=lambda _pid: dict(witness),
-            boot_id_path=boot_path,
             catalog=catalog,
-            clock=lambda: 227.0,
         )
         assert refused_unrelated["claimed"] is False
         assert refused_unrelated["reason"] == "halt_in_force"
@@ -1369,6 +1373,7 @@ def test_opencode_halt_recovery_paths_and_handoff_caller_check(
                     halt_incident="INC-OC-1",
                     halt_lock_path=lock_path,
                     host_send=lambda *_a, **_kw: {"status": "written"},
+                    read_proc=lambda *_a, **_kw: "alive",
                     capture_self_witness=lambda _pid: dict(witness),
                     catalog=catalog,
                     clock=lambda: 330.0,
