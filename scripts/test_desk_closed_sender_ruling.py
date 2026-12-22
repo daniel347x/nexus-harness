@@ -436,9 +436,11 @@ def test_desk_commit_ruling_answer_refuses_closed_ask_sender_without_bouncing(
         assert json_err["error"]["details"]["sender_program"] == "[ap:PRGCLS]"
         assert json_err["error"]["details"]["root_message_id"] == ask_closed
 
-        # Verify parser --answer-found help documents closed-sender omission.
+        # Verify parser --answer-found help distinguishes purge from a stopped sender.
         rule_help = oc_desk.build_parser()._subparsers._group_actions[0].choices["rule"].format_help()
         assert "deleted" in rule_help.lower() and "--answer-found" in rule_help
+        normalized_help = " ".join(rule_help.split())
+        assert "sender is purged or has no recorded session" in normalized_help
 
         # (b) Unchanged open-sender deliver='answer' still succeeds cleanly.
         dr_open, ans_open, created_open = desk.commit_ruling(

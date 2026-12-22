@@ -2680,7 +2680,7 @@ def build_parser() -> argparse.ArgumentParser:
     rule.add_argument(
         "--answer-found",
         default=None,
-        help="active answer M-<id> for --deliver recorded on an ask (omit when no active answer exists and the ask sender is closed)",
+        help="active answer M-<id> for --deliver recorded on an ask (omit when no active answer exists and the ask sender is purged or has no recorded session)",
     )
     rule.add_argument("--revises", default=None, help="prior DR-YYYYMMDD-NNN ruling id on the same root")
     rule.add_argument("--dry-run", action="store_true")
@@ -2771,7 +2771,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=opc-memory@desk_main,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Explicit command dispatch table for all 15 Desk v4 verb groups (retiring import-legacy and sweep, zero fallback catch-all), mapping StaleBuildError to exit 75, bad input to exit 2, and domain/store errors to exit 1.,
+#   comment=Explicit command dispatch through the current Desk v4 command table (no import-legacy, sweep or fallback catch-all), mapping StaleBuildError to exit 75, bad input to exit 2, and domain/store errors to exit 1.,
 # ]
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)

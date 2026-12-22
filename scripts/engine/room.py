@@ -4311,11 +4311,11 @@ class Room:
     #   id=engine-room@Room.message,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Read one message by PK messages(id) (accepting int or M-<n>), returning all 36 columns (31 core + 4 F4 door/provenance + 1 D4-12 ref), or not_found when absent.,
+    #   comment=Read one message by PK messages(id) (accepting int or M-<n>) through the declared message projection, or not_found when absent.,
     # ]
     @_query
     def message(self, message_id: int | str, *, tx: Any = None) -> dict[str, Any]:
-        """One message row (all 35 columns) by PK messages(id)."""
+        """Read one message by PK messages(id) through the declared message projection."""
         mid = _parse_message_id(message_id)
         rows = self._sql_read("SELECT * FROM messages WHERE id = ?", (mid,), tx=tx)
         if not rows:
