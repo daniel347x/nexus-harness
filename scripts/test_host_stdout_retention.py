@@ -1704,3 +1704,183 @@ def test_r01_busy_store_does_not_stall_event_loop(tmp_path, monkeypatch):
         eng.close()
 
 
+def test_r01_neon_silent_exit_during_busy_post_pub_wait_raises_and_frees_spawn_lock(tmp_path, monkeypatch):
+    """R-01 amend ([ap:RB85L9]): Neon resume with setup_acp on, busy store at second call, and silent child exit during hold must raise process_gone promptly and free spawn_lock."""
+    import threading
+    import time
+
+    eng_path = tmp_path / "engine.sqlite3"
+    eng = _open_engine(tmp_path, with_login=False)
+    eng2 = EngineStore.open(eng_path)
+    cgroup_root = tmp_path / "cgroup"
+    (cgroup_root / "engine-room.slice").mkdir(parents=True)
+
+    g1_script, g1_ready = _write_neon_child_script(tmp_path, "r01_amend_neon_g1", exit_after_emit=True)
+    g2_die_gate = tmp_path / "r01_amend_g2_die.gate"
+    g2_silent_script = tmp_path / "r01_amend_neon_g2_silent.py"
+    # Critically prints NOTHING on stdout so stdout reader commits no frame behind host-db before exited runs.
+    g2_silent_script.write_text(
+        "import pathlib, sys, time\n"
+        "cg_events = pathlib.Path(sys.argv[1])\n"
+        "die_gate = pathlib.Path(sys.argv[2])\n"
+        "while not die_gate.exists():\n"
+        "    time.sleep(0.01)\n"
+        "if cg_events.exists():\n"
+        "    cg_events.write_text('populated 0\\nfrozen 0\\n', encoding='utf-8')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+
+    def builder(*, execution_id, generation, run_dir, host_socket, binding, add_dirs=()):
+        sid = execution_id[4:]
+        unit = antigravity.neon_scope_unit_name(sid, generation)
+        ev_file = cgroup_root / "engine-room.slice" / unit / "cgroup.events"
+        if generation == 1:
+            return {
+                "argv": [sys.executable, "-u", str(g1_script), str(generation), str(ev_file)],
+                "env": dict(os.environ),
+                "mcp_servers": [],
+            }
+        return {
+            "argv": [sys.executable, "-u", str(g2_silent_script), str(ev_file), str(g2_die_gate)],
+            "env": dict(os.environ),
+            "mcp_servers": [],
+        }
+
+    h = host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        agy_launch_builder=builder,
+        agy_scope_spawner=_fake_scope_spawner(cgroup_root),
+        cgroup_root=cgroup_root,
+    )
+
+    hold_s = 0.6
+
+    async def scenario():
+        tail_task = asyncio.create_task(channels.tail_tick(h))
+        unrelated_uid: str | None = None
+        unrelated_exec_id: str | None = None
+        try:
+            uid = str(uuid.uuid4())
+            cid = str(uuid.uuid4())
+            res1 = await h.antigravity.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                system_prompt="R01 amend Neon prompt",
+                auto_setup=False,
+            )
+            exec_id = res1["execution_id"]
+            rd = Path(res1["run_dir"])
+            await _wait_for(lambda: g1_ready.exists(), label="neon g1 ready")
+            sess1 = h.antigravity.sessions.get(uid)
+            if sess1 is not None:
+                await asyncio.wait_for(sess1.drained_event.wait(), timeout=5.0)
+            with eng.write("state") as tx:
+                session_writers.confirm_model(tx, session=exec_id, generation=1, model="antigravity/gemini-4-neon")
+                tx.execute("UPDATE sessions SET engine_session_id = ? WHERE id = ?", (cid, exec_id))
+
+            g1_out = rd / "g000001" / "stdout.bin"
+            assert g1_out.stat().st_size > 0
+
+            # Hold engine.sqlite3 state write lock during the second call in Runtime._attach and let gen 2 exit silently.
+            orig_truncate = h.truncate_superseded_stdout
+            probe_calls: list[dict[str, float]] = []
+
+            def _wrapped_truncate(target_id: str) -> None:
+                if target_id != exec_id:
+                    orig_truncate(target_id)
+                    return
+                lock_held = threading.Event()
+                timings: dict[str, float] = {}
+
+                def _hold() -> None:
+                    with eng2.write("state"):
+                        timings["hold_start"] = time.monotonic()
+                        lock_held.set()
+                        g2_die_gate.write_text("exit", encoding="utf-8")
+                        time.sleep(hold_s)
+                        timings["hold_end"] = time.monotonic()
+
+                holder = threading.Thread(target=_hold)
+                holder.start()
+                assert lock_held.wait(timeout=5.0)
+                try:
+                    orig_truncate(target_id)
+                finally:
+                    timings["call_end"] = time.monotonic()
+                    holder.join(timeout=5.0)
+                    assert not holder.is_alive()
+                probe_calls.append(timings)
+
+            monkeypatch.setattr(h, "truncate_superseded_stdout", _wrapped_truncate)
+
+            resume_task = asyncio.create_task(
+                h.antigravity.resume(
+                    execution_id=exec_id,
+                    expect_generation=1,
+                    live_replacement=False,
+                    model="antigravity/gemini-4-neon",
+                    auto_setup=True,
+                    stop_grace_s=2.0,
+                    kill_grace_s=1.0,
+                )
+            )
+            done, _ = await asyncio.wait({resume_task}, timeout=2.5)
+            if not done:
+                lock_held_while_hung = h.antigravity.spawn_lock.locked()
+                resume_task.cancel()
+                await asyncio.gather(resume_task, return_exceptions=True)
+                pytest.fail(
+                    "Neon Runtime._attach hung in setup_acp after silent child exit during busy post-pub wait "
+                    f"(spawn_lock.locked()={lock_held_while_hung})"
+                )
+
+            with pytest.raises(host_mod.SendBusy) as exc_info:
+                resume_task.result()
+            assert exc_info.value.code == "process_gone"
+            assert not h.antigravity.spawn_lock.locked()
+            assert len(probe_calls) == 1
+            assert probe_calls[0]["call_end"] >= probe_calls[0]["hold_end"] - 0.02
+            assert g1_out.stat().st_size == 0
+            assert (rd / "g000002" / "stdout.bin").stat().st_size == 0
+
+            # Verify another unrelated Neon start can acquire spawn_lock promptly without hanging.
+            unrelated_uid = str(uuid.uuid4())
+            unrelated_res = await asyncio.wait_for(
+                h.antigravity.launch(
+                    native_uuid=unrelated_uid,
+                    cwd=str(tmp_path),
+                    model="antigravity/gemini-4-neon",
+                    effort="xhigh",
+                    system_prompt="Unrelated Neon start",
+                    auto_setup=False,
+                ),
+                timeout=3.0,
+            )
+            unrelated_exec_id = unrelated_res["execution_id"]
+            assert unrelated_res["generation"] == 1
+            sess_u = h.antigravity.sessions.get(unrelated_uid)
+            if sess_u is not None:
+                await asyncio.wait_for(sess_u.drained_event.wait(), timeout=5.0)
+        finally:
+            if unrelated_uid is not None and unrelated_exec_id is not None:
+                sess_u = h.antigravity.sessions.get(unrelated_uid)
+                if sess_u is not None:
+                    await h.antigravity.close(execution_id=unrelated_exec_id, generation=1, stop_grace_s=2.0, kill_grace_s=1.0)
+                    await asyncio.wait_for(sess_u.drained_event.wait(), timeout=5.0)
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng2.close()
+        eng.close()
+
+
+
