@@ -840,16 +840,18 @@ function skipRig({ seconds = [30, 30, 30], header = seconds, chars = null, held 
     constructor() { this._src = ''; this.readyState = 0; this.duration = NaN; this.currentTime = 0; this.paused = true; this.error = null;
       this.playbackRate = 1; this.defaultPlaybackRate = 1; this.listeners = {}; }
     get src() { return this._src; }
-    set src(v) {
-      this._src = v; this.readyState = 0; this.currentTime = 0;
-      setImmediate(() => { if (this._src === v) { this.readyState = 1; for (const f of this.listeners.loadedmetadata || []) f(); } });
-    }
+    set src(v) { this._src = v; this.load(); }
     addEventListener(t, f) { (this.listeners[t] ||= []).push(f); }
     removeEventListener(t, f) { this.listeners[t] = (this.listeners[t] || []).filter(g => g !== f); }
-    play() { this.paused = false; return Promise.resolve(); }
+    play() { this.paused = false; if (!this.hung) return Promise.resolve(); this.onplay?.(); return new Promise(() => {}); }
     pause() { this.paused = true; }
     removeAttribute() { this._src = ''; }
-    load() {}
+    // hang: while set, a load never gets anything, as on a stalled phone: play was asked for, and no sound comes.
+    load() {
+      const v = this._src;
+      this.readyState = 0; this.currentTime = 0; this.ended = false; this.hung = !!this.hang;
+      if (!this.hung) setImmediate(() => { if (this._src === v && !this.hung) { this.readyState = 1; for (const f of this.listeners.loadedmetadata || []) f(); } });
+    }
   }
   const release = new Map(), fetched = [];
   const fetch = async (url, init) => {
@@ -868,6 +870,47 @@ function skipRig({ seconds = [30, 30, 30], header = seconds, chars = null, held 
   const player = context.opcReadAloud.createPlayer(view, item);
   return { player, audio, statuses, failures, fetched, release: (i, error) => release.get(i)(error), item };
 }
+
+// Dan's iPhone went silent after the first part. A part whose load hangs must come back on Play, on a tap of that same
+// part and on returning to the page, not only on a tap of another part ([ap:CGDBS0] Finding 1).
+for (const [control, press] of [
+  ['Play', player => { player.toggle(); player.toggle(); }],
+  ['a tap on that part', player => player.jump(1)],
+  ['returning to the page', player => player.recover()],
+]) test('a part that never starts is loaded again by ' + control, async () => {
+  const r = skipRig();
+  r.player.start(); await settle();
+  r.audio.hang = true; r.audio.ended = true; r.audio.onended(); await settle();
+  assert.deepEqual([r.player.index, r.audio.paused, r.audio.readyState], [1, false, 0]);  // asked to play, no sound
+  r.audio.hang = false; press(r.player); await settle();
+  assert.deepEqual([r.player.index, r.audio.paused, r.audio.readyState, r.player.playing], [1, false, 1, true]);
+  assert.equal(r.statuses.at(-1), 'Playing part 2 of 3');
+  assert.deepEqual(r.failures, []);
+  r.player.destroy();
+});
+
+test('the end of a part is taken from the audio element: once, and never before it has ended', async () => {
+  const r = skipRig();
+  r.player.start(); await settle();
+  r.audio.onended(); await settle();                      // a stray event while the part still plays
+  assert.equal(r.player.index, 0);
+  r.audio.ended = true; r.audio.onended(); r.audio.onended(); await settle();
+  assert.equal(r.player.index, 1);                        // two end events move on by one part
+  r.player.destroy();
+});
+
+test('after a part fails to load, the clock and +10 s count from that part, not from the one before it', async () => {
+  const r = skipRig({ held: [1] });
+  r.player.start(); await settle();
+  r.audio.currentTime = 30; r.audio.ended = true; r.audio.onended(); await settle();
+  r.release(1, new Error('synthesis failed')); await settle();
+  assert.equal(r.failures.length, 1);
+  assert.equal(r.player.position(), 30);                  // the start of part 2; the old part's 30 s are not added again
+  r.item.chunks[1].seconds = 30;
+  r.player.skip(10); await settle(); r.release(1); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime], [1, 10]);
+  r.player.destroy();
+});
 
 test('a far block tap requests that exact part immediately, bypassing all intervening synthesis', async () => {
   const r = skipRig({ seconds: [30, 30, 30, 30, 30, 30], held: [0] });
@@ -1861,7 +1904,7 @@ test('the player starts on the first pass, holds at the end of what is ready, an
     assert.match(page.body.querySelector('.ra-job').textContent, /pass 2 of \d+/);
     assert.equal(page.body.querySelector('.ra-cancel').hidden, false);
     const first = audio().src;
-    audio().onended();                                                 // the first pass played out before the second landed
+    audio().ended = true; audio().onended();                           // the first pass played out before the second landed
     assert.equal(state(), 'Waiting for the next part of the rewrite…');
     assert.equal(page.body.querySelector('.ra-play').textContent, '⏸');
     open();
@@ -1870,7 +1913,7 @@ test('the player starts on the first pass, holds at the end of what is ready, an
     await until(() => page.body.querySelector('.ra-job').textContent === '');
     const total = f.api.splitPasses(LONG).length;
     assert.equal(page.body.querySelectorAll('.ra-chunk').length, total);
-    for (let i = 1; i < total; i++) { const src = audio().src; audio().onended(); if (i + 1 < total) await until(() => audio().src !== src); }
+    for (let i = 1; i < total; i++) { const src = audio().src; audio().ended = true; audio().onended(); if (i + 1 < total) await until(() => audio().src !== src); }
     assert.equal(state(), 'Finished · ⏮ or ▶ to hear it again');
     assert.equal(page.body.querySelector('.ra-regenerate').disabled, false);
   } finally { f.api.close(); }
@@ -3216,6 +3259,18 @@ function u60Playlist(rig, here, next, commands, { kind = 'items', prepare = true
     leadIn: () => null,
   };
 }
+
+test('Next unread stays tappable for rounds when the captured list has none, because the tap asks the server', async () => {
+  const rig = documentRig({ seconds: 30 }), here = u60Native('rounds-last'), commands = [];
+  try {
+    rig.api.open({ doc: rig.page.doc, ...here, playlist: u60Playlist(rig, here, null, commands, { kind: 'rounds', prepare: false }) });
+    await u60Body(rig);
+    const next = rig.page.body.querySelector('.ra-next-unread');
+    assert.equal(next.disabled, false);
+    next.onclick(); await settle();
+    assert.deepEqual(commands.map(c => [c.direction, c.mark]), [['next', false]]);  // asked, and marked nothing read
+  } finally { await u60Close(rig); }
+});
 
 test('U60 P1 withChoice uses the saved Refine model, not the catalogue head', () => {
   const f = boot({ refine_provider: 'anthropic', refine_openrouter_api_key: ' inert fixture ',

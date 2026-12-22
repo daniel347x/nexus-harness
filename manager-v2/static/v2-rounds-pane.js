@@ -207,7 +207,8 @@
           labels: {
             previous: null,
             markNext: '✓ Read & next',
-            next: otherUnreadCount > 0 ? 'Next unread · ' + otherUnreadCount + ' more' : 'No more unread',
+            // This list is a copy; go() asks the server, so the label never claims there is nothing newer.
+            next: otherUnreadCount > 0 ? 'Next unread · ' + otherUnreadCount + ' more' : 'Next unread',
           },
         };
       },

@@ -402,7 +402,7 @@ test('Piece (a2): buildRoundsPlaylist walks A -> B -> C with fresh per-reading c
   assert.equal(stC.next, false);
   assert.equal(stC.more, 0);
   assert.equal(stC.below, 0);
-  assert.equal(stC.labels.next, 'No more unread');
+  assert.equal(stC.labels.next, 'Next unread', 'a captured list never claims the server has nothing newer');
   const noteEnd = await plC.go({
     direction: 'next',
     mark: true,

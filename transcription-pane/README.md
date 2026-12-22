@@ -3980,11 +3980,11 @@ and read by ElevenLabs in a pop-over player.
   message of a finished round; never in a worker's conversation, on a thinking block or a round still under way. **✓ Read
   & next** marks that round read (the same round-reads store and write as the ●), then plays the next unread round's
   final reply; **Next unread** plays it and leaves the round as it was, and says how many unread replies are left besides
-  this one ("Next unread · 3 more", "No more unread" at none: the Rounds pill's own count, less this round while it is
+  this one ("Next unread · 3 more", plain "Next unread" when it knows of none: the Rounds pill's own count, less this round while it is
   unread, so it equals the pill once this one is read; it follows marks from either device and rounds finishing). Next
   unread is the first unread finished round
   after this one in conversation order; with none after, the oldest unread before it ("No more after this one: going
-  back to the oldest unread" on the line under the buttons); with none at all Next unread is disabled and ✓ Read & next
+  back to the oldest unread" on the line under the buttons); with none at all Next unread still asks the server and says "All read", and ✓ Read & next
   says "All read". The next reply opens in the same player (its saved reading replays at once), reusing the audio
   element the first tap unlocked (iOS), its text read whole by position when it is above the loaded window (as the
   rounds list's press-and-hold does), and the conversation behind it is brought to that round (`jumpRound` /
