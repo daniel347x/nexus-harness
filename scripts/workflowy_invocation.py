@@ -380,7 +380,7 @@ def _leaves(exc):
 #   id=workflowy-invocation@not_sent,
 #   slice_labels=opc-workflowy-recovery,
 #   kind=ast,
-#   comment=One request-specific not-sent reader requires every preserved exception leaf to carry direct connect or existing session-rejection evidence. Arbitrary private-hop RPC error data is not recognized by the current reader.,
+#   comment=One request-specific reader accepts direct connect and session rejection evidence plus the exact upstream_not_sent RPC contract; every preserved leaf must qualify.,
 # ]
 def not_sent(exc):
     """Only evidence about THIS request, never a stale recovery's original send."""
@@ -430,6 +430,11 @@ def _not_sent_one(exc):
     if type(exc).__name__ in {"ConnectError", "ConnectTimeout", "PoolTimeout"}:
         return True
     error = as_dict(getattr(exc, "error", None))
+    data = error.get("data")
+    if (error.get("code") == -32603 and isinstance(data, dict)
+            and data.get("code") == "upstream_not_sent"
+            and data.get("outcome") == "not_sent" and data.get("retryable") is True):
+        return True
     # SDKs can preserve the server's JSON-RPC rejection instead of synthesizing
     # "Session terminated" from HTTP 404. Require the invalid-request envelope,
     # not an application/tool error or an exception merely quoting these words.
@@ -504,7 +509,7 @@ async def connect_with_retry(open_once, *, client=None):
 #   id=workflowy-invocation@call_with_recovery,
 #   slice_labels=opc-basic,opc-workflowy-recovery,
 #   kind=ast,
-#   comment=Both adapters keep one validated canonical nxi1-UUIDv4 key (caller-supplied keys fail before the wire via validate_invocation_id) and sticky recovery across structured session rejections and lost replies; wrapped typed outcomes retain precedence; observer checks bound only added recovery never in-flight work. A reply too large for the SDK clients is final (ReplyTooLarge): at once when the adapter says so, else after STREAM_ENDED_LIMIT stream-ended losses in a row. Each lost reply about to be re-sent is reported to the client's optional on_lost_reply observer, surfacing any observer error as lost_reply_unrecorded in the call's result.,
+#   comment=Both adapters keep one validated canonical nxi1-UUIDv4 key (caller-supplied keys fail before the wire via validate_invocation_id) and sticky recovery across structured session rejections and lost replies; exact RPC not-sent evidence uses the same existing reopen branch and cannot reset earlier recover intent. Wrapped typed outcomes retain precedence; observer checks bound only added recovery never in-flight work. A reply too large for the SDK clients is final (ReplyTooLarge): at once when the adapter says so, else after STREAM_ENDED_LIMIT stream-ended losses in a row. Each lost reply about to be re-sent is reported to the client's optional on_lost_reply observer, surfacing any observer error as lost_reply_unrecorded in the call's result.,
 # ]
 async def call_with_recovery(client, family, verb, params=None, *, invocation_id=None):
     """One key across session rejection/loss; bound added recovery, never framing.
