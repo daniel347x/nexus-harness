@@ -69,7 +69,7 @@
   }
   // @beacon[
   //   id=opc-pane@readAloudAudioRoute,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=Requests the device-local listening policy after capture release before every body or cue. Open and foreground recovery clear an unchanged override through auto first because WebKit otherwise skips reapplication. Playback is the default; receiver requests pair play-and-record with a genuine exposed sink where available. Readback proves accepted intent not a physical port. Dictation requests recording separately and never changes this preference.,
   // ]
@@ -101,7 +101,7 @@
   // a new microphone permission or a Web Audio relay. Serialize sink writes so a late earpiece choice cannot beat Speaker.
   // @beacon[
   //   id=opc-pane@readAloudSelectOutput,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=Feature-detected receiver sink selection on the existing audio element: enumerate only on an earpiece request match a labelled audiooutput and serialize setSinkId writes. Speaker clears the explicit sink. Missing or refused receiver outputs keep usable speech and show the limitation; no microphone acquisition permission prompt guessed id or audio relay is introduced.,
   // ]
@@ -284,7 +284,7 @@
   let watchingWarnings = false;
   // @beacon[
   //   id=opc-pane@warnReadAloudRewrite,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=Registers a listening control that can start a rewrite. One early settings read per pane gives the server override or the host's Same as Refine level; a confirmed save and changes to the inherited level repaint registered controls without holding any click. The actual rewrite still reads its own settings.,
   // ]
@@ -331,7 +331,7 @@
 
   // @beacon[
   //   id=opc-pane@readAloudRequest,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=The one listening request assembly through Refine's anti-injection order and cached history boundaries. Up to 16000 source characters the wrappers and full before/after frame are unchanged; above that the full rewritten prefix supplies active headings plus at most 3000 trailing spoken characters and 2000 raw-ahead characters. The pass itself and four prompt overrides stay intact; synthetic frame labels never become saved speech.,
   // ]
@@ -382,7 +382,7 @@
 
   // @beacon[
   //   id=opc-pane@readAloudPasses,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=Splits a long message into its rewrite passes between Markdown blocks: a short first pass (about 700 characters) so the voice starts soon, then about 2,000 and doubling up to 6,000; a fenced code block, a table and a list item stay whole (an indented continuation stays with its item), a heading or a line ending in a colon stays with what follows, an over-long unit is cut only between list items or at a sentence end, and a short tail joins the pass before it; a message up to 1,200 characters is one pass, the text unchanged.,
   // ]
@@ -449,7 +449,7 @@
   }
   // @beacon[
   //   id=opc-pane@readAloudPlaylist,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=The sole optional playlist normalization: explicit rounds/sections/items wins; legacy next qualifies its upcoming text reply with captured native scope and maps mark to markCurrent. Lead-in time and unread-below count (the owner state's below, never its more) come from the returned reading and its winning owner, never the previous reply's count or a parsed notice. State stays synchronous and null inactive; no page round decisions move here.,
   // ]
@@ -495,7 +495,7 @@
   }
   // @beacon[
   //   id=opc-pane@readAloudLeadIn,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=Composes only structured native/playlist metadata into a nonempty optional cue: browser-local calendar/time and known document/section facts, then the unread replies below this one only ("Two more unread below."; none or unknown: no sentence, never the ones above), with optional labels shortened to the existing 240-character route budget. Unknown dates stay unknown; body and saved heading speech never enter this text. The player speaks it at the current playback speed (playCue).,
   // ]
@@ -596,9 +596,9 @@
 
   // @beacon[
   //   id=opc-pane@readAloudRewrite,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
-  //   comment=One listening job keeps captured context frozen prompts short-first passes bounded frames and coherent saved deltas. Claude shares Refine's Max route without a browser key; all providers retain the existing bounded retry. Catalog loading hidden-page suspension cancellation and saved-prefix recovery stay with their owners; Regenerate replaces only this job.,
+  //   comment=One listening job keeps captured context frozen prompts short-first passes bounded frames and coherent saved deltas. Claude shares Refine's Max route without a browser key; all providers retain the existing bounded retry. Catalog loading cancellation and saved-prefix recovery stay with their owners (passDeadline was removed in ff409a635); Regenerate replaces only this job.,
   // ]
   function rewrite(spec, { noContext = false, replace = false } = {}) {
     spec = captureSpec(spec);
@@ -640,7 +640,7 @@
         let reply = null, firstMs = null, localGeneration = null;
         // @beacon[
         //   id=opc-pane@readAloudMaterialize,
-        //   slice_labels=opc-pane,
+        //   slice_labels=opc-pane,opc-read-aloud,
         //   kind=ast,
         //   comment=The job's sole wire-to-full-item boundary: accepts old full replies or contiguous absolute-index A1 deltas; exact local spoken joins witness only this captured run's generation. Zero resets replace; empty deltas update metadata. Missing prefixes or changed createdAt/sourceHash recover via GET with no since before any listener sees them.,
         // ]
@@ -715,7 +715,7 @@
 
   // @beacon[
   //   id=opc-pane@readAloudCue,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=Every optional lead-in and Auto-play cue uses the existing text-plus-current-synthesis-voice server cache. No page-global clip can retain an earlier selected voice after a settings save. Returned URLs belong to one playback intent or preparation and are released by that owner. Legacy saved cue items are untouched; cue failure never rejects usable body speech.,
   // ]
@@ -733,7 +733,7 @@
 
   // @beacon[
   //   id=opc-pane@readAloudPrepare,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=One bounded future reading with the listening session's explicit voice when supplied: preserve the full requested key/source while a long uncached native source normalizes once to A4's first section. A complete saved reading wins without rewriting. Warm only part zero; readiness does not suspend rewrite passes. No open/jump/mark mutation; cancel drops only unhanded preparation-started work; aborted jobs are never reused.,
   // ]
@@ -790,7 +790,7 @@
 
   // @beacon[
   //   id=opc-pane@readAloudPlayer,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=One generation-pinned audio/load/timeline owner with bounded URLs and explicit per-request voice. Live switches keep block and fractional position using the new source duration; voice epochs and playback tickets reject obsolete audio. New voices discard old measurements. Pause close recovery and playlist intent retain their owners; ordinary zero-offset blocks do not await metadata. Every audible play retains microphone/session handoff and only genuine body completion reaches playlist policy.,
   // ]
@@ -958,7 +958,7 @@
     function run(promise) { promise.catch(e => { if (!P.destroyed) { P.playing = false; view.fail(e); } }); }
     // @beacon[
     //   id=opc-pane@readAloudSwitchVoice,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-read-aloud,
     //   kind=ast,
     //   comment=An explicit audition changes only requested synthesis voice. Capture block and fractional progress before dropping old durations; fence loads by voice epoch and playback ticket. Retain one paused original source for failure rollback; quick choices share that logical position. Pause and destroy still win late synthesis and rollback never starts speech.,
     // ]
@@ -1040,7 +1040,7 @@
     }
     // @beacon[
     //   id=opc-pane@readAloudRecoverPlayback,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-read-aloud,
     //   kind=ast,
     //   comment=Event-driven recovery only: a foreground return resumes an intended paused source at its current position or retries the captured interrupted load target. No timer replay no producer restart and no new element. Paused finished held switching closed and superseded work is not replayed; a real end continues through the ordinary completion owner.,
     // ]
@@ -1189,7 +1189,7 @@
 
   // @beacon[
   //   id=opc-pane@readAloudPlayerVoice,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=Direct live voice picker uses the same account catalogue and serialized private settings writer as the save-only settings panels. Selection and inline status distinguish the active reading voice from pending synthesis or a separately saved preference. Catalogue save and switch failures stay explicit without blocking another choice.,
   // ]
@@ -1257,7 +1257,7 @@
 
   // @beacon[
   //   id=opc-pane@readAloudSettingsPanel,
-  //   slice_labels=opc-pane,opc-agents-prompts,
+  //   slice_labels=opc-pane,opc-agents-prompts,opc-read-aloud,
   //   kind=ast,
   //   comment=One phone desktop and player settings section with catalog-backed rewrite model and thinking plus named voices. The hint distinguishes Claude Max from keyed routers; saved choices metadata Retry shared voice updates and uncached catalog loading retain their existing owners. Voice saves affect future generation and cues without interrupting current speech; no speech generation or credential read is introduced.,
   // ]
@@ -1475,7 +1475,7 @@
 
   // @beacon[
   //   id=opc-pane@readAloudOpen,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
   //   comment=One unlocked sheet and media element with a direct live voice picker beside phone output and in desktop playback. Explicit audition carries across sections and playlist handovers including voice-pinned preparation; a fresh open retains captured voice. Output details stay reachable. Save-only settings capture release route handoff recovery native intents cues and generation identity retain their existing owners.,
   // ]
@@ -1735,7 +1735,7 @@
 
     // @beacon[
     //   id=opc-pane@readAloudAdmit,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-read-aloud,
     //   kind=ast,
     //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. The section buttons show the rewrite thinking warning. Ordered internal sections retain captured native context and distinct outer-round commands; only the first section's lead-in says the outer reading's conversation, transition and unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
     // ]

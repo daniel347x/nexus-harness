@@ -1457,9 +1457,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
 
   // @beacon[
   //   id=opc-pane@phoneV2ReadAloud,
-  //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
+  //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-read-aloud,
   //   kind=ast,
-  //   comment=Bridges V2 Conversation and Rounds clicks onto the phone's shared opcReadAloud player using phoneResolved Refine settings and the turn's recorded engine and session id for the context query.,
+  //   comment=Bridges phone V2 Conversation and Rounds clicks onto the shared opcReadAloud player using phoneResolved Refine settings. Today sends contextQuery {backend, id: sid} (causing 400 on Claude and Neon), keys conversation as sid, falls back to truncated excerpt from Rounds, and omits playlist/next.,
   // ]
   function phoneV2ReadAloud(turnOrItem) {
     if (!globalThis.opcReadAloud?.open || !turnOrItem) return false;

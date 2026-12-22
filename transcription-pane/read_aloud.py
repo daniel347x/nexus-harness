@@ -119,7 +119,7 @@ def quick_start(chunks, first, *, force=False):
 
 # @beacon[
 #   id=opc-pane@listening_chunks,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-read-aloud,
 #   kind=ast,
 #   comment=New readings use paragraph-sized tap blocks as synthesis parts: never merge paragraphs; split a long one at sentence/word boundaries up to 600 characters or chunk_chars, keep headings with the following prose, and retain the short first-audio part for each rewrite pass. Saved legacy parts are never rechunked.,
 # ]
@@ -207,7 +207,7 @@ def item_id(key):
 
 # @beacon[
 #   id=opc-pane@ReadAloudConfig,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-read-aloud,
 #   kind=ast,
 #   comment=Reads local ElevenLabs overrides over the live models catalog defaults and bitrate table, reading both sources per call so a live edit needs no restart; public() never carries the key.,
 # ]
@@ -253,7 +253,7 @@ class ReadAloudConfig:
 
 # @beacon[
 #   id=opc-pane@ElevenLabsVoice.synthesize,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-read-aloud,
 #   kind=ast,
 #   comment=One chunk through ElevenLabs text-to-speech (the widget's request: voice, Multilingual v2, stability 0.5 / similarity 0.75 / speed 1.2) plus free previous/next text for an even voice across seams. One attempt: a transient provider failure (network, 429, 5xx) answers 502 in plain words at once, never a sleep-and-retry loop; a bad key, voice or quota has its own words.,
 # ]
@@ -385,7 +385,7 @@ class ElevenLabsAccount:
 
 # @beacon[
 #   id=opc-pane@ReadAloudSettings,
-#   slice_labels=opc-pane,opc-agents-prompts,
+#   slice_labels=opc-pane,opc-agents-prompts,opc-read-aloud,
 #   kind=ast,
 #   comment=The Read Aloud settings section's server half shared by phone and desktop: ElevenLabs key (elevenlabs.json, mode 600; masked in responses), voice, and the one config/models.json Read-Aloud descriptor (defaults, MP3 bitrates, fallback TTS models) plus rewrite provider/model/thinking overrides validated against its rewrite_providers and rewrite_thinking (read-aloud.json; none follows Refine). ElevenLabs is called only on test and catalog refresh; voice/model lists are cached on disk per key.,
 # ]
@@ -575,9 +575,9 @@ def mp3_seconds(size, output_format, bitrate=None):
 
 # @beacon[
 #   id=opc-pane@ReadAloudStore,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-read-aloud,
 #   kind=ast,
-#   comment=Saved readings and View sections retain exact parts and MP3s; passes append stable parts with optional since replies. Defaults bitrates and cache ceiling come from the shared models catalog. A lazy item/audio-size index avoids rescanning per synthesis and counts every voice variant; every use is recorded on the item's own file at the act. Parts keep continuity and saved synthesis choices; explicit voiceId caches a variant beside the part. Short cues share this cache by text and synthesis voice.,
+#   comment=Saved readings and View sections retain exact parts and MP3s (BACKENDS currently claude, opencode, view; antigravity rejected by check_key); passes append stable parts with optional since replies. Defaults bitrates and cache ceiling come from the shared models catalog. A lazy item/audio-size index avoids rescanning per synthesis and counts every voice variant; every use is recorded on the item's own file at the act. Parts keep continuity and saved synthesis choices; explicit voiceId caches a variant beside the part. Short cues share this cache by text and synthesis voice.,
 # ]
 class ReadAloudStore:
     def __init__(self, root=STATE_DIR, config=None, voice=None, clock=time.time):
@@ -771,7 +771,7 @@ class ReadAloudStore:
 
     # @beacon[
     #   id=opc-pane@ReadAloudStore.cue,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-read-aloud,
     #   kind=ast,
     #   comment=POST /api/read-aloud/cue's short plain-text clip: at most 240 characters; text plus voice/model/settings/format address one ordinary cached item and one independently deduplicated audio part. Voice renames and API-key changes reuse it; synthesis voice changes do not. Existing Auto-play CUE_KEY items stay untouched.,
     # ]
@@ -798,7 +798,7 @@ class ReadAloudStore:
 
     # @beacon[
     #   id=opc-pane@ReadAloudStore.audio,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-read-aloud,
     #   kind=ast,
     #   comment=One independently deduplicated MP3 part using catalog-owned defaults and bitrate metadata: optional captured createdAt/sourceHash is checked before acquisition and cached return; replacement across synthesis is rejected too. A per-request voiceId changes only the saved voice id and caches its own synthesis variant, preserving captured model settings format and all other devices. Unpinned and cue callers retain their interface.,
     # ]

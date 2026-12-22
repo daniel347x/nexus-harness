@@ -1237,6 +1237,12 @@
         text: turn.text || turn.excerpt || '',
       });
     }
+    // @beacon[
+    //   id=opc-read-aloud@desktopV2ReadAloud,
+    //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-read-aloud,
+    //   kind=ast,
+    //   comment=Bridges desktop V2 Conversation and Rounds clicks onto the shared opcReadAloud player. Today sends contextQuery only for OpenCode or sameHostManager Claude (null otherwise, 400 on Neon), keys conversation as bare uuid, passes time as ISO string instead of epoch seconds, falls back to Rounds excerpt, and omits playlist/next.,
+    // ]
     function desktopV2ReadAloud(turnOrItem) {
       if (!globalThis.opcReadAloud?.open || !turnOrItem) return false;
       const textBody = String(turnOrItem.text || turnOrItem.excerpt || '').trim();

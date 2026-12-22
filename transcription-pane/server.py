@@ -1561,6 +1561,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, {'schemaVersion': 1, 'status': 'error', 'error': str(error)})
 
 
+    # @beacon[
+    #   id=opc-read-aloud@Handler._read_aloud_route,
+    #   slice_labels=opc-pane,opc-read-aloud,
+    #   kind=ast,
+    #   comment=HTTP router for Read Aloud API routes: GET settings/item/context and POST settings/test/catalog, item, cue, audio. Today /context accepts only backend=claude&targetRef or backend=opencode&id (+ before) and returns 400 for phone Claude id and all antigravity (Neon) calls before reaching self._source(sid) and note_context.before.,
+    # ]
     def _read_aloud_route(self, path, query):
         def fail(code, status, error):
             return self._json(code, {"schemaVersion": 1, "backend": "read-aloud", "status": status, "error": error})
