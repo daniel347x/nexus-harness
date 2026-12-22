@@ -725,7 +725,9 @@ def test_html_report_program_attribution_through_room_and_no_path_inference(tmp_
         db,
         search.Query("Unique closeout attribution prose", program="[ap:REAL99]", levels=[3], no_vectors=True),
     )
-    assert [hit["doc_key"] for hit in found["levels"]["3"]] == [f"nx:{rpt2_path}"]
+    assert [(hit["doc"], hit["path"], hit["program"]) for hit in found["levels"]["3"]] == [
+        (f"nx:{rpt2_path}", rpt2_path, "[ap:REAL99]"),
+    ]
 
     for path in (rpt3_path, rpt4_path, oth1_path, dsk1_path):
         assert rows[path]["program"] is None, f"unexpected program on {path}: {rows[path]['program']!r}"
