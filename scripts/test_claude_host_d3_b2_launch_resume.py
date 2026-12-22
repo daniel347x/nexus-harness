@@ -750,7 +750,8 @@ def test_b2b_claude_await_confirmation_x4_and_neon_sync_setup_acp_cleanup(
             if uid_fail in h.sessions:
                 await asyncio.wait_for(h.sessions[uid_fail].drained_event.wait(), timeout=5.0)
 
-            # 2. Claude await_confirmation=True succeeds when X4 admits initialize, then X4 refuses send!
+            # 2. Claude await_confirmation=True succeeds when X4 admits initialize; ordinary send is written
+            #    and X4 is not called at send (one-input hold deleted whole by a5b6aa1c1, [ap:DDYLG4] rev 3).
             refuse_x4_phase["phase"] = "send"
             res_ok = await h.launch(
                 cwd=str(tmp_path),
@@ -808,8 +809,8 @@ def test_b2b_claude_await_confirmation_x4_and_neon_sync_setup_acp_cleanup(
             send_ans = await sess_ok.send(
                 generation=1, message_id=int(msg["id"]), native_id="nid-x4", witness=w, text="hi", delivery="steer"
             )
-            assert send_ans["status"] == "refused"
-            assert send_ans["code"] == "login_account_mismatch"
+            assert send_ans["status"] == "written"
+            assert [c["phase"] for c in x4_calls if c["session"] == exec_ok] == ["initialize"]
 
             # 3. Neon synchronous setup_acp failure stops child, calls close_failed_start(before_process_ran=False)
             #    under close_write_modules() (zero X12 failed_start), leaves model=NULL & setup_complete=False, and raises!

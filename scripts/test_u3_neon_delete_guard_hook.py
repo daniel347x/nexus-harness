@@ -248,7 +248,7 @@ def test_neon_pretooluse_end_to_end_via_hooks_json_and_socket_denies_and_commits
             assert row1["ok"] is True
             assert row1["data"]["kind"] == "notice"
             assert row1["data"]["to"] == "role:desk"
-            assert row1["data"]["delivery"] == "queue"
+            assert row1["data"]["delivery"] == "steer"
             assert row1["data"]["sender"] == exec_id
 
             # 2. Retry with identical toolCall.id -> deny, idempotent (still 1 row).
