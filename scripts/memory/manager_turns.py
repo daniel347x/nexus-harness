@@ -118,7 +118,7 @@ def _conversation_from_room(row: dict[str, Any]) -> Conversation:
         raise ValueError(f"room session {sid!r} is missing engine")
     copy = choose_copy(row)
     key = f"{engine}:{sid}"
-    name = str(row.get("label") or row.get("chosen_name") or row.get("title") or sid)
+    name = l1_history.room_session_name(row, sid)
     last_at = max(
         _epoch_ms(row.get("stopped_at")),
         _epoch_ms(row.get("last_activity_at")),

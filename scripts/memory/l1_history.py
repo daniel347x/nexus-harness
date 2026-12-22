@@ -26,12 +26,13 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from manager_session_ids import format_manager_session, parse_manager_session
 from memory import chunking, edges, refs
 from memory.store import (
     digest,
@@ -44,7 +45,7 @@ from memory.store import (
 )
 
 NY = ZoneInfo("America/New_York")
-FILTER_VERSION = "3"
+FILTER_VERSION = "4"
 REPLY_VERSION = "4"
 
 APP_SENDER = "app:oc-manager-app"
@@ -754,16 +755,47 @@ def room_messages(
     return _page_room_messages(room, **query)
 
 
+def room_session_name(row: Mapping[str, Any] | None, sid: str | None = None) -> str:
+    """Canonical memory session name strictly from one Room session row's recorded facts."""
+    row = row if isinstance(row, Mapping) else {}
+    fallback = str(row.get("id") or sid or "")
+    seat = row.get("seat")
+    seat_number = row.get("seat_number")
+    if seat == "role:primary" and type(seat_number) is int and seat_number >= 1:
+        return format_manager_session(seat_number)
+    label = row.get("label")
+    if isinstance(label, str) and label.strip():
+        clean = label.strip()
+        if row.get("role") == "manager_sub":
+            try:
+                return format_manager_session(parse_manager_session(clean, allow_bare=True))
+            except ValueError:
+                return clean
+        return clean
+    return fallback
+
+
+def _message_target_sid(msg: Mapping[str, Any]) -> str | None:
+    """Return the concrete Room session id from passed_to or a bare-session `to` (zero prefix inference)."""
+    passed_to = msg.get("passed_to")
+    if isinstance(passed_to, str) and passed_to:
+        return passed_to
+    to = msg.get("to")
+    if isinstance(to, str) and to and ":" not in to:
+        return to
+    return None
+
+
 def _room_sessions_for_messages(
     room,
     msg_rows: list[dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """Keyed Room.session(passed_to, live=False) read once per distinct passed_to in msg_rows."""
+    """Keyed Room.session(target_sid, live=False) read once per distinct target session id in msg_rows."""
     sessions: dict[str, dict[str, Any]] = {}
     seen: set[str] = set()
     for msg in msg_rows:
-        sid = msg.get("passed_to")
-        if not isinstance(sid, str) or not sid or sid in seen:
+        sid = _message_target_sid(msg)
+        if sid is None or sid in seen:
             continue
         seen.add(sid)
         ans = room.session(sid, live=False)
@@ -828,6 +860,12 @@ def _native_links_for_session(
     return {}
 
 
+# @beacon[
+#   id=opc-memory@l1_ingest,
+#   slice_labels=opc-memory,opc-memory-time,
+#   kind=ast,
+#   comment=Ingests L1 Dan words from committed Room messages via idx_messages_sender_id plus pre-C7 archival V4 History; names sessions from Room's seat='role:primary' + seat_number or manager_sub label via manager_session_ids (falling back to recorded session id), looks up bare-session direct targets, defers unresolved waiting/passing seat sends without advancing the cursor past them, and re-projects Room messages when FILTER_VERSION changes.,
+# ]
 def ingest(
     args,
     cfg,
@@ -883,8 +921,9 @@ def ingest(
     reasons: collections.Counter[str] = collections.Counter()
 
     # 1. Committed Room messages (first-class U9-P5 L1 source).
-    msg_cursor = 0 if full else int(state.get("cursor_text") or 0)
+    msg_cursor = 0 if (full or filter_migrate) else int(state.get("cursor_text") or 0)
     max_msg_id = msg_cursor
+    first_deferred_id: int | None = None
     owned_room = None
     try:
         if messages is None:
@@ -894,7 +933,7 @@ def ingest(
                 room = owned_room = Room.open(cfg.get("engine_store_path") if isinstance(cfg, dict) else None)
             msg_rows = room_messages(room, after_id=msg_cursor)
             session_rows = _room_sessions_for_messages(room, msg_rows)
-            mgr_names = {sid: row.get("label") or sid for sid, row in session_rows.items()}
+            mgr_names = {sid: room_session_name(row, sid) for sid, row in session_rows.items()}
             mgr_engines = {sid: row.get("engine") for sid, row in session_rows.items()}
         else:
             msg_rows = list(messages)
@@ -933,10 +972,19 @@ def ingest(
             )
             continue
         passed_to = msg.get("passed_to")
+        if (
+            passed_to is None
+            and ":" in str(msg.get("to") or "")
+            and msg.get("state") in ("waiting", "passing")
+        ):
+            if isinstance(mid, int):
+                first_deferred_id = mid if first_deferred_id is None else min(first_deferred_id, mid)
+            continue
+        target_sid = _message_target_sid(msg)
         doc = make_message_doc(
             msg,
-            session_name=mgr_names.get(passed_to) if passed_to else None,
-            engine=mgr_engines.get(passed_to) if passed_to else None,
+            session_name=mgr_names.get(target_sid) if target_sid else None,
+            engine=mgr_engines.get(target_sid) if target_sid else None,
         )
         if doc is None:
             reasons["segmentation_not_recorded"] += 1
@@ -1032,11 +1080,16 @@ def ingest(
 
     edges.copy_of(db)
     counts["dropped"] = dict(reasons)
+    next_msg_cursor = (
+        max(msg_cursor, min(max_msg_id, first_deferred_id - 1))
+        if first_deferred_id is not None
+        else max_msg_id
+    )
     set_watermark(
         db,
         "l1_history",
         cursor_int=watermark,
-        cursor_text=str(max_msg_id),
+        cursor_text=str(next_msg_cursor),
         last_counts_json=json.dumps(counts),
     )
     update_manifest(
@@ -1053,7 +1106,7 @@ def ingest(
 #   id=opc-memory@live_turns,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Reads recent committed app:oc-manager-app messages via Room.messages(sender=APP_SENDER, created_after=...) on idx_messages_sender_id, resolves each distinct passed_to once via Room.session(passed_to, live=False), opens each recorded transcript_path via claude_records or agy_records failing loudly on any error, and promotes only committed Dan-door messages linked optionally via exact messages.native_id; never sweeps sessions, scans folders, or falls back to text classification.,
+#   comment=Reads recent committed app:oc-manager-app messages via Room.messages(sender=APP_SENDER, created_after=...) on idx_messages_sender_id, resolves each distinct target session id (passed_to or bare-session to) once via Room.session(sid, live=False), names sessions from Room's seat='role:primary' + seat_number or manager_sub label via manager_session_ids (else recorded session id), opens each recorded transcript_path via claude_records or agy_records failing loudly on any error, and promotes only committed Dan-door messages linked optionally via exact messages.native_id; never sweeps sessions, scans folders, or falls back to text classification.,
 # ]
 def live_turns(
     db,
@@ -1080,7 +1133,7 @@ def live_turns(
         session_names: dict[str, str] = {}
         session_engines: dict[str, str | None] = {}
         for sid, srow in session_rows.items():
-            session_names[sid] = srow.get("label") or sid
+            session_names[sid] = room_session_name(srow, sid)
             session_engines[sid] = srow.get("engine")
             links_by_session[sid] = _native_links_for_session(
                 srow,
@@ -1095,15 +1148,16 @@ def live_turns(
     names: set[str] = set()
     for msg in msg_rows:
         passed_to = msg.get("passed_to")
+        target_sid = _message_target_sid(msg)
         native_id = msg.get("native_id")
         link = None
         if passed_to and isinstance(native_id, str) and native_id:
             link = (links_by_session.get(passed_to) or {}).get(native_id)
         doc = make_message_doc(
             msg,
-            session_name=session_names.get(passed_to) if passed_to else None,
+            session_name=session_names.get(target_sid) if target_sid else None,
             conversation_link=link,
-            engine=session_engines.get(passed_to) if passed_to else None,
+            engine=session_engines.get(target_sid) if target_sid else None,
         )
         if doc is None:
             continue

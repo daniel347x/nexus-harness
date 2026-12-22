@@ -860,11 +860,14 @@ def cmd_selftest(args, cfg):
     return 0 if passed else 1
 
 
+READ_ONLY_COMMANDS = frozenset({"search", "show", "walk", "verify", "status", "selftest"})
+
+
 # @beacon[
 #   id=opc-memory@main,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Dispatches checkout-local memory commands without implicit schema migration; ordinary reads and prune use open_index while compact and explicit L2 cleanup run before that open.,
+#   comment=Dispatches checkout-local memory commands without implicit schema migration; strictly read-only commands (search, show, walk, verify, status, selftest) use open_reader, write and orchestration commands use open_index, and compact/prune-misfiled-l2 run before that open.,
 # ]
 def main(argv=None):
     """Dispatch memory CLI commands without implicit schema migration."""
@@ -893,7 +896,11 @@ def main(argv=None):
             print(f"misfiled L2 prune failed: {error}", file=sys.stderr)
             return 1
     try:
-        db = store.open_index(cfg=cfg)
+        db = (
+            store.open_reader(cfg=cfg)
+            if args.command in READ_ONLY_COMMANDS
+            else store.open_index(cfg=cfg)
+        )
     except (OSError, sqlite3.Error) as error:
         print(f"index cannot be opened: {error}", file=sys.stderr)
         return 1
