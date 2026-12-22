@@ -3946,17 +3946,21 @@ and read by ElevenLabs in a pop-over player.
   available within the existing LRU cache. Reload the pages after the guarded pane-server restart for this update;
   native iPhone timing and sound still require device acceptance.
 - **Block continuity after an interruption:** normal next blocks request playback on the same unlocked element without
-  waiting for a delayed metadata event; nonzero seeks still wait for their exact position. A queued old-source pause
-  cannot overwrite the state of a new block already playing. Returning to the foreground or restoring the page retries
-  an interrupted part at its current position, not from the beginning; it never restarts a deliberately paused, stopped
-  or closed reading. Native Media Session Play, Pause and Stop use those same intents. An interrupted optional lead-in
-  is skipped so it cannot hold the body; playlist completion and read marks still require a genuine played end.
-  There is no replay timer. If iOS refuses the recovery play, the status says so and ▶ retries.
-  A rewrite pass's existing time budget counts visible-page time, not a locked or backgrounded page's suspended time;
-  the same producer continues its next pass rather than regenerating earlier speech. Visible stalls still time out,
-  and Cancel/Regenerate still abort deliberately. This cannot recover a page iOS has evicted or a provider stream it
-  has actually destroyed; saved partial readings and their error remain available. Run a guarded pane-server restart, then reload the phone and desktop pages
-  to activate; real iPhone app-switch and lock/unlock behavior still needs device acceptance.
+  waiting for a delayed metadata event (skipping `currentTime` assignment on a fresh zero-offset `src` and calling
+  synchronous `audio.load()` when resetting from an ended, errored, or forced-reload state); nonzero seeks still wait
+  for their exact position. `P.waitingPlay` is ticket-scoped so a superseded switch cannot latch Play, `load(i) === null`
+  surfaces a clean load error instead of a `TypeError`, and pre-swap overshoot checks read only the target part's own
+  duration. A queued old-source pause cannot overwrite the state of a new block already playing; `onpause` clears playing
+  state even when `audio.ended` is true, and Play (`resume()`) / block tap (`jump()`) / event-only foreground recovery
+  (`visibilitychange`, `pageshow`, `audioSession` `interrupted → active`) recover ended or interrupted sources at their
+  live `audio.currentTime` (`resumeOffset()`), never rewinding partial playback or overriding Pause or Stop. Native Media
+  Session Play, Pause and Stop use those same intents. `−10s` and negative `currentTime` clamp cleanly to `0:00`; `+10s`
+  on an unmeasured final chunk clamps to end and is a no-op once finished. Lead-ins start only after an `/item` hit or
+  `/context` success (or no-context) so failed context reads bill zero `/cue`; `pageshow` preserves an actively playing
+  lead-in cue (`!audio.paused`) and drops only paused/interrupted cues. The direct voice picker diffs its option
+  signature so 250 ms ticks do not rebuild `<select>` DOM. There is no replay timer or watchdog; if iOS refuses the
+  recovery play, the status says so and ▶ retries. Run a guarded pane-server restart, then reload the phone and desktop
+  pages to activate; real iPhone app-switch and lock/unlock behavior still needs device acceptance.
 - **Contents:** at least two saved `##` topics/useful indented `###` subsections add a 44 px bar below the title with
   the current position/title. Its sheet covers the text, not the transport; rows are at least 56 px, with Play from
   the start and Close Contents (Esc closes Contents first). Each topic addresses the exact first tap block carrying
@@ -4037,9 +4041,17 @@ and read by ElevenLabs in a pop-over player.
   subscription writer with no key, the routers with their key, all with the existing bounded retry), with the one resolver's effective Refine
   settings (`opcRefineResolver` everywhere; the desktop conversation frame passes the editor's own `opcRefineSettings`,
   itself a delegate) and the same whole/budgeted history choice. **Context:** the
-  conversation's prose **before** the clicked message (`GET /api/read-aloud/context`: Refine's own context readers with
-  a `before` cut: `ClaudeReader.context`, `ClaudeFacade.context`, `OpenCodeManagers.history`), for any Claude main path
-  (Managers, workers, quick workers, stored history) and any OpenCode session; a subagent's view has none and says so.
+  conversation's prose **before** the clicked message (`GET /api/read-aloud/context?session=<sid>&before=<msg>`,
+  optional `historyMode` and `budgetBytes`), resolved through `Handler._source(sid)` and `note_context.before` for live
+  and archived Claude (`cc-…`, `cc-…/agent-…`), OpenCode (`ses_…`), and Neon (`agy-…`) sessions. **Shared V2 opener &
+  full text:** phone (`m.js:phoneV2ReadAloud`) and desktop (`sessions.js:desktopV2ReadAloud`) are thin host adapters over
+  `opcReadAloud.openV2Turn` / `buildV2TurnSpec`, sharing one canonical `conversationKey(backend, sid)` (bare UUID for
+  Claude and Neon, `:` for Claude subagents, `ses_…` for OpenCode, matching disk items and `starReadingKey`), epoch-second
+  timestamps, and explicit `sourceKind: 'conversation' | 'starred'` passed at every call site (`v2-conversation-core.js`,
+  `v2-rounds-pane.js`). When a Rounds or Starred item carries only an excerpt, `open()` unlocks `Audio` synchronously and
+  `resolveText(target, signal)` (shared with `prepare()`, fenced by `AbortSignal` and generation) loads the full body from
+  `GET /api/v2/sessions/<sid>/turns/<msg_id>` (`manager-v2/reader.py:turn_payload`) or
+  `GET /api/v2/notes/turn/<id>?include_captured=1` (`note.captured_body.text`) rather than rewriting the truncated excerpt.
   No dictionary or draft blocks.
 - **A long turn is rewritten in passes** (`read-aloud.js` `splitPasses`, `rewrite`), so the voice starts after the first
   pass instead of the whole rewrite. Up to 1,200 characters it is one pass, exactly the single rewrite. Longer: about 700
@@ -4082,8 +4094,8 @@ and read by ElevenLabs in a pop-over player.
   The desktop Prompt editor can still restore/edit each part separately.
 - **Saved results:** on the pane server, `~/.local/state/opencode-companion/read-aloud/` (`items/<id>.json`: the text,
   its parts, the voice and how it was made; `audio/<id>/<n>.mp3`, with explicit voice variants at
-  `audio/<id>/v/<synthesis identity>/<n>.mp3`), keyed by backend + conversation + message + part
-  (`text` or `thinking:N`). A long turn's reading is saved pass by pass (`POST` with `run`, `segment`, `done`: an
+  `audio/<id>/v/<synthesis identity>/<n>.mp3`), keyed by backend (`claude`, `opencode`, `antigravity`, `view`) +
+  canonical conversation (`conversationKey`) + message + part (`text` or `thinking:N`). A long turn's reading is saved pass by pass (`POST` with `run`, `segment`, `done`: an
   incomplete item that grows; each pass gets its own parts, the first one short, and parts never move, so a replay reuses
   every MP3); one whose rewrite stopped part-way (a closed page, a failure, Cancel) is rewritten again on the next click,
   and a pass from a run that was replaced meanwhile (another tab) is refused. A second click replays at once; a message that changed since is flagged. Bounded: least
