@@ -773,6 +773,25 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
     )
     adapter = _InProcessHostAdapter(real_host)
     witness = {"pid": os.getpid(), "pid_start": 9999, "boot_id": real_boot_id}
+
+    def _wait_session_ready(session_id: str, timeout_s: float = 10.0) -> None:
+        key = host_mod._session_key(session_id)
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            sess = real_host.sessions.get(key)
+            if sess is not None and sess.ready:
+                return
+            time.sleep(0.01)
+        sess = real_host.sessions.get(key)
+        if sess is not None and sess.ready:
+            return
+        raise AssertionError(
+            f"timed out after {timeout_s:.1f}s waiting for session {session_id!r} "
+            f"(key={key!r}) to become ready in real_host.sessions "
+            f"(present={sess is not None}, ready={getattr(sess, 'ready', None)!r}, "
+            f"closing={getattr(sess, 'closing', None)!r})"
+        )
+
     try:
         # 1. Parse unchanged printed fork_commands()[1] and run oc_seat.cmd_quick through real Host.fork.
         cfg = make_cfg(tmp_path)
@@ -814,6 +833,7 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
         assert any("oc-pass-recovery-" in part for part in launched_1[0])
         assert "--halt-incident" in launched_1[0] and "INC-TEST-1" in launched_1[0]
 
+        _wait_session_ready(fork_id)
         pass_fork = pass_one(
             store,
             fork_m1,
@@ -898,6 +918,7 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
         assert {item["id"] for item in step_2["picked"]} == {cond_m1, worker_m1}
         assert m_unrelated not in {item["id"] for item in step_2["picked"]}
 
+        _wait_session_ready(cond_id)
         pass_cond = pass_one(
             store,
             cond_m1,
@@ -910,6 +931,7 @@ def test_halt_recovery_end_to_end_claude_fork_conductor_worker_and_delivery(
         assert pass_cond["outcome"] == "passed"
         assert pass_cond["passed_to"] == cond_id
 
+        _wait_session_ready(worker_id)
         pass_worker = pass_one(
             store,
             worker_m1,
