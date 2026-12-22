@@ -705,7 +705,7 @@ async def _stop_generation_effect(
             census.by_binding, session_id, generation, proc=proc,
             boot_id_path=boot_id_path, **census_witness,
         )
-        unknown_entries = _dedupe_unknown(unknown_entries + list(rescan["unknown_proc_entries"]))
+        unknown_entries = _dedupe_unknown(list(rescan["unknown_proc_entries"]))
         for member in rescan["processes"]:
             still_alive.add(int(member["pid"]))
 

@@ -66,11 +66,42 @@ def _environ_matches_generation(
     return sid_values == [session_bytes] and gen_values == [gen_bytes]
 
 
+def _is_non_own_uid_or_gone(entry: Path, uid: int) -> bool:
+    """True iff /proc/<pid> vanished, is no longer owned by uid, or holds any non-uid real/effective/saved/fs UID."""
+    try:
+        re_st = entry.lstat()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except OSError:
+        return False
+    if re_st.st_uid != uid:
+        return True
+    try:
+        status_text = (entry / "status").read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        try:
+            entry.lstat()
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        except OSError:
+            return False
+        return False
+    except OSError:
+        return False
+    for line in status_text.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()[1:]
+            if len(parts) >= 4 and all(p.isdigit() for p in parts[:4]):
+                return any(int(p) != uid for p in parts[:4])
+            return False
+    return False
+
+
 # @beacon[
 #   id=opc@by_binding,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=Own-UID /proc scan for the exact <env_prefix>_EXECUTION_ID and <env_prefix>_GENERATION pair (default CC_CONTEXT; AGY_CONTEXT for Neon); parsed start_ticks strictly older than the passed same-boot integer pid_start are not candidates or unknown entries, before any environ read. No cgroup test; unreadable remaining stat or environ stays unknown_proc_entries.,
+#   comment=Own-UID /proc scan for the exact <env_prefix>_EXECUTION_ID and <env_prefix>_GENERATION pair (default CC_CONTEXT; AGY_CONTEXT for Neon); parsed start_ticks strictly older than the passed same-boot integer pid_start are not candidates or unknown entries, before any environ read. On environ PermissionError re-checks /proc/<pid> lstat and status Uid fields to skip vanished or non-own-UID/setuid processes (same own-UID domain as line 139); remaining own-UID non-dumpable or unreadable entries stay honest unknown_proc_entries. No cgroup test.,
 # ]
 def by_binding(
     session_id: str,
@@ -87,8 +118,10 @@ def by_binding(
     """Discover own-UID live processes matching exact ``<env_prefix>_EXECUTION_ID`` + ``<env_prefix>_GENERATION``.
 
     Returns ``{"processes": [{"pid": int, "pid_start": int}, ...], "unknown_proc_entries": [...]}``.
-    Vanished entries (``FileNotFoundError`` / ``ProcessLookupError``) are skipped; every other
-    ``OSError`` or unparseable ``stat`` on a remaining own-UID candidate is recorded in ``unknown_proc_entries``.
+    Vanished entries (``FileNotFoundError`` / ``ProcessLookupError``) are skipped. On ``PermissionError``
+    reading ``environ``, re-checking ``/proc/<pid>`` ownership and ``status`` ``Uid:`` skips vanished or
+    non-own-UID/setuid processes; every remaining unreadable own-UID ``stat`` or ``environ`` (including
+    plain own-UID non-dumpable processes) is recorded in ``unknown_proc_entries``.
     A parsed start_ticks strictly below an integer ``pid_start`` on the current kernel boot excludes
     that process before reading environ. Missing or unusable floors exclude nothing. No cgroup test.
     """
@@ -161,6 +194,11 @@ def by_binding(
         try:
             raw_env = (entry / "environ").read_bytes()
         except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError as exc:
+            if _is_non_own_uid_or_gone(entry, uid):
+                continue
+            unknown.append({"pid": pid, "step": "environ", "error": f"{type(exc).__name__}: {exc}"})
             continue
         except OSError as exc:
             unknown.append({"pid": pid, "step": "environ", "error": f"{type(exc).__name__}: {exc}"})
