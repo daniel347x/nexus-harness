@@ -2,7 +2,7 @@
 Description=D4-9 Windows Tailscale and Serve self-heal every 5 minutes (opencode-companion oc.sh engine access-heal)
 
 [Timer]
-# Installed and started by `oc.sh engine install`. halt_class = "run" in config/field_ownership.toml [[units]].
+# Installed and enabled (not started) by `oc.sh engine install`. halt_class = "run" in config/field_ownership.toml [[units]].
 OnCalendar=*:0/5
 Persistent=false
 AccuracySec=10s

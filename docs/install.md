@@ -274,7 +274,7 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     sudo -n systemctl daemon-reload
     sudo -n systemctl enable --now oc-opencode-restart.timer
     oc engine install
-    sudo -n systemctl start oc-engine
+    sudo -n systemctl start oc-engine.service oc-infra-watch.timer oc-engine-daily.timer oc-lifecycle.timer oc-access-heal.timer oc-workflowy-tab.timer oc-windows-watch.timer
     oc export run
     oc export timer --install
     oc mem timers --install
@@ -313,9 +313,11 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
       `oc-access-heal`, `oc-workflowy-tab`, and `oc-windows-watch`, and the root
       boot pin `oc-cgroup-ns-pin.service` (PID 1's cgroup namespace for unit
       attestation), plus `oc-opencode.service` and `oc-claude-host@.service`.
-      It enables and starts the pin and all 6 timers; it reads the pin back and
-      exits 2 if it is unreadable. The engine is enabled but not started by this
-      installer; neither runtime unit is enabled or started here. The existing
+      It enables and starts the pin (`enable --now`), reads the pin back and
+      exits 2 if it is unreadable, and enables `oc-engine.service` and all 6
+      timers without starting them (the cold-setup operator or maintenance-window
+      Step 8 restore starts them once services and hosts are ready). Neither
+      runtime unit is enabled or started here. The existing
       OpenCode and host launch owners start those units. Check with `oc engine status`;
       preview daily with `oc engine daily --dry-run`.
     - The `oc-lifecycle` timer runs `oc lifecycle run` every five minutes as

@@ -259,7 +259,7 @@ def unit_text(
 #   id=oc-engine@install_commands,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Render all declared installer files or a selected --unit set through the same command owner. Selected installation only writes those files and daemon-reloads, with no enable, timer start or pin act. Real timer_job validation stays strict.,
+#   comment=Render all declared installer files or a selected --unit set through the same command owner. Selected installation only writes those files and daemon-reloads, with no enable, timer start or pin act. Full installation runs enable --now on the root cgroup-ns boot pin only, and enables oc-engine.service and all six UNIT_TIMERS without --now so the activation or quiet-window owner decides when timers start. Real timer_job validation stays strict.,
 # ]
 def install_commands(
     unit_dir: Path = UNIT_DIR,
@@ -270,8 +270,10 @@ def install_commands(
     """Install all unit templates or an explicit selection after verifying timer rows in `[[units]]`.
 
     Selected-only installation writes only the named files and runs daemon-reload, never enabling any unit.
-    A full install includes the Claude host template and OpenCode unit without enabling them and enables the root cgroup-namespace
-    boot pin with `enable --now` immediately after daemon-reload, before enabling the engine service and timers.
+    A full install includes the Claude host template, OpenCode unit and catch-up unit without enabling them,
+    enables and starts the root cgroup-namespace boot pin (`enable --now`) immediately after daemon-reload,
+    and enables `oc-engine.service` and all six `UNIT_TIMERS` without starting them (no `--now`) so quiet
+    maintenance windows and cold setups decide when timers start.
     A fresh install writes the pin; an already-active oneshot is left as it is, so the pin never disappears
     during an install. The install verb then reads the pin back and exits 2 on refusal.
     """
@@ -299,7 +301,7 @@ def install_commands(
     return commands + [
         ["sudo", "-n", "systemctl", "enable", "--now", NS_PIN_UNIT],
         ["sudo", "-n", "systemctl", "enable", f"{UNIT}.service"],
-        *(["sudo", "-n", "systemctl", "enable", "--now", timer_name] for timer_name in UNIT_TIMERS),
+        *(["sudo", "-n", "systemctl", "enable", timer_name] for timer_name in UNIT_TIMERS),
     ]
 
 
@@ -1871,7 +1873,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
         print(
             f"Installed {', '.join(UNITS)}.\n"
             f"Enabled and started {NS_PIN_UNIT}; pinned PID 1 cgroup namespace {pinned}.\n"
-            f"Enabled {UNIT}.service (not started) and timers {', '.join(UNIT_TIMERS)}."
+            f"Enabled (not started) {UNIT}.service and timers {', '.join(UNIT_TIMERS)}."
         )
         return 0
 

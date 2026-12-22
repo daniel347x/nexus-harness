@@ -2,7 +2,7 @@
 Description=The engine's daily pass once a day at 11:30 UTC (opencode-companion oc.sh engine daily)
 
 [Timer]
-# Installed and started by `oc.sh engine install`, beside oc-engine.service and oc-infra-watch.timer.
+# Installed and enabled (not started) by `oc.sh engine install`, beside oc-engine.service and oc-infra-watch.timer.
 # Not persistent: a day the machine was off at 11:30 UTC is skipped, never run at boot before services are up.
 OnCalendar=*-*-* 11:30:00 UTC
 Persistent=false
