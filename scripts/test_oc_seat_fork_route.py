@@ -558,10 +558,11 @@ def test_opencode_self_fork_with_before_runs_four_step_contract(tmp_path, monkey
         assert exc_race.value.code == "fork_limit"
         assert interrupts == ["ses_self_fork_2"]
         row2 = room.session("ses_self_fork_2", live=False)["data"]
-        # [ap:40QKKD] rev 5 §2.1/§2.2/§5.3/§8.1: post-create refusal records live_state='stopped'
-        # (ended_by_act=True for OpenCode); close_requested_at and X6 are deleted.
+        # [ap:MTAN2E] rev 2, Tolerated (1): post-create refusal records live_state='stopped'
+        # with stop_act_generation=None (ended_by_act=False) — a refused start never ran,
+        # so there was no run for us to stop; close_requested_at and X6 are deleted.
         assert row2["live_state"] == "stopped"
-        assert row2["ended_by_act"] is True
+        assert (row2["stop_act_generation"], row2["ended_by_act"]) == (None, False)
         assert "close_requested_at" not in row2
         assert ("X12", "outcome", "refused:fork_limit") in events
 
