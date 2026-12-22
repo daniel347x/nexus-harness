@@ -26,7 +26,7 @@ def _operation(value: str) -> str:
 #   id=msg.away@ManagerAway,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=The one owner of Hold Manager Mail: kind='away' control revisions (away:<n>, current = not superseded), the immutable release descriptor (away-batch:<op>), public acts set_hold/begin_catch_up/retry_catch_up/insert_report forwarding explicit caller-set door for attested app: callers (None for non-App callers and engine complete) into state.messages.insert_message under unchanged F4 X14 validation, and the one hold predicate; it never writes an envelope's delivery fields.,
+#   comment=The one owner of Hold Manager Mail: kind='away' control revisions (away:<n>, current = not superseded), the immutable release descriptor (away-batch:<op>), public acts set_hold/begin_catch_up/retry_catch_up/insert_report forwarding explicit caller-set door for attested app: callers (None for non-App callers and engine complete) into state.messages.insert_message under unchanged F4 X14 validation, and the hold predicates (delivery_hold and is_held_now); it never writes an envelope's delivery fields.,
 # ]
 class ManagerAway:
     """Own explicit hold acts and their message records; MailWorker alone records delivery outcomes."""
@@ -142,6 +142,23 @@ class ManagerAway:
             return "away_held"
         return "none"
 
+    # @beacon[
+    #   id=msg.away@ManagerAway.is_held_now,
+    #   slice_labels=opc-away,opc-mail,
+    #   kind=ast,
+    #   comment=One shared predicate for ManagerAway.begin_catch_up member selection and Room.manager_away counts (held_count, arrived_since_release): True iff a waiting non-away row has delivery_hold == 'away_held', its root is not superseded, and its wake is due at now.,
+    # ]
+    @staticmethod
+    def is_held_now(tx, row, *, now: float) -> bool:
+        """Return True iff the active hold is keeping this waiting row back right now."""
+        return (
+            row["state"] == "waiting"
+            and row["kind"] != "away"
+            and ManagerAway.delivery_hold(tx, row) == "away_held"
+            and not messages.is_superseded(tx, messages.root_of(tx, row)["id"])
+            and messages.evaluate_wake(tx, row, now=now)[0]
+        )
+
     def set_hold(self, operation, *, caller=None, env=None, attested_actor=False, door=None):
         operation = _operation(operation)
         with self.store.write("state") as tx:
@@ -156,7 +173,7 @@ class ManagerAway:
     #   id=msg.away@ManagerAway.begin_catch_up,
     #   slice_labels=opc-away,
     #   kind=ast,
-    #   comment=Release act in one transaction: fences through = MAX(messages.id), selects due, non-superseded, away-held waiting rows, and writes the descriptor and catching_up (or not_holding when empty), forwarding explicit caller-set door for attested app: callers into both inserts.,
+    #   comment=Release act in one transaction: fences through = MAX(messages.id), selects waiting rows with id <= through via the shared ManagerAway.is_held_now(tx, row, now=now) rule, and writes the descriptor and catching_up (or not_holding when empty), forwarding explicit caller-set door for attested app: callers into both inserts.,
     # ]
     def begin_catch_up(self, operation, *, caller=None, env=None, attested_actor=False, door=None):
         operation = _operation(operation)
@@ -173,10 +190,7 @@ class ManagerAway:
             now = float(self.clock())
             members = [
                 row["id"] for row in self._waiting(tx)
-                if row["id"] <= through
-                and not messages.is_superseded(tx, messages.root_of(tx, row)["id"])
-                and messages.evaluate_wake(tx, row, now=now)[0]
-                and self.delivery_hold(tx, row) == "away_held"
+                if row["id"] <= through and self.is_held_now(tx, row, now=now)
             ]
             if not members:
                 return self._control(tx, current, operation, "not_holding", None, sender, now, door=effective_door)
