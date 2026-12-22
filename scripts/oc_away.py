@@ -197,8 +197,10 @@ def _admit_status(store: Store, env: Mapping[str, Any] | None) -> None:
     with store.read_snapshot() as snap:
         tx = _ReadOnlyTxView(snap)
         row = sessions.check_caller(tx, None, env)
-        if not sessions.holds(tx, row["id"], "role:primary") and sessions.active_desk_run(tx, row) is None:
-            raise StateRefused("no_authority", "away status requires the primary or an active Desk run")
+        if any(sessions.holds(tx, row["id"], seat) for seat in ("role:primary", "role:inbox")):
+            return
+        if sessions.active_desk_run(tx, row) is None:
+            raise StateRefused("no_authority", "away status requires the primary, the inbox or an active Desk run")
 
 
 STABLE_FIELDS = (

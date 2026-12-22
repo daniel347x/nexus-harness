@@ -18,6 +18,7 @@ from engine.state import StateRefused, messages
 from engine.supervision import UnitNotices
 from memory.l1_history import classify_message
 import oc_ask
+import oc_away
 import oc_desk
 import oc_engine
 import oc_inbox_agent
@@ -169,6 +170,17 @@ def test_desk_restart_strict_boundary_and_transaction_bound_read(store, monkeypa
         )
         assert result["state"] == "not known"
     assert seen
+
+
+def test_away_status_admits_the_inbox_holder_and_no_ordinary_session(store):
+    _hold(store)
+    inbox = _session(store, "ses-inbox")
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET seat='role:inbox', holds_seat=1 WHERE id='ses-inbox'")
+    oc_away._admit_status(store, inbox)
+    with pytest.raises(StateRefused) as caught:
+        oc_away._admit_status(store, _session(store, "ses-ordinary"))
+    assert caught.value.code == "no_authority"
 
 
 def test_desk_horizon_includes_the_supplied_fresh_snapshot():
