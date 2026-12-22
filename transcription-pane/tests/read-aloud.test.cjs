@@ -2626,11 +2626,17 @@ for (const file of Object.keys(docFixtures.FILES)) test('U59 C5: immediate actua
     const plan = view.plan, rows = rig.page.body.querySelectorAll('.ra-section-row');
     assert.equal(rows.length, plan.sections.length); assert.equal(plan.text, text.replace(/\r\n?/g, '\n'));
     assert.equal(plan.sections.map(s => s.text).join(''), plan.text);
-    assert.equal(view.item, null); assert.equal(rig.posts.length, 0); assert.equal(rig.providers, 0);
-    assert.equal(rig.requests.filter(r => r.path.startsWith('/api/read-aloud/item')).length, 0);
     assert.equal(plan.titlesStatus, 'pending');
     const fixed = plain(plan.sections.map(s => [s.index, s.start, s.end, s.key, s.sourceHash]));
-    press(rows[0]); await until(() => view.player?.playing);
+    if (plan.sections.length >= 2) {
+      assert.equal(view.item, null); assert.equal(rig.posts.length, 0); assert.equal(rig.providers, 0);
+      assert.equal(rig.requests.filter(r => r.path.startsWith('/api/read-aloud/item')).length, 0);
+      press(rows[0]);
+    } else {
+      // Piece (b): a 1-section document (<= DOC_ONE, e.g. skyview) starts section 0 immediately instead of stopping on Contents.
+      assert.equal(rig.page.body.querySelector('.ra-contents-sheet').hidden, true);
+    }
+    await until(() => view.player?.playing);
     const block = rig.page.body.querySelector('.ra-chunk'), key = view.spec.message;
     rig.titleWaits[0].resolve(rig.json({ text: plan.sections.map((s, i) => (i + 1) + ' | Refined whole title | Covers the entire section.').join('\n') }));
     await plan.titled; await settle();
@@ -2692,11 +2698,7 @@ for (const [name, text, gatheredTags, empty] of [
     } else {
       const plan = view.plan;
       assert.equal(plan.sections.length, 1); assert.equal(rig.page.body.querySelector('.ra-contents-bar').hidden, true);
-      if (name === 'raw prose') {
-        press(rig.page.body.querySelector('.ra-contents-close'));
-        assert.equal(rig.page.body.querySelector('.ra-play').disabled, false, 'a single-section document remains startable after Contents closes');
-        press(rig.page.body.querySelector('.ra-play'));
-      } else press(rig.page.body.querySelector('.ra-section-row'));
+      assert.equal(rig.page.body.querySelector('.ra-contents-sheet').hidden, true, 'Piece (b): 1-section document starts immediately without opening Contents');
       await until(() => view.job); await view.job.promise; await settle();
       assert.equal(view.plan, plan); assert.equal(view.spec.text, plan.sections[0].text);
       assert.equal(rig.posts[0].sourceHash, hashText(plan.sections[0].text));
@@ -3904,6 +3906,7 @@ test('Piece (a): real phoneV2ReadAloud (m.js) and desktopV2ReadAloud (sessions.j
     }
     throw new Error('unterminated ' + name);
   };
+  const phoneSettingsSrc = extractFn(mSource, 'phoneReadAloudSettings');
   const phoneFnSrc = extractFn(mSource, 'phoneV2ReadAloud');
   const desktopFnSrc = extractFn(sSource, 'desktopV2ReadAloud');
 
@@ -3930,10 +3933,10 @@ test('Piece (a): real phoneV2ReadAloud (m.js) and desktopV2ReadAloud (sessions.j
   };
   phoneCtx.globalThis = phoneCtx;
   vm.createContext(phoneCtx);
-  vm.runInContext(phoneFnSrc, phoneCtx);
+  vm.runInContext(phoneSettingsSrc + '\n' + phoneFnSrc, phoneCtx);
 
   const desktopCtx = {
-    globalThis: null, opcReadAloud: fakeOpc, doc: { id: 'desktop-doc' },
+    globalThis: null, opcReadAloud: fakeOpc, readAloudOwner: () => fakeOpc, doc: { id: 'desktop-doc' },
     v2MarksClient: { fetchJson: async () => ({}) },
     state: { v2SelectedId: 'cc-4251fe6b-a1ac-402e-8ed2-8f6108da1c67', session: { id: 'cc-other', engine: 'claude', title: 'Other' } },
     v2CanonicalId: r => r?.id || '', engineOf: r => r?.engine || r?.runtime || null,
@@ -4082,5 +4085,68 @@ test('Piece (a): view.paint() clamps negative audio.currentTime to 0:00 and seek
     assert.equal(rig.page.body.querySelector('.ra-seek').value, '0.0');
     assert.match(rig.page.body.querySelector('.ra-time').textContent, /^0:00 \//);
     assert.equal(view.player.position(), 0);
+  } finally { rig.close(); }
+});
+
+test('Piece (b): openViewDocument + admit starts 1-section Anchor Point immediately with zero /context and view key', async () => {
+  const rig = documentRig({ savedSections: true });
+  let settingsCalls = 0;
+  const hostSettings = () => { settingsCalls++; return { provider: 'anthropic', model: 'claude-opus-5-6', apiKey: '', thinking: 'medium', historyMode: 'whole', budgetKb: 50 }; };
+  const text = '# Single Anchor Point\n\nShort enough for one section.';
+  try {
+    assert.equal(typeof rig.api.openViewDocument, 'function', 'opcReadAloud.openViewDocument must be exported');
+    const view = rig.api.openViewDocument(
+      { identity: 'wf:node:11112222-3333-4444-5555-666677778888', title: 'Single Anchor Point', text, modifiedAt: 1794050000 },
+      { doc: rig.page.doc, settings: hostSettings },
+    );
+    assert.ok(view, 'openViewDocument returns the opened view');
+    assert.equal(rig.page.audios.length, 1, 'audio unlocked synchronously inside openViewDocument');
+    await until(() => view.player?.playing);
+    assert.equal(view.plan.sections.length, 1, 'short document fits in 1 section');
+    assert.equal(rig.page.body.querySelector('.ra-contents-sheet').hidden, true, '1-section View document does not stop on Contents sheet');
+    assert.equal(rig.page.body.querySelector('.ra-contents-bar').hidden, true, '1-section View document hides Contents bar');
+    assert.equal(view.section, 0);
+    assert.equal(view.spec.backend, 'view');
+    assert.match(view.spec.conversation, /^doc-[0-9a-f]{16}$/);
+    assert.match(view.spec.message, /^sec-[0-9a-f]{24}$/);
+    assert.equal(view.spec.part, 'text');
+    assert.equal(view.spec.contextQuery, null);
+    assert.equal(view.spec.contextNote, 'View document (no conversation context)');
+    assert.equal(rig.requests.filter(r => r.path.startsWith('/api/read-aloud/context')).length, 0, 'View document makes zero /context requests');
+    const itemReqs = rig.requests.filter(r => r.path.startsWith('/api/read-aloud/item?'));
+    assert.ok(itemReqs.length >= 1, 'fetched /api/read-aloud/item for the section');
+    const q = new URL(itemReqs[0].path, 'http://localhost').searchParams;
+    assert.equal(q.get('backend'), 'view');
+    assert.equal(q.get('conversation'), view.spec.conversation);
+    assert.equal(q.get('message'), view.spec.message);
+    assert.equal(q.get('part'), 'text');
+    assert.equal(view.spec.document.modifiedAt, 1794050000);
+  } finally { rig.close(); }
+});
+
+test('Piece (b): openViewDocument opens Contents sheet for >= 2 sections and makes zero /context calls', async () => {
+  const rig = documentRig({ savedSections: true, holdTitles: true });
+  const text = documentText(3);
+  try {
+    assert.equal(typeof rig.api.openViewDocument, 'function', 'opcReadAloud.openViewDocument must be exported');
+    const view = rig.api.openViewDocument(
+      { identity: 'wf:node:aaaa1111-2222-3333-4444-555566667777', title: 'Long Anchor Point', text, modifiedAt: null },
+      { doc: rig.page.doc },
+    );
+    await until(() => view.plan);
+    assert.ok(view.plan.sections.length >= 2, 'long document splits into >= 2 sections');
+    assert.equal(rig.page.body.querySelector('.ra-contents-sheet').hidden, false, '>= 2 sections opens on the Contents sheet');
+    assert.equal(rig.page.body.querySelector('.ra-contents-bar').hidden, false, '>= 2 sections shows Contents bar');
+    assert.equal(rig.page.body.querySelector('.ra-state').textContent, 'Choose a section to read aloud');
+    assert.equal(view.item, null);
+    assert.equal(view.player, null);
+    assert.equal(rig.requests.filter(r => r.path.startsWith('/api/read-aloud/item')).length, 0);
+    assert.equal(rig.requests.filter(r => r.path.startsWith('/api/read-aloud/context')).length, 0);
+    press(rig.page.body.querySelector('.ra-section-row'));
+    await until(() => view.player?.playing);
+    assert.equal(view.spec.backend, 'view');
+    assert.match(view.spec.conversation, /^doc-[0-9a-f]{16}$/);
+    assert.match(view.spec.message, /^sec-[0-9a-f]{24}$/);
+    assert.equal(rig.requests.filter(r => r.path.startsWith('/api/read-aloud/context')).length, 0);
   } finally { rig.close(); }
 });

@@ -493,14 +493,16 @@
     //   id=opc-view@desktop-view-visibility,
     //   slice_labels=opc-pane,opc-view,
     //   kind=ast,
-    //   comment=Notifies the one shared View controller of current pane visibility on each toggle and late frame load; lazy loading and history resume retain their owners and no captured shown state render token or observer lives in this adapter.,
+    //   comment=Notifies the one shared View controller of current pane visibility and attaches the desktop Read Aloud owner on each toggle and late frame load; lazy loading and history resume retain their owners and no captured shown state render token or observer lives in this adapter.,
     // ]
     function viewChanged(resume = true) {
       const on = viewShown(), was = !!state.viewOn, frame = $('desktop-view-frame'); state.viewOn = on;
       $('pane-view')?.setAttribute('aria-pressed', String(on));
       const notify = () => viewApi()?.shown?.(viewShown());
       if (frame && !frame._opcRefreshVisibility) {
-        frame._opcRefreshVisibility = true; frame.addEventListener?.('load', notify);
+        frame._opcRefreshVisibility = true;
+        frame.addEventListener?.('load', () => { notify(); attachDesktopViewReadAloud(); });
+        attachDesktopViewReadAloud();
       }
       notify();
       if (!on || was || !frame?.setAttribute) return;
@@ -524,7 +526,7 @@
     //   id=opc-pane@desktopOpenView,
     //   slice_labels=opc-pane,opc-view,
     //   kind=ast,
-    //   comment=Desktop conversation and sidebar handle ingress: lazily load the shared View URL with its origin or pass it to the mounted controller then reveal that column without a second history resume. The shared controller owns the pending render and latest-reply fence; conversation and Send stay separate.,
+    //   comment=Desktop conversation and sidebar handle ingress: lazily load the shared View URL with its origin or pass it to the mounted controller then reveal that column (attaching the desktop Read Aloud owner via viewChanged) without a second history resume. The shared controller owns the pending render and latest-reply fence; conversation and Send stay separate.,
     // ]
     function openView(handle, orig = { from: 'outside' }) {
       const frame = $('desktop-view-frame'); if (!frame?.setAttribute || !$('desktop-view')) return false;
@@ -1212,6 +1214,40 @@
       });
     }
     function readAloudSettings() { try { return parentEditor?.opcRefineSettings?.() || null; } catch (_) { return null; } }
+    // One desktop Read Aloud owner: when embedded in index.html, strictly use the injected owner (never this frame's own
+    // opcReadAloud); fall back to this page's opcReadAloud only when /sessions is opened standalone (window.parent === window).
+    let injectedReadAloud = null;
+    function isEmbeddedSessions() {
+      try { return Boolean(view && view.parent && view.parent !== view); } catch (_) { return true; }
+    }
+    function readAloudOwner() {
+      if (isEmbeddedSessions()) return injectedReadAloud;
+      return injectedReadAloud || globalThis.opcReadAloud || null;
+    }
+    function attachDesktopViewReadAloud() {
+      try {
+        const win = $('desktop-view-frame')?.contentWindow;
+        win?.opcAppMetadata?.scriptsReady?.().then(() => {
+          try {
+            const v = win.opcGlimpseView;
+            if (!v?.attachReadAloud) return;
+            const owner = readAloudOwner();
+            if (!owner?.openViewDocument) { v.attachReadAloud(null); return; }
+            v.attachReadAloud(docSpec => {
+              const active = readAloudOwner();
+              return active?.openViewDocument
+                ? active.openViewDocument(docSpec, { doc, settings: readAloudSettings })
+                : false;
+            });
+          } catch (_) { /* navigated or cross-origin */ }
+        });
+      } catch (_) { /* not loaded or cross-origin */ }
+    }
+    function attachReadAloud(owner) {
+      injectedReadAloud = owner && typeof owner.open === 'function' ? owner : null;
+      attachDesktopViewReadAloud();
+      return !!injectedReadAloud;
+    }
     function replyView() { try { return globalThis.parent !== globalThis && globalThis.parent?.opcReply?.open ? globalThis.parent.opcReply : null; } catch (_) { return null; } }
     // @beacon[
     //   id=opc-pane@desktopV2Reply,
@@ -1241,10 +1277,11 @@
     //   id=opc-read-aloud@desktopV2ReadAloud,
     //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-read-aloud,
     //   kind=ast,
-    //   comment=Thin desktop V2 host adapter delegating Conversation and Rounds clicks to shared opcReadAloud.openV2Turn (canonical conversationKey, unified {session} context for every live/archived engine, epoch-second time, explicit sourceKind, and full-text loadText).,
+    //   comment=Thin desktop V2 host adapter delegating Conversation and Rounds clicks to the single desktop opcReadAloud owner (injected index.html owner when embedded, standalone local fallback only when window.parent === window) via openV2Turn (canonical conversationKey, unified {session} context for every live/archived engine, epoch-second time, explicit sourceKind, and full-text loadText).,
     // ]
     function desktopV2ReadAloud(turnOrItem, opts = {}) {
-      if (!globalThis.opcReadAloud?.openV2Turn || !turnOrItem) return false;
+      const owner = readAloudOwner();
+      if (!owner?.openV2Turn || !turnOrItem) return false;
       const curSid = v2CanonicalId(state.session);
       const host = {
         doc,
@@ -1254,7 +1291,7 @@
         titleFor: (it, sid) => (state.session && (!sid || curSid === sid) ? sessionName(state.session) : (it.session_name || sid)),
         settings: readAloudSettings,
       };
-      try { return globalThis.opcReadAloud.openV2Turn(turnOrItem, host, opts); }
+      try { return owner.openV2Turn(turnOrItem, host, opts); }
       catch (e) { if (e?.reason === 'engine_not_known') { notice(e.message, true); return false; } throw e; }
     }
     function desktopV2InspectTool({ sessionId, turn, tool }) {
@@ -1353,7 +1390,7 @@
                 if (report?.report_ap) openView(report.report_ap, { from: 'programs' });
               },
               onEditNote: desktopV2EditNote,
-              onReadAloud: globalThis.opcReadAloud?.open ? desktopV2ReadAloud : null,
+              onReadAloud: (readAloudOwner()?.open || isEmbeddedSessions()) ? desktopV2ReadAloud : null,
               onOpenView: (handle, orig) => openView(handle, orig || { from: 'programs' }),
             },
           });
@@ -1375,7 +1412,7 @@
               onInspectTool: desktopV2InspectTool,
               onEditNote: desktopV2EditNote,
               onReply: replyView() ? desktopV2Reply : null,
-              onReadAloud: globalThis.opcReadAloud?.open ? desktopV2ReadAloud : null,
+              onReadAloud: (readAloudOwner()?.open || isEmbeddedSessions()) ? desktopV2ReadAloud : null,
               onOpenView: (handle, orig) => openView(handle, orig || { from: 'conversation' }),
             },
           });
@@ -1398,7 +1435,7 @@
               },
               onJumpLatest: () => v2ConvCtrl?.jumpLatest(),
               onEditNote: desktopV2EditNote,
-              onReadAloud: globalThis.opcReadAloud?.open ? desktopV2ReadAloud : null,
+              onReadAloud: (readAloudOwner()?.open || isEmbeddedSessions()) ? desktopV2ReadAloud : null,
               onOpenView: (handle, orig) => openView(handle, orig || { from: 'rounds' }),
             },
           });
@@ -1422,7 +1459,7 @@
     return {
       browse, useTarget, targetMessage, state, clock, fullTime, notice,
       setSideWidth, identityOf, openOpenCode, openCodeSession,
-      revealInList, originOf, openInView, callTurn, callStar, showPane, openView, showTurn, viewChanged, roundsHost,
+      revealInList, originOf, openInView, callTurn, callStar, showPane, openView, showTurn, viewChanged, roundsHost, attachReadAloud,
       programsShown, conversationKey, currentManager, openCurrentManager,
       selectFromV2, refreshTargetDisplay,
       v2Direct: () => ({ marks: v2MarksClient, programs: v2ProgramsCtrl, conv: v2ConvCtrl, rounds: v2RoundsCtrl }),
@@ -1464,6 +1501,7 @@
       open: (handle, orig) => history.openView(handle, orig || { from: 'outside' }),
       show: pane => history.showPane(pane || 'view'),
       changed: () => { history.viewChanged(); history.roundsHost(); },
+      attachReadAloud: owner => history.attachReadAloud(owner),
       turnOf: callRef => history.callTurn(callRef),
       starOf: callRef => history.callStar(callRef),
       refreshTarget: () => history.refreshTargetDisplay(),

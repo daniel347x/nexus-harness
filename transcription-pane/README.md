@@ -3893,7 +3893,24 @@ and read by ElevenLabs in a pop-over player.
 
 - **Where:** 🔊 in the second slot of the head's fixed rail (↩ · 🔊 · ● · 📝 · ☆ · ⋯) on every user and assistant message (shown on hover or keyboard focus; not on
   tool rows or a message still streaming), on the desktop viewer for both backends, and on each thinking block's header
-  there; on the phone `/m`, beside the message's Copy (Manager chats and viewed sessions; no thinking button).
+  there; on the phone `/m`, beside the message's Copy (Manager chats and viewed sessions; no thinking button); and in
+  **View** (`#g-aloud` beside ★ Saved views and `#g-menu-aloud` in ⋯) whenever one rendered Anchor Point is on screen in
+  `/m` or the desktop App.
+- **One player per top window (desktop and `/m`):** on the desktop, `index.html` loads `read-aloud-doc.js` before
+  `read-aloud.js` and is the sole `opcReadAloud` owner, injected into `#claude-sessions-frame` through
+  `opcDesktopView.attachReadAloud` once the frame's deferred scripts settle (`opcAppMetadata.scriptsReady()`). Embedded
+  `sessions.html` routes Chat, Rounds, and Claude-mode View through that injected owner (keeping its local player only
+  when `/sessions` is opened standalone), so Chat and View share one `HTMLAudioElement` and never speak at once even
+  across a Claude ↔ OpenCode layout switch. On `/m`, `m.html` is already the single owner, and `.ra-overlay` stays
+  visible over an expanded or maximized View.
+- **View single Anchor Point (`openViewDocument`):** each host (`m.js`, `sessions.js`, `app.js`) attaches a synchronous
+  opener to `opcGlimpseView.attachReadAloud` via `opcAppMetadata.scriptsReady().then(attach)` (no `read-aloud.js` inside
+  `glimpse.html`, no `window.parent.opcReadAloud` lookup, detached on `pagehide`). `readAloudSpecFor` admits only one
+  rendered Anchor Point (`resolution.kind === 'node'`, non-empty `canonical_handle` and Markdown, not image-only, not a
+  focused subtree row or named estate, Boom and Desk hidden), keyed by stable semantic identity
+  `'wf:node:' + canonical_handle` with exact numeric `row.modified` or `null` and zero `/api/read-aloud/context` calls.
+  A single-section Anchor Point (`<= 24,000` chars or one indivisible unit) starts playing immediately; two or more
+  sections open on the Contents sheet. Standalone `/glimpse.html` keeps 🔊 hidden.
 - **From the rounds list:** a readable row (one whose whole message carries a uuid) gets a **🔊** before its **⋯** (or
   where the ⋯ would sit): it reads that exact message and never jumps, holds or marks; the row's **⋯** menu leads with
   the same **🔊 Read aloud**. The list's head carries **🔊 Play unread**: the earliest unread completed reply in the
@@ -4161,8 +4178,8 @@ and read by ElevenLabs in a pop-over player.
     unexpected generation recovers with a full GET **without `since`**, never `since=0`. Initial saved lookups and
     compatible older full replies remain full; there is no extra poller or player.
   - **View sections** are ordinary saved items with `{backend: 'view', conversation: 'doc-<16 lowercase hex of document identity>',
-    message: 'sec-<24 lowercase hex of section text>', part: 'text'}`. The document identity stays stable across edits;
-    the document-content hash is separate. This foundation does not yet put a Read Aloud button in View.
+    message: 'sec-<24 lowercase hex of section text>', part: 'text'}`. The document identity (`wf:node:<canonical_handle>`
+    for one Anchor Point) stays stable across edits; the document-content hash is separate.
   - **Cue clips:** POST `{schemaVersion: 1, text}` (nonempty, at most 240 characters) returns one MP3 with the audio route's
     `X-Read-Aloud-Cached` and `X-Read-Aloud-Seconds` headers. Exact text plus voice/model/settings/output format shares
     one synthesis across devices and restarts; a renamed voice or API-key change reuses it. Today's Auto-play cue and
@@ -4180,8 +4197,8 @@ and read by ElevenLabs in a pop-over player.
     carry an explicit audition voice; ordinary callers omit it and replay the original. Another device's pinned reading
     is not invalidated by a voice switch. Both cache paths retain the same LRU owner and genuine replacement checks.
 - **Document sectioner API and player admission:** `static/read-aloud-doc.js` exports `globalThis.opcReadAloudDoc`.
-  The phone and desktop conversation pages load it before the existing player for native long-source admission. It owns
-  no player, DOM or shell bridge; this does not add a live View opener/host. `section(text, {gatheredTags: false})` synchronously
+  `index.html`, `m.html`, and standalone `sessions.html` load it before the player for View documents and oversized native
+  admission (never `glimpse.html`). `section(text, {gatheredTags: false})` synchronously
   returns `{text, chars, target, sections, empty, message, titlesStatus}`. Its `text` is LF-normalized Markdown; all
   offsets and hashes use that same text. Each section has zero-based `index`, `start`, `end` (exclusive), exact `text`,
   `chars`, deterministic `title`, `covers` (initially empty), `minutes` (source characters / 1,200, rounded up) and
@@ -4400,11 +4417,13 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   Run a guarded pane-server restart, then reload the desktop App and `/m` to activate these browser assets.
 - **Layout (2026-11-01, one header row):** one row of controls at the very top, in every mode and width: ‹ · *the name of
   what is on screen* (n/N and its description dimmer under it) · › · 🕘 Recent roots (where the row has room: 600 px and
-  up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **★ Saved views** (the ★ button, phone too) · **⋯** · maximize (below, under *View history*).
+  up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **★ Saved views** (the ★ button, phone too) ·
+  **🔊 Read aloud** (when hosted in `/m` or the desktop App and one non-image Anchor Point is rendered; hidden on subtrees,
+  Docks, slice groups, estates, focused rows, Boom, Desk, image-only pages and standalone `/glimpse.html`) · **⋯** ·
+  maximize (below, under *View history*).
   Everything else is one tap away in **⋯**, each item its own sheet or panel, never a fold inside a fold: 🕘 Recent roots,
-  ★ Saved views, 💥 Boom, ⚖️ Desk decisions, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
-  Copy MD, Refresh, ⚙ *Options…* (and ☀ on the page opened on its own). A *★ Save this view* belongs first in that second
-  part. Under the header row: the Find bar while it is open, the status lines (*Compact view* with **Full**, errors, the
+  ★ Saved views, 💥 Boom, ⚖️ Desk decisions, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *★ Save this view*, *🔊 Read aloud* (same single-Anchor-Point visibility), *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
+  Copy MD, Refresh, ⚙ *Options…* (and ☀ on the page opened on its own). Under the header row: the Find bar while it is open, the status lines (*Compact view* with **Full**, errors, the
   daemon's notices, the archives line, the catalog's errors, short notes such as *Copied*), the **Outline**, the document.
   Nothing shown yet, there is no header row: the empty View offers Recent roots (with its count), Saved views, Boom, Docks, Slice groups and
   Paste, one tap each. Phone and desktop share this; the desktop is denser.

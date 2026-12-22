@@ -1455,11 +1455,17 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     });
   }
 
+  function phoneReadAloudSettings() {
+    const r = phoneResolved();
+    return { provider: r.provider, model: r.model,
+      apiKey: (setting('refine_' + r.provider + '_api_key', '') || '').trim(),
+      thinking: r.thinking, historyMode: r.historyMode, budgetKb: r.budget };
+  }
   // @beacon[
   //   id=opc-pane@phoneV2ReadAloud,
   //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-read-aloud,
   //   kind=ast,
-  //   comment=Thin phone V2 host adapter delegating Conversation and Rounds clicks to shared opcReadAloud.openV2Turn (canonical conversationKey, unified {session} context, explicit sourceKind, full-text loadText, and phoneResolved Refine settings).,
+  //   comment=Thin phone V2 host adapter delegating Conversation and Rounds clicks to shared opcReadAloud.openV2Turn (canonical conversationKey, unified {session} context, explicit sourceKind, full-text loadText, and phoneReadAloudSettings).,
   // ]
   function phoneV2ReadAloud(turnOrItem, opts = {}) {
     if (!globalThis.opcReadAloud?.openV2Turn || !turnOrItem) return false;
@@ -1472,9 +1478,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       titleFor: (it, sid) => (state.viewing && v2CanonicalId(state.viewing) === sid ? state.viewing.title
         : state.target && mid(state.target) === sid ? state.target.title
         : it.session_name || state.viewing?.title || state.target?.title || 'Manager'),
-      settings: () => { const r = phoneResolved(); return { provider: r.provider, model: r.model,
-        apiKey: (setting('refine_' + r.provider + '_api_key', '') || '').trim(),
-        thinking: r.thinking, historyMode: r.historyMode, budgetKb: r.budget }; },
+      settings: phoneReadAloudSettings,
     };
     try { return globalThis.opcReadAloud.openV2Turn(turnOrItem, host, opts); }
     catch (e) { if (e?.reason === 'engine_not_known') { notice(e.message, true); return false; } throw e; }
@@ -2935,7 +2939,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@showPhoneView,
   //   slice_labels=opc-pane,opc-view,opc-v2-programs,
   //   kind=ast,
-  //   comment=The phone view switch preserves Manager draft and existing keyboard controls across Chat, direct-mounted V2 Programs, Context (opened from the top ⋯ menu), and View, whose expand button shows only there and whose expanded state ends as View is left, updating V2 Programs and Conversation visibility cleanly with zero iframes for Programs.,
+  //   comment=The phone view switch preserves Manager draft and existing keyboard controls across Chat, direct-mounted V2 Programs, Context (opened from the top ⋯ menu), and View, whose expand button shows only there and whose expanded state ends as View is left, attaching m.html's single opcReadAloud.openViewDocument to #m-glimpse-frame beside shown() and updating V2 Programs and Conversation visibility cleanly with zero iframes for Programs.,
   // ]
   function showPhoneView(view) {
     if (!PHONE_VIEWS.includes(view)) view='chat';
@@ -2952,13 +2956,30 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     v2ConvCtrl?.setVisible?.(view === 'chat');
     v2ProgramsCtrl?.setVisible?.(view === 'programs');
     renderTarget();
+    const attachViewReadAloud=()=>{
+      try {
+        const win=$('glimpse-frame')?.contentWindow;
+        win?.opcAppMetadata?.scriptsReady?.().then(()=>{
+          try {
+            if (win.opcGlimpseView?.attachReadAloud && globalThis.opcReadAloud?.openViewDocument) {
+              win.opcGlimpseView.attachReadAloud(docSpec=>
+                globalThis.opcReadAloud.openViewDocument(docSpec,{doc:document,settings:phoneReadAloudSettings}));
+            }
+          } catch (_) { /* report navigation */ }
+        });
+      } catch (_) { /* report navigation */ }
+    };
     if (view === 'programs') {
       v2ProgramsCtrl?.setActiveSession?.(activeV2SessionId());
     } else if (view === 'glimpse') {
       const frame=$('glimpse-frame');
       if (!frame._opcRefreshVisibility) {
         frame._opcRefreshVisibility=true;
-        frame.addEventListener('load',()=>{try{frame.contentWindow?.opcGlimpseView?.shown?.(state.view==='glimpse');}catch(_){/* report navigation */}});
+        frame.addEventListener('load',()=>{
+          try{frame.contentWindow?.opcGlimpseView?.shown?.(state.view==='glimpse');}catch(_){/* report navigation */}
+          attachViewReadAloud();
+        });
+        attachViewReadAloud();
       }
       if (!frame.getAttribute('src')) frame.src=globalThis.opcSource?.frameUrl?.('/glimpse.html') ?? '/glimpse.html';
     } else if (view === 'context') {

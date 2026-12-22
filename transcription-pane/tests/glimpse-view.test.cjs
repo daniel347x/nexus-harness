@@ -1822,3 +1822,143 @@ test('Boom without boom.js: the sheet says so and nothing else breaks',async()=>
   assert.match(p.el('g-boom-host').textContent,/^Boom did not load \(\/boom\.js\)/);
   p.api.closeBoom();assert.equal(p.el('g-boom').hidden,true);
 });
+
+// ---- Piece (b): View -> Host Read Aloud capability bridge (attachReadAloud, readAloudSpecFor, #g-aloud, #g-menu-aloud)
+function deskStub(log){log.desk=[];return {mount:(host,options)=>{log.desk.push(['mount',host.id]);
+  return {show:()=>{log.desk.push(['show']);return Promise.resolve(true);},hide:()=>log.desk.push(['hide']),reveal:id=>{log.desk.push(['reveal',id]);return Promise.resolve(true);},options};}};}
+
+test('Piece (b): glimpse.html places #g-aloud and #g-menu-aloud without loading read-aloud.js; glimpse.js never touches window.parent.opcReadAloud',()=>{
+  assert.doesNotMatch(pageHtml,/read-aloud\.js/,'glimpse.html must never load read-aloud.js');
+  assert.doesNotMatch(source.replace(/\/\/[^\n]*/g,''),/parent\.opcReadAloud|around\??\.opcReadAloud|aroundFn\(['"]opcReadAloud/,'glimpse.js must never look up window.parent.opcReadAloud');
+  const savedIdx=pageHtml.indexOf('id="g-saved-open"');
+  const aloudIdx=pageHtml.indexOf('id="g-aloud"');
+  const menuOpenIdx=pageHtml.indexOf('id="g-menu-open"');
+  assert.ok(savedIdx>0 && aloudIdx>savedIdx && menuOpenIdx>aloudIdx,'#g-aloud sits in #g-hist-nav between #g-saved-open and #g-menu-open');
+  const saveIdx=pageHtml.indexOf('id="g-menu-save"');
+  const menuAloudIdx=pageHtml.indexOf('id="g-menu-aloud"');
+  const whereIdx=pageHtml.indexOf('id="g-menu-where"');
+  assert.ok(saveIdx>0 && menuAloudIdx>saveIdx && whereIdx>menuAloudIdx,'#g-menu-aloud sits in #g-menu below #g-menu-save');
+});
+
+test('Piece (b): attachReadAloud + readAloudSpecFor eligibility, identity, modifiedAt, sync click, and zero parent.opcReadAloud lookup',async()=>{
+  const forbiddenParent={};
+  Object.defineProperty(forbiddenParent,'opcReadAloud',{configurable:true,enumerable:true,get(){throw new Error('FORBIDDEN window.parent.opcReadAloud lookup');}});
+  const deskLog={};
+  const p=page({
+    narrow:false,embedded:true,around:forbiddenParent,boom:boomStub,
+    prep:el=>{el('g-boom').hidden=true;el('g-desk').hidden=true;el('g-menu').hidden=true;},
+  });
+  p.win.opcDeskHistory=deskStub(deskLog);
+  await flush();
+
+  assert.equal(typeof p.api.attachReadAloud,'function','opcGlimpseView.attachReadAloud must be exposed');
+  assert.equal(typeof p.api.readAloudSpecFor,'function','opcGlimpseView.readAloudSpecFor must be exposed');
+
+  const uuid='11112222-3333-4444-5555-666677778888';
+  const nodeReply=(overrides={})=>({status:200,body:{
+    schemaVersion:1,markdown:'# My Anchor Point\n\nBody prose here.',bytes:37,renderedAt:'2026-12-22T09:00:00Z',
+    view_resolution:{kind:'node',canonical_handle:uuid,title:'My Anchor Point',render_scope:{kind:'node'}},
+    rows:[{uuid,name:'My Anchor Point',modified:1794050123}],
+    ...overrides,
+  }});
+
+  // 1. Unattached: hidden even when a single node is rendered
+  p.setReply(()=>nodeReply());
+  await p.api.openHandle('[ap:NODE01]','node');await flush();
+  assert.equal(p.api.readAloudSpecFor(p.api.state.held),null,'unattached returns null spec');
+  assert.equal(p.el('g-aloud').hidden,true,'#g-aloud hidden when unattached');
+  assert.equal(p.el('g-menu-aloud').hidden,true,'#g-menu-aloud hidden when unattached');
+
+  // 2. Attach host opener: immediately becomes visible, exact wf:node:<uuid> identity and numeric row.modified
+  const calls=[];
+  p.api.attachReadAloud(docSpec=>{calls.push({docSpec,syncMarker:syncPhase});return true;});
+  let syncPhase='idle';
+  const spec=p.api.readAloudSpecFor(p.api.state.held);
+  assert.deepEqual(JSON.parse(JSON.stringify(spec)),{
+    identity:'wf:node:'+uuid,
+    title:'My Anchor Point',
+    text:'# My Anchor Point\n\nBody prose here.',
+    modifiedAt:1794050123,
+    gatheredTags:false,
+  });
+  assert.equal(p.el('g-aloud').hidden,false,'#g-aloud visible once attached on eligible node');
+  assert.equal(p.el('g-menu-aloud').hidden,false,'#g-menu-aloud visible once attached on eligible node');
+
+  // 3. Click #g-aloud invokes callback synchronously inside the click handler (required for iOS gesture unlock)
+  syncPhase='inside-click';
+  p.el('g-aloud').click();
+  syncPhase='after-click';
+  assert.equal(calls.length,1,'#g-aloud click called attached opener synchronously');
+  assert.equal(calls[0].syncMarker,'inside-click','callback ran synchronously before click returned');
+  assert.equal(calls[0].docSpec.identity,'wf:node:'+uuid);
+
+  // 4. Click #g-menu-aloud closes #g-menu and invokes callback synchronously
+  p.api.toggleMenu(true);
+  assert.equal(p.el('g-menu').hidden,false);
+  syncPhase='inside-menu-click';
+  p.api.menuAct('aloud');
+  syncPhase='after-menu-click';
+  assert.equal(p.el('g-menu').hidden,true,'#g-menu closes when Read aloud is clicked');
+  assert.equal(calls.length,2,'#g-menu-aloud called attached opener synchronously');
+  assert.equal(calls[1].syncMarker,'inside-menu-click');
+
+  // 5. Missing/non-numeric row.modified yields modifiedAt: null (never guessed)
+  p.setReply(()=>nodeReply({rows:[{uuid,name:'My Anchor Point'}]}));
+  await p.api.openHandle('[ap:NODE02]','node');await flush();
+  assert.equal(p.api.readAloudSpecFor(p.api.state.held).modifiedAt,null,'missing row.modified is null');
+
+  p.setReply(()=>nodeReply({rows:[{uuid:'other-uuid',modified:9999}]}));
+  await p.api.openHandle('[ap:NODE03]','node');await flush();
+  assert.equal(p.api.readAloudSpecFor(p.api.state.held).modifiedAt,null,'non-matching row uuid yields null modifiedAt');
+
+  // 6. Boom hides 🔊; closing Boom restores it
+  p.api.openBoom();
+  assert.equal(p.api.readAloudSpecFor(p.api.state.held),null,'hidden while Boom is open');
+  assert.equal(p.el('g-aloud').hidden,true);
+  assert.equal(p.el('g-menu-aloud').hidden,true);
+  p.api.closeBoom();
+  assert.equal(p.el('g-aloud').hidden,false,'restored when Boom closes');
+  assert.equal(p.el('g-menu-aloud').hidden,false);
+
+  // 7. Desk hides 🔊; closing Desk restores it
+  p.api.openDesk();
+  assert.equal(p.api.readAloudSpecFor(p.api.state.held),null,'hidden while Desk is open');
+  assert.equal(p.el('g-aloud').hidden,true);
+  assert.equal(p.el('g-menu-aloud').hidden,true);
+  p.api.closeDesk();
+  assert.equal(p.el('g-aloud').hidden,false,'restored when Desk closes');
+
+  // 8. imageOnly hides 🔊
+  p.api.state.imageOnly=true;
+  assert.equal(p.api.readAloudSpecFor(p.api.state.held),null,'hidden on image-only document');
+  p.api.state.imageOnly=false;
+
+  // 9. Focused subtree row (selection.focus) hides 🔊 even if resolution.kind === 'node'
+  const focusedHeld={...p.api.state.held,selection:{...p.api.state.held.selection,focus:{uuid,occurrence:0}}};
+  assert.equal(p.api.readAloudSpecFor(focusedHeld),null,'hidden on focused subtree row');
+
+  // 10. Named estate (selection.estateOf) hides 🔊
+  const estateHeld={...p.api.state.held,selection:{...p.api.state.held.selection,estateOf:{handle:'[ap:EST1]',name:'My Estate',parcels:2}}};
+  assert.equal(p.api.readAloudSpecFor(estateHeld),null,'hidden on named estate');
+
+  // 11. Non-node resolutions (subtree, dock, group, tags, estate, missing resolution, empty markdown) hide 🔊
+  for(const kind of ['subtree','dock','group','tags','symbols','estate']){
+    p.setReply(()=>nodeReply({view_resolution:{kind,canonical_handle:uuid,title:'Not a single node'}}));
+    await p.api.openHandle('[ap:NON01]',kind==='dock'?'dock':'subtree');await flush();
+    assert.equal(p.api.readAloudSpecFor(p.api.state.held),null,'hidden on resolution.kind='+kind);
+    assert.equal(p.el('g-aloud').hidden,true,'#g-aloud hidden on resolution.kind='+kind);
+    assert.equal(p.el('g-menu-aloud').hidden,true,'#g-menu-aloud hidden on resolution.kind='+kind);
+  }
+  p.setReply(()=>nodeReply({markdown:'   \n  '}));
+  await p.api.openHandle('[ap:EMPTY1]','node');await flush();
+  assert.equal(p.api.readAloudSpecFor(p.api.state.held),null,'hidden on blank markdown');
+
+  // 12. Clearing on pagehide detaches callback and hides 🔊
+  p.setReply(()=>nodeReply());
+  await p.api.openHandle('[ap:NODE04]','node');await flush();
+  assert.equal(p.el('g-aloud').hidden,false);
+  p.event('pagehide');
+  assert.equal(p.api.readAloudSpecFor(p.api.state.held),null,'detached on pagehide');
+  assert.equal(p.el('g-aloud').hidden,true);
+  assert.equal(p.el('g-menu-aloud').hidden,true);
+});

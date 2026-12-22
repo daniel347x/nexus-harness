@@ -551,6 +551,28 @@
     return spec ? open(spec) : false;
   }
   // @beacon[
+  //   id=opc-read-aloud@readAloudOpenViewDocument,
+  //   slice_labels=opc-pane,opc-read-aloud,opc-view,
+  //   kind=ast,
+  //   comment=Shared View document opener: opens one View document spec in this top-window opcReadAloud with stable semantic document identity, known numeric modifiedAt (or null), zero /context route, and host doc/settings.,
+  // ]
+  function openViewDocument(docSpec, host = {}) {
+    if (!docSpec || typeof docSpec.identity !== 'string' || !docSpec.identity.trim()) return false;
+    return open({
+      ...(host?.doc ? { doc: host.doc } : {}),
+      ...(host?.settings ? { settings: host.settings } : {}),
+      document: {
+        identity: docSpec.identity,
+        modifiedAt: rawTime(docSpec.modifiedAt),
+        gatheredTags: !!docSpec.gatheredTags,
+      },
+      text: typeof docSpec.text === 'string' ? docSpec.text : '',
+      title: typeof docSpec.title === 'string' ? docSpec.title : '',
+      contextQuery: null,
+      contextNote: 'View document (no conversation context)',
+    });
+  }
+  // @beacon[
   //   id=opc-pane@readAloudPlaylist,
   //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
@@ -1625,7 +1647,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
-  //   comment=One unlocked sheet and media element with synchronous unlock before optional AbortSignal-fenced resolveText, deferred beginLead() after /item hit or /context success, active-cue-preserving recoverPlayback, lower-bound clamped paint(), and direct option-diffed live voice picker. Explicit audition carries across sections and playlist handovers including voice-pinned preparation; a fresh open retains captured voice.,
+  //   comment=One unlocked sheet and media element per top window (shared across Chat and View via openV2Turn and openViewDocument) with synchronous unlock before optional AbortSignal-fenced resolveText, deferred beginLead() after /item hit or /context success, active-cue-preserving recoverPlayback, lower-bound clamped paint(), and direct option-diffed live voice picker. Explicit audition carries across sections and playlist handovers including voice-pinned preparation; a fresh open retains captured voice.,
   // ]
   // The optional playlist is the only new public adapter. Legacy next is normalized once; internal section state
   // is display/playback-only and never impersonates its captured native outer round. prepared is private handover state.
@@ -1885,7 +1907,7 @@
     //   id=opc-pane@readAloudAdmit,
     //   slice_labels=opc-pane,opc-read-aloud,
     //   kind=ast,
-    //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. The section buttons show the rewrite thinking warning. Ordered internal sections retain captured native context and distinct outer-round commands; only the first section's lead-in says the outer reading's conversation, transition and unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
+    //   comment=Consumes A4's returned fixed plan once for View documents or uncached/regenerated oversized native sources; a 1-section View document (<=24,000 chars or 1 indivisible unit) starts immediately while >=2 sections opens Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. The section buttons show the rewrite thinking warning. Ordered internal sections retain captured native context and distinct outer-round commands; only the first section's lead-in says the outer reading's conversation, transition and unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
     // ]
     async function admit(target, generation) {
       setState('Preparing document Contents…');
@@ -1920,7 +1942,7 @@
       function ownFacts() { try { return outer?.leadIn?.(spec) || null; } catch (_) { return null; } }
       paintContents(); paintNext(); view.paint();
       plan.titled.then(() => { if (!view.closed && view.plan === plan) paintContents(); }, () => {});
-      if (target.document) {
+      if (target.document && plan.sections.length >= 2) {
         setState('Choose a section to read aloud'); contentsSheet.hidden = false; contentsToggle.setAttribute('aria-expanded', 'true');
         regen.disabled = false;
       } else selectSection(0);
@@ -2273,7 +2295,7 @@
     }, 250);
     function onKey(event) {
       if (view.closed) return;
-      if (event.key === 'Escape') { event.preventDefault(); if (!contentsSheet.hidden) { closeContents(); contentsToggle.focus(); } else close(); return; }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (!contentsSheet.hidden) { closeContents(); contentsToggle.focus(); } else close(); return; }
       const t = event.target, typing = t && (t.tagName === 'SELECT' || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'BUTTON'
         || (typeof t.closest === 'function' && t.closest('.ra-settings, .ra-chunk')));
       if (!view.player || typing && event.key !== 'Home') return;
@@ -2336,7 +2358,7 @@
     if (e.key === ROUTE_KEY || e.key === null) { routeChoice = null; if (current && !current.handoff) applyAudioRoute(); else paintRoutes(); }
   });
 
-  globalThis.opcReadAloud = Object.freeze({ open, close, conversationKey, buildV2TurnSpec, openV2Turn, request, parts, rewrite, prepare, ownSettings, ownThinking, itemKey, sha256, createPlayer,
+  globalThis.opcReadAloud = Object.freeze({ open, close, conversationKey, buildV2TurnSpec, openV2Turn, openViewDocument, request, parts, rewrite, prepare, ownSettings, ownThinking, itemKey, sha256, createPlayer,
     settingsPanel, mountSettings, refineModels, withChoice, warnRewrite, splitPasses, continueHeadings, PASSES,
     audioRoute, chooseAudioRoute, applyAudioRoute,
     get current() { return current; }, get jobs() { return jobs; } });

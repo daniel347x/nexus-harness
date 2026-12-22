@@ -3397,11 +3397,36 @@ function saveDraft() {
 // ---- View on the desktop, never a new tab: a handle clicked in this page (the inspector, the editor) opens View in its
 // own pane right of the conversation in Claude mode (the sessions frame's opcDesktopView, which shows that pane), and in
 // Managers mode puts View in its own pane right of the conversation; the fallback opens it as a sheet over this pane.
+function attachSessionsReadAloud() {
+  try {
+    const win = $('claude-sessions-frame')?.contentWindow;
+    win?.opcAppMetadata?.scriptsReady?.().then(() => {
+      try {
+        if (globalThis.opcReadAloud?.open) {
+          win.opcDesktopView?.attachReadAloud?.(globalThis.opcReadAloud);
+        }
+      } catch (_) { /* navigated or cross-origin */ }
+    });
+  } catch (_) { /* not loaded or cross-origin */ }
+}
+function attachOpenCodeViewReadAloud() {
+  try {
+    const win = $('desktop-view-frame')?.contentWindow;
+    win?.opcAppMetadata?.scriptsReady?.().then(() => {
+      try {
+        if (win.opcGlimpseView?.attachReadAloud && globalThis.opcReadAloud?.openViewDocument) {
+          win.opcGlimpseView.attachReadAloud(docSpec =>
+            globalThis.opcReadAloud.openViewDocument(docSpec, { doc: document, settings: globalThis.opcRefineSettings }));
+        }
+      } catch (_) { /* navigated or report navigation */ }
+    });
+  } catch (_) { /* not loaded or report navigation */ }
+}
 // @beacon[
 //   id=opc-pane@desktopOpenInView,
 //   slice_labels=opc-pane,opc-view,
 //   kind=ast,
-//   comment=Routes desktop View to the sessions pane or lazy OpenCode sheet with unchanged handle and history ownership; sheet visibility and late frame loads notify the shared shown seam from current host state rather than capturing a render or status request.,
+//   comment=Routes desktop View to the sessions pane or lazy OpenCode sheet with unchanged handle and history ownership; sheet visibility and late frame loads notify the shared shown seam and attach index.html's single opcReadAloud.openViewDocument once the frame's opcAppMetadata.scriptsReady() settles rather than capturing a render or status request.,
 // ]
 function desktopOpenInView(handle = null, origin = null) {
   if (document.body?.classList?.contains('claude-mode')) {
@@ -3420,7 +3445,8 @@ function desktopOpenInView(handle = null, origin = null) {
   const view = () => { try { return frame.contentWindow?.opcGlimpseView || null; } catch (_) { return null; } };
   if (!frame._opcRefreshVisibility) {
     frame._opcRefreshVisibility = true;
-    frame.addEventListener('load', () => view()?.shown?.(!sheet.hidden));
+    frame.addEventListener('load', () => { view()?.shown?.(!sheet.hidden); attachOpenCodeViewReadAloud(); });
+    attachOpenCodeViewReadAloud();
   }
   const open = () => void view()?.openHandle(handle, 'node', origin || { from: 'outside' });
   if (!frame.getAttribute('src')) {
@@ -3908,7 +3934,8 @@ function wire() {
   columnDivider($('tool-divider'), $('pane-editor'), '--tool-split', K.toolSplit, 45, 20, 85, true);
   for (const button of document.querySelectorAll?.('[data-pane-toggle]') || []) button.onclick = () =>
     button.dataset.paneToggle === 'view' && !document.body?.classList?.contains('claude-mode') ? desktopOpenInView() : paneToggles(button.dataset.paneToggle);
-  $('claude-sessions-frame')?.addEventListener?.('load', () => paneToggles()); // a (re)loaded sessions page gets its hide-*/view-on marks again
+  $('claude-sessions-frame')?.addEventListener?.('load', () => { paneToggles(); attachSessionsReadAloud(); }); // a (re)loaded sessions page gets its hide-*/view-on marks and desktop Read Aloud owner
+  attachSessionsReadAloud();
   if ($('usage-toggle')) { $('usage-toggle').onclick = () => usageToggle(true); usageToggle(); }
   if ($('neon-login-copy')) {
     $('neon-login-copy').onclick = async () => {  // the header's Neon sign-in command, copied for a WSL terminal

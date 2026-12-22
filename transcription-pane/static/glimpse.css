@@ -185,12 +185,12 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 #g-now[data-kind="turn"] { border-color: #4f9a7a; background: #1a2a25; }
 #g-now[data-kind="pick"], #g-now[data-kind="node"] { border-color: #4f6b96; background: #1c2535; }
 /* 🕘 Recent roots, beside ⋯ where the row has room (an iPad, the desktop column); on a phone it is ⋯'s first item. */
-#g-roots-open, #g-saved-open { flex: 0 0 auto; min-width: 44px; min-height: 44px; padding: 0 8px; display: flex; align-items: center; justify-content: center; gap: 4px;
+#g-roots-open, #g-saved-open, #g-aloud { flex: 0 0 auto; min-width: 44px; min-height: 44px; padding: 0 8px; display: flex; align-items: center; justify-content: center; gap: 4px;
   border-radius: 10px; font-size: 13px; color: var(--dim); }
 .g-roots-icon { font-size: 17px; line-height: 1; }
 #g-roots-open[aria-expanded="true"], #g-saved-open[aria-expanded="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
-/* A single ★ (the cards' Saved icon), no count: one tap on the phone too, leaving the name and maximize their room. */
-#g-saved-open { flex: 0 0 44px; padding: 0; }
+/* Single-icon header actions (★ Saved views, 🔊 Read aloud), no count: one tap on the phone too, leaving the name and maximize their room. */
+#g-saved-open, #g-aloud { flex: 0 0 44px; padding: 0; }
 #g-roots-open:is([data-status="missing"], [data-status="error"]) #g-roots-count { color: var(--running-text); }
 @media (max-width: 599px) { #g-roots-open { display: none; } }
 /* Maximize, at the right of the header row in every mode (the phone page's own maximize icons); pressed while maximized. */
@@ -352,12 +352,12 @@ html[data-view-embed="desktop"] :is(textarea, input, select) { padding: 5px 8px;
 html[data-view-embed="desktop"] .g-check { min-height: 32px; font-size: 14px; }
 html[data-view-embed="desktop"] .g-seg button { min-height: 28px; }
 html[data-view-embed="desktop"] .g-hcard { min-height: 36px; padding: 3px 10px; font-size: 13.5px; }
-html[data-view-embed="desktop"] :is(#g-back, #g-fwd, #g-max, #g-menu-open, #g-roots-open, #g-saved-open) { min-height: 34px; }
+html[data-view-embed="desktop"] :is(#g-back, #g-fwd, #g-max, #g-menu-open, #g-roots-open, #g-saved-open, #g-aloud) { min-height: 34px; }
 html[data-view-embed="desktop"] #g-now { min-height: 34px; padding: 2px 10px; }
 html[data-view-embed="desktop"] .g-now-title { font-size: 13.5px; }
 html[data-view-embed="desktop"] .g-now-sub { font-size: 11.5px; }
-html[data-view-embed="desktop"] :is(#g-back, #g-fwd, #g-max, #g-menu-open, #g-saved-open) { flex-basis: 34px; }
-html[data-view-embed="desktop"] #g-saved-open { min-width: 34px; }
+html[data-view-embed="desktop"] :is(#g-back, #g-fwd, #g-max, #g-menu-open, #g-saved-open, #g-aloud) { flex-basis: 34px; }
+html[data-view-embed="desktop"] :is(#g-saved-open, #g-aloud) { min-width: 34px; }
 html[data-view-embed="desktop"] #g-menu button { min-height: 32px; padding-top: 4px; padding-bottom: 4px; font-size: 14px; }
 html[data-view-embed="desktop"] #g-menu small { font-size: 12px; }
 html[data-view-embed="desktop"] .g-empty-act { min-height: 40px; padding-top: 5px; padding-bottom: 5px; font-size: 14px; }

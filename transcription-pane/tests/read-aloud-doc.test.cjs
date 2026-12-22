@@ -52,11 +52,14 @@ test('bare load needs no DOM, storage, player, hashing or page integration', () 
   vm.runInContext(source, context);
   assert.deepEqual(Object.keys(context.opcReadAloudDoc).sort(), ['constants', 'prepare', 'section', 'sectionKey', 'units']);
   assert.equal(context.opcReadAloudDoc.section('Plain text.').sections[0].text, 'Plain text.');
-  assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8'), /read-aloud-doc\.js/);
-  // U59's native admission deliberately loads A4 before the same existing player; no live View opener is implied.
-  for (const page of ['m.html', 'sessions.html']) {
+  assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '../static/glimpse.html'), 'utf8'), /read-aloud(-doc)?\.js/);
+  // Piece (b): index.html is the sole desktop opcReadAloud owner (loads read-aloud-doc.js before read-aloud.js);
+  // m.html owns /m and sessions.html keeps its pair for standalone /sessions fallback only.
+  for (const page of ['index.html', 'm.html', 'sessions.html']) {
     const html = fs.readFileSync(path.join(__dirname, '../static', page), 'utf8');
-    assert.ok(html.indexOf('/read-aloud-doc.js') >= 0 && html.indexOf('/read-aloud-doc.js') < html.indexOf('/read-aloud.js'));
+    const docMatch = /<script\s+src="\/?read-aloud-doc\.js"/.exec(html);
+    const playerMatch = /<script\s+src="\/?read-aloud\.js"/.exec(html);
+    assert.ok(docMatch && playerMatch && docMatch.index < playerMatch.index, page + ' loads read-aloud-doc.js before read-aloud.js');
   }
 });
 
