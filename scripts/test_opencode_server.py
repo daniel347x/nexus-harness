@@ -1561,5 +1561,204 @@ def test_real_opencode_turn_failure_observer_survives_held_location_reload_and_l
                 pass
 
 
+def test_real_opencode_activate_evicts_vanished_cached_worktree_location(tmp_path, monkeypatch, capsys):
+    """Real OpenCode v2.6.6 proof ([ap:6FAE48]): a just-removed linked git worktree still inside
+    OpenCode's 60-minute LocationServiceMap cache must be evicted before --activate's single
+    POST /api/location/reload so reload returns 204, verify_active_plugin_source runs, and the
+    ok receipt lands while surviving Locations stay loaded."""
+    import secrets
+    import shutil
+    import signal
+    from urllib.parse import quote
+    import oc_client
+    import transport_routes
+
+    binary = s.BINARY
+    if not binary.is_file():
+        pytest.skip(f"OpenCode binary not installed at {binary}")
+
+    repo_root = Path(__file__).resolve().parent.parent
+    fake_home = tmp_path / "home"
+    oc_cfg = fake_home / ".config" / "opencode"
+    oc_cfg.mkdir(parents=True)
+    (fake_home / ".local" / "share").mkdir(parents=True)
+    (fake_home / ".local" / "state").mkdir(parents=True)
+    quick_worker = fake_home / "quick-worker"
+    quick_worker.mkdir(parents=True)
+
+    # Stage an isolated published-snapshot candidate tree (zero writes to repo_root or real HOME).
+    snap_root = tmp_path / "snap"
+    shutil.copytree(repo_root / "plugins", snap_root / "plugins")
+    shutil.copytree(repo_root / "config", snap_root / "config")
+    os.symlink((repo_root / "agents").resolve(), snap_root / "agents")
+    os.symlink((repo_root / "scripts").resolve(), snap_root / "scripts")
+    candidate_cfg = {
+        "model": "openai/gpt-6.1-sol#high",
+        "plugins": [],
+        "mcp": {"servers": {}},
+    }
+    (snap_root / "config" / "opencode.json").write_text(
+        json.dumps(candidate_cfg, indent=2) + "\n", encoding="utf-8"
+    )
+    fake_checkout = tmp_path / "fake-checkout"
+    fake_checkout.mkdir()
+    snap_commit = "a" * 40
+    (snap_root / ".published-source.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "repository": "opencode-companion",
+                "remote": "origin",
+                "branch": "main",
+                "commit": snap_commit,
+                "tree": "b" * 40,
+                "root": str(snap_root.resolve()),
+                "checkout": str(fake_checkout.resolve()),
+                "mode": "published",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Seed initial ~/.config/opencode/opencode.json with a distinct model so install_files() sets config_changed=True.
+    staged_plugin_dir = (snap_root / "plugins").resolve()
+    initial_cfg = {
+        "model": "openai/gpt-6.1-sol#low",
+        "plugins": [str(staged_plugin_dir)],
+        "mcp": {"servers": {}},
+    }
+    (oc_cfg / "opencode.json").write_text(json.dumps(initial_cfg, indent=2) + "\n", encoding="utf-8")
+
+    # Prepare one surviving directory and one real git linked worktree that will be removed while cached.
+    live_dir = tmp_path / "live-loc"
+    live_dir.mkdir()
+    git_main = tmp_path / "git-main"
+    git_main.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "-C", str(git_main), "init", "-q", "-b", "main"], check=True, env=git_env)
+    (git_main / "README.md").write_text("seed\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(git_main), "add", "README.md"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(git_main), "commit", "-q", "-m", "init"], check=True, env=git_env)
+    wt_dir = tmp_path / "wt-vanished"
+    subprocess.run(
+        ["git", "-C", str(git_main), "worktree", "add", "-q", "-b", "wt-vanished", str(wt_dir)],
+        check=True,
+        env=git_env,
+    )
+
+    # Allocate two free loopback ports (never 4096/4097/4098): one for the scratch server, one for --activate's probe.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
+        s1.bind(("127.0.0.1", 0))
+        s2.bind(("127.0.0.1", 0))
+        srv_port = int(s1.getsockname()[1])
+        probe_port = int(s2.getsockname()[1])
+
+    password = secrets.token_urlsafe(24)
+    service_cfg = oc_cfg / "service.json"
+    service_cfg.write_text(json.dumps({"password": password}), encoding="utf-8")
+    base = f"http://127.0.0.1:{srv_port}"
+
+    srv_env = dict(
+        os.environ,
+        HOME=str(fake_home),
+        XDG_CONFIG_HOME=str(fake_home / ".config"),
+        XDG_DATA_HOME=str(fake_home / ".local" / "share"),
+        XDG_STATE_HOME=str(fake_home / ".local" / "state"),
+        OPENCODE_PASSWORD=password,
+    )
+    srv_env.pop("OPENCODE_SERVER_PASSWORD", None)
+    log_path = tmp_path / "scratch-opencode.log"
+    with log_path.open("wb") as out:
+        proc = subprocess.Popen(
+            [str(binary), "serve", "--hostname", "127.0.0.1", "--port", str(srv_port), "--print-logs", "--log-level", "warn"],
+            cwd=str(live_dir),
+            env=srv_env,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    try:
+        deadline = time.monotonic() + 45.0
+        while True:
+            if proc.poll() is not None:
+                pytest.fail(f"scratch OpenCode exited {proc.returncode}: {log_path.read_text(errors='replace')[-2000:]}")
+            try:
+                if s.http_get(base, "/api/info", password, timeout=2.0).get("version"):
+                    break
+            except (OSError, ValueError, RuntimeError):
+                pass
+            if time.monotonic() >= deadline:
+                pytest.fail(f"scratch OpenCode never answered /api/info: {log_path.read_text(errors='replace')[-2000:]}")
+            time.sleep(0.25)
+
+        # Boot both Locations in the scratch server so both sit in LocationServiceMap.
+        live_str = str(live_dir.resolve())
+        wt_str = str(wt_dir.resolve())
+        s.http_get(base, f"/api/location?location[directory]={quote(live_str, safe='')}", password, timeout=30.0)
+        s.http_get(base, f"/api/location?location[directory]={quote(wt_str, safe='')}", password, timeout=30.0)
+        cached_before = {
+            entry["directory"]
+            for entry in s.http_get(base, "/api/debug/location", password, timeout=10.0)
+        }
+        assert live_str in cached_before
+        assert wt_str in cached_before
+
+        # Remove the linked worktree on disk while OpenCode still holds it in LocationServiceMap.
+        subprocess.run(["git", "-C", str(git_main), "worktree", "remove", str(wt_dir)], check=True, env=git_env)
+        assert not wt_dir.exists()
+
+        # Isolate opencode_server + oc_client strictly to tmp_path & scratch server; zero mocks of reload or HTTP.
+        monkeypatch.setattr(s, "REPO", snap_root)
+        monkeypatch.setattr(s, "HOME", fake_home)
+        monkeypatch.setattr(s, "CONFIG_HOME", oc_cfg)
+        monkeypatch.setattr(agent_catalog, "QUICK_WORKER_DIR", quick_worker)
+        monkeypatch.setattr(oc_client, "SERVICE_CONFIG", str(service_cfg))
+        monkeypatch.setattr(transport_routes, "opencode_base", lambda **_kw: base)
+        real_identity = s.published_source.identity_from_file
+        monkeypatch.setattr(s.published_source, "identity_from_file", lambda _p: real_identity(snap_root))
+        monkeypatch.setattr(s.fcntl, "flock", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            s.service_env_module,
+            "_read_manager_env",
+            lambda: {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "LANG": "C.UTF-8"},
+        )
+
+        receipt_path = tmp_path / "activate-receipt.json"
+        rc = s.main(["--activate", "--port", str(probe_port), "--json", "--receipt-file", str(receipt_path)])
+        assert rc == 0
+
+        stdout = capsys.readouterr().out
+        assert f"Evicted 1 vanished cached OpenCode Location(s) before reload: {wt_str}." in stdout
+        assert "Reloaded OpenCode once: opencode.json changed (POST /api/location/reload)." in stdout
+        assert f"Active companion plugin RPC: commit={snap_commit[:8]}" in stdout
+
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        assert receipt["outcome"] == "ok"
+
+        cached_after = {
+            entry["directory"]
+            for entry in s.http_get(base, "/api/debug/location", password, timeout=10.0)
+        }
+        assert live_str in cached_after
+        assert wt_str not in cached_after
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=10)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 if __name__ == '__main__':
     unittest.main()
