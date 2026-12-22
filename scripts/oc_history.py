@@ -1363,208 +1363,6 @@ def backfill_facts(con, settings, *, sources=None, batch=20, limit=None):
     return report
 
 
-# @beacon[
-#   id=opc-history@clear_unauthored_mail_turns,
-#   slice_labels=opc-history,
-#   kind=ast,
-#   comment=Explicit V4 Manager session_turns maintenance act: matches (session.id, turn_id) against Room.messages(passed_to=session.id, state='passed'|'not known') with sender IS NULL and author_kind IS NULL; dry-run reads without locks or writes, while apply sets author_kind from dan to unknown_legacy, advances sessions.archived_at, and marks affected export periods stale in one BEGIN IMMEDIATE transaction under history_lock and history_session_locks.,
-# ]
-def clear_unauthored_mail_turns(
-    con,
-    settings=None,
-    *,
-    room=None,
-    apply=False,
-    _lock_held=False,
-):
-    """Correct V4 Manager session_turns rows matching null-author Mail deliveries to unknown_legacy."""
-    settings = oc_history_settings.load() if settings is None else settings
-    if con is None:
-        return {
-            'dry_run': not apply,
-            'sessions_scanned': 0,
-            'sessions_matched': 0,
-            'rows_matched': 0,
-            'rows_updated': 0,
-            'periods': [],
-            'stale_periods_marked': [],
-            'sessions': [],
-            'matched': [],
-        }
-
-    with ExitStack() as lock_stack:
-        if apply and not _lock_held:
-            lock_stack.enter_context(
-                history_lock(settings, 'clear-unauthored-mail-turns', blocking=False)
-            )
-
-        sessions = list(con.execute(
-            "SELECT key, id, chosen_name, created_at, archived_at, pruned_at "
-            "FROM sessions WHERE role='manager' AND archive_version=4 ORDER BY key"
-        ))
-
-        matched = []
-        session_summaries = []
-        with ExitStack() as room_stack:
-            reading = room
-            if reading is None:
-                from engine.room import Room
-                owned_room = Room.open()
-                room_stack.callback(owned_room.store.close)
-                reading = owned_room
-
-            for session in sessions:
-                turns = list(con.execute(
-                    "SELECT seq, turn_id, ts FROM session_turns "
-                    "WHERE key=? AND role='user' AND author_kind='dan' "
-                    "AND turn_id IS NOT NULL AND turn_id != '' ORDER BY seq",
-                    (session['key'],),
-                ))
-                if not turns:
-                    continue
-                unauthored = {}
-                for state in ('passed', 'not known'):
-                    cursor = None
-                    while True:
-                        page = reading.messages(
-                            passed_to=session['id'],
-                            state=state,
-                            limit=500,
-                            cursor=cursor,
-                        )
-                        if not isinstance(page, dict) or page.get('ok') is not True:
-                            raise RuntimeError(
-                                'Room messages refused: '
-                                + compact(page.get('error') if isinstance(page, dict) else page)
-                            )
-                        for msg in page.get('items') or ():
-                            native_id = msg.get('native_id')
-                            if (
-                                msg.get('sender') is None
-                                and msg.get('author_kind') is None
-                                and isinstance(native_id, str)
-                                and native_id
-                            ):
-                                unauthored.setdefault(native_id, (msg.get('id'), state))
-                        if not page.get('has_more'):
-                            break
-                        cursor = page.get('next_cursor')
-                        if not cursor:
-                            raise RuntimeError(
-                                f"Room messages returned has_more without next_cursor "
-                                f"for {session['id']!r} ({state})"
-                            )
-                if not unauthored:
-                    continue
-                period = period_for(session['created_at'], settings.export_grain)
-                session_count = 0
-                for turn in turns:
-                    found = unauthored.get(turn['turn_id'])
-                    if found is None:
-                        continue
-                    msg_id, msg_state = found
-                    matched.append({
-                        'key': session['key'],
-                        'session_id': session['id'],
-                        'chosen_name': session['chosen_name'],
-                        'seq': turn['seq'],
-                        'turn_id': turn['turn_id'],
-                        'ts': turn['ts'],
-                        'period': period,
-                        'message_id': msg_id,
-                        'message_state': msg_state,
-                    })
-                    session_count += 1
-                if session_count:
-                    session_summaries.append({
-                        'key': session['key'],
-                        'id': session['id'],
-                        'chosen_name': session['chosen_name'],
-                        'period': period,
-                        'matched_rows': session_count,
-                        'old_archived_at': session['archived_at'],
-                        'new_archived_at': None,
-                    })
-
-        periods = sorted({item['period'] for item in session_summaries})
-        if not apply or not matched:
-            return {
-                'dry_run': not apply,
-                'sessions_scanned': len(sessions),
-                'sessions_matched': len(session_summaries),
-                'rows_matched': len(matched),
-                'rows_updated': 0,
-                'periods': periods,
-                'stale_periods_marked': [],
-                'sessions': session_summaries,
-                'matched': matched,
-            }
-
-        touched_keys = [item['key'] for item in session_summaries]
-        with history_session_locks(
-            settings, touched_keys, 'clear-unauthored-mail-turns', blocking=False
-        ):
-            con.execute('BEGIN IMMEDIATE')
-            try:
-                now = now_ms()
-                rows_updated = 0
-                updated_by_key = {}
-                for item in matched:
-                    cur = con.execute(
-                        "UPDATE session_turns SET author_kind='unknown_legacy' "
-                        "WHERE key=? AND seq=? AND turn_id=? AND role='user' AND author_kind='dan'",
-                        (item['key'], item['seq'], item['turn_id']),
-                    )
-                    if cur.rowcount:
-                        rows_updated += cur.rowcount
-                        updated_by_key[item['key']] = (
-                            updated_by_key.get(item['key'], 0) + cur.rowcount
-                        )
-                touched_periods = set()
-                for summary in session_summaries:
-                    key = summary['key']
-                    if not updated_by_key.get(key):
-                        continue
-                    current = con.execute(
-                        'SELECT created_at, archived_at, pruned_at FROM sessions WHERE key=?',
-                        (key,),
-                    ).fetchone()
-                    new_archived_at = max(
-                        now,
-                        current['archived_at'] + 1,
-                        (current['pruned_at'] or 0) + 1,
-                    )
-                    con.execute(
-                        'UPDATE sessions SET archived_at=? WHERE key=?',
-                        (new_archived_at, key),
-                    )
-                    summary['old_archived_at'] = current['archived_at']
-                    summary['new_archived_at'] = new_archived_at
-                    touched_periods.add(period_for(current['created_at'], settings.export_grain))
-                stale_marked = sorted(touched_periods)
-                if stale_marked:
-                    stale = set(json.loads(meta_get(con, 'export_stale_periods') or '[]'))
-                    stale.update(stale_marked)
-                    meta_set(con, 'export_stale_periods', compact(sorted(stale)))
-                con.commit()
-            except BaseException:
-                if con.in_transaction:
-                    con.rollback()
-                raise
-
-        return {
-            'dry_run': False,
-            'sessions_scanned': len(sessions),
-            'sessions_matched': len(session_summaries),
-            'rows_matched': len(matched),
-            'rows_updated': rows_updated,
-            'periods': periods,
-            'stale_periods_marked': stale_marked,
-            'sessions': session_summaries,
-            'matched': matched,
-        }
-
-
 def refresh_unit(con, key, ledger=None, telemetry=None, at=None):
     members = list(con.execute('SELECT created_at,last_at,cost_usd,backend FROM sessions '
                                'WHERE unit_key=?', (key,)))
@@ -3269,10 +3067,6 @@ def parser():
     compact_cli = verbs.add_parser('compact-month')
     compact_cli.add_argument('month', nargs='?')
     compact_cli.add_argument('--month', dest='month_flag')
-    clear_mail = verbs.add_parser('clear-unauthored-mail-turns')
-    clear_mail_mode = clear_mail.add_mutually_exclusive_group()
-    clear_mail_mode.add_argument('--dry-run', action='store_true')
-    clear_mail_mode.add_argument('--apply', action='store_true')
     return cli
 
 
@@ -3280,7 +3074,7 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Dispatch History verbs including clear-unauthored-mail-turns (dry-run read-only by default, --apply writes under History locks); keyed purge previews the F2 owner's read-only assessment with the same path/transcript/waiver options as apply. Apply retains caller attestation and the transactional recheck; unkeyed prune keeps its existing inventory planner.,
+#   comment=Dispatch History verbs; keyed purge previews the F2 owner's read-only assessment with the same path/transcript/waiver options as apply. Apply retains caller attestation and the transactional recheck; unkeyed prune keeps its existing inventory planner.,
 # ]
 def main(argv=None):
     args = parser().parse_args(argv)
@@ -3364,11 +3158,7 @@ def main(argv=None):
         if args.verb == 'rebuild':
             print(compact(rebuild(args.from_exports, args.to)))
             return 0
-        readonly = (
-            args.verb == 'verify'
-            or (args.verb == 'archive' and args.dry_run)
-            or (args.verb == 'clear-unauthored-mail-turns' and not args.apply)
-        )
+        readonly = args.verb == 'verify' or args.verb == 'archive' and args.dry_run
         attested_actor = None
         if args.verb == 'capture' or (args.verb == 'archive' and not args.dry_run):
             attested_actor = attest_history_caller('oc-history-capture', 'history_capture')
@@ -3412,8 +3202,6 @@ def main(argv=None):
                 result = compact_month(target_month, con=con, settings=settings, require_caller=True)
                 print(compact(result))
                 return 0 if result['ok'] else 1
-            elif args.verb == 'clear-unauthored-mail-turns':
-                result = clear_unauthored_mail_turns(con, settings, apply=args.apply)
             else:
                 program = _program_core(args.program) if args.program is not None else None
                 if args.verb == 'verify':

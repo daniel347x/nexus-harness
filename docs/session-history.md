@@ -50,7 +50,6 @@ oc.sh history restore opencode:ses_ID
 oc.sh history rebuild --from-exports EXPORTS --to NEW_ARCHIVE
 oc.sh history facts --backfill --limit 20
 oc.sh history compact-month YYYY-MM
-oc.sh history clear-unauthored-mail-turns [--dry-run | --apply]
 ```
 
 Use the exact key the command prints. A session's engine comes from its recorded row; these example keys illustrate names, not a routing algorithm. `archive` and `verify` retain their explicit selectors and dry-run forms. A failed source or malformed existing backup is reported by name, not interpreted as an empty archive. A complete-line source boundary is not guessed from file age.
@@ -61,10 +60,6 @@ actual operands. `facts` requires `--backfill`; `--limit` is optional.
 or `unknown` as the supported month shape. Facts backfill fills missing
 optional facts and publishes period images; month compaction drops cached
 reduced bodies only after its existing export and purged-owner checks.
-`clear-unauthored-mail-turns` defaults to read-only `--dry-run`; `--apply`
-updates V4 Manager `session_turns` rows matching null-author Mail deliveries
-from `dan` to `unknown_legacy`, advances their sessions' `archived_at`, and
-marks affected export periods stale in one transaction under History's locks.
 They are archive-writing operations, not capture or native restore.
 For purge, `--replan` requires `--key KEY`, and `--batch BATCH_FILE` requires
 `--apply`. The batch operand is a UTF-8 file of targets, not a batch id; empty
