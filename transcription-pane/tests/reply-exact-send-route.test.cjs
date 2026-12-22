@@ -430,6 +430,14 @@ test('phone /m Reply route via real m.js::phoneSendDelivery -> sendBodyFor -> ap
     assert.equal(msgs[0].to, SID_444);
     assert.equal(msgs[0].delivery, 'steer', 'phone Reply defaults to steer even when turnLive=false (sendDeliveryFor deleted)');
     assert.equal(msgs[0].author_kind, 'dan_app');
+    assert.equal(msgs[0].original_text, sendLog[0].request.original);
+    assert.ok(msgs[0].reply_segments_json, 'phone Reply must persist structured reply_segments_json');
+    const phoneSegs = JSON.parse(msgs[0].reply_segments_json);
+    const quoteSegs = phoneSegs.filter(s => s.kind === 'quote');
+    const danSegs = phoneSegs.filter(s => s.kind === 'dan');
+    assert.ok(quoteSegs.length >= 1 && quoteSegs.some(s => s.text.includes('Summary of the turn.')));
+    assert.deepEqual(danSegs.map(s => s.text), ['Phone reply words for Manager-Session-444.']);
+    assert.ok(!danSegs.some(s => /REPLY TO AN EARLIER MESSAGE|Summary of what I am replying to/i.test(s.text)));
   } finally {
     await srv.close();
   }
