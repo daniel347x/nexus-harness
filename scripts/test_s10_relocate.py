@@ -433,6 +433,26 @@ def test_s10_5_report_landed_in_linux_served_at_once_by_phone_links_and_memory_c
     assert sha is not None
     assert not (e_path / "programs/2026/12/07--AAA111--demo/artifacts/RPT901").exists()
 
+    # Seed engine store with tracked prog_reports row so phone_links_server resolves /r/RPT901/ through Room.report.
+    from engine.prog.reports import ReportsStore
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir(exist_ok=True)
+    monkeypatch.setenv("OC_ENGINE_DIR", str(engine_dir))
+    with Store.open(engine_dir / "engine.sqlite3", create=True) as engine_store:
+        state_schema.ensure(engine_store)
+        ReportsStore(engine_store)
+        with engine_store.write("prog") as tx:
+            tx.execute(
+                "INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, artifact_path, "
+                "created_at, landed_at, version, report_kind, repository) "
+                "VALUES ('[ap:RPT901]', 'Linux Report', '[ap:AAA111]', 'stop', 'landed', ?, "
+                "1796600000.0, 1796600100.0, 1, 'program', 'nexus-data')",
+                (f"{unit_folder}/artifacts/RPT901/index.html",),
+            )
+
     # Real phone_links_server serves /r/RPT901/ immediately from Linux copy!
     old_dir = tmp_path / "old-phone-links"
     old_dir.mkdir()

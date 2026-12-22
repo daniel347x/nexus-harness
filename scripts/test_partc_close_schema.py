@@ -80,7 +80,9 @@ def test_c08_additive_migration_preserves_all_geometry_values_references_and_ind
         geometry = [tuple(r) for r in store.read("PRAGMA table_xinfo(sessions)")]
         columns = [r[1] for r in geometry]
         assert len(columns) == 59
+        before_programs_cols = [tuple(r) for r in store.read("PRAGMA table_xinfo(programs)")]
         inventory = _inventory(store)
+        before_programs_sql = next(r[3] for r in inventory if r[0] == "table" and r[1] == "programs")
         assert sum(r[0] == "index" and r[2] == "sessions" and r[3] is not None for r in inventory) == 17
         values = _values_and_types(store, columns)
         children = {table: [tuple(r) for r in store.read(f"SELECT * FROM {table}")]
@@ -93,17 +95,31 @@ def test_c08_additive_migration_preserves_all_geometry_values_references_and_ind
         after = [tuple(r) for r in store.read("PRAGMA table_xinfo(sessions)")]
         assert after[:-1] == geometry
         assert after[-1] == (59, "explicit_closed", "INTEGER", 0, None, 0, 0)
+        after_programs_cols = [tuple(r) for r in store.read("PRAGMA table_xinfo(programs)")]
+        assert len(after_programs_cols) == 23
+        assert after_programs_cols[:-1] == before_programs_cols
+        assert after_programs_cols[-1] == (22, "folder_name", "TEXT", 0, None, 0, 0)
         after_inventory = _inventory(store)
-        assert [r for r in after_inventory if r[2] not in ("session_stop_receipts", "programs")] == [
-            r for r in inventory if r[2] != "programs"
-        ]
+        after_programs_sql = next(r[3] for r in after_inventory if r[0] == "table" and r[1] == "programs")
+        assert after_programs_sql.startswith(before_programs_sql[:-1] + ", folder_name TEXT CHECK (")
+        assert [
+            r for r in after_inventory
+            if r[2] != "session_stop_receipts" and not (r[0] == "table" and r[1] == "programs")
+        ] == sorted(
+            [r for r in inventory if not (r[0] == "table" and r[1] == "programs")]
+            + [(
+                "index",
+                "idx_programs_folder_name",
+                "programs",
+                "CREATE UNIQUE INDEX idx_programs_folder_name ON programs(folder_name) WHERE folder_name IS NOT NULL",
+            )]
+        )
         assert {(r[0], r[1]) for r in after_inventory if r[2] == "session_stop_receipts"} == {
             ("table", "session_stop_receipts"),
             ("index", "sqlite_autoindex_session_stop_receipts_1"),
             ("index", "idx_session_stop_receipts_history"),
             ("index", "idx_session_stop_receipts_pending"),
         }
-        assert any(r[0] == "index" and r[1] == "idx_programs_folder_name" and r[2] == "programs" for r in after_inventory)
         assert store.read("SELECT count(*) FROM session_stop_receipts")[0][0] == 0
         assert _values_and_types(store, columns) == values
         assert store.read("SELECT count(*) FROM sessions WHERE explicit_closed IS NOT NULL")[0][0] == 0

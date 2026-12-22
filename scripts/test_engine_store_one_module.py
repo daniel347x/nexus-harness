@@ -486,8 +486,9 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         }
         assert set(rows) == set(expected_kept)
         assert rows["engine"] == (11, 11, 10)
-        # Preserved lifecycle, close, stop-receipt, and OpenCode stop-act backfill steps.
-        assert rows["state"] == (19, 19, 19)
+        # Preserved lifecycle, close, stop-receipt, OpenCode stop-act backfill, and programs.folder_name steps.
+        assert rows["state"] == (20, 20, 19)
+        assert rows["prog.reports"] == (2, 2, 1)
         assert rows["desk"] == (4, 4, 4)
         assert rows["prog.boom"] == (4, 4, 4)
         assert rows["relay"] == (2, 2, 2)
@@ -629,8 +630,8 @@ def test_open_refuses_mnt_path():
 def test_two_static_pairs_admitted_any_other_set_refused():
     store = Store.memory()
     try:
-        # [ap:40QKKD] §2.1, [ap:YO65YU], [ap:MTAN2E] rev 2: all kept state steps apply in one schema transaction.
-        assert ensure_state(store) == 19
+        # [ap:40QKKD] §2.1, [ap:YO65YU], [ap:MTAN2E] rev 2, [ap:T97NBK] rev 2: all kept state steps apply in one schema transaction.
+        assert ensure_state(store) == 20
         assert store.schema("desk", DESK_SCHEMA) == 4
         assert store.schema("alloc", ALLOC_SCHEMA) == 4
         assert store.schema("mark", MARK_SCHEMA) == 2

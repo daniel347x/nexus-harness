@@ -634,7 +634,8 @@ def test_programs_fields_null_but_id(tmp_path: Path) -> None:
     assert [r["id"] for r in rows] == ["[ap:PRG001]", "[ap:PRG002]", "[ap:PRG003]"]
     other_cols = [col for col in rows[0].keys() if col != "id"]
     assert "export_opt_out" in other_cols
-    assert len(other_cols) == 21
+    assert "folder_name" in other_cols
+    assert len(other_cols) == 22
     for row in rows:
         for col in other_cols:
             assert row[col] is None, f"programs.{col} must enter NULL at C7, got {row[col]!r}"

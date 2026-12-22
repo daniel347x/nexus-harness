@@ -100,8 +100,10 @@ def test_v13_preserves_all_messages_columns_indexes_rows_ids_and_four_child_keys
         # carrier step 13, adding three sessions columns and replacing sessions partial indexes while
         # preserving all messages columns, messages indexes, rows, ids, and four inbound child FKs.
         before_non_session_inventory = [
-            row for row in _inventory(store, except_messages=True) if row[2] not in ("sessions", "programs")
+            row for row in _inventory(store, except_messages=True) if row[2] != "sessions"
         ]
+        before_programs_cols = [tuple(row) for row in store.read("PRAGMA table_xinfo(programs)")]
+        before_programs_sql = next(r[3] for r in before_non_session_inventory if r[0] == "table" and r[1] == "programs")
         children = {
             table: [tuple(row) for row in store.read(f"SELECT * FROM {table}")]
             for table in ("session_supervision", "unit_notices", "backup_deadlines")
@@ -111,17 +113,31 @@ def test_v13_preserves_all_messages_columns_indexes_rows_ids_and_four_child_keys
         assert _row(store) == (20, 20, 19)
         assert [tuple(row) for row in store.read("PRAGMA table_xinfo(messages)")] == before_columns
         assert [tuple(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == before_rows
+        after_programs_cols = [tuple(row) for row in store.read("PRAGMA table_xinfo(programs)")]
+        assert len(after_programs_cols) == 23
+        assert after_programs_cols[:-1] == before_programs_cols
+        assert after_programs_cols[-1] == (22, "folder_name", "TEXT", 0, None, 0, 0)
+        after_non_session_inventory = [
+            row for row in _inventory(store, except_messages=True) if row[2] != "sessions"
+        ]
+        after_programs_sql = next(r[3] for r in after_non_session_inventory if r[0] == "table" and r[1] == "programs")
+        assert after_programs_sql.startswith(before_programs_sql[:-1] + ", folder_name TEXT CHECK (")
         assert [
-            row for row in _inventory(store, except_messages=True) if row[2] not in ("sessions", "programs")
-        ] == sorted(before_non_session_inventory + [
-            ("table", "session_stop_receipts", "session_stop_receipts", state_schema.STATE_SCHEMA[17][0]),
-            ("index", "sqlite_autoindex_session_stop_receipts_1", "session_stop_receipts", None),
-            ("index", "idx_session_stop_receipts_history", "session_stop_receipts", state_schema.STATE_SCHEMA[17][1]),
-            ("index", "idx_session_stop_receipts_pending", "session_stop_receipts", state_schema.STATE_SCHEMA[17][2]),
-        ])
-        assert any(
-            row[0] == "index" and row[1] == "idx_programs_folder_name" and row[2] == "programs"
-            for row in _inventory(store, except_messages=True)
+            row for row in after_non_session_inventory if not (row[0] == "table" and row[1] == "programs")
+        ] == sorted(
+            [row for row in before_non_session_inventory if not (row[0] == "table" and row[1] == "programs")]
+            + [
+                ("table", "session_stop_receipts", "session_stop_receipts", state_schema.STATE_SCHEMA[17][0]),
+                ("index", "sqlite_autoindex_session_stop_receipts_1", "session_stop_receipts", None),
+                ("index", "idx_session_stop_receipts_history", "session_stop_receipts", state_schema.STATE_SCHEMA[17][1]),
+                ("index", "idx_session_stop_receipts_pending", "session_stop_receipts", state_schema.STATE_SCHEMA[17][2]),
+                (
+                    "index",
+                    "idx_programs_folder_name",
+                    "programs",
+                    "CREATE UNIQUE INDEX idx_programs_folder_name ON programs(folder_name) WHERE folder_name IS NOT NULL",
+                ),
+            ]
         )
         assert len(before_columns) == 36
         assert len(store.read("PRAGMA index_list(messages)")) == 12

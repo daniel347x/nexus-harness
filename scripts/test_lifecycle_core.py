@@ -125,9 +125,9 @@ def test_p5_migrated_carrier_store_preserves_messages_and_resumes_parked_claude(
         )
         old_foreign_keys = inbound()
         assert len(old_foreign_keys) == 4
-        assert schema.ensure(store) == 19
+        assert schema.ensure(store) == 20
         floors = store.read("SELECT min_reader_version, min_writer_version FROM engine_schema WHERE name = 'state'")[0]
-        assert tuple(floors) == (19, 19)
+        assert tuple(floors) == (19, 20)
         assert [tuple(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == old_messages
         assert [tuple(row) for row in store.read(
             "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages' ORDER BY name"
@@ -551,20 +551,29 @@ def test_step_19_opencode_stop_act_backfill_and_floors_19_19(tmp_path, monkeypat
                           'core_act', 'ses-primary', 'oc_seat.stop_session', 50.0, 'immediate')"""
             )
         cols_before = [tuple(r) for r in store.read("PRAGMA table_xinfo(sessions)")]
+        prog_before = [tuple(r) for r in store.read("PRAGMA table_xinfo(programs)")]
         idx_before = [tuple(r) for r in store.read(
             "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' ORDER BY name"
         )]
 
-        assert schema.ensure(store) == 19
+        assert schema.ensure(store) == 20
         assert tuple(store.read(
             "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'"
-        )[0]) == (19, 19, 19)
+        )[0]) == (20, 20, 19)
         assert store.read("PRAGMA foreign_keys")[0][0] == 1
         assert store.read("PRAGMA integrity_check")[0][0] == "ok"
         assert [tuple(r) for r in store.read("PRAGMA table_xinfo(sessions)")] == cols_before
+        prog_after = [tuple(r) for r in store.read("PRAGMA table_xinfo(programs)")]
+        assert len(prog_after) == 23
+        assert prog_after[:-1] == prog_before
+        assert prog_after[-1] == (22, "folder_name", "TEXT", 0, None, 0, 0)
         assert [tuple(r) for r in store.read(
             "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' ORDER BY name"
-        )] == idx_before
+        )] == sorted(idx_before + [(
+            "idx_programs_folder_name",
+            "programs",
+            "CREATE UNIQUE INDEX idx_programs_folder_name ON programs(folder_name) WHERE folder_name IS NOT NULL",
+        )])
         receipts = store.read("SELECT stop_id, session_id FROM session_stop_receipts")
         assert [(r["stop_id"], r["session_id"]) for r in receipts] == [("stop-v18-keep", "ses-oc-stopped-closed")]
 
@@ -587,7 +596,7 @@ def test_step_19_opencode_stop_act_backfill_and_floors_19_19(tmp_path, monkeypat
         assert room.session("ses-oc-running", live=False)["data"]["ended_by_act"] is False
 
         changes = store.read("SELECT total_changes()")[0][0]
-        assert schema.ensure(store) == 19
+        assert schema.ensure(store) == 20
         assert store.read("SELECT total_changes()")[0][0] == changes
 
     # Pinned v18 reader and writer are both refused by floors 19/19.
@@ -600,5 +609,5 @@ def test_step_19_opencode_stop_act_backfill_and_floors_19_19(tmp_path, monkeypat
     with pytest.raises(StaleBuildError) as writer_exc:
         Store.open(db_path)
     assert (writer_exc.value.schema_name, writer_exc.value.disk_floor, writer_exc.value.code_version) == (
-        "state", 19, 18,
+        "state", 20, 18,
     )

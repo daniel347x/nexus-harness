@@ -42,7 +42,7 @@ def test_inbox_taught_forms_store_every_shell_sensitive_character(tmp_path, dest
 
 
 def test_html_brief_stores_the_literal_heredoc_in_its_report_page(tmp_path):
-    _run(tmp_path, "html open --about '[ap:SUBJ01]' --program '[ap:PROGAA]' --name Report --trigger stop --brief-file -", f"""
+    _run(tmp_path, "html open --kind program --about '[ap:SUBJ01]' --program '[ap:PROGAA]' --name Report --trigger stop --brief-file -", f"""
         import pytest
         from test_oc_html import world, note
         monkeypatch = pytest.MonkeyPatch()

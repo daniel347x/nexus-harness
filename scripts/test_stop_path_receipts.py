@@ -87,20 +87,27 @@ def test_p8_additive_receipt_schema_preserves_part_c_and_old_geometry():
         indexes = [tuple(row) for row in store.read(
             "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name != 'session_stop_receipts' ORDER BY name"
         )]
-        assert schema.ensure(store) == 19
+        assert schema.ensure(store) == 20
         assert tuple(store.read(
             "SELECT version, min_reader_version, min_writer_version FROM engine_schema WHERE name = 'state'"
-        )[0]) == (19, 19, 19)
-        for name, geometry in before.items():
-            assert [tuple(row) for row in store.read(f"PRAGMA table_xinfo({name})")] == geometry
+        )[0]) == (20, 19, 20)
+        for name in ("sessions", "messages"):
+            assert [tuple(row) for row in store.read(f"PRAGMA table_xinfo({name})")] == before[name]
+        prog_after = [tuple(row) for row in store.read("PRAGMA table_xinfo(programs)")]
+        assert len(prog_after) == 23
+        assert prog_after[:-1] == before["programs"]
+        assert prog_after[-1] == (22, "folder_name", "TEXT", 0, None, 0, 0)
         assert [tuple(row) for row in store.read(
             "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name != 'session_stop_receipts' ORDER BY name"
-        )] == indexes
+        )] == sorted(indexes + [(
+            "idx_programs_folder_name",
+            "CREATE UNIQUE INDEX idx_programs_folder_name ON programs(folder_name) WHERE folder_name IS NOT NULL",
+        )])
         tables = {row[0] for row in store.read("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert "session_stop_receipts" in tables
         assert "neon_prompt_state" not in {row["name"] for row in store.read("PRAGMA table_xinfo(sessions)")}
         assert store.read("PRAGMA integrity_check")[0][0] == "ok"
-        assert schema.ensure(store) == 19
+        assert schema.ensure(store) == 20
 
 
 @pytest.mark.parametrize("engine", ["claude", "antigravity", "opencode"])
