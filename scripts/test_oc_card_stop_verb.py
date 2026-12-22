@@ -11,7 +11,7 @@ import pytest
 
 from engine.mark.schema import ensure as ensure_mark_schema
 from engine.room import Room
-from engine.state import messages, schema as state_schema
+from engine.state import messages, schema as state_schema, sessions
 from engine.store import Store
 import oc_card
 
@@ -825,6 +825,89 @@ def test_stop_with_close_records_self_close_without_aborting(tmp_path: Path) -> 
         # The closing stop commits an act-stop (OpenCode stop_act_generation = 0, [ap:MTAN2E] rev 2).
         row = store.read("SELECT live_state, stop_act_generation FROM sessions WHERE id = ?", ("ses_w2",))[0]
         assert (row["live_state"], row["stop_act_generation"]) == ("stopped", 0)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("finish", "close"),
+    [("partial", True), ("partial", False), ("done", True), ("done", False), ("failed", False), ("halted", False), ("handoff", False)],
+)
+def test_waiting_session_finishes_on_the_same_message(tmp_path: Path, capsys, finish: str, close: bool) -> None:
+    """A background command can wake a waiting session with no new message; its finish must be recorded and ring the starter."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, PROG)
+        env = _seed_session(store, "ses_bg")
+        mid = _seed_passed_message(store, to="ses_bg", passed_to="ses_bg", passed_seq=8)
+        ring = {"kind": "ring", "wake": f"covered:{mid}"}
+
+        def stop(kind: str, **extra: Any) -> int:
+            return asyncio.run(
+                oc_card.run_stop(
+                    _stop_ns(stop_kind=kind, covers=f"M-{mid}", json=False, **extra),
+                    store=store, env=env, engine_stop=lambda s, g: None,
+                )
+            )
+
+        assert stop("waiting", note="collecting") == 0
+        with store.write("state") as tx:
+            assert messages.evaluate_wake(tx, ring, now=20.0)[0] is False
+        capsys.readouterr()
+
+        assert stop(finish, note="two cases remain", close=close) == 0
+        assert capsys.readouterr().out == f"stop · ses_bg · --{finish} · covers M-{mid} · seq 8\n"
+        row = store.read("SELECT covered_seq, stop_kind, stop_note, live_state FROM sessions WHERE id = 'ses_bg'")[0]
+        assert (row["covered_seq"], row["stop_kind"], row["stop_note"]) == (8, finish, "two cases remain")
+        assert (row["live_state"] == "stopped") is close
+        with store.write("state") as tx:
+            assert messages.evaluate_wake(tx, ring, now=30.0)[:2] == (True, f"covered:{finish}")
+
+        # The finish stands: a late waiting or a second outcome on the same message changes nothing and says so.
+        for late in ("waiting", "failed" if finish != "failed" else "done"):
+            assert stop(late, note="late") == 0
+            assert capsys.readouterr().out == (
+                f"stop · ses_bg · nothing changed: seq 8 is already covered, recorded as --{finish} (asked: --{late} for M-{mid})\n"
+            )
+        after = store.read("SELECT stop_kind, stop_note FROM sessions WHERE id = 'ses_bg'")[0]
+        assert (after["stop_kind"], after["stop_note"]) == (finish, "two cases remain")
+    finally:
+        store.close()
+
+
+def test_waiting_quick_lead_finishes_its_program_on_the_same_message(tmp_path: Path) -> None:
+    """The lead's done after a waiting stop on one message seals the quick program and sends one finish notice."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, PROG, kind="quick")
+        env = _seed_session(store, "ses_lead", seat=f"program:{PROG}", holds_seat=1)
+        mid = _seed_passed_message(store, to=f"program:{PROG}", passed_to="ses_lead", passed_seq=1)
+        for kind in ("waiting", "done", "done"):
+            res = sessions.stop(store, caller="ses_lead", covers=mid, kind=kind, env=env, now=100.0)
+        assert res["changed"] is False
+        row = store.read("SELECT stance, lifecycle FROM programs WHERE id = ?", (PROG,))[0]
+        assert (row["stance"], row["lifecycle"]) == ("done", "sealed")
+        assert len(store.read("SELECT id FROM messages WHERE key LIKE 'stop-done:%'")) == 1
+    finally:
+        store.close()
+
+
+def test_finish_on_an_older_message_says_nothing_was_recorded(tmp_path: Path, capsys) -> None:
+    """A stop naming a message older than the covered one stays a no-op, and the command no longer reports it as recorded."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, PROG)
+        env = _seed_session(store, "ses_old")
+        older = _seed_passed_message(store, to="ses_old", passed_to="ses_old", passed_seq=1)
+        newer = _seed_passed_message(store, to="ses_old", passed_to="ses_old", passed_seq=2)
+        for kind, mid in (("waiting", newer), ("done", older)):
+            rc = asyncio.run(oc_card.run_stop(_stop_ns(stop_kind=kind, covers=f"M-{mid}", json=False), store=store, env=env))
+            assert rc == 0
+        assert capsys.readouterr().out.splitlines()[-1] == (
+            f"stop · ses_old · nothing changed: seq 2 is already covered, recorded as --waiting (asked: --done for M-{older})"
+            " · to record it, cover the newest message delivered to you"
+        )
+        assert store.read("SELECT stop_kind FROM sessions WHERE id = 'ses_old'")[0]["stop_kind"] == "waiting"
     finally:
         store.close()
 

@@ -4000,16 +4000,24 @@ def test_neon_stop_guard_controls_exclusions_not_known_and_non_neon_engines(tmp_
         assert res_ex["closes"] == [("agy_excl", 1)]
 
         # Ordinary non-closing --waiting succeeds with due steer; repeating it (already covered) is a total no-op even with --close!
+        # A finishing stop on that message is a real stop, so the due steer refuses its close out loud and writes nothing.
         res_wc = sessions.stop(
             store, caller="agy_wait_ctrl", covers=m_wc1["id"], kind="waiting", close=False,
             env=_b2_caller_env("agy_wait_ctrl"), now=205.0,
         )
         assert res_wc["changed"] is True and res_wc["closes"] == []
         res_noop = sessions.stop(
-            store, caller="agy_wait_ctrl", covers=m_wc1["id"], kind="done", close=True,
+            store, caller="agy_wait_ctrl", covers=m_wc1["id"], kind="waiting", close=True,
             env=_b2_caller_env("agy_wait_ctrl"), now=210.0,
         )
         assert res_noop == {"covered_seq": 1, "changed": False, "closes": [], "seal": None}
+        with pytest.raises(StateRefused) as exc_wc:
+            sessions.stop(
+                store, caller="agy_wait_ctrl", covers=m_wc1["id"], kind="done", close=True,
+                env=_b2_caller_env("agy_wait_ctrl"), now=212.0,
+            )
+        assert exc_wc.value.code == "waiting_mail_pending"
+        assert Room.over(store).session("agy_wait_ctrl", live=False)["data"]["stop_kind"] == "waiting"
         assert Room.over(store).stop_receipts("agy_wait_ctrl")["items"] == []
 
         # Current-gen not known -> self-close allowed; older-gen not known -> still guarded!

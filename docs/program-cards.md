@@ -24,7 +24,7 @@ oc.sh card --handoff --covers M-‹n›
 oc.sh card --done --covers M-‹n› --close
 ```
 
-Run through `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh`. The caller is I-3's session identity, checked inside I-7's transaction; no writer label substitutes for it. `--covers` names the delivered input, not the result page. The stop waits for the input's committed delivery, advances coverage, records the outcome and, for the program's lead, its stance. A repeat of an already-covered input is a total no-op.
+Run through `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh`. The caller is I-3's session identity, checked inside I-7's transaction; no writer label substitutes for it. `--covers` names the delivered input, not the result page. The stop waits for the input's committed delivery, advances coverage, records the outcome and, for the program's lead, its stance. A finishing stop replaces the caller's own `--waiting` on the same input, because a background command can wake a waiting session with no new input to cover. Any other repeat of an already-covered input is a total no-op, and the text line then names the stop that is still recorded.
 
 `--close` requests the caller's own close; job-started one-shot sessions and finished counted workers use it. The engine stop follows the commit, with the caller stopped last where the act returns a cohort. A close request is a stored act, not an inference that the OS process has ended.
 

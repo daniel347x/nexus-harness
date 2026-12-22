@@ -2165,7 +2165,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Covering-stop CAS preserves coverage, stop_note, lead stance and stop-done notices, quick auto-seal, generation fencing and X5. A changed card touches monotonic activity; a closing card records an act stop through X22 in the same transaction before X5. Closing done retires a held lead's waiting program-seat gone ring; seal keeps its sealed return. Already-covered retries write nothing.,
+#   comment=Covering-stop CAS preserves coverage, stop_note, lead stance and stop-done notices, quick auto-seal, generation fencing and X5. A changed card touches monotonic activity; a closing card records an act stop through X22 in the same transaction before X5. Closing done retires a held lead's waiting program-seat gone ring; seal keeps its sealed return. A finishing stop replaces the caller's own waiting stop on the same message; every other already-covered stop writes nothing.,
 # ]
 def stop(
     store: Any,
@@ -2183,7 +2183,8 @@ def stop(
 ) -> dict[str, Any]:
     """Record coverage and outcome atomically, retiring a closing done lead's gone ring after its act stop.
 
-    Preserve the current last-stop note, quick seal's ring return, and total no-op covered retries.
+    Preserve the current last-stop note, quick seal's ring return, and total no-op covered retries. A finishing stop
+    replaces the caller's own waiting stop on the same message.
     """
     from . import messages, programs
 
@@ -2254,8 +2255,13 @@ def stop(
             )
 
         # Already-covered TOTAL NO-OP FIRST (Design §3.1:45, T2BC-3): zero writes, zero hook calls.
+        # Waiting is a pause, not an outcome: a background command can wake the session with no new message to cover,
+        # so a finishing stop on that same message is still recorded.
         previous_covered_seq = int(caller_row["covered_seq"])
-        if previous_covered_seq >= msg["passed_seq"]:
+        finishes_waiting = (
+            previous_covered_seq == msg["passed_seq"] and caller_row["stop_kind"] == "waiting" and kind != "waiting"
+        )
+        if previous_covered_seq >= msg["passed_seq"] and not finishes_waiting:
             return {
                 "covered_seq": previous_covered_seq,
                 "changed": False,
@@ -2276,15 +2282,15 @@ def stop(
             cur = tx.execute(
                 """UPDATE sessions
                    SET covered_seq = ?, stop_kind = ?, stopped_at = ?, stop_note = ?
-                   WHERE id = ? AND covered_seq < ? AND generation = ?""",
-                (msg["passed_seq"], kind, ts, eff_stop_note, caller, msg["passed_seq"], caller_row["generation"]),
+                   WHERE id = ? AND covered_seq = ? AND generation = ?""",
+                (msg["passed_seq"], kind, ts, eff_stop_note, caller, previous_covered_seq, caller_row["generation"]),
             )
         else:
             cur = tx.execute(
                 """UPDATE sessions
                    SET covered_seq = ?, stop_kind = ?, stopped_at = ?, stop_note = ?
-                   WHERE id = ? AND covered_seq < ?""",
-                (msg["passed_seq"], kind, ts, eff_stop_note, caller, msg["passed_seq"]),
+                   WHERE id = ? AND covered_seq = ?""",
+                (msg["passed_seq"], kind, ts, eff_stop_note, caller, previous_covered_seq),
             )
         if cur.rowcount == 0:
             latest = tx.execute("SELECT covered_seq FROM sessions WHERE id = ?", (caller,)).fetchone()

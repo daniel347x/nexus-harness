@@ -218,7 +218,8 @@ committed managed row, and retained receipts stay readable after native
 purge), no expiry and no new session/message column. `sessions._record_stop`
 is the sole admission SQL owner, extended from Part C to insert the immutable
 admission for every actual admitted `cause='act'` invocation inside that
-transaction; an already-covered card retry stays a total no-op and gone
+transaction; an already-covered card retry stays a total no-op (a finishing
+stop on the caller's own waiting input is a real stop, not a retry) and gone
 reconciliation creates no intent. Existing host-internal acts invoke the same
 insertion as evidence-only `native_act`, with no live state, cause, coverage,
 stance or administrative-marker write. `sessions.record_stop_actuation` alone

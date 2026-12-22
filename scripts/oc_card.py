@@ -335,7 +335,7 @@ def stop_parser() -> argparse.ArgumentParser:
 #   id=oc-card@run_stop,
 #   slice_labels=opc-session-lifecycle,opc-program-core,
 #   kind=ast,
-#   comment=Execute genuine covering stops and pass each closed member's original Core receipt to its one post-commit consumer. Quick seal keeps its own cohort; exact self-close returns deferred or OpenCode no abort so final native prose is not synchronously cut off.,
+#   comment=Execute genuine covering stops and pass each closed member's original Core receipt to its one post-commit consumer. Quick seal keeps its own cohort; exact self-close returns deferred or OpenCode no abort so final native prose is not synchronously cut off. When Core changed nothing, the text line names the stop Room still records instead of echoing the request.,
 # ]
 async def run_stop(
     args: argparse.Namespace,
@@ -404,6 +404,13 @@ async def run_stop(
         closes = res["closes"]
         seal_answer = res["seal"]
 
+        recorded_kind = kind
+        if not changed:
+            stored = (room if room is not None else Room.over(active_store)).session(caller, live=False)
+            if not stored.get("ok"):
+                raise RuntimeError(f"could not read caller {caller}'s recorded stop from Room: {stored}")
+            recorded_kind = stored["data"]["stop_kind"]
+
         warnings: list[str] = []
         if seal_answer is not None:
             active_room = room if room is not None else Room.over(active_store)
@@ -452,8 +459,16 @@ async def run_stop(
     }
     if as_json:
         print(json.dumps(payload, ensure_ascii=False))
-    else:
+    elif changed:
         print(f"stop · {caller} · --{kind} · covers M-{covers_id} · seq {covered_seq}")
+    else:
+        line = (
+            f"stop · {caller} · nothing changed: seq {covered_seq} is already covered, "
+            f"recorded as --{recorded_kind} (asked: --{kind} for M-{covers_id})"
+        )
+        if recorded_kind == "waiting" and kind != "waiting":
+            line += " · to record it, cover the newest message delivered to you"
+        print(line)
     return 0
 
 
