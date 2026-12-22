@@ -1071,7 +1071,7 @@ def test_selected_stage_reaches_dispatch_once(tmp_path, monkeypatch):
         attachment = "Exact attachment\nUnicode: \u2603\n"
         sid = research._start_one(
             launch, socket="[ap:SOCK81]", title="Selected finder", log_path=tmp_path / "native.log",
-            launcher="oc_view.find", default_row="MGR_TOOL.finder", attachment=attachment,
+            default_row="MGR_TOOL.finder", attachment=attachment,
             exclusions=("rule:no_chinese",), producer_key="boom:selected:finder:1",
         )
         assert sid == "ses_selected_1" and len(created) == 1
@@ -1102,7 +1102,7 @@ def test_selected_stage_reaches_dispatch_once(tmp_path, monkeypatch):
         with pytest.raises(oc_backend.SeatError) as missing:
             research._start_one(
                 launch, socket="[ap:SOCK83]", title="Missing catalog", log_path=tmp_path / "native.log",
-                launcher="oc_view.find", default_row="MGR_TOOL.finder", exclusions=("rule:no_chinese",),
+                default_row="MGR_TOOL.finder", exclusions=("rule:no_chinese",),
                 producer_key="boom:selected:missing:1",
             )
         assert missing.value.code == "not_proved" and "model catalog is absent" in str(missing.value)
@@ -1112,7 +1112,7 @@ def test_selected_stage_reaches_dispatch_once(tmp_path, monkeypatch):
         monkeypatch.setattr(identity, "attested_unit", lambda **kwargs: ("job", "oc-boom"))
         service = research._start_one(
             launch, socket="[ap:SOCK84]", title="Service answerer", log_path=tmp_path / "native.log",
-            launcher="oc_view.answer", default_row="MGR_TOOL.boom", exclusions=("rule:no_chinese",),
+            default_row="MGR_TOOL.boom", exclusions=("rule:no_chinese",),
             producer_key="boom:selected:service:1", catalog=catalog, attested_job_start=True,
         )
         actual = room.session(service, live=False)["data"]
@@ -1124,7 +1124,7 @@ def test_selected_stage_reaches_dispatch_once(tmp_path, monkeypatch):
         carried = {**launch, "pool": "chatgpt", "pool_read": pool_read}
         pooled = research._start_one(
             carried, socket="[ap:SOCK85]", title="Carried pool observation", log_path=tmp_path / "native.log",
-            launcher="oc_view.find", default_row="MGR_TOOL.finder", producer_key="boom:selected:pool:1",
+            default_row="MGR_TOOL.finder", producer_key="boom:selected:pool:1",
             catalog=catalog,
         )
         pooled_row = room.session(pooled, live=False)["data"]
@@ -1154,7 +1154,7 @@ def test_selected_stage_reaches_dispatch_once(tmp_path, monkeypatch):
             with pytest.raises(oc_backend.SeatError) as control:
                 namespace["_start_one"](
                     launch, socket="[ap:SOCK86]", title="Prepared operand failing control",
-                    log_path=tmp_path / "native.log", launcher="oc_view.find", default_row="MGR_TOOL.finder",
+                    log_path=tmp_path / "native.log", default_row="MGR_TOOL.finder",
                     producer_key=f"boom:selected:control:{operand}", catalog=catalog,
                 )
             assert control.value.code == "opencode_create_failed"
@@ -1432,7 +1432,7 @@ def test_selected_stage_reaches_host_core_once(tmp_path, monkeypatch, engine):
     try:
         sid = research._start_one(
             selected, socket="[ap:NATIVE8]", title="Selected native stage", log_path=tmp_path / "stage.log",
-            launcher="oc_view.answer", default_row="MGR_TOOL.boom", attachment=attachment,
+            default_row="MGR_TOOL.boom", attachment=attachment,
             target=0.5, exclusions=("rule:no_chinese",), producer_key=f"boom:selected:{engine}:1",
             attested_job_start=True,
         )
