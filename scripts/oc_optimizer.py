@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc_optimizer.py — the wall-clock optimizer on first-class engine facts (F4 §3.14.5).
 
-    bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh optimizer start "[ap:ROOT]" [--mode clock|tower|veto] [--socket "[ap:PARENT]"] [--hot-list "[ap:H]"] [--note-file F] [--agent A] [--dry-run]
+    bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh optimizer start "[ap:ROOT]" [--mode clock|tower|veto] [--socket "[ap:PARENT]"] [--hot-list "[ap:H]"] [--note-file F] [--author-session SID] [--agent A] [--dry-run]
     bash …/oc.sh optimizer resume "[ap:ROOT]" --session ID --mode tower|veto [--socket "[ap:PARENT]"] [--note-file F] [--dry-run]
     bash …/oc.sh optimizer done "[ap:ROOT]" --hot-list "[ap:H]" --next 3h|none [--why-file F]
     bash …/oc.sh optimizer skip "[ap:ROOT]" --until 2026-12-05T03:00Z|4h|done --why-file F   ·   --clear
@@ -1001,6 +1001,51 @@ def _precheck_neon_gate(active_room: Any) -> list[dict[str, str]]:
     return []
 
 
+def _precheck_veto_author_family(
+    active_room: Any,
+    author_session: str,
+    *,
+    catalog: Mapping[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Refuse every model in the author session's declared maker family via Room.session + provider catalog."""
+    import allocator_providers
+
+    sid = str(author_session or "").strip()
+    if not sid:
+        raise ValueError("invalid_argument: --author-session requires a non-empty session id")
+    ans = active_room.session(sid, live=False)
+    if not isinstance(ans, Mapping) or ans.get("ok") is not True or not isinstance(ans.get("data"), Mapping):
+        raise ValueError(
+            f"author_session_unreadable: {_room_error(ans if isinstance(ans, Mapping) else {}, f'session {sid} not found')}"
+        )
+    data = ans["data"]
+    raw_model = data.get("model") or data.get("requested_model")
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        raise ValueError(f"author_model_not_recorded: session {sid} has no recorded model or requested_model")
+    bare_model = raw_model.strip().split("#", 1)[0]
+    provider_data = (
+        catalog
+        if isinstance(catalog, Mapping) and isinstance(catalog.get("models"), Mapping)
+        else allocator_providers.load_provider_data()
+    )
+    models = provider_data.get("models") if isinstance(provider_data, Mapping) else None
+    if not isinstance(models, Mapping):
+        raise ValueError("provider_catalog_unreadable: provider catalog lacks models table")
+    entry = models.get(bare_model)
+    family = entry.get("family") if isinstance(entry, Mapping) else None
+    if not isinstance(family, str) or not family.strip():
+        raise ValueError(f"author_family_unknown: model {bare_model!r} (from {sid}) has no declared maker family")
+    return [
+        {
+            "model": model_id,
+            "reason": "same_family_as_author",
+            "detail": f"author session {sid} uses maker family {family}",
+        }
+        for model_id, row in sorted(models.items())
+        if isinstance(row, Mapping) and row.get("family") == family
+    ]
+
+
 # @beacon[
 #   id=oc-optimizer@seat_command,
 #   slice_labels=opc-optimizer-clock,opc-program-core,
@@ -1216,7 +1261,7 @@ def format_completion_wake(
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Start a clock pass, Tower or veto after existing authority, policy and slot checks; choose through choose_seat, resolve the capture parent and use typed launch receipts. A blocking clock notice only teaches the release reason. Tower/veto keep open and their one outcome ring stays armed across waiting; clock and skip_clear behavior is unchanged.,
+#   comment=Start a clock pass, Tower or veto after existing authority, policy and slot checks; choose through choose_seat (with optional --author-session maker-family exclusion in veto mode via Room.session + provider catalog), resolve the capture parent and use typed launch receipts. A blocking clock notice only teaches the release reason. Tower/veto keep open and their one outcome ring stays armed across waiting; clock and skip_clear behavior is unchanged.,
 # ]
 def cmd_start(
     program: str,
@@ -1225,6 +1270,7 @@ def cmd_start(
     note: str | None = None,
     socket_parent: str | None = None,
     hot_list: str | None = None,
+    author_session: str | None = None,
     dry_run: bool = False,
     mode: str = "clock",
     store: Any = None,
@@ -1242,6 +1288,9 @@ def cmd_start(
         print(f"❌ --mode {mode!r}: choose clock, tower or veto")
         return 2
     tower, veto = mode == "tower", mode == "veto"
+    if author_session is not None and not veto:
+        print("❌ --author-session is only valid with --mode veto. Nothing started.")
+        return 2
     if veto and not (note and note.strip()):
         print(
             "❌ --mode veto rules on one specification draft or remediation revision: name it in --note-file "
@@ -1313,6 +1362,14 @@ def cmd_start(
         from oc_seat_posture import SeatChoiceError, choose_seat as posture_choose_seat
 
         pre_refused = _precheck_neon_gate(active_room)
+        if veto and author_session is not None:
+            try:
+                pre_refused.extend(
+                    _precheck_veto_author_family(active_room, author_session, catalog=catalog)
+                )
+            except ValueError as exc:
+                print(f"❌ {exc}; nothing started")
+                return 2
 
         explicit = (agent if agent.startswith("quick-") else f"quick-{agent}") if agent else None
         seat: dict[str, Any] | None = None
@@ -2511,6 +2568,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--socket", dest="socket_parent", help='parent handle "[ap:PARENT]" (required when Room.program notes_ap is not recorded; otherwise uses that pointer)')
     s.add_argument("--hot-list", dest="hot_list", help='explicit hot-list handle "[ap:H]" for clock mode')
     s.add_argument("--note-file", help="note text file (required for veto); passed into the prompt; - reads stdin")
+    s.add_argument("--author-session", dest="author_session", help="draft author session id (veto mode only; excludes the author's maker family)")
     s.add_argument("--agent", help="explicit frontier seat (a quick-* agent)")
     s.add_argument("--dry-run", action="store_true", help="read and choose only: print the seat, socket and prompt")
 
@@ -2569,6 +2627,7 @@ def main(argv: list[str] | None = None) -> int:
             note=_read_text(args.note_file),
             socket_parent=args.socket_parent,
             hot_list=args.hot_list,
+            author_session=args.author_session,
             dry_run=args.dry_run,
             mode=args.mode,
         )

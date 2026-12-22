@@ -844,6 +844,103 @@ def test_install_x12_registry_derives_user_manager_and_refuses_bad_registry(tmp_
     assert not any("systemctl" in c[0] for c in seen_cmds)
 
 
+def test_veto_author_session_excludes_author_family(tmp_path: Path, monkeypatch, capsys):
+    """[ap:KPWSZC]: --author-session on --mode veto excludes the author's maker family from choose_seat."""
+    import oc_seat
+    from engine.room import Room
+
+    db_path = tmp_path / "veto_author.sqlite3"
+    mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr_va_000001"}
+    lead_env = {"OPENCODE_SESSION_ID": "ses_lead_va_00001"}
+
+    with Store.open(db_path, create=True) as st:
+        _ensure_all_schemas(st)
+        with st.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, notes_ap, excluded_families) VALUES "
+                "(?, 'quick', 'Veto Author Test', 'open', ?, '[]')",
+                (P, NOTES_AP),
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, program, seat, holds_seat, covered_seq, close_on_done, socket, live_state, model, requested_model) VALUES "
+                "('ses_mgr_va_000001', 'opencode', 'manager', NULL, 'role:primary', 1, 0, 0, '[ap:MGRVA]', 'running', NULL, 'openai/gpt-6.1-sol'), "
+                "('ses_lead_va_00001', 'opencode', 'conductor', ?, ?, 1, 0, 0, '[ap:LEADVA]', 'running', NULL, 'openai/gpt-6.1-sol'), "
+                "('agy-11111111-1111-4111-8111-111111111111', 'antigravity', 'worker', ?, NULL, 0, 0, 1, '[ap:AUTH01]', 'stopped', 'antigravity/gemini-4-neon', 'antigravity/gemini-4-neon'), "
+                "('cc-22222222-2222-4222-8222-222222222222', 'claude', 'worker', ?, NULL, 0, 0, 1, '[ap:AUTH02]', 'stopped', 'anthropic/claude-opus-5-6', 'anthropic/claude-opus-5-6'), "
+                "('ses_gpt_author_01', 'opencode', 'worker', ?, NULL, 0, 0, 1, '[ap:AUTH03]', 'stopped', NULL, 'openai/gpt-6.1-sol'), "
+                "('ses_nomodel_00001', 'opencode', 'worker', ?, NULL, 0, 0, 1, '[ap:AUTH04]', 'stopped', NULL, NULL)",
+                (P, f"program:{P}", P, P, P, P),
+            )
+        _commission_ladder(
+            db_path,
+            name="side_channel_veto",
+            mgr_env=mgr_env,
+            preferred="neon-xhigh",
+            acceptable="opus56-xhigh",
+            last_resort="",
+        )
+        set_neon_gate(st, state="open", expected_version=0, caller="ses_mgr_va_000001", env=mgr_env, now=NOW - 10.0)
+        capsys.readouterr()
+
+        room = Room.over(st)
+        catalog = oc_seat.load_provider_catalog()
+
+        # Neon author -> refuses gemini family -> selects Opus 5.6.
+        rc_neon = O.cmd_start(
+            P,
+            mode="veto",
+            note="draft [ap:SPEC01] rev 1",
+            author_session="agy-11111111-1111-4111-8111-111111111111",
+            dry_run=True,
+            store=st,
+            room=room,
+            env=lead_env,
+            now=NOW,
+            catalog=catalog,
+        )
+        out_neon = capsys.readouterr().out
+        assert rc_neon == 0, out_neon
+        assert "quick-opus56-xhigh" in out_neon
+        assert "same_family_as_author" in out_neon
+
+        # Claude author -> refuses claude family -> selects Neon.
+        rc_claude = O.cmd_start(
+            P,
+            mode="veto",
+            note="draft [ap:SPEC01] rev 1",
+            author_session="cc-22222222-2222-4222-8222-222222222222",
+            dry_run=True,
+            store=st,
+            room=room,
+            env=lead_env,
+            now=NOW,
+            catalog=catalog,
+        )
+        out_claude = capsys.readouterr().out
+        assert rc_claude == 0, out_claude
+        assert "quick-neon-xhigh" in out_claude
+
+        # OpenCode author (model=None, requested_model='openai/gpt-6.1-sol') resolves gpt family cleanly.
+        refused_gpt = O._precheck_veto_author_family(room, "ses_gpt_author_01", catalog=catalog)
+        assert refused_gpt and all(r["reason"] == "same_family_as_author" for r in refused_gpt)
+        assert any(r["model"] == "openai/gpt-6.1-sol" for r in refused_gpt)
+
+        # Missing session, missing model, or non-veto mode refuse loudly (exit 2).
+        assert O.cmd_start(
+            P, mode="veto", note="draft [ap:SPEC01]", author_session="ses_missing_999",
+            dry_run=True, store=st, room=room, env=lead_env, now=NOW, catalog=catalog,
+        ) == 2
+        assert O.cmd_start(
+            P, mode="veto", note="draft [ap:SPEC01]", author_session="ses_nomodel_00001",
+            dry_run=True, store=st, room=room, env=lead_env, now=NOW, catalog=catalog,
+        ) == 2
+        assert O.cmd_start(
+            P, mode="clock", author_session="agy-11111111-1111-4111-8111-111111111111",
+            dry_run=True, store=st, room=room, env=lead_env, now=NOW, catalog=catalog,
+        ) == 2
+        capsys.readouterr()
+
+
 def test_no_runtime_dispatch_or_deleted_state_imports():
     source = Path(O.__file__).read_text(encoding="utf-8")
     for forbidden in (
