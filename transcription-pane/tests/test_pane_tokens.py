@@ -384,8 +384,9 @@ def test_call_dimensions_pivot_and_missing_labels(ledger):
     cells = {(c['row'], c['column']): c['trips'] for c in pivot['cells']}
     assert cells['claude', 'max'] == 12 and cells['claude', 'high'] == 1 and cells['go', '~none'] == 3
     assert sum(cells.values()) == answer['totals']['trips'] and sum(c['trips'] for c in pivot['columns']) == answer['totals']['trips']
-    accounts = {row['label']: row['tag'] for row in ask(ledger, ALL, groupBy=['account'])['rows']}
-    assert accounts['Claude · personal'] == 'value' and accounts['OpenRouter · account unknown'] == 'missing'
+    for gone in ({'groupBy': ['account']}, {'groupBy': ['family'], 'filters': {'account': ['personal']}}):   # nothing records a call's login
+        with pytest.raises(pane_tokens.TokensError):
+            ask(ledger, ALL, **gone)
     phases = {row['label']: row['trips'] for row in ask(ledger, ALL, groupBy=['phase'])['rows']}
     assert phases == {'active': 4, 'no phase reading': N_ALL - 4}
     legs = {row['label'] for row in ask(ledger, ALL, groupBy=['leg'])['rows']}
@@ -975,27 +976,26 @@ def test_default_merges_with_one_other_label_never_with_two_and_never_for_enroll
     assert answer['merged'] == [{'provider': 'kimi', 'labels': ['default', 'main'], 'as': 'main', 'why': 'the same meter under two labels'}]
     assert {(s['provider'], s['window']): s['why'] for s in answer['skipped']} == {
         ('kimi', 'monthly:code'): 'the same meter as monthly', ('claude', 'balance:extra_usage'): 'a spend cap beside its windows'}
-    assert pill(answer, 'glm:second')['trips'] == 1 and pill(answer, 'glm:main')['trips'] == 0 and pill(answer, 'glm:second')['name'] == 'GLM second'
+    assert pill(answer, 'glm:second')['trips'] is None and pill(answer, 'glm:main')['trips'] is None and pill(answer, 'glm:second')['name'] == 'GLM second'
     assert pill(answer, 'claude:personal')['name'] == 'Claude personal' and 'balance' not in pill(answer, 'claude:personal')
 
 
-def test_a_model_scoped_window_is_a_pill_of_its_own_fed_by_that_models_calls_only(meters):
+def test_a_logins_pill_is_its_meter_alone_and_a_model_scoped_window_is_a_pill_of_its_own(meters):
     db, path = meters
     for window, values, shape in (('weekly', (10, 15), {}), ('weekly:fable', (2, 4), {'model': 'Fable', 'scope': 'model'})):
         meter(db, 'claude', 'personal', window, [(T0, values[0]), (T0 + 50 * M, values[1])], resets=T0 + 100 * H, origin='enrolled', **shape)
     trip(db, 'opus', T0 + 10 * M, 'anthropic', 'personal', 4.0, model='claude-opus-5-5')
     trip(db, 'fable', T0 + 40 * M, 'anthropic', 'personal', 1.0, model='claude-fable-5-2')
-    trip(db, 'other', T0 + 20 * M, 'anthropic', 'default', 9.0)                          # a label no login carries
+    trip(db, 'other', T0 + 20 * M, 'anthropic', 'default', 9.0)                          # labels of any kind: none places a call
     trip(db, 'blank', T0 + 20 * M, 'anthropic', '', 2.0)
     db.commit()
     answer = burn(path)
     assert [(p['key'], p['name'], p['model'], p['trips']) for p in answer['pills']] == [
-        ('claude:personal', 'Claude personal', None, 2), ('claude:personal/fable', 'Fable personal', 'Fable', 1)]
+        ('claude:personal', 'Claude personal', None, None), ('claude:personal/fable', 'Fable personal', 'Fable', None)]   # not recorded, never 0
     login, fable = (p['windows'][0]['periods'][0] for p in answer['pills'])
-    assert cells_of(answer, login, 1) == {0: 4.0, 1800: 1.0}        # the login's week: every call of that login, the Fable one too
-    assert cells_of(answer, fable, 1) == {1800: 2.0}                 # Fable's week: the Fable call alone; nothing is summed across pills
-    assert answer['unmatched'] == [{'provider': 'anthropic', 'account': '', 'trips': 1, 'usd': 2.0},
-                                   {'provider': 'anthropic', 'account': 'default', 'trips': 1, 'usd': 9.0}]
+    assert not cells_of(answer, login, 1) and not cells_of(answer, fable, 1)              # no call is placed on a login
+    assert math.isclose(sum(cells_of(answer, login).values()), 5) and math.isclose(sum(cells_of(answer, fable).values()), 2)   # the meter's own movement stays whole
+    assert 'unmatched' not in answer
 
 
 def test_readings_after_as_of_change_nothing_and_the_ledger_is_never_written(meters):
@@ -1162,7 +1162,7 @@ def test_the_browser_burn_fixture_is_this_modules_own_answers(ledger):
     assert [w['id'] for w in by['glm']['windows']] == ['5h', 'weekly'] and len(by['glm']['windows'][0]['periods']) == 2
     assert by['glm']['labels'] == ['default', 'main'] and len(by['openrouter']['balance']['periods']) == 1
     assert by['openrouter']['balance']['topUps'] == [{'at': T0 + 2 * H + 1800, 'amount': 101.5, 'remaining': 400.0}]
-    assert day['burn']['unmatched'] == [{'provider': 'openai', 'account': 'work', 'trips': 0, 'usd': 0.0}][:0]   # every login's calls carry its label here
+    assert by['claude:personal']['trips'] is None and by['kimi']['trips'] == 0 < by['openrouter']['trips']   # not recorded, against a real count
     assert day['burn']['edge'] == wide['burn']['edge'] == T0 + 3 * H             # the line under each pill: the meter at the edge,
     assert {p['key']: p['now'] for p in wide['burn']['pills']} == {p['key']: p['now'] for p in day['burn']['pills']}   # the same in both views
     # These are deliberately legacy bare-label series rows, not registry-id saved readings.

@@ -634,26 +634,6 @@ def _billing_account_kind(label: str, spec: dict | None) -> str:
 
 
 # @beacon[
-#   id=allocator-providers@parse_account_filter,
-#   slice_labels=opc-allocator,opc-provider-billing,opc-usage-store,
-#   kind=ast,
-#   comment=Turns a user's account filter into billing-provider/billing-account-label pairs from config/allocator-providers.json: "provider:label" resolves the provider by meter id or call provider and keeps the label, an unknown prefix is passed through rather than dropped, and a bare label filters on the label alone.,
-# ]
-def parse_account_filter(spec: str | None, *, path: str | Path | None = None) -> list[tuple[str, str]]:
-    """One account filter ("go:main", "xai:work", "main") as (field, value) pairs for a usage query."""
-    if not isinstance(spec, str) or not spec.strip():
-        return []
-    text = spec.strip()
-    if ":" not in text:
-        return [("billing_account_label", text)]
-    prefix, label = text.split(":", 1)
-    _, row = _provider_row(prefix, load_provider_data(path))
-    if row is not None and row.get("call_provider"):
-        return [("billing_provider", row["call_provider"]), ("billing_account_label", label)]
-    return [("billing_provider", prefix), ("billing_account_label", label)]
-
-
-# @beacon[
 #   id=allocator-providers@descriptor_dict,
 #   slice_labels=opc-allocator,opc-provider-billing,opc-pane,
 #   kind=ast,

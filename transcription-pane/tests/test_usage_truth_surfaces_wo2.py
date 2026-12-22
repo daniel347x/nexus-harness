@@ -109,7 +109,7 @@ def test_round1_single_subscription_keeps_unlabelled_calls_and_family_name(tmp_p
         result = pane_tokens._burn(conn, pane_tokens._Lib(), pane_tokens.RequestWork(),
                                    (T - 3600, 900, 4), T, T)
         pill = next(p for p in result["pills"] if p["account"] == "kimi:main")
-        assert pill["trips"] == 1 and result["unmatched"] == []
+        assert pill["trips"] == 1
         assert pill["name"] == "Kimi"
     finally:
         conn.close()

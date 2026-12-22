@@ -24,7 +24,7 @@ oc.sh usage_db backup
 oc.sh view --usage --since 6h
 ```
 
-Reports retain program, role, provider, account, model and thinking-level selection, structured JSON and file output. A report's `--provider` is a stored provider id, not necessarily the meter's short name. `--db PATH` explicitly selects a test or analysis database; there is no ambient store-path override.
+Reports retain program, role, provider, model and thinking-level selection, structured JSON and file output. A report's `--provider` is a stored provider id, not necessarily the meter's short name. `--db PATH` explicitly selects a test or analysis database; there is no ambient store-path override.
 
 The declared ledger schema is `user_version` 9. At coordinated activation, `oc.sh usage_db migrate [--db PATH]` runs the explicit one-shot `usage_db_store.migrate_v9`; `--db PATH` is optional and selects that ledger instead of the default. The migration reopens historical `close_and_gone` rows unless Room records the session as purged, preserving finalized calls and incremental read marks while marking the current generation read through. Older ledgers first take the retained version 8 layout migration. Normal opens check the declared version and do not silently migrate an existing mismatched ledger.
 

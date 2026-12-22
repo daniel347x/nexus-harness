@@ -63,28 +63,6 @@ def aggregate(rows, axes=AXES, window_hours=None):
 
 
 # @beacon[
-#   id=usage-db-report@account_terms,
-#   slice_labels=opc-basic,opc-usage-store,opc-provider-billing,
-#   kind=ast,
-#   comment=Parses --account filters into v6 billing terms — billing_provider and billing_account_label — through the one provider catalog (allocator_providers.parse_account_filter), with a ledger account selecting its label alone and an env key kept whole.,
-# ]
-def account_terms(account):
-    """--account: a stored billing label (``personal``, ``main``, a credential ID) or a registry account
-    (``chatgpt:personal``, ``grok:main``, ``ledger:go``), which also selects its subscription's billing provider."""
-    if not account:
-        return []
-    text = str(account).strip()
-    if not text:
-        return []
-    meter, sep, label = text.partition(":")
-    if sep and label and meter == "ledger":   # a ledger estimate has no call provider of its own
-        return [("billing_account_label", label)]
-    if sep and label and meter == "env":      # an env-key call stores its whole env: label as its label
-        return [("billing_account_label", text)]
-    return ap.parse_account_filter(text)
-
-
-# @beacon[
 #   id=usage-db-report@program_sessions,
 #   slice_labels=opc-basic,opc-engine,opc-usage-store,
 #   kind=ast,
@@ -108,12 +86,11 @@ def row_program(row, stamps=None) -> str | None:
     return row.get("program_root")
 
 
-def where_clause(since, until, program=None, role=None, model=None, level=None, account=None, provider=None,
-                 sessions=None):
+def where_clause(since, until, program=None, role=None, model=None, level=None, provider=None, sessions=None):
     """The report's filters over finalized rows, keyed directly on sessions.program_root."""
     where, params = ["timestamp>=?", "timestamp<?", "is_final=1"], [since, until]
     _sessions_term(where, params, sessions)
-    for key, value in (("seat_role", role), ("thinking_level", level), ("provider", provider), *account_terms(account)):
+    for key, value in (("seat_role", role), ("thinking_level", level), ("provider", provider)):
         if value:
             where.append(f"{key}=?")
             params.append(value)
@@ -249,8 +226,7 @@ _LOADING_RAW = ("sessions", "conductor_input", "loading_own", "base_in_loading",
 # Base is the session's first call, so the window is applied after first_value, not inside it.
 _RANKED_CONDUCTOR = """
     SELECT c.session_id, c.phase, c.context_tokens AS ctx, c.timestamp,
-           c.provider, c.model, c.thinking_level, c.billing_account,
-           c.billing_provider, c.billing_account_label,
+           c.provider, c.model, c.thinking_level,
            s.loaded_context AS L, coalesce(s.backend, 'unknown') AS backend,
            s.program_root, s.seat_role,
            first_value(c.context_tokens) OVER (
@@ -266,8 +242,7 @@ def _loading_where(since, until, filters):
     clauses, params = ["timestamp>=?", "timestamp<?"], [since, until]
     _sessions_term(clauses, params, filters.get("sessions"))
     for column, value in (("seat_role", filters.get("role")),
-                          ("thinking_level", filters.get("level")), ("provider", filters.get("provider")),
-                          *account_terms(filters.get("account"))):
+                          ("thinking_level", filters.get("level")), ("provider", filters.get("provider"))):
         if value:
             clauses.append(column + "=?")
             params.append(value)
@@ -387,7 +362,7 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
     matrix = aggregate(rows, window_hours=window_hours)
     role_rows = aggregate(rows, ("seat_role",), window_hours)
     programs = aggregate(rows, ("program",), window_hours)
-    by_pool = aggregate(rows, ("provider", "billing_account", "service_tier"), window_hours)
+    by_pool = aggregate(rows, ("provider", "service_tier"), window_hours)
     recent = []
     sessions = defaultdict(list)
     for row in rows:
@@ -397,7 +372,7 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
         last = calls[-1]
         recent.append({"session_id": sid, "program_root": last["program_root"], "seat_role": last["seat_role"],
                        "provider": last["provider"], "model": last["model"], "thinking_level": last["thinking_level"],
-                       "billing_account": last["billing_account"], "context_tokens": last["context_tokens"],
+                       "context_tokens": last["context_tokens"],
                        "last_call": last["timestamp"], "calls_in_50_minutes": len(calls),
                        "round_trips_per_window_hour": len(calls) * 1.2})
     growth = defaultdict(list)
@@ -437,10 +412,9 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
             "context_growth": [{"seat_role": k[0], "model": k[1], "thinking_level": k[2], "minutes_into_leg_bin": k[3], "context_tokens": stats(v)} for k, v in sorted(growth.items(), key=lambda kv: str(kv[0]))],
             "coverage": {"unknown_usage_calls": sum(not r["usage_known"] for r in rows),
                          "unknown_role_calls": sum(r["seat_role"] in (None, "unknown") for r in rows),
-                         "unknown_billing_calls": sum(not r["billing_account"] or r["billing_account"] == "unknown" for r in rows),
                          "unmatched_tap_observations": db.execute("SELECT count(*) FROM tap_observations WHERE matched_call IS NULL").fetchone()[0]},
             "method": ["One native logical response or native Claude provider message id is one round trip; copied fork history is excluded.",
-                       "Usage-bearing direct OpenAI responses absent from native sessions are included from the tap under an explicit unattributed group. Their tool names and historical account can be unknown.",
+                       "Usage-bearing direct OpenAI responses absent from native sessions are included from the tap under an explicit unattributed group. Their tool names can be unknown.",
                        "OpenCode retry attempts without separate persisted usage are not observable as additional round trips.",
                        "Seat hours are summed per-session observed first-to-last spans including waits and idle gaps, plus recorded final call duration. They are not CPU hours or proof of constant activity.",
                        "Cache read is cumulative consumption. Context size is prompt occupancy per call, not the sum over calls.",
@@ -856,7 +830,7 @@ def activity_cut(rows):
 #   id=usage-db-report@refusals_cut,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Cuts the refusals table over the report window by pool (provider and account), kind and UTC hour; honours the report's provider, account, program (keyed on sessions.program_root), role and model filters through the refusal_details view.,
+#   comment=Cuts the refusals table over the report window by pool (provider and account), kind and UTC hour; honours the report's provider, program (keyed on sessions.program_root), role and model filters through the refusal_details view.,
 # ]
 def refusals_cut(db, since, until, **filters):
     """Which pool said no, when, and to whom: one row per refusal event, by pool, kind and hour."""
@@ -865,11 +839,8 @@ def refusals_cut(db, since, until, **filters):
     if sessions is None and filters.get("program"):
         sessions = program_sessions(db, filters["program"])
     _sessions_term(where, params, sessions)
-    account_columns = {"billing_provider": "provider", "billing_account_label": "account", "billing_account": "account"}
     for column, value in (("provider", filters.get("provider")),
-                          ("seat_role", filters.get("role")),
-                          *[(account_columns.get(key, key), value)
-                            for key, value in account_terms(filters.get("account"))]):
+                          ("seat_role", filters.get("role"))):
         if value:
             where.append(f"{column}=?")
             params.append(value)

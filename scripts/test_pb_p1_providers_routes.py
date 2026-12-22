@@ -2,7 +2,7 @@
 
 Contract: LOCKED UnitBrief [ap:98DI74] rev 4 (Provider & Billing Family: H06-H10).
 - AT-PB01: Single-edit propagation witness for one synthetic provider ("synth-pool")
-  across allocator_providers, transport_routes, parse_account_filter, oc_running_accounts,
+  across allocator_providers, transport_routes, oc_running_accounts,
   and proxy route matching (PB-P4).
 - AT-PB02: allocator-providers/2 v2 _REQUIRED shape guard (A2), fail-closed validation,
   oc_subscriptions.ADAPTERS 1:1 parity, config/subscriptions.schema.json parity, exact live
@@ -176,7 +176,7 @@ def _make_synthetic_configs(tmp_path: Path) -> tuple[Path, Path]:
 
 def test_at_pb01_single_edit_python_registries_and_running_accounts(tmp_path, monkeypatch):
     """AT-PB01 (PB-P1 half): ONE synthetic provider added in temp JSON propagates through
-    allocator_providers, transport_routes, parse_account_filter, and oc_running_accounts
+    allocator_providers, transport_routes, and oc_running_accounts
     with zero Python code edits."""
     import allocator_providers as ap
     import oc_running_accounts as run_acc
@@ -192,10 +192,6 @@ def test_at_pb01_single_edit_python_registries_and_running_accounts(tmp_path, mo
         assert "synth" in ap.deepseek_pools(path=ap_out)
         assert ap.meter_families(path=ap_out)["synth-pool"] == "synth"
         assert ap.call_families(path=ap_out)["synth-pool"] == "synth"
-        assert ap.parse_account_filter("synth-pool:main", path=ap_out) == [
-            ("billing_provider", "synth-pool"),
-            ("billing_account_label", "main"),
-        ]
 
         # transport_routes picks up the synthetic route with zero Python edits.
         monkeypatch.setattr(tr, "DATA_PATH", tr_out)

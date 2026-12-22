@@ -4691,8 +4691,8 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   in 30 s, 1 min, 5 min, 15 min, 1 h, 6 h or day buckets, whose pop-up gives the bar under the pointer (every colour, largest
   first) and, under it, the colour the pointer is on, split by the second dimension (*then by*), largest first with its
   share, in the timeline's own measure; with one dimension, or off the colours (between two bars, above the stack, a sliver
-  under 2 px), the bucket's sessions with the most tokens (⚑ a round trip over 15 minutes); the breakdown by any of 17 dimensions (program, quick or full, line, kind of work,
-  component, session type, seat role, session, model, thinking level, subscription, provider, account, phase, leg, backend,
+  under 2 px), the bucket's sessions with the most tokens (⚑ a round trip over 15 minutes); the breakdown by any of 16 dimensions (program, quick or full, line, kind of work,
+  component, session type, seat role, session, model, thinking level, subscription, provider, phase, leg, backend,
   hour of day) as bars and a sortable table, with a second dimension as a pivot: a heat map (the brighter the cell, the more
   tokens), whose column names over 16 characters are shown as short codes (the initials of the name before its first colon:
   *Conversation view: …* is CV, `claude-sonnet-5-5` is CS55; a number is added when two would read the same), with a key
@@ -4729,7 +4729,8 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   reading in the span (as Go, Command Code and Open Design were while `subscriptions.json` was missing) is a dashed pill
   with list-price dollars an hour and *no meter since ‹date›*; a cash balance (OpenRouter) shows dollars an hour and the
   days it lasts, no percent and no shade; a stretch as long as its window is a share (*25% of a 5h*), never a landing;
-  calls whose label matches no login are counted in the ribbon's ⓘ and in *About this view*, given to no pill. The burn
+  nothing records which login a call used, so where a subscription has several logins each pill is that login's meter
+  alone (its movement spread evenly between readings, no call count), and the pill's hover text says so. The burn
   counts every call on the subscription, whatever programs are selected. `burn` and `burnMuted` are remembered with the
   pane's other choices; another granularity asks the server nothing (15 min needs a view of 8 days or less, 1 h one of 45).
 - **What it does not hide:** *unplaced* (with the reason), *unknown* kind, *no row*, *program-wide*, *several units*,

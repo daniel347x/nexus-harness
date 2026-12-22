@@ -10,12 +10,12 @@ const opcTokensCore = (() => {
   const DIMENSIONS = [
     ['program', 'Program'], ['shape', 'Quick or full'], ['line', 'Line'], ['kind', 'Kind of work'], ['component', 'Component'],
     ['row', 'Session type'], ['role', 'Seat role'], ['session', 'Session'], ['model', 'Model'], ['level', 'Thinking level'],
-    ['family', 'Subscription'], ['provider', 'Provider'], ['account', 'Account'], ['phase', 'Phase'], ['leg', 'Leg'],
+    ['family', 'Subscription'], ['provider', 'Provider'], ['phase', 'Phase'], ['leg', 'Leg'],
     ['backend', 'Backend'], ['hour', 'Hour of day']];
   const LINE_DIMENSIONS = ['shape', 'line', 'component'];
   // Where a click on a row leads: the row becomes a filter and the split moves one level down.
   const NEXT = {program: 'line', shape: 'program', line: 'component', component: 'session', kind: 'component', row: 'session',
-    role: 'session', model: 'level', level: 'model', family: 'model', provider: 'model', account: 'model', phase: 'session',
+    role: 'session', model: 'level', level: 'model', family: 'model', provider: 'model', phase: 'session',
     leg: 'session', backend: 'family', hour: 'program'};
   const PRESETS = [['1h', '1 h', 3600], ['6h', '6 h', 21600], ['24h', '24 h', 86400], ['7d', '7 d', 604800],
     ['30d', '30 d', 2592000], ['today', 'Today', null], ['yesterday', 'Yesterday', null], ['all', 'All', null]];
@@ -413,7 +413,7 @@ const opcTokensCore = (() => {
       const head = (w.label || w.id) + (w.estimated ? ' (est.: our own calls at list prices)' : '');
       bits.push(head + ': ' + (finite(r.used) ? fmtPoints2(r.used) + '% used' : 'no meter reading in this view'));
       if (finite(r.resetsAt) && r.resetsAt > burn.asOf) bits.push('resets in ' + fmtDuration(r.resetsAt - burn.asOf));
-      const apart = j ? [[j.total.outside, ' outside the ledger'], [j.total.provisional, ' provisional']].filter(x => x[0] > 0.005).map(x => fmtPoints2(x[0]) + x[1]) : [];
+      const apart = j ? [[pill.trips === null ? 0 : j.total.outside, ' outside the ledger'], [j.total.provisional, ' provisional']].filter(x => x[0] > 0.005).map(x => fmtPoints2(x[0]) + x[1]) : [];
       if (j && j.total.burn > 0) bits.push('this view burned ' + fmtPoints2(j.total.burn) + ' points' + (apart.length ? ' (' + apart.join(', ') + ')' : '') + (j.lands !== null ? ', ' + fmtLands(j.lands) : j.share !== null ? ', ' + Math.round(j.share) + '% of one ' + windowName(w) : ''));
       else if (finite(r.used)) bits.push('no burn in this view');
       if (cold) bits.push('the last day’s pace ' + fmtLands(cold.lands));
@@ -428,6 +428,7 @@ const opcTokensCore = (() => {
         + ' · no window, so no percent and no shade: dollars an hour, and the days it lasts at that pace'
         + (r.stale && finite(r.at) ? ' · last read ' + age(r.at) : ''));
     }
+    if (pill.trips === null && entry.windows.length) lines.push('Nothing records which login a call used, so this is the login’s meter alone: its movement is spread evenly between readings.');
     if (pill.trips) lines.push(fmtInt(pill.trips) + ' round trip' + (pill.trips === 1 ? '' : 's') + ' in this view' + (pill.unpriced ? ' (' + fmtInt(pill.unpriced) + ' unpriced)' : ''));
     lines.push('→ N%: where the window lands if this pace keeps up to its reset. Over 100 it runs out early (▲); under ' + burn.cold + ' on the last day’s pace it is left unused (▼). Click: mute.');
     lines.push('The line under the pill is another thing: the meter itself, now.');
@@ -522,9 +523,9 @@ const opcTokensCore = (() => {
       [pill.name + ' now: no meter reading' + (finite(since) ? ' since ' + whole(since) + ' (' + ago(since) + ')' : '') + '. Its calls show as list-price dollars only, never a percent.']);
   }
   // What the ribbon's ⓘ and "About this view" say of the burn: the measure, the two lines, and what was merged, left out,
-  // unmatched or has no meter.
+  // or has no meter.
   function burnAbout(burn) {
-    const out = ['Subscription burn: one pill per account (a model’s own weekly meter, Fable’s, is a pill of its own). The meter says how much (readings every five minutes), the ledger’s calls say when: between two readings the meter’s own movement is shared over that subscription’s calls by their value; a movement with none of our calls is “outside the ledger”; calls since the meter last moved are provisional (~). It counts every call on the subscription, whatever programs are selected.',
+    const out = ['Subscription burn: one pill per account (a model’s own weekly meter, Fable’s, is a pill of its own). The meter says how much (readings every five minutes), the ledger’s calls say when: between two readings the meter’s own movement is shared over that subscription’s calls by their value; a movement with none of our calls is “outside the ledger”; calls since the meter last moved are provisional (~). Nothing records which login a call used, so where a subscription has several logins each pill is that login’s meter alone, its movement spread evenly between readings. It counts every call on the subscription, whatever programs are selected.',
       '→ N% is where a window lands if a stretch’s pace keeps up to the window’s recorded reset: over ' + burn.over + ' it runs out early (the shade behind the bars); under ' + burn.cold + ' on the last day’s pace it is being left unused (the strip under the axis). These are the allocator’s own line and formula. The “points per subscription” cards above are another estimate (by family, on the last six hours’ rate): never read the two as one figure.',
       'Under each pill: the meter itself, now. What is used of the subscription’s window (the week, or the month; of several, the one furthest used, never the five-hour one) and when it resets, in Eastern time (ET: the month, the day and the time); a cash balance says what is left; a subscription without a meter reading says so; a reading that is old says how old. It is the reading at the ledger’s edge, the same whatever window, stretch or bar is in view. The pill’s → N% is where that window lands at a pace, and does change with them.'];
     const none = burn.pills.filter(p => p.noMeter).map(p => p.name), stale = burn.pills.filter(p => !p.noMeter && p.windows?.length && p.windows.every(w => w.reading.stale)).map(p => p.name);
@@ -532,8 +533,6 @@ const opcTokensCore = (() => {
     if (stale.length) out.push('Meter not read near the view’s edge: ' + stale.join(', ') + '.');
     for (const m of burn.merged || []) out.push('Merged: ' + m.provider + ' ' + m.labels.join(' + ') + ' as ' + m.as + ' (' + m.why + ').');
     for (const s of burn.skipped || []) out.push('Left out: ' + s.provider + ' ' + s.account + ' ' + s.window + ' (' + s.why + ').');
-    const lost = (burn.unmatched || []).filter(u => u.trips > 0);
-    if (lost.length) out.push('Calls that match no login, given to no pill: ' + lost.map(u => fmtInt(u.trips) + ' on ' + u.provider + ' labelled “' + (u.account || 'none') + '” (' + fmtUsd(u.usd) + ')').join('; ') + '.');
     out.push('Burn through ' + fmtClock(burn.asOf) + ', in ' + fmtDuration(burn.cell) + ' cells; a meter’s age is counted from there.');
     return out;
   }

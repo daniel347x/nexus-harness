@@ -239,7 +239,7 @@ function burnOf(periods,{seconds=WEEK,t0=T0-86400,asOf=T0+7*86400,cell=900,model
   const window={id:'w',label:'weekly',seconds,step:1,estimated:false,rate:null,pending:null,reading:{at:readAt??asOf,used:0,resetsAt:periods[periods.length-1][2],stale},
     periods:periods.map(([from,usedAtStart,resetsAt,cells])=>({from,usedAtStart,resetsAt,cells:Object.entries(cells).map(([at,v])=>[(Number(at)-t0)/cell,...v]).sort((a,b)=>a[0]-b[0])}))};
   const burn={asOf,cell,step:60,t0,count:Math.ceil((asOf-t0)/cell),lead:86400/cell,offset:-18000,over:100,cold:70,staleAfter:900,
-    pills:[{key:'p',family:'claude',account:'personal',labels:['personal'],name:'Claude personal',model,plan:null,trips:1,unpriced:0,windows:[window]}],unmatched:[],merged:[],skipped:[]};
+    pills:[{key:'p',family:'claude',account:'personal',labels:['personal'],name:'Claude personal',model,plan:null,trips:1,unpriced:0,windows:[window]}],merged:[],skipped:[]};
   const index=C.burnIndex(burn);
   return {burn,index,entry:index.pills[0],w:index.pills[0].windows[0]};
 }
@@ -320,8 +320,9 @@ test('buckets sit on New York\'s clock, weeks from Monday; the shade is a ramp; 
 test('a pill\'s words on the fixture: the worse window, provisional, a balance, no meter, and what About says',()=>{
   const a=B.day,ix=C.burnIndex(a.burn),by=Object.fromEntries(ix.pills.map(e=>[e.pill.key,e])),bucket=n=>[T0+n*900,T0+(n+1)*900];
   const words=(key,n)=>C.pillWords(C.pillJudge(ix,by[key],...(n===undefined?[T0,a.window.to]:bucket(n))));
-  assert.deepEqual(words('claude:personal'),{text:'→ 250%',mark:'▲'});assert.deepEqual(words('claude:personal/fable',0),{text:'→ 387%',mark:'▲'});
-  assert.deepEqual(words('claude:work'),{text:'→ 5%',mark:'▼'});assert.deepEqual(words('claude:personal',11),{text:'~→ 172%',mark:'▲'});   // over half provisional
+  assert.deepEqual(words('claude:personal'),{text:'→ 214%',mark:'▲'});assert.deepEqual(words('claude:personal/fable',0),{text:'→ 25%',mark:''});
+  assert.deepEqual(words('claude:work'),{text:'→ 5%',mark:'▼'});
+  const young=C.burnIndex(burnOf([[T0,10,T0+6*86400,{[T0]:[0,0.2,0]}]]).burn);assert.deepEqual(C.pillWords(C.pillJudge(young,young.pills[0],T0,T0+900)),{text:'~→ 125%',mark:'▲'});   // over half provisional
   const chat=C.pillJudge(ix,by['chatgpt:work'],...bucket(2));       // an hour's worth of a point with its reset five hours off: on track
   assert.equal(chat.over,false);assert.ok(chat.lands>41&&chat.lands<100&&chat.burn>0);
   const glm=C.pillJudge(ix,by.glm,...bucket(1));assert.equal(glm.short,false);assert.equal(glm.window.id,'weekly');assert.equal(C.pillWords(glm).text,'→ 30%');   // its week lands worse than its five hours
@@ -333,10 +334,13 @@ test('a pill\'s words on the fixture: the worse window, provisional, a balance, 
   assert.deepEqual(words('grok'),{text:'',mark:''});assert.equal(C.pillJudge(ix,by.grok,T0,a.window.to).stale,true);   // not read for two hours: no slow verdict
   const kimi=C.pillJudge(ix,by.kimi,...bucket(4));assert.equal(kimi.over,true);near(kimi.outside,kimi.burn);         // the meter's own movement, none of our calls
   const title=C.pillTitle(ix,by['claude:personal'],T0,a.window.to);
-  assert.match(title,/weekly: 27\.0% used · resets in 3\.9 d · this view burned 7\.19 points \(3\.00 outside the ledger, 0\.39 provisional\), → 250%/);
+  assert.match(title,/weekly: 27\.0% used · resets in 3\.9 d · this view burned 6\.04 points, → 214%/);          // a login: its meter alone, and never "outside the ledger"
+  assert.match(title,/Nothing records which login a call used/);assert.doesNotMatch(title,/outside the ledger|round trip/);
+  const single=C.pillTitle(ix,by.kimi,T0,a.window.to);assert.match(single,/\(1\.51 outside the ledger\)/);assert.doesNotMatch(single,/which login/);
   assert.match(C.pillTitle(ix,by.go,T0,a.window.to),/No meter reading since Jan 1\d \d\d:00: list-price dollars only, never a percent/);
   const about=C.honesty(a).join('\n');
   assert.match(about,/The meter says how much/);assert.match(about,/No meter reading in this span: Go/);assert.match(about,/Meter not read near the view’s edge: Grok/);
+  assert.match(about,/Nothing records which login a call used/);assert.doesNotMatch(about,/match no login/);assert.ok(!C.DIMENSIONS.some(d=>d[0]==='account')&&!('account' in C.NEXT));
   assert.match(about,/Merged: zai default \+ main as main/);assert.match(about,/Left out: kimi main monthly:code \(the same meter as monthly\)/);
   assert.ok(!C.honesty(A.all).some(line=>/Subscription burn/.test(line)));
 });
@@ -455,7 +459,7 @@ test('C10 edge-only enrolled pills with empty in-span series format truthfully w
       reading:{at:asOf,remaining:0,stale:false},step:null,rate:null,pending:null,periods:[],topUps:[]},
     now:{balance:{id:'credits',label:'prepaid credit',kind:'prepaid',remaining:0,at:asOf,observedAt:asOf,lastSampledAt:asOf,saved:true,stale:false}}};
   const burn={asOf,edge:asOf,cell:900,step:60,t0:T0-86400,count:108,lead:96,offset:-18000,over:100,cold:70,staleAfter:900,
-    pills:[edgeWindowPill,edgeBalancePill,zeroWindowPill,zeroBalancePill],unmatched:[],merged:[],skipped:[]};
+    pills:[edgeWindowPill,edgeBalancePill,zeroWindowPill,zeroBalancePill],merged:[],skipped:[]};
   const ix=C.burnIndex(burn),by=Object.fromEntries(ix.pills.map(e=>[e.pill.key,e]));
 
   const winTitle=C.pillTitle(ix,by['neon:personal'],from,to);

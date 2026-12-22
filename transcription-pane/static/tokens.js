@@ -68,6 +68,10 @@ const opcTokens = (() => {
     try { Object.assign(state, JSON.parse(storage?.getItem(STORE) || '{}')); } catch (_) { /* unreadable choices: the defaults */ }
     if (options.initial && typeof options.initial === 'object') Object.assign(state, options.initial);   // a link's own view (tokens.html?view=…)
     if (typeof state.filters !== 'object' || !state.filters) state.filters = {};
+    const known = id => C.DIMENSIONS.some(d => d[0] === id);         // a saved choice of a split the page no longer has: the default
+    if (!known(state.dim)) state.dim = DEFAULTS.dim;
+    if (!known(state.dim2)) state.dim2 = '';
+    state.filters = Object.fromEntries(Object.entries(state.filters).filter(([id]) => known(id)));
     state.refresh = C.refreshChoice(state.refresh);
     state.burn = C.burnChoice(state.burn);
     if (!Array.isArray(state.burnMuted)) state.burnMuted = [];

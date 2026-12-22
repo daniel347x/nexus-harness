@@ -80,14 +80,14 @@ ZONE = 'America/New_York'    # the hour-of-day dimension and the six-hour and da
 SEP = '\x1f'
 MISSING, OTHER = 'missing', 'other'
 DIMENSIONS = ('program', 'shape', 'line', 'kind', 'component', 'row', 'role', 'session', 'model', 'level', 'provider',
-              'family', 'account', 'phase', 'leg', 'backend', 'hour')
+              'family', 'phase', 'leg', 'backend', 'hour')
 LINE_DIMENSIONS = ('shape', 'line', 'component')     # need the stored labels
 MEASURES = ('tokens', 'tokens_nocache', 'trips', 'usd')
 START = 'coalesce(c.model_start, c.timestamp)'
 TOKENS = ('coalesce(c.input_uncached,0)+coalesce(c.cache_read,0)+coalesce(c.cache_write,0)+coalesce(c.output,0)'
           '+coalesce(c.reasoning,0)')
 EXTRA_SQL = {
-    'model': 'c.model', 'level': 'c.thinking_level', 'account': 'c.billing_account', 'phase': 'c.phase',
+    'model': 'c.model', 'level': 'c.thinking_level', 'phase': 'c.phase',
     'leg': 'c.segment_id', 'hour': f'(CAST({START} + :off AS INTEGER) % 86400) / 3600',
 }
 MEASURE_SQL = (
@@ -649,10 +649,6 @@ class Fold:
             return (extra['provider'] or '~none'), (MISSING if not extra['provider'] else 'value')
         if dim == 'family':
             return family, 'value'
-        if dim == 'account':
-            account = extra['account']
-            unknown = not account or account == 'unknown'
-            return family + SEP + ('' if unknown else account), (MISSING if unknown else 'value')
         if dim == 'leg':
             segment = extra['leg'] or ''
             number = segment.rsplit('#', 1)[-1] if '#' in segment else ''
@@ -822,9 +818,6 @@ class Labels:
                        detail=' · '.join(x for x in (key, e['role'], e['kind'], e['model']) if x))
         elif dim == 'family':
             out['label'] = families.get(key, key.removeprefix('provider:'))
-        elif dim == 'account':
-            family, account = key.split(SEP, 1)
-            out['label'] = families.get(family, family.removeprefix('provider:')) + ' · ' + (account or 'account unknown')
         elif dim == 'leg':
             out.update(label='no leg' if key == '~none' else 'leg ' + str(int(key) + 1),
                        detail=None if key == '~none' else f'segment #{key} in the ledger')
@@ -1330,7 +1323,7 @@ def _burn_now(pills, sources, edge):
 #   id=opc-pane@_burn,
 #   slice_labels=opc-pane,opc-usage-store,opc-provider-billing,
 #   kind=ast,
-#   comment=Tokens burn keeps its observation-clock chart history model dimensions and recorded-login call placement. Pill inventory adds enabled registry accounts with their actual declared origins and a saved edge reading, preserving single-subscription call placement and family names. Recorded registry-id keys join their matching bare-label series independently of current enrollment. Every edge meter comes from one saved_readings call with typed classification and stored descriptions; sparse edges retain richer descriptions, null-clock readings have empty series and saved figures remain after reset.,
+#   comment=Tokens burn keeps its observation-clock chart history and model dimensions. A provider with one unenrolled subscription places its calls on that pill; a login's pill is its meter alone, its call count null, because nothing records which login a call used. Pill inventory adds enabled registry accounts with their actual declared origins and a saved edge reading, preserving single-subscription call placement and family names. Recorded registry-id keys join their matching bare-label series independently of current enrollment. Every edge meter comes from one saved_readings call with typed classification and stored descriptions; sparse edges retain richer descriptions, null-clock readings have empty series and saved figures remain after reset.,
 # ]
 def _burn(conn, lib, cache, grid, t, asof):
     """The view's burn, preserving declared account origins and richer descriptions beside saved edge facts."""
@@ -1392,33 +1385,30 @@ def _burn(conn, lib, cache, grid, t, asof):
     for acct in accounts:
         acct['words'] = sorted({w['model'].lower() for w in acct['windows'].values() if w['model']})
         acct['series'] = {word: {} for word in [None] + acct['words']}
-        acct['trips'] = acct['unpriced'] = 0
+        acct['trips'] = acct['unpriced'] = None                      # not recorded, until its provider's calls are its own
         acct['usd'] = {}
         for provider in acct['providers']:
             feeders[provider].append(acct)
+    # A provider with one unenrolled subscription: all its calls are that subscription's. Nothing records which login a call used.
+    single = {provider: fed[0] for provider, fed in feeders.items() if len(fed) == 1 and fed[0]['origin'] != ENROLLED}
+    for acct in single.values():
+        acct['trips'] = acct['unpriced'] = 0
     lo_step, hi_step, view_step = int(origin // step), int(math.ceil(t / step)) - 1, int(first // step)
-    loose, unmatched = {}, {}                                        # families without a meter; calls no login's label holds
-    for at, provider, label, model, usd, credits, cost, trips, unpriced in conn.execute(
-            f"SELECT CAST({START} / :step AS INTEGER), c.provider, coalesce(c.billing_account, ''), coalesce(c.model, ''), "
+    loose = {}                                                       # families without a meter
+    for at, provider, model, usd, credits, cost, trips, unpriced in conn.execute(
+            f"SELECT CAST({START} / :step AS INTEGER), c.provider, coalesce(c.model, ''), "
             'sum(coalesce(c.api_proxy_usd, 0)), sum(coalesce(c.glm_credits, 0)), sum(coalesce(c.source_cost_usd, c.api_proxy_usd, 0)), '
             f'sum(c.call_count), sum(c.unpriced_calls) FROM {totals_source(conn)} c '
-            'WHERE c.timestamp >= :lo AND c.timestamp < :t GROUP BY 1, 2, 3, 4', {'step': step, 'lo': origin, 't': t}):
+            'WHERE c.timestamp >= :lo AND c.timestamp < :t GROUP BY 1, 2, 3', {'step': step, 'lo': origin, 't': t}):
         if at is None or not lo_step <= at <= hi_step:
             continue
         seen, index = at >= view_step, (at * step - origin) // cell
-        fed = feeders.get(provider)
-        if not fed:
+        if provider not in feeders:
             family = _spend_family(provider, split_other=True)
             slot = loose.setdefault(family, {'trips': 0, 'unpriced': 0, 'usd': {}})
-        elif len(fed) == 1 and fed[0]['origin'] != ENROLLED:         # one subscription on this provider: its calls, whatever their label
-            slot = fed[0]
-        else:                                                        # logins: a call burns the one whose label it carries
-            slot = next((a for a in fed if label in a['labels']), None)
+        else:
+            slot = single.get(provider)
             if slot is None:
-                if seen:
-                    miss = unmatched.setdefault((provider, label), [0, 0.0])
-                    miss[0] += trips
-                    miss[1] += usd
                 continue
         if seen:
             slot['trips'] += trips
@@ -1476,7 +1466,7 @@ def _burn(conn, lib, cache, grid, t, asof):
                 if pill is None:
                     pill = groups[word] = {**base, 'key': base['key'] + '/' + word, 'model': w['model'], 'windows': [],
                                            'name': w['model'] + ' ' + display_label if named else title + ' ' + w['model'],
-                                           'trips': int(sum(v[3] for at, v in acct['series'][word].items() if at >= view_step)), 'unpriced': None}
+                                           'trips': None if acct['trips'] is None else int(sum(v[3] for at, v in acct['series'][word].items() if at >= view_step)), 'unpriced': None}
             newest, body = window(acct, w, 1 if family == 'glm' else 0)
             sources[pill['key'], name] = w.get('edge')
             pill['windows'].append({
@@ -1492,7 +1482,7 @@ def _burn(conn, lib, cache, grid, t, asof):
                                'reading': {'at': newest[0], 'remaining': None if newest[1] is None else -newest[1],
                                            'stale': newest[0] is None or hi - newest[0] > stale_after}, **body}
         for pill in groups.values():
-            if pill['windows'] and all(w['reading']['stale'] for w in pill['windows']) and not pill['model']:
+            if pill['windows'] and all(w['reading']['stale'] for w in pill['windows']) and not pill['model'] and acct['trips'] is not None:
                 pill['usd'] = cells(acct['usd'])                     # a meter gone quiet: the list-price dollars stay known
             if pill['windows'] or pill.get('balance'):
                 pills.append(pill)
@@ -1514,8 +1504,6 @@ def _burn(conn, lib, cache, grid, t, asof):
     _burn_now(pills, sources, hi if asof is None else asof)
     burn = {'asOf': hi, 'edge': hi if asof is None else asof, 'cell': cell, 'step': step, 't0': origin, 'count': count, 'lead': lead, 'offset': off,
             'over': BURN_OVER, 'cold': BURN_COLD, 'staleAfter': stale_after, 'pills': pills,
-            'unmatched': [{'provider': provider, 'account': label, 'trips': trips, 'usd': round(usd, 4)}
-                          for (provider, label), (trips, usd) in sorted(unmatched.items(), key=lambda kv: (-kv[1][0], kv[0]))],
             'merged': merged, 'skipped': skipped}
     cache.burns[key] = burn
     while len(cache.burns) > BURN_KEPT:

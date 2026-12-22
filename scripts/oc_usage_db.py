@@ -525,7 +525,7 @@ def main(argv=None):
         if name == "horizon":
             command.add_argument("--apply", action="store_true")
         if name == "report":
-            for option in ("role", "model", "level", "account", "provider"):
+            for option in ("role", "model", "level", "provider"):
                 command.add_argument("--" + option)
             command.add_argument("--hours-per-week", type=float, default=168)
             command.add_argument("--weekly-glm-credits", type=float, default=140000)
@@ -692,7 +692,7 @@ def main(argv=None):
             report = make_report(
                 db, since, until, hours=args.hours_per_week, weekly_credits=args.weekly_glm_credits,
                 program=program, role=args.role, model=args.model, level=args.level,
-                account=args.account, provider=args.provider,
+                provider=args.provider,
             )
             text = json.dumps(report, indent=2, ensure_ascii=False) + "\n" if args.json else render(report, not args.summary)
             if args.output:

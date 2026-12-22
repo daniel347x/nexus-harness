@@ -4,7 +4,7 @@ Proves:
 - OpenCode calls supply no billing keys, even when a session has one proxy account.
 - Deleted `ingest_billing` / `billing-identity` hook text stays absent from `usage_db_sources`
   and `usage_db_report`.
-- Report `account_terms` and `where_clause` still filter cleanly by recorded account.
+- The report counts calls recorded with a login and never splits by it.
 """
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import inspect
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
+
+import pytest
 
 import usage_db_report as report_mod
 import usage_db_sources as sources_mod
@@ -196,26 +198,23 @@ def test_billing_identity_hook_removed_from_sources_and_report() -> None:
     assert "billing-identity" not in inspect.getsource(report_mod)
 
 
-def test_report_account_filter_matches_recorded_r11_account(tmp_path: Path) -> None:
-    """where_clause / account_terms filter calls cleanly by recorded billing_account."""
+def test_report_keeps_recorded_account_rows_whole_and_offers_no_login_split(tmp_path: Path) -> None:
+    """Calls recorded with a login still count in every total; the report neither filters nor groups by that login."""
     db = store_mod.connect(tmp_path / "usage.sqlite")
     try:
         with db:
-            store_mod.upsert_call(db, {
-                "id": "opencode:m1", "session_id": "s1", "timestamp": T0_MS / 1000.0,
-                "provider": "openai", "model": "gpt-5.6-luna", "usage_known": 1,
-                "input_uncached": 100, "output": 20, "source": "opencode",
-                "billing_account": "acct-personal", "billing_evidence": "R11 proxy_exchanges chatgpt_account_id",
-            })
-            store_mod.upsert_call(db, {
-                "id": "opencode:m2", "session_id": "s1", "timestamp": T0_MS / 1000.0 + 1,
-                "provider": "openai", "model": "gpt-5.6-luna", "usage_known": 1,
-                "input_uncached": 200, "output": 30, "source": "opencode",
-                "billing_account": "acct-work", "billing_evidence": "R11 proxy_exchanges chatgpt_account_id",
-            })
-        assert ("billing_account_label", "acct-personal") in report_mod.account_terms("acct-personal")
-        where, params = report_mod.where_clause(T0_MS / 1000.0 - 10, T0_MS / 1000.0 + 10, account="acct-personal")
-        matched = [r["id"] for r in db.execute(f"SELECT id FROM calls c WHERE {where}", params).fetchall()]
-        assert matched == ["opencode:m1"]
+            for number, account in enumerate(("acct-personal", "acct-work")):
+                store_mod.upsert_call(db, {
+                    "id": f"opencode:m{number}", "session_id": "s1", "timestamp": T0_MS / 1000.0 + number,
+                    "provider": "openai", "model": "gpt-5.6-luna", "usage_known": 1, "is_final": 1,
+                    "input_uncached": 100, "output": 20, "source": "opencode", "service_tier": "standard",
+                    "billing_account": account, "billing_evidence": "R11 proxy_exchanges chatgpt_account_id",
+                })
+        since, until = T0_MS / 1000.0 - 10, T0_MS / 1000.0 + 10
+        report = report_mod.make_report(db, since, until)
+        assert [(pool["provider"], pool["round_trips"]) for pool in report["pools"]] == [("openai", 2)]
+        assert "billing_account" not in report["pools"][0] and "unknown_billing_calls" not in report["coverage"]
+        with pytest.raises(TypeError):
+            report_mod.make_report(db, since, until, account="acct-personal")
     finally:
         db.close()

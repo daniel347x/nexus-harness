@@ -1,9 +1,6 @@
-"""Acceptance tests for Tail Packet 1 PB-P3b (AT-PB03, AT-PB06 pane_tokens, AT-PB08) on the declared v7 schema.
+"""Acceptance tests for Tail Packet 1 PB-P3b (AT-PB06 pane_tokens, AT-PB08) on the declared v7 schema.
 
 Contract: LOCKED UnitBrief [ap:98DI74] rev 4 §2 & §5, as v7 states it:
-- AT-PB03: 11-provider account filter proof (opencode-go:go, opencode-go:main, ollama:main,
-  ollama-cloud:main, commandcode:main, opendesign:main, zai:main, zai-coding-plan:main,
-  claude:personal, chatgpt:work, grok:main, openrouter:main, neon:host).
 - AT-PB06 (PB-P3b): pane_tokens uses typed quota_readings columns + allocator_providers order.
 - AT-PB08 (PB-Q3 dropped): config/tool_taxonomy.toml (tt0.6, zero cli_event_classes, zero PyYAML,
   tt04/tt05 YAML deleted) & config/repo_path_kinds.toml driving oc_telemetry.path_kind.
@@ -25,77 +22,6 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
-
-
-def test_at_pb03_eleven_provider_account_filter_and_make_report(tmp_path):
-    """AT-PB03: parse_account_filter and usage_db_report.make_report(--account ...) resolve all
-    13 filter specs across all 11 non-ledger providers to exact matching calls (never 0 rows)."""
-    import allocator_providers as ap
-    import usage_db_report as report
-    import usage_db_store as store
-
-    db_path = tmp_path / "report_accounts.sqlite"
-    t0 = 1_797_000_000.0
-    planted_calls = [
-        ("c_go_go", "opencode-go", "deepseek-v4.1-flash", "go", "credential_key"),
-        ("c_go_main", "opencode-go", "deepseek-v4.1-flash", "main", "single_account"),
-        ("c_oll", "ollama-cloud", "deepseek-v4.1-flash", "main", "single_account"),
-        ("c_cmd", "commandcode", "deepseek/deepseek-v4.1-flash", "main", "single_account"),
-        ("c_od", "opendesign", "deepseek-v4.1-flash", "main", "single_account"),
-        ("c_zai", "zai-coding-plan", "glm-5.3", "main", "single_account"),
-        ("c_claude", "anthropic", "claude-opus-5-5", "personal", "multi_login"),
-        ("c_chatgpt", "openai", "gpt-6.2-sol", "work", "multi_login"),
-        ("c_grok", "xai", "grok-4.7", "main", "credential_key"),
-        ("c_or", "openrouter", "deepseek/deepseek-v4.1-flash-1017", "main", "credential_key"),
-        ("c_neon", "antigravity", "gemini-4-neon", "host", "multi_login"),
-    ]
-
-    with store.connect(db_path) as db:
-        db.execute("INSERT INTO programs(id, name, attribution) VALUES ('[ap:FLT001]', 'Filter', 'stamp')")
-        db.execute(
-            "INSERT INTO sessions(id, backend, program_root, seat_role, first_call, last_call, call_count) "
-            "VALUES ('ses_flt', 'opencode', '[ap:FLT001]', 'implementer', ?, ?, ?)",
-            (t0, t0 + 100, len(planted_calls)),
-        )
-        for idx, (cid, prov, model, label, kind) in enumerate(planted_calls):
-            db.execute(
-                "INSERT INTO calls("
-                "id, session_id, timestamp, provider, model, input_uncached, cache_read, cache_write, "
-                "output, reasoning, context_tokens, source, billing_account, billing_provider, "
-                "billing_account_label, billing_account_kind, usage_known, api_proxy_usd"
-                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    cid, "ses_flt", t0 + idx, prov, model,
-                    100, 200, 0, 50, 0, 300, "opencode", label, prov, label, kind, 1, 0.10,
-                ),
-            )
-        db.commit()
-
-        expected_filters = [
-            ("opencode-go:go", "opencode-go", "go"),
-            ("opencode-go:main", "opencode-go", "main"),
-            ("ollama:main", "ollama-cloud", "main"),
-            ("ollama-cloud:main", "ollama-cloud", "main"),
-            ("commandcode:main", "commandcode", "main"),
-            ("opendesign:main", "opendesign", "main"),
-            ("zai:main", "zai-coding-plan", "main"),
-            ("zai-coding-plan:main", "zai-coding-plan", "main"),
-            ("claude:personal", "anthropic", "personal"),
-            ("chatgpt:work", "openai", "work"),
-            ("grok:main", "xai", "main"),
-            ("openrouter:main", "openrouter", "main"),
-            ("neon:host", "antigravity", "host"),
-        ]
-        for spec, exp_prov, exp_label in expected_filters:
-            assert ap.parse_account_filter(spec) == [
-                ("billing_provider", exp_prov),
-                ("billing_account_label", exp_label),
-            ], f"parse_account_filter({spec!r}) mismatch"
-            rep = report.make_report(db, t0 - 60, t0 + 3600, account=spec)
-            assert rep["total"].get("round_trips") == 1, (
-                f"make_report(account={spec!r}) expected 1 call, got {rep['total']}"
-            )
-            assert len(rep["matrix"]) == 1 and rep["matrix"][0]["provider"] == exp_prov
 
 
 def test_at_pb06_pane_tokens_typed_quota_and_allocator_order(tmp_path):
