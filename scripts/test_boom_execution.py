@@ -661,3 +661,136 @@ def test_genuine_stop_outcomes_and_dead_literals_removed() -> None:
     for dead_literal in ("completed", "ended", "idle"):
         end = research._seat_terminal_end({"id": f"s-{dead_literal}", "engine": "opencode", "stop_kind": dead_literal})
         assert end == {"phase": "attention", "category": dead_literal}
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity", "opencode"])
+def test_rule_c_idle_eviction_terminates_stage_seat_when_stop_kind_is_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+) -> None:
+    """Rule C non-explicit act stop (explicit_closed IS NULL) terminates await/run_stage_seat when stop_kind is None."""
+    cfg = _write_cfg(tmp_path)
+    sid = f"stage-rulec-nostop-{engine}"
+    gen = None if engine == "opencode" else 1
+    with _open_stage_store(tmp_path / f"rulec-nostop-{engine}.sqlite3") as store:
+        _start_stage_seat(store, tmp_path, sid=sid, engine=engine, cfg=cfg)
+        _pass_input(store, sid=sid, seq=1, key=f"rulec-nostop:{engine}:m1", generation=gen)
+
+        scratch = tmp_path / f"scratch-rulec-nostop-{engine}"
+        folder = research.attempt_folder(scratch, "answerer", 1)
+        answer_path = folder / "answer.md"
+        answer_path.write_text("written before idle eviction", encoding="utf-8")
+
+        room = _ObservingRoom(store)
+        run = {
+            "runId": f"run-rulec-nostop-{engine}",
+            "programless": True,
+            "exclusions": [],
+            "scratch": str(scratch),
+            "seats": {
+                "answerer": [
+                    {
+                        "attempt": 1,
+                        "attemptKey": research.attempt_key(f"run-rulec-nostop-{engine}", "answerer", 1),
+                        "attemptDir": str(folder),
+                        "agent": "quick-opus55-xhigh",
+                        "model": "anthropic/claude-opus-5-5",
+                        "variant": "xhigh",
+                        "session": sid,
+                        "socket": "[ap:ANS002]",
+                        "startedAt": NOW,
+                        "end": None,
+                        "deliverable": str(answer_path),
+                        "reasons": [],
+                    }
+                ]
+            },
+        }
+        checked = threading.Event()
+        holder: dict[str, object] = {}
+
+        async def _check(row: dict) -> str:
+            checked.set()
+            return Path(row["deliverable"]).read_text(encoding="utf-8")
+
+        def _worker() -> None:
+            try:
+                holder["result"] = asyncio.run(
+                    research.run_stage_seat(
+                        run,
+                        "answerer",
+                        prepare=None,
+                        start=None,
+                        check=_check,
+                        wf=None,
+                        log=str(scratch / "stage.log"),
+                        room=room,
+                    )
+                )
+            except BaseException as exc:  # pragma: no cover - surfaced in assertion below
+                holder["error"] = exc
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+
+        assert room.wait_for(lambda r: r.get("stop_kind") is None), "waiter never completed initial Room.session read"
+        thread.join(timeout=0.1)
+        assert thread.is_alive(), f"run_stage_seat exited early before Rule C eviction: {holder!r}"
+        assert not checked.is_set(), "check(row) must not run before a terminal Room fact"
+
+        # Rule C idle eviction while stop_kind is None: cause='act', explicit_close=False.
+        _setup_cgroup(tmp_path, monkeypatch, "oc-lifecycle")
+        with store.write(park_write_modules()) as tx:
+            sessions.mark_stopped(
+                tx,
+                session=sid,
+                cause="act",
+                explicit_close=False,
+                actor="job:oc-lifecycle",
+                env={},
+                now=NOW + 10810,
+            )
+
+        assert room.wait_for(lambda r: r.get("ended_by_act") is True)
+        evicted = room.session(sid, live=False)["data"]
+        assert evicted["stop_kind"] is None
+        assert evicted["ended_by_act"] is True
+        assert evicted["explicit_closed"] is None
+        assert research._seat_terminal_end(evicted) == {"phase": "stopped", "category": "stopped"}
+
+        thread.join(timeout=5.0)
+        assert not thread.is_alive(), f"run_stage_seat hung after Rule C idle eviction with stop_kind=None: {holder!r}"
+        assert "error" not in holder, f"unexpected error in run_stage_seat: {holder.get('error')!r}"
+        row, value = holder["result"]
+        assert row["end"] == {"phase": "stopped", "category": "stopped"}
+        assert value == "written before idle eviction"
+
+
+def test_non_explicit_act_stop_without_waiting_terminates_including_close_failed_start() -> None:
+    """Non-explicit act stops terminate as stopped/stopped unless stop_kind is waiting (incl. close_failed_start pid=None)."""
+    for engine in ("claude", "antigravity", "opencode"):
+        row = {
+            "id": f"act-nostop-{engine}",
+            "engine": engine,
+            "stop_kind": None,
+            "ended_by_act": True,
+            "explicit_closed": None,
+            "process": "not known" if engine != "opencode" else None,
+            "live_state": "stopped",
+        }
+        assert research._seat_terminal_end(row) == {"phase": "stopped", "category": "stopped"}
+
+    for raw_waiting in ("waiting", " waiting "):
+        assert research._seat_terminal_end(
+            {
+                "id": "act-wait-claude",
+                "engine": "claude",
+                "stop_kind": raw_waiting,
+                "ended_by_act": True,
+                "explicit_closed": None,
+                "process": "gone",
+                "live_state": "stopped",
+            }
+        ) is None
+
