@@ -2,9 +2,9 @@
 
 **Beacon tag:** `opc-runtime-code`.
 **Related diagrams:** [runtime compatibility](opc-runtime-compat.md) (`opc-runtime-compat`), [OpenCode sessions](opc-opencode-sessions.md) (`opc-opencode-sessions`), [engine supervision](opc-engine-check.md) (`opc-engine-check`), [host core](opc-host-core.md) (`opc-host-core`), [App surface](opc-app-surface.md) (`opc-app-surface`).
-**Status:** After `[ap:9TFDW6]` rev 1 (LOCK `[ap:GPZCWX]`, veto `[ap:280V3C]` pass, over Before `0849fe170` on `c07b81926`, extending `[ap:IQMLRO]` rev 2; `scripts/source_entry.sh`, `scripts/_published_source_prelude.sh`, `scripts/_oc_wsl_env.sh`, `scripts/oc.sh`, `scripts/published_source.py`, `scripts/restart_oc_server.sh`, `scripts/opencode_server.py`, `scripts/oc_client.py`, `scripts/oc_upgrade_checks.py`, `plugins/source-context.ts`, `scripts/claude_host.sh`, `transcription-pane/start.sh`, `scripts/oc_tripwire.py`, `scripts/oc_memory_cap.py`, `scripts/oc_receipt.py`). Retired baton-wrapper and replay scripts are deleted.
+**Status:** After `[ap:NWV4Y4]` rev 1 (LOCK `[ap:G3OPTU]`, veto `[ap:9P5RN4]` pass, extending `[ap:9TFDW6]` rev 1 / `[ap:IQMLRO]` rev 2; `scripts/source_entry.sh`, `scripts/_published_source_prelude.sh`, `scripts/_oc_wsl_env.sh`, `scripts/oc.sh`, `scripts/published_source.py`, `scripts/restart_oc_server.sh`, `scripts/opencode_server.py`, `scripts/oc_client.py`, `scripts/oc_upgrade_checks.py`, `plugins/source-context.ts`, `scripts/claude_host.sh`, `transcription-pane/start.sh`, `scripts/oc_tripwire.py`, `scripts/oc_memory_cap.py`, `scripts/oc_receipt.py`). Retired baton-wrapper and replay scripts are deleted.
 
-Ordinary production entries select published `refs/remotes/origin/main` by construction rather than primary-checkout or worktree working files; `scripts/restart_oc_server.sh:31` explicitly skips `_published_source_prelude.sh` rebinding (`OPC_PRELUDE_SKIP=1`) for `--check`, `-h`, `--help`, and `--request-status`. Publication (Git push), materialization (lock-free hard-linked snapshot), installation (config/units), and activation (service start/restart) are four distinct acts; every resident process attests its startup commit directly.
+Ordinary production entries select published `refs/remotes/origin/main` by construction rather than primary-checkout or worktree working files; `scripts/restart_oc_server.sh:31` explicitly skips `_published_source_prelude.sh` rebinding (`OPC_PRELUDE_SKIP=1`) only for `--check`, `-h`, and `--help` (`--request-status` and `--request-status=*` rebind without a Git refresh at `OPC_PRELUDE_REFRESH=0`). Publication (Git push), materialization (lock-free hard-linked snapshot), installation (config/units), and activation (service start/restart) are four distinct acts; every resident process attests its startup commit directly.
 
 ## 1. Publication, lock-free materialization, and resident processes
 
@@ -19,7 +19,7 @@ flowchart TB
     end
 
     subgraph ENTRY["2. Stable Entry Adapters & Published Materialization"]
-        PRE["scripts/_published_source_prelude.sh (13 wrappers)<br/>oc.sh · oc_seat.sh · claude_host.sh · claude_restart.sh<br/>claude_manager_headless.sh · restart_oc_server.sh · oc_upgrade.sh<br/>oc_map_refresh.sh · oc_measure.sh · start_after_reboot.sh<br/>claude_version.sh · agy_version.sh · transcription-pane/start.sh<br/>(restart_oc_server.sh --check/-h/--help/--request-status set OPC_PRELUDE_SKIP=1)"]
+        PRE["scripts/_published_source_prelude.sh (13 wrappers)<br/>oc.sh · oc_seat.sh · claude_host.sh · claude_restart.sh<br/>claude_manager_headless.sh · restart_oc_server.sh · oc_upgrade.sh<br/>oc_map_refresh.sh · oc_measure.sh · start_after_reboot.sh<br/>claude_version.sh · agy_version.sh · transcription-pane/start.sh<br/>(restart_oc_server.sh --check/-h/--help set OPC_PRELUDE_SKIP=1)"]
         SE["scripts/source_entry.sh<br/>--read-mode (published | checkout_local) · --prepare · --refresh-repo<br/>re-execs inside published snapshot"]
         PS["scripts/published_source.py (stdlib only · oc.sh source)<br/>SourceStore lock-free hard-linked blob pool · latest_published_root (MODE_PUBLISHED only)<br/>write_checkout_local_manifest (isolated non-.git staging only; commit=None, tree=None)<br/>CLI: materialize · prune · status (--json)"]
         SNAP["Immutable published snapshot commit C<br/>/var/lib/opencode-companion/runtime/opencode-companion/C/<br/>hard-linked files + .published-source.json (mode='published', 40-hex commit/tree)"]
@@ -54,8 +54,6 @@ flowchart TB
     OCS_PUB_LIVE & OCS_PUB_CHK & OCS_CHK --> SC
     LIVE -. "declared ignored data links & state paths only" .-> SNAP
 ```
-
-*Adjacent skip-line note:* `scripts/restart_oc_server.sh:31` also places `--request-status` on the same `OPC_PRELUDE_SKIP=1` case, causing checkout invocations to hit `EngineStore.open` `live_store_refused_from_checkout`; that separate repair belongs to sibling `[ap:7NCPJY]` (`[ap:NIBOLO]`), not `[ap:IXPZ2Y]`.
 
 *Tolerated (manually crafted field-invalid schema-1 manifest in a checkout):* an ordinary git checkout or worktree carries no `.published-source.json`, and `published_source.write_checkout_local_manifest` refuses any directory containing `.git`; if a schema-1 `.published-source.json` carrying a valid `mode` but an invalid `commit`/`tree`/`remote`/`branch`/`root` were placed by hand in a checkout, `_read_manifest(..., strict=True)` returns `None` and checkout-local `--check` enters its throwaway staging branch rather than refusing, while unreadable/corrupt JSON, non-schema-1, and invalid `mode` still raise `SourceError("manifest_invalid")` and published `--activate`/restarts remain fail-closed on `plugins/source-context.ts`.
 

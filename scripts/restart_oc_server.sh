@@ -28,8 +28,8 @@ _roc_skip=0
 _roc_refresh=1
 for _roc_a in "$@"; do
   case "$_roc_a" in
-    --check|-h|--help|--request-status) _roc_skip=1; break ;;
-    --after-stop|--cancel-request|--recover-run|--install-restart-unit) _roc_refresh=0 ;;
+    --check|-h|--help) _roc_skip=1; break ;;
+    --after-stop|--cancel-request|--recover-run|--request-status|--request-status=*|--install-restart-unit) _roc_refresh=0 ;;
     --unit-start|--start) _roc_refresh=0 ;;
   esac
 done
