@@ -366,7 +366,7 @@ class ForeignPluginTests(unittest.TestCase):
     def test_check_moves_the_foreign_plugin_and_does_not_refuse_when_the_reprobe_is_clean(self):
         seen = []
 
-        def probe():
+        def probe(**_kwargs):
             seen.append(self.foreign.exists())
             return 'message="failed to load plugin" plugin.id=codenomad-session-pruning' if self.foreign.exists() else None
 
@@ -376,7 +376,7 @@ class ForeignPluginTests(unittest.TestCase):
         self.assertTrue((self.config / 'plugins' / 'context-status.ts').is_file())
 
     def test_a_mixed_failure_refuses_and_leaves_the_foreign_plugin(self):
-        def probe():
+        def probe(**_kwargs):
             return ('message="configuration normalization diagnostic" source=~/.config/opencode/opencode.json\n'
                     '  message="failed to load plugin" plugin.id=codenomad-session-pruning')
 
@@ -386,7 +386,7 @@ class ForeignPluginTests(unittest.TestCase):
         self.assertFalse((self.home / 'backups').exists())
 
     def test_our_plugin_failing_refuses_without_moving_the_foreign_file(self):
-        def probe():
+        def probe(**_kwargs):
             return 'message="failed to load plugin" plugin.id=context-status'
 
         with self.assertRaisesRegex(RuntimeError, 'REJECT'):
@@ -647,7 +647,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_check_still_probes_but_never_installs_or_reloads(self):
         self.assertEqual(self.invoke('--check'), 0)
-        self.probe.assert_called_once_with()
+        self.probe.assert_called_once_with(checkout_local=True)
         self.reload.assert_not_called()
         self.assertFalse((self.config / 'plugins').exists())
 

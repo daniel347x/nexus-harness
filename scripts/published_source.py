@@ -157,10 +157,20 @@ def _validate_manifest_dict(
         return None
     if data.get("remote") != REMOTE_NAME or data.get("branch") != BRANCH_NAME:
         return None
+    mode = data.get("mode", MODE_PUBLISHED)
+    if not isinstance(mode, str) or mode not in VALID_MODES:
+        raise SourceError(
+            "manifest_invalid",
+            f"Invalid published-source mode {mode!r} in {expected_root / MANIFEST_NAME}",
+        )
     commit = data.get("commit")
     tree = data.get("tree")
-    if not _is_hex40(commit) or not _is_hex40(tree):
-        return None
+    if mode == MODE_PUBLISHED:
+        if not _is_hex40(commit) or not _is_hex40(tree):
+            return None
+    else:
+        if not ((commit is None and tree is None) or (_is_hex40(commit) and _is_hex40(tree))):
+            return None
     if expected_commit is not None and commit != expected_commit:
         return None
     if expected_tree is not None and tree != expected_tree:
@@ -174,12 +184,6 @@ def _validate_manifest_dict(
             return None
     except OSError:
         return None
-    mode = data.get("mode", MODE_PUBLISHED)
-    if not isinstance(mode, str) or mode not in VALID_MODES:
-        raise SourceError(
-            "manifest_invalid",
-            f"Invalid published-source mode {mode!r} in {expected_root / MANIFEST_NAME}",
-        )
     return {
         "schema": SCHEMA_VERSION,
         "repository": repo,
@@ -911,7 +915,7 @@ class SourceStore:
 #   id=opc-source@identity_from_file,
 #   slice_labels=opc-runtime-code,
 #   kind=ast,
-#   comment=Walks upward from a file path inside a materialized runtime snapshot and returns its validated .published-source.json identity dict with the explicit mode (a pre-existing schema-1 manifest without mode reads as published), or None outside a published snapshot; a manifest that is present but unparseable or not schema 1 raises SourceError fail-closed.,
+#   comment=Walks upward from a file path and returns its validated schema-1 .published-source.json identity dict with explicit mode (published/omitted requires 40-hex commit/tree; checkout_local accepts paired None or paired 40-hex), or None when absent; unparseable, non-schema-1, or invalid-mode manifests raise SourceError fail-closed.,
 # ]
 def identity_from_file(path: str | Path) -> dict[str, Any] | None:
     """Return the validated published-source dict for a path inside a materialized snapshot, else None."""
@@ -925,6 +929,61 @@ def identity_from_file(path: str | Path) -> dict[str, Any] | None:
         if manifest is not None:
             return manifest
     return None
+
+
+# @beacon[
+#   id=opc-source@write_checkout_local_manifest,
+#   slice_labels=opc-runtime-code,
+#   kind=ast,
+#   comment=Atomically writes a validated schema-1 mode='checkout_local' manifest (commit=None, tree=None, resolved root and checkout) strictly inside an isolated staging directory; refuses any directory containing .git.,
+# ]
+def write_checkout_local_manifest(
+    target_root: str | Path,
+    *,
+    checkout: str | Path,
+    repository: str = "opencode-companion",
+) -> dict[str, Any]:
+    """Write a schema-1 checkout_local manifest (commit=None, tree=None) strictly inside an isolated staging dir."""
+    raw_target = Path(target_root)
+    if (raw_target / ".git").exists():
+        raise SourceError(
+            "manifest_invalid",
+            f"Refusing to write checkout_local manifest inside a Git checkout/worktree: {raw_target}",
+        )
+    try:
+        raw_target.mkdir(parents=True, exist_ok=True)
+        resolved_root = raw_target.resolve()
+        resolved_checkout = Path(checkout).resolve()
+    except OSError as exc:
+        raise SourceError("manifest_invalid", f"Cannot prepare checkout_local manifest root {raw_target}: {exc}") from exc
+    if (resolved_root / ".git").exists():
+        raise SourceError(
+            "manifest_invalid",
+            f"Refusing to write checkout_local manifest inside a Git checkout/worktree: {resolved_root}",
+        )
+    data: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "repository": repository,
+        "remote": REMOTE_NAME,
+        "branch": BRANCH_NAME,
+        "commit": None,
+        "tree": None,
+        "root": str(resolved_root),
+        "checkout": str(resolved_checkout),
+        "mode": MODE_CHECKOUT_LOCAL,
+    }
+    validated = _validate_manifest_dict(data, resolved_root, expected_repo=repository)
+    if validated is None:
+        raise SourceError("manifest_invalid", f"Invalid checkout_local manifest for {resolved_root}")
+    tmp = resolved_root / f".tmp-{MANIFEST_NAME}-{os.getpid()}-{secrets.token_hex(4)}"
+    try:
+        tmp.write_text(json.dumps(validated, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, resolved_root / MANIFEST_NAME)
+    except OSError as exc:
+        raise SourceError("manifest_invalid", f"Failed to write checkout_local manifest at {resolved_root}: {exc}") from exc
+    finally:
+        tmp.unlink(missing_ok=True)
+    return validated
 
 
 def commit_from_cmdline(argv: Sequence[str]) -> str | None:
@@ -1048,12 +1107,12 @@ _DEFAULT_STORES: dict[tuple[str, Path, Path], SourceStore] = {}
 #   id=opc-source@latest_published_root,
 #   slice_labels=opc-runtime-code,opc-basic,
 #   kind=ast,
-#   comment=Single-parameter use-time root resolver for non-App Python readers: inside a bound published snapshot, derives its runtime store and returns SourceStore.latest_published(repo).root with zero checkout or startup fallback (propagating SourceError loudly); in an unbound checkout/worktree (tests), walks up to the checkout root.,
+#   comment=Single-parameter use-time root resolver for non-App Python readers: derives its runtime store and returns SourceStore.latest_published(repo).root only when identity_from_file(origin) has mode == 'published' (propagating SourceError loudly); mode == 'checkout_local' or absent manifest falls through to the local checkout-root walk.,
 # ]
 def latest_published_root(origin: str | Path) -> Path:
     """Return the newest locally published snapshot root for a bound reader, or the checkout root when unbound."""
     ident = identity_from_file(origin)
-    if ident is not None:
+    if ident is not None and ident.get("mode") == MODE_PUBLISHED:
         repo = str(ident["repository"])
         checkout = Path(ident["checkout"]).resolve()
         store_root = Path(ident["root"]).resolve().parent.parent

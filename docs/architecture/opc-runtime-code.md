@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-runtime-code`.
 **Related diagrams:** [runtime compatibility](opc-runtime-compat.md) (`opc-runtime-compat`), [OpenCode sessions](opc-opencode-sessions.md) (`opc-opencode-sessions`), [engine supervision](opc-engine-check.md) (`opc-engine-check`), [host core](opc-host-core.md) (`opc-host-core`), [App surface](opc-app-surface.md) (`opc-app-surface`).
-**Status:** Baseline Before ground truth at `1097c6f63` (`scripts/source_entry.sh`, `scripts/_published_source_prelude.sh`, `scripts/_oc_wsl_env.sh`, `scripts/oc.sh`, `scripts/published_source.py`, `scripts/restart_oc_server.sh`, `scripts/opencode_server.py`, `plugins/source-context.ts`, `scripts/claude_host.sh`, `transcription-pane/start.sh`, `scripts/oc_tripwire.py`, `scripts/oc_memory_cap.py`, `scripts/oc_receipt.py`; Level 1 touch-up for `[ap:IXPZ2Y]` / Tower `[ap:QV5P0H]`). Retired baton-wrapper and replay scripts are deleted.
+**Status:** After `[ap:IQMLRO]` rev 2 (over Before `6ca46f4a0` on `1097c6f63`; `scripts/source_entry.sh`, `scripts/_published_source_prelude.sh`, `scripts/_oc_wsl_env.sh`, `scripts/oc.sh`, `scripts/published_source.py`, `scripts/restart_oc_server.sh`, `scripts/opencode_server.py`, `plugins/source-context.ts`, `scripts/claude_host.sh`, `transcription-pane/start.sh`, `scripts/oc_tripwire.py`, `scripts/oc_memory_cap.py`, `scripts/oc_receipt.py`). Retired baton-wrapper and replay scripts are deleted.
 
 Ordinary production entries select published `refs/remotes/origin/main` by construction rather than primary-checkout or worktree working files; `scripts/restart_oc_server.sh:31` explicitly skips `_published_source_prelude.sh` rebinding (`OPC_PRELUDE_SKIP=1`) for `--check`, `-h`, `--help`, and `--request-status`. Publication (Git push), materialization (lock-free hard-linked snapshot), installation (config/units), and activation (service start/restart) are four distinct acts; every resident process attests its startup commit directly.
 
@@ -10,7 +10,7 @@ Ordinary production entries select published `refs/remotes/origin/main` by const
 
 ```mermaid
 flowchart TB
-    subgraph PUB["1. Publication (Ordinary Git)"]
+    subgraph PUB["1. Publication & Local Candidate Sources"]
         WT["Development worktrees"]
         PRI["Primary checkout (development & Cartographer)"]
         GH["GitHub refs/heads/main"]
@@ -18,11 +18,11 @@ flowchart TB
         WT & PRI -- "git push" --> GH -- "fetch / push update" --> OM
     end
 
-    subgraph ENTRY["2. Stable Entry Adapters & Materialization"]
+    subgraph ENTRY["2. Stable Entry Adapters & Published Materialization"]
         PRE["scripts/_published_source_prelude.sh (13 wrappers)<br/>oc.sh · oc_seat.sh · claude_host.sh · claude_restart.sh<br/>claude_manager_headless.sh · restart_oc_server.sh · oc_upgrade.sh<br/>oc_map_refresh.sh · oc_measure.sh · start_after_reboot.sh<br/>claude_version.sh · agy_version.sh · transcription-pane/start.sh<br/>(restart_oc_server.sh --check/-h/--help/--request-status set OPC_PRELUDE_SKIP=1)"]
-        SE["scripts/source_entry.sh<br/>--read-mode / --prepare / --refresh-repo<br/>re-execs inside published snapshot"]
-        PS["scripts/published_source.py (stdlib only · oc.sh source)<br/>SourceStore lock-free hard-linked blob pool<br/>CLI: materialize · prune · status (--json)"]
-        SNAP["Immutable snapshot commit C<br/>/var/lib/opencode-companion/runtime/opencode-companion/C/<br/>hard-linked files + .published-source.json"]
+        SE["scripts/source_entry.sh<br/>--read-mode (published | checkout_local) · --prepare · --refresh-repo<br/>re-execs inside published snapshot"]
+        PS["scripts/published_source.py (stdlib only · oc.sh source)<br/>SourceStore lock-free hard-linked blob pool · latest_published_root (MODE_PUBLISHED only)<br/>write_checkout_local_manifest (isolated non-.git staging only; commit=None, tree=None)<br/>CLI: materialize · prune · status (--json)"]
+        SNAP["Immutable published snapshot commit C<br/>/var/lib/opencode-companion/runtime/opencode-companion/C/<br/>hard-linked files + .published-source.json (mode='published', 40-hex commit/tree)"]
         ENV["scripts/_oc_wsl_env.sh<br/>resolves ~/.local/share/opencode-companion/venv python"]
     end
 
@@ -30,27 +30,34 @@ flowchart TB
         LIVE["scripts/.oc_config.json · ~/.local/state/opencode-companion/<br/>~/.config/opencode/ · engine.sqlite3 · host.sqlite3"]
     end
 
-    subgraph RES["4. Resident Processes, Commit-Addressed Installs & Current --check Seam"]
+    subgraph RES["4. Resident Processes, Commit-Addressed Installs & OpenCode Candidate Check"]
         CH["Claude host (scripts/claude_host.sh -> claude_host.py)<br/>health & restart receipt attest C"]
         APP["Manager App (oc-manager-app.service · Type=notify · NotifyAccess=main -> start.sh serve)<br/>memory_cap_host.py -> service_env.py (forwards NOTIFY_SOCKET) -> server.py<br/>sends READY=1 after :9911 bind+init; /api/pane-quiet attests C; asset_document() stamps JS/CSS URLs"]
         PRX["Payload proxy (oc-payload-proxy.service)<br/>GET /_proxy/status attests C"]
         ENG["Engine & 36 system timer units (scripts/systemd/*)<br/>exec stable /bin/bash .../scripts/oc.sh; oc.sh source -> published_source.py"]
-        OCS["OpenCode installer — published modes (--activate/--warm/default install; published --check probes only)<br/>renders agents in memory; loads directory plugin package C/plugins;<br/>verify_active_plugin_source checks companion_source.commit == C"]
-        OCS_CHK["Checkout/worktree --check (BROKEN at 1097c6f63 · [ap:IXPZ2Y])<br/>restart_oc_server.sh skips rebinding (OPC_PRELUDE_SKIP=1);<br/>probe_candidate_config points throwaway server directly at unmanifested REPO/plugins<br/>and expects require_unbound=(bound_ident is None) -> companion_source=None;<br/>plugins/source-context.ts::loadSourceIdentity() fails closed (ENOENT on ../.published-source.json)"]
+        OCS_PUB_LIVE["OpenCode live install/restart (--activate · --warm · guarded)<br/>probe_candidate_config(checkout_local=False) -> C/plugins directly;<br/>install_files() -> ~/.config/opencode/opencode.json -> C/plugins;<br/>verify_active_plugin_source(expected_mode='published', expected_commit=C)"]
+        OCS_PUB_CHK["OpenCode published-snapshot --check (check-only; installs nothing)<br/>bound_ident present (mode='published') -> bound-identity branch probes C/plugins directly;<br/>verify_active_plugin_source(expected_mode='published', expected_commit=C);<br/>no routine install or service change (existing foreign-plugin move-aside still applies)"]
+        OCS_CHK["OpenCode checkout/worktree --check (bound_ident is None, checkout_local=True)<br/>probe_candidate_config stages tmpdir/candidate/ (copied plugins/, symlinked config/ & scripts/,<br/>.published-source.json mode='checkout_local', commit=null, tree=null);<br/>verify_active_plugin_source(expected_mode='checkout_local', expected_commit=None);<br/>finally rmtree(tmpdir); zero checkout writes, no routine install or service change<br/>(existing foreign-plugin move-aside still applies)"]
+        SC["plugins/source-context.ts (fail-closed module load)<br/>requires ../.published-source.json matching realpath(root);<br/>published -> 40-hex commit/tree; checkout_local -> paired null or paired 40-hex"]
         ROOT["Root-installed closures under commits/C/<br/>/usr/local/lib/oc-tripwire/commits/C (oc-tripwire.service)<br/>/usr/local/lib/oc-memory-cap/commits/C (oc-memory-cap-watch.service + bash shim)"]
     end
 
     OM --> SE
     PRI --> PRE
-    WT -. "ordinary modes select origin/main;<br/>restart_oc_server.sh --check skips rebinding locally" .-> PRE
+    WT -. "ordinary modes select origin/main;<br/>restart_oc_server.sh --check stays local" .-> PRE
     PRE -- "ordinary modes" --> SE --> PS --> SNAP
-    PRE -- "restart_oc_server.sh --check<br/>(OPC_PRELUDE_SKIP=1)" --> OCS_CHK
+    PRE -- "checkout/worktree --check<br/>(OPC_PRELUDE_SKIP=1)" --> OCS_CHK
+    PS -. "write_checkout_local_manifest" .-> OCS_CHK
     SNAP --> ENV
-    SNAP --> CH & APP & PRX & ENG & OCS & ROOT
+    SNAP --> CH & APP & PRX & ENG & OCS_PUB_LIVE & ROOT
+    SNAP -- "published --check" --> OCS_PUB_CHK
+    OCS_PUB_LIVE & OCS_PUB_CHK & OCS_CHK --> SC
     LIVE -. "declared ignored data links & state paths only" .-> SNAP
 ```
 
 *Adjacent skip-line note:* `scripts/restart_oc_server.sh:31` also places `--request-status` on the same `OPC_PRELUDE_SKIP=1` case, causing checkout invocations to hit `EngineStore.open` `live_store_refused_from_checkout`; that separate repair belongs to sibling `[ap:7NCPJY]` (`[ap:NIBOLO]`), not `[ap:IXPZ2Y]`.
+
+*Tolerated (manually crafted field-invalid schema-1 manifest in a checkout):* an ordinary git checkout or worktree carries no `.published-source.json`, and `published_source.write_checkout_local_manifest` refuses any directory containing `.git`; if a schema-1 `.published-source.json` carrying a valid `mode` but an invalid `commit`/`tree`/`remote`/`branch`/`root` were placed by hand in a checkout, `_read_manifest(..., strict=True)` returns `None` and checkout-local `--check` enters its throwaway staging branch rather than refusing, while unreadable/corrupt JSON, non-schema-1, and invalid `mode` still raise `SourceError("manifest_invalid")` and published `--activate`/restarts remain fail-closed on `plugins/source-context.ts`.
 
 ## 2. Entrypoint routing (`scripts/oc.sh` & `scripts/published_source.py`)
 
@@ -69,7 +76,7 @@ sequenceDiagram
     Py->>Rec: optional structured JSON command receipt (Contract C)
 ```
 
-## 3. Source-attestation surfaces (`1097c6f63`)
+## 3. Source-attestation surfaces (`[ap:IQMLRO]` rev 2)
 
 | Component | Attestation path | Notes |
 |---|---|---|
@@ -77,5 +84,5 @@ sequenceDiagram
 | Claude host | `host.health()` + `scripts/claude_headless/restart_record.py` | Binds `C` in restart recipe; attests live commit and process witness. |
 | Manager App | `transcription-pane/start.sh` (`oc-manager-app.service`) + `GET /api/pane-quiet` | System unit only (`Type=notify`, `NotifyAccess=main`; no detached child or PID file); `service_env.py` forwards `NOTIFY_SOCKET` and `server.py` sends `READY=1` after `:9911` bind+init so `systemctl start`/`restart` is synchronously ready before `pane_quiet.py --ready`; `start.sh restart` refreshes both `opencode-companion` and `workflowy-nexus-mcp-tools`; `published_source.asset_document` stamps static asset URLs with commit `C`. |
 | Payload proxy | `GET /_proxy/status` | Reports running commit `C`; draining old workers keep their startup commit. |
-| OpenCode plugins | `C/plugins/index.ts` + `plugins/source-context.ts` | Loaded directly as native directory plugin package from `C/plugins` (zero copied `.ts` files). `plugins/source-context.ts::loadSourceIdentity()` requires a valid `../.published-source.json` at module load with zero `PARENT_ROOT` fallback; checkout/worktree `restart_oc_server.sh --check` currently skips rebinding (`OPC_PRELUDE_SKIP=1`), probes unmanifested `REPO/plugins` expecting `require_unbound=True` (`companion_source=None`), and therefore fails closed with `ENOENT` (`[ap:IXPZ2Y]`). |
+| OpenCode plugins | `C/plugins/index.ts` + `plugins/source-context.ts` | Loaded directly as native directory plugin package from `C/plugins` (zero copied `.ts` files). `plugins/source-context.ts::loadSourceIdentity()` enforces fail-closed `../.published-source.json` validation at module load (`mode='published'` requires 40-hex `commit`/`tree`; `mode='checkout_local'` accepts paired `null` or paired 40-hex; zero `PARENT_ROOT` fallback). Checkout/worktree `restart_oc_server.sh --check` probes an isolated throwaway `candidate/` view carrying `published_source.write_checkout_local_manifest` (`mode='checkout_local'`, `commit=null`, `tree=null`) and verifies RPC against `(expected_mode, expected_commit, expected_plugin_dir)`, leaving the checkout untouched while live `--activate`/restarts always require `mode='published'`. |
 | Root watchers | `/usr/local/lib/oc-tripwire/commits/C` · `/usr/local/lib/oc-memory-cap/commits/C` | Self-contained closures verified under `python3 -I` (`oc_memory_cap.validate_closure_imports` / `verify_closure_python_i`). |

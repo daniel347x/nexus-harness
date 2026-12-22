@@ -368,8 +368,13 @@ The script:
    is not connected-tools proof.
 
 `--check` runs the isolated candidate check (`prompt_composer.check_all_profiles()` plus throwaway server load) without
-installing or restarting the live service. The same foreign-plugin move-aside applies, so a check is not blocked by a
-plugin that is not ours.
+routine installation or service replacement. In an unbound git checkout or worktree, `probe_candidate_config` stages an
+isolated throwaway `candidate/` view inside its temporary probe directory (copied `plugins/`, symlinked `config/` and
+`scripts/`, and a `mode: "checkout_local"` manifest with `commit: null`, `tree: null` written by
+`published_source.write_checkout_local_manifest`), verifies the plugin RPC against that view, and deletes the temporary
+directory in `finally:` — writing nothing to the checkout or worktree. In a published snapshot, it takes the
+bound-identity branch against `C/plugins` directly. The same foreign-plugin move-aside applies, so a check is not
+blocked by a plugin that is not ours.
 Candidate acceptance is not no-click execution certification: see
 [unattended execution readiness](unattended-execution.md) for fresh tool receipts and route checks.
 

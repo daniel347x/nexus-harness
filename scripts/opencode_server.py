@@ -271,10 +271,10 @@ def fetch_plugin_source_rpc(*, base: str | None = None, password: str | None = N
 def verify_active_plugin_source(
     *,
     expected_commit: str | None = None,
+    expected_mode: str | None = None,
     expected_plugin_dir: Path | None = None,
     base: str | None = None,
     password: str | None = None,
-    require_unbound: bool = False,
 ) -> dict:
     """Verify the active OpenCode plugin bundle ONCE at the act; any RPC error or mismatch raises visibly."""
     status = fetch_plugin_source_rpc(base=base, password=password, timeout=5.0)
@@ -297,14 +297,26 @@ def verify_active_plugin_source(
                 f"plugin_dir mismatch: expected {Path(expected_plugin_dir).resolve()}, got {actual_dir}"
             )
     actual_source = status.get('companion_source')
-    if expected_commit is not None:
-        actual_commit = actual_source.get('commit') if isinstance(actual_source, dict) else None
-        if actual_commit != expected_commit:
-            problems.append(
-                f"companion_source.commit mismatch: expected {expected_commit}, got {actual_commit or 'none'}"
-            )
-    elif require_unbound and actual_source is not None:
-        problems.append(f"expected unbound companion_source=None for --check, got {actual_source!r}")
+    if not isinstance(actual_source, dict):
+        problems.append('RPC payload missing companion_source object')
+    else:
+        if expected_mode is not None:
+            actual_mode = actual_source.get('mode')
+            if actual_mode != expected_mode:
+                problems.append(
+                    f"companion_source.mode mismatch: expected {expected_mode!r}, got {actual_mode!r}"
+                )
+        if expected_commit is not None:
+            actual_commit = actual_source.get('commit')
+            if actual_commit != expected_commit:
+                problems.append(
+                    f"companion_source.commit mismatch: expected {expected_commit}, got {actual_commit or 'none'}"
+                )
+        elif expected_mode == published_source.MODE_CHECKOUT_LOCAL:
+            if actual_source.get('commit') is not None:
+                problems.append(
+                    f"companion_source.commit mismatch: expected None for checkout_local, got {actual_source.get('commit')!r}"
+                )
     if problems:
         raise RuntimeError(f"Active OpenCode plugin source verification failed: {'; '.join(problems)}")
     return status
@@ -514,9 +526,9 @@ def move_aside_foreign_plugins(problem: str) -> list[Path]:
 #   id=oc-server@probe_candidate_config,
 #   slice_labels=opc-basic,opc-runtime-code,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validates all prompt profiles and checks candidate config on an isolated throwaway server (HOME=tempdir, blocking stdout readiness read for listening URL and generated password, one /api/info check, /api/agent re-read only while it answers [] before OpenCode 2.5.1 has loaded its agents, one plugin RPC read, inotify_instances skipping unreadable own-UID fd tables, no env overrides).,
+#   comment=Validates prompt profiles and checks candidate config on an isolated throwaway server (HOME=tempdir, blocking stdout readiness read, /api/info, /api/agent load wait, one plugin RPC read): probes REPO/plugins directly when bound (mode='published') or when checkout_local=False (fail-closed before install_files), and on unbound --check (checkout_local=True) stages a throwaway candidate/ view with copied plugins/, symlinked config/ & scripts/, and published_source.write_checkout_local_manifest, verifying RPC against (expected_mode, expected_commit, expected_plugin_dir).,
 # ]
-def probe_candidate_config(*, port: int | None = None) -> str | None:
+def probe_candidate_config(*, port: int | None = None, checkout_local: bool = False) -> str | None:
     """Validate prompt profiles, then check candidate loading and disabled snapshot capture on a private server."""
     if diagnostics := prompt_composer.check_all_profiles():
         return "prompt profile validation failed:\n  " + "\n  ".join(diagnostics)
@@ -534,7 +546,30 @@ def probe_candidate_config(*, port: int | None = None) -> str | None:
         if (cfg / 'plugins').is_dir():
             for name in COMPANION_LEGACY_PLUGIN_FILES:
                 (cfg / 'plugins' / name).unlink(missing_ok=True)
-        (cfg / 'opencode.json').write_bytes(rendered_opencode_config(REPO / 'plugins'))
+        bound_ident = published_source.identity_from_file(REPO)
+        if bound_ident is not None:
+            probe_plugin_dir = (REPO / 'plugins').resolve()
+            expected_commit = bound_ident['commit']
+            expected_mode = bound_ident.get('mode', published_source.MODE_PUBLISHED)
+        elif checkout_local:
+            candidate_root = root / 'candidate'
+            shutil.copytree(REPO / 'plugins', candidate_root / 'plugins')
+            for sub in ('config', 'scripts'):
+                src = REPO / sub
+                if src.is_dir():
+                    (candidate_root / sub).symlink_to(src.resolve())
+            candidate_ident = published_source.write_checkout_local_manifest(
+                candidate_root,
+                checkout=published_source.stable_entry('', origin=REPO),
+            )
+            probe_plugin_dir = (candidate_root / 'plugins').resolve()
+            expected_commit = candidate_ident['commit']
+            expected_mode = candidate_ident['mode']
+        else:
+            probe_plugin_dir = (REPO / 'plugins').resolve()
+            expected_commit = None
+            expected_mode = published_source.MODE_PUBLISHED
+        (cfg / 'opencode.json').write_bytes(rendered_opencode_config(probe_plugin_dir))
         agents_dir = cfg / 'agents'
         agents_dir.mkdir(parents=True, exist_ok=True)
         rendered = rendered_agent_bytes()
@@ -619,14 +654,13 @@ def probe_candidate_config(*, port: int | None = None) -> str | None:
                         for m in [[a for a in repo_agents() if a not in loaded]] if m]
             problems += probe_failures((root / 'probe.log').read_text(errors='replace'), cfg)
             if not problems:
-                bound_ident = published_source.identity_from_file(__file__)
                 try:
                     verify_active_plugin_source(
-                        expected_commit=bound_ident['commit'] if bound_ident else None,
-                        expected_plugin_dir=(REPO / 'plugins').resolve(),
+                        expected_commit=expected_commit,
+                        expected_mode=expected_mode,
+                        expected_plugin_dir=probe_plugin_dir,
                         base=base,
                         password=password,
-                        require_unbound=(bound_ident is None),
                     )
                 except (OSError, ValueError, RuntimeError) as exc:
                     problems.append(str(exc))
@@ -1991,8 +2025,18 @@ def _run_service_operation(
     cfg = {} if activate else repo_config()
     bound_source = published_source.identity_from_file(__file__)
     expected_commit = bound_source['commit'] if bound_source else None
+    expected_mode = bound_source.get('mode', published_source.MODE_PUBLISHED) if bound_source else None
     gate = None if check_only or activate else workflowy_gate(cfg)
-    problem = probe_candidate_config(port=args.port) if args.port is not None else probe_candidate_config()
+
+    def _run_probe() -> str | None:
+        kwargs: dict[str, Any] = {}
+        if args.port is not None:
+            kwargs['port'] = args.port
+        if check_only:
+            kwargs['checkout_local'] = True
+        return probe_candidate_config(**kwargs)
+
+    problem = _run_probe()
     moved: list[Path] = []
     if problem:
         moved = move_aside_foreign_plugins(problem)
@@ -2004,7 +2048,7 @@ def _run_service_operation(
                 shown = str(folder) + '/'
             print(f'⚠️  Moved aside foreign plugin(s) that failed to load (not in this repo): '
                   f'{", ".join(p.name for p in moved)} → {shown} The restart continues.', flush=True)
-            problem = probe_candidate_config(port=args.port) if args.port is not None else probe_candidate_config()
+            problem = _run_probe()
     if problem:
         note = (' Foreign plugins that failed to load were moved aside first; this remaining failure still refuses.'
                 if moved else '')
@@ -2030,6 +2074,7 @@ def _run_service_operation(
             print('No reload: opencode.json is unchanged.', flush=True)
         rpc_status = verify_active_plugin_source(
             expected_commit=expected_commit,
+            expected_mode=expected_mode,
             expected_plugin_dir=(REPO / 'plugins').resolve(),
         )
         active_commit = (rpc_status.get('companion_source') or {}).get('commit')
@@ -2065,6 +2110,7 @@ def _run_service_operation(
     print(f'OpenCode service: UP (pid {pid}, version {info.get("version")}).', flush=True)
     rpc_status = verify_active_plugin_source(
         expected_commit=expected_commit,
+        expected_mode=expected_mode,
         expected_plugin_dir=(REPO / 'plugins').resolve(),
     )
     active_commit = (rpc_status.get('companion_source') or {}).get('commit')

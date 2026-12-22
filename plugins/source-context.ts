@@ -13,8 +13,8 @@ export interface SourceIdentity {
   repository: string
   remote: string
   branch: string
-  commit: string
-  tree: string
+  commit: string | null
+  tree: string | null
   root: string
   checkout: string
   mode: "published" | "checkout_local"
@@ -28,7 +28,7 @@ const PARENT_ROOT = realpathSync(resolve(PLUGIN_DIR, ".."))
 //   id=opc-plugin@loadSourceIdentity,
 //   slice_labels=opc-opencode-sessions,opc-runtime-code,
 //   kind=ast,
-//   comment=Reads and validates ../.published-source.json once at module load, throwing loudly on any missing, unreadable, malformed, or root-mismatched manifest with zero fallback to PARENT_ROOT.,
+//   comment=Reads and validates ../.published-source.json once at module load with zero fallback to PARENT_ROOT: mode='published' requires 40-hex commit/tree, mode='checkout_local' accepts paired null or paired 40-hex; throws loudly on missing, unreadable, malformed, or root-mismatched manifests.,
 // ]
 export function loadSourceIdentity(
   manifestPath: string = join(PARENT_ROOT, ".published-source.json"),
@@ -66,11 +66,29 @@ export function loadSourceIdentity(
   if (typeof data.repository !== "string" || !data.repository) {
     throw new Error(`source-context: manifest ${manifestPath} repository must be a non-empty string`)
   }
-  if (typeof data.commit !== "string" || !HEX40.test(data.commit)) {
-    throw new Error(`source-context: manifest ${manifestPath} commit must be a 40-hex SHA`)
+  const mode: "published" | "checkout_local" = data.mode === undefined ? "published" : data.mode
+  if (mode !== "published" && mode !== "checkout_local") {
+    throw new Error(`source-context: manifest ${manifestPath} mode must be "published" or "checkout_local", got ${JSON.stringify(mode)}`)
   }
-  if (typeof data.tree !== "string" || !HEX40.test(data.tree)) {
-    throw new Error(`source-context: manifest ${manifestPath} tree must be a 40-hex SHA`)
+  if (mode === "published") {
+    if (typeof data.commit !== "string" || !HEX40.test(data.commit)) {
+      throw new Error(`source-context: manifest ${manifestPath} commit must be a 40-hex SHA`)
+    }
+    if (typeof data.tree !== "string" || !HEX40.test(data.tree)) {
+      throw new Error(`source-context: manifest ${manifestPath} tree must be a 40-hex SHA`)
+    }
+  } else {
+    const bothNull = data.commit === null && data.tree === null
+    const bothHex =
+      typeof data.commit === "string" &&
+      HEX40.test(data.commit) &&
+      typeof data.tree === "string" &&
+      HEX40.test(data.tree)
+    if (!bothNull && !bothHex) {
+      throw new Error(
+        `source-context: manifest ${manifestPath} checkout_local commit and tree must both be null or both be 40-hex SHAs`,
+      )
+    }
   }
   if (typeof data.root !== "string" || !data.root) {
     throw new Error(`source-context: manifest ${manifestPath} root must be a non-empty string`)
@@ -84,10 +102,6 @@ export function loadSourceIdentity(
     throw new Error(
       `source-context: manifest ${manifestPath} root ${resolvedDataRoot} does not match expected root ${resolvedExpectedRoot}`,
     )
-  }
-  const mode: "published" | "checkout_local" = data.mode === undefined ? "published" : data.mode
-  if (mode !== "published" && mode !== "checkout_local") {
-    throw new Error(`source-context: manifest ${manifestPath} mode must be "published" or "checkout_local", got ${JSON.stringify(mode)}`)
   }
   return {
     schema: 1,
