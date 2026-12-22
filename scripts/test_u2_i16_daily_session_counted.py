@@ -250,7 +250,7 @@ def test_open_daily_row_refuses_second_daily_start_on_every_engine(
                 )
 
         assert exc.value.code == "daily_session_counted"
-        assert f"daily-open-{existing_engine}" in exc.value.message
+        assert exc.value.message == f"daily session daily-open-{existing_engine} is running"
         assert store.read("SELECT id FROM sessions WHERE id = 'ses_daily_second'") == []
     finally:
         store.close()
@@ -299,8 +299,7 @@ def test_close_requested_witnessed_daily_row_refuses_when_alive_or_not_known(
                 )
 
         assert exc.value.code == "daily_session_counted"
-        assert f"daily-closing-{existing_engine}" in exc.value.message
-        assert proc_state in exc.value.message
+        assert exc.value.message == f"daily session daily-closing-{existing_engine} is stopped but {proc_state}"
         assert seen_calls == [(43210, 998877, "boot-daily-1")]
         assert store.read("SELECT id FROM sessions WHERE id = 'ses_daily_blocked'") == []
     finally:

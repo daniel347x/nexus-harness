@@ -817,7 +817,7 @@ _DAILY_COUNTED_SESSIONS_SQL: str = (
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core birth writer preserves identity, cwd/effort, X11, caps and X1/X12 admission. Listed jobs retain their existing attestation routes. Birth requires explicit_closed NULL and never authors administrative closure; successful birth records running/activity and failed OpenCode admission records stopped with no X6.,
+#   comment=Core birth writer preserves identity, cwd/effort, X11, caps and X1/X12 admission. Listed jobs retain their existing attestation routes. Daily concurrency diagnostics distinguish a running row from a stopped row's native-process evidence. Birth requires explicit_closed NULL and never authors administrative closure; successful birth records running/activity and failed OpenCode admission records stopped with no X6.,
 # ]
 def start(
     tx: Any,
@@ -837,6 +837,8 @@ def start(
     now: float | None = None,
 ) -> dict[str, Any]:
     """Insert a new core `sessions` row inside `tx`, requiring a NULL explicit close fact.
+
+    Daily admission reports running or stopped state separately from native-process evidence.
 
     Accepted limit (Dan [ap:JN7YK8], 2026-12-14 16:07:02 EST): on OpenCode and Neon,
     requested_model (plus Neon's immutable setup receipt) is our recorded primary-session
@@ -1123,7 +1125,7 @@ def start(
                 if drow["live_state"] == "running":
                     raise StateRefused(
                         "daily_session_counted",
-                        f"daily session {drow['id']} is open",
+                        f"daily session {drow['id']} is running",
                     )
                 if drow["engine"] in ("claude", "antigravity"):
                     if drow["pid"] is None or drow["pid_start"] is None:
@@ -1140,7 +1142,7 @@ def start(
                     if proc_state != "gone":
                         raise StateRefused(
                             "daily_session_counted",
-                            f"daily session {drow['id']} is closed or parked but {proc_state}",
+                            f"daily session {drow['id']} is stopped but {proc_state}",
                         )
 
         if native_source is not None and engine in ("claude", "antigravity"):
