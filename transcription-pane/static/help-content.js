@@ -5006,7 +5006,7 @@ window.opcHelpContent = {
               ['`Manager-Session-NNN rules, under [ap:X]: …`', 'The Manager, under a delegation you recorded at that handle.', 'A ruling, within that delegation.'],
               ['`… (from Manager-Session-NNN via Inbox-NNN, not Dan; …)`', 'The Manager. The inbox agent only carried it.', 'As the Manager\'s own words. {{ib-relay|What each program receives}}'],
               ['`Inbox-NNN rules, under [ap:9YT8P2]: …`', 'The inbox agent, on a halt that its halt bar clearly answers.', 'A ruling under your standing permission. You or the Manager may override it.'],
-              ['`Question from worker on [ap:S] (not Dan).`', 'One of its own workers, asking.', 'It answers at once, in chat.'],
+              ['`Question from worker on [ap:S] (not Dan).`', 'One of its own workers, asking.', 'It answers the actual ask at once with `oc.sh room answer M-<ask> --file F`; ordinary chat is not the correlated answer.'],
               ['`Seat allocator writes: 🎛️ ALLOCATOR · …`', 'Your seat allocator.', 'Not a Brief: a line it obeys from its next start. {{al-obeys|How programs obey}}'],
             ],
           }},

@@ -1778,6 +1778,14 @@ def test_steer_help_uses_current_kinds_receipts_and_explicit_recording():
             assert args.verb == "answer" and args.target == "M-<ask>" and args.file == "answer.md"
     assert kinds == {"rules", "writes", "asks"}
 
+    conductor_strings = _load_help_strings(entry_id="conductors")
+    reply = conductor_strings[conductor_strings.index("`Question from worker on [ap:S] (not Dan).`") + 2]
+    commands = re.findall(r"`(oc\.sh room answer [^`]+)`", reply)
+    assert commands
+    for command in commands:
+        args = oc_room.parser().parse_args(shlex.split(command.removeprefix("oc.sh room ")))
+        assert args.verb == "answer" and args.target == "M-<ask>" and args.file == "F"
+
 
 def test_manager_question_help_supports_asks_and_original_message_answers():
     text = "\n".join(_load_help_strings(entry_id="steer-manager"))
