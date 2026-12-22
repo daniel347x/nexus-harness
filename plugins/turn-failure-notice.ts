@@ -9,8 +9,9 @@
  * best-effort backed by Room's persisted live read (`SessionMessage.Idle`) and O22 deadlines/cutoffs.
  * Never auto-closes sessions, never writes `messages.reply_error`, and never crashes OpenCode's stream.
  */
-import { Effect, Fiber, Stream } from "effect"
-import { stableEntry } from "./source-context.ts"
+import * as EffectMod from "effect"
+import { Effect } from "effect"
+import { pluginDir, stableEntry } from "./source-context.ts"
 
 const OBSERVER_KEY = Symbol.for("opencode-companion.turn-failure-notice.observer")
 const DEDUP_LIMIT = 256
@@ -38,17 +39,53 @@ export type TurnFailureRunner = (
   env?: NodeJS.ProcessEnv,
 ) => Effect.Effect<any, Error>
 
+export type TurnFailureObserverState = "observing" | "stream_ended" | "stream_error" | "retired"
+
+export interface TurnFailureObserverError {
+  readonly at_ms: number
+  readonly kind: "stream" | "bridge"
+  readonly message: string
+}
+
+export interface TurnFailureObserverStatus {
+  readonly state: TurnFailureObserverState
+  readonly plugin_dir: string
+  readonly owner_count: number
+  readonly last_error: TurnFailureObserverError | null
+}
+
 export interface TurnFailureNoticeOptions {
   readonly run?: TurnFailureRunner
   readonly ocSh?: string
   readonly baseEnv?: NodeJS.ProcessEnv
   readonly logError?: (message: string) => void
+  readonly pluginDir?: string
 }
 
 const isRecord = (value: unknown): value is Record<string, any> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+const causeText = (cause: unknown): string => {
+  try {
+    const squashed = EffectMod.Cause.squash(cause as any)
+    if (squashed instanceof Error && squashed.message) return squashed.message
+    if (typeof squashed === "string" && squashed) return squashed
+  } catch {}
+  try {
+    const pretty = EffectMod.Cause.pretty(cause as any)
+    if (typeof pretty === "string" && pretty.trim()) return pretty.trim()
+  } catch {}
+  return errorText(cause)
+}
+
+const emitErrorLog = (options: TurnFailureNoticeOptions, message: string): Effect.Effect<void> =>
+  options.logError
+    ? Effect.sync(() => {
+        options.logError!(message)
+      })
+    : Effect.logError(message)
 
 function invokeScopedJSON(
   command: string,
@@ -129,14 +166,18 @@ export function extractTurnFailurePayload(event: unknown): TurnFailurePayload | 
 interface OwnerEntry {
   readonly ctx: any
   readonly options: TurnFailureNoticeOptions
+  readonly loadContext: any
 }
 
-function createObserver() {
+function createObserver(observerPluginDir: string) {
   const owners = new Map<symbol, OwnerEntry>()
   const seenSet = new Set<string>()
   const seenQueue: string[] = []
   let activeToken: symbol | null = null
   let activeFiber: any | null = null
+  let retired = false
+  let state: TurnFailureObserverState = "observing"
+  let lastError: TurnFailureObserverError | null = null
 
   const rememberEvent = (eventID: string): boolean => {
     if (seenSet.has(eventID)) return false
@@ -155,51 +196,94 @@ function createObserver() {
     if (!rememberEvent(payload.event_id)) return Effect.void
 
     const run = options.run ?? invokeScopedJSON
-    const logError = options.logError ?? ((msg: string) => console.error(msg))
     return Effect.gen(function* () {
       const ocSh = options.ocSh ?? stableEntry("scripts/oc.sh")
       const childEnv = yield* buildHookSessionEnv(payload.session_id, options.baseEnv)
       yield* run("bash", [ocSh, "room", "report-turn-failure", "--json"], payload, childEnv)
     }).pipe(
-      Effect.catch((err) =>
-        Effect.sync(() => {
-          logError(
-            `turn-failure-notice: bridge failed for ${payload.session_id} (${payload.event_id}): ${errorText(err)}`,
-          )
-        }),
-      ),
+      Effect.catchCause((cause) => {
+        if (EffectMod.Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
+        const msg = `turn-failure-notice: bridge failed for ${payload.session_id} (${payload.event_id}): ${causeText(cause)}`
+        lastError = { at_ms: Date.now(), kind: "bridge", message: msg }
+        return emitErrorLog(options, msg)
+      }),
     )
   }
 
   const startFeed = (token: symbol, entry: OwnerEntry): Effect.Effect<void> =>
     Effect.gen(function* () {
-      const logError = entry.options.logError ?? ((msg: string) => console.error(msg))
       const stream = entry.ctx?.event?.subscribe?.({ types: ["session.execution.failed"] })
       if (!stream) {
-        logError("turn-failure-notice: ctx.event.subscribe returned no stream")
+        const msg = "turn-failure-notice: ctx.event.subscribe returned no stream"
+        activeToken = token
+        activeFiber = null
+        state = "stream_error"
+        lastError = { at_ms: Date.now(), kind: "stream", message: msg }
+        yield* emitErrorLog(entry.options, msg).pipe(Effect.updateContext(() => entry.loadContext))
         return
       }
-      const consume = Stream.runForEach((event: unknown) => handleEvent(event, entry.options))(stream).pipe(
-        Effect.catch((err) =>
-          Effect.sync(() => {
-            logError(`turn-failure-notice: event stream failed: ${errorText(err)}`)
-          }),
-        ),
-      )
+      let feedExited = false
       activeToken = token
-      activeFiber = yield* Effect.forkDetach(consume)
+      state = "observing"
+      const consume = EffectMod.Stream.runForEach((event: unknown) => handleEvent(event, entry.options))(stream).pipe(
+        Effect.onExit((exit) => {
+          feedExited = true
+          if (retired || activeToken !== token) return Effect.void
+          activeFiber = null
+          if (EffectMod.Exit.isSuccess(exit)) {
+            state = "stream_ended"
+            return Effect.void
+          }
+          if (EffectMod.Cause.hasInterruptsOnly(exit.cause)) return Effect.void
+          const msg = `turn-failure-notice: event stream failed: ${causeText(exit.cause)}`
+          lastError = { at_ms: Date.now(), kind: "stream", message: msg }
+          state = "stream_error"
+          return emitErrorLog(entry.options, msg)
+        }),
+        Effect.catchCause((cause) => (EffectMod.Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.void)),
+        Effect.updateContext(() => entry.loadContext),
+      )
+      const fiber = yield* Effect.forkDetach(consume)
+      if (!feedExited && !retired && activeToken === token) {
+        activeFiber = fiber
+      }
     })
 
   const observer = {
+    pluginDir: observerPluginDir,
+    get retired(): boolean {
+      return retired
+    },
+    status(): TurnFailureObserverStatus {
+      return {
+        state,
+        plugin_dir: observerPluginDir,
+        owner_count: owners.size,
+        last_error: lastError ? { ...lastError } : null,
+      }
+    },
     attach(ctx: any, options: TurnFailureNoticeOptions): Effect.Effect<symbol> {
       return Effect.gen(function* () {
         const token = Symbol("turn-failure-location")
-        const entry: OwnerEntry = { ctx, options }
+        const loadContext = yield* Effect.context()
+        const entry: OwnerEntry = { ctx, options, loadContext }
         owners.set(token, entry)
-        if (activeToken === null) {
+        if (activeToken === null && !retired) {
           yield* startFeed(token, entry)
         }
         return token
+      })
+    },
+    retire(): Effect.Effect<void> {
+      return Effect.gen(function* () {
+        retired = true
+        state = "retired"
+        const prevFiber = activeFiber
+        activeToken = null
+        activeFiber = null
+        if (prevFiber) {
+          yield* EffectMod.Fiber.interrupt(prevFiber)
+        }
       })
     },
     detach(token: symbol): Effect.Effect<void> {
@@ -210,14 +294,19 @@ function createObserver() {
         activeToken = null
         activeFiber = null
         if (prevFiber) {
-          yield* Fiber.interrupt(prevFiber)
+          yield* EffectMod.Fiber.interrupt(prevFiber)
         }
+        if (retired) return
         const next = owners.entries().next()
         if (!next.done) {
           const [nextToken, nextEntry] = next.value
           yield* startFeed(nextToken, nextEntry)
-        } else if (globalState[OBSERVER_KEY] === observer) {
-          delete globalState[OBSERVER_KEY]
+        } else {
+          retired = true
+          state = "retired"
+          if (globalState[OBSERVER_KEY] === observer) {
+            delete globalState[OBSERVER_KEY]
+          }
         }
       })
     },
@@ -225,10 +314,25 @@ function createObserver() {
   return observer
 }
 
+export function getTurnFailureObserverStatus(): TurnFailureObserverStatus | null {
+  const observer = globalState[OBSERVER_KEY]
+  if (!observer || typeof observer.status !== "function") return null
+  return observer.status()
+}
+
 export function effectTurnFailureNotice(ctx: any, options: TurnFailureNoticeOptions = {}) {
   return Effect.gen(function* () {
-    const observer = globalState[OBSERVER_KEY] ?? (globalState[OBSERVER_KEY] = createObserver())
+    const currentPluginDir = options.pluginDir ?? pluginDir()
+    const existing = globalState[OBSERVER_KEY]
+    const reuse = Boolean(existing && existing.pluginDir === currentPluginDir && !existing.retired)
+    const observer = reuse ? existing : createObserver(currentPluginDir)
+    if (!reuse) {
+      globalState[OBSERVER_KEY] = observer
+    }
     const token = yield* observer.attach(ctx, options)
+    if (!reuse && typeof existing?.retire === "function") {
+      yield* existing.retire()
+    }
     yield* Effect.addFinalizer(() => observer.detach(token))
   })
 }
@@ -237,7 +341,7 @@ export function effectTurnFailureNotice(ctx: any, options: TurnFailureNoticeOpti
 //   id=opc-plugin@TurnFailureNoticePlugin,
 //   slice_labels=opc-proxy-plugins,opc-opencode-sessions,opc-session-lifecycle,
 //   kind=ast,
-//   comment=Process-singleton Effect plugin subscribing strictly to OpenCode Bus session.execution.failed (volatile immediate best-effort) with 256-entry FIFO dedup, bridging validated failure payloads into oc.sh room report-turn-failure --json through runScopedJSON and clean O21 opencodeSessionEnv(sessionID) with zero auto-close; current Before defect ([ap:3DT500]): detach() inside Scope.close inherits the closing Location's ambient Location.Service so handoff startFeed is filtered by Bus.local() to that closed Location (dropping other Locations), overlapping reloads retain the old observer closure, and errors log only via console.error.,
+//   comment=Process-singleton best-effort session.execution.failed bridge capturing Plugin.load Effect.context() on attach and restoring via Effect.updateContext in startFeed, pluginDir-bound snapshot takeover with retire(), Effect.logError logging, and terminal-aware getTurnFailureObserverStatus() (state, plugin_dir, owner_count, last_error); volatile handoff gaps tolerated.,
 // ]
 const TurnFailureNoticePlugin = {
   id: "opencode-companion.turn-failure-notice",
