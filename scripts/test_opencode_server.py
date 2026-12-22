@@ -1209,6 +1209,191 @@ def test_unmocked_checkout_local_restart_check_loads_real_opencode_plugins(tmp_p
     assert not (wt / '.published-source.json').exists()
 
 
+def test_unmocked_checkout_restart_request_status_rebinds_without_refresh(tmp_path: Path) -> None:
+    """Real unmocked restart_oc_server.sh --request-status (and =ID) from an unadmitted checkout
+    rebinds through _published_source_prelude.sh / source_entry.sh without fetching origin/main,
+    materializes the local published commit on demand, and reads Room cleanly."""
+    import hashlib
+    from engine.operations.schema import ensure as operations_ensure
+    from engine.room import Room
+    from engine.state import schema as state_schema
+    from engine.store import Store as EngineStore
+    from test_published_source_fixture import build_published_source_harness
+
+    _ = Room  # ensure engine.room and its runtime imports are loaded in sys.modules
+    worktree_src = Path(__file__).resolve().parents[1]
+    scripts_root = worktree_src / 'scripts'
+
+    extra: dict[str, str | bytes] = {
+        'scripts/restart_oc_server.sh': (scripts_root / 'restart_oc_server.sh').read_text(encoding='utf-8'),
+        'scripts/_published_source_prelude.sh': (scripts_root / '_published_source_prelude.sh').read_text(encoding='utf-8'),
+    }
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, '__file__', None)
+        if not mod_file:
+            continue
+        resolved = Path(mod_file).resolve()
+        if not resolved.is_relative_to(scripts_root):
+            continue
+        rel = resolved.relative_to(worktree_src).as_posix()
+        if resolved.name == 'conftest.py' or resolved.name.startswith('test_'):
+            continue
+        if rel in ('scripts/published_source.py', 'scripts/source_entry.sh'):
+            continue
+        extra[rel] = resolved.read_text(encoding='utf-8')
+    for py_path in sorted((scripts_root / 'engine').rglob('*.py')):
+        if '__pycache__' in py_path.parts or py_path.name.startswith('test_'):
+            continue
+        rel = py_path.relative_to(worktree_src).as_posix()
+        extra.setdefault(rel, py_path.read_text(encoding='utf-8'))
+    for cfg_path in sorted((worktree_src / 'config').rglob('*')):
+        if not cfg_path.is_file() or '__pycache__' in cfg_path.parts:
+            continue
+        rel = cfg_path.relative_to(worktree_src).as_posix()
+        extra[rel] = cfg_path.read_bytes()
+
+    harness = build_published_source_harness(tmp_path, extra_companion_files=extra)
+    c0 = harness.initial_commit
+    c1 = harness.push_remote_only({'scripts/remote_only_marker.txt': 'remote-only-c1\n'})
+    assert harness.origin_main() == c0
+    assert harness.remote_main() == c1
+    assert c0 != c1
+
+    # Uncommitted checkout-only trap: executing checkout opencode_server.py instead of rebinding to C0 fails loudly.
+    harness.dirty_primary({
+        'scripts/opencode_server.py': "raise SystemExit('executed_from_checkout_instead_of_published_snapshot')\n",
+    })
+    assert not (harness.primary / '.published-source.json').exists()
+
+    engine_dir = tmp_path / 'engine'
+    engine_dir.mkdir(mode=0o700)
+    store = EngineStore.open(engine_dir / 'engine.sqlite3', create=True)
+    try:
+        state_schema.ensure(store)
+        operations_ensure(store)
+        binding_sha = hashlib.sha256(b'bind-cc-primary').hexdigest()
+        with store.write('state') as tx:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, program, socket, parent, role,
+                    model, requested_model, requested_ladder, requested_rung,
+                    generation, pid, pid_start, boot_id, binding_sha256,
+                    spool, read_offset, seat, seat_number, holds_seat, seat_input,
+                    covered_seq, stop_kind, stopped_at,
+                    context_tokens, context_window, context_at,
+                    started_at, started_by_job, live_state, stop_act_generation,
+                    engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
+                    drained_generation, close_on_done, label, excluded_families, prompt_source
+                ) VALUES (
+                    'cc-primary', 'claude', NULL, NULL, NULL, 'manager',
+                    'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5', NULL, NULL,
+                    1, 4242, 9001, 'boot-req-status-test', ?,
+                    NULL, NULL, 'role:primary', 1, 1, NULL,
+                    0, NULL, NULL,
+                    1000, 200000, 100.0,
+                    100.0, NULL, 'running', NULL,
+                    NULL, 'freestanding', NULL, NULL, NULL, 'high', NULL,
+                    NULL, 0, NULL, '[]', NULL
+                )""",
+                (binding_sha,),
+            )
+        with store.write('operations') as tx:
+            tx.execute(
+                "INSERT INTO opencode_restart_requests "
+                "(id, requested_by, requested_at, admission_state) VALUES (?, ?, 200.0, 'waiting')",
+                ('rk-1', 'cc-primary'),
+            )
+    finally:
+        store.close()
+
+    fake_home = tmp_path / 'home'
+    fake_home.mkdir()
+    run_env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(('OPC_PRELUDE_', 'OC_RECEIPT_'))
+        and k not in (
+            'PYTHONPATH', 'AGY_SCRIPTS', 'OC_TEST_ISOLATION', 'PYTEST_CURRENT_TEST',
+            'OPC_SOURCE_ENTERED_ROOT', 'OPC_TARGET_NEXUS_COMMIT',
+        )
+    }
+    run_env.update(
+        HOME=str(fake_home),
+        XDG_STATE_HOME=str(fake_home / '.local/state'),
+        OC_ENGINE_DIR=str(engine_dir),
+        PYTHONDONTWRITEBYTECODE='1',
+    )
+
+    launcher = str(harness.primary / 'scripts/restart_oc_server.sh')
+    c0_manifest = harness.runtime_root / 'opencode-companion' / c0 / '.published-source.json'
+    c1_dir = harness.runtime_root / 'opencode-companion' / c1
+
+    # Half 1: plain --request-status --json must rebind and materialize C0 without fetching C1.
+    proc_list = subprocess.run(
+        ['bash', launcher, '--request-status', '--json'],
+        cwd=str(harness.primary),
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    c0_exists_after_list = c0_manifest.is_file()
+    origin_after_list = harness.origin_main()
+    c1_exists_after_list = c1_dir.exists()
+
+    # Half 2: --request-status=rk-1 --json must reuse C0 without fetching C1.
+    proc_eq = subprocess.run(
+        ['bash', launcher, '--request-status=rk-1', '--json'],
+        cwd=str(harness.primary),
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    origin_after_eq = harness.origin_main()
+    c1_exists_after_eq = c1_dir.exists()
+
+    failures: list[str] = []
+
+    if proc_list.returncode != 0:
+        failures.append(
+            f'half 1 (--request-status --json) exited {proc_list.returncode}: '
+            f'stdout={proc_list.stdout.strip()!r} stderr={proc_list.stderr.strip()!r}'
+        )
+    else:
+        payload_list = json.loads(proc_list.stdout)
+        items = payload_list.get('items', [])
+        if [item.get('id') for item in items] != ['rk-1'] or items[0].get('effective_state') != 'waiting':
+            failures.append(f'half 1 unexpected Room payload: {payload_list!r}')
+    if not c0_exists_after_list:
+        failures.append(f'half 1 did not materialize C0 snapshot at {c0_manifest}')
+    else:
+        manifest_data = json.loads(c0_manifest.read_text(encoding='utf-8'))
+        if manifest_data.get('mode') != 'published' or manifest_data.get('commit') != c0:
+            failures.append(f'half 1 unexpected C0 manifest: {manifest_data!r}')
+    if origin_after_list != c0 or c1_exists_after_list:
+        failures.append(
+            f'half 1 fetched remote-only C1: origin_main={origin_after_list} (expected {c0}), '
+            f'c1_dir_exists={c1_exists_after_list}'
+        )
+
+    if proc_eq.returncode != 0:
+        failures.append(
+            f'half 2 (--request-status=rk-1 --json) exited {proc_eq.returncode}: '
+            f'stdout={proc_eq.stdout.strip()!r} stderr={proc_eq.stderr.strip()!r}'
+        )
+    else:
+        payload_eq = json.loads(proc_eq.stdout)
+        if payload_eq.get('id') != 'rk-1' or payload_eq.get('effective_state') != 'waiting':
+            failures.append(f'half 2 unexpected Room payload: {payload_eq!r}')
+    if origin_after_eq != c0 or c1_exists_after_eq:
+        failures.append(
+            f'half 2 (--request-status=rk-1) fetched remote-only C1: origin_main={origin_after_eq} '
+            f'(expected {c0}), c1_dir_exists={c1_exists_after_eq}'
+        )
+
+    assert not failures, '\n'.join(failures)
+
+
 def test_real_opencode_turn_failure_observer_survives_held_location_reload_and_logs_errors(tmp_path):
     """Real OpenCode v2.6.6 proof ([ap:3DT500]): holding locA across POST /api/location/reload then
     releasing locA runs Scope.close detach() in locA's closing fiber Context; verifies non-locA
