@@ -28,7 +28,7 @@ import anchor_ids
 from memory import config, desk_records as records, formats, ids as memory_ids, store as mem_store
 from engine.desk import Desk, DeskError, DeskMigrationBlocked
 from engine.desk.fillers import _exhaust_relays_for_message, _parse_msg_id
-from engine.desk.store import VALID_DELIVERS, VALID_GRILL_MODES
+from engine.desk.store import VALID_DELIVERS, VALID_GRILL_MODES, _sender_session_in_tx
 from engine.msg.store import Mail
 from engine.msg.vocab import InvalidEnvelope, InvalidRecipient, parse_recipient
 from engine.room import Room
@@ -773,14 +773,12 @@ def first_message(
     return rendered
 
 
-def _program_from_message(msg: Mapping[str, Any] | None) -> str | None:
+def _program_from_message(room: Room, msg: Mapping[str, Any] | None) -> str | None:
     if not isinstance(msg, Mapping):
         return None
-    for field in ("to", "sender"):
-        val = msg.get(field)
-        if isinstance(val, str) and val.startswith("program:"):
-            return val[len("program:") :]
-    return None
+    sess = _sender_session_in_tx(room, msg.get("sender"), tx=None)
+    prog = sess.get("program") if sess is not None else None
+    return prog if isinstance(prog, str) and prog else None
 
 
 def _preview_batch_items(room: Room, store: Any, from_messages: Sequence[int]) -> list[dict[str, Any]]:
@@ -828,7 +826,7 @@ def _preview_batch_items(room: Room, store: Any, from_messages: Sequence[int]) -
                 "prior_released_run_id": status["prior_released_run_id"],
                 "root_message": root_msg,
                 "source_message": source_msg,
-                "program": _program_from_message(root_msg),
+                "program": _program_from_message(room, root_msg),
             })
         return out
 
@@ -837,7 +835,7 @@ def _preview_batch_items(room: Room, store: Any, from_messages: Sequence[int]) -
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Starts one Desk v4 batch run from explicit --from-messages M-ids: reads workflowy.desk_page verbatim first (refusing desk_page_unreadable with zero writes/spawns), uses fail-closed _room_ok Room.message reads for both root_message and distinct source_message (src_id != root_id), shares _select_desk_feed over manager_turns.desk_feed across --dry-run and live _compose_m1, and delegates Pre-Tx1 validation + U2-P5 X8 dispatch to Desk.start_run.,
+#   comment=Starts one Desk v4 batch run from explicit --from-messages M-ids: reads workflowy.desk_page verbatim first (refusing desk_page_unreadable with zero writes/spawns), uses fail-closed _room_ok Room.message reads for both root_message and distinct source_message (src_id != root_id), resolves each root item's program from its sender's sessions.program via _sender_session_in_tx / Room.session(live=False), shares _select_desk_feed over manager_turns.desk_feed across --dry-run and live _compose_m1, and delegates Pre-Tx1 validation + U2-P5 X8 dispatch to Desk.start_run.,
 # ]
 def cmd_run(
     args: Any,
@@ -923,7 +921,7 @@ def cmd_run(
                     src_id = int(it["source_message_id"])
                     root_msg = _room_ok(room.message(root_id))["data"]
                     source_msg = _room_ok(room.message(src_id))["data"] if src_id != root_id else None
-                    prog = _program_from_message(root_msg)
+                    prog = _program_from_message(room, root_msg)
                     if prog and prog not in programs:
                         programs.append(prog)
                     enriched.append({
@@ -1022,7 +1020,7 @@ def _run_foreground_l5_ingest(
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Commit the explicit Desk delivery route through Desk.commit_ruling, presenting ask_sender_deleted and recorded sender_deleted honestly while stopped askers still receive answers. Preserve mode validation, revisions, recipient disposition and the post-commit memory ingest outcome.,
+#   comment=Commit the explicit Desk delivery route through Desk.commit_ruling, resolving omitted draft program ownership from the root sender's sessions.program via _sender_session_in_tx / Room.session(live=False) while explicit draft program still wins, and presenting ask_sender_deleted and recorded sender_deleted honestly while stopped askers still receive answers. Preserve mode validation, revisions, recipient disposition and the post-commit memory ingest outcome.,
 # ]
 def cmd_rule(
     args: Any,
@@ -1079,7 +1077,7 @@ def cmd_rule(
             if now is not None:
                 modes["now_ms"] = int(round(float(now) * 1000))
 
-            prog = effective_draft.get("program") or effective_draft.get("program_ap") or _program_from_message(root_msg)
+            prog = effective_draft.get("program") or effective_draft.get("program_ap") or _program_from_message(room, root_msg)
             if prog is not None:
                 effective_draft["program"] = prog
 
