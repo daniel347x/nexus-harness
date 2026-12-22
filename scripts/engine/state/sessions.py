@@ -3148,10 +3148,10 @@ def next_generation(
 #   id=engine.state.sessions@clear_run_scope_after_drain,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Neon post-drain pre-spawn run_scope clear CAS retains generation, absent pid and prior-generation drain proof. A stopped mark does not discard a real drain receipt.,
+#   comment=Clear Neon run_scope only for the exact session and generation with absent pid and drained_generation equal to generation minus one. A stopped mark does not discard that recorded drain proof.,
 # ]
 def clear_run_scope_after_drain(tx: Any, *, session: str, generation: int) -> bool:
-    """Clear Neon `run_scope` after `g - 1` drained and before `g` spawns, iff still unclosed."""
+    """Clear Neon `run_scope` for the exact session/generation, absent pid and prior-generation drain, even if stopped."""
     cur = tx.execute(
         """UPDATE sessions
            SET run_scope = NULL

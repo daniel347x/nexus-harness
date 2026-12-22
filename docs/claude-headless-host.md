@@ -216,8 +216,9 @@ internal `reason="replace"` (admitted live-generation replacement):
   result meanings are unchanged.
 - Stops the generation cleanly, reaps defunct children (`census.reap_defunct`), and — for Neon
   generations carrying a `run_scope` — confirms the transient cgroup v2 scope is empty via
-  `census.scope_emptied` before clearing `run_scope` post-drain strictly with
-  `AND close_requested_at IS NULL`.
+  `census.scope_emptied`. The separate pre-spawn `sessions.clear_run_scope_after_drain`
+  CAS requires the exact session and generation, absent pid and `drained_generation = generation - 1`;
+  a stopped mark does not invalidate that recorded drain proof.
 
 ---
 

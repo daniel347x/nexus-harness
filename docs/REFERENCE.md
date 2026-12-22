@@ -1106,17 +1106,20 @@ chronological created-ascending); `--tab` names the target Workflowy tab (defaul
 push; `--show-tools` includes one-line tool-call markers in session tails.
 **All three backends:** Claude Code (`cc-…`), OpenCode (`ses_…`) and Antigravity/Neon (`agy-…`) sessions appear wherever
 `oc.sh view` lists sessions. `Room` supplies title and ownership links (program, socket, parent).
-Its `shows` is a display projection, not a lifecycle enum: a gone process wins; an observed `running`,
+Its `shows` is a display projection, not a lifecycle enum: a gone process shows `done` only with a recorded
+`done` stop and `ended_by_act`, otherwise `gone`. For a non-gone process, an observed `running`,
 `prompt open` or `waiting (requires action)` turn keeps that wording, followed by `not known`,
 then `waiting on WAKE` for a recorded ring. Otherwise a known turn projects `idle`, or `no prompt open`
 on Neon; the result is null when no turn or ring supplies a shown state.
-`passing_since`, `refused`, `last_stop` and `close_requested` are separate overlays, not aliases for `shows`; `last_stop` stays the covering stop record, not the stop-receipt history (`Room.stop_receipt` / `Room.stop_receipts`);
+`passing_since`, `refused` and `last_stop` are separate overlays, not aliases for `shows`;
+stored `live_state`, `ended_by_act`, `explicit_closed` and the separate `purge_state` remain distinct.
+`last_stop` stays the covering stop record, not the stop-receipt history (`Room.stop_receipt` / `Room.stop_receipts`);
 each session's native transcript decoder (`claude_records`, `opencode_records`, `agy_records`) supplies its messages.
 `oc.sh peek --sid cc-…` selects a live or historical branch from recorded Room facts;
 it does not fall back to History after a live read error. `--original` requests the verified full
 original on the historical branch; a missing or unsupported original is an explicit failure,
 not a reduced-copy fallback. `--sid` also accepts History's `claude:cc-…` / `opencode:ses_…` keys.
-`oc.sh search` selects unclosed Room sessions by default, a paged overlap window with `--since`,
+`oc.sh search` selects recorded running Room sessions by default, a paged overlap window with `--since`,
 or exact/prefix Room identities with `--sid`, then adds matching labelled History metadata rows not
 already selected from Room. Its History time filter uses last activity, not the Room overlap predicate.
 The recorded engine and copy branch select the reader; unreadable copies and History errors are named.
