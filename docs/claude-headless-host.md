@@ -164,14 +164,15 @@ reads (zero sleep or backoff loops):
      `health.warm.uncertain` and touches nothing (no signal, no drain, no close).
 4. `adoption.start(host)` (awaited by `Host.serve` before socket bind/readiness) starts queued
    adopted I/O, then reads `Room.running_sessions(engine='claude', live=False)` and
-   `Room.running_sessions(engine='antigravity', live=False)` and delegates each recorded ID to
-   `Host.truncate_superseded_stdout` so fully drained running rows omitted by `adopt_all` also
-   reconcile any missed open-phase stdout retirement after a crash/restart.
+   `Room.running_sessions(engine='antigravity', live=False)` and delegates each recorded ID
+   off-loop via `host.run_db` to `Host.truncate_superseded_stdout` so fully drained running rows
+   omitted by `adopt_all` also reconcile any missed open-phase stdout retirement after a
+   crash/restart.
 
 **Host output lifetime split (running-phase rollover vs final F2 root removal, `[ap:88JSZE]` rev 3):**
 - **Running-phase superseded stdout retirement (`Host.truncate_superseded_stdout`):** one shared
-  internal host method for both Claude and Neon, called after lock-retry `record_drained` commits
-  with `completed is True` in `NativeSession.exited` / `Native.exited` (off-loop via `host.run_db`),
+  internal host method for both Claude and Neon, called off-loop via `host.run_db` after lock-retry
+  `record_drained` commits with `completed is True` in `NativeSession.exited` / `Native.exited`,
   after nonresident replacement drain commits in `Host.resume` / `Runtime._attach`, after successful
   successor `record_process` (`published and not stop_requested`) plus started I/O before optional
   init/ACP waits, and during `adoption.start`. It reads recorded `live_state == 'running'`,
