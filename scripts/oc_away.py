@@ -692,7 +692,7 @@ def _report_message(
 #   id=oc-away@run,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=Attested on-demand producer rebuilds canonical Room packets with reading_pages marked not_recorded (zero Workflowy reading-page calls), launches or recovers revision-scoped record writers and Dan's Simple English report writer (started after chunk-0 M1 before waiting; Dan's half failing never blocks the record), resolves the current role:primary holder's declared Room socket after the pre-capture stable rebuild, verifies complete record readback under that socket, rebuilds the stable packet again, builds the message carrying Dan's report (or missing-half line with reason), later-arrival count and one link to the record, then calls ManagerAway.insert_report only. Exit 1 is systemd-owned transient retry; missing/unusable report parent (report_parent_unavailable), structured capture errors (report_capture_not_acknowledged, incl. frozen_target/upstream_outcome_unknown) and other post-M1 terminal PARTIALs exit 2 for explicit Retry; only report existence or no longer required production exits 0.,
+#   comment=Attested on-demand producer rebuilds canonical Room packets with reading_pages marked not_recorded (zero Workflowy reading-page calls), launches or recovers every revision-scoped record writer in part order (starting Dan's Simple English report writer right after chunk-0 M1) before waiting for each part's digest in part order and then Dan's report (Dan's half failing never blocks the record), resolves the current role:primary holder's declared Room socket after the pre-capture stable rebuild, verifies complete record readback under that socket, rebuilds the stable packet again, builds the message carrying Dan's report (or missing-half line with reason), later-arrival count and one link to the record, then calls ManagerAway.insert_report only. Exit 1 is systemd-owned transient retry; missing/unusable report parent (report_parent_unavailable), structured capture errors (report_capture_not_acknowledged, incl. frozen_target/upstream_outcome_unknown) and other post-M1 terminal PARTIALs exit 2 for explicit Retry; only report existence or no longer required production exits 0.,
 # ]
 def run(
     store: Store, *, env: Mapping[str, Any] | None = None,
@@ -728,7 +728,7 @@ def run(
         dan_body: str | None = None
         dan_state: dict[str, Any] | None = None
 
-        digests = []
+        started_parts: list[dict[str, Any]] = []
         for number, part in enumerate(chunks):
             _production_current(room, operation)
             chunk_dir = folder / str(number)
@@ -753,6 +753,13 @@ def run(
                 )
                 found = room.message_by_key(key)
             m1 = _data(found)
+            started_parts.append({
+                "number": number,
+                "chunk_raw": chunk_raw,
+                "digest_path": digest_path,
+                "body": body,
+                "m1": m1,
+            })
             if number == 0:
                 try:
                     convs = _primary_conversations(room)
@@ -801,12 +808,19 @@ def run(
                     }
                 except Exception as exc:
                     dan_state = {"ok": False, "reason": str(exc), "error_type": type(exc).__name__}
+
+        digests = []
+        for item in started_parts:
             digest = wait_for_digest(
-                store, room, operation=operation, revision=revision, chunk=number,
-                m1=m1, digest_path=digest_path, body=body, env=env,
+                store, room, operation=operation, revision=revision, chunk=item["number"],
+                m1=item["m1"], digest_path=item["digest_path"], body=item["body"], env=env,
             )
-            digests.append({"chunk": number, "packet_hash": _hash(chunk_raw), "digest_hash": _hash(digest),
-                            "digest": digest.decode("utf-8")})
+            digests.append({
+                "chunk": item["number"],
+                "packet_hash": _hash(item["chunk_raw"]),
+                "digest_hash": _hash(digest),
+                "digest": digest.decode("utf-8"),
+            })
 
         dan_text: str | None = None
         if dan_state is None and dan_m1 is not None and dan_body is not None:

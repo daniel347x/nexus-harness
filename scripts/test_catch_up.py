@@ -1858,3 +1858,445 @@ def test_pre_publication_hold_and_catching_up_compatibility(tmp_path, monkeypatc
         assert "[ap:RECCOMPAT]" in msg["body"]
         assert _row(store, original["id"])["state"] == "waiting"
 
+
+def _chunk_m1(store, chunk, *, revision=2, phase="m1", engine="antigravity", writer=None):
+    writer = writer or f"agy-writer-{chunk}"
+    if not Room.over(store).session(writer, live=False)["ok"]:
+        _session(store, writer, engine=engine)
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET role='catch-up' WHERE id=?", (writer,))
+    key = f"hold-manager-writer:{OP}:{revision}:{chunk}:{phase}"
+    with store.write("state") as tx:
+        row, _ = messages.send_message(
+            tx, kind="steer", to=writer, key=key, body=f"Write chunk {chunk}.",
+            attested_actor=True, act="scheduled_start" if phase == "m1" else "mail", env={},
+        )
+        tx.execute(
+            "UPDATE messages SET state='passed', passed_to=?, passed_seq=?, native_id=?, generation=? WHERE id=?",
+            (writer, 2 if phase == "m1" else 3, f"native:{row['id']}",
+             1 if engine in ("antigravity", "claude") else None, row["id"]),
+        )
+    return _row(store, row["id"])
+
+
+@pytest.fixture
+def three_part_world(tmp_path, monkeypatch, product):
+    with Store.open(tmp_path / "multi.sqlite3", create=True) as store:
+        for _, ensure in cutover.KEPT_SCHEMA_ENSURERS:
+            ensure(store)
+        _session(store, "ses-primary", primary=True)
+        _set_socket(store, "ses-primary", PRIMARY_SOCKET)
+        _session(store, "ses-sender")
+        _hold(store)
+        originals = [
+            _insert(
+                store, f"held-part-{idx}",
+                body=f"Part {idx} literal <tag> &amp; body.\n" + (chr(ord("A") + idx) * 60_000),
+            )
+            for idx in range(3)
+        ]
+        _release(store)
+        monkeypatch.setattr(identity, "attested_unit", lambda **k: ("job", "oc-catch-up"))
+        room = Room.over(store)
+        packet, _ = product.build_packet(room, OP)
+        chunks = product.partition_packet(packet)
+        assert len(chunks) == 3
+        yield store, room, originals, packet, chunks
+
+
+def test_multi_part_starts_every_writer_before_waiting_and_preserves_record(
+    three_part_world, product, monkeypatch, tmp_path,
+):
+    store, room, originals, packet, chunks = three_part_world
+    scratch = tmp_path / "run"
+    expected_starts = [
+        f"hold-manager-writer:{OP}:2:0:m1",
+        f"hold-manager-writer:{OP}:2:dan:m1",
+        f"hold-manager-writer:{OP}:2:1:m1",
+        f"hold-manager-writer:{OP}:2:2:m1",
+    ]
+    digest_texts = [f"Digest for part {idx} covering M-{originals[idx]['id']}.\n" for idx in range(3)]
+    dan_report_text = "**Nothing needs you right now.**\n\nAll three parts are filed.\n"
+    live = {"reading_pages": {"program_phrases": "not_recorded", "doorbells": "not_recorded"}}
+
+    events: list[tuple[str, object]] = []
+    started_before_first_wait: list[str] | None = None
+    m1_bodies: dict[str, str] = {}
+    turn_checks: dict[int, int] = {}
+
+    def start(store_arg, room_arg, **kw):
+        key = kw["key"]
+        events.append(("start", key))
+        m1_bodies[key] = kw["body"]
+        if key.endswith(":dan:m1"):
+            _dan_m1(store_arg)
+            return
+        chunk = product.parse_writer_key(key)["chunk"]
+        assert (scratch / OP / "2" / str(chunk) / "packet.json").is_file()
+        _chunk_m1(store_arg, chunk)
+
+    real_wait = product.wait_for_digest
+
+    def tracked_wait(*args, **kw):
+        nonlocal started_before_first_wait
+        if started_before_first_wait is None:
+            started_before_first_wait = [k for kind, k in events if kind == "start"]
+            for idx in range(3):
+                assert not (scratch / OP / "2" / str(idx) / "digest.md").exists()
+            assert not (scratch / OP / "2" / "dan" / "report.md").exists()
+        events.append(("wait", kw["chunk"]))
+        return real_wait(*args, **kw)
+
+    class Watch:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def drain(self):
+            pass
+
+        def wait(self):
+            started = [k for kind, k in events if kind == "start"]
+            if len(started) < len(expected_starts):
+                # On sequential base, parts 1 and 2 have not started yet; leave digests absent
+                # so the next turn check fails fast instead of blocking.
+                return
+            # Finish parts out of order (2, 1, 0) plus Dan to prove record order stays 0, 1, 2.
+            for idx in (2, 1, 0):
+                p = scratch / OP / "2" / str(idx) / "digest.md"
+                p.write_text(digest_texts[idx], encoding="utf-8")
+                with store.write("state") as tx:
+                    tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (f"agy-writer-{idx}",))
+            dan_path = scratch / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text(dan_report_text, encoding="utf-8")
+            with store.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='cc-dan-writer'")
+
+    def fake_neon_turn(self, mid):
+        turn_checks[mid] = turn_checks.get(mid, 0) + 1
+        if turn_checks[mid] == 1:
+            return {"ok": True, "data": {
+                "message_id": mid, "session_id": "agy-writer-0", "native_id": f"native:{mid}",
+                "generation": 1, "message_state": "passed",
+                "state": "turn_open", "source": "neon_live",
+                "outcome": None, "replied_at": None, "error": None, "reason": None,
+            }}
+        return {"ok": True, "data": {
+            "message_id": mid, "session_id": "agy-writer-0", "native_id": f"native:{mid}",
+            "generation": 1, "message_state": "passed",
+            "state": "not_known", "source": "neon_live",
+            "outcome": None, "replied_at": None, "error": None,
+            "reason": "later part writers were not started before waiting on part 0",
+        }}
+
+    monkeypatch.setattr(product, "wait_for_digest", tracked_wait)
+    monkeypatch.setattr(Room, "open_state_watch", lambda self: Watch())
+    monkeypatch.setattr(Room, "neon_input_turn", fake_neon_turn)
+
+    _, manifest = product.build_packet(room, OP)
+    raw_packet = product.canonical(packet)
+    expected_record = (
+        "# Manager Mail catch-up\n\n"
+        + "\n\n".join(digest_texts)
+        + "\n\n## Complete manifest and chunk hashes\n\n```json\n"
+        + product.canonical({"manifest": manifest, "chunks": [
+            {
+                "chunk": idx,
+                "packet_hash": product._hash(product.canonical(chunks[idx])),
+                "digest_hash": product._hash(digest_texts[idx].encode("utf-8")),
+            }
+            for idx in range(3)
+        ]}).decode("utf-8")
+        + "```\n\n## Immutable verbatim packet\n\n"
+        + f"SHA-256: {product._hash(raw_packet)}\n\n```json\n" + raw_packet.decode("utf-8")
+        + "```\n\n## Live inputs and bypass outcomes\n\n```json\n"
+        + product.canonical({"live": live, "bypass": []}).decode("utf-8") + "```\n"
+    )
+
+    captured = []
+    result = product.run(
+        store, env={}, scratch_root=scratch, start_writer=start,
+        live_input=lambda *a: live,
+        capture_report=lambda text, op, parent: captured.append(text) or "[ap:RECMULTI]",
+    )
+
+    assert started_before_first_wait == expected_starts
+    assert events == [("start", k) for k in expected_starts] + [
+        ("wait", 0), ("wait", 1), ("wait", 2), ("wait", "dan"),
+    ]
+    assert result["ok"] is True and result["code"] == 0
+    assert result["dan_report"] == {"ok": True, "sha256": product._hash(dan_report_text.encode("utf-8"))}
+    assert len(captured) == 1 and captured[0] == expected_record
+    for idx in range(3):
+        key = f"hold-manager-writer:{OP}:2:{idx}:m1"
+        assert f"Chunk: {idx} of 3" in m1_bodies[key]
+        assert f"Packet SHA-256: {product._hash(product.canonical(chunks[idx]))}" in m1_bodies[key]
+    msg = room.message_by_key(f"catch-up:{OP}")["data"]
+    assert msg["ref"] == "[ap:RECMULTI]"
+    assert msg["body"].startswith(dan_report_text)
+    assert "It holds all 3 held messages word for word." in msg["body"]
+    assert not (scratch / OP / "2").exists()
+    assert all(_row(store, orig["id"])["state"] == "waiting" for orig in originals)
+
+
+def test_multi_part_recovery_reuses_all_keyed_m1s_without_duplicate_writers(
+    three_part_world, product, monkeypatch, tmp_path,
+):
+    store, room, originals, _, _ = three_part_world
+    scratch = tmp_path / "recover"
+    run1_started = []
+
+    def start_run1(store_arg, room_arg, **kw):
+        key = kw["key"]
+        run1_started.append(key)
+        if key.endswith(":dan:m1"):
+            _dan_m1(store_arg)
+        else:
+            _chunk_m1(store_arg, product.parse_writer_key(key)["chunk"])
+
+    # Run 1 starts every writer, then stops transiently before digests arrive.
+    monkeypatch.setattr(
+        Room, "neon_input_turn",
+        lambda self, mid: {"ok": True, "data": {
+            "message_id": mid, "session_id": "agy-writer-0", "native_id": f"native:{mid}",
+            "generation": 1, "message_state": "passed",
+            "state": "not_known", "source": "neon_live",
+            "outcome": None, "replied_at": None, "error": None,
+            "reason": "stopped after starting all writers",
+        }},
+    )
+    first = product.run(
+        store, env={}, scratch_root=scratch, start_writer=start_run1,
+        live_input=lambda *a: {},
+        capture_report=lambda *a: pytest.fail("run 1 must not capture"),
+    )
+    assert first["ok"] is False and first["code"] == 1
+    assert run1_started == [
+        f"hold-manager-writer:{OP}:2:0:m1",
+        f"hold-manager-writer:{OP}:2:dan:m1",
+        f"hold-manager-writer:{OP}:2:1:m1",
+        f"hold-manager-writer:{OP}:2:2:m1",
+    ]
+    assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
+    m1_ids_before = {
+        k: room.message_by_key(k)["data"]["id"] for k in run1_started
+    }
+
+    # Every writer finishes before run 2 of the same revision runs.
+    for idx in range(3):
+        (scratch / OP / "2" / str(idx) / "digest.md").write_text(
+            f"Recovered digest {idx} for M-{originals[idx]['id']}.\n", encoding="utf-8",
+        )
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (f"agy-writer-{idx}",))
+    dan_path = scratch / OP / "2" / "dan" / "report.md"
+    dan_path.parent.mkdir(parents=True, exist_ok=True)
+    dan_path.write_text("**Recovered Dan report.**\n", encoding="utf-8")
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='cc-dan-writer'")
+
+    captured = []
+    second = product.run(
+        store, env={}, scratch_root=scratch,
+        start_writer=lambda *a, **k: pytest.fail(f"recovery must not start a second writer: {k.get('key')}"),
+        live_input=lambda *a: {},
+        capture_report=lambda text, op, parent: captured.append(text) or "[ap:RECRECOV]",
+    )
+    assert second["ok"] is True and second["code"] == 0
+    assert len(captured) == 1
+    assert captured[0].index("Recovered digest 0") < captured[0].index("Recovered digest 1") < captured[0].index("Recovered digest 2")
+    actor_rows = room.messages(sender=product.ACTOR)["items"]
+    assert {r["key"]: r["id"] for r in actor_rows if r["key"].startswith("hold-manager-writer:")} == m1_ids_before
+    assert room.message_by_key(f"catch-up:{OP}")["data"]["ref"] == "[ap:RECRECOV]"
+
+
+def test_multi_part_refusal_part_way_exits_transient_and_reuses_started_writers(
+    three_part_world, product, monkeypatch, tmp_path,
+):
+    import oc_backend
+    import oc_seat
+    import oc_seat_posture
+    from types import SimpleNamespace
+
+    store, room, originals, _, _ = three_part_world
+    scratch = tmp_path / "refusal"
+
+    monkeypatch.setattr(oc_seat, "prepare_launch_inputs", lambda *a, **k: {"requested_model": k["model"]})
+    monkeypatch.setattr(
+        oc_seat_posture, "choose_seat",
+        lambda **kw: SimpleNamespace(agent=kw["agent"], model=kw["model"], variant="xhigh", ladder=None, rung=None),
+    )
+
+    refused_engines = []
+
+    def refuse_all_models(**kw):
+        refused_engines.append(kw["engine"])
+        if kw["engine"] == "antigravity":
+            raise oc_backend.SeatError("Neon gate closed", oc_backend.EXIT_ERROR, code="neon_gate_closed")
+        raise oc_backend.SeatError("OpenCode pool capped", oc_backend.EXIT_ERROR, code="pool_at_limit")
+
+    monkeypatch.setattr(oc_seat, "dispatch_two_tx", refuse_all_models)
+
+    run1_started = []
+    wait_calls = []
+    real_wait = product.wait_for_digest
+
+    def tracked_wait(*args, **kw):
+        wait_calls.append(kw["chunk"])
+        return real_wait(*args, **kw)
+
+    monkeypatch.setattr(product, "wait_for_digest", tracked_wait)
+    # Fail fast if sequential base attempts to wait on part 0 before reaching part 2.
+    monkeypatch.setattr(
+        Room, "neon_input_turn",
+        lambda self, mid: {"ok": True, "data": {
+            "message_id": mid, "session_id": "agy-writer-0", "native_id": f"native:{mid}",
+            "generation": 1, "message_state": "passed",
+            "state": "not_known", "source": "neon_live",
+            "outcome": None, "replied_at": None, "error": None,
+            "reason": "waited on part 0 before part 2 refusal",
+        }},
+    )
+
+    def start_run1(store_arg, room_arg, **kw):
+        key = kw["key"]
+        run1_started.append(key)
+        if key.endswith(":2:m1"):
+            product.launch_writer(store_arg, room_arg, **kw)
+            return
+        if key.endswith(":dan:m1"):
+            _dan_m1(store_arg)
+            return
+        _chunk_m1(store_arg, product.parse_writer_key(key)["chunk"])
+
+    first = product.run(
+        store, env={}, scratch_root=scratch, start_writer=start_run1,
+        live_input=lambda *a: {},
+        capture_report=lambda *a: pytest.fail("run 1 must not capture after part 2 refusal"),
+    )
+    assert wait_calls == []
+    assert first["ok"] is False and first["code"] == 1
+    assert first["error_type"] == "StateRefused"
+    assert "Neon gate closed" in first["reason"] and "OpenCode pool capped" in first["reason"]
+    assert refused_engines == ["antigravity", "opencode"]
+    assert run1_started == [
+        f"hold-manager-writer:{OP}:2:0:m1",
+        f"hold-manager-writer:{OP}:2:dan:m1",
+        f"hold-manager-writer:{OP}:2:1:m1",
+        f"hold-manager-writer:{OP}:2:2:m1",
+    ]
+    for existing_key in run1_started[:3]:
+        assert room.message_by_key(existing_key)["ok"] is True
+    assert room.message_by_key(f"hold-manager-writer:{OP}:2:2:m1")["code"] == "not_found"
+    assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
+    reused_ids = {k: room.message_by_key(k)["data"]["id"] for k in run1_started[:3]}
+
+    # Five minutes later, parts 0, 1, and Dan have finished; run 2 reuses them and starts only part 2.
+    for idx in (0, 1):
+        (scratch / OP / "2" / str(idx) / "digest.md").write_text(
+            f"Digest {idx} for M-{originals[idx]['id']}.\n", encoding="utf-8",
+        )
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (f"agy-writer-{idx}",))
+    dan_path = scratch / OP / "2" / "dan" / "report.md"
+    dan_path.parent.mkdir(parents=True, exist_ok=True)
+    dan_path.write_text("**Dan report after retry.**\n", encoding="utf-8")
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='cc-dan-writer'")
+
+    run2_started = []
+
+    def start_run2(store_arg, room_arg, **kw):
+        key = kw["key"]
+        run2_started.append(key)
+        assert key == f"hold-manager-writer:{OP}:2:2:m1"
+        _chunk_m1(store_arg, 2)
+        (scratch / OP / "2" / "2" / "digest.md").write_text(
+            f"Digest 2 for M-{originals[2]['id']}.\n", encoding="utf-8",
+        )
+        with store_arg.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='agy-writer-2'")
+
+    captured = []
+    second = product.run(
+        store, env={}, scratch_root=scratch, start_writer=start_run2,
+        live_input=lambda *a: {},
+        capture_report=lambda text, op, parent: captured.append(text) or "[ap:RECRETRY]",
+    )
+    assert second["ok"] is True and second["code"] == 0
+    assert run2_started == [f"hold-manager-writer:{OP}:2:2:m1"]
+    assert wait_calls == [0, 1, 2, "dan"]
+    for existing_key, mid in reused_ids.items():
+        assert room.message_by_key(existing_key)["data"]["id"] == mid
+    assert len(captured) == 1
+    assert captured[0].index("Digest 0") < captured[0].index("Digest 1") < captured[0].index("Digest 2")
+    assert room.message_by_key(f"catch-up:{OP}")["data"]["ref"] == "[ap:RECRETRY]"
+
+
+def test_multi_part_one_partial_exits_terminal_without_touching_other_writers(
+    three_part_world, product, tmp_path,
+):
+    store, room, originals, _, _ = three_part_world
+    scratch = tmp_path / "partial"
+    started = []
+
+    def start(store_arg, room_arg, **kw):
+        key = kw["key"]
+        started.append(key)
+        if key.endswith(":dan:m1"):
+            dm1 = _dan_m1(store_arg)
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET live_state='running' WHERE id=?", (dm1["to"],))
+            return
+        chunk = product.parse_writer_key(key)["chunk"]
+        m1 = _chunk_m1(store_arg, chunk)
+        if chunk == 0:
+            (scratch / OP / "2" / "0" / "digest.md").write_text(
+                f"Digest 0 for M-{originals[0]['id']}.\n", encoding="utf-8",
+            )
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+        elif chunk == 1:
+            with store_arg.write("state") as tx:
+                tx.execute(
+                    "UPDATE messages SET state='returned', returned_why='session_deleted' WHERE id=?",
+                    (m1["id"],),
+                )
+        else:
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET live_state='running' WHERE id=?", (m1["to"],))
+
+    result = product.run(
+        store, env={}, scratch_root=scratch, start_writer=start,
+        live_input=lambda *a: {},
+        capture_report=lambda *a: pytest.fail("terminal PARTIAL on part 1 must never capture"),
+    )
+    assert started == [
+        f"hold-manager-writer:{OP}:2:0:m1",
+        f"hold-manager-writer:{OP}:2:dan:m1",
+        f"hold-manager-writer:{OP}:2:1:m1",
+        f"hold-manager-writer:{OP}:2:2:m1",
+    ]
+    assert result["ok"] is False and result["code"] == 2
+    assert result["reason"] == "writer input cannot complete"
+    assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
+    assert all(_row(store, orig["id"])["state"] == "waiting" for orig in originals)
+    # Other writers (part 2 and Dan) stay running untouched; no stop, cancel, close or cleanup is sent.
+    for sid in ("agy-writer-2", "cc-dan-writer"):
+        sess = room.session(sid, live=False)["data"]
+        assert sess["live_state"] == "running"
+        assert sess["stop_kind"] is None
+        assert sess["explicit_closed"] is None
+    actor_keys = [r["key"] for r in room.messages(sender=product.ACTOR)["items"]]
+    assert sorted(actor_keys) == sorted(started)
+    reconcile = product.reconcile_catch_up(
+        store, room=room,
+        unit_reader=lambda: {"ok": True, "load_state": "loaded", "active_state": "failed", "sub_state": "failed"},
+        launch_unit=lambda cmd: pytest.fail("failed unit with chunk-0 M1 waits for explicit Retry"),
+    )
+    assert reconcile["ok"] is True and reconcile["action"] == "none"
+
+
