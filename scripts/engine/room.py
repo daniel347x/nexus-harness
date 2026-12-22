@@ -310,7 +310,7 @@ def _opencode_live_not_known(
 #   id=engine-room@_read_opencode_live_state,
 #   slice_labels=opc-room-api,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Off-snapshot live OpenCode session read behind Room.session(live=True) and Room.opencode_live_context: fetches newest 10 assistant messages, optional n=1 type=idle for session-wide unanchored last_turn_outcome, and exact session Location plus scoped model limits; per-input messages.native_id turn correlation lives beside it in _read_opencode_input_turn / Room.opencode_input_turn.,
+#   comment=Off-snapshot live OpenCode session read behind Room.session(live=True) and Room.opencode_live_context: fetches newest 10 assistant messages, optional n=1 type=idle called only when turn == 'idle' (Room.session and _project_session_view suppress idle_since and last_turn_outcome when turn != 'idle'), and exact session Location plus scoped model limits; per-input messages.native_id turn correlation lives beside it in _read_opencode_input_turn / Room.opencode_input_turn.,
 # ]
 def _read_opencode_live_state(
     session_id: str,
@@ -612,7 +612,41 @@ def _read_opencode_live_state(
         "tokens": valid_tokens,
         "live_context": live_context,
         "last_turn_outcome": last_turn_outcome,
+        "assistant_error": asst_err,
     }
+
+
+def _project_opencode_turn_live(
+    turn: str,
+    oc_live: dict[str, Any] | None,
+) -> tuple[float | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Gate OpenCode idle_since and last_turn_outcome on UP-04 session-wide turn state ([ap:7VG0E5] rev 2)."""
+    tokens = oc_live.get("tokens") if isinstance(oc_live, dict) else None
+    live_context = oc_live.get("live_context") if isinstance(oc_live, dict) else None
+    if turn == "running":
+        return None, tokens, live_context, None
+    if turn == "not known":
+        asst_err = oc_live.get("assistant_error") if isinstance(oc_live, dict) else None
+        reason = "OpenCode active session list unavailable (turn is not known)"
+        if isinstance(asst_err, str) and asst_err:
+            reason = f"{reason}; {asst_err}"
+        return (
+            None,
+            tokens,
+            live_context,
+            {
+                "state": "not_known",
+                "source": "opencode_live",
+                "outcome": None,
+                "id": None,
+                "at": None,
+                "error": None,
+                "reason": reason,
+            },
+        )
+    idle_since = oc_live.get("idle_since") if isinstance(oc_live, dict) else None
+    last_turn_outcome = oc_live.get("last_turn_outcome") if isinstance(oc_live, dict) else None
+    return idle_since, tokens, live_context, last_turn_outcome
 
 
 # @beacon[
@@ -1495,7 +1529,7 @@ class Room:
     #   id=engine-room@Room._neon_turn,
     #   slice_labels=opc-room-api,opc-neon-host,
     #   kind=ast,
-    #   comment=Derives Neon session-level turn (prompt open / no prompt open / not known) and neon_reply last_turn_outcome from current-generation messages.replied_at and reply_error written by sessions.record_output; per-input Neon turn reads live in Room.neon_input_turn.,
+    #   comment=Sole Neon turn-and-outcome projection (shared by Room.recipient_disposition on both live=True and live=False): derives prompt open / no prompt open / not known from current-generation messages, suppresses last_turn_outcome while turn == 'prompt open' (or when stopped with an open passed input), returns not_known (source='neon_live') when alive with uncertain passing/not-known input, and preserves post-crash ended-turn inspection; per-input Neon turn reads live in Room.neon_input_turn.,
     # ]
     def _neon_turn(
         self,
@@ -1515,19 +1549,36 @@ class Room:
             (row["id"], row["generation"]),
             tx=reader,
         )
+        has_open_passed = any(
+            item["state"] == "passed" and item["replied_at"] is None
+            for item in rows
+        )
         if proc_state != "alive":
             turn = "not known"
+            if has_open_passed:
+                return turn, None
         else:
+            has_uncertain_input = any(
+                item["state"] == "not known"
+                or (item["state"] == "passing" and item["marked_at"] is not None)
+                for item in rows
+            )
+            if has_uncertain_input:
+                return (
+                    "not known",
+                    {
+                        "state": "not_known",
+                        "source": "neon_live",
+                        "outcome": None,
+                        "id": None,
+                        "at": None,
+                        "error": None,
+                        "reason": "current-generation Neon input is passing or not known (turn is not known)",
+                    },
+                )
+            if has_open_passed:
+                return "prompt open", None
             turn = "no prompt open"
-            for item in rows:
-                if item["state"] == "not known" or (item["state"] == "passing" and item["marked_at"] is not None):
-                    turn = "not known"
-                    break
-            else:
-                for item in rows:
-                    if item["state"] == "passed" and item["replied_at"] is None:
-                        turn = "prompt open"
-                        break
 
         replied_rows = [
             item
@@ -1610,13 +1661,9 @@ class Room:
                     oc_live = (
                         opencode_live_state
                         if opencode_live_loaded
-                        else _read_opencode_live_state(sid, exclude_message_id=None, include_idle=True)
+                        else _read_opencode_live_state(sid, exclude_message_id=None, include_idle=(turn == "idle"))
                     )
-                    if isinstance(oc_live, dict):
-                        idle_since = oc_live.get("idle_since")
-                        tokens = oc_live.get("tokens")
-                        live_context = oc_live.get("live_context")
-                        last_turn_outcome = oc_live.get("last_turn_outcome")
+                    idle_since, tokens, live_context, last_turn_outcome = _project_opencode_turn_live(turn, oc_live)
             elif engine == "antigravity":
                 turn, last_turn_outcome = self._neon_turn(
                     row,
@@ -2168,7 +2215,7 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,opc-opencode-sessions,
     #   kind=ast,
-    #   comment=Read one session by primary key with current non-secret lifecycle and birth facts, the cause helper and one purge-state primary-key read. Preserve three-value process, owed work, message overlays, session-wide OpenCode turn via _read_opencode_active (uncorrelated with messages.native_id), Neon turn via _neon_turn, and off-transaction OpenCode context without fabricated defaults or retired fields; per-input Neon turn reads live in Room.neon_input_turn(message_id) while Room.session keeps session-level _neon_turn.,
+    #   comment=Read one session by primary key with current non-secret lifecycle and birth facts, the cause helper and one purge-state primary-key read. Preserve three-value process, owed work, message overlays, session-wide OpenCode turn via _read_opencode_active (suppressing idle_since and last_turn_outcome while turn == 'running', and projecting idle_since=None with last_turn_outcome=not_known when turn == 'not known'), Neon turn via _neon_turn, and off-transaction OpenCode context without fabricated defaults or retired fields; per-input Neon turn reads live in Room.neon_input_turn(message_id) while Room.session keeps session-level _neon_turn.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
@@ -2221,7 +2268,8 @@ class Room:
                 turn = "running"
             else:
                 turn = "idle"
-            oc_live = _read_opencode_live_state(sid, exclude_message_id=None, include_idle=True)
+            oc_live = _read_opencode_live_state(sid, exclude_message_id=None, include_idle=(turn == "idle"))
+            idle_since, tokens, live_context, last_turn_outcome = _project_opencode_turn_live(turn, oc_live)
             shows = _session_shows(
                 engine, data["process"], turn, data["waiting_rings"],
                 stop_kind=data["stop_kind"],
@@ -2229,10 +2277,10 @@ class Room:
             )
             data.update({
                 "turn": turn,
-                "idle_since": oc_live.get("idle_since"),
-                "tokens": oc_live.get("tokens"),
-                "live_context": oc_live.get("live_context"),
-                "last_turn_outcome": oc_live.get("last_turn_outcome"),
+                "idle_since": idle_since,
+                "tokens": tokens,
+                "live_context": live_context,
+                "last_turn_outcome": last_turn_outcome,
                 "shows": shows,
             })
 
@@ -3805,7 +3853,7 @@ class Room:
     #   id=engine-room@Room.recipient_disposition,
     #   slice_labels=opc-room-api,opc-mail,opc-data-questions,
     #   kind=ast,
-    #   comment=Sole delivery-aware Room disposition reader delegating structural eligibility to engine.msg.worker.inspect_recipient and projecting active operations.flood_holds via FloodGuard.active_hold_summary (including empty piles): overrides non-terminal disposition to flood_held/flood_global_stop (deliverable_now=False, action_needed='release_flood_hold', preserving underlying blocking_state), validates recipient and delivery, projects holder_state and scheduled_period_s, and reports orthogonal last_turn_failed advisories.,
+    #   comment=Sole delivery-aware Room disposition reader delegating structural eligibility to engine.msg.worker.inspect_recipient and projecting active operations.flood_holds via FloodGuard.active_hold_summary (including empty piles): overrides non-terminal disposition to flood_held/flood_global_stop (deliverable_now=False, action_needed='release_flood_hold', preserving underlying blocking_state), validates recipient and delivery, projects holder_state and scheduled_period_s, and derives orthogonal last_turn_failed advisories solely from the unified Room._neon_turn / Room.session projection (duplicate Neon SQL deleted).,
     # ]
     @_query
     def recipient_disposition(
@@ -3869,24 +3917,16 @@ class Room:
 
             advisories: list[str] = []
             if holder_state is not None and holder_state.get("purge_state") != "purged":
-                if holder_state.get("engine") == "antigravity" and holder_state.get("generation") is not None:
-                    latest_reply: sqlite3.Row | None = None
-                    for st in ("passed", "not known"):
-                        rows = self._sql_read(
-                            "SELECT id, reply_error FROM messages INDEXED BY idx_messages_passed_to_state "
-                            "WHERE passed_to = ? AND state = ? AND generation = ? AND replied_at IS NOT NULL "
-                            "ORDER BY id DESC LIMIT 1",
-                            (holder_state["id"], st, holder_state["generation"]),
-                            tx=reader,
-                        )
-                        if rows and (latest_reply is None or int(rows[0]["id"]) > int(latest_reply["id"])):
-                            latest_reply = rows[0]
-                    if latest_reply is not None and latest_reply["reply_error"] is not None:
-                        advisories.append("last_turn_failed")
                 lto = holder_state.get("last_turn_outcome")
+                if not live_enabled and holder_row is not None and holder_state.get("engine") == "antigravity":
+                    _, lto = self._neon_turn(
+                        holder_row,
+                        holder_state["process"],
+                        reader=reader,
+                        include_outcome_when_not_alive=True,
+                    )
                 if lto == "failed" or (isinstance(lto, Mapping) and lto.get("outcome") == "failed"):
-                    if "last_turn_failed" not in advisories:
-                        advisories.append("last_turn_failed")
+                    advisories.append("last_turn_failed")
 
             return self._answer(
                 data={

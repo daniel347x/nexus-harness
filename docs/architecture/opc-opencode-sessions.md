@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-opencode-sessions`.
 **Related diagrams:** [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [PTY daemon](opc-pty.md) (`opc-pty`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`), [runtime compatibility](opc-runtime-compat.md) (`opc-runtime-compat`), [proxy and plugins](opc-proxy-plugins.md) (`opc-proxy-plugins`), [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`).
-**Status:** After `[ap:KAP9LR]` rev 1 over Before `978a31df3` and carrier integration `d2f3e6e7c`: §2 adds `Room.opencode_input_turn(message_id)`, reading inbox first and correlating `messages.native_id` with the descending native message stream outside the state snapshot. Existing session-wide turn, context, outcome and bulk reads are unchanged. Preserves Programs rev 6 canonical effort / selected-session Location discovery / Model.Ref+204 switch, Context Split A, and published Split B failure router/emitter, and carries `[ap:B4PRIO]` rev 2.1 role-matched launch doctrine through the one native `launch-doctrine` InstructionEntry owner with the shared outside-home worker Location. **Stop path & stop-act After:** locked [ap:4OSGL7] rev 3 (lock [ap:RHRGEO]) adds Core state step 18 `session_stop_receipts` (writer floor 18 / reader floor 17): an exact OpenCode self-close records the accepted Core stop and the adapter's actual no-abort disposition; external close still calls `oc_interrupt` and records its actual HTTP outcome, with no pending-receipt completion pass. Locked [ap:MTAN2E] rev 2 (lock [ap:30EQI7]) appends data-only state step 19 (backfilling stopped OpenCode rows to `stop_act_generation = 0`, floors 19/19): OpenCode `cause='act'` stops record `stop_act_generation = 0`, `sessions.ended_by_act` reads `stop_act_generation == 0` strictly independently of `live_state`, `oc_lifecycle.run_pass` Phase 1 settles reconciled-running act-stopped rows absent from `UP-04` `/api/session/active` (re-checked inside `Store.write('state')`; unreachable stays `not known`), and `oc_seat.resume_session` + admitting `mark_running(reconcile=False)` clear `stop_act_generation = NULL` from both `stopped` and reconciled-`running` rows. Source publication, installation and resident activation remain separate. Existing account-switch seam `[ap:UC8EUD]` retains its own changed-dependency review.
+**Status:** After `[ap:KAP9LR]` rev 1 over Before `978a31df3` and carrier integration `d2f3e6e7c` plus locked `[ap:7VG0E5]` rev 2 (`[ap:3DT500]`, lock `[ap:RJDWX3]`): §2 adds `Room.opencode_input_turn(message_id)`, reading inbox first and correlating `messages.native_id` with the descending native message stream outside the state snapshot, and gates session-wide `last_turn_outcome` and `idle_since` in `Room.session` / `_project_session_view` strictly on `UP-04` `turn` (`running` → `None` with `include_idle=False`, `not known` → `not_known` / `None` with `include_idle=False`, `idle` → newest `SessionMessage.Idle` with one Tolerated line for shutdown-without-idle). Preserves Programs rev 6 canonical effort / selected-session Location discovery / Model.Ref+204 switch, Context Split A, and published Split B failure router/emitter, and carries `[ap:B4PRIO]` rev 2.1 role-matched launch doctrine through the one native `launch-doctrine` InstructionEntry owner with the shared outside-home worker Location. **Stop path & stop-act After:** locked [ap:4OSGL7] rev 3 (lock [ap:RHRGEO]) adds Core state step 18 `session_stop_receipts` (writer floor 18 / reader floor 17): an exact OpenCode self-close records the accepted Core stop and the adapter's actual no-abort disposition; external close still calls `oc_interrupt` and records its actual HTTP outcome, with no pending-receipt completion pass. Locked [ap:MTAN2E] rev 2 (lock [ap:30EQI7]) appends data-only state step 19 (backfilling stopped OpenCode rows to `stop_act_generation = 0`, floors 19/19): OpenCode `cause='act'` stops record `stop_act_generation = 0`, `sessions.ended_by_act` reads `stop_act_generation == 0` strictly independently of `live_state`, `oc_lifecycle.run_pass` Phase 1 settles reconciled-running act-stopped rows absent from `UP-04` `/api/session/active` (re-checked inside `Store.write('state')`; unreachable stays `not known`), and `oc_seat.resume_session` + admitting `mark_running(reconcile=False)` clear `stop_act_generation = NULL` from both `stopped` and reconciled-`running` rows. Source publication, installation and resident activation remain separate. Existing account-switch seam `[ap:UC8EUD]` retains its own changed-dependency review.
 
 OpenCode runs as its own WSL background service (`opencode serve`, loopback origin from `config/transport_routes.json` `opencode_base`, Basic auth from `~/.config/opencode/service.json`). Companion scripts address it solely through `scripts/oc_client.py` (mutations/prompts/live probes) and `scripts/opencode_records.py` (pure conversation/usage decoding), while every managed-state fact lives in `engine.sqlite3` (`Room`).
 
@@ -99,16 +99,16 @@ flowchart TB
     subgraph OC_LIVE["OpenCode Native API (:4096 · pinned in oc_upgrade_checks.py UP-03/UP-04/UP-13)"]
         ACT_API["GET /api/session/active<br/>in-memory active session ID map (session-wide only)"]
         INBOX_API["GET /api/session/{id}/inbox via oc_client.oc_inbox<br/>pending unpromoted prompts (checked FIRST for monotonic per-input turn read)"]
-        MSG_API["GET /api/session/{id}/message?order=desc&type=assistant&limit=10 (context)<br/>GET /api/session/{id}/message?order=desc&type=idle&limit=1 (unanchored session outcome)<br/>GET /api/session/{id}/message?order=desc&limit=200 (unfiltered seq-ordered pages, stop on native_id)"]
+        MSG_API["GET /api/session/{id}/message?order=desc&type=assistant&limit=10 (context)<br/>GET /api/session/{id}/message?order=desc&type=idle&limit=1 (only when UP-04 turn == 'idle')<br/>GET /api/session/{id}/message?order=desc&limit=200 (unfiltered seq-ordered pages, stop on native_id)"]
         SESSION_API["GET /api/session/{id} via existing oc_session<br/>validated exact ID · current native location.directory"]
         MOD_API["GET /api/model?location[directory]=… via existing oc_models<br/>native directory unchanged · exact executed (providerID, id) · limit.input & limit.context"]
     end
 
     subgraph ROOM_A["Single Live (b) Authority · scripts/engine/room.py (never stored in SQLite)"]
         ACT_H["_read_opencode_active()<br/>session-wide turn (running | idle | not known) for Room.session & bulk lists"]
-        LIVE_H["_read_opencode_live_state(sid, exclude_message_id, include_idle)<br/>off-snapshot context & unanchored last_turn_outcome"]
+        LIVE_H["_read_opencode_live_state(sid, exclude_message_id, include_idle=(turn=='idle'))<br/>off-snapshot context & UP-04-gated session-wide last_turn_outcome / idle_since"]
         TURN_H["_read_opencode_input_turn(sid, native_id)<br/>off-snapshot: oc_inbox first -> in_inbox; else desc seq /message until user(id=native_id)<br/>-> turn_open (no later idle) | turn_ended(first idle after user) | not_known"]
-        EXTR["Room.session(sid, live=True) · Room.opencode_live_context(sid, before=...)<br/>Room.opencode_input_turn(message_id) (PK snapshot -> off-snapshot native correlation)<br/>(Neon per-input/turn already uses Room._neon_turn + messages.replied_at)"]
+        EXTR["Room.session(sid, live=True) · Room.opencode_live_context(sid, before=...)<br/>Room.opencode_input_turn(message_id) (PK snapshot -> off-snapshot native correlation)<br/>(Neon session-wide turn/outcome & advisories share the one Room._neon_turn owner)"]
     end
 
     subgraph CALLERS_A["Converged Consumers"]
@@ -129,7 +129,22 @@ flowchart TB
     EXTR --> AWAY_C
 ```
 
-The new single-input read stores nothing. It closes its messages/sessions PK snapshot before HTTP, returns `in_inbox` immediately for a pending input, and otherwise pages unfiltered native messages in descending sequence order until the exact user ID. The nearest subsequent `idle` supplies that input's turn outcome, including shared native turn boundaries for coalesced steer inputs. Shutdown without an `idle` remains `turn_open`; missing or unreadable facts return `not_known` with a reason. The per-input consumer edge is an interface available for later product work, not an implemented BDPNHH consumer.
+```mermaid
+flowchart TB
+    ACT["UP-04 GET /api/session/active -> _read_opencode_active()<br/>turn: running | idle | not known"]
+    RUN["turn == 'running'<br/>_read_opencode_live_state(include_idle=False)<br/>live_context & tokens kept · idle_since = None · last_turn_outcome = None"]
+    IDLE["turn == 'idle'<br/>_read_opencode_live_state(include_idle=True): n=10 assistant + n=1 idle<br/>idle_since = newest_completed_s · last_turn_outcome = newest Idle (or assistant error)"]
+    UNK["turn == 'not known'<br/>_read_opencode_live_state(include_idle=False)<br/>idle_since = None · last_turn_outcome = not_known"]
+    INPUT["Room.opencode_input_turn(message_id) (unchanged)<br/>exact per-input correlation via oc_inbox + desc unfiltered /message"]
+
+    ACT -->|"running"| RUN
+    ACT -->|"idle"| IDLE
+    ACT -->|"not known"| UNK
+```
+
+Session-wide `Room.session(live=True).last_turn_outcome` is an ended-turn observation gated strictly on `UP-04` `turn` (`running` suppresses stale prior outcomes and `idle_since` without fetching `type=idle`; `not known` returns explicit `not_known`; `idle` returns the newest ended-turn outcome). Tolerated (`[ap:UD010Y]`): after a server shutdown leaves a newer turn without an `idle` row (or in the brief race between `UP-04` and `/message`), session-wide `Room.session` may still display the prior ended turn's `SessionMessage.Idle`; exact per-input turn correlation lives on `Room.opencode_input_turn(message_id)`.
+
+The single-input read stores nothing. It closes its messages/sessions PK snapshot before HTTP, returns `in_inbox` immediately for a pending input, and otherwise pages unfiltered native messages in descending sequence order until the exact user ID. The nearest subsequent `idle` supplies that input's turn outcome, including shared native turn boundaries for coalesced steer inputs. Shutdown without an `idle` remains `turn_open`; missing or unreadable facts return `not_known` with a reason. The per-input consumer edge is an interface available for later product work, not an implemented BDPNHH consumer.
 
 ## 3. Stop-gated OpenCode restart (`F8` · `opencode_server.py` · `oc-opencode-restart.{service,timer}`)
 
