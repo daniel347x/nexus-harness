@@ -245,7 +245,7 @@ SQLite cannot change a `CHECK` in place, and foreign keys must be switched outsi
 
 ## 4. `sessions.row` ownership, sole F1 X1 birth writer, and converged `Room` readers
 
-`sessions.row` is an additive nullable `TEXT` column added in `STATE_SCHEMA` step 2 (`scripts/engine/state/schema.py:188`, zero SQL default), excluded from `sessions._CORE_SESSION_COLUMNS`, and assigned by Design §12.3 to `F1` (`store_modules = []`, executing inside `sessions.start`'s enclosing `"state"` transaction). Zero core predicates in `scripts/engine/state/` read `sessions.row`. `scripts/engine/login/fillers.py` validates and writes `row` beside `context_target` once at `mode == 'start'` across all three engines (immutable on resume, honest `NULL` when omitted — with Split A wiring `oc_standing.py` `hand_over`/`recover` to pass validated optional `config/standing_roles.toml` `context_target`, `[role.inbox] = 0.30`, into that same birth writer without backfilling older standing holders), and every `sessions.row` and held-input reader — including F1's own `X1` resume, `X3`/`X4` held-input, and `X15` resolve hooks — reads strictly through `Room.over(store)` on the active transaction or read snapshot (`Room.session(..., tx=reader_tx, live=False)` and `Room.messages(..., tx=reader_tx)`):
+`sessions.row` is an additive nullable `TEXT` column added in `STATE_SCHEMA` step 2 (`scripts/engine/state/schema.py:188`, zero SQL default), excluded from `sessions._CORE_SESSION_COLUMNS`, and assigned by Design §12.3 to `F1` (`store_modules = []`, executing inside `sessions.start`'s enclosing `"state"` transaction). Zero core predicates in `scripts/engine/state/` read `sessions.row`. `scripts/engine/login/fillers.py` validates and writes `row` beside `context_target` once at `mode == 'start'` across all three engines (immutable on resume, honest `NULL` when omitted — with Split A wiring `oc_standing.py` `hand_over`/`recover` to pass validated optional `config/standing_roles.toml` `context_target`, `[role.inbox] = 0.30`, into that same birth writer without backfilling older standing holders), and every `sessions.row` reader — including F1's own `X1` resume gate (`_check_claude_gate`, which keeps `HELD_TO_SUBSCRIPTION_ROOM_ROWS = {"RESEARCH.explain"}` subscription-only; the one-input-per-generation hold `X3`/`X4 send`/`X15` is deleted per `[ap:DDYLG4]` rev 3 / `[ap:GJKLY3]`) — reads strictly through `Room.over(store)` on the active transaction (`Room.session(..., tx=reader_tx, live=False)`):
 
 ```mermaid
 flowchart LR
@@ -261,11 +261,10 @@ flowchart LR
 
     subgraph ROOM_API["Single Authorized Read API: scripts/engine/room.py (Room)"]
         ROOM_SESS["Room.session(sid, tx=reader_tx, live=False)<br/>projects 51 non-secret cols incl. row/app_act/stop_note/engine/generation/login*<br/>over active Tx or _SnapshotTx"]
-        ROOM_MSG["Room.messages(passed_to, state, generation, limit, tx=reader_tx)<br/>indexed over idx_messages_passed_to_state (passed / not known)"]
     end
 
     subgraph READERS["All sessions.row Readers Converged Through Room"]
-        F1_R["F1 X1 resume (_check_claude_gate) · X3/X4 (_check_held_generation_one_input) · X15 (x15_hook)<br/>read sessions.row & held-input messages strictly via Room.over(store) on active tx/snapshot"]
+        F1_R["F1 X1 resume (_check_claude_gate)<br/>reads sessions.row strictly via Room.over(store) on active tx (X3/X4 send/X15 one-input hold deleted)"]
         F4_R["F4 oc_optimizer & engine/optimizer/store.py<br/>ANALYST.{wallclock,tower,veto} guards"]
         F3_R["F3 background_seat_policy<br/>one-hop parent_row check (oc_seat, oc_desk, desk/store)"]
         DISP["Room clients: manager-v2/reader.py::session_meta · oc_seat.cmd_info<br/>oc_room · oc_telemetry · oc_view_sources"]
@@ -275,7 +274,6 @@ flowchart LR
     TOML -. "matches Design §3.1" .-> BIRTH
     BIRTH --> ROOM_SESS
     ROOM_SESS --> F1_R & F4_R & F3_R & DISP
-    ROOM_MSG --> F1_R
 ```
 
 ## 5. `programs.title` ownership, single writer module, and converged `Room` readers

@@ -3190,7 +3190,6 @@ def _seed_steer_resend_attempt(store, *, state="not known", engine="opencode"):
         ("anonymous", "no_identity"), ("outsider", "no_authority"),
         ("waiting", "invalid_state"), ("missing", "not_found"), ("bad_id", "invalid_argument"),
         ("antigravity", "generation_held_neon_not_known"),
-        ("claude", "generation_held_to_subscription_room"),
     ],
 )
 def test_steer_resend_preserves_named_core_refusals(tmp_path, capsys, case, code):

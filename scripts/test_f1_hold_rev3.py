@@ -340,6 +340,11 @@ def test_p2_one_input_hold_deleted_whole_and_other_protections_preserved(tmp_pat
     cfg = _write_cfg(tmp_path)
     store = _open_store(tmp_path, "p2.sqlite3")
     try:
+        with store.write("neon_gate") as tx:
+            tx.execute(
+                "INSERT INTO neon_gate (id, state, set_at, set_by, version) "
+                "VALUES (1, 'open', '2026-12-21T00:00:00Z', 'cc-test-seed', 1)"
+            )
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx,
@@ -405,6 +410,9 @@ def test_p2_one_input_hold_deleted_whole_and_other_protections_preserved(tmp_pat
             async def drain(self) -> None:
                 return None
 
+        async def _connect() -> None:
+            return None
+
         h = host_mod.Host(root=tmp_path / "host", socket_path=tmp_path / "host.sock", engine_store=store)
 
         async def _run_send() -> dict[str, Any]:
@@ -413,28 +421,29 @@ def test_p2_one_input_hold_deleted_whole_and_other_protections_preserved(tmp_pat
                 execution_id="cc-exp",
                 sid="native-cc-exp",
                 generation=1,
-                cwd=str(tmp_path),
-                model="anthropic/claude-opus-5-5",
-                effort="high",
-                spool_path=tmp_path / "spool.bin",
-                run_dir=tmp_path / "run",
-                process=types.SimpleNamespace(returncode=None, pid=4242, stdin=_FakeStdin()),
+                applied_model="anthropic/claude-opus-5-5",
+                spool_path=str(tmp_path / "spool.bin"),
+                run_dir=str(tmp_path / "run"),
+                process=types.SimpleNamespace(returncode=None, pid=4242, stdin=_FakeStdin(), connect=_connect),
             )
             sess.ready = True
             sess.input_stream_known = True
             writer_task = asyncio.create_task(sess.writer())
             try:
-                return await sess.send(
-                    generation=1,
-                    message_id=m2["id"],
-                    native_id="nat-p2-2",
-                    witness={"pid": 777, "pid_start": 888, "boot_id": "boot-f1-rev3"},
-                    text="second input frame",
-                    delivery="steer",
+                return await asyncio.wait_for(
+                    sess.send(
+                        generation=1,
+                        message_id=m2["id"],
+                        native_id="nat-p2-2",
+                        witness={"pid": 777, "pid_start": 888, "boot_id": "boot-f1-rev3"},
+                        text="second input frame",
+                        delivery="steer",
+                    ),
+                    timeout=5.0,
                 )
             finally:
                 sess.writes.put_nowait(None)
-                await writer_task
+                await asyncio.wait_for(writer_task, timeout=5.0)
 
         try:
             send_res = asyncio.run(_run_send())
@@ -444,7 +453,7 @@ def test_p2_one_input_hold_deleted_whole_and_other_protections_preserved(tmp_pat
         assert len(written_frames) == 1
 
         # Manager, manager_fork, and note_writer subscription-only policies remain intact.
-        metrics = {"five_hour": 0.1, "seven_day": 0.99, "extra_usage_enabled": True}
+        metrics = {"seven_day_utilization": 0.99, "max_window_utilization": 0.99, "extra_usage_room": True}
         assert accounts.subscription_eligibility(metrics, seven_day_limit=0.97, role="manager")["subscription_only"] is True
         assert accounts.subscription_eligibility(metrics, seven_day_limit=0.97, role="manager_sub")["subscription_only"] is True
         assert accounts.subscription_eligibility(metrics, seven_day_limit=0.97, role="manager_fork")["subscription_only"] is True

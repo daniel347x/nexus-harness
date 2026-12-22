@@ -1,4 +1,4 @@
-"""Unit 3 · 3l · F1 `login` Store module, accounts, fillers (X1/X3/X4/X13/X15), Room readers, and Host verbs."""
+"""Unit 3 · 3l · F1 `login` Store module, accounts, fillers (X1/X4/X13), Room readers, and Host verbs."""
 from __future__ import annotations
 
 import asyncio
@@ -508,13 +508,14 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
         store.close()
 
 
-def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path) -> None:
+def test_f1_x4_x13_fillers_and_renew_login_records_signin(tmp_path: Path) -> None:
     cfg = _write_cfg(tmp_path)
     reg = _write_registry(tmp_path)
     store = _make_store(tmp_path)
     try:
         exts = identity.load_extension_fillers()
-        x3 = dict(exts.hooks_for("X3"))["F1"]
+        assert {p for p, _ in exts.hooks_for("X3")} == {"F5"}
+        assert {p for p, _ in exts.hooks_for("X15")} == set()
         x4 = dict(exts.hooks_for("X4"))["F1"]
 
         # X4 unconditional initialize check (email casefold SHA-256 + byte-for-byte org UUID).
@@ -544,7 +545,7 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
             )
         assert missing_key.value.code == "initialize_identity_missing"
 
-        # Seed held-row session + one passed/not-known message -> X3 & X15 both refuse generation_held_to_subscription_room.
+        # Seed RESEARCH.explain session and verify X13 keyed wire refusal notice (one-input X3/X15 hold deleted per [ap:DDYLG4] rev 3).
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx,
@@ -558,57 +559,6 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
                 start_args={"row": "RESEARCH.explain"},
                 preflight=_ok_preflight(cfg),
             )
-            msg1, _ = state_messages.insert_message(
-                tx,
-                kind="ask",
-                sender="cc-mgr",
-                to="cc-exp",
-                body="first",
-                delivery="queue",
-                record=None,
-                reply_to=None,
-                supersedes=None,
-                carry_of=None,
-                wake="now",
-                door=None,
-                key="test:exp:1",
-            )
-            tx.execute(
-                "UPDATE messages SET state = 'not known', passed_to = 'cc-exp', generation = 1 WHERE id = ?",
-                (msg1["id"],),
-            )
-            msg2, _ = state_messages.insert_message(
-                tx,
-                kind="ask",
-                sender="cc-mgr",
-                to="cc-exp",
-                body="second",
-                delivery="queue",
-                record=None,
-                reply_to=None,
-                supersedes=None,
-                carry_of=None,
-                wake="now",
-                door=None,
-                key="test:exp:2",
-            )
-            with pytest.raises(StateRefused) as x3_exc:
-                x3(
-                    tx,
-                    message={"id": msg2["id"]},
-                    session={"id": "cc-exp", "engine": "claude", "generation": 1},
-                    generation=1,
-                )
-            assert x3_exc.value.code == "generation_held_to_subscription_room"
-
-            mgr_env = {
-                "CC_CONTEXT_EXECUTION_ID": "cc-mgr",
-                "CC_CONTEXT_GENERATION": "1",
-                "CC_CONTEXT_BINDING": "bind-cc-mgr",
-            }
-            with pytest.raises(StateRefused) as x15_exc:
-                state_messages.resolve_not_known(tx, id=msg1["id"], action="resend", caller="cc-mgr", env=mgr_env)
-            assert x15_exc.value.code == "generation_held_to_subscription_room"
 
             # X13 keyed wire refusal notice via sessions.record_output -> birth-column target (unparented worker -> role:primary), idempotent.
             tx.execute(
@@ -1008,32 +958,24 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
         store.close()
 
 
-def test_f1_t1_room_seams_x1_resume_x3_claim_x4_snapshot_and_x15_resolve(
+def test_f1_t1_room_seam_x1_resume_reads_through_room_and_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Stage 2 T1: X1 resume, X3 claim (pass_one), X4 send (_SnapshotTx), and X15 resolve all read through Room in-tx and fail closed."""
-    from engine.msg import worker as msg_worker
-    from engine.room import _SnapshotTx
+    """Stage 2 T1: F1 X1 resume reads sessions.row & login through Room in-tx and fails closed on unknown_coverage."""
     from engine.state import resume_write_modules
 
     cfg = _write_cfg(tmp_path, claude_max_seats=10)
     store = _make_store(tmp_path)
     try:
-        # Spy delegates to real production Room.session and Room.messages so we prove real Room usage with zero substitute logic.
+        # Spy delegates to real production Room.session to prove real Room usage with zero substitute logic.
         room_calls: list[tuple[str, str, type, bool | None]] = []
         orig_session = Room.session
-        orig_messages = Room.messages
 
         def spy_session(self: Room, session_id: str, *, tx=None, live: bool = True):
             room_calls.append(("session", session_id, type(tx), live))
             return orig_session(self, session_id, tx=tx, live=live)
 
-        def spy_messages(self: Room, **kw):
-            room_calls.append(("messages", f"{kw.get('passed_to')}:{kw.get('state')}:g{kw.get('generation')}:l{kw.get('limit')}", type(kw.get("tx")), None))
-            return orig_messages(self, **kw)
-
         monkeypatch.setattr(Room, "session", spy_session)
-        monkeypatch.setattr(Room, "messages", spy_messages)
 
         # Birth real sessions through production sessions.start + F1 X1 (zero SQL row seeding for sessions.row).
         with store.write(start_write_modules()) as tx:
@@ -1054,10 +996,6 @@ def test_f1_t1_room_seams_x1_resume_x3_claim_x4_snapshot_and_x15_resolve(
                 "WHERE id = 'cc-held'"
             )
 
-        exts = identity.load_extension_fillers()
-        x3 = dict(exts.hooks_for("X3"))["F1"]
-        x4 = dict(exts.hooks_for("X4"))["F1"]
-
         # --- (A) X1 resume: expect_login CAS + Room.session(tx=Tx, live=False) ---
         room_calls.clear()
         with pytest.raises(StateRefused) as moved_exc:
@@ -1074,7 +1012,7 @@ def test_f1_t1_room_seams_x1_resume_x3_claim_x4_snapshot_and_x15_resolve(
         assert moved_exc.value.code == "login_moved"
         assert any(c[0] == "session" and c[1] == "cc-held" and c[3] is False for c in room_calls)
 
-        # Advance to generation 2 cleanly so generation 1 messages can test older-generation exclusion.
+        # Advance to generation 2 cleanly on matching expect_login.
         with store.write(resume_write_modules()) as tx:
             state_sessions.next_generation(
                 tx,
@@ -1085,142 +1023,8 @@ def test_f1_t1_room_seams_x1_resume_x3_claim_x4_snapshot_and_x15_resolve(
                 start_args={"expect_login": ID_A},
                 preflight=_ok_preflight(cfg),
             )
-            tx.execute(
-                "UPDATE sessions SET pid = 4243, pid_start = 101, boot_id = 'boot-1', model = 'anthropic/claude-opus-5-5' "
-                "WHERE id = 'cc-held'"
-            )
 
-        # Seed older-generation (gen 1) messages in BOTH 'passed' and 'not known' -> must NOT block generation 2!
-        with store.write("state") as tx:
-            m_old_passed, _ = state_messages.insert_message(
-                tx, kind="ask", sender="cc-mgr", to="cc-held", body="old passed", delivery="queue",
-                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:old:1",
-            )
-            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'cc-held', generation = 1 WHERE id = ?", (m_old_passed["id"],))
-            m_old_nk, _ = state_messages.insert_message(
-                tx, kind="ask", sender="cc-mgr", to="cc-held", body="old nk", delivery="queue",
-                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:old:2",
-            )
-            tx.execute("UPDATE messages SET state = 'not known', passed_to = 'cc-held', generation = 1 WHERE id = ?", (m_old_nk["id"],))
-
-        # --- (B) X4 send snapshot over real Store.read_snapshot() + _SnapshotTx(snap) ---
-        # No blocker on gen 2 (older gen 1 rows excluded in SQL before LIMIT) -> admitted, owes_work .execute() succeeds on _SnapshotTx!
-        room_calls.clear()
-        with store.read_snapshot() as snap:
-            ro_tx = _SnapshotTx(snap)
-            assert x4(ro_tx, phase="send", session="cc-held", generation=2) == {"ok": True}
-        assert any(c[0] == "session" and c[1] == "cc-held" and c[2] is _SnapshotTx and c[3] is False for c in room_calls)
-        assert any(c[0] == "messages" and c[1] == "cc-held:passed:g2:l1" and c[2] is _SnapshotTx for c in room_calls)
-        assert any(c[0] == "messages" and c[1] == "cc-held:not known:g2:l1" and c[2] is _SnapshotTx for c in room_calls)
-
-        # --- (C) X3/X4 exact held-input matrix: single blocker, excluded-only, excluded-first + second blocker in same & cross state ---
-        with store.write("state") as tx:
-            m_g2_p1, _ = state_messages.insert_message(
-                tx, kind="ask", sender="cc-mgr", to="cc-held", body="g2 p1", delivery="queue",
-                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:g2:p1",
-            )
-            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'cc-held', generation = 2 WHERE id = ?", (m_g2_p1["id"],))
-
-        # Unexcluded check sees 'passed' blocker -> refused; excluding m_g2_p1 alone -> admitted!
-        with store.read_snapshot() as snap:
-            ro_tx = _SnapshotTx(snap)
-            with pytest.raises(StateRefused) as blk_p:
-                x4(ro_tx, phase="send", session="cc-held", generation=2)
-            assert blk_p.value.code == "generation_held_to_subscription_room"
-            assert blk_p.value.details["prior_message"] == m_g2_p1["id"]
-            assert x4(ro_tx, phase="send", session="cc-held", generation=2, exclude_message_id=m_g2_p1["id"]) == {"ok": True}
-
-        # Excluded FIRST message + SECOND blocker in SAME state ('passed') -> limit=2 finds second blocker and refuses!
-        with store.write("state") as tx:
-            m_g2_p2, _ = state_messages.insert_message(
-                tx, kind="ask", sender="cc-mgr", to="cc-held", body="g2 p2", delivery="queue",
-                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:g2:p2",
-            )
-            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'cc-held', generation = 2 WHERE id = ?", (m_g2_p2["id"],))
-
-        room_calls.clear()
-        with store.read_snapshot() as snap:
-            ro_tx = _SnapshotTx(snap)
-            with pytest.raises(StateRefused) as excl_same:
-                x4(ro_tx, phase="send", session="cc-held", generation=2, exclude_message_id=m_g2_p1["id"])
-            assert excl_same.value.code == "generation_held_to_subscription_room"
-            assert excl_same.value.details["prior_message"] == m_g2_p2["id"]
-        assert any(c[0] == "messages" and c[1] == "cc-held:passed:g2:l2" for c in room_calls)
-
-        # Cross-state: m_g2_p1 is excluded in 'passed' (after removing m_g2_p2 from gen 2), while m_g2_nk is in 'not known' -> refuses!
-        with store.write("state") as tx:
-            tx.execute("UPDATE messages SET state = 'returned' WHERE id = ?", (m_g2_p2["id"],))
-            m_g2_nk, _ = state_messages.insert_message(
-                tx, kind="ask", sender="cc-mgr", to="cc-held", body="g2 nk", delivery="queue",
-                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:g2:nk",
-            )
-            tx.execute("UPDATE messages SET state = 'not known', passed_to = 'cc-held', generation = 2 WHERE id = ?", (m_g2_nk["id"],))
-
-        with store.read_snapshot() as snap:
-            ro_tx = _SnapshotTx(snap)
-            with pytest.raises(StateRefused) as excl_cross:
-                x4(ro_tx, phase="send", session="cc-held", generation=2, exclude_message_id=m_g2_p1["id"])
-            assert excl_cross.value.code == "generation_held_to_subscription_room"
-            assert excl_cross.value.details["prior_message"] == m_g2_nk["id"]
-
-        # Same-state 'not known': excluded FIRST 'not known' + SECOND 'not known' -> limit=2 refuses!
-        with store.write("state") as tx:
-            tx.execute("UPDATE messages SET state = 'returned' WHERE id = ?", (m_g2_p1["id"],))
-            m_g2_nk2, _ = state_messages.insert_message(
-                tx, kind="ask", sender="cc-mgr", to="cc-held", body="g2 nk2", delivery="queue",
-                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:g2:nk2",
-            )
-            tx.execute("UPDATE messages SET state = 'not known', passed_to = 'cc-held', generation = 2 WHERE id = ?", (m_g2_nk2["id"],))
-
-        with store.read_snapshot() as snap:
-            ro_tx = _SnapshotTx(snap)
-            with pytest.raises(StateRefused) as excl_nk_same:
-                x4(ro_tx, phase="send", session="cc-held", generation=2, exclude_message_id=m_g2_nk["id"])
-            assert excl_nk_same.value.code == "generation_held_to_subscription_room"
-            assert excl_nk_same.value.details["prior_message"] == m_g2_nk2["id"]
-
-        # --- (D) Actual X3 production claim path via msg/worker.py::pass_one ---
-        with store.write("state") as tx:
-            m_wait, _ = state_messages.insert_message(
-                tx, kind="ask", sender="cc-mgr", to="cc-held", body="waiting claim", delivery="queue",
-                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:g2:wait",
-            )
-        room_calls.clear()
-        claim_res = msg_worker.pass_one(
-            store,
-            m_wait["id"],
-            halt_lock_path=tmp_path / "no-halt.lock",
-            read_proc=lambda *a, **kw: "alive",
-            capture_self_witness=lambda *a, **kw: {"pid": 999, "pid_start": 10, "boot_id": "boot-1"},
-            host_send=lambda sid, payload: {"ok": True, "native_id": "should-not-deliver"},
-        )
-        assert claim_res["claimed"] is False
-        assert claim_res["outcome"] == "refused_by_gate"
-        assert claim_res["reason"] == "generation_held_to_subscription_room"
-        assert any(c[0] == "session" and c[1] == "cc-held" and c[3] is False for c in room_calls)
-        assert any(c[0] == "messages" and c[1].startswith("cc-held:") for c in room_calls)
-
-        # --- (E) Actual X15 production resolve_not_known: current-gen blocks drop AND resend; older-gen admits ---
-        mgr_env = {
-            "CC_CONTEXT_EXECUTION_ID": "cc-mgr",
-            "CC_CONTEXT_GENERATION": "1",
-            "CC_CONTEXT_BINDING": "bind-cc-mgr",
-        }
-        for action in ("drop", "resend"):
-            room_calls.clear()
-            with pytest.raises(StateRefused) as x15_cur:
-                with store.write("state") as tx:
-                    state_messages.resolve_not_known(tx, id=m_g2_nk["id"], action=action, caller="cc-mgr", env=mgr_env)
-            assert x15_cur.value.code == "generation_held_to_subscription_room"
-            assert any(c[0] == "session" and c[1] == "cc-held" and c[3] is False for c in room_calls)
-
-        # Older generation (gen 1) not known message CAN be resolved cleanly via drop!
-        with store.write("state") as tx:
-            old_res = state_messages.resolve_not_known(tx, id=m_old_nk["id"], action="drop", caller="cc-mgr", env=mgr_env)
-        assert old_res["state"] == "returned" and old_res["returned_why"] == "dropped"
-
-        # --- (F) Fail-closed on non-not_found Room failure (stale reader floor -> unknown_coverage on ALL 3 F1 readers!) ---
-        # Impossible if direct tx.execute SQL were still bypassing Room!
+        # --- (B) Fail-closed on non-not_found Room failure (stale reader floor -> unknown_coverage) ---
         orig_floor = store.db.execute("SELECT min_reader_version FROM engine_schema WHERE name = 'state'").fetchone()[0]
         try:
             with store.write("engine") as tx:
@@ -1228,7 +1032,6 @@ def test_f1_t1_room_seams_x1_resume_x3_claim_x4_snapshot_and_x15_resolve(
             with store.write("state") as tx:
                 tx.execute("UPDATE sessions SET drained_generation = 2 WHERE id = 'cc-held'")
 
-            # 1) X1 resume fails closed with unknown_coverage
             with pytest.raises(StateRefused) as stale_x1:
                 with store.write(resume_write_modules()) as tx:
                     state_sessions.next_generation(
@@ -1240,24 +1043,6 @@ def test_f1_t1_room_seams_x1_resume_x3_claim_x4_snapshot_and_x15_resolve(
                         preflight=_ok_preflight(cfg),
                     )
             assert stale_x1.value.code == "unknown_coverage"
-
-            # 2) X3 hook fails closed with unknown_coverage (never treats unread as no blocker!)
-            with pytest.raises(StateRefused) as stale_x3:
-                with store.write("state") as tx:
-                    x3(tx, message={"id": m_wait["id"]}, session={"id": "cc-held", "engine": "claude", "generation": 2}, generation=2)
-            assert stale_x3.value.code == "unknown_coverage"
-
-            # 3) X4 send over real _SnapshotTx fails closed with unknown_coverage
-            with pytest.raises(StateRefused) as stale_x4:
-                with store.read_snapshot() as snap:
-                    x4(_SnapshotTx(snap), phase="send", session="cc-held", generation=2)
-            assert stale_x4.value.code == "unknown_coverage"
-
-            # 4) X15 resolve_not_known fails closed with unknown_coverage
-            with pytest.raises(StateRefused) as stale_x15:
-                with store.write("state") as tx:
-                    state_messages.resolve_not_known(tx, id=m_g2_nk["id"], action="drop", caller="cc-mgr", env=mgr_env)
-            assert stale_x15.value.code == "unknown_coverage"
         finally:
             with store.write("engine") as tx:
                 tx.execute("UPDATE engine_schema SET min_reader_version = ? WHERE name = 'state'", (orig_floor,))

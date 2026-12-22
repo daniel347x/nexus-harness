@@ -97,6 +97,32 @@ class FakeRoom:
                     "advisories": [],
                 },
             }
+        for s in self._sessions:
+            if s.get("id") == target:
+                if s.get("purge_state") == "purged":
+                    disp = "target_deleted"
+                elif s.get("live_state") == "stopped":
+                    disp = "stopped"
+                else:
+                    disp = "deliverable"
+                return {
+                    "ok": True,
+                    "data": {
+                        "target": target,
+                        "target_kind": "session",
+                        "delivery": delivery,
+                        "disposition": disp,
+                        "blocking_state": None,
+                        "deliverable_now": disp == "deliverable",
+                        "action_needed": "none" if disp == "deliverable" else "wake",
+                        "program": s.get("program"),
+                        "program_lifecycle": None,
+                        "holder": target,
+                        "holder_state": dict(s),
+                        "scheduled_period_s": None,
+                        "advisories": [],
+                    },
+                }
         return {"ok": False, "error": {"code": "not_found", "message": f"missing {target}"}}
 
     def running_sessions(self, *, program=None, live=True):

@@ -117,7 +117,7 @@ def _setup_env_and_ownership(
     if with_f1:
         blocks.append(
             '[[extension_fillers]]\npiece = "F1"\nfactory = "engine.login.fillers:build_fillers"\n'
-            'interfaces = ["X1", "X3", "X4", "X13", "X15"]\nstore_modules = []\n'
+            'interfaces = ["X1", "X4", "X13"]\nstore_modules = []\n'
         )
     if with_f3:
         blocks.append(

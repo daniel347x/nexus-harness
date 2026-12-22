@@ -133,7 +133,7 @@ def _setup_attested_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         # [ap:40QKKD] rev 5 §5.5: F5 X6 deleted, X7 seal retirement added.
         'interfaces = ["X1", "X2", "X3", "X5", "X7", "X13", "X19", "X20", "X22"]\nstore_modules = ["supervision"]\n\n'
         '[[extension_fillers]]\npiece = "F1"\nfactory = "engine.login.fillers:build_fillers"\n'
-        'interfaces = ["X1", "X3", "X4", "X13", "X15"]\nstore_modules = []\n\n'
+        'interfaces = ["X1", "X4", "X13"]\nstore_modules = []\n\n'
         '[[extension_fillers]]\npiece = "F3"\nfactory = "engine.alloc.fillers:build_f3_fillers"\n'
         'interfaces = ["X1", "X7"]\nstore_modules = ["alloc"]\n\n'
         '[[non_session_actors]]\nid = "app:oc-manager-app"\nkind = "app"\nunit = "oc-manager-app.service"\n'

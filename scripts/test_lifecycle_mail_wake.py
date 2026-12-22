@@ -117,7 +117,7 @@ def world(tmp_path, monkeypatch):
         'factory = "engine.login.fillers:build_fillers"',
         'factory = "_test_lifecycle_resource_admission:build_f1"',
     ).replace(
-        'interfaces = ["X1", "X3", "X4", "X13", "X15"]', 'interfaces = ["X1"]',
+        'interfaces = ["X1", "X4", "X13"]', 'interfaces = ["X1"]',
     ).replace(
         'factory = "engine.supervision.hooks:build_f5_fillers"',
         'factory = "_test_lifecycle_resource_admission:build_f5"',

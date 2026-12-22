@@ -1,4 +1,4 @@
-"""F1 extension fillers for Destination 2 Core (`X1`, `X3`, `X4`, `X13`, `X15`; Design §3.7 & §3.8).
+"""F1 extension fillers for Destination 2 Core (`X1`, `X4`, `X13`; Design §3.7 & §3.8).
 
 Registered statically under `[[extension_fillers]]` in `config/field_ownership.toml` with
 `store_modules = []` (writes only F1's locked columns on `sessions` inside the enclosing `"state"`
@@ -119,57 +119,6 @@ def _room_for_tx(tx: Any) -> tuple[Room, Any]:
         "unknown_coverage",
         "F1 cannot resolve Store from transaction or read snapshot",
     )
-
-
-def _check_held_generation_one_input(
-    tx: Any,
-    *,
-    session_id: str,
-    generation: int | None,
-    exclude_message_id: int | None = None,
-) -> None:
-    """Enforce §3.7 one-input-per-generation hold via Room inside the active tx/snapshot."""
-    room, reader_tx = _room_for_tx(tx)
-    sess_ans = room.session(session_id, tx=reader_tx, live=False)
-    if not sess_ans["ok"]:
-        if sess_ans["code"] == "not_found":
-            return
-        raise StateRefused(str(sess_ans["code"]), str(sess_ans["message"]))
-    sess_row = sess_ans["data"]
-    if sess_row["id"] != session_id or sess_row["engine"] != "claude":
-        return
-    held_row = sess_row["row"]
-    if held_row not in HELD_TO_SUBSCRIPTION_ROOM_ROWS:
-        return
-    eff_gen = sess_row["generation"] if generation is None else generation
-    if eff_gen is None:
-        return
-    prior: dict[str, Any] | None = None
-    msg_limit = 2 if exclude_message_id is not None else 1
-    for msg_state in ("passed", "not known"):
-        msg_ans = room.messages(
-            passed_to=session_id,
-            state=msg_state,
-            generation=eff_gen,
-            limit=msg_limit,
-            tx=reader_tx,
-        )
-        if not msg_ans["ok"]:
-            raise StateRefused(str(msg_ans["code"]), str(msg_ans["message"]))
-        for item in msg_ans["items"]:
-            if exclude_message_id is not None and int(item["id"]) == int(exclude_message_id):
-                continue
-            prior = item
-            break
-        if prior is not None:
-            break
-    if prior is not None:
-        raise StateRefused(
-            "generation_held_to_subscription_room",
-            f"Claude session {session_id} generation {eff_gen} (row {held_row}) already took "
-            f"its one admitted input (M-{prior['id']} {prior['state']}); resume to re-admit",
-            details={"session": session_id, "generation": eff_gen, "row": held_row, "prior_message": prior["id"]},
-        )
 
 
 def _active_session_ids(tx: Any, *, role_in: tuple[str, ...] | None = None, **filters: Any) -> list[str]:
@@ -413,7 +362,7 @@ def _record_f1_session_columns(
 #   id=engine-login@build_fillers,
 #   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,opc-data-map,
 #   kind=ast,
-#   comment=F1 preserves subscription admission, immutable birth and login facts, generation inputs and refusal notices. Caps count Room.running_sessions at birth or stopped resume. Parent deletion is read through Room.purge with coverage failures propagated; stopped parents remain eligible callers.,
+#   comment=F1 registers X1 (HELD_TO_SUBSCRIPTION_ROOM_ROWS keeps RESEARCH.explain subscription-only; caps count Room.running_sessions at birth or stopped resume; parent deletion via Room.purge), X4 (initialize account/org check), and X13 (close-fenced refusal notices). One-input-per-generation hold (X3, X4 send, X15) deleted.,
 # ]
 def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
     """Build F1's bound fillers, including close-fenced X13 refusal notices via `messages.emit_turn_failure_notice`."""
@@ -491,26 +440,6 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
 
         raise StateRefused("invalid_argument", f"unknown F1 X1 phase {phase!r}")
 
-    def x3_hook(
-        tx: Any,
-        *,
-        message: Mapping[str, Any],
-        root: Mapping[str, Any] | None = None,
-        session: Mapping[str, Any],
-        generation: int | None = None,
-        program: str | None = None,
-        now: float | None = None,
-    ) -> None:
-        _ = (root, program, now)
-        if session.get("engine") != "claude":
-            return
-        _check_held_generation_one_input(
-            tx,
-            session_id=str(session["id"]),
-            generation=generation,
-            exclude_message_id=int(message["id"]) if "id" in message and message["id"] is not None else None,
-        )
-
     def x4_hook(
         tx: Any = None,
         *,
@@ -520,7 +449,6 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
         expected_identity: str | None = None,
         expected_scope: str | None = None,
         reply: Mapping[str, Any] | None = None,
-        exclude_message_id: int | None = None,
     ) -> dict[str, Any]:
         if phase == "initialize":
             if not isinstance(reply, Mapping):
@@ -555,17 +483,6 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
                     details={"actual_org": org_uuid, "admitted_org": expected_org},
                 )
             return {"ok": True, "identity": actual_identity, "organization_uuid": org_uuid}
-
-        if phase == "send":
-            if tx is None or not session:
-                raise StateRefused("invalid_argument", "X4 send gate requires tx and session")
-            _check_held_generation_one_input(
-                tx,
-                session_id=session,
-                generation=generation,
-                exclude_message_id=exclude_message_id,
-            )
-            return {"ok": True}
 
         raise StateRefused("invalid_argument", f"unknown F1 X4 phase {phase!r}")
 
@@ -613,42 +530,8 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
             "id": emitted[0]["id"] if len(emitted) == 1 else None,
         }
 
-    def x15_hook(
-        tx: Any,
-        *,
-        message: Mapping[str, Any],
-        session: Mapping[str, Any],
-        action: str,
-        caller: str,
-        now: float | None = None,
-    ) -> None:
-        _ = (action, caller, now)
-        if session.get("engine") != "claude":
-            return
-        sid = str(session["id"])
-        room, reader_tx = _room_for_tx(tx)
-        sess_ans = room.session(sid, tx=reader_tx, live=False)
-        if not sess_ans["ok"]:
-            if sess_ans["code"] == "not_found":
-                return
-            raise StateRefused(str(sess_ans["code"]), str(sess_ans["message"]))
-        if sess_ans["data"]["id"] != sid:
-            return
-        held_row = sess_ans["data"]["row"]
-        if held_row not in HELD_TO_SUBSCRIPTION_ROOM_ROWS:
-            return
-        if message.get("generation") is not None and message["generation"] == session.get("generation"):
-            raise StateRefused(
-                "generation_held_to_subscription_room",
-                f"Claude session {session['id']} generation {session['generation']} (row {held_row}) "
-                f"holds not known M-{message.get('id')} until resumed",
-                details={"session": session["id"], "generation": session["generation"], "row": held_row},
-            )
-
     return {
         "X1": x1_hook,
-        "X3": x3_hook,
         "X4": x4_hook,
         "X13": x13_hook,
-        "X15": x15_hook,
     }

@@ -30,7 +30,7 @@ store_modules = ["supervision"]
 [[extension_fillers]]
 piece = "F1"
 factory = "engine.login.fillers:build_fillers"
-interfaces = ["X1", "X3", "X4", "X13", "X15"]
+interfaces = ["X1", "X4", "X13"]
 store_modules = []
 
 [[extension_fillers]]
@@ -1460,7 +1460,7 @@ plane = "managed"
 table = "messages"
 column = "state"
 owner_script = "Mail.send; pass process; engine loop; OpenCode settler; drop/seal/return_waiting; seating transaction; oc_room mail resolve"
-moment = "waiting (or returned if sealed) at insert; passing on claim; passed/not known/waiting on outcome or loop settle; returned on seal/drop/return_waiting/seating; not known resolved only by sender or a person via oc.sh room mail resolve enforcing core's Neon hold and calling resolve gate §12 X15 in its BEGIN IMMEDIATE transaction before dropping or resending"
+moment = "waiting (or returned if sealed) at insert; passing on claim; passed/not known/waiting on outcome or loop settle; returned on seal/drop/return_waiting/seating; not known resolved only by sender or a person via oc.sh room mail resolve enforcing core's Neon hold in its BEGIN IMMEDIATE transaction before dropping or resending"
 
 [[fields]]
 block = "engine.state.messages"

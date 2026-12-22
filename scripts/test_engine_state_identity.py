@@ -300,7 +300,7 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     assert prod_exts.pieces == frozenset({"F1", "F2", "F3", "F4", "F5", "F6", "F8"})
     assert {p for p, _ in prod_exts.hooks_for("X1")} == {"F1", "F3", "F5", "F8"}
     assert {p for p, _ in prod_exts.hooks_for("X2")} == {"F5"}
-    assert {p for p, _ in prod_exts.hooks_for("X3")} == {"F1", "F5"}
+    assert {p for p, _ in prod_exts.hooks_for("X3")} == {"F5"}  # [ap:DDYLG4] rev 3: F1 X3 deleted
     assert {p for p, _ in prod_exts.hooks_for("X4")} == {"F1"}
     assert {p for p, _ in prod_exts.hooks_for("X5")} == {"F5", "F8"}
     assert {p for p, _ in prod_exts.hooks_for("X6")} == set()  # [ap:40QKKD] rev 5 §5.5/§8.1: X6 deleted
@@ -309,7 +309,7 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     assert {p for p, _ in prod_exts.hooks_for("X12")} == {"F2"}
     assert {p for p, _ in prod_exts.hooks_for("X13")} == {"F1", "F5"}
     assert {p for p, _ in prod_exts.hooks_for("X14")} == {"F4", "F6"}
-    assert {p for p, _ in prod_exts.hooks_for("X15")} == {"F1"}
+    assert {p for p, _ in prod_exts.hooks_for("X15")} == set()  # [ap:DDYLG4] rev 3: F1 X15 deleted
     assert {p for p, _ in prod_exts.hooks_for("X18")} == {"F6"}
     assert {p for p, _ in prod_exts.hooks_for("X19")} == {"F5"}
     assert {p for p, _ in prod_exts.hooks_for("X20")} == {"F5"}

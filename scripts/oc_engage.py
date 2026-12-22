@@ -223,7 +223,7 @@ def _read_card_and_owed(room: Any, program_ap: str) -> tuple[dict[str, Any], lis
 #   id=oc-engage@read_program,
 #   slice_labels=opc-engage,opc-addressing,
 #   kind=ast,
-#   comment=Read engagement strictly through Room, including delivery disposition and running-session inventory. A stopped Conductor wakes on mail and is not presented as live; answer, report, owed-work and read-error handling stay separate.,
+#   comment=Read engagement strictly through Room, including delivery disposition for the Conductor and each non-lead open worker (live=False) plus running-session inventory. A stopped Conductor wakes on mail and is not presented as live; answer, report, owed-work and read-error handling stay separate.,
 # ]
 def read_program(room: Any, handle: str) -> dict[str, Any]:
     """Read one program strictly from Room. Maps active_answer_for not_found to active_answer=None and program not_found to {handle, error}; raises RuntimeError on other Room errors or malformed envelopes."""
@@ -252,6 +252,19 @@ def read_program(room: Any, handle: str) -> dict[str, Any]:
     open_ans = _check_room(room.running_sessions(program=ap, live=True), "running_sessions")
     open_sessions = [s for s in (open_ans.get("items") or []) if isinstance(s, dict)]
 
+    lead_id = prog.get("lead")
+    worker_dispositions: dict[str, dict[str, Any]] = {}
+    for s in open_sessions:
+        sid = s.get("id")
+        if not sid or sid == lead_id:
+            continue
+        wdisp_ans = room.recipient_disposition(sid, delivery="steer", live=False)
+        if _is_not_found(wdisp_ans):
+            continue
+        wdisp = _check_room(wdisp_ans, "recipient_disposition").get("data")
+        if isinstance(wdisp, Mapping):
+            worker_dispositions[str(sid)] = dict(wdisp)
+
     card, owed_items, reports = _read_card_and_owed(room, ap)
     asks = _ask_lines_from_room(room, ap, prog.get("lead"))
 
@@ -275,6 +288,7 @@ def read_program(room: Any, handle: str) -> dict[str, Any]:
         "recipient_disposition": recipient_disp,
         "seat": seat,
         "open_sessions": open_sessions,
+        "worker_dispositions": worker_dispositions,
         "card": card,
         "owed": owed_items,
         "reports": reports,
@@ -373,9 +387,9 @@ def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
 
 # @beacon[
 #   id=oc-engage@workers_of,
-#   slice_labels=opc-engage,opc-addressing,
+#   slice_labels=opc-engage,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Project non-lead open sessions newest-first from Room; idle, background and mid-turn recipients lose askable only on the shared G7 refuse verdict. Cite its refusal_line, not advisory land_by; delivery remains at the next native pause.,
+#   comment=Project non-lead open sessions newest-first from Room using Room.recipient_disposition (live=False) before shows: non-deliverable dispositions (target_deleted, flood_held, flood_global_stop, stopped, process_not_known, etc.) set askable False/None truthfully; otherwise idle, background and mid-turn recipients lose askable only on the shared G7 refuse verdict.,
 # ]
 def workers_of(look: Mapping[str, Any], *, limit: int | None = WORKERS_SHOWN) -> tuple[list[dict[str, Any]], int]:
     prog = look.get("program") or {}
@@ -383,22 +397,55 @@ def workers_of(look: Mapping[str, Any], *, limit: int | None = WORKERS_SHOWN) ->
     others = [s for s in (look.get("open_sessions") or []) if s.get("id") and s.get("id") != lead_id]
     others.sort(key=lambda s: -float(s.get("started_at") or 0))
     selected = others if limit is None else others[:limit]
+    worker_disps = look.get("worker_dispositions") if isinstance(look.get("worker_dispositions"), Mapping) else {}
     out: list[dict[str, Any]] = []
     for session in selected:
         shows = session.get("shows")
-        status, is_live, why = _status_from_shows(shows)
-        room = _guard_context_view(session) if is_live else None
-        if status in ("idle", "background", "mid-turn") and room and room["past"]:
-            askable: bool | None = False
-            why = f"past its refusal line ({room['refusal_line']:.0%}): --force-context asks it anyway"
-        elif status in ("idle", "background", "mid-turn"):
-            askable = True
-            if status == "mid-turn":
-                why = f"{why}: the ask reaches its next native pause"
-        elif status == "not known":
-            askable = None
+        wdisp = worker_disps.get(session["id"])
+        wdisp_map = wdisp if isinstance(wdisp, Mapping) else None
+        disposition = wdisp_map.get("disposition") if wdisp_map is not None else None
+        deliverable_now = wdisp_map.get("deliverable_now") if wdisp_map is not None else True
+        room: dict[str, Any] | None = None
+        if wdisp_map is not None and deliverable_now is not True:
+            if disposition == "target_deleted":
+                status, why, askable = "deleted", "worker session is deleted", False
+            elif disposition in ("flood_held", "flood_global_stop"):
+                stopped_underlying = (
+                    wdisp_map.get("blocking_state") == "stopped"
+                    or session.get("live_state") == "stopped"
+                )
+                if disposition == "flood_global_stop":
+                    status = "stopped (global flood stop)" if stopped_underlying else "global flood stop"
+                    why = "Keeper global flood stop is active (release with oc.sh room flood release --global)"
+                else:
+                    status = "stopped (flood-held)" if stopped_underlying else "flood-held"
+                    why = "Keeper flood hold is active on worker (release with oc.sh room flood release)"
+                askable = False
+            elif disposition == "stopped":
+                status, why, askable = "stopped (wakes on mail)", "the worker wakes on mail", False
+            elif disposition == "process_not_known" or deliverable_now is None:
+                status, why, askable = "not known", "process is not known", None
+            elif disposition == "program_sealed":
+                status, why, askable = "closed", "program is sealed", False
+            else:
+                bstate = wdisp_map.get("blocking_state")
+                status = str(disposition or "not deliverable")
+                why = f"{status} ({bstate})" if bstate else status
+                askable = False
         else:
-            askable = False
+            status, is_live, why = _status_from_shows(shows)
+            room = _guard_context_view(session) if is_live else None
+            if status in ("idle", "background", "mid-turn") and room and room["past"]:
+                askable = False
+                why = f"past its refusal line ({room['refusal_line']:.0%}): --force-context asks it anyway"
+            elif status in ("idle", "background", "mid-turn"):
+                askable = True
+                if status == "mid-turn":
+                    why = f"{why}: the ask reaches its next native pause"
+            elif status == "not known":
+                askable = None
+            else:
+                askable = False
         out.append(
             {
                 "session": session["id"],

@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-claude-seats`, `opc-fork-lane`.
 **Related diagrams:** [fork lane](opc-fork-lane.md) (`opc-fork-lane`), [Claude host sessions](opc-claude-host-sessions.md) (`opc-claude-host-sessions`), [provider policy and billing](opc-provider-billing.md) (`opc-provider-billing`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** F1 login watch recovery [ap:24QLNS] revision 4, built from `69649a7cc`. The credential classifier, bounded owner re-read, selection routes and act-9 recovery below describe the implementation. F-R1 is settled, G-W is scrapped by Dan, and notice identity is N2.
+**Status:** F1 login watch recovery [ap:24QLNS] revision 4 + F1 hold rev 3 ([ap:DDYLG4], LOCK [ap:GJKLY3], Dan M-34786 [ap:IOK0RJ]). `HELD_TO_SUBSCRIPTION_ROOM_ROWS = frozenset({"RESEARCH.explain"})` stays strictly for `X1` subscription-only admission; the one-input-per-generation hold (`X3`, `X4(phase="send")`, `X15`) is deleted whole. F-R1 is settled, G-W is scrapped by Dan, and notice identity is N2.
 
 Every Claude start and resume flows through host-owned admission (`X1` required filler + `X4` readiness check). `claude_headless.accounts.subscription_eligibility` is the one pure owner of subscription eligibility for admission, fork affinity and login watch. Manager conversations (`manager`, `manager_sub`, from `seat_roles.manager_conversation_roles()`) are subscription-only with their own `MANAGER_SEVEN_DAY_LIMIT`, currently `None`: no usage-percent refusal and no extra-usage allowance. Manager forks (`manager_fork`) and the attested `note_writer` App act require weekly utilization **strictly below 99%**, with every reported window below 100% and no extra-usage allowance. Ordinary work retains `claude_quota_seven_day`, its extra-usage behavior and its existing follow-up rules. Seat and fork caps remain unchanged.
 
@@ -42,7 +42,7 @@ flowchart TD
     T -- "committed" --> P["spawn (fork: whole-conversation fork);<br/>if exec call itself raises, host closes row"]
     P -- "Claude Code refreshes lapsed access on its own use<br/>(assumed by Dan M-24021)" --> RSA
     P --> I{"F1 X4 at readiness: initialize reply's account.email (email comparator)<br/>and stored_login_organization_uuid (byte-for-byte) == admitted scope?<br/>(unconditional at-rest check on every start, resume, and adoption)"}
-    I -- "yes" --> W["host may write generation's first input<br/>(X3 / X4 / X15 hold subscription-only rows to one input per generation)"]
+    I -- "yes" --> W["host may write generation inputs<br/>(X1 keeps RESEARCH.explain subscription-only at start &amp; resume; X3 / X4 send / X15 one-input hold deleted)"]
     I -- "another account/org or missing key" --> E["host ends process & refuses by name:<br/>new start closed (claude-host) · resume left open"]
 ```
 

@@ -608,7 +608,7 @@ def test_mail_resolve_core_refusals_leave_row_untouched(tmp_path, capsys, case, 
 
 @pytest.mark.parametrize(
     "engine, code",
-    [("antigravity", "generation_held_neon_not_known"), ("claude", "generation_held_to_subscription_room")],
+    [("antigravity", "generation_held_neon_not_known")],
 )
 @pytest.mark.parametrize("action", ["drop", "resend"])
 def test_mail_resolve_keeps_real_generation_gates(tmp_path, capsys, engine, code, action):

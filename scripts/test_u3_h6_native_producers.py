@@ -1277,7 +1277,7 @@ _X4_TEST_OVERRIDE: Any = None
 
 
 def _make_f1_with_x4_override(ctx: Any) -> dict[str, Any]:
-    """Real importable factory (zero fake sys.modules) preserving F1 X1/X3/X13/X15 while swapping X4."""
+    """Real importable factory (zero fake sys.modules) preserving F1 X1/X13 while swapping X4."""
     hooks = login_fillers.build_fillers(ctx)
     assert _X4_TEST_OVERRIDE is not None
     hooks["X4"] = _X4_TEST_OVERRIDE
@@ -1293,7 +1293,7 @@ def _stage_f1_x4_override_toml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         '[[extension_fillers]]\n'
         'piece = "F1"\n'
         f'factory = "{__name__}:_make_f1_with_x4_override"\n'
-        'interfaces = ["X1", "X3", "X4", "X13", "X15"]\n'
+        'interfaces = ["X1", "X4", "X13"]\n'
         'store_modules = []\n\n'
         '[[message_key_families]]\n'
         'piece = "F1"\n'
@@ -1369,7 +1369,6 @@ def test_host_initialize_calls_real_f1_x4_with_expected_identity_scope_and_body(
             expected_identity: str | None = None,
             expected_scope: str | None = None,
             reply: Any = None,
-            exclude_message_id: int | None = None,
         ) -> dict[str, Any]:
             x4_calls.append(
                 {
@@ -1379,7 +1378,6 @@ def test_host_initialize_calls_real_f1_x4_with_expected_identity_scope_and_body(
                     "expected_identity": expected_identity,
                     "expected_scope": expected_scope,
                     "reply": reply,
-                    "exclude_message_id": exclude_message_id,
                 }
             )
             return real_x4(
@@ -1390,7 +1388,6 @@ def test_host_initialize_calls_real_f1_x4_with_expected_identity_scope_and_body(
                 expected_identity=expected_identity,
                 expected_scope=expected_scope,
                 reply=reply,
-                exclude_message_id=exclude_message_id,
             )
 
         hooks["X4"] = _spy_x4
@@ -1469,7 +1466,6 @@ def test_host_initialize_calls_real_f1_x4_with_expected_identity_scope_and_body(
                     "account": {"email": WRITER_EMAIL},
                     "stored_login_organization_uuid": "org-uuid-h6",
                 },
-                "exclude_message_id": None,
             }
 
             # 2. Mismatched org_uuid is refused by real F1 X4 with initialize_org_mismatch and failed-start close.

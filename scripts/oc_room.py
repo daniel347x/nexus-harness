@@ -1335,7 +1335,7 @@ def _flood_cli(room: Room, a: dict, *, env=None) -> dict:
 #   id=oc-room@resolve_mail,
 #   slice_labels=opc-room-api,opc-mail,
 #   kind=ast,
-#   comment=Public mail resolution producer for room mail resolve and steer --resend: invokes the sole core resolve_not_known writer once inside Store.write("state"), preserving I-3 authority, F1 X15 and Neon generation holds and returning the canonical Room answer.,
+#   comment=Public mail resolution producer for room mail resolve and steer --resend: invokes the sole core resolve_not_known writer once inside Store.write("state"), preserving I-3 authority and Neon generation holds and returning the canonical Room answer.,
 # ]
 def resolve_mail(room: Room, target: int | str, action: str, *, env=None) -> dict:
     """Resolve one not known message through the core owner and return its Room answer."""

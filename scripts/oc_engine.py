@@ -1937,7 +1937,15 @@ def _main(argv: Sequence[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
             else:
-                print(f"pass-one M-{res['message_id']}: {res['outcome']}")
+                why = res.get("reason") or res.get("refused_why") or res.get("returned_why")
+                detail = res.get("detail")
+                if why and detail and str(detail) != str(why):
+                    suffix = f" ({why}: {detail})"
+                elif why or detail:
+                    suffix = f" ({why or detail})"
+                else:
+                    suffix = ""
+                print(f"pass-one M-{res['message_id']}: {res['outcome']}{suffix}")
             return 0
 
         if args.verb == "settle-one":

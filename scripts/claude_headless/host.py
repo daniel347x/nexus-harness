@@ -962,28 +962,6 @@ class NativeSession:
             )
             if err is not None:
                 return err
-            if self.host.engine_store is not None:
-                from engine import identity as engine_identity
-                from engine.room import _SnapshotTx
-
-                exts = engine_identity.load_extension_fillers()
-                x4_hooks = exts.hooks_for("X4")
-                if x4_hooks:
-                    try:
-                        with self.host.engine_store.read_snapshot() as snap:
-                            ro_tx = _SnapshotTx(snap)
-                            for _piece, hook in x4_hooks:
-                                hook(
-                                    ro_tx,
-                                    phase="send",
-                                    session=self.execution_id,
-                                    generation=self.generation,
-                                    reply=getattr(self, "initialize_reply", None),
-                                )
-                    except StateRefused as exc:
-                        return (exc.code, exc.message)
-                    except Exception as exc:  # noqa: BLE001 — fail closed without wedging writer task
-                        return ("x4_error", str(exc))
             return None
 
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()

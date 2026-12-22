@@ -1645,7 +1645,7 @@ def withdraw_waiting_bulk(
 #   id=engine.state.messages@resolve_not_known,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Resolves not known through the existing sender/primary admission, F1 X15 and Neon generation hold; refuses dropping a catch-up report while its operation is catching up. Resend preserves sealed-program handling and clears delivery/reply fields while keeping claims.,
+#   comment=Resolves not known through the existing sender/primary admission and Neon generation hold; refuses dropping a catch-up report while its operation is catching up. Resend preserves sealed-program handling and clears delivery/reply fields while keeping claims.,
 # ]
 def resolve_not_known(
     tx: Any,
@@ -1678,27 +1678,7 @@ def resolve_not_known(
             (row["passed_to"],),
         ).fetchone()
         if target_sess is not None:
-            if target_sess["engine"] == "claude":
-                exts = _load_extensions_requiring("F1", "X15")
-                hook = require_executable_filler("F1", "X15", registry=exts)
-                msg_facts = {
-                    field: row[field]
-                    for field in ("id", "state", "passed_to", "generation", "claims", "marked_at", "kind", "sender")
-                }
-                sess_facts = {
-                    "id": target_sess["id"],
-                    "engine": target_sess["engine"],
-                    "generation": target_sess["generation"],
-                }
-                hook(
-                    tx,
-                    message=msg_facts,
-                    session=sess_facts,
-                    action=action,
-                    caller=caller_row["id"],
-                    now=ts,
-                )
-            elif target_sess["engine"] == "antigravity":
+            if target_sess["engine"] == "antigravity":
                 if row["generation"] is not None and row["generation"] == target_sess["generation"]:
                     raise StateRefused(
                         "generation_held_neon_not_known",

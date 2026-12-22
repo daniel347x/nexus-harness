@@ -2700,22 +2700,9 @@ def test_mark_restored_marks_waiting_and_passing_not_known_with_notices():
         store.close()
 
 
-def test_withdraw_waiting_and_resolve_not_known_with_x15_and_rule7_claude_gate(tmp_path, monkeypatch):
-    """Proves withdraw_waiting, X15 Claude gate, Neon core hold, drop, and LOCK amendment A1 resend clearing replied_at & reply_error while preserving claims."""
-    mod_name = "_test_2c_w_x15"
-    x15_calls: list[dict[str, Any]] = []
-    block_x15 = {"on": False}
-
-    def f1_x15(tx, *, message, session, action, caller, now):
-        x15_calls.append({"message": message, "session": session, "action": action, "caller": caller})
-        if block_x15["on"]:
-            raise StateRefused("generation_held_to_subscription_room", "held")
-
-    _reg_mod(monkeypatch, mod_name, {"make_f1": lambda ctx: {"X15": f1_x15}})
-    cfg = _write_ownership_toml(
-        tmp_path,
-        fillers_toml=f'[[extension_fillers]]\npiece = "F1"\nfactory = "{mod_name}:make_f1"\ninterfaces = ["X15"]\n',
-    )
+def test_withdraw_waiting_and_resolve_not_known_with_neon_hold_and_resend_clears(tmp_path, monkeypatch):
+    """Proves withdraw_waiting, Claude resolve_not_known resend (F1 X15 deleted per [ap:DDYLG4] rev 3), Neon core hold, drop, and LOCK amendment A1 resend clearing replied_at & reply_error while preserving claims."""
+    cfg = _write_ownership_toml(tmp_path)
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
 
     store = _open_store()
@@ -2737,7 +2724,7 @@ def test_withdraw_waiting_and_resolve_not_known_with_x15_and_rule7_claude_gate(t
             wrow = tx.execute("SELECT state, returned_why FROM messages WHERE id = ?", (mw["id"],)).fetchone()
             assert wrow["state"] == "returned" and wrow["returned_why"] == "dropped"
 
-            # 2. Claude not-known message: X15 gate runs; refusal blocks drop & resend; allowing clears per-delivery fields + replied_at/reply_error (A1) keeping claims.
+            # 2. Claude not-known message: resend succeeds directly (F1 X15 deleted) and clears per-delivery fields + replied_at/reply_error (A1) keeping claims.
             mc, _ = messages.insert_message(tx, key="nk-cc-1", kind="steer", sender="ses_sender", to="cc_t1", body="cc", delivery="steer")
             tx.execute(
                 """UPDATE messages
@@ -2748,16 +2735,8 @@ def test_withdraw_waiting_and_resolve_not_known_with_x15_and_rule7_claude_gate(t
                    WHERE id = ?""",
                 (mc["id"],),
             )
-            block_x15["on"] = True
-            with pytest.raises(StateRefused) as exc:
-                messages.resolve_not_known(tx, id=mc["id"], action="resend", caller="ses_sender", env={}, now=200.0)
-            assert exc.value.code == "generation_held_to_subscription_room"
-            assert tx.execute("SELECT state FROM messages WHERE id = ?", (mc["id"],)).fetchone()["state"] == "not known"
-
-            block_x15["on"] = False
             res_cc = messages.resolve_not_known(tx, id=mc["id"], action="resend", caller="ses_sender", env={}, now=210.0)
             assert res_cc == {"id": mc["id"], "action": "resend", "state": "waiting", "returned_why": None}
-            assert len(x15_calls) == 2 and x15_calls[-1]["session"]["engine"] == "claude"
             crow = dict(tx.execute("SELECT * FROM messages WHERE id = ?", (mc["id"],)).fetchone())
             assert crow["state"] == "waiting"
             assert crow["claims"] == 3  # preserved!
@@ -2801,41 +2780,6 @@ def test_withdraw_waiting_and_resolve_not_known_with_x15_and_rule7_claude_gate(t
             tx.execute("UPDATE messages SET state = 'not known' WHERE id = ?", (md["id"],))
             res_drop = messages.resolve_not_known(tx, id=md["id"], action="drop", caller="ses_sender", env={})
             assert res_drop == {"id": md["id"], "action": "drop", "state": "returned", "returned_why": "dropped"}
-    finally:
-        store.close()
-
-
-def test_resolve_not_known_claude_refuses_required_piece_missing_f1_when_undeclared_or_unbound(tmp_path, monkeypatch):
-    mod_name = "_test_2c_w_x15_missing"
-    _reg_mod(monkeypatch, mod_name, {"make_f1_x1_only": lambda ctx: {"X1": lambda tx, **kw: None}})
-
-    empty_cfg = _write_ownership_toml(tmp_path, name="x15_empty.toml")
-    x1_only_cfg = _write_ownership_toml(
-        tmp_path,
-        name="x15_x1only.toml",
-        fillers_toml=f'[[extension_fillers]]\npiece = "F1"\nfactory = "{mod_name}:make_f1_x1_only"\ninterfaces = ["X1"]\n',
-    )
-    broken_cfg = _write_ownership_toml(
-        tmp_path,
-        name="x15_broken.toml",
-        fillers_toml='[[extension_fillers]]\npiece = "F1"\nfactory = "nonexistent_f1_pkg:build"\ninterfaces = ["X15"]\n',
-    )
-
-    store = _open_store()
-    try:
-        with store.write("state") as tx:
-            _seed_session(tx, "ses_sender", role="worker")
-            _seed_session(tx, "cc_t1", engine="claude", role="worker", generation=1)
-            mc, _ = messages.insert_message(tx, key="nk-cc-nof1", kind="steer", sender="ses_sender", to="cc_t1", body="cc", delivery="steer")
-            tx.execute("UPDATE messages SET state = 'not known', passed_to = 'cc_t1', generation = 1 WHERE id = ?", (mc["id"],))
-
-            for cfg in (empty_cfg, x1_only_cfg, broken_cfg):
-                monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
-                for action in ("drop", "resend"):
-                    with pytest.raises(StateRefused) as exc:
-                        messages.resolve_not_known(tx, id=mc["id"], action=action, caller="ses_sender", env={})
-                    assert exc.value.code == "required_piece_missing:F1"
-                    assert tx.execute("SELECT state FROM messages WHERE id = ?", (mc["id"],)).fetchone()["state"] == "not known"
     finally:
         store.close()
 
