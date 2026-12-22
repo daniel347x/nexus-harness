@@ -1985,8 +1985,8 @@ exists. Full switch control
 - `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none [--why-file F]`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
   (`--clear`), `release "[ap:ROOT]" --session ID --why-file F`, `status ["[ap:ROOT]"] [--all] [--json]`:
   appends declarations (`done`, `skip`, `skip_clear`, `release`) to `optimizer_passes` in `engine.sqlite3` via
-  `engine.optimizer.store.record_pass_event` and reads declarations plus open `ANALYST.{wallclock,tower,veto}` sessions
-  strictly through `Room` (`optimizer_passes`, `optimizer_program_summary`, `open_sessions`). Per-program clock passes
+  `engine.optimizer.store.record_pass_event` and reads declarations plus recorded running `ANALYST.{wallclock,tower,veto}` sessions
+  strictly through `Room` (`optimizer_passes`, `optimizer_program_summary`, `running_sessions`). Per-program clock passes
   (`ANALYST.wallclock`) call `done` then `oc.sh card --done --covers M-‹n› --close`; Towers, vetoes, and programless
   once-overs never call `done` (refused `no_authority`). Declarations (`next_at`, `skip`) are display-only and drive no
   doorbell or schedule; `release` frees the per-program clock-pass slot without cancelling the session.
@@ -2004,8 +2004,8 @@ exists. Full switch control
   underlying records when the labels misdescribe actual workers. Complete question-wait and
   audit-gating measurements remain required; this digest supplies no dedicated fields for them.
 - `once-over [--dry-run]`: the scheduled cross-program once-over tick (`ExecStart` of `oc-optimizer.service`, attested
-  `job:oc-optimizer`): checks `Room.open_sessions()` for `started_by_job == 'job:oc-optimizer'` — exits 0 if open `< 1h`,
-  or if `>= 1h` closes the session via listed-job `sessions.request_close` + engine stop with exact recorded generation and
+  `job:oc-optimizer`): checks `Room.running_sessions()` for `started_by_job == 'job:oc-optimizer'` — exits 0 while its recorded predecessors are all younger than one hour,
+  or closes each overdue predecessor (`>= 1h`) through the shared `oc_seat.stop_session` door, retaining its reported status and engine receipt, and
   sends one act-2 `optimizer-timed-out:<sid>` notice to `role:primary`. Otherwise requires `>= 2` open `Room.programs()`,
   resolves `role:primary`'s recorded `socket`, checks `engine.neon_gate.require_open` before socket capture,
   chooses via `oc_seat_posture.choose_seat(..., prefer_quick=True)` on
