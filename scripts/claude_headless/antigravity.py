@@ -1640,6 +1640,8 @@ class Native:
 
         if self.reader_error is not None:
             raise SendBusy("reader_failed", self.reader_error)
+        if self.process is None or self.process.returncode is not None:
+            raise SendBusy("process_gone", "native process has exited")
         identity = rpc_id or str(uuid.uuid4())
         frame = {"jsonrpc": "2.0", "id": identity, "method": method, "params": params}
         raw = (_canonical(frame) + "\n").encode("utf-8")
