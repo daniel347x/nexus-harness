@@ -1258,6 +1258,41 @@ def test_cleanliness_quiet_rendering_and_once_over_brief():
     assert "all open programs quiet" in brief
     assert "Session & Room signals: quiet (5 sessions scanned: claude:3, opencode:2)" in brief
 
+    # C10: read_truncations alone makes the fleet rollup expose frontier-judged candidates rather than quiet.
+    fleet_with_trunc = O.once_over_brief(
+        NOW,
+        [{"program": P, "title": "Alpha", "kind": "full", "last_done": None, "last_skip": None, "open_clock_passes": []}],
+        cleanliness={
+            "window_hours": 6,
+            "snapshot_error": None,
+            "arrivals": [quiet_clean["arrival"]],
+            "sessions_scanned": 2,
+            "engines": {"antigravity": 1, "claude": 1},
+            "failed_stops": [],
+            "mcp_missing": [],
+            "read_truncations": [
+                {
+                    "sid": "agy-trunc01",
+                    "msg_idx": 14,
+                    "tool": "mcp_workflowy_node",
+                    "target": "read [ap:SPEC01]",
+                    "bytes": 65536,
+                }
+            ],
+            "shell_truncations_by_sid": {"agy-trunc01": 2},
+            "error_bursts": [],
+            "unverified_write_resets": [],
+            "unpaged_searches": [],
+            "unread": [],
+            "untimed": [],
+            "sessions_errors": [],
+            "waits": {"hold_mode": "not_holding", "errors": [], "stale_rings": [], "refused_messages": []},
+        },
+    )
+    assert "Session & Room signals: quiet" not in fleet_with_trunc
+    assert "unread read-truncation candidates (frontier-judged — read tools: 1, shell/search: 2):" in fleet_with_trunc
+    assert "agy-trunc01 msg #14 · mcp_workflowy_node read [ap:SPEC01] · 64.0 KiB" in fleet_with_trunc
+
 
 def test_clock_prompt_and_fleet_doctrine_cite_cleanliness_clause():
     rec = {

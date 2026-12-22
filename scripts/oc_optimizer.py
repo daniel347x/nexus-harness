@@ -1697,11 +1697,14 @@ def _render_fleet_cleanliness(clean: Mapping[str, Any]) -> list[str]:
     refused = waits.get("refused_messages") or []
     sessions_errors = clean.get("sessions_errors") or []
     untimed = clean.get("untimed") or []
+    read_tr = clean.get("read_truncations") or []
+    shell_tr = clean.get("shell_truncations_by_sid") or {}
     has_sig = bool(
         sessions_errors
         or wait_errors
         or clean.get("failed_stops")
         or clean.get("mcp_missing")
+        or read_tr
         or clean.get("error_bursts")
         or clean.get("unverified_write_resets")
         or clean.get("unpaged_searches")
@@ -1726,6 +1729,24 @@ def _render_fleet_cleanliness(clean: Mapping[str, Any]) -> list[str]:
     if clean.get("mcp_missing"):
         sids = ", ".join(sorted({m["sid"] for m in clean["mcp_missing"]})[:8])
         lines.append(f"  - confirmed zero-MCP tool errors ({len(clean['mcp_missing'])}): {sids}")
+    if read_tr:
+        sh_note = f", shell/search: {sum(shell_tr.values())}" if shell_tr else ""
+        lines.append(f"  - unread read-truncation candidates (frontier-judged — read tools: {len(read_tr)}{sh_note}):")
+        per_sid: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+        for item in read_tr:
+            per_sid[item["sid"]].append(item)
+        shown = 0
+        for rsid, items in per_sid.items():
+            for item in items[:3]:
+                if shown >= 10:
+                    break
+                sz = f" · {_fmt_kib(item['bytes'])}" if item.get("bytes") is not None else ""
+                lines.append(f"    - {rsid} msg #{item['msg_idx']} · {item['tool']} {item['target']}{sz}")
+                shown += 1
+            if shown >= 10:
+                break
+        if len(read_tr) > shown:
+            lines.append(f"    - +{len(read_tr) - shown} more read-truncation candidates across {len(per_sid)} session(s)")
     for b in (clean.get("error_bursts") or [])[:8]:
         lines.append(f"  - error burst {b['count']}× {b['tool']} ({len(b['sessions'])} sess) · {b['error']}")
     if clean.get("unverified_write_resets"):
