@@ -69,14 +69,17 @@ def seat_row(number, created="2026-12-11T00:00:00Z", handle=None, label=None):
 
 
 class FakeRoom:
-    """The only Room facts L2/L3 select on: programs(include_sealed=True) and Manager seat Docks."""
+    """The only Room facts L2/L3 select on: programs(include_sealed=True), reports(), and Manager seat Docks."""
 
     def __init__(self, seats=None, programs=(), seat_failure=None, program_pages=None,
-                 seat_missing=()):
+                 seat_missing=(), reports=(), report_pages=None):
         self.seats = dict(seats or {})
         self.program_items = list(programs)
         self.program_pages = (None if program_pages is None
                               else [list(page) for page in program_pages])
+        self.report_items = list(reports)
+        self.report_pages = (None if report_pages is None
+                             else [list(page) for page in report_pages])
         self.seat_failure = seat_failure
         self.seat_missing = set(seat_missing)
         self.calls = []
@@ -90,6 +93,17 @@ class FakeRoom:
         index = int(cursor or 0)
         more = index + 1 < len(self.program_pages)
         return {"ok": True, "items": self.program_pages[index], "has_more": more,
+                "next_cursor": str(index + 1) if more else None, "data": None, "error": None}
+
+    def reports(self, *, home_program=None, program=None, include_also=False,
+                include_briefs=False, state=None, report_kind=None, limit=200, cursor=None):
+        self.calls.append(("reports", limit, cursor, include_briefs))
+        if self.report_pages is None:
+            return {"ok": True, "items": self.report_items, "has_more": False,
+                    "next_cursor": None, "data": None, "error": None}
+        index = int(cursor or 0)
+        more = index + 1 < len(self.report_pages)
+        return {"ok": True, "items": self.report_pages[index], "has_more": more,
                 "next_cursor": str(index + 1) if more else None, "data": None, "error": None}
 
     def seat(self, seat):

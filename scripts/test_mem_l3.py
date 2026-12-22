@@ -861,3 +861,37 @@ def test_html_report_room_error_fails_closed_without_advancing_watermarks(tmp_pa
     assert db.execute("SELECT count(*) FROM docs WHERE level=3").fetchone()[0] == 0
     db.close()
 
+
+def test_room_reports_by_path_pages_until_done_and_fails_on_cursor_stall():
+    """Commitment 2 (§2.2/§2.3.1): _room_reports_by_path pages Room.reports(limit=200) and detects stalled cursors."""
+    p1 = "reports/programs/P1--a/202612/RPT101/index.html"
+    p2 = "reports/programs/P2--b/202612/RPT102/index.html"
+    p3 = "reports/2026/12/RPT103/index.html"
+    room = FakeRoom(report_pages=[
+        [
+            {"report_ap": "[ap:RPT101]", "home_program": "[ap:P10001]", "repository": "nexus-data", "artifact_path": p1},
+            {"report_ap": "[ap:RPT999]", "home_program": "[ap:P10001]", "repository": "other-repo", "artifact_path": p2},
+            {"report_ap": "[ap:RPT998]", "home_program": "[ap:P10001]", "repository": "nexus-data", "artifact_path": None},
+        ],
+        [
+            {"report_ap": "[ap:RPT102]", "home_program": "[ap:P20002]", "repository": "nexus-data", "artifact_path": p2},
+            {"report_ap": "[ap:RPT103]", "home_program": "[ap:P30003]", "repository": None, "artifact_path": p3},
+        ],
+    ])
+    by_path = l3._room_reports_by_path(room)
+    assert set(by_path) == {p1, p2, p3}
+    assert by_path[p1]["home_program"] == "[ap:P10001]"
+    assert by_path[p2]["home_program"] == "[ap:P20002]"
+    assert by_path[p3]["home_program"] == "[ap:P30003]"
+    assert [c for c in room.calls if c[0] == "reports"] == [
+        ("reports", 200, None, False),
+        ("reports", 200, "1", False),
+    ]
+
+    class StalledRoom:
+        def reports(self, **kw):
+            return {"ok": True, "items": [], "has_more": True, "next_cursor": kw.get("cursor"), "error": None}
+
+    with pytest.raises(RuntimeError, match="room_reports_cursor_stalled"):
+        l3._room_reports_by_path(StalledRoom())
+

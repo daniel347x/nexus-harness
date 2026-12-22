@@ -20,6 +20,7 @@ from oc_export_manifest import (ManifestMissingError, is_manifest_path, unit_ide
 ROOTS = ("programs", "reports", "docks")
 BATCH_FILES = 64
 BATCH_BYTES = 16 * 1024 * 1024
+REPORT_ATTRIBUTION_VERSION = "1"
 UNIT_RECORD_FIELDS = ("unit_id", "unit_core", "program_profile", "title", "node_uuid",
                       "created_at", "created_day_ny")
 RECORD_HEADING = re.compile(r"^(#{1,6}) (?:\[ap:([A-Z0-9]{4,8})\] (.*)|(📇 Card.*))$")
@@ -367,28 +368,39 @@ def _structural_kind(path: str, suffix: str = "") -> str:
 #   id=opc-memory@l3_document,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Builds current L3 Git record text from unit and record manifests using structural filenames only (card, root, html-report, page) with zero title/tag kind or author inference; PROGRAM.md preserves program creation date basis.,
+#   comment=Builds current L3 Git record text using structural filenames only (card, root, html-report, page) with zero title/tag kind or path-based program inference: Room-backed HTML reports take program, event_ts (landed_at/created_at), report_ap, and report_kind from report_row; Markdown and unrowed legacy artifacts use unit/record manifests (PROGRAM.md preserves program creation date basis).,
 # ]
-def document(db, path, item, modified, program_title=None, *, unit_manifest=None, record_manifest=None):
+def document(db, path, item, modified, program_title=None, *, unit_manifest=None,
+             record_manifest=None, report_row=None):
     meta = dict(item["frontmatter"])
-    program = unit_manifest["unit_id"] if unit_manifest else None
-    export_state = (record_manifest["export_state"] if record_manifest
-                    else ("live" if unit_manifest else meta.get("state")))
-    if record_manifest is not None:
-        raw_created = record_manifest.get("created_at")
-    elif unit_manifest is not None:
-        raw_created = (unit_manifest.get("created_day_ny") if Path(path).name == "CARD.md"
-                       else unit_manifest.get("created_at"))
+    if report_row is not None:
+        program = report_row.get("home_program")
+        export_state = None
+        raw_created = report_row.get("landed_at") or report_row.get("created_at")
     else:
-        raw_created = meta.get("created")
+        program = unit_manifest["unit_id"] if unit_manifest else None
+        export_state = (record_manifest["export_state"] if record_manifest
+                        else ("live" if unit_manifest else meta.get("state")))
+        if record_manifest is not None:
+            raw_created = record_manifest.get("created_at")
+        elif unit_manifest is not None:
+            raw_created = (unit_manifest.get("created_day_ny") if Path(path).name == "CARD.md"
+                           else unit_manifest.get("created_at"))
+        else:
+            raw_created = meta.get("created")
     key = "nx:" + path + ("#" + item["suffix"] if item["suffix"] else "")
     # CARD.md records the program's Eastern calendar day, not UTC midnight.
     created = (int(datetime.fromisoformat(raw_created).replace(tzinfo=labels.NY).timestamp() * 1000)
-               if raw_created and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_created)
+               if isinstance(raw_created, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_created)
                else pages.timestamp(raw_created)) or modified
     kind = _structural_kind(path, item["suffix"])
     meta.update({"tags": item["tags"], "program_created": created})
-    if unit_manifest is not None or record_manifest is not None:
+    if report_row is not None:
+        meta.update({
+            "report_ap": report_row.get("report_ap"),
+            "report_kind": report_row.get("report_kind"),
+        })
+    elif unit_manifest is not None or record_manifest is not None:
         meta.update({
             "unit_core": unit_manifest["unit_core"] if unit_manifest else None,
             "unit_id": unit_manifest["unit_id"] if unit_manifest else None,
@@ -585,11 +597,41 @@ def _manifest_added(reader, previous):
     return not reader.git("ls-tree", "--name-only", previous, "--", "manifest.json").strip()
 
 
+def _is_html_path(path: str) -> bool:
+    return str(path or "").lower().endswith((".html", ".htm"))
+
+
+def _room_reports_by_path(room) -> dict[str, dict]:
+    """Page Room.reports(limit=200) until has_more is false; key nexus-data rows by exact artifact_path."""
+    by_path: dict[str, dict] = {}
+    cursor = None
+    while True:
+        page = pages._check_room(
+            room.reports(limit=200, cursor=cursor, include_briefs=False),
+            "reports",
+        )
+        for item in page.get("items") or ():
+            if not isinstance(item, dict):
+                continue
+            if (item.get("repository") or "nexus-data") != "nexus-data":
+                continue
+            art_path = item.get("artifact_path")
+            if isinstance(art_path, str) and art_path:
+                by_path.setdefault(art_path, item)
+        if not page.get("has_more"):
+            break
+        nxt = page.get("next_cursor")
+        if not nxt or nxt == cursor:
+            raise RuntimeError("room_reports_cursor_stalled")
+        cursor = nxt
+    return by_path
+
+
 # @beacon[
 #   id=opc-memory@l3_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads manifest-authoritative L3 records at one pinned commit and fails closed without root or advertised unit manifests (excluding artifacts/ Markdown attachments while keeping HTML reports and program Markdown). Diffs prior manifests to expand only changed records unless unit-wide metadata changed or the manifest is new; ignores updated_at noise. Prefetches indexed paths and dates once, then reconciles unit-grouped 64-file / 16 MiB batches with explicit commits; oversized blobs travel alone, source text is released before writing chunks and large commits best-effort trim the glibc heap. Publishes the Git watermark only after every batch and Manager stream succeeds, so interrupted backfills retain completed batches without claiming full coverage.,
+#   comment=Reads manifest-authoritative L3 records at one pinned commit, matching advertised unit manifests strictly by exact index["units"] folder (units_by_folder, ignoring nested non-unit manifest.json files) and failing closed without root or advertised unit manifests (excluding artifacts/ Markdown attachments while keeping HTML reports and program Markdown). Attributes HTML reports from paged Room.reports (until has_more is false, cursor-stall checked) by exact artifact_path (repository in None/"nexus-data", failing closed on Room errors), seeds program titles from docs/index["units"]/units_by_core, and runs a one-time source_watermarks HTML re-projection (report_attribution_version) before publishing watermarks.,
 # ]
 def ingest(args, cfg, *, wf=None, repo=None, room=None):
     """Stream resumable L3 batches with early text release and heap trim; publish only complete coverage."""
@@ -612,24 +654,37 @@ def ingest(args, cfg, *, wf=None, repo=None, room=None):
     for path in indexed_keys:
         indexed_units.setdefault(unit_ident_for_path(index, path), []).append(path)
     paths = sorted({path for path in changed if _record_path(path)})
+    report_reproject = (
+        (store.get_source_watermark(db, "l3_nexus", "report_attribution_version") or {}).get("signature")
+        != REPORT_ATTRIBUTION_VERSION
+    )
+    reproject_paths = (
+        {path for path in indexed_keys if _is_html_path(path) and _record_path(path)}
+        if report_reproject else set()
+    )
+    if reproject_paths:
+        paths = sorted(set(paths) | reproject_paths)
     folders = {}
     for path in paths:
         core = unit_ident_for_path(index, path)
         if core:
             folders[core] = str((index.get("units") or {}).get(core, {}).get("folder") or "")
+    units_by_folder = {}
+    for core, entry in (index.get("units") or {}).items():
+        folder = str((entry or {}).get("folder") or "").rstrip("/")
+        if folder:
+            units_by_folder[folder] = core
     advertised = {}
     for path in changed:
         if path == "manifest.json" or not is_manifest_path(path):
             continue
         folder = path[: -len("/manifest.json")]
-        core = unit_ident_for_path(index, folder)
+        core = units_by_folder.get(folder)
         if core:
             advertised[folder] = core
     if _manifest_added(reader, previous):
-        for core, entry in (index.get("units") or {}).items():
-            folder = str((entry or {}).get("folder") or "")
-            if folder:
-                advertised.setdefault(folder, core)
+        for folder, core in units_by_folder.items():
+            advertised.setdefault(folder, core)
     manifest_paths = [f"{folder}/manifest.json" for folder
                       in sorted(set(folders.values()) | set(advertised)) if folder]
     manifest_cores = {f"{folder}/manifest.json": core for core, folder in folders.items() if folder}
@@ -665,66 +720,109 @@ def ingest(args, cfg, *, wf=None, repo=None, room=None):
     for path, stamp in expanded.items():
         if not modified.get(path):
             modified[path] = int(indexed_modified.get(path) or 0) or stamp
+    for path in reproject_paths:
+        if not modified.get(path):
+            modified[path] = int(indexed_modified.get(path) or 0) or now
     counts = {"files": len(paths), "documents": 0, "unchanged": 0, "deleted": 0,
               "commit": reader.sha}
     titles = {row["program"]: row["title"] for row in db.execute(
         "SELECT program,title FROM docs WHERE level=3 AND kind='root' AND program IS NOT NULL")}
+    titles.update({
+        entry["unit_id"]: entry["title"]
+        for entry in (index.get("units") or {}).values()
+        if isinstance(entry, dict) and entry.get("unit_id") and entry.get("title")
+    })
     titles.update({unit["unit_id"]: unit.get("title") for unit in units_by_core.values() if unit.get("unit_id")})
-    sizes = reader.sizes(paths)
-    for batch in _path_batches(paths, sizes, groups):
-        files = reader.read(batch)
-        # Enclose the first upsert's savepoint as well as edges.copy_of in this batch transaction.
-        if not db.in_transaction:
-            db.execute("BEGIN")
-        try:
-            for path in batch:
-                text = files.pop(path)
-                unit_manifest = units_by_core.get(groups[path])
-                record_manifest = records_by_path.get(path)
-                program = unit_manifest["unit_id"] if unit_manifest else None
-                items = []
-                if text is not None:
-                    if path.lower().endswith((".html", ".htm")):
-                        parser = ReportText()
-                        parser.feed(text)
-                        parser.close()
-                        ident = Path(path).parent.name
-                        item = record(parser.title or ident, parser.markdown(), {})
-                        item["ap"] = ident
-                        items = [item]
-                        del parser
-                    else:
-                        items = split_records(
-                            text, path, manifest_meta=_manifest_meta(unit_manifest, record_manifest, path))
-                del text
-                retained = []
-                for item in items:
-                    built = document(db, path, item, modified.get(path, 0), titles.get(program),
-                                     unit_manifest=unit_manifest, record_manifest=record_manifest)
-                    del item["text"]
-                    if retention.is_expired(3, built[0]["event_ts"], built[0].get("modified_ts"),
-                                            now, cfg, admission=True):
-                        counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
-                        continue
-                    retained.append(built[0]["key"])
-                    if pages.write_doc(db, built):
-                        counts["documents"] += 1
-                    else:
-                        counts["unchanged"] += 1
-                counts["deleted"] += delete_path(db, path, retained, keys=indexed_keys.get(path, ()))
-                # Do not carry the last parsed record or chunk payload into the next read batch.
-                del items
-                item = built = None
-            del files
-            db.commit()
-            if sum(sizes.get(path, 0) for path in batch) >= 4 * 1024 * 1024:
-                store.trim_heap()
-        except BaseException:
-            db.rollback()
-            raise
-    counts.update(asyncio.run(stream_roots(args, cfg, wf=wf, room=room)))
-    counts.update(git_seconds=round(reader.seconds, 3), git_bytes=reader.bytes_read)
-    if previous != reader.sha:
-        store.set_watermark(db, "l3_nexus", cursor_text=reader.sha)
-    db.commit()
-    return counts
+    owned_room = None
+    active_room = room
+
+    def _get_room():
+        nonlocal owned_room, active_room
+        if active_room is None:
+            from engine.room import Room
+            active_room = owned_room = Room.open(
+                cfg.get("engine_store_path") if isinstance(cfg, dict) else None
+            )
+        return active_room
+
+    try:
+        reports_by_path = (
+            _room_reports_by_path(_get_room())
+            if any(_is_html_path(path) for path in paths)
+            else {}
+        )
+        sizes = reader.sizes(paths)
+        for batch in _path_batches(paths, sizes, groups):
+            files = reader.read(batch)
+            # Enclose the first upsert's savepoint as well as edges.copy_of in this batch transaction.
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            try:
+                for path in batch:
+                    text = files.pop(path)
+                    unit_manifest = units_by_core.get(groups[path])
+                    record_manifest = records_by_path.get(path)
+                    report_row = None
+                    program = unit_manifest["unit_id"] if unit_manifest else None
+                    items = []
+                    if text is not None:
+                        if _is_html_path(path):
+                            parser = ReportText()
+                            parser.feed(text)
+                            parser.close()
+                            ident = Path(path).parent.name
+                            report_row = reports_by_path.get(path)
+                            if report_row is not None:
+                                program = report_row.get("home_program")
+                                ap = ap_core(report_row.get("report_ap")) or ident
+                                item = record(parser.title or report_row.get("title") or ident,
+                                              parser.markdown(), {})
+                                item["ap"] = ap
+                            else:
+                                item = record(parser.title or ident, parser.markdown(), {})
+                                item["ap"] = ident
+                            items = [item]
+                            del parser
+                        else:
+                            items = split_records(
+                                text, path, manifest_meta=_manifest_meta(unit_manifest, record_manifest, path))
+                    del text
+                    retained = []
+                    for item in items:
+                        built = document(db, path, item, modified.get(path, 0), titles.get(program),
+                                         unit_manifest=unit_manifest, record_manifest=record_manifest,
+                                         report_row=report_row)
+                        del item["text"]
+                        if retention.is_expired(3, built[0]["event_ts"], built[0].get("modified_ts"),
+                                                now, cfg, admission=True):
+                            counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
+                            continue
+                        retained.append(built[0]["key"])
+                        if pages.write_doc(db, built):
+                            counts["documents"] += 1
+                        else:
+                            counts["unchanged"] += 1
+                    counts["deleted"] += delete_path(db, path, retained, keys=indexed_keys.get(path, ()))
+                    # Do not carry the last parsed record or chunk payload into the next read batch.
+                    del items
+                    item = built = None
+                del files
+                db.commit()
+                if sum(sizes.get(path, 0) for path in batch) >= 4 * 1024 * 1024:
+                    store.trim_heap()
+            except BaseException:
+                db.rollback()
+                raise
+        counts.update(asyncio.run(stream_roots(args, cfg, wf=wf, room=active_room)))
+        counts.update(git_seconds=round(reader.seconds, 3), git_bytes=reader.bytes_read)
+        if previous != reader.sha:
+            store.set_watermark(db, "l3_nexus", cursor_text=reader.sha)
+        if report_reproject:
+            store.set_source_watermark(
+                db, "l3_nexus", "report_attribution_version", signature=REPORT_ATTRIBUTION_VERSION,
+            )
+        db.commit()
+        return counts
+    finally:
+        if owned_room is not None:
+            owned_room.store.close()

@@ -16,12 +16,14 @@ from test_mem_l3 import (HEADER, args, commit, config as l3_config, fixture_repo
 
 def engine_store(root) -> str:
     """A private engine store the rebuilt Room facade reads; never the live store."""
+    from engine.prog import reports as prog_reports
     from engine.state.schema import ensure
     from engine.store import Store
 
     path = Path(root) / "engine" / "engine.sqlite3"
     with Store.open(path, create=True) as handle:
         ensure(handle)
+        prog_reports.ensure(handle)
     return str(path)
 
 
