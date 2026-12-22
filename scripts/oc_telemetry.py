@@ -3145,7 +3145,7 @@ def phase_sum(rows: list[dict]) -> dict:
 #   id=oc-telemetry@phase_program_targets,
 #   slice_labels=opc-basic,opc-room-api,
 #   kind=ast,
-#   comment=Select one program's sessions strictly by sessions.program via Room.sessions_overlapping union Room.running_sessions when since/until is supplied (else inv.program); zero parent walks or separate phase_run window skips.,
+#   comment=Select one program's sessions strictly by sessions.program via Room.sessions_overlapping union Room.running_sessions when since/until is supplied (else inv.program), raising Room errors via _unwrap_room_items/_unwrap_room_page with zero hasattr guards, empty fallbacks, or parent walks.,
 # ]
 def phase_program_targets(
     inv: Inventory,
@@ -3158,33 +3158,31 @@ def phase_program_targets(
     handle = f"[ap:{prog}]" if re.fullmatch(r"[0-9A-Z]{6}", prog.strip()) else norm_handle(prog)
     if since is None and until is None:
         return sorted(inv.program(handle), key=lambda s: (s["created"], s["sid"]))
-    room = getattr(inv, "room", None)
-    if room is None or not hasattr(room, "sessions_overlapping"):
-        return sorted(inv.program(handle), key=lambda s: (s["created"], s["sid"]))
+    room = inv.room
+    if room is None:
+        raise RuntimeError(f"phase_program_targets({handle}): Inventory has no Room reader")
     until_s = float(until) / 1000.0 if until is not None else float(time.time())
     if since is not None:
         since_s = float(since) / 1000.0
     else:
-        since_s = 0.0
-        if hasattr(room, "program"):
-            p_ans = room.program(handle, live=False)
-            if isinstance(p_ans, dict) and p_ans.get("ok") and isinstance(p_ans.get("data"), dict):
-                st_at = p_ans["data"].get("started_at")
-                if isinstance(st_at, (int, float)) and not isinstance(st_at, bool):
-                    since_s = float(st_at)
+        p_ans = room.program(handle, live=False)
+        if not isinstance(p_ans, dict) or not p_ans.get("ok") or not isinstance(p_ans.get("data"), dict):
+            raise _room_error(p_ans, f"Room.program({handle})")
+        st_at = p_ans["data"].get("started_at")
+        since_s = float(st_at) if isinstance(st_at, (int, float)) and not isinstance(st_at, bool) else 0.0
     if since_s > until_s:
         since_s = until_s
     pkind = inv.program_kind(handle)
     by_id: dict[str, dict[str, Any]] = {}
-    if hasattr(room, "running_sessions"):
-        for item in _unwrap_room_items(
-            room.running_sessions(program=handle, live=False),
-            f"Room.running_sessions(program={handle})",
-        ):
-            st_at = item.get("started_at")
-            if until is None or not isinstance(st_at, (int, float)) or float(st_at) <= until_s:
-                by_id[item["id"]] = inv._session_row(item, program_kind=pkind)
+    for item in _unwrap_room_items(
+        room.running_sessions(program=handle, live=False),
+        f"Room.running_sessions(program={handle})",
+    ):
+        st_at = item.get("started_at")
+        if until is None or not isinstance(st_at, (int, float)) or float(st_at) <= until_s:
+            by_id[item["id"]] = inv._session_row(item, program_kind=pkind)
     cursor: str | None = None
+    seen_cursors: set[str] = set()
     while True:
         items, has_more, next_cursor = _unwrap_room_page(
             room.sessions_overlapping(since_s, until_s, program=handle, limit=200, cursor=cursor),
@@ -3195,8 +3193,9 @@ def phase_program_targets(
                 by_id[item["id"]] = inv._session_row(item, program_kind=pkind)
         if not has_more:
             break
-        if not next_cursor:
-            raise RuntimeError(f"Room.sessions_overlapping(program={handle}): has_more=True without next_cursor")
+        if not next_cursor or next_cursor in seen_cursors:
+            raise RuntimeError(f"Room.sessions_overlapping(program={handle}): has_more=True without valid next_cursor")
+        seen_cursors.add(next_cursor)
         cursor = next_cursor
     return sorted(by_id.values(), key=lambda s: (s["created"], s["sid"]))
 

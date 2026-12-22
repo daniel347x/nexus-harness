@@ -125,11 +125,36 @@ class FakeInventory:
                 dict(sid="cc-native", engine="claude", backend="claude", title="Claude",
                      role="implementer", agent="opus", created=0)]
 
+    class _FakeRoom:
+        def __init__(self, sessions):
+            self._sessions = sessions
+
+        def program(self, handle, live=False):
+            return {"ok": True, "data": {"id": handle, "kind": "full", "started_at": 0.0}}
+
+        def running_sessions(self, *, program=None, live=False):
+            return {"ok": True, "items": []}
+
+        def sessions_overlapping(self, since, until, *, program=None, limit=200, cursor=None):
+            return {
+                "ok": True,
+                "items": [{"id": s["sid"], **s} for s in self._sessions],
+                "has_more": False,
+                "next_cursor": None,
+            }
+
     def __init__(self, room=None, request=None):
         self._owns_room = False
+        self.room = room if room is not None else self._FakeRoom(self.sessions)
 
     def close(self):
         pass
+
+    def program_kind(self, _prog):
+        return "full"
+
+    def _session_row(self, item, *, program_kind=None):
+        return next(dict(s) for s in self.sessions if s["sid"] == item["id"])
 
     def resolve(self, sid):
         return next(s for s in self.sessions if s["sid"] == sid)
@@ -222,6 +247,47 @@ def test_phase_program_targets_windowed_uses_sessions_overlapping_strictly_by_pr
         assert got == ["cc-overlap", "agy-running"]
     finally:
         store.close()
+
+
+def test_phase_program_targets_windowed_raises_on_room_errors():
+    class _StubInv:
+        def __init__(self, room):
+            self.room = room
+
+        def program_kind(self, handle):
+            return "full"
+
+        def _session_row(self, item, *, program_kind=None):
+            return {"sid": item["id"], "created": 0}
+
+    class _FailProgramRoom:
+        def program(self, handle, live=False):
+            return {"ok": False, "error": {"code": "unknown_coverage", "message": "programs table missing"}}
+
+        def running_sessions(self, **kw):
+            return {"ok": True, "items": []}
+
+        def sessions_overlapping(self, *a, **kw):
+            return {"ok": True, "items": [], "has_more": False, "next_cursor": None}
+
+    with pytest.raises(RuntimeError, match="unknown_coverage"):
+        T.phase_program_targets(_StubInv(_FailProgramRoom()), "[ap:WIN001]", since=None, until=2500 * 1000)
+
+    class _FailRunningRoom(_FailProgramRoom):
+        def running_sessions(self, **kw):
+            return {"ok": False, "error": {"code": "unknown_coverage", "message": "sessions unreadable"}}
+
+    with pytest.raises(RuntimeError, match="unknown_coverage"):
+        T.phase_program_targets(_StubInv(_FailRunningRoom()), "[ap:WIN001]", since=2000 * 1000, until=2500 * 1000)
+
+    class _PartialOverlapRoom(_FailProgramRoom):
+        def sessions_overlapping(self, *a, cursor=None, **kw):
+            if cursor is None:
+                return {"ok": True, "items": [{"id": "cc-page1"}], "has_more": True, "next_cursor": "c2"}
+            return {"ok": False, "error": {"code": "unknown_coverage", "message": "page 2 failed"}}
+
+    with pytest.raises(RuntimeError, match="page 2 failed"):
+        T.phase_program_targets(_StubInv(_PartialOverlapRoom()), "[ap:WIN001]", since=2000 * 1000, until=2500 * 1000)
 
 
 @pytest.mark.parametrize("args", [["--since", "2026-01-01"], ["--phases", "--since", "bad"],

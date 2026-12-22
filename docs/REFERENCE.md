@@ -1999,7 +1999,10 @@ exists. Full switch control
   block across Claude, OpenCode, and Antigravity (Room arrival/Card/Owed + manifest-snapshot `oc_wfsize`/`oc_view_story._state_record`,
   confirmed zero-MCP errors, typed truncation candidates via OpenCode `metadata.truncated`, Claude `toolUseResult.persistedOutputPath`,
   and Neon native `output.txt` prefixes, unconsumed paginated searches, grouped tool-error bursts and unverified write resets,
-  and Room stale waits/refusals honoring active `Room.manager_away` Hold on `role:primary`).
+  and Room stale waits/refusals honoring active `Room.manager_away` Hold on `role:primary`). Transcript cleanliness events honor
+  the selected `[since, until)` window through native `time.created` timestamps while using the full transcript for later recovery
+  detection; untimed tool messages, absent snapshot roots, and failed or partial Room reads surface explicitly as `not known`
+  and never count as zero, not-found, or quiet.
   Claude phases are unavailable; inspect the reported problems and unsupported sessions rather
   than treating an omitted session as idle. The classifier reads only recorded facts — explicit
   assignment_purpose when supplied, then recorded codebook `row` via `allocator_providers.declared_rows()` (`IMPL.`

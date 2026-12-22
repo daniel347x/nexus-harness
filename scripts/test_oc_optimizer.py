@@ -1300,6 +1300,364 @@ def test_clock_prompt_and_fleet_doctrine_cite_cleanliness_clause():
     assert "oc.sh steer --manager --asks" not in fleet_doc
 
 
+def test_cleanliness_room_failures_and_partial_pages_never_quiet(monkeypatch):
+    """Veto [ap:E62VJN] #1 & C6: failed or partial Room reads stay explicitly `not known`, never zero, not-found, or quiet."""
+    import oc_claude_view
+
+    monkeypatch.setattr(oc_claude_view, "conversation", lambda sid, **kw: {"messages": []})
+    good_snap = {
+        "error": None,
+        "snapshot_timestamp": "2026-12-22T15:00:00Z",
+        "nodes": {"root-id": {"id": "root-id", "name": f"{P} PROGRAM · Alpha", "note": "", "parent_id": None}},
+        "wf": {
+            "programs": {"root-id": {"handle": P}},
+            "identities": {"root-id": {"handle": P, "program": P, "title": "Alpha"}},
+            "nodes": {"root-id": 1024},
+        },
+    }
+
+    class BaseRoom:
+        def __init__(self, **overrides):
+            self.ov = overrides
+
+        def program(self, handle, *, live=False):
+            if "program" in self.ov:
+                return self.ov["program"]
+            return {"ok": True, "data": {"id": handle, "kind": "full", "lead_state": {"seat_number": 1}}}
+
+        def card(self, handle):
+            if "card" in self.ov:
+                return self.ov["card"]
+            return {"ok": False, "error": {"code": "not_found", "message": "no card yet"}}
+
+        def owed(self, *, program=None, state=None, limit=100, cursor=None):
+            fn = self.ov.get("owed")
+            if callable(fn):
+                return fn(cursor)
+            if fn is not None:
+                return fn
+            return {"ok": True, "items": [], "has_more": False, "next_cursor": None}
+
+        def running_sessions(self, *, program=None, live=False):
+            if "running_sessions" in self.ov:
+                return self.ov["running_sessions"]
+            return {"ok": True, "items": []}
+
+        def sessions_overlapping(self, since, until, *, program=None, limit=500, cursor=None):
+            fn = self.ov.get("sessions_overlapping")
+            if callable(fn):
+                return fn(cursor)
+            if fn is not None:
+                return fn
+            return {"ok": True, "items": [], "has_more": False, "next_cursor": None}
+
+        def manager_away(self):
+            if "manager_away" in self.ov:
+                return self.ov["manager_away"]
+            return {"ok": True, "data": {"mode": "not_holding"}}
+
+        def session(self, sid, *, live=False):
+            if "session" in self.ov:
+                return self.ov["session"](sid) if callable(self.ov["session"]) else self.ov["session"]
+            return {"ok": False, "error": {"code": "not_found", "message": f"{sid} not found"}}
+
+        def message(self, mid):
+            if "message" in self.ov:
+                return self.ov["message"](mid) if callable(self.ov["message"]) else self.ov["message"]
+            return {"ok": False, "error": {"code": "not_found", "message": f"M-{mid} not found"}}
+
+    err = {"ok": False, "error": {"code": "unknown_coverage", "message": "table absent"}}
+
+    # 1. Clean baseline with explicit card not_found is genuinely quiet.
+    clean_ok = O.build_program_cleanliness(P, BaseRoom(), [], now=NOW, snap=good_snap)
+    assert clean_ok["quiet"] is True
+    assert clean_ok["arrival"]["card_present"] is False
+    assert "Card none" in "\n".join(O._render_cleanliness(clean_ok))
+
+    # 2. Owed page 1 failure -> not known, never open Owed 0, never quiet.
+    c_owed = O.build_program_cleanliness(P, BaseRoom(owed=err), [], now=NOW, snap=good_snap)
+    assert c_owed["quiet"] is False
+    assert c_owed["arrival"]["open_owed_count"] is None
+    assert "unknown_coverage" in c_owed["arrival"]["owed_error"]
+    txt_owed = "\n".join(O._render_cleanliness(c_owed))
+    assert "open Owed not known:" in txt_owed
+    assert "open Owed 0" not in txt_owed
+    assert "Cleanliness signals: quiet" not in txt_owed
+
+    # 3. Owed partial paged read (page 1 ok + has_more=True, page 2 fails) -> never 0 or partial count, never quiet.
+    def _partial_owed(cursor):
+        if cursor is None:
+            return {"ok": True, "items": [{"owed_id": "o1", "text": "hello"}], "has_more": True, "next_cursor": "p2"}
+        return err
+
+    c_owed_part = O.build_program_cleanliness(P, BaseRoom(owed=_partial_owed), [], now=NOW, snap=good_snap)
+    assert c_owed_part["quiet"] is False
+    assert c_owed_part["arrival"]["open_owed_count"] is None
+    assert c_owed_part["arrival"]["max_owed_bytes"] is None
+    assert "open Owed not known:" in "\n".join(O._render_cleanliness(c_owed_part))
+
+    # 4. Card or program failure -> not known, never quiet.
+    c_card = O.build_program_cleanliness(P, BaseRoom(card=err), [], now=NOW, snap=good_snap)
+    assert c_card["quiet"] is False and "Card not known:" in "\n".join(O._render_cleanliness(c_card))
+    c_prog = O.build_program_cleanliness(P, BaseRoom(program=err), [], now=NOW, snap=good_snap)
+    assert c_prog["quiet"] is False and "program not known:" in "\n".join(O._render_cleanliness(c_prog))
+
+    # 5. running_sessions failing -> waits not known, never quiet.
+    c_run = O.build_program_cleanliness(P, BaseRoom(running_sessions=err), [], now=NOW, snap=good_snap)
+    assert c_run["quiet"] is False
+    assert c_run["waits"]["errors"]
+    txt_run = "\n".join(O._render_cleanliness(c_run))
+    assert "not known:" in txt_run and "Cleanliness signals: quiet" not in txt_run
+
+    # 6. manager_away failing -> never assumed not_holding (held primary rings NOT flagged stale), never quiet.
+    primary_row = {
+        "id": "cc-primary",
+        "holds_seat": True,
+        "seat": "role:primary",
+        "program": None,
+        "role": "manager",
+        "oldest_refused": None,
+        "waiting_rings": [
+            {"id": 9101, "wake": "covered:38273"},
+            {"id": 9102, "wake": f"at:{NOW - 1200}"},
+        ],
+    }
+    room_away_err = BaseRoom(
+        running_sessions={"ok": True, "items": [primary_row]},
+        manager_away=err,
+        message={"ok": True, "data": {"id": 38273, "state": "passed", "passed_to": "cc-rec", "passed_seq": 5}},
+        session={"ok": True, "data": {"id": "cc-rec", "live_state": "running", "covered_seq": 5, "stop_kind": "done"}},
+    )
+    c_away = O.build_program_cleanliness(P, room_away_err, [], now=NOW, snap=good_snap)
+    assert c_away["quiet"] is False
+    assert c_away["waits"]["stale_rings"] == []
+    assert any("manager_away" in e for e in c_away["waits"]["errors"])
+
+    # 7. Room.session & Room.message errors -> never reported as "not found", stays not known.
+    worker_row = {
+        "id": "agy-w1",
+        "holds_seat": False,
+        "seat": None,
+        "program": P,
+        "role": "worker",
+        "oldest_refused": None,
+        "waiting_rings": [
+            {"id": 9201, "wake": "gone:cc-alive"},
+            {"id": 9202, "wake": "covered:40001"},
+        ],
+    }
+    room_lookup_err = BaseRoom(
+        running_sessions={"ok": True, "items": [worker_row]},
+        session=err,
+        message=err,
+    )
+    w_res = O._check_room_waits(room_lookup_err, [worker_row], NOW)
+    assert w_res["stale_rings"] == []
+    assert len(w_res["errors"]) == 2
+    assert all("unknown_coverage" in e for e in w_res["errors"])
+
+    # 8. Fleet _build_fleet_cleanliness with partial sessions_overlapping failure -> never quiet (0 sessions scanned).
+    def _partial_overlap(cursor):
+        if cursor is None:
+            return {"ok": True, "items": [{"id": "cc-1", "engine": "claude", "program": P}], "has_more": True, "next_cursor": "p2"}
+        return err
+
+    monkeypatch.setattr(O, "_snapshot_wfsize", lambda room: good_snap)
+    fleet_part = O._build_fleet_cleanliness(BaseRoom(sessions_overlapping=_partial_overlap), [{"id": P}], now=NOW)
+    assert fleet_part["sessions_scanned"] is None
+    assert fleet_part["sessions_errors"]
+    fleet_txt = "\n".join(O._render_fleet_cleanliness(fleet_part))
+    assert "Session scan: not known:" in fleet_txt
+    assert "Session & Room signals: quiet" not in fleet_txt
+
+
+def test_cleanliness_absent_snapshot_root_is_not_known_and_never_quiet(monkeypatch):
+    """Veto [ap:E62VJN] #2: open program missing from snapshot is reported `not known` in both per-program and fleet views."""
+    import oc_claude_view
+
+    monkeypatch.setattr(oc_claude_view, "conversation", lambda sid, **kw: {"messages": []})
+    snap_without_new = {
+        "error": None,
+        "snapshot_timestamp": "2026-12-22T15:00:00Z",
+        "nodes": {"root-p1": {"id": "root-p1", "name": f"{P} PROGRAM · Alpha", "note": "", "parent_id": None}},
+        "wf": {
+            "programs": {"root-p1": {"handle": P}},
+            "identities": {"root-p1": {"handle": P, "program": P, "title": "Alpha"}},
+            "nodes": {"root-p1": 1024},
+        },
+    }
+
+    class OkRoom:
+        def program(self, handle, *, live=False):
+            return {"ok": True, "data": {"id": handle, "kind": "quick", "lead_state": {"seat_number": 1}}}
+
+        def card(self, handle):
+            return {"ok": False, "error": {"code": "not_found", "message": "none"}}
+
+        def owed(self, **kw):
+            return {"ok": True, "items": [], "has_more": False, "next_cursor": None}
+
+        def running_sessions(self, **kw):
+            return {"ok": True, "items": []}
+
+        def sessions_overlapping(self, *a, **kw):
+            return {"ok": True, "items": [], "has_more": False, "next_cursor": None}
+
+        def manager_away(self):
+            return {"ok": True, "data": {"mode": "not_holding"}}
+
+    # Per-program: absent root -> not quiet.
+    c_missing = O.build_program_cleanliness("[ap:IOQ2L4]", OkRoom(), [], now=NOW, snap=snap_without_new)
+    assert c_missing["arrival"]["root_in_snapshot"] is False
+    assert c_missing["quiet"] is False
+    txt_prog = "\n".join(O._render_cleanliness(c_missing))
+    assert "root not in snapshot" in txt_prog
+    assert "Cleanliness signals: quiet" not in txt_prog
+
+    # Fleet once-over: [ap:IOQ2L4] missing from snapshot -> prints `root not in snapshot (not known)`, never `all open programs quiet`.
+    monkeypatch.setattr(O, "_snapshot_wfsize", lambda room: snap_without_new)
+    fleet = O._build_fleet_cleanliness(OkRoom(), [{"id": P}, {"id": "[ap:IOQ2L4]"}], now=NOW)
+    txt_fleet = "\n".join(O._render_fleet_cleanliness(fleet))
+    assert "[ap:IOQ2L4]: root not in snapshot (not known)" in txt_fleet
+    assert "all open programs quiet" not in txt_fleet
+
+
+def test_cleanliness_event_windowing_and_full_transcript_recovery(monkeypatch):
+    """Windowed cleanliness scan filters events by native time.created in [since, until), uses full transcript for recovery, and reports untimed tool messages as not known."""
+    import oc_claude_view
+
+    t0 = 1_797_900_000_000
+    t1 = t0 + 4 * 3600 * 1000
+    before = t0 - 60_000
+    inside = t0 + 60_000
+    after = t1 + 60_000
+
+    def _msg(ts: int | None, tools: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "type": "assistant",
+            "time": {"created": ts} if ts is not None else {},
+            "content": tools,
+        }
+
+    def _search_tool(handle: str, *, offset: int | None = None, paginated: bool = False) -> dict[str, Any]:
+        params: dict[str, Any] = {"node_handle": handle, "query": "foo"}
+        if offset is not None:
+            params["offset"] = offset
+        return {
+            "type": "tool",
+            "name": "mcp_workflowy_node",
+            "state": {
+                "status": "completed",
+                "input": {"verb": "search", "params": params},
+                "content": [{"type": "text", "text": "PAGINATION ACTIVE" if paginated else "done"}],
+            },
+        }
+
+    def _trunc_tool(path: str, target: str) -> dict[str, Any]:
+        return {
+            "type": "tool",
+            "name": "mcp_workflowy_node",
+            "state": {
+                "status": "completed",
+                "input": {"verb": "read", "params": {"node_handle": target}},
+                "metadata": {"truncated": True, "outputPath": path, "stubTotalBytes": 50000},
+                "content": [{"type": "text", "text": "truncated"}],
+            },
+        }
+
+    def _err_tool(tool: str, text: str) -> dict[str, Any]:
+        return {
+            "type": "tool",
+            "name": tool,
+            "state": {"status": "error", "input": {"CommandLine": "x"}, "error": text},
+        }
+
+    def _reset_tool(handle: str) -> dict[str, Any]:
+        return {
+            "type": "tool",
+            "name": "mcp_workflowy_node",
+            "state": {
+                "status": "error",
+                "input": {"verb": "edit", "params": {"node_handle": handle}},
+                "error": "ECONNRESET",
+            },
+        }
+
+    # Long-running session spanning before, inside, and after [t0, t1).
+    long_msgs = [
+        # Before window: unpaged search, truncation, 2 errors (plus 2 inside must NOT combine into a 4x burst), write reset.
+        _msg(before, [
+            _search_tool("[ap:OLD001]", paginated=True),
+            _trunc_tool("/tmp/old.txt", "[ap:OLD002]"),
+            _err_tool("run_command", "split-burst err"),
+            _err_tool("run_command", "split-burst err"),
+            _reset_tool("[ap:OLD003]"),
+        ]),
+        # Inside window: 2 unrecovered searches (offset recovery tested in ses_rec), 1 unrecovered trunc, 1 recovered trunc,
+        # 1 recovered write reset, 2 split-burst errors (must stay < 3), and 3x in-window burst.
+        _msg(inside, [
+            _search_tool("[ap:IN0001]", paginated=True),
+            _search_tool("[ap:IN0002]", paginated=True),
+            _trunc_tool("/tmp/in-unseen.txt", "[ap:IN0003]"),
+            _trunc_tool("/tmp/in-read.txt", "[ap:IN0004]"),
+            _reset_tool("[ap:IN0005]"),
+            _err_tool("run_command", "split-burst err"),
+            _err_tool("run_command", "split-burst err"),
+            _err_tool("run_command", "in-window burst"),
+            _err_tool("run_command", "in-window burst"),
+            _err_tool("run_command", "in-window burst"),
+        ]),
+        # After window: recoveries for IN0004 and IN0005, plus new after-window events that must NOT be flagged.
+        _msg(after, [
+            {"type": "tool", "name": "read_file", "state": {"status": "completed", "input": {"Path": "/tmp/in-read.txt"}, "content": []}},
+            {"type": "tool", "name": "mcp_workflowy_node", "state": {"status": "completed", "input": {"verb": "read", "params": {"node_handle": "[ap:IN0005]"}}, "content": []}},
+            _search_tool("[ap:AFT001]", paginated=True),
+            _trunc_tool("/tmp/after.txt", "[ap:AFT002]"),
+            _err_tool("run_command", "after-window burst"),
+            _err_tool("run_command", "after-window burst"),
+            _err_tool("run_command", "after-window burst"),
+        ]),
+    ]
+    # Separate session testing offset recovery across the window boundary (before/after t1).
+    rec_search_msgs = [
+        _msg(inside, [_search_tool("[ap:REC001]", paginated=True)]),
+        _msg(after, [_search_tool("[ap:REC001]", offset=40, paginated=False)]),
+    ]
+    # Separate session with missing native timestamp under an active window -> reported in untimed, not guessed.
+    untimed_msgs = [
+        _msg(None, [_search_tool("[ap:NOTS01]", paginated=True)]),
+    ]
+
+    convs = {
+        "cc-long": {"messages": long_msgs},
+        "ses_rec": {"messages": rec_search_msgs},
+        "agy-notime": {"messages": untimed_msgs},
+    }
+    monkeypatch.setattr(oc_claude_view, "conversation", lambda sid, **kw: convs[sid])
+
+    agg = O._aggregate_session_scans(
+        [
+            {"id": "cc-long", "engine": "claude"},
+            {"id": "ses_rec", "engine": "opencode"},
+            {"id": "agy-notime", "engine": "antigravity"},
+        ],
+        room=object(),
+        since_ms=t0,
+        until_ms=t1,
+    )
+    # Only in-window unrecovered searches on cc-long (IN0001, IN0002); OLD001, AFT001, REC001 (recovered), and NOTS01 (untimed) excluded.
+    assert sorted(u["target"] for u in agg["unpaged_searches"]) == ["[ap:IN0001]", "[ap:IN0002]"]
+    # Only in-window unrecovered truncation (IN0003); OLD002, AFT002, and IN0004 (recovered after t1) excluded.
+    assert [t["target"] for t in agg["read_truncations"]] == ["read [ap:IN0003]"]
+    # Only in-window 3x burst; split-burst (2 before + 2 inside) and after-window burst excluded.
+    assert [(b["error"], b["count"]) for b in agg["error_bursts"]] == [("in-window burst", 3)]
+    # OLD003 (before) and IN0005 (recovered after t1) excluded.
+    assert agg["unverified_write_resets"] == []
+    # Untimed tool-bearing message is reported honestly as a coverage gap (not known).
+    assert len(agg["untimed"]) == 1
+    assert agg["untimed"][0]["sid"] == "agy-notime" and agg["untimed"][0]["messages"] == 1
+
+
 def test_no_runtime_dispatch_or_deleted_state_imports():
     source = Path(O.__file__).read_text(encoding="utf-8")
     for forbidden in (
