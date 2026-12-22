@@ -12,7 +12,7 @@ The memory index stores the latest ingested text of each source alongside its re
 flowchart LR
     subgraph SRC["Authoritative Recorded Event-Date Sources (Zero st_mtime / Epoch-0 Fallbacks)"]
         S_ARCH["archive.sqlite3 (read-only)<br/>reduced History turn timestamps<br/>(NULL / 'unknown' when source omitted a timestamp)"]
-        S_ROOM["Room (I-4, engine.sqlite3)<br/>sessions.started_at · messages.created_at ·<br/>desk_rulings / desk_fates recorded timestamps"]
+        S_ROOM["Room (I-4, engine.sqlite3)<br/>sessions.started_at · messages.created_at ·<br/>desk_rulings / desk_fates recorded timestamps ·<br/>prog_reports.landed_at / created_at (HTML reports)"]
         S_NAT["Pure native readers (Unit 9)<br/>claude_records · opencode_records · agy_records<br/>native turn timestamps only"]
     end
 
