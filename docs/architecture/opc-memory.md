@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-memory`, `opc-memory-time`, `opc-desk-rulings`.
 **Related diagrams:** [memory event dates](opc-memory-time.md) (`opc-memory-time`), [Desk rulings](opc-desk-rulings.md) (`opc-desk-rulings`), [Desk flow](opc-desk.md) (`opc-desk-delivery`), [nexus-data export](opc-export.md) (`opc-export`), [trim and History](opc-trim.md) (`opc-history`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_mem.py`, `scripts/memory/**`, `scripts/memory/units.py`, `scripts/systemd/oc-mem-{ingest,claims}.{service,timer}`, `config/field_ownership.toml`; `U9-P5`/`U9-P7`/`U9-P11`, `J2` X-12 `check_timer_registry_for_enable` installer gate, Dan `[ap:MGS0KW]`, and Dan `[ap:ERM79I]` applied); updated in place for Option C-lite Step 2 (`[ap:T97NBK]` rev 2: `memory/l3_nexus.py` excludes `/artifacts/*.md` attachments while retaining HTML reports and program Markdown; `memory/gitwriter.py` adds `"repo_report"` JSON `html_text` dispatch alongside `"artifact"` without weakening `_paths()`).
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_mem.py`, `scripts/memory/**`, `scripts/memory/units.py`, `scripts/systemd/oc-mem-{ingest,claims}.{service,timer}`, `config/field_ownership.toml`; `U9-P5`/`U9-P7`/`U9-P11`, `J2` X-12 `check_timer_registry_for_enable` installer gate, Dan `[ap:MGS0KW]`, and Dan `[ap:ERM79I]` applied); updated in place for Option C-lite Step 2 (`[ap:T97NBK]` rev 2: `memory/l3_nexus.py` excludes `/artifacts/*.md` attachments while retaining HTML reports and program Markdown; `memory/gitwriter.py` adds `"repo_report"` JSON `html_text` dispatch alongside `"artifact"` without weakening `_paths()`). Before ground truth for L3 closeout (`[ap:S2RG8B]`, `[ap:IPSHGJ]`'s two open parts: LG-274 exact unit-folder match and Room-backed HTML report program attribution) recorded in §1b against `origin/main` `1e1e1e106`.
 
 Manager Memory builds searchable episodic and semantic indexes (`index.sqlite3`, `vectors/`, `claims.sqlite3`) strictly from first-class sources: `Room` (`engine.sqlite3`), read-only `archive.sqlite3` (reduced History), and native engine records. Both scheduled units (`oc-mem-ingest` and `oc-mem-claims`) install through `scripts/memory/units.py` gated by O9's X-12 `oc_tripwire.check_timer_registry_for_enable` (`J2`). Every retired type-label tag/title scraper, `require_live` cutover gate, and regex mid-turn classifier is deleted whole.
 
@@ -38,6 +38,46 @@ flowchart TB
     IDX --> CLM_U
     IDX --> SRCH
     CLM --> SRCH
+```
+
+## 1b. L3 Git ingest: current unit-manifest folder & HTML report attribution seam (Before · `origin/main` `1e1e1e106`)
+
+Current `scripts/memory/l3_nexus.py::ingest` (`:594-730`) and `document()` (`:372-415`) on `origin/main` `1e1e1e106` exhibit the two open defects remaining from `[ap:IPSHGJ]` (`[ap:2YZP8U]` §3; LG-274 tracked on `[ap:9O92UN]`):
+
+1. **LG-274 (prefix match on changed `*/manifest.json` paths):** `ingest()` (`:620-627`) strips `/manifest.json` to `folder` and calls `oc_export_manifest.unit_ident_for_path(index, folder)` (`:260-268`), which prefix-matches `path == folder or path.startswith(folder + "/")`. Any nested non-unit `manifest.json` under `<unit>/artifacts/.../manifest.json` therefore matches its parent unit into `advertised[folder] = core`, causing `l3_nexus` to read it as a `nexus-export-unit/1` manifest (`validate_unit_manifest` crash on non-unit JSON, `ManifestMissingError` on deletion, or overwriting `units_by_core[core]`).
+2. **Zero `Room.report`/`Room.reports` read for HTML reports:** `ingest()` (`:682-684`) and `document()` (`:374`) derive `program` solely from `unit_manifest["unit_id"] if unit_manifest else None`. New Option C-lite `--kind program` reports at `reports/programs/<folder_name>/<YYYYMM>/<ID>/index.html` (and 7 live legacy `reports/2026/12/<ID>/index.html` reports with `home_program` set in `prog_reports`) match no unit in `index["units"]` and are indexed with `program=None`, while legacy Desk reports under `docks/S1GYXQ--.../artifacts/<ID>/index.html` inherit `program="[ap:S1GYXQ]"` and legacy unit artifacts inherit the parent unit's `created_at` birth date instead of the report's recorded timestamp. `Room` is opened only later inside `stream_roots()` (`:452`) for `Room.programs()`.
+
+```mermaid
+flowchart TB
+    subgraph GIT["nexus-data Git at pinned HEAD · GitRead"]
+        CHG["changed = reader.changed(previous, full, since)<br/>ROOTS = (programs, reports, docks)"]
+        ROOTM["root manifest.json (nexus-export-index/1)<br/>index.units[core].folder · index.artifacts"]
+    end
+
+    subgraph L3_MAN["l3_nexus.ingest (:620-646) · LG-274 Defect"]
+        MANP["Changed */manifest.json<br/>folder = path[:-len('/manifest.json')]"]
+        PREF["oc_export_manifest.unit_ident_for_path(index, folder)<br/>BUG: prefix-matches path.startswith(unit.folder + '/')"]
+        ADV["advertised[folder] = parent_core<br/>Nested &lt;unit&gt;/artifacts/.../manifest.json misattributed<br/>-> validate_unit_manifest ValueError / ManifestMissingError / overwrite"]
+    end
+
+    subgraph L3_HTML["l3_nexus.ingest (:681-704) &amp; document() (:372-415) · Missing Room Read"]
+        RPT_NEW["reports/programs/&lt;folder&gt;/&lt;YYYYMM&gt;/&lt;ID&gt;/index.html<br/>&amp; reports/2026/12/&lt;ID&gt;/index.html"]
+        RPT_LEG["programs/.../artifacts/&lt;ID&gt;/index.html<br/>&amp; docks/S1GYXQ--.../artifacts/&lt;ID&gt;/index.html"]
+        UM["unit_manifest = units_by_core.get(unit_ident_for_path(index, path))"]
+        DOC_NONE["unit_manifest is None -> program=None<br/>(ignores prog_reports.home_program)"]
+        DOC_UM["unit_manifest present -> program=unit_id (incl. bogus [ap:S1GYXQ])<br/>event_ts = unit_manifest.created_at (parent birth date)"]
+    end
+
+    subgraph ROOM["engine.sqlite3 · prog.reports v2 (UNREAD by L3 Git ingest today)"]
+        PR["Room.report / Room.reports<br/>owns home_program, report_kind, repository,<br/>artifact_path, created_at, landed_at"]
+    end
+
+    CHG --> MANP --> PREF --> ADV
+    ROOTM --> PREF
+    CHG --> RPT_NEW & RPT_LEG --> UM
+    UM -- "no unit match" --> DOC_NONE
+    UM -- "unit match" --> DOC_UM
+    PR -. "NOT queried by L3 Git ingest today<br/>(stream_roots opens Room only for Room.programs)" .-> L3_HTML
 ```
 
 ## 2. Deleted memory mechanisms (`2a578068a`, `[ap:ERM79I]`)
