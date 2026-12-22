@@ -23,7 +23,7 @@ flowchart TB
     EXPLICIT["seat / Room / App / dedicated close APIs / curated page<br/>explicit_close=True"] --> STOP
     STOP -->|"admitted explicit act only"| CLOSED
     CLOSED --> PILLS["Room.manager_pills excludes closed manager_sub globally<br/>exact-id browsing, Mail, resume and History stay independent"]
-    DESK["one keyed item to role:desk<br/>lifecycle-unsettled:S:g:reason<br/>attested non-session caller: notice; session caller: ask<br/>names oc.sh seat close first, then oc.sh lifecycle handle --settle | --keep"]
+    DESK["one keyed item to role:desk<br/>lifecycle-unsettled:S:g:reason[:fault_code]<br/>attested non-session caller: notice; session caller: ask<br/>names oc.sh seat close first, then oc.sh lifecycle handle --settle | --keep"]
     HANDLE["oc.sh lifecycle handle S (--settle | --keep | --clear)<br/>active desk-run or role:primary · Claude and Neon only · Store.write('operations') only<br/>--settle requires stopped (else refuse session_not_stopped -> oc.sh seat close)<br/>+ real OS/scope/binding live-absence checks; --keep and --clear need authority only"]
     LOOP --> RECON --> RULES --> STOP
     DISP --> RECON & RULES

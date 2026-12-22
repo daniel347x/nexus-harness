@@ -157,13 +157,20 @@ def run_pass(
         "kept": [],
     }
 
-    def escalate(row: Mapping[str, Any], reason: str, detail: Any = None) -> None:
+    def escalate(
+        row: Mapping[str, Any],
+        reason: str,
+        detail: Any = None,
+        *,
+        fault_code: str | None = None,
+    ) -> None:
         key = oc_seat.escalate_unsettled(
             row["id"],
             reason,
             store=store,
             row=row,
             detail=detail,
+            fault_code=fault_code,
             env=env,
             attested_actor=True,
         )
@@ -314,10 +321,22 @@ def run_pass(
         except (oc_backend.SeatError, RuntimeError, OSError, oc_client.OpenCodeError) as exc:
             if isinstance(exc, oc_backend.SeatError) and exc.code in ("unknown_coverage", "room_unreadable"):
                 raise StoreError(str(exc)) from exc
+            fault_code = (
+                "host_unreachable"
+                if isinstance(exc, oc_backend.SeatError) and exc.exit_code == oc_backend.EXIT_NO_HOST
+                else (
+                    exc.code.strip()
+                    if isinstance(exc, (oc_backend.SeatError, oc_seat.EngineStopFailed))
+                    and isinstance(exc.code, str)
+                    and exc.code.strip()
+                    else type(exc).__name__
+                )
+            )
             escalate(
                 row,
                 "stop_not_known",
                 {"type": type(exc).__name__, "message": str(exc)},
+                fault_code=fault_code,
             )
             continue
         ledger["stopped"].append({"session": sid, "result": result})

@@ -480,7 +480,9 @@ def test_unseated_conductor_surfaces_real_native_stop_generation_outcome(
             store, session_id=sid, engine=engine, caller_id="ses_primary", env=env, host=host,
         )
         if not expect_ok:
-            key = f"lifecycle-unsettled:{sid}:1:stop_{reply['status']}"
+            code = reply.get("code")
+            suffix = f":{code}" if code and code != reply["status"] else ""
+            key = f"lifecycle-unsettled:{sid}:1:stop_{reply['status']}{suffix}"
             item = room.message_by_key(key)["data"]
             assert (item["kind"], item["to"], item["sender"]) == ("ask", "role:desk", "ses_primary")
             msg = item["body"]

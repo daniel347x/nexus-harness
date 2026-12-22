@@ -880,7 +880,9 @@ def test_wo3_oc_agy_close_preserves_unsettled_and_refuses_malformed_replies(
         # Lifecycle §4.1: an unsettled stop returns its unchanged receipt and one keyed Desk item.
         res = oc_agy.close(sid, store=store, host=host, env=ENV)
         assert res["status"] == "stopped" and res["stop_result"] == reply
-        key = f"lifecycle-unsettled:{sid}:5:stop_{reply['status']}"
+        code = reply.get("code")
+        suffix = f":{code}" if code and code != reply["status"] else ""
+        key = f"lifecycle-unsettled:{sid}:5:stop_{reply['status']}{suffix}"
         assert res["desk_item"] == key
         assert [row["to"] for row in store.read('SELECT "to" FROM messages WHERE key = ?', (key,))] == ["role:desk"]
     else:

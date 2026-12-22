@@ -241,7 +241,9 @@ def test_wo1_cmd_close_reports_unsettled_native_stop_files_desk_ask_and_exits_ze
         }
         rc = oc_seat.cmd_close(argparse.Namespace(sid=sid), store=store, room=room, host=_Host(), env=env)
         captured = capsys.readouterr()
-        expected_key = f"lifecycle-unsettled:{sid}:2:stop_{reply['status']}"
+        code = reply.get("code")
+        suffix = f":{code}" if code and code != reply["status"] else ""
+        expected_key = f"lifecycle-unsettled:{sid}:2:stop_{reply['status']}{suffix}"
         assert rc == 0
         assert captured.err == ""
         assert f"stopped {sid} ({engine})" in captured.out

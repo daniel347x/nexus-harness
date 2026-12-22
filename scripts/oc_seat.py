@@ -5597,7 +5597,7 @@ def cmd_resume(
 #   id=oc-seat@escalate_unsettled,
 #   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Send one keyed lifecycle-unsettled item through the acting caller's existing Mail attestation: notice for attested non-session actors, answerable ask for I-3 session callers. Record the exact subject, witness, failure and available handler actions (naming oc.sh seat close first, then oc.sh lifecycle handle --settle or --keep) without waiting, retrying or creating a second sending path.,
+#   comment=Send one keyed lifecycle-unsettled item through the acting caller's existing Mail attestation: notice for attested non-session actors, answerable ask for I-3 session callers. Appends a validated canonical fault_code suffix when distinct from reason (and reason without stop_) so distinct stop failures never collide while identical ongoing failures still deduplicate. Record the exact subject, witness, failure and available handler actions (naming oc.sh seat close first, then oc.sh lifecycle handle --settle or --keep) without waiting, retrying or creating a second sending path.,
 # ]
 def escalate_unsettled(
     sid: str,
@@ -5606,6 +5606,7 @@ def escalate_unsettled(
     store: Store,
     row: Mapping[str, Any],
     detail: Any = None,
+    fault_code: str | None = None,
     env: Mapping[str, Any] | None = None,
     attested_actor: bool = False,
     door: str | None = None,
@@ -5614,6 +5615,14 @@ def escalate_unsettled(
     from engine.msg.store import Mail
 
     key = f"lifecycle-unsettled:{sid}:{row.get('generation')}:{reason}"
+    if isinstance(fault_code, str):
+        token = fault_code.strip()
+        if (
+            token
+            and re.fullmatch(r"[A-Za-z0-9._-]+", token)
+            and token not in (reason, reason.removeprefix("stop_"))
+        ):
+            key = f"{key}:{token}"
     facts = {name: row.get(name) for name in (
         "engine", "role", "program", "seat", "pid", "pid_start", "boot_id", "run_scope",
     )}
@@ -5742,6 +5751,7 @@ def stop_session(
             desk_item = escalate_unsettled(
                 sid, f"stop_{exc.status}", store=target_store, row=sess,
                 detail={"status": exc.status, "code": exc.code, "pids": exc.pids, "detail": exc.detail},
+                fault_code=exc.code,
                 env=env, attested_actor=attested_actor, door=door,
             )
         return {

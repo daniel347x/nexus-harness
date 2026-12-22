@@ -1038,9 +1038,10 @@ def test_close_covered_propagates_real_native_stop_generation_outcomes(
         if not expect_unsettled:
             assert desk_rows == []
         else:
+            suffix = f":{code}" if code and code != status else ""
             expected_keys = [
-                f"lifecycle-unsettled:agy-target:1:stop_{status}",
-                f"lifecycle-unsettled:cc-target:1:stop_{status}",
+                f"lifecycle-unsettled:agy-target:1:stop_{status}{suffix}",
+                f"lifecycle-unsettled:cc-target:1:stop_{status}{suffix}",
             ]
             assert [r["key"] for r in desk_rows] == expected_keys
             for r in desk_rows:

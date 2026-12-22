@@ -339,7 +339,9 @@ def test_cancel_files_desk_item_on_unsettled_stop(world, reply, expected_tokens)
     host = _HostTransport(store, close_reply=reply)
     lines = []
     res = oc_claude.cancel(sid, store=store, host=host, env=ENV, out=lines.append)
-    expected_key = f"lifecycle-unsettled:{sid}:3:stop_{reply['status']}"
+    code = reply.get("code")
+    suffix = f":{code}" if code and code != reply["status"] else ""
+    expected_key = f"lifecycle-unsettled:{sid}:3:stop_{reply['status']}{suffix}"
     assert (res["status"], res["changed"]) == ("stopped", True)
     assert res["stop_result"] == reply
     assert res["desk_item"] == expected_key

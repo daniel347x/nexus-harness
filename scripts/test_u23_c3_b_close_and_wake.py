@@ -600,7 +600,9 @@ def test_wo4_room_close_reports_unsettled_stop_files_desk_ask_and_exits_zero(
     monkeypatch.setattr(oc_backend, "connect", lambda **kw: _UnsettledHost())
     rc = oc_room.main(["close", sid, "--db", str(db_path), "--json"], env=mgr_env)
     out = json.loads(capsys.readouterr().out)
-    expected_key = f"lifecycle-unsettled:{sid}:2:stop_{reply['status']}"
+    code = reply.get("code")
+    suffix = f":{code}" if code and code != reply["status"] else ""
+    expected_key = f"lifecycle-unsettled:{sid}:2:stop_{reply['status']}{suffix}"
     assert rc == 0
     assert out["ok"] is True
     assert out["data"]["status"] == "stopped"

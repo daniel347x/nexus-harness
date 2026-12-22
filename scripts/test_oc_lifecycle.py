@@ -944,7 +944,7 @@ def test_j4_01_loop_uses_oc_seat_escalate_unsettled_with_no_second_helper(
 
 
 @pytest.mark.parametrize(
-    ("failing_sid", "engine", "expected_gen", "exc_factory", "expected_type", "expected_msg"),
+    ("failing_sid", "engine", "expected_gen", "exc_factory", "expected_type", "expected_msg", "expected_fault_code"),
     [
         (
             "cc-host-down",
@@ -956,6 +956,7 @@ def test_j4_01_loop_uses_oc_seat_escalate_unsettled_with_no_second_helper(
             ),
             "SeatError",
             "no Claude host at /tmp/host.sock (ConnectionRefusedError)",
+            "host_unreachable",
         ),
         (
             "ses_abort_502",
@@ -964,6 +965,7 @@ def test_j4_01_loop_uses_oc_seat_escalate_unsettled_with_no_second_helper(
             lambda: RuntimeError("OpenCode engine stop failed for ses_abort_502 (HTTP 502): bad gateway"),
             "RuntimeError",
             "HTTP 502): bad gateway",
+            "RuntimeError",
         ),
         (
             "cc-bad-reply",
@@ -976,11 +978,13 @@ def test_j4_01_loop_uses_oc_seat_escalate_unsettled_with_no_second_helper(
             ),
             "EngineStopFailed",
             "status='unexpected'",
+            "malformed_close_reply",
         ),
     ],
 )
 def test_j4_02_stop_door_raise_files_stop_not_known_and_continues_to_next_row(
     lifecycle, store, external, child, failing_sid, engine, expected_gen, exc_factory, expected_type, expected_msg,
+    expected_fault_code,
 ):
     """J4-02 (§3.3): a stop-door raise is isolated per row, files one stop_not_known item, and continues."""
     _seed(
@@ -993,7 +997,7 @@ def test_j4_02_stop_door_raise_files_stop_not_known_and_continues_to_next_row(
     _seed(store, "ses_next_after_raise", engine="opencode", activity=NOW - 901)
     external.stop_raises[failing_sid] = exc_factory()
 
-    key = f"lifecycle-unsettled:{failing_sid}:{expected_gen}:stop_not_known"
+    key = f"lifecycle-unsettled:{failing_sid}:{expected_gen}:stop_not_known:{expected_fault_code}"
     for _ in range(2):
         ledger = _pass(lifecycle, store)
         assert key in ledger["desk"]
@@ -1045,7 +1049,7 @@ def test_j4_02_real_stop_session_opencode_non_2xx_isolates_row_and_stops_next(
     assert [item["session"] for item in ledger["stopped"]] == ["ses_oc_ok"]
     assert _row(store, "ses_oc_ok")["live_state"] == "stopped"
 
-    key = "lifecycle-unsettled:ses_oc_fail:None:stop_not_known"
+    key = "lifecycle-unsettled:ses_oc_fail:None:stop_not_known:RuntimeError"
     assert key in ledger["desk"]
     rows = _desk_items(store, key)
     assert len(rows) == 1
