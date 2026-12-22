@@ -58,14 +58,14 @@ reset, pace run-out, the 5h window, or why no warning is shown (browser-only; ac
 reading times together above collapsed session details in one popover. Neither reads until clicked; each press reads again without a cache or timeout,
 shows **Checking…** while waiting and **unavailable** on failure, never an invented zero. The button keeps its
 original title-bar slot, without moving the panes. The server reads both inventories directly through
-`Room.open_sessions`: `/api/claude/open-sessions` returns the open Claude rows and their count;
-`/api/neon/sessions` returns the open Neon rows, the native process census and `safeToSignIn`.
-That Neon boolean is true only when no recorded row has process state `alive` or `not known`
-and the native census is empty. It is not a login-file-holder or credential-change attestation.
-The current browser census consumer still expects a different envelope (`ok`, count fields and
-display rows); it does not consume these server answers successfully. Its **unavailable** result
-is a reader-contract gap, not a zero count or a verified sign-in verdict. The intended count and
-sign-in display still needs that integration; no automatic closer is supplied. Copy remains separate and ungated.
+`Room.running_sessions`: `/api/claude/open-sessions` returns `{schemaVersion, ok, readAt, sessions, count}`
+for running Claude rows; `/api/neon/sessions` joins running Neon rows with `os_probes.list_processes`
+filtered to exact `agy` executables and returns `{schemaVersion, ok, readAt, sessions, count, processes, safeToSignIn}`.
+The server alone decides `safeToSignIn`: it is true only when every recorded running Neon row has process
+state `gone` and no live `agy` process is found (unreadable `/proc` or command line returns 503, never safe).
+It is not a login-file-holder or credential-change attestation. The desktop `#neon-open-check` button reads
+both routes directly, displays the counts, `safeToSignIn` verdict, Room session rows (with missing labels
+rendered plainly) and plain native `agy` process rows; no automatic closer is supplied. Copy remains separate and ungated.
 Activate with the guarded pane-server restart after publication, then desktop and `/m` page reloads.
 **Usage**, right of the header's **Status**, shows or hides three uniform popover buttons (**Claude ▾**, **GPT ▾**, **Neon ▾**)
 as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a

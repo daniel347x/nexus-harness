@@ -35,7 +35,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
     // One store per page that outlives a reload of that page (the browser's localStorage, as far as this test needs).
-    window.inert={requests:[],channels:[],viewSrcs:[],clipboard:[],neonReading:{schemaVersion:1,ok:true,count:0,sessionCount:0,readAt:1800000000000,sessions:[]},
+    window.inert={requests:[],channels:[],viewSrcs:[],clipboard:[],neonReading:{schemaVersion:1,ok:true,count:0,readAt:1800000000000,sessions:[],processes:[],safeToSignIn:true},
       claudeReading:{schemaVersion:1,ok:true,count:0,readAt:1800000000000,sessions:[]},stores:{editor:new Map(),viewer:new Map()},stars:{},starsRev:0,gone:new Set()};
     const t={schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
       scope:'main',source:'host',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:null,title:'Fixture Manager',role:'Manager',generation:1,
@@ -165,21 +165,26 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       parseFloat(w.getComputedStyle(claudeSummary).fontSize)>=20&&census().length===1&&claudeCensus().length===1&&
       inert.clipboard.length===copiedBeforeCount&&inert.neonOptions.cache==='no-store'&&!inert.neonOptions.signal&&
       inert.claudeOptions.cache==='no-store'&&!inert.claudeOptions.signal);
-    inert.neonReading={schemaVersion:1,ok:true,count:4,sessionCount:3,readAt:1800000000000,sessions:[
-      {pid:11,execution_id:'agy-one',program:'[ap:PROG01]',label:'The program phrase',onHostList:true},
-      {pid:12,execution_id:'agy-one',program:'[ap:PROG01]',label:'The program phrase',onHostList:true},
-      {pid:13,execution_id:'agy-two',program:null,label:'wall-clock once-over',onHostList:true},
-      {pid:14,program:null,label:'quick session',onHostList:false}]};
-    counter.click();await countUntil(()=>summary.textContent==='3 Neon sessions open: not safe to sign in');
+    inert.neonReading={schemaVersion:1,ok:true,count:2,readAt:1800000000000,safeToSignIn:false,sessions:[
+      {id:'agy-one',program:'[ap:PROG01]',label:'The program phrase',pid:11,process:'alive'},
+      {id:'agy-two',program:null,label:'wall-clock once-over',pid:13,process:'not known'}],
+      processes:[
+      {pid:11,executable:'/home/daniel347x/.local/bin/agy'},
+      {pid:12,executable:'/home/daniel347x/.local/bin/agy'},
+      {pid:13,executable:'/home/daniel347x/.local/bin/agy'},
+      {pid:14,executable:'/home/daniel347x/.local/bin/agy'}]};
+    counter.click();await countUntil(()=>summary.textContent==='2 Neon sessions open: not safe to sign in');
     const names=el('neon-session-list').textContent;
-    check('Neon counts distinct ids plus unidentified processes, with grouped PIDs and unmatched evidence explicit',
-      census().length===2&&claudeCensus().length===2&&el('neon-session-list').children.length===3&&
+    check('Neon lists Room sessions and server native agy processes plainly with process states',
+      census().length===2&&claudeCensus().length===2&&el('neon-session-list').children.length===6&&
       el('neon-session-checked').textContent.includes('4 native agy processes')&&
-      names.includes('[ap:PROG01] · The program phrase')&&names.includes('PIDs 11, 12')&&names.includes('wall-clock once-over')&&
-      names.includes('execution id unavailable; counted separately · PID 14 · not on the host’s list'));
+      el('neon-session-checked').textContent.includes('1 process not known')&&
+      names.includes('[ap:PROG01] · The program phrase · agy-one · PID 11 · process alive')&&
+      names.includes('wall-clock once-over · agy-two · PID 13 · process not known')&&
+      names.includes('Native agy process · PID 14 · /home/daniel347x/.local/bin/agy'));
     let releaseNeon;
     inert.neonGate=new Promise(resolve=>releaseNeon=resolve);
-    inert.neonReading={schemaVersion:1,ok:true,count:0,sessionCount:0,readAt:1800000000000,sessions:[]};
+    inert.neonReading={schemaVersion:1,ok:true,count:0,readAt:1800000000000,sessions:[],processes:[],safeToSignIn:true};
     counter.click();await sleep(80);
     login.click();await sleep(0);
     check('a held Neon count keeps waiting without a stale zero, Claude can finish independently and plain copy stays usable',
@@ -192,12 +197,12 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     check('an unreadable count is unavailable rather than zero or safe',
       !summary.textContent.includes('safe')&&el('neon-session-checked').textContent==='Machine process table unreadable');
     const paneTopBeforeCounts=el('pane-layout').getBoundingClientRect().top;
-    const claudeRows=Array.from({length:281},(_,n)=>({execution_id:'cc-'+n,label:'Idle worker '+n,pid:42,owner:n===0?'unknown':'host'}));
+    const claudeRows=Array.from({length:281},(_,n)=>({id:'cc-'+n,label:n===0?null:'Idle worker '+n,role:'worker',pid:42,process:n===0?'not known':'alive'}));
     inert.claudeReading={schemaVersion:1,ok:true,count:281,readAt:1800000000000,sessions:claudeRows};
     counter.click();await countUntil(()=>claudeSummary.textContent==='281 Claude sessions open');
-    check('Claude counts sessions, including idle and unknown owners, not shared PIDs, from its own fresh reading',
+    check('Claude counts Room sessions including NULL labels and process not known, from its own fresh reading',
       claudeCensus().length===5&&inert.claudeOptions.cache==='no-store'&&!inert.claudeOptions.signal&&
-      el('claude-session-list').children.length===281&&el('claude-session-list').textContent.includes('owner unknown')&&
+      el('claude-session-list').children.length===281&&el('claude-session-list').textContent.includes('process not known')&&
       summary.textContent==='Neon session count unavailable'&&!claudeSummary.textContent.includes('safe')&&
       el('pane-layout').getBoundingClientRect().top===paneTopBeforeCounts);
     check('both counts are visible together above collapsed details even with hundreds of open sessions',
@@ -215,20 +220,22 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     counter.click();await countUntil(()=>claudeSummary.textContent==='Claude session count unavailable');
     check('a failed Claude reading clears its old number and list instead of displaying zero',
       el('claude-session-list').children.length===0&&el('claude-session-checked').textContent==='Host unavailable'&&claudeCensus().length===6);
-    inert.neonReading={schemaVersion:1,ok:true,count:2,sessionCount:2,readAt:1800000000000,sessions:[
-      {pid:21,label:'quick session',onHostList:false},{pid:22,label:'quick session',onHostList:false}]};
-    counter.click();await countUntil(()=>summary.textContent==='2 Neon sessions open: not safe to sign in');
-    check('no readable ids can never mean safe: every unidentified native process counts separately',
+    inert.neonReading={schemaVersion:1,ok:true,count:0,readAt:1800000000000,safeToSignIn:false,sessions:[],
+      processes:[{pid:21,executable:'/home/daniel347x/.local/bin/agy'},{pid:22,executable:'/home/daniel347x/.local/bin/agy'}]};
+    counter.click();await countUntil(()=>summary.textContent==='0 Neon sessions open: not safe to sign in');
+    check('live native agy processes with zero Room sessions stay not safe and list each PID plainly',
       el('neon-session-list').children.length===2&&el('neon-session-checked').textContent.includes('2 native agy processes')&&
       claudeSummary.textContent==='Claude session count unavailable');
     // An older completion must not replace a newer click on either backend.
-    inert.neonReading={schemaVersion:1,ok:true,count:0,sessionCount:0,readAt:1800000000000,sessions:[]};
+    inert.neonReading={schemaVersion:1,ok:true,count:0,readAt:1800000000000,sessions:[],processes:[],safeToSignIn:true};
     inert.neonGate=new Promise(resolve=>releaseNeon=resolve);
     let releaseClaude;
     inert.claudeReading={schemaVersion:1,ok:true,count:0,readAt:1800000000000,sessions:[]};
     inert.claudeGate=new Promise(resolve=>releaseClaude=resolve);
     counter.click();await sleep(20);inert.neonGate=null;inert.claudeGate=null;
-    inert.neonReading={schemaVersion:1,ok:true,count:1,sessionCount:1,readAt:1800000000000,sessions:[{pid:23,label:'quick session'}]};
+    inert.neonReading={schemaVersion:1,ok:true,count:1,readAt:1800000000000,safeToSignIn:false,
+      sessions:[{id:'agy-live',label:null,role:'worker',pid:23,process:'alive'}],
+      processes:[{pid:23,executable:'/home/daniel347x/.local/bin/agy'}]};
     inert.claudeReading={schemaVersion:1,ok:true,count:1,readAt:1800000000000,sessions:[claudeRows[0]]};
     counter.click();await countUntil(()=>summary.textContent==='1 Neon sessions open: not safe to sign in'&&claudeSummary.textContent==='1 Claude sessions open');
     releaseNeon();releaseClaude();await sleep(20);

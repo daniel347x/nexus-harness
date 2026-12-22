@@ -3956,40 +3956,47 @@ function wire() {
       try {
         // Deliberate reading: no timeout, polling, cached zero, or dependency on the copy button.
         const response = await fetch(url, {cache: 'no-store'});
-        const reading = await response.json();
+        let reading = null;
+        try { reading = await response.json(); } catch (_) {}
         if (request !== sessionCountRequest) return;
-        const count = neon ? reading.sessionCount : reading.count;
-        if (!response.ok || reading.schemaVersion !== 1 || reading.ok !== true ||
-            !Number.isInteger(count) || count < 0 || !Number.isInteger(reading.count) || reading.count < 0 ||
-            !Array.isArray(reading.sessions) || reading.sessions.length !== reading.count ||
-            !reading.sessions.every(row => row && typeof row.label === 'string' &&
-              (neon ? Number.isInteger(row.pid) && row.pid > 0 &&
-                (row.execution_id == null || typeof row.execution_id === 'string') : typeof row.execution_id === 'string')))
-          throw Error(reading.error || 'The census did not return a complete reading');
-        const groups = new Map();
-        for (const row of reading.sessions) {
-          const key = row.execution_id || row.pid;
-          if (!groups.has(key)) groups.set(key, {...row, pids: []});
-          if (row.pid) groups.get(key).pids.push(row.pid);
-        }
-        if (groups.size !== count) throw Error('The census session identities are incomplete');
+        if (!response.ok || !reading || reading.ok !== true || !Array.isArray(reading.sessions) ||
+            (neon && (!Array.isArray(reading.processes) || typeof reading.safeToSignIn !== 'boolean')))
+          throw Error(reading?.error || 'The census did not return a complete reading');
+        const sessions = reading.sessions;
         const asOf = reading.readAt ? 'Checked ' + new Date(reading.readAt).toLocaleTimeString() : 'Fresh reading';
-        summary.textContent = `${count} ${backend} sessions open` +
-          (neon ? `: ${reading.count === 0 ? 'safe to sign in' : 'not safe to sign in'}` : '');
-        checked.textContent = asOf + (neon ? ` · ${reading.count} native agy processes` :
-          ' · Host sessions not proved closed; unknown ownership is labelled below.');
-        for (const session of groups.values()) {
+        summary.textContent = `${sessions.length} ${backend} sessions open` +
+          (neon ? `: ${reading.safeToSignIn ? 'safe to sign in' : 'not safe to sign in'}` : '');
+        if (neon) {
+          const procs = reading.processes;
+          const unknownCount = sessions.filter(row => row?.process === 'not known').length;
+          checked.textContent = asOf + ` · ${procs.length} native agy process${procs.length === 1 ? '' : 'es'}` +
+            (unknownCount ? ` · ${unknownCount} process not known` : '');
+        } else {
+          checked.textContent = asOf + ' · Running Claude sessions from Room.';
+        }
+        for (const row of sessions) {
           const item = document.createElement('li');
-          item.textContent = (session.program ? session.program + ' · ' : '') + session.label +
-            ' · ' + (session.execution_id || 'execution id unavailable; counted separately') +
-            (session.pids.length ? ' · PID' + (session.pids.length === 1 ? ' ' : 's ') + session.pids.join(', ') : '') +
-            (neon && session.onHostList === false ? ' · not on the host’s list' : '') +
-            (session.namingError ? ' · ' + session.namingError : '') +
-            (!neon && session.owner ? ' · owner ' + session.owner : '');
+          const name = row.label || row.seat || row.row || row.role;
+          const parts = [
+            row.program,
+            name && name !== row.id ? name : null,
+            row.id,
+            row.pid ? 'PID ' + row.pid : null,
+            'process ' + (row.process || 'not known'),
+          ].filter(Boolean);
+          item.textContent = parts.join(' · ');
           list.append(item);
+        }
+        if (neon) {
+          for (const proc of reading.processes) {
+            const item = document.createElement('li');
+            item.textContent = `Native agy process · PID ${proc.pid} · ${proc.executable}`;
+            list.append(item);
+          }
         }
       } catch (error) {
         if (request !== sessionCountRequest) return;
+        list.replaceChildren();
         summary.textContent = `${backend} session count unavailable`;
         checked.textContent = error.message || 'The census did not finish. Click the count button to try again.';
         status(summary.textContent + ': ' + checked.textContent, 'err');

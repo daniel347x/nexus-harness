@@ -556,10 +556,11 @@ def test_root_readme_verbose_selection_keeps_rounds_and_minimum_running_context(
 
 def test_pane_readme_describes_current_session_readers_and_known_ui_gap():
     text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
-    for obsolete in ("oc.sh unbog show --json", "oc_meta.places", "Meta's answers"):
+    for obsolete in ("oc.sh unbog show --json", "oc_meta.places", "Meta's answers",
+                     "browser census consumer", "reader-contract gap"):
         assert obsolete not in text
-    assert "Room.open_sessions" in text
-    assert "browser census consumer" in text
+    assert "Room.running_sessions" in text
+    assert "os_probes.list_processes" in text
     assert "safeToSignIn" in text
 
 

@@ -1968,8 +1968,10 @@ via host `health(neon_quiet=true)` with a 10 s local `/proc` fallback when the h
 exact `comm == "agy"` process across all users, every host-user descriptor on the shared Neon login file (naming the
 ruled host-user `systemd --user` / `(sd-pam)` exemptions), and whether the login file changed during the scan — never
 stored host records. It closes, resumes and signals nothing, exiting `0` only on `verdict: "yes"` (`quiet: true`), `1`
-on `"no"` (`quiet: false`), and `2` on `"unknown"`. The Manager App's `GET /api/neon/sessions` login counter reads this
-same quiet output (enriched with host session names without letting host records decide the count). Full switch control
+on `"no"` (`quiet: false`), and `2` on `"unknown"`. The Manager App's `GET /api/neon/sessions` login counter instead
+reads `Room.running_sessions(engine="antigravity")` and `scripts/adapters/os_probes.py::list_processes()` filtered to
+`agy`, setting `safeToSignIn` true only when every running Neon row has `process == "gone"` and no live `agy` process
+exists. Full switch control
 (`drain`, `gate status|close|open`, `check`): `docs/claude-headless-host.md` and [ap:DSXMTG] §4.8.2.
 
 - `start "[ap:ROOT]" [--mode clock|tower|veto] [--socket "[ap:PARENT]"] [--hot-list "[ap:H]"] [--note-file F] [--agent A] [--dry-run]`:

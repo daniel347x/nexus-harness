@@ -3325,12 +3325,19 @@ class Handler(BaseHTTPRequestHandler):
             row = room_value(room.session(sid))
         return self._json(200, {"schemaVersion": 1, "session": sid, "binding": row})
 
+    # @beacon[
+    #   id=opc-pane@Handler._claude_open_sessions_route,
+    #   slice_labels=opc-pane,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=GET /api/claude/open-sessions reads Room.running_sessions(engine='claude') and returns {schemaVersion, ok, readAt, sessions, count}; read-only without cache.,
+    # ]
     def _claude_open_sessions_route(self, query):
         if query or self.command != "GET":
             raise ReaderError(400, "schema", "open sessions takes GET without a query")
         with request_room(self) as room:
             rows = room_items(room, "running_sessions", engine="claude")
-        return self._json(200, {"schemaVersion": 1, "sessions": rows, "count": len(rows)})
+        return self._json(200, {"schemaVersion": 1, "ok": True, "readAt": int(time.time() * 1000),
+                                "sessions": rows, "count": len(rows)})
 
     # @beacon[
     #   id=opc-pane@Handler._stopped_sessions_route,
@@ -3350,15 +3357,22 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"schemaVersion": 1, "engine": engine,
                                 "sessions": rows, "count": len(rows)})
 
+    # @beacon[
+    #   id=opc-pane@Handler._neon_sessions_route,
+    #   slice_labels=opc-pane,opc-neon-host,
+    #   kind=ast,
+    #   comment=GET /api/neon/sessions joins Room.running_sessions(engine='antigravity') with antigravity_processes() (os_probes.list_processes filtered to agy) and alone decides safeToSignIn fail-closed: true only when every running Neon row has process == 'gone' and no agy process is alive.,
+    # ]
     def _neon_sessions_route(self, query):
         if query or self.command != "GET":
             raise ReaderError(400, "schema", "Neon sessions takes GET without a query")
         with request_room(self) as room:
             rows = room_items(room, "running_sessions", engine="antigravity")
         processes = getattr(self.server, "antigravity_processes", antigravity_processes)()
-        safe = not any(row["process"] in ("alive", "not known") for row in rows) and not processes
-        return self._json(200, {"schemaVersion": 1, "sessions": rows, "processes": processes,
-                               "safeToSignIn": safe, "safe to sign in": safe})
+        safe = all(isinstance(row, dict) and row.get("process") == "gone" for row in rows) and not processes
+        return self._json(200, {"schemaVersion": 1, "ok": True, "readAt": int(time.time() * 1000),
+                                "sessions": rows, "count": len(rows), "processes": processes,
+                                "safeToSignIn": safe})
 
     def _program_cards_route(self, path, query):
         if self.command != "GET":
@@ -4203,31 +4217,28 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = _route
 
 
-def antigravity_processes(proc=pathlib.Path("/proc"), uid=None):
-    """One live OS pass, not session discovery or an inferred session-state owner."""
-    from engine.state.process import capture_witness
-    uid = os.getuid() if uid is None else uid
+def antigravity_processes(proc=pathlib.Path("/proc")):
+    """One live OS pass via os_probes.list_processes, not session discovery or state ownership."""
+    from adapters import os_probes
+    try:
+        samples = os_probes.list_processes(proc_root=proc)
+    except os_probes.OsProbeUnknown as error:
+        raise ReaderError(503, "process_read_failed", str(error)) from error
     rows = []
-    for entry in proc.iterdir():
-        if not entry.name.isdecimal():
+    for sample in samples:
+        if sample.argv is None:
+            raise ReaderError(
+                503,
+                "process_read_failed",
+                f"PID {sample.pid} cmdline not known: {sample.field_errors.get('argv', 'unreadable')}",
+            )
+        if not sample.argv:
             continue
-        try:
-            if entry.stat().st_uid != uid:
-                continue
-            command = (entry / "cmdline").read_bytes().split(b"\0")
-        except FileNotFoundError:
-            continue  # The OS removed this process during the same live enumeration.
-        except OSError as error:
-            raise ReaderError(503, "process_read_failed", f"{entry}: {error}") from error
-        if not command or not command[0]:
-            continue  # Kernel threads have no user-space command.
-        executable = command[0].decode("utf-8")
-        if "antigravity" not in executable.lower():
+        executable = sample.argv[0]
+        if os.path.basename(executable) != "agy":
             continue
-        witness = capture_witness(int(entry.name), proc=proc)
-        if witness is None:
-            raise ReaderError(503, "process_witness_not_known", f"OS witness not known for PID {entry.name}")
-        rows.append({"pid": int(entry.name), "executable": executable, **witness})
+        rows.append({"pid": sample.pid, "executable": executable})
+    rows.sort(key=lambda row: row["pid"])
     return rows
 
 
