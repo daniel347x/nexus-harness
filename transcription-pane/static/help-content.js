@@ -4979,10 +4979,14 @@ window.opcHelpContent = {
             run: [
               '# your ruling, relayed by the Manager to the program\'s current Conductor',
               'oc.sh steer "[ap:ROOT]" --rules --file steer.md',
-              '# anything that is not a ruling: a question, an answer, a piece of news',
-              'oc.sh steer "[ap:ROOT]" --asks --file steer.md',
-              '# held until the Conductor\'s current turn has ended, with a copy kept in the program\'s working notes',
-              'oc.sh steer "[ap:ROOT]" --rules --queue --record --file steer.md',
+              '# a non-ruling message, such as news or a work assignment',
+              'oc.sh steer "[ap:ROOT]" --writes --file steer.md',
+              '# a question that needs a correlated answer',
+              'oc.sh steer "[ap:ROOT]" --asks --file question.md',
+              '# answer an actual received ask through its original message number',
+              'oc.sh room answer M-<ask> --file answer.md',
+              '# held until the Conductor\'s current turn has ended, with a copy under the supplied working-notes parent',
+              'oc.sh steer "[ap:ROOT]" --rules --queue --record --socket "[ap:NOTES]" --file steer.md',
             ],
             fields: [
               ['What comes back', 'A [[delivery confirmation]], never an answer. If the Conductor has something to say, it sends a message of its own.'],

@@ -1745,6 +1745,7 @@ def test_readme_inbox_maintainer_note_names_mail_custody_and_unresolved_automati
 
 
 def test_steer_help_uses_current_kinds_receipts_and_explicit_recording():
+    import oc_room
     import oc_steer
 
     strings = _load_help_strings(entry_id="steer")
@@ -1762,6 +1763,20 @@ def test_steer_help_uses_current_kinds_receipts_and_explicit_recording():
         args = oc_steer.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh steer ")))
         assert args.file
         assert sum(bool(getattr(args, kind)) for kind in ("rules", "writes", "asks")) == 1
+
+    program_strings = _load_help_strings(entry_id="cd-r-steer")
+    kinds = set()
+    for command in program_strings:
+        if command.startswith("oc.sh steer "):
+            args = oc_steer.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh steer ")))
+            kinds.update(kind for kind in ("rules", "writes", "asks") if getattr(args, kind))
+            assert args.file
+            if args.record:
+                assert args.socket == "[ap:NOTES]"
+        elif command.startswith("oc.sh room answer "):
+            args = oc_room.parser().parse_args(shlex.split(command.removeprefix("oc.sh room ")))
+            assert args.verb == "answer" and args.target == "M-<ask>" and args.file == "answer.md"
+    assert kinds == {"rules", "writes", "asks"}
 
 
 def test_manager_question_help_supports_asks_and_original_message_answers():
