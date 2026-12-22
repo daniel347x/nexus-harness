@@ -580,7 +580,7 @@ when present; a running row shows the open Owed count. Compact selection keeps t
 programs and collapses idle jobs/sessions into omission counts; `--all` lifts display caps within the selected window,
 not all history. Starred programs needing attention beyond the window get a separate line.
 
-Session inventory comes through `Room.open_sessions` and paged `Room.sessions_overlapping`, with explicit recorded
+Session inventory comes through `Room.running_sessions` and paged `Room.sessions_overlapping`, with explicit recorded
 session lookups and program-seat reads when needed. `Room.programs` / `Room.program`, `ProgramCards.load`
 and `Room.marks` supply program lifecycle, canonical card/Owed/report and star facts. History supplies labelled
 archived program units, including eligible fully trimmed rows marked `📦 trimmed (in History)`. This is not a
@@ -1374,7 +1374,7 @@ oc.sh checkin [--until TIME] [--json]
   deadline with `returned_why='covered'` until the next arrival (`X3` re-arms on claim). Worker and helper deadlines
   route through the shared supervisor router (open parent or current program seat, with existing fallback) and re-arm
   still-owed subjects when the supervisor covers the report or closes.
-- `oc.sh room` (`Room.open_sessions`, `Room.messages`, `Room.program`) replaces retired background-wait listings and
+- `oc.sh room` (`Room.running_sessions`, `Room.messages`, `Room.program`) replaces retired background-wait listings and
   separate doorbell commands.
 
 Fresh Neon workers use the same seat commands: `oc.sh seat quick --agent quick-neon-xhigh --socket "[ap:JOB]"
@@ -1900,7 +1900,7 @@ no native starts or zero-duration measurements are invented. Claude JSONL usage 
 remain available through the independent `usage_db_phases` reader.
 Method for OpenCode timing: [ap:H8JUSO] §2.
 
-**Neon (Antigravity)** sessions come from `Room` like the other two backends (`Room.open_sessions`, `Room.session`),
+**Neon (Antigravity)** sessions come from `Room` like the other two backends (`Room.running_sessions`, `Room.session` and paged `Room.sessions_born`),
 with their transcripts decoded read-only through `agy_records` at the recorded transcript path. Antigravity transcript
 rows carry creation timestamps without split wait/thinking/writing clocks, so model time stays in **other**
 (`agy_model_unsplit`); a session with no hook/transcript records reports unavailable, and an unfinished tool call stays
