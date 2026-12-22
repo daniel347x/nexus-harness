@@ -111,7 +111,12 @@ def test_live_exclusions_reread_each_stage() -> None:
         }
     )
     scope = research.resolve_boom_scope("[ap:PROG02]", room=room)
-    run = {"program": scope.program, "programless": False, "exclusions": list(scope.exclusions)}
+    run = {
+        "program": "8b4e2f91-a3c7-4d62-9e51-3f7a8c2d6b44",
+        "programHandle": scope.program,
+        "programless": False,
+        "exclusions": list(scope.exclusions),
+    }
     assert research.read_stage_exclusions(run, room=room) == ()
 
     # Tightening excluded_families during a wait governs the next stage read immediately.
@@ -119,6 +124,77 @@ def test_live_exclusions_reread_each_stage() -> None:
         tx.execute("UPDATE programs SET excluded_families=? WHERE id=?",
                    (json.dumps(["deepseek", "glm", "kimi"]), "[ap:PROG02]"))
     assert research.read_stage_exclusions(run, room=room) == ("deepseek", "glm", "kimi")
+
+
+def test_read_stage_exclusions_uses_canonical_program_handle_for_migrated_uuid_run() -> None:
+    """Migrated Boom runs put legacy program_uuid in run['program'] and canonical [ap:CORE] in run['programHandle']."""
+    import oc_view_research as research
+    import oc_view_run
+
+    legacy_uuid = "8b4e2f91-a3c7-4d62-9e51-3f7a8c2d6b44"
+    room = _ScopeRoom(
+        programs={
+            "[ap:SWSMP1]": {"id": "[ap:SWSMP1]", "excluded_families": ["rule:no_chinese"]},
+        },
+    )
+    boom = Boom(room.store)
+    boom.register_program(legacy_uuid, "[ap:SWSMP1]", aliases=["sample-swarm"])
+    enqueued = boom.enqueue_run(
+        program_uuid=legacy_uuid,
+        program="[ap:SWSMP1]",
+        account_key="acct-sample-swarm-q1",
+        is_standing=False,
+        mode="tools",
+        kind="full",
+        config_model="anthropic/claude-opus-5-5",
+        config_effort="xhigh",
+        config_policy="default",
+        hint="What changed?",
+        detail={
+            "programHandle": "[ap:SWSMP1]",
+            "programless": False,
+            "exclusions": ["rule:no_chinese"],
+        },
+        now=1000.0,
+    )
+    row = room.boom_run(enqueued["run"]["run_id"])["data"]
+    run = oc_view_run._run_view(row)
+    assert run["program"] == legacy_uuid
+    assert run["programHandle"] == "[ap:SWSMP1]"
+    assert research.read_stage_exclusions(run, room=room) == ("rule:no_chinese",)
+
+
+def test_read_stage_exclusions_and_run_stage_seat_refuse_missing_program_handle_without_fallback(
+    tmp_path: Path,
+) -> None:
+    """Non-programless runs require canonical programHandle; never fall back to run['program']."""
+    import oc_view_research as research
+
+    room = _ScopeRoom(
+        programs={
+            "[ap:SWSMP1]": {"id": "[ap:SWSMP1]", "excluded_families": ["rule:no_chinese"]},
+        },
+    )
+    for raw_program in ("8b4e2f91-a3c7-4d62-9e51-3f7a8c2d6b44", "[ap:SWSMP1]"):
+        run = {"program": raw_program, "programless": False, "scratch": str(tmp_path)}
+        with pytest.raises(research.ScopeError) as exc:
+            research.read_stage_exclusions(run, room=room)
+        assert exc.value.code == "unknown_target_program"
+
+        with pytest.raises(research.ScopeError) as stage_exc:
+            asyncio.run(
+                research.run_stage_seat(
+                    run,
+                    "answerer",
+                    prepare=None,
+                    start=None,
+                    check=None,
+                    wf=None,
+                    log=str(tmp_path / "stage.log"),
+                    room=room,
+                )
+            )
+        assert stage_exc.value.code == "unknown_target_program"
 
 
 def test_unrecorded_exclusions_refuses_naming_set_exclusions() -> None:
