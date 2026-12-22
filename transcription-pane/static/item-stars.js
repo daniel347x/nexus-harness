@@ -1288,7 +1288,7 @@
   //   id=opc-pane@opcItemStars.listItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Builds the stable shell and action handlers of one keyed ★ row. Actions read the row's current entry and body by key. Where the page has the tags its two ⋯ menus offer 🏷 Tags (the tags panel for this item's key). Its hidden desktop 🔊 reads this item and then the rest of the list, shown by paintListRow only for a speakable entry, and opening either ⋯ reads that entry's saved copy ahead of the tap. Its head, Show, note disclosure, reader and native menus stay mounted on unrelated changes; paintListRow patches the affected parts only.,
+  //   comment=Builds the stable shell and action handlers of one keyed ★ row. Actions read the row's current entry and body by key. Where the page has the tags its two ⋯ menus offer 🏷 Tags (the tags panel for this item's key). Its head, Show, note disclosure, reader and native menus stay mounted on unrelated changes; paintListRow patches the affected parts only.,
   // ]
   function listItem(key, owner) {
     const doc = owner.host.ownerDocument, el = maker(doc), li = el('li', undefined, 'opc-stars-item');
@@ -1343,21 +1343,16 @@
       remove = event => void deleteItemNote(key, event), removeBoth = () => void removeStarAndNote(key, entryNow());
     // 🏷 Tags: the tags panel (item-tags.js) for this item, standing by its heading.
     const tagIt = () => void tagging()?.edit(key, heading, what(entryNow()));
-    const topListen = act('🔊', 'opc-stars-entry-listen', () => owner.listenFrom(key), 'Read aloud: this item, then on through the list as it shows', heading);
-    topListen.setAttribute('aria-label', 'Read aloud'); topListen.hidden = true;
-    topListen.addEventListener('pointerdown', () => { if (owner.speakable(key)) loadBody(key); });
-    row.topListen = topListen;
     const topMore = act('⋯', 'opc-stars-entry-more', null, '', heading), topMenu = entryMenu(topMore, [], doc);
     topMenu.classList.add('opc-stars-entry-menu'); li.append(topMenu);
-    topMenu.addEventListener('beforetoggle', event => { if (event.newState === 'open' && owner.speakable(key)) loadBody(key); });
     li.openMenu = () => topMenu.showFrom(topMore.getClientRects().length ? topMore : topShow);
     row.noteTap = event => {
       if (openNoteLink(event)) { event.preventDefault(); return; }
       if (!owner.noteFolds && !selecting(event.currentTarget)) toggle();
     };
     row.paintMenu = (note, off, call, editor, replies, waiting) => {
-      const listen = owner.speakable(key, row.entry) ? () => owner.listenFrom(key) : null, tags = tagging()?.offered() ? tagIt : null;
-      const top = menuControls(el, {note, starred: !off, again: true, call, listen, edit: editor ? editIt : null, tags, star: () => starIt(true),
+      const tags = tagging()?.offered() ? tagIt : null;
+      const top = menuControls(el, {note, starred: !off, again: true, call, edit: editor ? editIt : null, tags, star: () => starIt(true),
         reply: replies ? reply : null, waiting, copy, large: () => expandSaved(key, entryNow()), remove, removeBoth,
         titles: {star: off ? MENU_TITLES.again : 'Remove the star (asked first unless the list shows This conversation): it stays here, dimmed, until you leave ★ Starred, and ☆ Star again restores it',
           large: 'Read its saved copy in a large view over the list; Close or Escape comes back here'}});
@@ -1366,13 +1361,12 @@
       if (!row.actions) return;
       const {bottomMenu, more, editButton, starButton} = row;
       const controls = [
-        ...(listen ? [act('🔊 Read aloud', 'opc-stars-menu-listen', listen, MENU_TITLES.listen)] : []),
         ...(replies ? [act('↩ Reply', 'opc-stars-reply', reply, MENU_TITLES.reply(call))] : []),
         ...(tags ? [act('🏷 Tags', 'opc-stars-menu-tags', tags, MENU_TITLES.tags)] : []),
         act('Copy for Manager', 'opc-stars-copy', copy, MENU_TITLES.copy),
         ...(note ? [act('Delete note', 'opc-stars-note-delete', remove, MENU_TITLES.remove)] : []),
         act('Remove star and delete note', 'opc-stars-menu-both', removeBoth, MENU_TITLES.both)];
-      if (replies) controls[listen ? 1 : 0].dataset.waiting = String(waiting);
+      if (replies) controls[0].dataset.waiting = String(waiting);
       bottomMenu.paintControls(controls);
       attrOf(more, 'title', 'More entry actions: ' + (listen ? 'Read aloud, ' : '') + (replies ? 'Reply, ' : '') + (tags ? 'Tags, ' : '') + 'Copy for Manager' + (note ? ', Delete note' : '') + ', Remove star and delete note');
       if (editButton) attrOf(editButton, 'title', (note ? 'Edit your note' : 'Add a note') +
@@ -1499,8 +1493,7 @@
       row.reader?.remove();
       row.actions?.remove();
     }
-    const listenable = owner.speakable(key, entry); if (row.topListen.hidden === listenable) row.topListen.hidden = !listenable;
-    const menu = JSON.stringify([!!note, off, entry.kind, editor, !!replies, waiting, listenable, !!tagging()?.offered()]);
+    const menu = JSON.stringify([!!note, off, entry.kind, editor, !!replies, waiting, !!tagging()?.offered()]);
     if (row.menu !== menu || oldActions !== row.actions) {
       row.menu = menu;
       row.paintMenu(note, off, entry.kind === 'call', editor, replies, waiting);
@@ -1676,106 +1669,10 @@
       if (list.dirty) paintList(); else paintVisibleNotes(owner);
     };
     doc.addEventListener('selectionchange', list.selection);
-    // ---- B2 · Starred listening (UnitSpec §6.1): the ★ list's own walk for the one Read Aloud player. Each function reads
-    // this mount as ownList, so a replacement list leaves them inert; an entry's body is read only through loadBody, and
-    // nothing here writes a star, a note, a mark or a round-read.
-    const ownList = list;
     function starReadingKey(key) {
       const m = /^item:(?:claude:cc-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/agent-[A-Za-z0-9_-]{1,256})?|antigravity:agy-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|opencode:(ses_[A-Za-z0-9]{8,64}))@([A-Za-z0-9_-]{1,200})$/.exec(String(key));
       return m ? {backend: m[1] ? 'claude' : m[2] ? 'antigravity' : 'opencode', conversation: m[1] || m[2] || m[3], message: m[4], part: 'text'} : null;
     }
-    // The entry alone: a reading key, not a tool call, and not a partly kept saved copy (as kept() reads availability).
-    function speakable(key, entry = adoptedEntry(key) || ownList.gone.get(key)) {
-      return list === ownList && !!entry && !!starReadingKey(key) && entry.kind !== 'call' && entry.availability !== 'oversize';
-    }
-    // The speakable entries exactly as paintList shows them: its effective scope, the stars then the 📝 group.
-    function showing() {
-      if (list !== ownList) return [];
-      const here = ownList.here?.() || {}, groups = scoped(here, ownList.shown) || {}, out = [];
-      for (const pair of [...(groups.starred || []), ...(groups.noted || [])]) if (speakable(pair[0], pair[1])) out.push(pair);
-      return out;
-    }
-    // One reading of a starred entry: the conversation label and the message's own time are the lead-in's facts, and the
-    // playlist is this mount's walk from that entry. No settings and no contextQuery: ownSettings() and the no-context path.
-    function itemSpec(key, entry, data) {
-      const index = managerIndex(entry), title = index ? 'Manager-Session-' + index : entry.label?.title || entry.label?.role || '';
-      return {...starReadingKey(key), text: savedText(data?.body, (data && data.entry) || entry), title,
-        speaker: entry.role === 'user' ? 'the user' : title ? 'the assistant (' + title + ')' : 'the assistant',
-        time: Number.isFinite(entry.time) ? entry.time : null, itemKey: key, readKey: null, contextQuery: null,
-        contextNote: 'without the conversation (a starred item)', playlist: itemsPlaylist(key)};
-    }
-    // @beacon[
-    //   id=opc-pane@starredListening,
-    //   slice_labels=opc-pane,opc-marks,
-    //   kind=ast,
-    //   comment=The ★ list's items playlist for the one Read Aloud player: the speakable entries exactly as the list shows them (scope, kinds, filter, sort), next and previous from the current entry or its remembered place, bodies read only for the opened and the prepared entry; listening marks and writes nothing.,
-    // ]
-    function itemsPlaylist(fromKey) {
-      const from = starReadingKey(fromKey);
-      let at = Math.max(0, showing().findIndex(pair => pair[0] === fromKey));
-      // The current key's place while it still shows (a dimmed row the list's own Unstar keeps included); every call sets
-      // `at` so the walk resumes where the entry last was once it stops showing.
-      const place = () => {
-        const rows = showing(), i = rows.findIndex(pair => pair[0] === fromKey);
-        if (i >= 0) at = i;
-        return {rows, i};
-      };
-      const neighbour = (rows, i, direction) => {
-        const previous = direction === 'previous', index = i >= 0 ? i + (previous ? -1 : 1) : at - (previous ? 1 : 0);
-        return rows[index] || null;
-      };
-      const specOf = (key, entry) => {
-        const slot = loadBody(key);
-        return Promise.resolve(slot.ready).then(() => slot.data ? itemSpec(key, entry, slot.data) : null, () => null);
-      };
-      return {kind: 'items',
-        state() {
-          if (list !== ownList) return null;
-          const {rows, i} = place(), next = neighbour(rows, i, 'next'), previous = neighbour(rows, i, 'previous');
-          return {position: i >= 0 ? i + 1 : null, count: rows.length, previous: !!previous, next: !!next, more: null,
-            upcoming: next ? starReadingKey(next[0]) : null,
-            labels: {previous: '◂ Previous', next: next ? 'Next ▸' : 'End of the list', markNext: null}};
-        },
-        prepare() {
-          if (list !== ownList) return Promise.resolve(null);
-          const {rows, i} = place(), next = neighbour(rows, i, 'next');
-          return next ? specOf(next[0], next[1]) : Promise.resolve(null);
-        },
-        go({direction, open: publish} = {}) {
-          if (list !== ownList) return Promise.resolve('');
-          const previous = direction === 'previous', {rows, i} = place(), entry = neighbour(rows, i, direction);
-          if (!entry) return Promise.resolve(previous ? '' : 'End of the list');
-          const slot = loadBody(entry[0]);
-          return Promise.resolve(slot.ready).then(() => {
-            if (!slot.data) throw new Error(slot.error || 'saved copy unavailable');
-            publish(itemSpec(entry[0], entry[1], slot.data), '');
-            return '';
-          });
-        },
-        leadIn(next) {
-          const other = next || {};
-          const same = !!from && other.backend === from.backend && other.conversation === from.conversation && other.message === from.message;
-          return {time: Number.isFinite(other.time) ? other.time : null, conversation: other.title || null, document: null,
-            modifiedAt: null, section: null, transition: same ? 'start' : 'next', below: null};
-        }};
-    }
-    // Open this entry's reading now when its saved copy is held (inside the tap, the element stays unlocked), else when the
-    // slot this tap started settles; a failed first read opens the entry, whose reader says the saved copy is unavailable.
-    function listenFrom(key) {
-      if (list !== ownList) return;
-      const entry = adoptedEntry(key) || ownList.gone.get(key);
-      if (!entry) return;
-      const start = data => { globalThis.opcReadAloud?.open(itemSpec(key, entry, data)); };
-      const held = ownList.bodies.get(key)?.data;
-      if (held) { start(held); return; }
-      const slot = loadBody(key);
-      void slot.ready.then(() => {
-        if (list !== ownList || ownList.bodies.get(key) !== slot) return;
-        if (slot.data) start(slot.data);
-        else if (slot.error) { ownList.anchor = key; ownList.open.add(key); paintList(true, [key]); }
-      });
-    }
-    Object.assign(ownList, {speakable, listenFrom});
     list.unhold = holdEntries(list, doc);
     paintList(); void refresh();
     return true;

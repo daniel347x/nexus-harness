@@ -1,1035 +1,626 @@
-<!doctype html><meta charset="utf-8"><title>Read Aloud's ✓ Read &amp; next, Next unread (with its count) and auto-play — actual /m page and desktop viewer, actual read-aloud.js and marks.js, one in-memory store</title>
-<style>body{margin:0}#phone{width:390px;height:844px;border:0}#desk{width:1000px;height:700px;border:0}pre{white-space:pre-wrap}</style>
-<iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
-<!-- stageb:retired-assets --><script>
-/* Stage B: the retired V1 assets answer an empty 200 so a fixture never injects a 404 page as script or markup. */
-(()=>{const REAL=globalThis.fetch.bind(globalThis);
-const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','conversation-rounds.js','conversation-row.js','conversation-selection.js','conversation.js','m-programs.html','m-programs.css','running-strip.js','running-strip.css','running-gauges.js','program-shape.js','program-reports.css','running-menu-fixture.js']);
-globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
-  try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
-  if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
-  return REAL(input,init);});})();
-</script>
+<!doctype html>
+<meta charset="utf-8">
+<title>Read Aloud Piece (a2) — V2 Rounds, Starred playlists, Play unread, Auto-play, and thinking 🔊</title>
+<link rel="stylesheet" href="../../manager-v2/static/v2-widgets.css">
+<link rel="stylesheet" href="../static/read-aloud.css">
+<style>
+  body { margin: 0; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
+  #stage { display: flex; gap: 12px; padding: 8px; }
+  #rounds-host { width: 380px; height: 520px; display: flex; flex-direction: column; }
+  #conv-host { width: 420px; }
+  pre { white-space: pre-wrap; padding: 8px; }
+</style>
+<div id="stage">
+  <div id="rounds-host"></div>
+  <div id="conv-host" class="v2-mount v2-conv-mount"></div>
+</div>
+<pre id="results">running…</pre>
+
 <script>
-// The Read Aloud player's two buttons (read-aloud.js spec.next, built by m.js phoneReadAloudNext and sessions.js
-// readAloudNext over the page's own rounds ledger and the actual marks.js round-reads store kept HERE): both buttons at the
-// top in a Manager conversation; ✓ Read & next marks the round read and plays the next unread reply, Next unread leaves it;
-// the rule (the next unread after, then the oldest unread before it, then none: All read); a reply above the loaded window
-// read whole by position; one audio element across the readings; the conversation brought to the round; none of it in a
-// Conductor's conversation. Saved-reading walks and the W1 growing-failure schedules use only inert transport.
-(async()=>{
-  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
-  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-  const until=async(fn,what='fixture wait',n=1200)=>{for(let i=0;i<n;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
-  const scenario=async(name,fn)=>{try{await fn();}catch(e){if(!checks.some(c=>!c.passed&&c.name===e.message))checks.push({name:name+': '+e.message,passed:false});}};
-  // ---- the store, as /api/marks/round-reads answers (round_reads.py): one document per conversation (the session part
-  // of any stamped item key), since = the baseline (a reply older than it counts read unless marked), a revision per write.
-  const T0=1760000000,SINCE=1760500000;
-  const RR={docs:{},revs:{},gets:[],posts:[],gone:false};
-  const reset=()=>{RR.docs={};RR.revs={};RR.gets=[];RR.posts=[];RR.gone=false;};
-  const sessionOf=key=>typeof key==='string'&&key.startsWith('item:')&&key.lastIndexOf('@')>5?key.slice(5,key.lastIndexOf('@')):null;
-  window.roundReads=(url,init)=>{
-    const err=(status,code)=>({status,data:{schemaVersion:1,status:code,error:code}});
-    if(RR.gone)return err(404,'missing');
-    const u=new URL(url,location.href),doc=s=>RR.docs[s]||(RR.docs[s]={}),rev=s=>String(RR.revs[s]||0);
-    const reply=s=>({schemaVersion:1,kind:'round-reads',session:s,since:SINCE,revision:rev(s),reads:JSON.parse(JSON.stringify(doc(s)))});
-    if(!init?.method||init.method==='GET'){
-      const s=sessionOf(u.searchParams.get('of'));RR.gets.push(s);if(!s)return err(400,'bad-request');
-      return u.searchParams.get('rev')===rev(s)?{status:200,data:{schemaVersion:1,kind:'round-reads',session:s,revision:rev(s),unchanged:true}}:{status:200,data:reply(s)};
-    }
-    const body=JSON.parse(init.body),s=body.session;RR.posts.push(body);
-    if(Object.keys(body.set||{}).some(k=>sessionOf(k)!==s))return err(400,'bad-request');
-    for(const [k,v] of Object.entries(body.set)){if(v===null)delete doc(s)[k];else doc(s)[k]={read:v,at:Date.now()/1000};}
-    RR.revs[s]=(RR.revs[s]||0)+1;return {status:200,data:reply(s)};
+// Inert fetch + deterministic single-Audio fixture installed BEFORE product scripts load.
+(() => {
+  'use strict';
+  const REAL_FETCH = globalThis.fetch.bind(globalThis);
+  const F = globalThis.__RA_FIXTURE__ = {
+    sid1: 'cc-11111111-2222-4333-8444-555555555555',
+    sid2: 'cc-22222222-3333-4444-8555-666666666666',
+    sidNeon: 'agy-99999999-8888-4777-8666-555555555555',
+    sidOc: 'ses_opencode0042',
+    roundsBySession: {},
+    allItems: [],
+    turnTexts: {},
+    noteTexts: {},
+    markPosts: [],
+    roundsGets: [],
+    turnGets: [],
+    noteGets: [],
+    itemGets: [],
+    audioPosts: [],
+    cuePosts: [],
+    audios: [],
+    holdMark: false,
+    releaseMark: null,
+    failMark: false,
+    failRounds: false,
+    failNote: false,
+    resetLogs() {
+      this.markPosts = [];
+      this.roundsGets = [];
+      this.turnGets = [];
+      this.noteGets = [];
+      this.itemGets = [];
+      this.audioPosts = [];
+      this.cuePosts = [];
+      this.holdMark = false;
+      this.releaseMark = null;
+      this.failMark = false;
+      this.failRounds = false;
+      this.failNote = false;
+    },
   };
-  // No item star is saved here: the ☆ shows, nothing more.
-  // /api/read-aloud/*: every message has a saved, complete one-part reading; GETs and audio elements are counted.
-  // audioPosts: every part requested (the item id); synth: the parts synthesized; slow: a first synthesis takes SYNTH_MS.
-  const SYNTH_MS=4000;
-  // leadRates: each spoken lead-in's playbackRate as its element starts it.
-  window.RA={gets:[],audios:[],audioPosts:[],synth:new Set(),slow:false,itemPosts:0,providerCalls:0,cuePosts:[],leadRates:[],routes:[],plays:[],voice:'v',catalog:false};
-  window.readAloud=(url,init)=>{
-    const u=new URL(url,location.href),config={configured:true,voiceId:'v',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000};
-    const g=RA.growing;
-    if(String(url).startsWith('https://openrouter.ai/')){
-      RA.providerCalls++;
-      if(!g)throw new Error('No provider request outside the inert growing fixture');
-      const call=g.providerCalls++, content=g.script?g.script[Math.min(call,g.script.length-1)]:(call?'Unpublished later words.':g.text);
-      const answer=()=>({data:{choices:[{finish_reason:'stop',message:{content}}]}});
-      // A growing fixture may hold one pass's provider answer until the schedule releases it, so the player is observed
-      // between two real passes (the old single-pass failure schedule does not set providerHold).
-      if(g.providerHold&&g.providerHold.includes(call))return new Promise(resolve=>{g.providerRelease=at=>{if(at!==call||!g.providerRelease)return;g.providerRelease=null;resolve(answer());};});
-      return answer();
-    }
-    const itemGet=q=>{const message=q.get('message'),key=[q.get('backend'),q.get('conversation'),message,q.get('part')||'text'].join('|');RA.gets.push(message);
-      if(RA.missing&&RA.missing.has(key))return {data:{schemaVersion:1,backend:'read-aloud',found:false,config}};
-      const content=RA.content&&RA.content[key];
-      if(content){const text=content.join('\n\n');return {data:{schemaVersion:1,backend:'read-aloud',found:true,id:'item-'+message,config,
-        item:{id:'item-'+message,key:Object.fromEntries(q),sourceHash:'0'.repeat(64),text,
-          chunks:content.map((t,index)=>({index,text:t,chars:t.length,seconds:3})),
-          meta:{model:'fixture/model',thinking:'medium',passes:1,contextTurns:0,contextBytes:0,cost:0},createdAt:1,complete:true,voice:null}}};}
-      const text='Spoken '+message+'.';
-      return {data:{schemaVersion:1,backend:'read-aloud',found:true,id:'item-'+message,config,item:{id:'item-'+message,key:Object.fromEntries(q),sourceHash:'0'.repeat(64),
-        text,chunks:[{index:0,text,chars:text.length,seconds:3}],meta:{model:'fixture/model',thinking:'medium',passes:1,contextTurns:0,contextBytes:0,cost:0},createdAt:1,complete:true,voice:null}}};};
-    if(u.pathname==='/api/read-aloud/item'&&init?.method==='POST'){
-      RA.itemPosts++;const b=JSON.parse(init.body);
-      if(!g||b.key.message!==g.message)throw new Error('No unexpected reading save');
-      g.saveCalls++;
-      // Successful growth: each POST is one real rewrite pass; answer with that pass only as an absolute-index delta.
-      if(g.append){
-        g.append.chunks.push({index:b.since,text:b.text,chars:b.text.length,seconds:3});
-        const chunks=g.append.chunks.slice(b.since);
-        return {data:{found:true,config,item:{id:'growing-'+g.message,key:b.key,sourceHash:b.sourceHash,createdAt:100,complete:!!b.done,
-          chunks,meta:b.meta,since:b.since,chunkCount:b.since+chunks.length}}};
+
+  const jsonResp = (data, status = 200) =>
+    new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
+
+  globalThis.fetch = async (input, init = {}) => {
+    const raw = typeof input === 'string' ? input : (input && input.url) || String(input);
+    const u = new URL(raw, location.href);
+    const method = (init && init.method ? init.method : 'GET').toUpperCase();
+
+    if (u.pathname === '/api/v2/rounds') {
+      const scope = u.searchParams.get('scope') || 'conversation';
+      const sid = u.searchParams.get('session') || '';
+      F.roundsGets.push({ scope, sid });
+      if (F.failRounds) return jsonResp({ ok: false, error: 'rounds store unavailable' }, 500);
+      if (scope === 'all') {
+        return jsonResp({ ok: true, available: true, scope: 'all', rev: 'all-1', tag_defs: [], unread_count: 0, items: F.allItems.map(x => ({ ...x })) });
       }
-      if(b.segment)return new Promise(resolve=>{g.release=()=>resolve({status:503,data:{status:'save-failure',error:'Saved pass unavailable'}});});
-      g.item={id:'growing-'+g.message,key:b.key,sourceHash:b.sourceHash,createdAt:100,text:b.text,complete:false,
-        chunks:[{index:0,text:b.text,chars:b.text.length,seconds:3}],meta:b.meta};
-      const {text,...item}=g.item;
-      return {data:{found:true,config,item:{...item,since:0,chunkCount:1}}};
+      const list = (F.roundsBySession[sid] || []).map(x => ({ ...x }));
+      const unread = list.filter(x => x.read === false).length;
+      return jsonResp({ ok: true, available: true, scope: 'conversation', session_id: sid, rev: 'r-' + F.markPosts.length + '-' + unread, tag_defs: [], unread_count: unread, items: list });
     }
-    if(u.pathname==='/api/read-aloud/item')return itemGet(u.searchParams);
-    if(u.pathname==='/api/read-aloud/audio'){const b=JSON.parse(init?.body||'{}'),part=b.id+':'+b.chunk+(b.voiceId?':'+b.voiceId:'');RA.audioPosts.push(b.id);(RA.voiceRequests||=[]).push(b);
-      if(RA.voiceFailure===b.voiceId&&b.voiceId)return {status:503,data:{error:'Inert voice synthesis failed.',status:'tts-unavailable'}};
-      const synth=RA.synth;  // this scenario's: a late synthesis never lands in the next one's
-      if(RA.slow&&!synth.has(part))return new Promise(r=>setTimeout(()=>{synth.add(part);r({audio:3});},SYNTH_MS));RA.synth.add(part);return {audio:RA.voiceDurations?.[b.voiceId]||3,measured:!!RA.voiceDurations};}
-    // U59's structured lead-in cue route, inert here: recorded, never synthesized. The fixture's legacy schedules run with
-    // pane_read_aloud_lead_ins_v1 off, so their fixed countdown cue keeps its old path and meaning.
-    if(u.pathname==='/api/read-aloud/cue'&&init?.method==='POST'){const b=JSON.parse(init.body||'{}');(RA.cuePosts=RA.cuePosts||[]).push(b);
-      return {audio:1,lead:!/^Next (?:unread|starred item) in five seconds\.$/.test(b.text),data:{schemaVersion:1,backend:'read-aloud',status:'cue'}};}
-    if(u.pathname==='/api/note-writer')return {data:{text:'not model titles; keep deterministic fallback'}};
-    if(u.pathname==='/api/read-aloud/settings'||u.pathname==='/api/read-aloud/settings/catalog'){
-      if(u.pathname.endsWith('/catalog')){if(RA.catalogFailure)return {status:503,data:{error:'Fixture account unavailable',status:'tts-unavailable'}};RA.catalog=true;}
-      if(u.pathname.endsWith('/settings')&&init?.method==='POST'){const b=JSON.parse(init.body||'{}');if(b.voiceId)RA.voice=b.voiceId;}
-      return {data:{schemaVersion:1,backend:'read-aloud',configured:true,key:{set:true,masked:'••••'},voiceId:RA.voice,voiceName:RA.voice==='v'?'Fixture voice':'Other voice',
-        configPath:'/private-fixture/elevenlabs.json',modelId:'eleven_multilingual_v2',defaultModelId:'eleven_multilingual_v2',
-        voices:RA.catalog?[{id:'v',name:'Fixture voice'},{id:'v-other',name:'Other voice'}]:null,models:[],rewrite:{provider:null,model:null,thinking:null}}};}
-    return {data:{schemaVersion:1,backend:'read-aloud',source:'claude',status:'stored',text:'',historyBoundaries:[],turns:0,users:[],bytes:0,historyMode:'whole',excluded:0}};
-  };
-  const AUDIO=`
-      let sessionType='auto';
-      window.fixtureMediaActions={};
-      Object.defineProperty(navigator,'mediaSession',{configurable:true,value:{
-        setActionHandler(action,handler){window.fixtureMediaActions[action]=handler;}
-      }});
-      Object.defineProperty(navigator,'audioSession',{configurable:true,value:{
-        get type(){return sessionType;},
-        set type(value){sessionType=value;parent.RA.routes.push(value);}
-      }});
-      const leadUrls=new Set(),durations=new Map(),createURL=URL.createObjectURL.bind(URL);
-      URL.createObjectURL=blob=>{const url=createURL(blob);if(blob.type==='audio/x-fixture-lead')leadUrls.add(url);if(blob.fixtureSeconds)durations.set(url,blob.fixtureSeconds);return url;};
-      class FixtureAudio {
-        constructor(){this._src='';this.readyState=0;this.duration=NaN;this.currentTime=0;this.paused=true;this.error=null;
-          this.playbackRate=1;this.defaultPlaybackRate=1;this.listeners={};parent.RA.audios.push(this);}
-        get src(){return this._src;}
-        set src(v){this._src=v;this.readyState=0;this.currentTime=0;if(!v)return;
-          setTimeout(()=>{if(this._src===v){this.readyState=1;this.duration=durations.get(v)||NaN;for(const f of this.listeners.loadedmetadata||[])f();}},0);}
-        addEventListener(t,f){(this.listeners[t]=this.listeners[t]||[]).push(f);}
-        removeEventListener(t,f){this.listeners[t]=(this.listeners[t]||[]).filter(g=>g!==f);}
-        play(){parent.RA.plays.push({type:navigator.audioSession.type,src:this.src});
-          if(this.rejectNext){const name=this.rejectNext;this.rejectNext=null;return Promise.reject(new DOMException('fixture interruption',name));}
-          this.paused=false;this.ended=false;if(this.onplay)this.onplay();const src=this.src;
-          if(leadUrls.has(src)){parent.RA.leadRates.push(this.playbackRate);setTimeout(()=>{if(this.src===src&&!this.paused){this.paused=true;this.onended?.();}},10);}
-          return Promise.resolve();}
-        pause(){this.paused=true;if(this.onpause)this.onpause();}
-        removeAttribute(){this._src='';} load(){}
+
+    if (u.pathname === '/api/v2/marks' && method === 'POST') {
+      const body = JSON.parse(init.body || '{}');
+      F.markPosts.push(body);
+      if (F.holdMark) {
+        await new Promise(resolve => { F.releaseMark = resolve; });
       }
-      window.Audio=FixtureAudio;
-      const readAloudReply=async(url,init)=>{const r=await parent.readAloud(url,init);if(r.audio){const blob=new Blob(['RA'],{type:r.lead?'audio/x-fixture-lead':'audio/mpeg'}),
-           response=new Response(blob,{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(r.audio)}});
-          if(r.measured)blob.fixtureSeconds=r.audio;
-          response.blob=async()=>blob;return response;}
-          return new Response(JSON.stringify(r.data),{status:r.status||200,headers:{'Content-Type':'application/json'}});};
-  `;
-  window.itemStars=()=>({schemaVersion:1,revision:'1',stars:{},retainedNotes:{}});
-  // A Claude-shaped conversation whose prose rows carry the stamped item keys a reader gives them; rows added after
-  // later() are timed after the store's since (born unread), the ones before it before (read until marked).
-  const conversation=(uuid,label)=>{const E=[],session='claude:cc-'+uuid;let late=false;
-    const add=(kind,extra={})=>{const n=E.length,e={uuid:label+'-u'+n,recordRef:label+'-r'+n,scope:'main',seq:n,kind,status:'stored',text:'',calls:[],partial:false,time:(late?SINCE:T0)+n*10,...extra};
-      if((kind==='user'||kind==='assistant')&&extra.text)e.star={key:'item:'+session+'@'+label+'-u'+n,ref:'ref-'+label+'-'+n};E.push(e);return e;};
-    const reply=word=>word+' answer. '+'Words that give this reply its height on a phone screen. '.repeat(80);
-    const round=word=>{add('user',{text:'# '+word+'\nDan asks about '+word+'.'});
-      for(let i=0;i<2;i++){const k=E.length;add('assistant',{calls:[{block:0,id:'c'+k,name:'Bash',callRef:'cr'+k,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]});add('user',{text:''});}
-      const text=reply(word);add('assistant',{text});add('result',{text,receipt:{subtype:'success',is_error:false}});};
-    const keyOf=word=>E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'))?.star.key;
-    return {E,session,add,round,keyOf,later(){late=true;}};};
-  const ids=n=>{const id=String(n).repeat(8)+'-'+String(n).repeat(4)+'-4'+String(n).repeat(3)+'-8'+String(n).repeat(3)+'-'+String(n).repeat(12);
-    return {uuid:id,executionId:'cc-'+id,targetRef:'target-'+id,sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'main-'+id}]};};
-  const host=(n,role,title)=>({source:'host',role,...ids(n),generation:1,title,createdAt:'2026-10-20T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
-  const M=host(7,'Manager','Reads Manager'),W=host(8,'Conductor','Reads Conductor');
-  window.F={M,W,EM:[],EW:[],requests:[],errors:[]};
-  // A fresh store and a fresh pair of conversations: the Manager's three rounds from before since, the Conductor's after.
-  // A round's state as the engine holds it, by its reply: true read, false unread (the code before U1 has no read: its
-  // seen-ness, false while unseen), undefined when it is not listed.
-  const roundState=(s,word)=>{const e=s.rounds?.find(r=>r.info?.reply?.head?.startsWith(word+' answer'));return e?(e.read!==undefined?e.read:e.seen):undefined;};
-  const fresh=()=>{reset();const C=conversation(M.uuid,'m');for(const word of ['Opening','Second','Third'])C.round(word);C.later();
-    const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];return C;};
-  try {
-    const base=new URL('../static/',location.href),read=async name=>{const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';const r=await fetch(new URL(name,base));return r.ok?((name==='sessions.js'||name==='m.js')?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+row+await r.text()+
-      (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
-      (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):''):'';};
-    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const contextService = await read('context-service.js');
-    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, conversationModel, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks, itemStars, editRecords, noteEditor, noteCSS, raJs, raCss, raDoc, opcLoaderStructurePass, opcLoaderBlockPlanner, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'conversation.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../static/tool-preview-core.js', '../static/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'read-aloud.js', 'read-aloud.css', 'read-aloud-doc.js', 'structure-pass.js', 'block-planner.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'phone-composer.js', 'composer-delivery.js','drafts.css','dictation-flow.css'].map(read));
-    const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),Promise.all(['conversation.js','sessions.js'].map(read)).then(s=>s.join('\n')),read('sessions.css'),read('message-markdown.js'),
-      read('../static/tool-record-text.js'),read('../static/tool-preview-core.js')]);
-    let loads=0;
-    // ---------------------------------------------------------------- the phone (/m), loaded afresh on every call
-    const pmock=`
-      const fixture=parent.F;
-      addEventListener('error',e=>fixture.errors.push('phone: '+e.message));
-      addEventListener('unhandledrejection',e=>fixture.errors.push('phone rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
-      ${AUDIO}
-      const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
-      Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});
-      const store=parent.F.phoneStore||(parent.F.phoneStore=new Map());  // this device's storage, kept across its reloads
-      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
-        setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
-      const env=x=>({schemaVersion:1,backend:'claude',...x});
-      const reply=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
-      window.fetch=async(url,init)=>{
-        url=String(url);fixture.requests.push(url);
-        if(url.startsWith('/api/marks/item-favorites')){const raw=parent.itemStars(url,init)||{};return reply({schemaVersion:1,kind:'item-favorites',revision:raw.revision||'1',entries:{},retainedNotes:raw.retainedNotes||{},retainedNoted:raw.retainedNoted||{}});}
-        if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return reply(r.data,r.status);}
-        if(url.startsWith('/api/item-stars'))return reply(parent.itemStars(url,init));
-         if(url.startsWith('/api/read-aloud/')||url.startsWith('https://openrouter.ai/')||url==='/api/note-writer')return readAloudReply(url,init);
-        const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
-        const c=[fixture.M,fixture.W].find(m=>m.sessionRef===q.sessionRef||m.executionId===q.executionId||m.targetRef===q.targetRef)||fixture.M,E=c===fixture.W?fixture.EW:fixture.EM;
-        const who={source:'host',role:c.role,executionId:c.executionId,generation:c.generation,targetRef:c.targetRef,uuid:c.uuid};
-        if(url.startsWith('/api/claude/sessions'))return reply(env({sessions:[fixture.M],hasMore:false,status:'complete'}));
-        if(url.startsWith('/api/claude/state'))return reply(env({...who,capabilities:c.capabilities,lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false,background_tasks:{}}}));
-        if(url.startsWith('/api/claude/events')){
-          const at=q.cursor?Number(q.cursor.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
-          const end=Math.min(E.length,at+100),more=end<E.length;
-          return reply(env({...who,sessionRef:c.sessionRef,scopeRef:c.scopes[0].scopeRef,fileEpoch:'epoch',events:E.slice(at,end).map(e=>JSON.parse(JSON.stringify(e))),eventUpdates:[],
-            status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:'delta-'+end}));
+      if (F.failMark) return jsonResp({ ok: false, error: 'mark write failed' }, 500);
+      if (body.kind === 'read' && body.action === 'set' && body.subject) {
+        for (const list of Object.values(F.roundsBySession)) {
+          const hit = list.find(it => it.subject === body.subject);
+          if (hit) hit.read = !!body.value;
         }
-        throw new Error('No real transport permitted: '+url);
+      }
+      return jsonResp({ ok: true });
+    }
+
+    if (u.pathname.startsWith('/api/v2/sessions/') && u.pathname.includes('/turns/')) {
+      const parts = u.pathname.split('/');
+      const msgId = decodeURIComponent(parts[parts.length - 1]);
+      F.turnGets.push(msgId);
+      const txt = F.turnTexts[msgId] || ('Full body for ' + msgId + '.');
+      return jsonResp({ ok: true, turn: { text: txt } });
+    }
+
+    if (u.pathname.startsWith('/api/v2/notes/turn/')) {
+      const noteId = decodeURIComponent(u.pathname.slice('/api/v2/notes/turn/'.length));
+      F.noteGets.push(noteId);
+      if (F.failNote) return jsonResp({ ok: false, error: 'note body 503' }, 500);
+      const txt = F.noteTexts[noteId] || ('Saved full text for ' + noteId + '.');
+      return jsonResp({ ok: true, note: { captured_body: { text: txt } } });
+    }
+
+    if (u.pathname === '/api/read-aloud/item' && method === 'GET') {
+      const q = u.searchParams;
+      const msg = q.get('message') || 'unknown';
+      const part = q.get('part') || 'text';
+      const keyObj = { backend: q.get('backend'), conversation: q.get('conversation'), message: msg, part };
+      F.itemGets.push(keyObj);
+      const id = 'item-' + msg + (part !== 'text' ? '-' + part : '');
+      const text = 'Spoken ' + msg + (part !== 'text' ? ' (' + part + ')' : '') + '.';
+      return jsonResp({
+        schemaVersion: 1, backend: 'read-aloud', found: true, id,
+        config: { configured: true, voiceId: 'v1', voiceName: 'Fixture', modelId: 'eleven_multilingual_v2', playbackRate: 1.35, chunkChars: 1000 },
+        item: {
+          id, key: keyObj, sourceHash: '0'.repeat(64), text,
+          chunks: [{ index: 0, text, chars: text.length, seconds: 3 }],
+          meta: { model: 'fixture/m', thinking: 'low', passes: 1, contextTurns: 0, contextBytes: 0, cost: 0 },
+          createdAt: 100, complete: true, voice: { voiceId: 'v1', voiceName: 'Fixture' },
+        },
+      });
+    }
+
+    if (u.pathname === '/api/read-aloud/audio' && method === 'POST') {
+      const b = JSON.parse(init.body || '{}');
+      F.audioPosts.push(b.id);
+      return new Response(new Blob(['RIFF'], { type: 'audio/mpeg' }), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg', 'X-Read-Aloud-Seconds': '3', 'X-Read-Aloud-Cached': '1' },
+      });
+    }
+
+    if (u.pathname === '/api/read-aloud/cue' && method === 'POST') {
+      const b = JSON.parse(init.body || '{}');
+      F.cuePosts.push(b.text);
+      return new Response(new Blob(['CUE'], { type: 'audio/x-fixture-cue' }), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/x-fixture-cue', 'X-Read-Aloud-Seconds': '1', 'X-Read-Aloud-Cached': '1' },
+      });
+    }
+
+    if (u.pathname === '/api/read-aloud/context') {
+      return jsonResp({ schemaVersion: 1, backend: 'read-aloud', source: 'claude', status: 'stored', text: '', historyBoundaries: [], turns: 0, users: [], bytes: 0, historyMode: 'whole', excluded: 0 });
+    }
+
+    return REAL_FETCH(input, init);
+  };
+
+  // Track cue blob URLs so our deterministic fake Audio finishes cues promptly while holding body playback until finishBody().
+  const cueUrls = new Set();
+  const realCreateObjectURL = URL.createObjectURL.bind(URL);
+  URL.createObjectURL = blob => {
+    const url = realCreateObjectURL(blob);
+    if (blob && blob.type === 'audio/x-fixture-cue') cueUrls.add(url);
+    return url;
+  };
+
+  class FakeAudio {
+    constructor() {
+      this._src = '';
+      this.paused = true;
+      this.ended = false;
+      this.currentTime = 0;
+      this.duration = 3;
+      this.readyState = 4;
+      this.playbackRate = 1;
+      this.defaultPlaybackRate = 1;
+      this.onplay = null;
+      this.onpause = null;
+      this.onended = null;
+      this.onerror = null;
+      this._listeners = new Map();
+      F.audios.push(this);
+    }
+    get src() { return this._src; }
+    set src(v) {
+      this._src = String(v || '');
+      this.currentTime = 0;
+      this.ended = false;
+      this.readyState = this._src ? 4 : 0;
+    }
+    load() { this.currentTime = 0; this.ended = false; }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) { this._listeners.get(type)?.delete(fn); }
+    pause() {
+      const wasPlaying = !this.paused;
+      this.paused = true;
+      if (wasPlaying && typeof this.onpause === 'function') this.onpause();
+    }
+    play() {
+      this.paused = false;
+      this.ended = false;
+      if (this._src.startsWith('data:audio/wav')) return Promise.resolve();
+      if (typeof this.onplay === 'function') this.onplay();
+      if (cueUrls.has(this._src)) {
+        const playedSrc = this._src;
+        setTimeout(() => {
+          if (this._src === playedSrc && !this.paused) {
+            this.paused = true;
+            this.ended = true;
+            if (typeof this.onended === 'function') this.onended();
+          }
+        }, 15);
+      }
+      return Promise.resolve();
+    }
+    isBodyPlaying() {
+      return !this.paused && !!this._src && !this._src.startsWith('data:audio/wav') && !cueUrls.has(this._src);
+    }
+    finishBody() {
+      this.currentTime = this.duration;
+      this.paused = true;
+      this.ended = true;
+      if (typeof this.onended === 'function') this.onended();
+    }
+  }
+  globalThis.Audio = FakeAudio;
+})();
+</script>
+
+<script src="../static/refine-defaults.js"></script>
+<script src="../static/refine-core.js"></script>
+<script src="../static/refine-settings.js"></script>
+<script src="../static/read-aloud-doc.js"></script>
+<script src="../static/read-aloud.js"></script>
+<script src="../../manager-v2/static/v2-marks-client.js"></script>
+<script src="../../manager-v2/static/v2-rounds-pane.js"></script>
+<script src="../../manager-v2/static/v2-conversation-core.js"></script>
+
+<script>
+(async () => {
+  'use strict';
+  const F = globalThis.__RA_FIXTURE__;
+  const checks = [];
+  const check = (name, ok, detail) => {
+    checks.push(detail === undefined ? { name, passed: !!ok } : { name, passed: !!ok, detail });
+    if (!ok) throw new Error(name + (detail !== undefined ? ': ' + JSON.stringify(detail) : ''));
+  };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const until = async (fn, label, tries = 400) => {
+    for (let i = 0; i < tries; i++) {
+      try { if (fn()) return; } catch (_) {}
+      await sleep(10);
+    }
+    throw new Error('Timed out waiting for: ' + label);
+  };
+  const scenario = async (name, fn) => {
+    const before = checks.length;
+    localStorage.setItem('pane_read_aloud_autoplay_v1', 'off');
+    try { await fn(); }
+    catch (err) {
+      if (checks.length === before || checks.at(-1).passed) {
+        checks.push({ name, passed: false, detail: String(err?.message || err) });
+      }
+    } finally {
+      localStorage.setItem('pane_read_aloud_autoplay_v1', 'off');
+      opcReadAloud.close();
+    }
+  };
+
+  localStorage.clear();
+  localStorage.setItem('pane_read_aloud_lead_ins_v1', 'on');
+  localStorage.setItem('pane_read_aloud_autoplay_v1', 'off');
+  localStorage.setItem('pane_read_aloud_rate_v1', '1.35');
+
+  const marksClient = opcV2Marks.createMarksClient({ doc: document });
+  const jumps = [];
+  const roundsHost = document.getElementById('rounds-host');
+
+  function makeV2OpenHandler() {
+    return (turnOrItem, opts = {}) => {
+      const host = {
+        doc: document,
+        marksClient,
+        activeSessionId: F.sid1,
+        engineFor: () => null,
+        titleFor: (it, sid) => it?.session_name || sid,
+        settings: () => ({ provider: 'anthropic', model: 'claude-opus-5-6', thinking: 'low', historyMode: 'whole', budgetKb: 50 }),
       };
-    `;
-    const phone=async()=>{
-      const frame=document.getElementById('phone'),loaded=new Promise(r=>frame.onload=r);
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+opcLoaderDraftsCss+noteCSS+raCss+opcLoaderFlowCss+'</style></head>')
-         .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[pmock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,raDoc,raJs,refineView,editRecords,noteEditor,marks,itemStars,seenLatest,conversationReader,opcLoaderStructurePass,opcLoaderBlockPlanner,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,conversationModel,app+'\nfixture.phone=phoneManager;']
-          .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
-      await loaded;
-      const w=frame.contentWindow,d=w.document,api=F.phone,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest');
-      const chat=()=>api.state.viewing?api.state.viewing.chat:api.state.chat,settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
-      const rounds=()=>api.state.rounds||{};
-      const rowOf=text=>[...el('messages').children].find(n=>n.querySelector('.m-prose')?.textContent.startsWith(text));
-      const has=text=>!!rowOf(text);
-      const touchTo=async top=>{conv.dispatchEvent(new w.Event('touchstart'));conv.scrollTop=top;conv.dispatchEvent(new w.Event('scroll'));await sleep(30);await until(settled);await sleep(20);};
-      const arrive=async(fn,text)=>{fn();await until(()=>has(text)&&settled(),'live '+text);await sleep(40);};
-      const list=el('rounds-list'),replies=()=>[...list.children].filter(n=>n.dataset.wake!=='you');
-      const li=word=>replies().find(n=>n.querySelector('.round-line').textContent.startsWith(word));
-      const items=()=>replies().map(n=>n.dataset.state+':'+n.querySelector('.round-line').textContent.split(' ')[0]).join();
-      // A round's state as the engine holds it: true read, false unread (old code: its seen-ness, when it has no read).
-      const state=word=>roundState(rounds(),word);
-      const dot=text=>{const n=rowOf(text)?.querySelector('.m-read');return n&&!n.hidden?n.textContent:'';};
-      const say=()=>JSON.stringify({pill:pill.textContent,lit:pill.dataset.unseen||'',above:rounds().above,below:rounds().below,total:rounds().total,follow:api.state.follow});
-      const ready=async()=>{await until(()=>api&&el('managers').children.length===1,'phone Managers');el('managers').children[0].click();
-        await until(()=>chat()?.loaded&&settled()&&has(LAST+' answer'),'phone cold read');
-        // The store's first answer (old code has no store: nothing to wait for).
-        await until(()=>!w.opcMarks||w.opcMarks.kind('round-reads').available,'phone store',200).catch(()=>{});await sleep(40);};
-      return {w,d,api,el,conv,pill,chat,settled,rounds,rowOf,has,touchTo,arrive,list,replies,li,items,state,dot,say,ready};
-    };
-    // ---------------------------------------------------------------- the desktop viewer, loaded afresh on every call
-    const dmock=`
-      window.fixture=parent.F;
-      ${AUDIO}
-      addEventListener('error',e=>fixture.errors.push('desktop: '+e.message));
-      addEventListener('unhandledrejection',e=>fixture.errors.push('desktop rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
-      const envelope=x=>({schemaVersion:1,backend:'claude',...x});
-      const row=(c,ref,title)=>({sessionRef:ref,uuid:c.uuid,title,sessionLabel:title,cwd:'/work',source:'host',role:c.role,state:'ready',lifecycle:'live',
-        executionId:c.executionId,generation:1,createdAt:1001,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+ref,label:'main'}]});
-      window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
-        if(url.startsWith('/api/marks/item-favorites')){const raw=parent.itemStars(url,init)||{};data={schemaVersion:1,kind:'item-favorites',revision:raw.revision||'1',entries:{},retainedNotes:raw.retainedNotes||{},retainedNoted:raw.retainedNoted||{}};return new Response(JSON.stringify(data));}
-         else if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
-         if(url.startsWith('/api/read-aloud/')||url.startsWith('https://openrouter.ai/')||url==='/api/note-writer')return readAloudReply(url,init);
-        if(url.startsWith('/api/item-stars'))data=parent.itemStars(url,init);
-        else if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[row(fixture.M,'s1','Manager-Session-1'),row(fixture.W,'s2','Conductor-1')],hasMore:false,status:'complete'});
-        else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
-        else if(url.startsWith('/api/claude/events')){const E=q.sessionRef==='s2'?fixture.EW:fixture.EM;
-          data=envelope({sessionRef:q.sessionRef,scopeRef:'scope-'+q.sessionRef,fileEpoch:'epoch-'+q.sessionRef,leafRef:'leaf',targetRef:'target-'+q.sessionRef,
-            events:(q.fromSeq!==undefined?E.slice(Number(q.fromSeq),Number(q.fromSeq)+90):E.slice(-90)).map(e=>JSON.parse(JSON.stringify(e))),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:false,deltaCursor:'delta'});}
-        else if(url==='/api/tool-selection')data={epoch:'mail',revision:1,selection:null};
-        else throw new Error('No live request: '+url);
-        return new Response(JSON.stringify(data));};
-    `;
-    const desktop=async()=>{
-      const desk=document.getElementById('desk'),loaded=new Promise(r=>desk.onload=r);
-      desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+raCss+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-         .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,defaults,core,refineSettings + '\n' + contextService,reading,editRecords,noteEditor,marks,itemStars,seenLatest,raDoc,raJs,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.desk=history;')]
-          .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
-      await loaded;await sleep(100);
-      const dw=desk.contentWindow,dd=dw.document,dapi=F.desk,de=id=>dd.getElementById(id),v=de('history-viewport'),badge=de('history-latest-badge');
-      const drounds=()=>dapi.state.rounds||{};
-      const drow=text=>[...de('history-events').children].find(n=>n.querySelector('.event-prose')?.textContent.startsWith(text));
-      const dscroll=async top=>{dapi.state.scrollIntent=Date.now();v.scrollTop=top;v.dispatchEvent(new dw.Event('scroll'));await sleep(60);};
-      const dpoll=async text=>{dapi.state.nextPoll=0;await until(()=>!!drow(text),'desktop '+text);await sleep(80);};
-      const dlist=de('history-rounds-list'),dpanel=de('history-rounds'),dreplies=()=>[...dlist.children].filter(n=>n.dataset.wake!=='you');
-      const dli=word=>dreplies().find(n=>n.querySelector('.round-line').textContent.startsWith(word));
-      const ditems=()=>dreplies().map(n=>n.dataset.state+':'+n.querySelector('.round-line').textContent.split(' ')[0]).join();
-      const dstate=word=>roundState(drounds(),word);
-      const ddot=text=>{const n=drow(text)?.querySelector('.event-read');return n&&!n.hidden?n.textContent:'';};
-      const dsay=()=>JSON.stringify({pill:badge.textContent,lit:badge.dataset.unseen||'',above:drounds().above,below:drounds().below,total:drounds().total,follow:dapi.state.follow});
-      const open=async(ref,last)=>{await until(()=>dapi.state.inventory?.length===2,'desktop inventory');
-        await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef===ref));
-        await until(()=>dapi.state.session?.sessionRef===ref&&!dapi.state.loading&&drow(last),'desktop open '+ref);
-        await until(()=>!dw.opcMarks||ref!=='s1'||dw.opcMarks.kind('round-reads').available,'desktop store',200).catch(()=>{});await sleep(80);};
-      return {dw,dd,dapi,de,v,badge,drounds,drow,dscroll,dpoll,dlist,dpanel,dreplies,dli,ditems,dstate,ddot,dsay,open};
-    };
-    // Both frames emptied (their timers gone) before a scenario loads its own pages.
-    const blank=async()=>{for(const id of ['phone','desk']){const f=document.getElementById(id),loaded=new Promise(r=>f.onload=r);f.srcdoc='<!doctype html><p>idle '+(++loads)+'</p>';await loaded;}};
-
-    // ================================================================ the suite's conversation
-    // Twenty finished rounds, all after the store's since (born unread): Early (above the phone's and the desktop's loaded
-    // window), fifteen fillers and Charlie marked read in the store beforehand, then Alpha, Bravo, Charlie and Delta. So four
-    // rounds are unread: Early, Alpha, Bravo and Delta. The Conductor's two rounds are after since too.
-    let LAST='Delta';
-    const FILL=Array.from({length:15},(_,i)=>'Fill'+(i+1)),WORDS=['Early',...FILL,'Alpha','Bravo','Charlie','Delta'];
-    // Off suppresses all optional speech, not Auto-play's visual countdown. The dedicated fixed-cue walk enables it.
-    const build=(leadIns='off')=>{reset();const C=conversation(M.uuid,'m');C.later();for(const word of WORDS)C.round(word);
-      const doc=RR.docs[C.session]={};for(const word of [...FILL,'Charlie'])doc[C.keyOf(word)]={read:true,at:1};
-      const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);
-      F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];RA.gets=[];RA.audios=[];RA.audioPosts=[];RA.synth=new Set();RA.slow=false;RA.itemPosts=0;RA.growing=null;
-      RA.content=null;RA.missing=null;RA.providerCalls=0;RA.cuePosts=[];RA.leadRates=[];RA.voice='v';RA.catalog=false;RA.catalogFailure=false;RA.voiceRequests=[];RA.voiceDurations=null;RA.voiceFailure=null;
-      // auto-play off and the configured speed (1.35) on both devices
-      F.phoneStore=new Map();try{localStorage.removeItem('pane_read_aloud_autoplay_v1');localStorage.removeItem('pane_read_aloud_rate_v1');}catch(_){}
-      // Policy-only schedules suppress optional speech; Contents clears the key to exercise the default-on setting.
-      try{const v=leadIns==='on'?'on':leadIns==='off'?'off':null;
-        if(v){localStorage.setItem('pane_read_aloud_lead_ins_v1',v);F.phoneStore.set('pane_read_aloud_lead_ins_v1',v);}
-        else{localStorage.removeItem('pane_read_aloud_lead_ins_v1');F.phoneStore.delete('pane_read_aloud_lead_ins_v1');}}catch(_){}
-      return C;};
-    const reply=(C,word)=>C.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'));
-    // The player in a page's window: its spec (what it reads), its two buttons and the note line beneath them.
-    const player=w=>{const q=s=>w.document.querySelector(s);return {spec:()=>w.opcReadAloud?.current?.spec||null,row:()=>q('.ra-next'),
-      read:()=>q('.ra-read-next'),skip:()=>q('.ra-next-unread'),note:()=>q('.ra-next-note')?.textContent||'',
-       shown:()=>{const r=q('.ra-next');return !!r&&!r.hidden&&r.getClientRects().length>0;}};};
-    const ROUND_AUTO='Auto-play — marks each round read as it finishes · ';
-    // A tap once the buttons are there and enabled (a conversation read again around a round hides them until its rows are back).
-    const tap=async(pl,which)=>{await until(()=>pl.shown()&&!pl[which]().disabled,'player '+which+' ready',600);pl[which]().click();};
-    // One device's whole walk: P = {w, speak(word), state(word), has(text), total(), flashed(word)}.
-    const walk=async(dev,P,C)=>{
-      const pl=player(P.w),playing=word=>pl.spec()?.message===reply(C,word).uuid;
-      check(dev+': the ledger holds the four unread rounds, Early above the loaded window ['+P.total()+']',P.total()===4&&!P.has('Early answer')&&P.state('Early')===false);
-      P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
-      let beforeButtons=pl.row().previousElementSibling;while(beforeButtons?.hidden)beforeButtons=beforeButtons.previousElementSibling;
-      const a=pl.read(),b=pl.skip(),ra=a?.getBoundingClientRect(),rb=b?.getBoundingClientRect();
-      check(dev+': both buttons at the top of the player, side by side, plain words, at least 44 px tall ['+(a&&b?[a.textContent,b.textContent,Math.round(ra.height),Math.round(rb.height),Math.round(ra.top),Math.round(rb.top)].join():'none')+']',
-        pl.shown()&&beforeButtons?.classList.contains('ra-head')&&a.textContent==='✓ Read & next'&&b.textContent==='Next unread · 3 more'&&
-        ra.height>=44&&rb.height>=44&&Math.abs(ra.top-rb.top)<1&&rb.left>=ra.right-1&&!a.disabled&&!b.disabled);
-       if(dev==='phone'){
-         const d=P.w.document,route=d.querySelector('.ra-panel > .ra-route .ra-route-toggle');
-        check('phone: loud speaker is the default, visible beside transport with a 44 px target',
-           route?.textContent==='Loud speaker'&&route.getBoundingClientRect().height>=44&&route.closest('.ra-route').previousElementSibling?.classList.contains('ra-controls'));
-         const voice=d.querySelector('.ra-route .ra-voice'),help=d.querySelector('.ra-route-help');
-         check('phone: the voice picker replaces the caption to the right of output, with reachable Output details',
-           voice?.getBoundingClientRect().left>=route.getBoundingClientRect().right&&voice.getBoundingClientRect().height>=44&&
-           help?.querySelector('summary').textContent==='Output details'&&!!help.querySelector('.ra-route-note'));
-        const audio=RA.audios.at(-1),at=audio.currentTime;
-        route.click();
-        check('phone: the live earpiece request changes policy without replacing the media element or its position',
-          route.textContent==='Earpiece requested'&&P.w.navigator.audioSession.type==='play-and-record'&&RA.audios.at(-1)===audio&&audio.currentTime===at);
-        d.querySelector('.ra-gear').click();
-        const mirror=d.querySelector('.ra-settings-host .ra-route-toggle');
-        check('phone: player settings show the same choice and explicitly name the receiver limitation',
-          mirror?.textContent==='Earpiece requested'&&/cannot force or verify the earpiece/.test(mirror.parentNode.textContent));
-        mirror.click();
-        check('phone: switching either control restores playback and synchronizes both route switches',
-          route.textContent==='Loud speaker'&&mirror.textContent==='Loud speaker'&&P.w.navigator.audioSession.type==='playback'&&
-          F.phoneStore.get('pane_read_aloud_route_v1')==='speaker');
-        d.querySelector('.ra-gear').click();
-       }
-       else check('desktop: the shared player has a visible 44 px voice picker without a phone output switch',
-         P.w.document.querySelector('.ra-voice')?.getBoundingClientRect().height>=44&&!P.w.document.querySelector('.ra-route'));
-      // Next unread: Bravo plays, Alpha stays unread, nothing written; the conversation is brought to Bravo's round.
-      const posts=RR.posts.length;
-      await tap(pl,'skip');await until(()=>playing('Bravo'),dev+' Next unread opens Bravo');await sleep(80);
-      check(dev+': Next unread plays the next unread reply after this one (Bravo), Alpha left unread, nothing written',P.state('Alpha')===false&&RR.posts.length===posts&&pl.note()==='');
-      check(dev+': the conversation behind the player is brought to that round',P.flashed('Bravo'));
-      // ✓ Read & next on Bravo: Bravo read (one exact write), Charlie (read) passed over, Delta plays.
-      await tap(pl,'read');await until(()=>playing('Delta'),dev+' Read & next opens Delta');await sleep(80);
-      const last=RR.posts.at(-1);
-      check(dev+': ✓ Read & next marks this round read (one exact write) and plays the next unread, past a read round (Delta) ['+JSON.stringify(last?.set)+' · '+pl.note()+']',
-        P.state('Bravo')===true&&RR.posts.length===posts+1&&JSON.stringify(last?.set)===JSON.stringify({[C.keyOf('Bravo')]:true})&&pl.note()==='✓ Marked the last one read');
-      // Next unread on Delta: none after it, so the oldest unread before it, Early, above the loaded window, read whole.
-      await tap(pl,'skip');await until(()=>playing('Early'),dev+' Next unread wraps to Early');await sleep(80);
-      check(dev+': with none after, Next unread goes back to the oldest unread and says so ['+pl.note()+']',pl.note()==='No more after this one: going back to the oldest unread'&&P.state('Delta')===false);
-      check(dev+': a reply above the loaded window plays whole, read by its position ['+String(pl.spec()?.text).length+' of '+reply(C,'Early').text.length+']',
-        pl.spec()?.text===reply(C,'Early').text&&F.requests.some(u=>new URL(u,location.href).searchParams.get('fromSeq')===String(reply(C,'Early').seq)));
-      await until(()=>P.has('Early answer'),dev+' conversation at Early',600).catch(()=>{});
-      check(dev+': the conversation follows to that round, read again around its position',P.has('Early answer'));
-      // ✓ Read & next on Early: Alpha (the next unread after it); on Alpha: Delta; on Delta: nothing left.
-      await tap(pl,'read');await until(()=>playing('Alpha'),dev+' Read & next opens Alpha');await sleep(80);
-      check(dev+': ✓ Read & next from the wrapped reply plays the next unread after it (Alpha)',P.state('Early')===true&&P.state('Alpha')===false);
-      await tap(pl,'read');await until(()=>playing('Delta'),dev+' Read & next opens Delta again');await sleep(300);
-      check(dev+': the last unread round: Next unread disabled and says so, ✓ Read & next still offered ['+pl.skip().textContent+']',pl.shown()&&pl.skip().disabled&&pl.skip().textContent==='No more unread'&&!pl.read().disabled);
-      await tap(pl,'read');await until(()=>/All read/.test(pl.note()),dev+' All read');await sleep(80);
-      check(dev+': ✓ Read & next on the last unread marks it read, stays on it and says All read ['+pl.note()+']',
-        playing('Delta')&&P.state('Delta')===true&&P.total()===0&&pl.note()==='✓ Marked read · All read'&&pl.skip().disabled);
-      check(dev+': one audio element (the first tap unlocked it) plays every reading ['+RA.audios.length+'] · no page error ['+F.errors.join(' | ')+']',RA.audios.length===1&&F.errors.length===0);
-      check(dev+': every block and unlock play requests playback after the local speaker choice',
-        RA.plays.every(p=>p.type==='playback'));
-    };
-
-    // ================================================================ the walk, phone and desktop
-    await scenario('phone walk',async()=>{
-      const C=build();await blank();const p=await phone();await p.ready();
-      await until(()=>p.rounds().rounds?.length===20,'phone outline').catch(()=>{});await sleep(60);
-      await walk('phone',{w:p.w,speak:word=>p.rowOf(word+' answer').querySelector('.m-speak').click(),state:p.state,has:p.has,total:()=>p.rounds().total,
-        flashed:word=>!!p.rowOf(word+' answer')?.classList.contains('m-flash')},C);
-    });
-    await scenario('desktop walk',async()=>{
-      const C=build();await blank();const q=await desktop();await q.open('s1','Delta answer');
-      await until(()=>q.drounds().rounds?.length===20,'desktop outline').catch(()=>{});await sleep(80);
-      await walk('desktop',{w:q.dw,speak:word=>q.drow(word+' answer').querySelector('.event-speak').click(),state:q.dstate,has:text=>!!q.drow(text),total:()=>q.drounds().total,
-        flashed:word=>{const n=q.drow(word+' answer');return !!n&&(n.classList.contains('reveal-flash')||!!n.querySelector('.reveal-flash'));}},C);
-    });
-
-    // ================================================================ hidden outside a Manager conversation
-    await scenario('phone Conductor',async()=>{
-      const C=build();await blank();const p=await phone();await p.ready();
-      p.api.openSession({type:'open-session',schemaVersion:1,session:{backend:'claude',sessionRef:W.sessionRef,scopeRef:W.scopes[0].scopeRef,executionId:W.executionId,uuid:W.uuid,
-        source:'host',title:'Reads Conductor',label:'Conductor'}});
-      await until(()=>p.api.state.viewing&&p.chat()?.loaded&&p.settled()&&p.has('Wtwo answer'),'phone Conductor read');await sleep(60);
-      const pl=player(p.w);p.rowOf('Wtwo answer').querySelector('.m-speak').click();
-      await until(()=>pl.spec()?.message===F.EW.find(e=>e.kind==='assistant'&&String(e.text).startsWith('Wtwo answer')).uuid,'phone Conductor reading');await sleep(300);
-      check('phone: a Conductor\'s conversation has no ✓ Read & next and no Next unread',!pl.shown()&&pl.row()?.hidden===true&&RR.posts.length===0&&F.errors.length===0);
-    });
-    await scenario('desktop Conductor',async()=>{
-      const C=build();await blank();const q=await desktop();await q.open('s2','Wtwo answer');
-      const pl=player(q.dw);q.drow('Wtwo answer').querySelector('.event-speak').click();
-      await until(()=>pl.spec()?.message===F.EW.find(e=>e.kind==='assistant'&&String(e.text).startsWith('Wtwo answer')).uuid,'desktop Conductor reading');await sleep(300);
-      check('desktop: a Conductor\'s conversation has no ✓ Read & next and no Next unread',!pl.shown()&&pl.row()?.hidden===true&&RR.posts.length===0&&F.errors.length===0);
-    });
-
-    // ================================================================ auto-play and the count left on Next unread
-    // The fixture plays nothing: a reading's natural end is its audio element's own onended, called once the reading plays
-    // (as a real element calls it when its last part plays out).
-    const audioOf=w=>w.opcReadAloud?.current?.audio,playingNow=w=>!!w.opcReadAloud?.current?.player?.playing;
-    // (a real element is paused once playback reaches its end, then fires ended)
-    const playOut=async(w,what)=>{await until(()=>playingNow(w),what+' playing',600);const a=audioOf(w);a.paused=true;a.onended();await sleep(60);};
-    const countdown=w=>{const r=w.document.querySelector('.ra-countdown');return r&&!r.hidden?r.querySelector('.ra-countdown-text').textContent:'';};
-    const phoneP=p=>({w:p.w,speak:word=>p.rowOf(word+' answer').querySelector('.m-speak').click(),state:p.state,has:p.has,total:()=>p.rounds().total,
-      mark:word=>p.rowOf(word+' answer').querySelector('.m-read').click(),opened:()=>p.api.state.roundsOpened||null,poll:text=>until(()=>p.has(text)&&p.settled(),'phone '+text)});
-    const deskP=q=>({w:q.dw,speak:word=>q.drow(word+' answer').querySelector('.event-speak').click(),state:q.dstate,has:text=>!!q.drow(text),total:()=>q.drounds().total,
-      mark:word=>q.drow(word+' answer').querySelector('.event-read').click(),opened:()=>q.dapi.state.roundsOpened||null,poll:text=>q.dpoll(text)});
-    const phoneOpen=async()=>{await blank();const p=await phone();await p.ready();await until(()=>p.rounds().rounds?.length===20,'phone outline').catch(()=>{});await sleep(60);return phoneP(p);};
-    const deskOpen=async()=>{await blank();const q=await desktop();await q.open('s1','Delta answer');await until(()=>q.drounds().rounds?.length===20,'desktop outline').catch(()=>{});await sleep(80);return deskP(q);};
-
-    // ================================================================ U59 message Contents on the actual player (C1/C9/C11)
-    // The fixture's saved reading for one message: three real tap blocks. The first carries a ## topic and a useful ###
-    // subsection (both live in block 0); the next two carry the SAME title at their own exact absolute block indexes.
-    const CONTENTS_CHUNKS=['## First topic\n\nOpening words that belong to the first topic.\n\n### Useful detail\n\nA detail that belongs under the first topic.',
-      '## Repeated title\n\nMiddle words in the second block.','## Repeated title\n\nLast words in the third block.'];
-    const contentKey=(C,word)=>['claude',M.uuid,reply(C,word).uuid,'text'].join('|');
-    const contentsDOM=w=>{const d=w.document,visible=n=>!!n&&!n.hidden&&n.getClientRects().length>0;
-      return {bar:()=>d.querySelector('.ra-contents-bar'),toggle:()=>d.querySelector('.ra-contents-toggle'),close:()=>d.querySelector('.ra-contents-close'),
-        rows:()=>[...d.querySelectorAll('.ra-contents-row')].filter(visible),visible,
-        barText:()=>(d.querySelector('.ra-contents-bar')?.textContent||'').replace(/\s+/g,' ').trim(),
-        openSheet:async what=>{if(!visible(d.querySelector('.ra-contents-toggle')))throw new Error(what+' has no Contents toggle');if(![...d.querySelectorAll('.ra-contents-row')].filter(visible).length)d.querySelector('.ra-contents-toggle').click();},
-        waitRows:async(n,what)=>{for(let i=0;i<800;i++){if([...d.querySelectorAll('.ra-contents-row')].filter(visible).length>=n)return;await sleep(5);}throw new Error(what+' did not show '+n+' Contents rows');}};};
-    const contentsChecks=async(dev,open,C)=>{
-      const P=await open(),pl=player(P.w),c=contentsDOM(P.w);
-      // --- a saved rewrite with headings: topic/subsection entries at exact block indexes, the bar and the sheet's geometry.
-      RA.content={[contentKey(C,'Alpha')]:CONTENTS_CHUNKS};
-      P.speak('Alpha');await until(()=>pl.spec()?.message===reply(C,'Alpha').uuid,dev+' Contents reading opens');
-      await until(()=>P.w.opcReadAloud.current?.item?.chunks.length===3&&P.w.document.querySelector('.ra-chunk[data-index="0"]'),dev+' saved Contents blocks');
-      await until(()=>c.visible(c.toggle()),dev+' Contents bar',400);await sleep(80);
-      const bar=c.bar(),head=P.w.document.querySelector('.ra-head'),textBox=P.w.document.querySelector('.ra-text');
-      check(dev+': a saved reading with two ## topics and a useful ### subsection shows a 44 px Contents bar under the title ['+(bar?Math.round(bar.getBoundingClientRect().height):'none')+' px · '+c.barText()+']',
-        c.visible(bar)&&bar.getBoundingClientRect().height>=44&&(head.contains(bar)||!!(head.compareDocumentPosition(bar)&Node.DOCUMENT_POSITION_FOLLOWING))&&
-        !!(bar.compareDocumentPosition(textBox)&Node.DOCUMENT_POSITION_FOLLOWING)&&c.visible(c.toggle())&&/\d+\s*\/\s*\d+/.test(c.barText())&&/(First topic|Useful detail)/.test(c.barText()));
-      await c.openSheet(dev);await c.waitRows(4,dev);await sleep(120);
-      const glyphLeft=r=>{const rg=P.w.document.createRange();rg.selectNodeContents(r);return Math.round(rg.getBoundingClientRect().left)};
-      let rows=c.rows(),texts=rows.map(r=>r.textContent.replace(/\s+/g,' ').trim()),idx=rows.map(r=>r.dataset.index),
-        heights=rows.map(r=>Math.round(r.getBoundingClientRect().height)),left=rows.map(glyphLeft);
-      check(dev+': the Contents sheet lists both topics, the indented ### subsection and both repeated titles at their exact block indexes, with 56 px rows ['+idx.join()+'] · h '+heights.join()+' · left '+left.join(),
-        rows.length===4&&texts[0].includes('First topic')&&texts[1].includes('Useful detail')&&texts[2].includes('Repeated title')&&texts[3].includes('Repeated title')&&
-        idx.join()==='0,0,1,2'&&heights.every(h=>h>=56)&&left[1]>=left[0]+4&&rows.every(r=>r.tagName==='BUTTON'||r.getAttribute('role')==='button'||r.tabIndex>=0));
-      // close and reopen: the bar survives, the same entries come back, and nothing about the reading moved.
-      c.close().click();await until(()=>c.rows().length===0,dev+' Contents closes');
-      check(dev+': Contents closes back to the bar ['+c.barText()+']',c.visible(c.bar())&&/(First topic|Useful detail)/.test(c.barText()));
-      c.toggle().click();await c.waitRows(4,dev+' reopened Contents');await sleep(80);
-      rows=c.rows();idx=rows.map(r=>r.dataset.index);
-      check(dev+': the reopened sheet is the same four index-addressed entries',idx.join()==='0,0,1,2');
-      // --- the exact jump: both rows carry the same title; only dataset.index tells the third block from the second.
-      const target=rows.find(r=>r.dataset.index==='2'&&/Repeated title/.test(r.textContent)),first=rows.find(r=>r.dataset.index==='1'&&/Repeated title/.test(r.textContent));
-      const view=P.w.opcReadAloud.current,block0=P.w.document.querySelector('.ra-chunk[data-index="0"]'),before={text:block0.textContent,message:pl.spec()?.message,
-        specText:pl.spec()?.text,gets:RA.gets.length,itemPosts:RA.itemPosts,provider:RA.providerCalls||0,posts:RR.posts.length};
-      target?.click();
-      await until(()=>view.player?.index===2&&!view.player.switching&&P.w.document.querySelector('.ra-chunk[data-index="2"]')?.classList.contains('ra-current'),dev+' Contents jump',800);
-      await sleep(80);
-      check(dev+': tapping the second repeated title jumps to its own block index 2, never the first at index 1; earlier words and the reading stay, nothing is marked or rewritten',
-        !!first&&!!target&&view.player?.index===2&&P.w.document.querySelector('.ra-chunk[data-index="2"]')?.classList.contains('ra-current')&&
-        !P.w.document.querySelector('.ra-chunk[data-index="1"]')?.classList.contains('ra-current')&&P.w.document.querySelector('.ra-chunk[data-index="0"]')===block0&&
-        block0.textContent===before.text&&pl.spec()?.message===before.message&&pl.spec()?.text===before.specText&&
-        RA.gets.length===before.gets&&RA.itemPosts===before.itemPosts&&(RA.providerCalls||0)===before.provider&&RR.posts.length===before.posts&&P.state('Alpha')===false);
-      check(dev+': the bar follows the current topic after a Contents jump ['+c.barText()+']',/Repeated title/.test(c.barText()));
-      P.w.opcReadAloud.close();await sleep(150);
-      // --- an old saved reading with no headings simply has no topic bar.
-      P.speak('Bravo');await until(()=>pl.spec()?.message===reply(C,'Bravo').uuid&&P.w.document.querySelector('.ra-chunk'),dev+' heading-free reading');
-      await sleep(80);
-      check(dev+': a saved reading without headings has no Contents bar',!c.visible(c.bar()));
-      P.w.opcReadAloud.close();await sleep(150);
-      // --- growing: the same player receives real rewrite passes; Contents appends while earlier blocks, rows, the reading
-      // place and a text selection stay exactly where they were.
-      RA.content=null;RA.missing=new Set([contentKey(C,'Alpha')]);RA.providerCalls=0;
-      RA.growing={message:reply(C,'Alpha').uuid,script:['## First topic\n\nOpening words.\n\n### Useful detail\n\nA detail.','## Second topic\n\nMore words that arrive later.','## Third topic\n\nLast words that arrive later.'],
-        providerCalls:0,providerHold:[1,2],providerRelease:null,append:{chunks:[]},saveCalls:0};
-      for(const [k,v] of Object.entries({refine_provider:'openrouter',refine_openrouter_api_key:'inert-fixture-no-provider',refine_openrouter_model:'fixture/model',refine_think_level:'low'}))P.w.localStorage.setItem(k,v);
-      P.speak('Alpha');await until(()=>P.w.opcReadAloud.current?.item?.chunks.length===1&&P.w.document.querySelector('.ra-chunk[data-index="0"]'),dev+' growing first pass',800);
-      await until(()=>c.visible(c.toggle()),dev+' growing Contents bar',400);
-      const v2=P.w.opcReadAloud.current;await c.openSheet(dev);await c.waitRows(2,dev+' first Contents entries');await sleep(80);
-      const rows0=c.rows(),row0=rows0[0],row1=rows0[1],chunk0=P.w.document.querySelector('.ra-chunk[data-index="0"]'),p0=chunk0?.querySelector('p');
-      if(!row0||!row1||!chunk0||!p0||!p0.firstChild)throw new Error(dev+' growing Contents has no first block to select');
-      const sel=P.w.getSelection(),range=P.w.document.createRange();range.setStart(p0.firstChild,0);range.setEnd(p0.firstChild,Math.min(14,p0.firstChild.length));sel.removeAllRanges();sel.addRange(range);
-      const selected=String(sel);
-      check(dev+': a text selection in the first block is in place before the next pass ['+selected.length+' chars · '+rows0.map(r=>r.dataset.index).join()+']',selected.length>0&&rows0.length===2);
-      await until(()=>!!RA.growing.providerRelease,dev+' second pass held',800);RA.growing.providerRelease(1);
-      await until(()=>v2.item?.chunks.length===2&&c.rows().length===3,dev+' growing second pass',1600);
-      await sleep(60);
-      check(dev+': a growing reading appends its new topic to Contents without rebuilding the earlier block, rows or selected text ['+c.rows().map(r=>r.dataset.index).join()+' · sel '+String(sel).length+']',
-        c.rows()[0]===row0&&c.rows()[1]===row1&&P.w.document.querySelector('.ra-chunk[data-index="0"]')===chunk0&&String(sel)===selected&&sel.rangeCount===1&&v2.player?.index===0);
-      await until(()=>!!RA.growing.providerRelease,dev+' third pass held',800);RA.growing.providerRelease(2);
-      await until(()=>v2.item?.chunks.length===3&&c.rows().length===4,dev+' growing third pass',1600);
-      await sleep(60);
-      check(dev+': every earlier Contents entry and block survives the third pass ['+c.rows().map(r=>r.dataset.index).join(' · ')+']',
-        c.rows()[0]===row0&&c.rows()[1]===row1&&c.rows().map(r=>r.dataset.index).join()==='0,0,1,2'&&P.w.document.querySelector('.ra-chunk[data-index="0"]')===chunk0&&String(sel)===selected&&F.errors.length===0);
-      P.w.opcReadAloud.close();RA.missing=null;RA.growing=null;RA.providerCalls=0;await sleep(150);
-      // --- the new local Spoken lead-ins switch, in the real settings panel, on by default and independent of Auto-play/rate.
-      P.speak('Bravo');await until(()=>P.w.opcReadAloud.current?.item,dev+' settings reading',600);
-      try{P.w.localStorage.removeItem('pane_read_aloud_lead_ins_v1');localStorage.removeItem('pane_read_aloud_lead_ins_v1');}catch(_){}
-      P.w.document.querySelector('.ra-gear').click();
-      await until(()=>P.w.document.querySelector('.ra-settings-host .ra-settings'),dev+' settings panel');
-      await sleep(120);
-      const panel=P.w.document.querySelector('.ra-settings-host'),auto=P.w.document.querySelector('.ra-auto'),rateSel=P.w.document.querySelector('.ra-rate');
-      const labelOf=el=>[el.getAttribute('aria-label')||'',el.textContent||'',el.closest('label')?.textContent||'',
-        el.closest('.ra-set-line')?.previousElementSibling?.textContent||'',el.parentElement?.previousElementSibling?.textContent||''].join(' ');
-      const lead=[...panel.querySelectorAll('button,input,select')].find(el=>/lead[-\s]?ins?/i.test(labelOf(el)));
-      const leadState=el=>{if(!el)return 'missing';if(el.tagName==='SELECT'){const t=el.selectedOptions?.[0]?.textContent||'';return /off/i.test(el.value+' '+t)?'off':/on/i.test(el.value+' '+t)?'on':el.value;}
-        if(el.type==='checkbox')return el.checked?'on':'off';const pressed=el.getAttribute('aria-pressed');if(pressed!==null)return pressed==='true'?'on':'off';
-        return /off/i.test(el.textContent)?'off':'on';};
-      const want=async on=>{if(!lead)return;if(lead.tagName==='SELECT'){const opt=[...lead.options].find(o=>(on?/on/i:/off/i).test(o.value+' '+o.textContent)&&!(on&&/off/i.test(o.value+' '+o.textContent)));
-          if(opt){lead.value=opt.value;lead.dispatchEvent(new P.w.Event('change',{bubbles:true}));}return;}
-        if(lead.type==='checkbox'){if(lead.checked!==on)lead.click();return;} if((leadState(lead)==='on')!==on)lead.click();};
-      const stored=()=>{try{return P.w.localStorage.getItem('pane_read_aloud_lead_ins_v1')}catch(_){return null}};
-      const autoText=auto.textContent,rate=rateSel.value;
-      check(dev+': Spoken lead-ins is a local switch in the actual settings panel, on by default and separate from Auto-play and the rate ['+leadState(lead)+' · '+autoText+' · '+rate+']',
-        !!lead&&leadState(lead)==='on'&&autoText===ROUND_AUTO+'Off'&&rate==='1.35');
-      await want(false);await until(()=>leadState(lead)==='off'&&stored()==='off',dev+' spoken lead-ins off',600);
-      check(dev+': switching spoken lead-ins off leaves Auto-play and the playback rate exactly as they were',auto.textContent===autoText&&rateSel.value===rate&&RR.posts.length===0);
-      await want(true);await until(()=>leadState(lead)==='on'&&stored()==='on',dev+' spoken lead-ins on',600);
-      check(dev+': the switch is kept on this device without touching the other two preferences',auto.textContent===autoText&&rateSel.value===rate&&F.errors.length===0);
-      // Generic document input on the actual unlocked player, not a live View opener. Its native outer round is Bravo.
-      const source=Array.from({length:4},(_,i)=>'# Document topic '+i+'\n\n'+('Section '+i+' prose. ').repeat(1400)+'\n\n').join('');
-      const native=P.w.opcReadAloud.current.spec,element=P.w.opcReadAloud.current.audio,marksBefore=RR.posts.length,providers=RA.providerCalls;
-      const book=P.w.opcReadAloud.open({...native,audio:element,text:source,title:'Fixture document',document:{identity:'fixture document '+dev,modifiedAt:null,gatheredTags:false}});
-      await until(()=>book.plan?.sections.length>=2,dev+' fixed document plan');
-      const plan=book.plan,keys=plan.sections.map(s=>JSON.stringify(s.key));
-      check(dev+': document Contents is immediately usable before any section rewrite, with both navigation levels present',
-        !book.item&&P.w.document.querySelectorAll('.ra-section-row').length===plan.sections.length&&RA.providerCalls===providers&&
-        c.visible(P.w.document.querySelector('.ra-read-next'))&&c.visible(P.w.document.querySelector('.ra-section-nav'))&&book.audio===element);
-      P.w.document.querySelector('.ra-section-row[data-section="0"]').click();
-      await until(()=>book.section===0&&book.player?.playing,dev+' first document section');
-      // player.playing also expresses a pending play intent. Deliver a BODY end only after the cue and load settled.
-      await until(()=>/^Playing part/.test(P.w.document.querySelector('.ra-state').textContent),dev+' first document body actually playing');
-      await playOut(P.w,dev+' first document section');
-      await until(()=>book.section===1&&book.player?.playing,dev+' natural next document section');
-      check(dev+': a genuine internal section end continues in ordered section 2 without an outer round mark or new element',
-        RR.posts.length===marksBefore&&book.audio===element&&book.spec.message===plan.sections[1].key.message&&
-        JSON.stringify(plan.sections.map(s=>JSON.stringify(s.key)))===JSON.stringify(keys));
-      P.w.document.querySelector('.ra-section-previous').click();await until(()=>book.section===0&&book.player?.playing,dev+' previous document section');
-      check(dev+': Previous section leaves the native round and its unread state alone',RR.posts.length===marksBefore&&P.state('Bravo')===false&&book.spec.native.key.message===native.message);
-      P.w.document.querySelector('.ra-read-next').click();
-      await until(()=>P.w.opcReadAloud.current!==book&&P.w.opcReadAloud.current?.spec.message===reply(C,'Delta').uuid,dev+' explicit outer Read and next');
-      check(dev+': explicit outer Read & next still marks the captured Bravo round and opens Delta in that same element',
-        RR.posts.length===marksBefore+1&&P.state('Bravo')===true&&P.w.opcReadAloud.current.audio===element&&F.errors.length===0);
-    };
-    const autoplay=async(dev,open,C)=>{
-      let P=await open(),pl=player(P.w);const playing=word=>pl.spec()?.message===reply(C,word).uuid,toggle=()=>P.w.document.querySelector('.ra-auto');
-      P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
-      check(dev+': Auto-play next is under the two buttons, off by default ['+toggle()?.textContent+']',
-        pl.shown()&&toggle()?.textContent===ROUND_AUTO+'Off'&&toggle().getAttribute('aria-pressed')==='false'&&toggle().getBoundingClientRect().height>=44&&toggle().parentElement===pl.row());
-      await playOut(P.w,dev+' Alpha (off)');await sleep(400);
-      check(dev+': with auto-play off a reply played to its end advances nothing and marks nothing',playing('Alpha')&&!countdown(P.w)&&RR.posts.length===0&&P.state('Alpha')===false);
-      toggle().click();await sleep(60);
-      check(dev+': one tap switches it on ['+toggle().textContent+']',toggle().textContent===ROUND_AUTO+'On'&&toggle().getAttribute('aria-pressed')==='true');
-      // Kept on this device: the page reloaded and the player opened again, still on.
-      P=await open();pl=player(P.w);
-      P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens after a reload');await sleep(300);
-      check(dev+': the choice is kept on this device across a reload ['+toggle()?.textContent+']',toggle()?.textContent===ROUND_AUTO+'On');
-      // On: played to its end, a countdown with one large Cancel, then Alpha read and Bravo plays, in the same element.
-      let element=audioOf(P.w),made=RA.audios.length;
-      await playOut(P.w,dev+' Alpha (on)');
-      const cancel=P.w.document.querySelector('.ra-countdown-cancel');
-      check(dev+': played to its end, it counts down in plain words with a large Cancel ['+countdown(P.w)+']',
-        /^Next unread plays in [1-5] s$/.test(countdown(P.w))&&cancel?.textContent==='Cancel'&&cancel.getBoundingClientRect().height>=44&&RR.posts.length===0&&P.state('Alpha')===false);
-      await until(()=>playing('Bravo'),dev+' auto-play opens Bravo',1600);await sleep(80);
-      check(dev+': then that reply is marked read (one exact write) and the next unread plays in the same audio element ['+JSON.stringify(RR.posts.at(-1)?.set)+' · '+pl.note()+']',
-        P.state('Alpha')===true&&RR.posts.length===1&&JSON.stringify(RR.posts.at(-1)?.set)===JSON.stringify({[C.keyOf('Alpha')]:true})&&pl.note()==='✓ Marked the last one read'&&
-        audioOf(P.w)===element&&RA.audios.length===made);
-      // Cancel: nothing marked, nothing plays next, the reply stays.
-      await playOut(P.w,dev+' Bravo');await until(()=>!!countdown(P.w),dev+' Bravo countdown',200);
-      P.w.document.querySelector('.ra-countdown-cancel').click();await sleep(5600);
-      check(dev+': Cancel keeps the reply: still on it, still unread, nothing written ['+pl.note()+']',
-        playing('Bravo')&&P.state('Bravo')===false&&RR.posts.length===1&&!countdown(P.w)&&pl.note()==='Auto-play cancelled · this reply stays as it is');
-      // A skip past the end is not a reply played out; neither is one closed part-way.
-      P.w.opcReadAloud.current.player.restart();await until(()=>playingNow(P.w),dev+' Bravo again',600);
-      P.w.document.querySelector('.ra-forward').click();await sleep(500);
-      check(dev+': +10 s past the end finishes the reply with no countdown and no mark ['+P.w.document.querySelector('.ra-state')?.textContent+']',
-        playing('Bravo')&&!countdown(P.w)&&RR.posts.length===1&&/^Finished/.test(P.w.document.querySelector('.ra-state').textContent));
-      P.w.opcReadAloud.current.player.restart();await until(()=>playingNow(P.w),dev+' Bravo once more',600);
-      P.w.document.querySelector('.ra-close').click();await sleep(1000);
-      check(dev+': a reply closed part-way is never marked and nothing plays next',!P.w.opcReadAloud.current&&!P.w.document.querySelector('.ra-overlay')&&RR.posts.length===1&&P.state('Bravo')===false);
-      // Delta played out: none after it, so the oldest unread before it (Early), with the notice; Delta read.
-      P.speak('Delta');await until(()=>playing('Delta'),dev+' Delta opens');await sleep(300);
-      element=audioOf(P.w);made=RA.audios.length;
-      await playOut(P.w,dev+' Delta');await until(()=>playing('Early'),dev+' auto-play wraps to Early',7000);await sleep(80);
-      check(dev+': from the last unread after it, auto-play wraps to the oldest unread and says so ['+pl.note()+']',
-        P.state('Delta')===true&&pl.note()==='✓ Marked the last one read · No more after this one: going back to the oldest unread'&&audioOf(P.w)===element&&RA.audios.length===made);
-      // Early played out: Bravo, the one unread left; Bravo played out: nothing left, marked read at once, All read, it stays.
-      await playOut(P.w,dev+' Early');await until(()=>playing('Bravo'),dev+' auto-play opens Bravo again',7000);await sleep(300);
-      await playOut(P.w,dev+' Bravo (last)');await until(()=>/All read/.test(pl.note()),dev+' All read',400);await sleep(200);
-      check(dev+': at the last unread it marks the reply read, says All read and stops there ['+pl.note()+']',
-        playing('Bravo')&&P.state('Early')===true&&P.state('Bravo')===true&&P.total()===0&&pl.note()==='✓ Marked read · All read'&&!countdown(P.w)&&
-        audioOf(P.w)===element&&RA.audios.length===made&&F.errors.length===0);
-    };
-    const counting=async(dev,open,C)=>{
-      const P=await open(),pl=player(P.w),label=()=>pl.skip()?.textContent||'';
-      P.speak('Alpha');await until(()=>pl.spec()?.message===reply(C,'Alpha').uuid,dev+' Alpha opens');await sleep(300);
-      check(dev+': Next unread says how many unread replies are left besides this one: the pill\'s 4 less Alpha ['+label()+' · pill '+P.total()+']',label()==='Next unread · 3 more'&&P.total()===4);
-      P.mark('Alpha');await until(()=>P.state('Alpha')===true,dev+' Alpha marked');await sleep(400);
-      check(dev+': with this reply read, the button and the pill count the same rounds and agree ['+label()+' · pill '+P.total()+']',label()==='Next unread · 3 more'&&P.total()===3);
-      RR.docs[C.session][C.keyOf('Bravo')]={read:true,at:2};RR.revs[C.session]=(RR.revs[C.session]||0)+1;
-      await P.w.opcMarks.kind('round-reads').refresh();await until(()=>label()==='Next unread · 2 more',dev+' other device',400).catch(()=>{});
-      check(dev+': a mark written by the other device lowers it ['+label()+' · pill '+P.total()+']',label()==='Next unread · 2 more'&&P.total()===2);
-      C.round('Echo');await P.poll('Echo answer');await until(()=>label()==='Next unread · 3 more',dev+' new round',600).catch(()=>{});
-      check(dev+': a round that finishes meanwhile raises it ['+label()+' · pill '+P.total()+'] · no page error ['+F.errors.join(' | ')+']',label()==='Next unread · 3 more'&&P.total()===3&&F.errors.length===0);
-    };
-    await scenario('phone auto-play',async()=>{const C=build();await autoplay('phone',phoneOpen,C);});
-    await scenario('desktop auto-play',async()=>{const C=build();await autoplay('desktop',deskOpen,C);});
-    await scenario('phone count',async()=>{const C=build();await counting('phone',phoneOpen,C);});
-    await scenario('desktop count',async()=>{const C=build();await counting('desktop',deskOpen,C);});
-
-    // W1: actual rewrite/open/player and actual page-owned read marks. Failure or Cancel arrives BEFORE the prefix ends.
-    // The old finish(false) converted that later end into an immediate mark or countdown, depending on next availability.
-    const failedGrowing=async(dev,open,C,hasNext,outcome)=>{
-      if(!hasNext)for(const word of ['Early','Bravo','Delta'])RR.docs[C.session][C.keyOf(word)]={read:true,at:4};
-      const P=await open(),pl=player(P.w);P.speak('Alpha');await until(()=>playingNow(P.w),dev+' saved Alpha playing');
-      const view=P.w.opcReadAloud.current;
-      if(P.w.document.querySelector('.ra-auto').getAttribute('aria-pressed')!=='true')P.w.document.querySelector('.ra-auto').click();
-      view.spec.settings=()=>({provider:'openrouter',model:'fixture/model',apiKey:'inert-fixture-no-provider',thinking:'low'});
-      const g=RA.growing={message:view.spec.message,text:'## Kept words\n\nExact **partial** words.',providerCalls:0,saveCalls:0,release:null};
-      P.w.document.querySelector('.ra-regenerate').click();
-      await until(()=>g.release&&view.player?.playing,dev+' growing saved prefix');
-      const source=view.audio.src,posts=RR.posts.length,job=view.job;
-      const copied=[];Object.defineProperty(P.w.navigator,'clipboard',{configurable:true,value:{writeText:async text=>copied.push(text)}});
-      if(outcome==='Cancel')P.w.document.querySelector('.ra-cancel').click();
-      g.release();await job.promise.catch(()=>{});await sleep(80);
-      check(dev+' W1 '+outcome+': failure before end leaves exact prefix playing, with no extra publication',
-        view.item.text===g.text&&job.reply.item.text===g.text&&g.saveCalls===2&&view.audio.src===source&&!view.audio.paused&&view.player.playing&&
-        /Cancelled|Saved pass unavailable/.test(P.w.document.querySelector('.ra-job').textContent));
-      await playOut(P.w,dev+' failed prefix ends');
-      check(dev+' W1 '+outcome+': later end has no '+(hasNext?'countdown/advance':'immediate mark'),
-        !countdown(P.w)&&RR.posts.length===posts&&P.state('Alpha')===false&&P.w.opcReadAloud.current===view&&/^Partial reading/.test(P.w.document.querySelector('.ra-state').textContent));
-      view.player.restart();await until(()=>playingNow(P.w),dev+' partial replay');await playOut(P.w,dev+' partial replay ends');
-      P.w.document.querySelector('.ra-copy').click();await sleep(80);
-      check(dev+' W1 '+outcome+': replay and Copy keep partial words without marks or countdown',
-        copied.at(-1)===g.text&&view.item.text===g.text&&RR.posts.length===posts&&!countdown(P.w)&&P.state('Alpha')===false&&g.saveCalls===2&&F.errors.length===0);
-      P.w.opcReadAloud.close();RA.growing=null;
-    };
-    for(const [dev,open] of [['phone',phoneOpen],['desktop',deskOpen]])for(const hasNext of [false,true])for(const outcome of ['failure','Cancel'])
-      await scenario(dev+' W1 '+outcome+' next='+hasNext,async()=>{const C=build();await failedGrowing(dev,open,C,hasNext,outcome);});
-
-    // ================================================================ pre-fetching, one reply ahead
-    // Every saved reading's parts start unsynthesized and take SYNTH_MS on the "server" the first time (an ElevenLabs
-    // synthesis), then answer at once (its MP3 kept). Start times are measured in the page's (virtual) clock.
-    // Sounding: the reading's own audio is playing (the element unpaused on a part's MP3, not the silent unlock).
-    const sounding=w=>{const a=audioOf(w);return !!a&&!a.paused&&String(a.src).startsWith('blob:');};
-    const ahead=async(dev,open,C)=>{
-      RA.slow=true;
-      const P=await open(),pl=player(P.w),item=word=>'item-'+reply(C,word).uuid,playing=word=>pl.spec()?.message===reply(C,word).uuid&&sounding(P.w);
-      const others=(...words)=>RA.audioPosts.filter(id=>!words.map(item).includes(id));
-      const startTime=async(act,word,what)=>{const t=P.w.Date.now();await act();await until(()=>playing(word),dev+' '+what,1600);return P.w.Date.now()-t;};
-      const cold=await startTime(()=>P.speak('Alpha'),'Alpha','Alpha plays (cold)');
-      await until(()=>RA.synth.has(item('Bravo')+':0'),dev+' Bravo prepared',1200).catch(()=>{});
-      record(dev+': while Alpha plays, exactly one reply ahead is made ready, the next unread (Bravo): its saved reading reused, not rewritten, its first part synthesized ['+RA.audioPosts.map(id=>id.slice(-4)).join()+']',
-        RA.synth.has(item('Bravo')+':0')&&others('Alpha','Bravo').length===0&&RA.itemPosts===0);
-      record(dev+': preparing writes no read state, no ↩ last-opened mark and no saved reading',RR.posts.length===0&&!P.opened()&&RA.itemPosts===0&&P.state('Bravo')===false);
-      const next=await startTime(()=>tap(pl,'skip'),'Bravo','Next unread opens Bravo');
-      check(dev+': Next unread starts the prepared reply at once: '+next+' ms from the tap to its audio (an unprepared first part took '+cold+' ms)',next<1000&&cold>=SYNTH_MS);
-      // The upcoming reply changes: Delta is marked read on the other device while it is being prepared; Early (the wrap) is prepared instead.
-      await until(()=>RA.audioPosts.includes(item('Delta')),dev+' Delta preparing',600);
-      RR.docs[C.session][C.keyOf('Delta')]={read:true,at:3};RR.revs[C.session]=(RR.revs[C.session]||0)+1;await P.w.opcMarks.kind('round-reads').refresh();
-      await until(()=>RA.synth.has(item('Early')+':0'),dev+' Early prepared',1200);
-      const wrap=await startTime(()=>tap(pl,'read'),'Early','✓ Read & next opens Early');
-      check(dev+': when the upcoming reply changes (marked read on the other device) the new one is prepared, and ✓ Read & next starts it at once, never the stale one: '+wrap+' ms ['+pl.note()+']',
-        wrap<1000&&pl.spec()?.message===reply(C,'Early').uuid&&P.state('Bravo')===true&&RR.posts.length===1);
-      // Auto-play: Alpha (synthesized from the start) is the upcoming one; the countdown's end starts it at once.
-      const toggle=P.w.document.querySelector('.ra-auto');if(toggle.getAttribute('aria-pressed')!=='true')toggle.click();
-      await sleep(300);await playOut(P.w,dev+' Early');await until(()=>!!countdown(P.w),dev+' countdown',200);
-      await until(()=>!countdown(P.w),dev+' countdown ends',1200);const t=P.w.Date.now();await until(()=>playing('Alpha'),dev+' auto-play opens Alpha',1600);
-      const auto=P.w.Date.now()-t;
-      check(dev+': auto-play starts the prepared reply at once when its countdown ends: '+auto+' ms',auto<1000&&P.state('Early')===true);
-      RA.slow=false;
-    };
-    await scenario('phone ahead',async()=>{const C=build();await ahead('phone',phoneOpen,C);});
-    await scenario('desktop ahead',async()=>{const C=build();await ahead('desktop',deskOpen,C);});
-    // Nothing unread ahead (every other round marked read): nothing prepared; a round that finishes becomes the upcoming
-    // one and is prepared; once the player is closed, a round that finishes is not touched.
-    const aheadNew=async(dev,open,C)=>{
-      RA.slow=true;for(const word of ['Early','Alpha','Bravo'])RR.docs[C.session][C.keyOf(word)]={read:true,at:4};
-      const P=await open(),pl=player(P.w),item=word=>'item-'+reply(C,word).uuid;
-      P.speak('Delta');await until(()=>pl.spec()?.message===reply(C,'Delta').uuid&&sounding(P.w),dev+' Delta plays',1600);await sleep(600);
-      check(dev+': with no other unread reply nothing is prepared ['+RA.audioPosts.map(id=>id.slice(-4)).join()+']',RA.audioPosts.every(id=>id===item('Delta'))&&pl.skip().textContent==='No more unread');
-      C.round('Foxtrot');await P.poll('Foxtrot answer');await until(()=>RA.synth.has(item('Foxtrot')+':0'),dev+' Foxtrot prepared',1200).catch(()=>{});
-      check(dev+': a round that finishes meanwhile becomes the one prepared',RA.synth.has(item('Foxtrot')+':0')&&RR.posts.length===0);
-      P.w.document.querySelector('.ra-close').click();await sleep(200);const posts=RA.audioPosts.length;
-      C.round('Golf');await P.poll('Golf answer');await sleep(1500);
-      check(dev+': a closed player prepares nothing ['+RA.audioPosts.slice(posts).join()+'] · no page error ['+F.errors.join(' | ')+']',RA.audioPosts.length===posts&&F.errors.length===0);
-      RA.slow=false;
-    };
-    // The spoken cue at Auto-play's countdown: Early and Delta read beforehand, so Alpha and Bravo are the unread ones.
-    const spoken=async(dev,open,C)=>{
-      for(const word of ['Early','Delta'])RR.docs[C.session][C.keyOf(word)]={read:true,at:5};
-      const P=await open(),pl=player(P.w),playing=word=>pl.spec()?.message===reply(C,word).uuid,cues=()=>RA.cuePosts.filter(c=>c.text==='Next unread in five seconds.').length;
-      const toggle=()=>P.w.document.querySelector('.ra-auto'),again=async()=>{P.w.opcReadAloud.current.player.restart();await until(()=>sounding(P.w),dev+' playing again',600);await sleep(60);};
-      P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
-      await playOut(P.w,dev+' Alpha (off)');await sleep(400);
-      check(dev+': with auto-play off there is no cue',cues()===0&&audioOf(P.w).paused&&!countdown(P.w));
-      P.w.localStorage.setItem('pane_read_aloud_lead_ins_v1','on'); // The fixed-cue compatibility walk explicitly opts into speech.
-      toggle().click();await sleep(300);await again();
-      const reading=audioOf(P.w).src,element=audioOf(P.w),made=RA.audios.length;
-      await playOut(P.w,dev+' Alpha (on)');await until(()=>!!countdown(P.w)&&!audioOf(P.w).paused,dev+' the cue plays',400);
-      check(dev+': as the countdown starts the spoken cue plays, in the same audio element ['+countdown(P.w)+']',
-        cues()===1&&audioOf(P.w)===element&&audioOf(P.w).src!==reading&&!audioOf(P.w).paused&&RA.audios.length===made);
-      P.w.document.querySelector('.ra-countdown-cancel').click();await sleep(200);
-      check(dev+': Cancel stops the cue and the countdown together',audioOf(P.w).paused&&!countdown(P.w)&&playing('Alpha')&&P.state('Alpha')===false&&RR.posts.length===0);
-      await again();await playOut(P.w,dev+' Alpha (on, again)');await until(()=>!!countdown(P.w)&&!audioOf(P.w).paused,dev+' the cue again',400);
-      check(dev+': the next cue asks the server for its current voice instead of retaining a page-global clip ['+cues()+']',cues()===2);
-      await until(()=>playing('Bravo')&&!audioOf(P.w).paused&&audioOf(P.w).src.startsWith('blob:'),dev+' Bravo after the cue',1600);await sleep(300);
-      check(dev+': after the cue the next reading plays in the same element',audioOf(P.w)===element&&RA.audios.length===made&&P.state('Alpha')===true);
-      await playOut(P.w,dev+' Bravo, the last unread');await until(()=>/All read/.test(pl.note()),dev+' All read',400);await sleep(300);
-      check(dev+': at the last unread there is no countdown and no cue ['+pl.note()+'] · no page error ['+F.errors.join(' | ')+']',
-        !countdown(P.w)&&audioOf(P.w).paused&&cues()===2&&P.state('Bravo')===true&&F.errors.length===0);
-    };
-    await scenario('phone cue',async()=>{const C=build();await spoken('phone',phoneOpen,C);});
-    await scenario('desktop cue',async()=>{const C=build();await spoken('desktop',deskOpen,C);});
-    // The spoken lead-in over each page's real rounds ledger (Early, Alpha, Bravo and Delta unread; Early above the others),
-    // with the speed set to 1.75 on this device: the date, then only the unread replies BELOW the one read (never Early above
-    // it), nothing at none, every lead-in at the current speed. The button keeps its own count of every other unread.
-    const leadIns=async(dev,open,C)=>{
-      localStorage.setItem('pane_read_aloud_rate_v1','1.75');F.phoneStore.set('pane_read_aloud_rate_v1','1.75');
-      const P=await open(),pl=player(P.w),playing=word=>pl.spec()?.message===reply(C,word).uuid,said=()=>RA.cuePosts.at(-1)?.text||'';
-      P.speak('Alpha');await until(()=>playing('Alpha')&&RA.leadRates.length===1,dev+' Alpha lead-in');await sleep(300);
-      check(dev+': Alpha\'s lead-in is its date, then the unread replies below it only (Bravo, Delta; never Early above) ['+said()+']',
-        RA.cuePosts.length===1&&/ at .+\. Two more unread below\.$/.test(said())&&!/repl/.test(said()));
-      check(dev+': that lead-in plays at the player\'s current speed, as the reading does ['+RA.leadRates.join()+' · '+P.w.document.querySelector('.ra-rate').value+']',
-        RA.leadRates[0]===1.75&&P.w.document.querySelector('.ra-rate').value==='1.75');
-      check(dev+': Next unread keeps its count of every other unread reply ['+pl.skip().textContent+']',pl.skip().textContent==='Next unread · 3 more');
-      await tap(pl,'skip');await until(()=>playing('Bravo')&&RA.leadRates.length===2,dev+' Bravo lead-in');await sleep(300);
-      check(dev+': on Bravo, one unread reply is below it (Delta) ['+said()+']',RA.cuePosts.length===2&&/ at .+\. One more unread below\.$/.test(said()));
-      await tap(pl,'read');await until(()=>playing('Delta')&&RA.leadRates.length===3,dev+' Delta lead-in');await sleep(300);
-      check(dev+': on Delta, none below: the date and straight into the message, no count ['+said()+']',
-        RA.cuePosts.length===3&&/ at [^.]*\.$/.test(said())&&!/unread/.test(said()));
-      check(dev+': every lead-in at the current speed ['+RA.leadRates.join()+'] · no page error ['+F.errors.join(' | ')+']',
-        RA.leadRates.every(r=>r===1.75)&&F.errors.length===0);
-    };
-    await scenario('phone lead-ins',async()=>{const C=build('on');await leadIns('phone',phoneOpen,C);});
-    await scenario('desktop lead-ins',async()=>{const C=build('on');await leadIns('desktop',deskOpen,C);});
-    await scenario('phone ahead, new round',async()=>{const C=build();await aheadNew('phone',phoneOpen,C);});
-    await scenario('desktop ahead, new round',async()=>{const C=build();await aheadNew('desktop',deskOpen,C);});
-    const speechSwitch=async(dev,open,C)=>{
-      const P=await open(),pl=player(P.w);P.speak('Alpha');
-      await until(()=>/^Playing part/.test(P.w.document.querySelector('.ra-state')?.textContent||''),dev+' body before speech switch');
-      P.w.document.querySelector('.ra-auto').click();const element=audioOf(P.w);
-      await playOut(P.w,dev+' speech switch');await until(()=>!!countdown(P.w)&&!element.paused,dev+' speaking countdown');
-      P.w.document.querySelector('.ra-gear').click();
-      const lead=()=>P.w.document.querySelector('.ra-settings-host .ra-set-lead-ins');
-      check(dev+': the same settings surface offers Spoken lead-ins while the countdown speaks',!!lead()&&lead().getAttribute('aria-pressed')==='true');
-      lead().click();await sleep(40);
-      check(dev+': Spoken lead-ins off stops speech only, leaving the visual countdown, rate and Auto-play mark opt-in intact',
-        !!countdown(P.w)&&element.paused&&P.w.document.querySelector('.ra-auto').getAttribute('aria-pressed')==='true'&&
-        P.w.document.querySelector('.ra-rate').value==='1.35'&&RR.posts.length===0);
-      await until(()=>pl.spec()?.message===reply(C,'Bravo').uuid,dev+' countdown still advances with speech off',1600);
-      check(dev+': that countdown still writes only Alpha read and opens Bravo in the same unlocked element',
-        RR.posts.length===1&&P.state('Alpha')===true&&P.state('Bravo')===false&&audioOf(P.w)===element&&F.errors.length===0);
-    };
-    await scenario('phone speech switch during countdown',async()=>{const C=build('clear');await speechSwitch('phone',phoneOpen,C);});
-    await scenario('desktop speech switch during countdown',async()=>{const C=build('clear');await speechSwitch('desktop',deskOpen,C);});
-    const voiceSettingsChecks=async(dev,open,C)=>{
-      let P=await open();P.speak('Alpha');await until(()=>P.w.opcReadAloud.current?.player,dev+' voice player');
-      let d=P.w.document;d.querySelector('.ra-gear').click();
-      await until(()=>d.querySelector('.ra-settings-host .ra-set-voice')?.options.length===2,dev+' account voice list');
-      const select=d.querySelector('.ra-settings-host .ra-set-voice');
-      check(dev+': opening Read Aloud settings fills the named account dropdown automatically',select.value==='v'&&select.options[1].textContent==='Other voice');
-      check(dev+': the settings show the real configuration home',/private-fixture\/elevenlabs\.json/.test(d.querySelector('.ra-settings-host .ra-set-config-location').textContent));
-      select.value='v-other';select.dispatchEvent(new P.w.Event('change'));
-      await until(()=>RA.voice==='v-other'&&/saved/.test(d.querySelector('.ra-settings-host .ra-set-status').textContent),dev+' voice saved');
-      RA.catalogFailure=true;
-      [...d.querySelectorAll('.ra-settings-host button')].find(b=>b.textContent==='↻ Load voices').click();
-      await until(()=>/unavailable/.test(d.querySelector('.ra-settings-host .ra-set-voice-status').textContent),dev+' catalogue failure');
-      check(dev+': an unavailable account list keeps the selected voice and last-good options',select.value==='v-other'&&select.options.length===2);
-      RA.catalogFailure=false;
-      P=await open();P.speak('Alpha');await until(()=>P.w.opcReadAloud.current?.player,dev+' reloaded voice player');
-      d=P.w.document;d.querySelector('.ra-gear').click();
-      await until(()=>d.querySelector('.ra-settings-host .ra-set-voice')?.value==='v-other',dev+' restored saved voice');
-      check(dev+': a fresh page reads the saved voice selection',d.querySelector('.ra-settings-host .ra-set-voice').value==='v-other'&&F.errors.length===0);
-    };
-    await scenario('phone voice settings',async()=>{const C=build('off');await voiceSettingsChecks('phone',phoneOpen,C);});
-    await scenario('desktop voice settings',async()=>{const C=build('off');await voiceSettingsChecks('desktop',deskOpen,C);});
-
-    const liveVoiceChecks=async(dev,open,C)=>{
-      const P=await open();P.speak('Alpha');
-      await until(()=>P.w.opcReadAloud.current?.player?.playing,dev+' captured voice playing');
-      const d=P.w.document,api=P.w.opcReadAloud,first=api.current,audio=first.audio;
-      await until(()=>d.querySelector('.ra-voice')?.options.length===2,dev+' direct account voices');
-      const choose=id=>{const select=d.querySelector('.ra-voice');select.value=id;select.dispatchEvent(new P.w.Event('change'));};
-      const source=audio.src;audio.currentTime=1.5;RA.voiceDurations={'v':3,'v-other':6};
-      const posts=RA.itemPosts,providers=RA.providerCalls;
-      choose('v-other');
-      await until(()=>first.player.voice?.voiceId==='v-other'&&first.player.playing,dev+' live voice ready');
-      check(dev+': direct voice selection re-voices the same reading at half of its new duration, without rewriting or another element',
-        api.current===first&&audio===api.current.audio&&audio.src!==source&&Math.abs(audio.currentTime-3)<.01&&
-        first.player.voice.voiceId==='v-other'&&RA.itemPosts===posts&&RA.providerCalls===providers&&RA.audios.length===1);
-      check(dev+': the direct picker reports the active voice and sends an explicit voice with the captured text generation',
-        d.querySelector('.ra-voice').value==='v-other'&&/Playing: Other voice/.test(d.querySelector('.ra-voice-status').textContent)&&
-        RA.voiceRequests.some(b=>b.voiceId==='v-other'&&b.generation?.sourceHash==='0'.repeat(64)));
-      d.querySelector('.ra-gear').click();
-      await until(()=>d.querySelector('.ra-settings-host .ra-set-voice')?.value==='v-other',dev+' shared saved choice');
-      check(dev+': the player gear reads the same persisted voice choice',RA.voice==='v-other'&&d.querySelector('.ra-settings-host .ra-set-voice').value==='v-other');
-      d.querySelector('.ra-gear').click();
-      first.player.pause();choose('v');
-      await until(()=>first.player.voice?.voiceId==='v',dev+' paused audition ready');
-      check(dev+': switching while paused prepares the selected voice without speaking',audio.paused&&!first.player.playing&&d.querySelector('.ra-voice').value==='v');
-      first.player.resume();await until(()=>first.player.playing,dev+' resume audition');
-      choose('v-other');choose('v');
-      await until(()=>first.player.voice?.voiceId==='v'&&RA.voice==='v',dev+' newest audition wins');
-      await sleep(50);
-      check(dev+': two quick choices leave the newest audible voice and saved preference in force',first.player.voice.voiceId==='v'&&d.querySelector('.ra-voice').value==='v'&&RA.voice==='v');
-      RA.voiceFailure='v-other';choose('v-other');
-      await until(()=>/Could not switch/.test(d.querySelector('.ra-voice-status').textContent),dev+' failed audition visible');
-      check(dev+': failed synthesis keeps the previous voice and position available paused, with an inline error',
-        first.player.voice.voiceId==='v'&&audio.paused&&d.querySelector('.ra-voice').value==='v'&&/previous voice is paused/.test(d.querySelector('.ra-voice-status').textContent));
-      RA.voiceFailure=null;choose('v-other');
-      await until(()=>first.player.voice?.voiceId==='v-other',dev+' successful retry');
-      first.player.resume();await tap(player(P.w),'skip');
-      await until(()=>api.current!==first&&api.current?.player?.voice?.voiceId==='v-other',dev+' voice follows Next unread');
-      check(dev+': Next unread retains the explicit audition voice and unlocked element',api.current.audio===audio&&RA.voiceRequests.at(-1).voiceId==='v-other');
-      api.close();P.speak('Alpha');await until(()=>api.current?.player?.playing,dev+' fresh captured replay');
-      check(dev+': a fresh saved reading still opens in its captured voice, not the separately saved preference',
-        api.current.player.voice.voiceId==='v'&&d.querySelector('.ra-voice').value==='v'&&RA.itemPosts===posts&&F.errors.length===0);
-    };
-    await scenario('phone live voice switching',async()=>{const C=build('off');await liveVoiceChecks('phone',phoneOpen,C);});
-    await scenario('desktop live voice switching',async()=>{const C=build('off');await liveVoiceChecks('desktop',deskOpen,C);});
-    await scenario('voice preference across live frames',async()=>{
-      build('off');await blank();
-      const p=await phone();await p.ready();const q=await desktop();await q.open('s1','Delta answer');
-      const P=phoneP(p),Q=deskP(q);P.speak('Alpha');Q.speak('Alpha');
-      await until(()=>P.w.opcReadAloud.current?.player?.playing&&Q.w.opcReadAloud.current?.player?.playing,'both voice frames playing');
-      Q.w.document.querySelector('.ra-gear').click();
-      await until(()=>Q.w.document.querySelector('.ra-settings-host .ra-set-voice')?.value==='v','already open second settings');
-      const original=Q.w.opcReadAloud.current.audio.src,select=P.w.document.querySelector('.ra-voice');
-      await until(()=>select.options.length===2,'first frame account list');
-      select.value='v-other';select.dispatchEvent(new P.w.Event('change'));
-      await until(()=>Q.w.document.querySelector('.ra-settings-host .ra-set-voice')?.value==='v-other','cross-frame saved preference');
-      check('voice: an already open settings panel in another real frame updates without re-voicing that frame',
-        Q.w.opcReadAloud.current.audio.src===original&&Q.w.opcReadAloud.current.player.voice.voiceId==='v'&&
-        Q.w.document.querySelector('.ra-voice').value==='v'&&/Saved for future readings: Other voice/.test(Q.w.document.querySelector('.ra-voice-status').textContent)&&F.errors.length===0);
-    });
-    const continuityChecks=async(dev,open,C)=>{
-      const P=await open(),w=P.w,d=w.document;
-      RA.content={[contentKey(C,'Alpha')]:Array.from({length:6},(_,i)=>'## Topic '+(i+1)+'\n\nExact words in block '+(i+1)+'.')};
-      let hidden=false;
-      Object.defineProperty(d,'hidden',{configurable:true,get:()=>hidden});
-      const visibility=value=>{hidden=value;d.dispatchEvent(new w.Event('visibilitychange'));};
-      P.speak('Alpha');
-      await until(()=>w.opcReadAloud.current?.player?.playing&&!w.opcReadAloud.current.audio.paused,dev+' continuity start');
-      const view=w.opcReadAloud.current,audio=view.audio;
-      for(let index=1;index<6;index++){
-        if(index===4){visibility(true);audio.rejectNext='NotAllowedError';}
-        audio.currentTime=3;audio.paused=true;audio.ended=true;audio.onended();
-        await until(()=>view.player.index===index,dev+' continuity block '+index);
-        if(index===4){
-          await until(()=>/Playback interrupted/.test(d.querySelector('.ra-state').textContent),dev+' interrupted next part');
-          check(dev+': a rejected internal part play stays on its intended block without marking or advancing a playlist',
-            audio.paused&&view.spec.message===reply(C,'Alpha').uuid&&RR.posts.length===0);
-          visibility(false);
-        }
-        await until(()=>view.player.index===index&&!audio.paused,dev+' continuity audible '+index);
-        if(index===1){
-          audio.onpause();
-          check(dev+': a queued old-source pause does not turn the new playing block into a paused player',view.player.playing);
-        }
-        if(index===2){
-          const source=audio.src;audio.currentTime=1.25;visibility(true);audio.pause();visibility(false);
-          w.dispatchEvent(new w.Event('pageshow'));
-          await until(()=>!audio.paused,dev+' foreground recovery');
-          check(dev+': app return keeps the same element source and position rather than repeating a block',
-            view.audio===audio&&audio.src===source&&audio.currentTime===1.25);
-        }
-        if(index===4){
-          w.fixtureMediaActions.pause();const source=audio.src;visibility(true);visibility(false);await sleep(30);
-          check(dev+': native Pause stays paused across an app return',audio.paused&&audio.src===source);
-          w.fixtureMediaActions.play();await until(()=>!audio.paused,dev+' native resume');
+      const buildTurnSpec = (item, extra = {}) => opcReadAloud.buildV2TurnSpec(item, host, extra);
+      let playlist = opts.playlist !== undefined ? opts.playlist : null;
+      if (playlist === null && opts.playlist !== null && opts.playlistSpec) {
+        const ps = opts.playlistSpec;
+        if (ps.kind === 'rounds') {
+          playlist = opcV2Rounds.buildRoundsPlaylist({
+            marksClient,
+            sessionId: ps.sessionId,
+            currentSubject: ps.currentSubject,
+            initialItems: ps.initialItems,
+            onJumpTurn: j => jumps.push(j),
+            buildTurnSpec,
+          });
+        } else if (ps.kind === 'items') {
+          playlist = opcV2Rounds.buildItemsPlaylist({
+            marksClient,
+            entries: ps.entries,
+            currentSubject: ps.currentSubject,
+            buildTurnSpec,
+          });
         }
       }
-      audio.currentTime=3;audio.paused=true;audio.ended=true;audio.onended();await sleep(50);
-      check(dev+': all six blocks finish in one element with no automatic read mark',
-        /Finished/.test(d.querySelector('.ra-state').textContent)&&RA.audios.length===1&&RR.posts.length===0&&F.errors.length===0);
-      w.fixtureMediaActions.stop();const played=RA.plays.length;visibility(false);await sleep(30);
-      check(dev+': native Stop closes the player and a later foreground event starts nothing',
-        w.opcReadAloud.current===null&&RA.plays.length===played);
+      return opcReadAloud.openV2Turn(turnOrItem, host, playlist ? { ...opts, playlist } : opts);
     };
-    await scenario('phone continuity',async()=>{const C=build('off');await continuityChecks('phone',phoneOpen,C);});
-    await scenario('desktop continuity',async()=>{const C=build('off');await continuityChecks('desktop',deskOpen,C);});
-    // The U59 Contents presentation on the real /m page and the real desktop viewer: saved topics/subsection/repeated
-    // titles and exact block jumps, growing append stability, and the new local spoken lead-ins switch in the real panel.
-    await scenario('phone Contents',async()=>{const C=build('clear');await contentsChecks('phone',phoneOpen,C);});
-    await scenario('desktop Contents',async()=>{const C=build('clear');await contentsChecks('desktop',deskOpen,C);});
-    // U27 records each new id even when its product interface is absent. These
-    // arms still load the actual desktop page, owner, player and marks client.
-    const u27=async(name,body)=>{try{const result=await body();checks.push({name,passed:!!(typeof result==='object'?result.passed:result),
-      ...(typeof result==='object'?{detail:result.detail}:{})});}catch(error){checks.push({name,passed:false,detail:{reason:String(error.stack||error)}});}};
-    const u27Open=async(word='Alpha')=>{const C=build('off'),P=await deskOpen();P.speak(word);
-      await until(()=>P.w.opcReadAloud.current?.player?.playing,'U27 actual desktop player');await sleep(40);return {C,P,view:P.w.opcReadAloud.current};};
-    await u27('U27 P2 Rounds Auto-play shows the marking label Off and On',async()=>{
-      const {P}=await u27Open(),toggle=P.w.document.querySelector('.ra-auto'),off=toggle.textContent,pressed=toggle.getAttribute('aria-pressed');
-      toggle.click();const on=toggle.textContent;
-      return {passed:off===ROUND_AUTO+'Off'&&on===ROUND_AUTO+'On'&&pressed==='false'&&toggle.getAttribute('aria-pressed')==='true',
-        detail:{off,on,pressed}};
+  }
+
+  const mkRound = (sid, msg, { read = false, ts = 1794050100000, seq = 1, runtime = 'claude', role = 'assistant', name = 'Manager-Session-500' } = {}) => ({
+    subject: 'turn:' + sid + '@' + msg,
+    session_id: sid,
+    session_name: name,
+    runtime,
+    role,
+    seq,
+    ts,
+    excerpt: 'Excerpt ' + msg,
+    read,
+    starred: false,
+    note: '',
+    tags: [],
+  });
+
+  const mkStar = (sid, msg, { ts = 1794050100000, runtime = 'claude', name = 'Manager-Session-500', kind = 'message' } = {}) => ({
+    subject: (kind === 'call' ? 'call:' : 'turn:') + sid + '@' + msg,
+    session_id: sid,
+    session_name: name,
+    runtime,
+    role: 'assistant',
+    kind,
+    seq: 1,
+    ts,
+    excerpt: 'Starred excerpt ' + msg,
+    read: null,
+    starred: true,
+    note: '',
+    tags: [],
+  });
+
+  const q = sel => document.querySelector(sel);
+
+  // ---- Scenario 1: Play unread + A -> B -> C + one-ahead prepare + below lead-ins + single Audio
+  await scenario('Rounds Play unread A -> B -> C with prepare-ahead and below lead-ins', async () => {
+    F.resetLogs();
+    jumps.length = 0;
+    F.roundsBySession[F.sid1] = [
+      mkRound(F.sid1, 'u-1', { read: null, ts: 1794050050000, seq: 1, role: 'user' }),
+      mkRound(F.sid1, 'msg-A', { read: false, ts: 1794050100000, seq: 2 }),
+      mkRound(F.sid1, 'msg-B', { read: false, ts: 1794050200000, seq: 3 }),
+      mkRound(F.sid1, 'msg-C', { read: false, ts: 1794050300000, seq: 4 }),
+    ];
+    const pane = opcV2Rounds.mountV2Rounds(roundsHost, {
+      marksClient, sessionId: F.sid1, defaultScope: 'conversation', pollIntervalMs: 60000,
+      callbacks: { onReadAloud: makeV2OpenHandler() },
     });
-    await u27('U27 P2 Items retain Auto-play next wording',async()=>{
-      const {P,view}=await u27Open(),source=view.spec,commands=[];
-      const spec={...source,audio:view.audio,playlist:{kind:'items',state:()=>({position:1,count:1,previous:false,next:false,more:null,upcoming:null,
-        labels:{previous:null,next:'No more items',markNext:null}}),prepare:()=>null,go:command=>{commands.push(command);return null;},leadIn:()=>null}};
-      delete spec.next;P.w.opcReadAloud.open(spec);await sleep(60);
-      const toggle=P.w.document.querySelector('.ra-auto'),off=toggle.textContent;toggle.click();
-      return off==='Auto-play next: Off'&&toggle.textContent==='Auto-play next: On'&&commands.length===0&&/nothing is marked/.test(toggle.title);
+    await until(() => q('.v2-play-unread-btn') && !q('.v2-play-unread-btn').hidden, 'Play unread button');
+    check('Rounds header renders ▶ Play unread when unread > 0', q('.v2-play-unread-btn').textContent === '▶ Play unread');
+
+    q('.v2-play-unread-btn').click();
+    await until(() => opcReadAloud.current?.player && q('.ra-next') && !q('.ra-next').hidden, 'Player opened on A');
+    check('Opens A with full turn fetch (never excerpt) and Next unread · 2 more',
+      F.turnGets.includes('msg-A') && q('.ra-next-unread').textContent === 'Next unread · 2 more' && !q('.ra-read-next').hidden && q('.ra-previous').hidden);
+    check('Lead-in for A speaks Two more unread below',
+      F.cuePosts.some(t => t.includes('Two more unread below.')));
+
+    // One-ahead preparation warms B without opening B or writing marks
+    await until(() => F.audioPosts.includes('item-msg-B'), 'one-ahead prepare warms B');
+    check('One-ahead prepare warms B without opening or marking',
+      opcReadAloud.current.spec.message === 'msg-A' && F.markPosts.length === 0);
+
+    // ✓ Read & next on A -> marks A, opens B with fresh playlist_B, jumps to B, warms C
+    const audioCountAfterA = F.audios.length;
+    q('.ra-read-next').click();
+    await until(() => opcReadAloud.current?.spec?.message === 'msg-B' && opcReadAloud.current?.player, 'Player advanced to B');
+    check('A -> B marks A, reuses same Audio, jumps to B, updates button to 1 more',
+      F.markPosts.length === 1 && F.markPosts[0].subject === 'turn:' + F.sid1 + '@msg-A' &&
+      F.audios.length === audioCountAfterA &&
+      jumps.at(-1)?.subject === 'turn:' + F.sid1 + '@msg-B' &&
+      q('.ra-next-unread').textContent === 'Next unread · 1 more');
+    check('Lead-in for B speaks One more unread below',
+      F.cuePosts.some(t => t.includes('Next reading.') && t.includes('One more unread below.')));
+
+    await until(() => F.audioPosts.includes('item-msg-C'), 'B prepare warms C');
+    check('B prepare warms C without opening C', opcReadAloud.current.spec.message === 'msg-B');
+
+    // ✓ Read & next on B -> marks B (never re-marking A!), opens C
+    q('.ra-read-next').click();
+    await until(() => opcReadAloud.current?.spec?.message === 'msg-C' && opcReadAloud.current?.player, 'Player advanced to C');
+    check('B -> C marks B (not A), disables Next unread as No more unread, and omits below count on C',
+      F.markPosts.length === 2 && F.markPosts[1].subject === 'turn:' + F.sid1 + '@msg-B' &&
+      q('.ra-next-unread').textContent === 'No more unread' && q('.ra-next-unread').disabled &&
+      !F.cuePosts.at(-1).includes('more unread below'));
+
+    // ✓ Read & next on C -> marks C and says All read
+    q('.ra-read-next').click();
+    await until(() => q('.ra-next-note').textContent === 'All read', 'All read notice on C');
+    check('C -> All read marks C and stops', F.markPosts.length === 3 && F.markPosts[2].subject === 'turn:' + F.sid1 + '@msg-C');
+    opcReadAloud.close();
+    pane.destroy();
+  });
+
+  // ---- Scenario 2: Auto-play wrap + UI session/scope switch mid-postMark
+  await scenario('Rounds Auto-play wrap and session/scope switch mid-postMark', async () => {
+    F.resetLogs();
+    F.roundsBySession[F.sid1] = [
+      mkRound(F.sid1, 'wrap-A', { read: false, ts: 1794050100000, seq: 1 }),
+      mkRound(F.sid1, 'wrap-B', { read: false, ts: 1794050200000, seq: 2 }),
+      mkRound(F.sid1, 'wrap-C', { read: true, ts: 1794050300000, seq: 3 }),
+    ];
+    F.roundsBySession[F.sid2] = [mkRound(F.sid2, 'other-X', { read: false, ts: 1794050400000, seq: 1 })];
+    const pane = opcV2Rounds.mountV2Rounds(roundsHost, {
+      marksClient, sessionId: F.sid1, defaultScope: 'conversation', pollIntervalMs: 60000,
+      callbacks: { onReadAloud: makeV2OpenHandler() },
     });
-    await u27('U27 P2 A fresh desktop player keeps Auto-play off',async()=>{
-      const {P}=await u27Open(),toggle=P.w.document.querySelector('.ra-auto');
-      return toggle.getAttribute('aria-pressed')==='false'&&P.w.localStorage.getItem('pane_read_aloud_autoplay_v1')===null&&RR.posts.length===0;
+    await until(() => document.querySelectorAll('.v2-round-card').length === 3, '3 cards rendered');
+    // Click row 🔊 on wrap-B (index 1)
+    document.querySelectorAll('.v2-round-card')[1].querySelector('button[title="Read aloud"]').click();
+    await until(() => opcReadAloud.current?.player && q('.ra-next-unread').textContent === 'Next unread · 1 more', 'Opened wrap-B');
+    // Lead-in for wrap-B must NOT speak an unread-below count (wrap-A is above B)
+    check('Wrap-B lead-in omits unread count above it', !F.cuePosts.at(-1).includes('more unread below'));
+
+    // Enable Auto-play and finish body playback; hold postMark while switching UI session & scope
+    const autoBtn = q('.ra-auto');
+    check('Rounds Auto-play button starts Off with rounds label',
+      autoBtn.textContent === 'Auto-play — marks each round read as it finishes · Off');
+    autoBtn.click();
+    check('Auto-play switches On', autoBtn.textContent.endsWith('On'));
+    F.holdMark = true;
+    const bodyAudio = F.audios.at(-1);
+    await until(() => opcReadAloud.current?.player?.playing && bodyAudio.isBodyPlaying(), 'wrap-B body playing');
+    bodyAudio.finishBody();
+    await until(() => !q('.ra-countdown').hidden, 'Auto-play countdown visible');
+    check('Auto-play countdown speaks cue and counts down',
+      q('.ra-countdown-text').textContent.startsWith('Next unread plays in') &&
+      F.cuePosts.includes('Next unread in five seconds.'));
+
+    // Wait for countdown (5 s virtual time) to fire postMark and pause in holdMark
+    await until(() => typeof F.releaseMark === 'function', 'postMark held after countdown', 1000);
+    pane.setSession(F.sid2);
+    pane.setScope('all');
+    await sleep(30);
+    F.roundsGets.length = 0;
+    const rel = F.releaseMark; F.releaseMark = null; F.holdMark = false;
+    rel();
+
+    await until(() => opcReadAloud.current?.spec?.message === 'wrap-A', 'Wrapped to wrap-A despite UI switch');
+    check('Post-switch wrap stays bound to captured session and speaks Back to the oldest unread',
+      F.roundsGets.some(r => r.scope === 'conversation' && r.sid === F.sid1) &&
+      q('.ra-next-note').textContent.includes('oldest unread') &&
+      F.cuePosts.some(t => t.includes('Back to the oldest unread.')));
+    localStorage.setItem('pane_read_aloud_autoplay_v1', 'off');
+    opcReadAloud.close();
+    pane.destroy();
+  });
+
+  // ---- Scenario 3: Failure semantics (C6) + Non-Manager hides playlist
+  await scenario('Failed mark/rounds reject loudly (never All read) and non-Manager hides controls', async () => {
+    F.resetLogs();
+    F.roundsBySession[F.sid1] = [
+      mkRound(F.sid1, 'fail-A', { read: false, ts: 1794050100000, seq: 1 }),
+      mkRound(F.sid1, 'fail-B', { read: false, ts: 1794050200000, seq: 2 }),
+    ];
+    const pane = opcV2Rounds.mountV2Rounds(roundsHost, {
+      marksClient, sessionId: F.sid1, defaultScope: 'conversation', pollIntervalMs: 60000,
+      callbacks: { onReadAloud: makeV2OpenHandler() },
     });
-    await u27('U27 P7 The desktop supplies frozen native facts and playlist without next',async()=>{
-      const C=build('off'),P=await deskOpen(),real=P.w.opcReadAloud,captured=[],observer=Object.create(real);
-      Object.defineProperty(observer,'open',{value:(...args)=>{captured.push(args[0]);return real.open(...args);}});
-      P.w.opcReadAloud=observer;P.speak('Alpha');await until(()=>real.current?.player,'U27 captured page opener');
-      const spec=captured[0],event=reply(C,'Alpha'),native=spec?.native,state=spec?.playlist?.state?.();
-      return {passed:captured.length===1&&spec.text===event.text&&native?.key.backend==='claude'&&native.key.conversation===M.uuid&&
-        native.key.message===event.uuid&&native.key.part==='text'&&native.itemKey===event.star.key&&native.readKey===event.star.key&&
-        native.contextQuery?.before===event.uuid&&native.time===event.time&&spec.time===event.time&&spec.playlist.kind==='rounds'&&
-        state?.upcoming?.message===reply(C,'Bravo').uuid&&state.upcoming.backend==='claude'&&state.upcoming.conversation===M.uuid&&state.upcoming.part==='text'&&
-        !Object.hasOwn(spec,'next'),detail:{native:native||null,playlist:spec?.playlist?.kind||null,hasLegacyNext:!!spec?.next}};
+    await until(() => q('.v2-play-unread-btn') && !q('.v2-play-unread-btn').hidden, 'Play unread visible');
+    q('.v2-play-unread-btn').click();
+    await until(() => opcReadAloud.current?.spec?.message === 'fail-A', 'Opened fail-A');
+
+    F.failMark = true;
+    q('.ra-read-next').click();
+    await until(() => q('.ra-next-note').dataset.kind === 'error', 'Failed mark error');
+    check('Failed postMark surfaces error, stays on fail-A, never says All read',
+      q('.ra-next-note').textContent.includes('Next reading not opened') &&
+      !q('.ra-next-note').textContent.includes('All read') &&
+      opcReadAloud.current.spec.message === 'fail-A');
+
+    F.failMark = false; F.failRounds = true;
+    q('.ra-next-unread').click();
+    await until(() => q('.ra-next-note').textContent.includes('rounds store unavailable'), 'Failed rounds error');
+    check('Failed fetchRounds surfaces error, stays on fail-A, never says All read',
+      !q('.ra-next-note').textContent.includes('All read') && opcReadAloud.current.spec.message === 'fail-A');
+    F.failRounds = false;
+    opcReadAloud.close();
+    pane.destroy();
+
+    // Non-Manager session (read: null)
+    F.roundsBySession[F.sid2] = [mkRound(F.sid2, 'worker-1', { read: null, ts: 1794050100000, seq: 1 })];
+    const wPane = opcV2Rounds.mountV2Rounds(roundsHost, {
+      marksClient, sessionId: F.sid2, defaultScope: 'conversation', pollIntervalMs: 60000,
+      callbacks: { onReadAloud: makeV2OpenHandler() },
     });
-    await u27('U27 P7 Next unread and Read and next preserve exact mark ownership',async()=>{
-      const {C,P,view}=await u27Open(),pl=player(P.w),before=RR.posts.length,element=view.audio;
-      await tap(pl,'skip');await until(()=>pl.spec()?.message===reply(C,'Bravo').uuid,'U27 plain Next');
-      const plainNext=RR.posts.length===before&&P.state('Alpha')===false;
-      await tap(pl,'read');await until(()=>pl.spec()?.message===reply(C,'Delta').uuid,'U27 Read and next');await sleep(60);
-      return plainNext&&audioOf(P.w)===element&&RA.audios.length===1&&RR.posts.length===before+1&&RR.posts.at(-1).session===C.session&&
-        JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[C.keyOf('Bravo')]:true});
+    await until(() => document.querySelectorAll('.v2-round-card').length === 1, 'worker card');
+    check('Non-Manager hides ▶ Play unread', q('.v2-play-unread-btn').hidden);
+    document.querySelector('.v2-round-card button[title="Read aloud"]').click();
+    await until(() => opcReadAloud.current?.spec?.message === 'worker-1', 'worker turn opened');
+    check('Non-Manager session hides playlist buttons', q('.ra-next').hidden);
+    opcReadAloud.close();
+    wPane.destroy();
+  });
+
+  // ---- Scenario 4: Starred listening (folded from starred-listening.html)
+  await scenario('Starred listening: Play, Next/Previous, archived Neon, failed note, Auto-play End, zero marks', async () => {
+    F.resetLogs();
+    F.allItems = [
+      mkStar(F.sid1, 'star-A', { ts: 1794050300000, runtime: 'claude', name: 'Manager-Session-401' }),
+      mkStar(F.sid1, 'tool-skip', { ts: 1794050250000, runtime: 'claude', name: 'Manager-Session-401', kind: 'call' }),
+      mkStar(F.sidNeon, 'star-B', { ts: 1794050200000, runtime: 'antigravity', name: 'Archived Neon' }),
+      mkStar(F.sidOc, 'star-C', { ts: 1794050100000, runtime: 'opencode', name: 'OpenCode-Mgr' }),
+    ];
+    const pane = opcV2Rounds.mountV2Rounds(roundsHost, {
+      marksClient, sessionId: F.sid1, defaultScope: 'all', pollIntervalMs: 60000,
+      callbacks: { onReadAloud: makeV2OpenHandler() },
     });
-    await u27('U27 P7 R1 a held next reply never opens in B',async()=>{
-      const arms=[];
-      for(const mark of [false,true]){
-        const C=build('off'),P=await deskOpen(),original=P.w.fetch;let release,held=false;
-        const gate=new Promise(resolve=>release=resolve);
-        P.w.fetch=async(url,...args)=>{const u=new URL(String(url),location.href);
-          if(u.pathname==='/api/claude/events'&&u.searchParams.get('sessionRef')==='s1'&&u.searchParams.has('fromSeq')&&!u.searchParams.has('lean')){
-            held=true;await gate;
-          }return original.call(P.w,url,...args);};
-        try{
-          P.speak('Delta');await until(()=>P.w.opcReadAloud.current?.player,'U27 last reply player');
-          const pl=player(P.w);await tap(pl,mark?'read':'skip');await until(()=>held,'U27 next whole text held');await sleep(40);
-          const api=F.desk;await api.browse(api.state.inventory.find(row=>row.sessionRef==='s2'),null,null,{reload:true});
-          await until(()=>!api.state.loading&&api.state.session?.sessionRef==='s2','U27 B selected');
-          const current=P.w.opcReadAloud.current,v=P.w.document.getElementById('history-viewport'),top=v.scrollTop,nodes=[...P.w.document.getElementById('history-events').children];
-          release();await sleep(120);
-          const writes=RR.posts.every(body=>body.session===C.session&&Object.keys(body.set).every(key=>key===C.keyOf('Delta')))&&RR.posts.length===(mark?1:0);
-          arms.push({mark,passed:P.w.opcReadAloud.current===current&&v.scrollTop===top&&writes&&
-            nodes.every((node,index)=>P.w.document.getElementById('history-events').children[index]===node&&!node.classList.contains('reveal-flash')),
-            active:P.w.opcReadAloud.current?.spec?.native?.key||null,writes:RR.posts});
-        }finally{release?.();P.w.fetch=original;P.w.opcReadAloud.close();}
-      }
-      return {passed:arms.length===2&&arms.every(arm=>arm.passed),detail:{arms}};
+    await until(() => q('.v2-play-unread-btn') && !q('.v2-play-unread-btn').hidden && document.querySelectorAll('.v2-round-card').length === 4, 'Starred rendered');
+    const loudBtns = document.querySelectorAll('.v2-round-card button[title="Read aloud"]');
+    check('All scope shows ▶ Play and skips 🔊 on tool calls',
+      q('.v2-play-unread-btn').textContent === '▶ Play' && loudBtns.length === 3);
+
+    q('.v2-play-unread-btn').click();
+    await until(() => opcReadAloud.current?.player && !q('.ra-next').hidden, 'Starred A opened');
+    check('Starred A shows ◂ Previous (disabled), Next ▸, hides ✓ Read & next, leads with conversation name',
+      q('.ra-previous').textContent === '◂ Previous' && q('.ra-previous').disabled &&
+      q('.ra-next-unread').textContent === 'Next ▸' && q('.ra-read-next').hidden &&
+      q('.ra-auto').textContent === 'Auto-play next: Off' &&
+      F.cuePosts.some(t => t.includes('Manager-Session-401') && !t.includes('unread below')));
+
+    // Switch scope away mid-reading -> captured Starred list stays intact
+    pane.setScope('conversation');
+    await sleep(30);
+
+    // Next -> archived Neon star-B
+    q('.ra-next-unread').click();
+    await until(() => opcReadAloud.current?.spec?.message === 'star-B' && opcReadAloud.current?.player, 'Advanced to archived Neon star-B');
+    check('Archived Neon star-B opens with antigravity backend, Previous enabled, and conversation lead-in',
+      opcReadAloud.current.spec.backend === 'antigravity' && !q('.ra-previous').disabled &&
+      F.cuePosts.some(t => t.includes('Archived Neon')));
+
+    // Failed fetchNote on Next -> rejects loudly without advancing
+    F.failNote = true;
+    q('.ra-next-unread').click();
+    await until(() => q('.ra-next-note').dataset.kind === 'error', 'Failed note error');
+    check('Failed fetchNote rejects loudly without leaving star-B',
+      q('.ra-next-note').textContent.includes('note body 503') &&
+      opcReadAloud.current.spec.message === 'star-B' && !q('.ra-next-unread').disabled);
+    F.failNote = false;
+
+    // Next -> star-C (End of the list), then Previous -> star-B -> star-A
+    q('.ra-next-unread').click();
+    await until(() => opcReadAloud.current?.spec?.message === 'star-C' && opcReadAloud.current?.player, 'Advanced to star-C');
+    check('Last starred item shows End of the list (disabled)',
+      q('.ra-next-unread').textContent === 'End of the list' && q('.ra-next-unread').disabled);
+
+    // Auto-play at End of the list -> stops with End of the list, zero wrap
+    q('.ra-auto').click();
+    await until(() => opcReadAloud.current?.player?.playing && F.audios.at(-1).isBodyPlaying(), 'star-C body playing');
+    F.audios.at(-1).finishBody();
+    await until(() => q('.ra-next-note').textContent === 'End of the list', 'End of the list on Auto-play');
+    localStorage.setItem('pane_read_aloud_autoplay_v1', 'off');
+
+    q('.ra-previous').click();
+    await until(() => opcReadAloud.current?.spec?.message === 'star-B', 'Previous to star-B');
+    q('.ra-previous').click();
+    await until(() => opcReadAloud.current?.spec?.message === 'star-A', 'Previous to star-A');
+    check('Starred listening walks Previous cleanly and writes zero read marks',
+      F.markPosts.length === 0 && F.noteGets.length >= 4);
+    opcReadAloud.close();
+    pane.destroy();
+  });
+
+  // ---- Scenario 5: Thinking-block 🔊 in v2-conversation-core.js
+  await scenario('Thinking-block 🔊 opens part thinking:0 with turn.thinking and playlist null', async () => {
+    F.resetLogs();
+    const convHost = document.getElementById('conv-host');
+    const turn = {
+      subject: 'turn:' + F.sid1 + '@msg-think',
+      session_id: F.sid1,
+      runtime: 'claude',
+      role: 'assistant',
+      seq: 9,
+      ts: 1794050500000,
+      text: 'Visible prose answer.',
+      thinking: 'Private step-by-step reasoning.',
+      tools: [],
+    };
+    const turnEl = opcV2Conversation.patchTurnNode(null, F.sid1, turn, {
+      doc: document,
+      thinkingAllOpen: () => false,
+      isProseRound: () => true,
+      isMarkableTurn: () => true,
+      paintTurnMarkControls: () => {},
+      onReadAloud: makeV2OpenHandler(),
+      openTagPopover: () => {},
     });
-    await u27('U27 P7 R2 preparation requires the whole ReadingKey',async()=>{
-      const arms=[];
-      for(const field of ['conversation','backend','part']){
-        const C=build('off'),P=await deskOpen(),original=P.w.fetch;let release,held=false;
-        const gate=new Promise(resolve=>release=resolve),next=reply(C,'Bravo');
-        P.w.fetch=async(url,...args)=>{const u=new URL(String(url),location.href);
-          if(u.pathname==='/api/read-aloud/item'&&u.searchParams.get('conversation')===M.uuid&&u.searchParams.get('message')===next.uuid&&
-            (u.searchParams.get('part')||'text')==='text'){held=true;const response=await original.call(P.w,url,...args);await gate;return response;}
-          return original.call(P.w,url,...args);};
-        try{
-          P.speak('Alpha');await until(()=>held,'U27 actual next preparation held');
-          const old=P.w.opcReadAloud.current,other={backend:'claude',conversation:M.uuid,message:next.uuid,part:'text',
-            text:'Same message id in a different '+field+'.',time:next.time,doc:P.w.document,audio:old.audio,contextQuery:null};
-          other[field]={conversation:'another-native-conversation',backend:'opencode',part:'thinking:2'}[field];
-          // This is an ordinary public reading input in the actual desktop
-          // player, not a substituted player or a mutable C6 decision builder.
-          P.w.opcReadAloud.open(other);const current=P.w.opcReadAloud.current;
-          release();await until(()=>current.player,'U27 replacement reading');await sleep(60);
-          const active=P.w.opcReadAloud.current;
-          arms.push({field,passed:active===current&&active.spec.native.key[field]===other[field]&&active.spec.native.key.message===next.uuid&&
-            active.audio===old.audio&&RR.posts.length===0,key:active.spec.native.key});
-        }finally{release?.();P.w.fetch=original;P.w.opcReadAloud.close();}
-      }
-      return {passed:arms.every(arm=>arm.passed),detail:{arms}};
-    });
-    await u27('U27 P7 R3 internal topics and sections never mark the outer round',async()=>{
-      const {P,view}=await u27Open(),element=view.audio,source=Array.from({length:4},(_,index)=>'# Topic '+index+'\n\n'+('Section '+index+' words. ').repeat(1400)).join('\n\n');
-      const book=P.w.opcReadAloud.open({...view.spec,audio:element,text:source,document:{identity:'U27 internal sections',modifiedAt:null,gatheredTags:false}});
-      await until(()=>book.plan?.sections.length>=2,'U27 actual section plan');
-      P.w.document.querySelector('.ra-section-row[data-section="0"]').click();await until(()=>/^Playing part/.test(P.w.document.querySelector('.ra-state')?.textContent),'U27 actual section body');
-      await playOut(P.w,'U27 intermediate section');await until(()=>book.section===1&&book.player?.playing,'U27 internal continuation');
-      P.w.document.querySelector('.ra-section-previous').click();await until(()=>book.section===0&&book.player?.playing,'U27 previous section');
-      const topics=checks.filter(row=>row.name.startsWith('desktop: tapping the second repeated title jumps'));
-      return book.audio===element&&RR.posts.length===0&&book.spec.native.key.message===view.spec.native.key.message&&
-        topics.length===1&&topics.every(row=>row.passed);
-    });
-    await u27('U27 P7 R4 remote marks and new replies refresh count and upcoming',async()=>{
-      const {C,P,view}=await u27Open(),state=()=>view.playlist.state();
-      const before=state(),next=reply(C,'Bravo');
-      RR.docs[C.session][next.star.key]={read:true,at:Date.now()/1000};RR.revs[C.session]=(RR.revs[C.session]||0)+1;
-      await P.w.opcMarks.kind('round-reads').refresh();await until(()=>state()?.upcoming?.message===reply(C,'Delta').uuid,'U27 remote mark reflected');
-      const marked=state();C.round('Foxtrot');await P.poll('Foxtrot answer');await until(()=>state()?.more===3,'U27 new completed reply reflected');
-      return before.more===3&&marked.more===2&&state().more===3&&state().upcoming.message===reply(C,'Delta').uuid&&
-        state().upcoming.backend==='claude'&&state().upcoming.conversation===M.uuid&&state().upcoming.part==='text'&&RR.posts.length===0;
-    });
-    await u27('U27 P7 One player keeps genuine-end marking and zero-mark controls',async()=>{
-      const C=build('off');for(const word of ['Early','Bravo','Delta'])RR.docs[C.session][C.keyOf(word)]={read:true,at:1};
-      const P=await deskOpen();P.speak('Alpha');await until(()=>/^Playing part/.test(P.w.document.querySelector('.ra-state')?.textContent),'U27 only unread body');
-      const doc=P.w.document;
-      doc.querySelector('.ra-play').click();await sleep(20);doc.querySelector('.ra-forward').click();await sleep(20);
-      const quiet=RR.posts.length===0;P.w.opcReadAloud.close();const closed=RR.posts.length===0;
-      P.speak('Alpha');await until(()=>/^Playing part/.test(doc.querySelector('.ra-state')?.textContent),'U27 reopened body');
-      const reopened=P.w.opcReadAloud.current,element=reopened.audio,previousJob=reopened.job;
-      // A real successful Regenerate runs only against the inert local provider
-      // and save routes already used by this fixture's growing-reading arms.
-      RA.growing={message:reply(C,'Alpha').uuid,text:'Regenerated fixture words.',script:['Regenerated fixture words.'],providerCalls:0,saveCalls:0,append:{chunks:[]}};
-      reopened.spec.settings=()=>({provider:'openrouter',model:'fixture/model',apiKey:'inert-fixture-no-provider',thinking:'low'});
-      doc.querySelector('.ra-regenerate').click();await until(()=>reopened.job&&reopened.job!==previousJob&&RA.providerCalls>0,'U27 regeneration job');
-      await reopened.job.promise;await until(()=>reopened.item?.complete,'U27 regenerated body');
-      const regenerated=RR.posts.length===0;RA.growing=null;
-      const cueEvidence=checks.filter(row=>row.name.startsWith('desktop: Cancel stops the cue and the countdown together'));
-      const cueQuiet=cueEvidence.length===1&&cueEvidence[0].passed;
-      doc.querySelector('.ra-auto').click();
-      for(let index=0;index<reopened.item.chunks.length;index++){
-        await until(()=>/^Playing part/.test(doc.querySelector('.ra-state')?.textContent),'U27 complete body part');
-        await playOut(P.w,'U27 genuine outer body part');
-      }
-      await until(()=>RR.posts.length===1,'U27 opted-in exact mark');
-      return quiet&&closed&&regenerated&&cueQuiet&&RR.posts[0].session===C.session&&
-        JSON.stringify(RR.posts[0].set)===JSON.stringify({[C.keyOf('Alpha')]:true})&&audioOf(P.w)===element&&
-        RA.audios.filter(audio=>!audio.paused&&audio.src).length<=1&&doc.querySelectorAll('.ra-overlay').length===1;
-    });
-  } catch(e) { checks.push({name:e.message,passed:false}); }
-  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
-  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+    convHost.replaceChildren(turnEl);
+    const det = convHost.querySelector('.v2-thinking');
+    const btn = convHost.querySelector('.v2-thinking-aloud');
+    check('Thinking summary renders 🔊 button', !!det && !det.open && !!btn);
+    btn.click();
+    await until(() => opcReadAloud.current?.spec?.message === 'msg-think', 'Thinking player opened');
+    check('Thinking 🔊 opens part thinking:0 with turn.thinking, hides playlist, and leaves details closed',
+      opcReadAloud.current.spec.part === 'thinking:0' &&
+      opcReadAloud.current.spec.text === 'Private step-by-step reasoning.' &&
+      q('.ra-next').hidden &&
+      det.open === false &&
+      F.itemGets.some(k => k.message === 'msg-think' && k.part === 'thinking:0'));
+    opcReadAloud.close();
+  });
+
+  const passed = checks.length > 0 && checks.every(c => c.passed);
+  document.documentElement.dataset.testPassed = String(passed);
+  document.getElementById('results').textContent = JSON.stringify(checks, null, 2);
 })();
 </script>

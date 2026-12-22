@@ -454,7 +454,7 @@
   //   id=opc-read-aloud@readAloudOpenV2Turn,
   //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
-  //   comment=Single pure V2 turn-to-spec translator (buildV2TurnSpec), canonical conversationKey (bare uuid for claude/antigravity, : for subagents, ses_ for opencode), shared AbortSignal-aware resolveText(target, signal), and thin openV2Turn wrapper shared by phone and desktop Chat/Rounds; requires explicit sourceKind ('conversation'|'starred') and never falls back to excerpt.,
+  //   comment=Single pure V2 turn-to-spec translator (buildV2TurnSpec), canonical conversationKey (bare uuid for claude/antigravity, : for subagents, ses_ for opencode), shared AbortSignal-aware resolveText(target, signal), and thin openV2Turn wrapper shared by phone and desktop Chat/Rounds; reads meta.backend on captured Starred notes when session rows are purged (zero prefix inference), requires explicit sourceKind ('conversation'|'starred'), and never falls back to excerpt.,
   // ]
   function conversationKey(backend, sid) {
     let key = String(sid || '').trim();
@@ -481,6 +481,9 @@
     const sid = String(turnOrItem.session_id || opts.sessionId || activeSid || '').trim();
     const rawEngine = (typeof turnOrItem.runtime === 'string' && turnOrItem.runtime)
       || (typeof turnOrItem.engine === 'string' && turnOrItem.engine)
+      || (typeof turnOrItem.meta?.backend === 'string' && turnOrItem.meta.backend)
+      || (typeof turnOrItem.note?.meta?.backend === 'string' && turnOrItem.note.meta.backend)
+      || (typeof turnOrItem.captured_body?.source?.backend === 'string' && turnOrItem.captured_body.source.backend)
       || (typeof host?.engineFor === 'function' ? host.engineFor(sid) : null);
     const normEngine = typeof rawEngine === 'string' ? rawEngine.trim().toLowerCase() : '';
     const backend = normEngine === 'neon' ? 'antigravity'
@@ -2316,6 +2319,7 @@
       session?.removeEventListener?.('statechange', sessionChanged);
       for (const action of ownedActions) { try { mediaSession.setActionHandler(action, null); } catch (_) {} }
       if (waitingLead) { URL.revokeObjectURL(waitingLead); waitingLead = null; }
+      try { outer?.dispose?.(); } catch (_) {}
       view.detach?.();
       if (view.player) view.player.destroy(); else { try { audio.pause(); } catch (_) {} }
       overlay.remove();

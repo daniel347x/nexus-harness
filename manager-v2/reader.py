@@ -1576,13 +1576,14 @@ def _rounds_all(room: Room, turn_items: dict[str, Any]) -> dict[str, Any]:
         excerpt = str(meta.get("excerpt") or "")
         head, tail = _turn_preview(excerpt)
         ts = int(float(meta["time"]) * 1000) if isinstance(meta.get("time"), (int, float)) else 0
+        meta_backend = meta.get("backend") if isinstance(meta.get("backend"), str) and meta.get("backend").strip() else None
         rows.append({
             "subject": subject,
             "session_id": sid,
             "session_name": entry.get("display_name") or label.get("title") or sid,
             "manager_session": entry.get("manager_session"),
             "program": entry.get("program"),
-            "runtime": entry.get("runtime"),
+            "runtime": entry.get("runtime") or meta_backend,
             "role": meta.get("role") or "assistant",
             "seq": meta.get("seq"),
             "ts": ts,

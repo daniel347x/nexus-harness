@@ -92,11 +92,362 @@
     return list;
   }
 
+  function isManagerRoundItem(it) {
+    return !!it && typeof it.read === 'boolean' && typeof it.subject === 'string' && !!it.subject;
+  }
+
+  function isSpeakableStarredItem(it) {
+    return !!it && typeof it.subject === 'string' && it.subject.startsWith('turn:') && it.kind !== 'call';
+  }
+
+  // @beacon[
+  //   id=opc-read-aloud@v2RoundsPlaylist,
+  //   slice_labels=opc-pane,opc-v2,opc-v2-rounds,opc-read-aloud,
+  //   kind=span,
+  //   comment=Immutable per-reading V2 playlists (buildRoundsPlaylist, buildItemsPlaylist) exported on opcV2Rounds and consumed identically by phone m.js and desktop sessions.js: capture sessionId/currentSubject or displayed Starred entries at open, never read mutable v2RoundsCtrl state, construct a fresh per-reading playlist closure anchored to next.subject on every go() advance (R2.1), warm next via pure buildTurnSpec without calling open() (R2.2), compute below-only unread counts for lead-ins ([ap:A8GTE6]), load full Starred text via fetchNote with zero read marks, and reject loudly on mark/rounds/note failure (C6).,
+  // ]
+  function buildRoundsPlaylist({ marksClient, sessionId, currentSubject, initialItems, onJumpTurn, buildTurnSpec } = {}) {
+    const capturedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    const capturedSubject = typeof currentSubject === 'string' ? currentSubject.trim() : '';
+    if (!capturedSessionId || !capturedSubject || typeof buildTurnSpec !== 'function') return null;
+
+    let snapshot = Array.isArray(initialItems)
+      ? initialItems.map(it => (it && typeof it === 'object' ? { ...it } : null)).filter(Boolean)
+      : [];
+    const cur0 = snapshot.find(it => it && it.subject === capturedSubject) || null;
+    if (!isManagerRoundItem(cur0)) return null;
+
+    const roundsOnly = list => list.filter(isManagerRoundItem);
+    const readingKeyOf = item => {
+      if (!item) return null;
+      try {
+        const spec = buildTurnSpec(item, { sourceKind: 'conversation', sessionId: capturedSessionId, playlist: null });
+        if (!spec || !spec.backend || !spec.conversation || !spec.message) return null;
+        return { backend: spec.backend, conversation: spec.conversation, message: spec.message, part: spec.part || 'text' };
+      } catch (_) {
+        return null;
+      }
+    };
+    const nextUnreadFrom = (rounds, subject) => {
+      const curIdx = rounds.findIndex(it => it.subject === subject);
+      if (curIdx >= 0) {
+        for (let i = curIdx + 1; i < rounds.length; i++) {
+          if (rounds[i].read === false) return { item: rounds[i], wrapped: false };
+        }
+        for (let i = 0; i < curIdx; i++) {
+          if (rounds[i].read === false) return { item: rounds[i], wrapped: true };
+        }
+        return null;
+      }
+      for (let i = 0; i < rounds.length; i++) {
+        if (rounds[i].read === false) return { item: rounds[i], wrapped: false };
+      }
+      return null;
+    };
+
+    const selfKey = readingKeyOf(cur0);
+    const selfTsNum = Number(cur0.ts);
+    const selfTime = Number.isFinite(selfTsNum) && selfTsNum > 0 ? Math.floor(selfTsNum / 1000) : null;
+    let lastWrappedKey = null;
+
+    const applyTurnsMap = turns => {
+      if (!turns || typeof turns !== 'object') return;
+      for (const it of snapshot) {
+        if (!isManagerRoundItem(it)) continue;
+        const entry = turns[it.subject];
+        if (entry && typeof entry.read === 'boolean') it.read = entry.read;
+      }
+    };
+
+    const unsub = typeof marksClient?.subscribe === 'function'
+      ? marksClient.subscribe(ev => {
+        if (!ev) return;
+        if (ev.type === 'session_marks' && (ev.sessionId || ev.data?.session_id) === capturedSessionId) {
+          applyTurnsMap(ev.data?.turns);
+        } else if (ev.type === 'marks') {
+          if (ev.result?.session_marks?.turns && (ev.result.session_marks.session_id || ev.sessionId) === capturedSessionId) {
+            applyTurnsMap(ev.result.session_marks.turns);
+          }
+          const p = ev.payload;
+          if (p && p.kind === 'read' && p.action === 'set' && typeof p.value === 'boolean' && p.subject) {
+            const hit = snapshot.find(it => it.subject === p.subject);
+            if (hit && isManagerRoundItem(hit)) hit.read = p.value;
+          } else if (p && p.action === 'batch_read' && p.session === capturedSessionId && p.items && typeof p.items === 'object') {
+            for (const [subj, val] of Object.entries(p.items)) {
+              if (typeof val !== 'boolean') continue;
+              const hit = snapshot.find(it => it.subject === subj);
+              if (hit && isManagerRoundItem(hit)) hit.read = val;
+            }
+          }
+        }
+      })
+      : null;
+
+    const playlist = {
+      kind: 'rounds',
+      state() {
+        const rounds = roundsOnly(snapshot);
+        const curIdx = rounds.findIndex(it => it.subject === capturedSubject);
+        const found = nextUnreadFrom(rounds, capturedSubject);
+        let otherUnreadCount = 0;
+        let unreadBelowCount = 0;
+        for (let i = 0; i < rounds.length; i++) {
+          if (rounds[i].read !== false) continue;
+          if (i !== curIdx) otherUnreadCount += 1;
+          if (curIdx >= 0 && i > curIdx) unreadBelowCount += 1;
+        }
+        return {
+          position: null,
+          count: null,
+          previous: false,
+          next: !!found,
+          more: otherUnreadCount,
+          below: unreadBelowCount,
+          upcoming: found ? readingKeyOf(found.item) : null,
+          labels: {
+            previous: null,
+            markNext: '✓ Read & next',
+            next: otherUnreadCount > 0 ? 'Next unread · ' + otherUnreadCount + ' more' : 'No more unread',
+          },
+        };
+      },
+      prepare() {
+        const found = nextUnreadFrom(roundsOnly(snapshot), capturedSubject);
+        if (!found) return null;
+        return buildTurnSpec(found.item, { sourceKind: 'conversation', sessionId: capturedSessionId, playlist: null });
+      },
+      async go({ direction = 'next', mark = false, open } = {}) {
+        if (direction === 'previous') return null;
+        const curBefore = snapshot.find(it => it && it.subject === capturedSubject) || null;
+        const wasUnread = curBefore ? curBefore.read === false : false;
+        if (mark) {
+          if (typeof marksClient?.postMark !== 'function') {
+            throw new Error('Marks client is unavailable.');
+          }
+          await marksClient.postMark({ subject: capturedSubject, kind: 'read', action: 'set', value: true });
+          if (curBefore && isManagerRoundItem(curBefore)) curBefore.read = true;
+        }
+        if (typeof marksClient?.fetchRounds !== 'function') {
+          throw new Error('Rounds reader is unavailable.');
+        }
+        const fresh = await marksClient.fetchRounds('conversation', capturedSessionId);
+        if (!fresh || !Array.isArray(fresh.items)) {
+          throw new Error('Could not read conversation rounds.');
+        }
+        snapshot = fresh.items.map(it => (it && typeof it === 'object' ? { ...it } : null)).filter(Boolean);
+        const found = nextUnreadFrom(roundsOnly(snapshot), capturedSubject);
+        if (!found) return 'All read';
+        const nextPlaylist = buildRoundsPlaylist({
+          marksClient,
+          sessionId: capturedSessionId,
+          currentSubject: found.item.subject,
+          initialItems: snapshot,
+          onJumpTurn,
+          buildTurnSpec,
+        });
+        const nextSpec = buildTurnSpec(found.item, {
+          sourceKind: 'conversation',
+          sessionId: capturedSessionId,
+          playlist: nextPlaylist,
+        });
+        if (!nextSpec) throw new Error('Next unread reading could not be built.');
+        lastWrappedKey = found.wrapped ? readingKeyOf(found.item) : null;
+        const notice = [
+          mark && wasUnread ? '✓ Marked the last one read' : null,
+          found.wrapped ? 'No more after this one: going back to the oldest unread' : null,
+        ].filter(Boolean).join(' · ');
+        if (typeof open === 'function' && open(nextSpec, notice)) {
+          try {
+            onJumpTurn?.({
+              sessionId: capturedSessionId,
+              subject: found.item.subject,
+              seq: typeof found.item.seq === 'number' ? found.item.seq : null,
+            });
+          } catch (_) {}
+        }
+        return '';
+      },
+      leadIn(next) {
+        const other = next || {};
+        const nextKey = other.native?.key || other;
+        const same = !!selfKey
+          && nextKey.backend === selfKey.backend
+          && nextKey.conversation === selfKey.conversation
+          && nextKey.message === selfKey.message
+          && (nextKey.part || 'text') === (selfKey.part || 'text');
+        const rawT = other.native?.time ?? other.time;
+        const nextTime = typeof rawT === 'number' && Number.isFinite(rawT) ? rawT : null;
+        let below = null;
+        try {
+          const owner = other.playlist || (same ? playlist : null);
+          const st = owner?.state?.();
+          below = typeof st?.below === 'number' ? st.below : null;
+        } catch (_) {}
+        let transition = 'start';
+        if (!same) {
+          if (lastWrappedKey
+            && nextKey.backend === lastWrappedKey.backend
+            && nextKey.conversation === lastWrappedKey.conversation
+            && nextKey.message === lastWrappedKey.message) {
+            transition = 'wrapped';
+          } else if (nextTime !== null && selfTime !== null && nextTime < selfTime) {
+            transition = 'wrapped';
+          } else {
+            transition = 'next';
+          }
+        }
+        return {
+          time: nextTime,
+          conversation: null,
+          document: null,
+          modifiedAt: null,
+          section: null,
+          transition,
+          below,
+        };
+      },
+      dispose() {
+        try { unsub?.(); } catch (_) {}
+      },
+    };
+    return playlist;
+  }
+
+  function buildItemsPlaylist({ marksClient, entries, currentSubject, buildTurnSpec } = {}) {
+    const capturedSubject = typeof currentSubject === 'string' ? currentSubject.trim() : '';
+    if (!capturedSubject || typeof buildTurnSpec !== 'function') return null;
+    const capturedEntries = Array.isArray(entries)
+      ? entries.filter(isSpeakableStarredItem).map(it => ({ ...it }))
+      : [];
+    const curIdx = capturedEntries.findIndex(it => it.subject === capturedSubject);
+    if (curIdx < 0) return null;
+    const curEntry = capturedEntries[curIdx];
+
+    const readingKeyOf = item => {
+      if (!item) return null;
+      try {
+        const spec = buildTurnSpec(item, { sourceKind: 'starred', sessionId: item.session_id || null, playlist: null });
+        if (!spec || !spec.backend || !spec.conversation || !spec.message) return null;
+        return { backend: spec.backend, conversation: spec.conversation, message: spec.message, part: spec.part || 'text' };
+      } catch (_) {
+        return null;
+      }
+    };
+    const selfKey = readingKeyOf(curEntry);
+
+    return {
+      kind: 'items',
+      state() {
+        const prev = curIdx > 0 ? capturedEntries[curIdx - 1] : null;
+        const next = curIdx + 1 < capturedEntries.length ? capturedEntries[curIdx + 1] : null;
+        return {
+          position: curIdx + 1,
+          count: capturedEntries.length,
+          previous: !!prev,
+          next: !!next,
+          more: null,
+          below: null,
+          upcoming: next ? readingKeyOf(next) : null,
+          labels: {
+            previous: '◂ Previous',
+            next: next ? 'Next ▸' : 'End of the list',
+            markNext: null,
+          },
+        };
+      },
+      prepare() {
+        const next = curIdx + 1 < capturedEntries.length ? capturedEntries[curIdx + 1] : null;
+        if (!next) return null;
+        return buildTurnSpec(next, { sourceKind: 'starred', sessionId: next.session_id || null, playlist: null });
+      },
+      async go({ direction = 'next', open } = {}) {
+        const prev = direction === 'previous';
+        const target = prev
+          ? (curIdx > 0 ? capturedEntries[curIdx - 1] : null)
+          : (curIdx + 1 < capturedEntries.length ? capturedEntries[curIdx + 1] : null);
+        if (!target) return prev ? '' : 'End of the list';
+        let loadedText = typeof target.text === 'string' && target.text.trim() ? target.text : '';
+        let loadedBackend = null;
+        if (!loadedText) {
+          const noteId = target.subject.slice('turn:'.length);
+          let res;
+          if (typeof marksClient?.fetchNote === 'function') {
+            res = await marksClient.fetchNote('turn', noteId);
+          } else if (typeof marksClient?.fetchJson === 'function') {
+            const encodedId = String(noteId).split('/').map(encodeURIComponent).join('/');
+            res = await marksClient.fetchJson('/api/v2/notes/turn/' + encodedId + '?include_captured=1');
+          } else {
+            throw new Error('Starred note reader is unavailable.');
+          }
+          const body = res?.note?.captured_body?.text;
+          if (typeof body !== 'string' || !body.trim()) {
+            throw new Error('Read Aloud: saved text unavailable for this starred item.');
+          }
+          loadedText = body;
+          const nb = res?.note?.meta?.backend || res?.note?.captured_body?.source?.backend;
+          if (typeof nb === 'string' && nb.trim()) loadedBackend = nb.trim();
+        }
+        const targetItem = {
+          ...target,
+          text: loadedText,
+          ...(!target.runtime && loadedBackend ? { runtime: loadedBackend } : {}),
+        };
+        const nextPlaylist = buildItemsPlaylist({
+          marksClient,
+          entries: capturedEntries,
+          currentSubject: target.subject,
+          buildTurnSpec,
+        });
+        const nextSpec = buildTurnSpec(targetItem, {
+          sourceKind: 'starred',
+          sessionId: target.session_id || null,
+          playlist: nextPlaylist,
+        });
+        if (!nextSpec) throw new Error('Next starred reading could not be built.');
+        if (typeof open === 'function') open(nextSpec, '');
+        return '';
+      },
+      leadIn(next) {
+        const other = next || {};
+        const nextKey = other.native?.key || other;
+        const same = !!selfKey
+          && nextKey.backend === selfKey.backend
+          && nextKey.conversation === selfKey.conversation
+          && nextKey.message === selfKey.message
+          && (nextKey.part || 'text') === (selfKey.part || 'text');
+        const rawT = other.native?.time ?? other.time;
+        const nextTime = typeof rawT === 'number' && Number.isFinite(rawT) ? rawT : null;
+        let matched = same ? curEntry : null;
+        if (!matched) {
+          matched = capturedEntries.find(e => {
+            const k = readingKeyOf(e);
+            return k && k.backend === nextKey.backend && k.conversation === nextKey.conversation && k.message === nextKey.message;
+          }) || null;
+        }
+        const convName = matched && typeof matched.session_name === 'string' && matched.session_name.trim()
+          ? matched.session_name.trim()
+          : (matched && typeof matched.session_id === 'string' && matched.session_id.trim() ? matched.session_id.trim() : null);
+        return {
+          time: nextTime,
+          conversation: convName,
+          document: null,
+          modifiedAt: null,
+          section: null,
+          transition: same ? 'start' : 'next',
+          below: null,
+        };
+      },
+    };
+  }
+  // @beacon-close[
+  //   id=opc-read-aloud@v2RoundsPlaylist,
+  // ]
+
   // @beacon[
   //   id=opc-v2@mountV2Rounds,
   //   slice_labels=opc-v2,opc-v2-rounds,
   //   kind=ast,
-  //   comment=Direct-mount unified V2 Rounds and Starred pane controller: mounts scoped .v2-rounds-mount with This conv vs All scopes, Manager-session vs Date sort, ★/📝/⚖️ Desk-turn filter + on-demand /api/v2/decisions/<id> disclosure (labelling retired Docket D-<n> rows historical), dynamically loaded shared OR/AND/NOT filter and chip gestures, page-local note folds with 6-line summary, All-scope unstar confirmation + dim-in-place, on-demand saved body expansion via GET /api/v2/notes/turn/<id>, Conversation-only read dots + Mark all read with 10 s inline Undo, and calm HTTP 503 degradation.,
+  //   comment=Direct-mount unified V2 Rounds and Starred pane controller: mounts scoped .v2-rounds-mount with This conv vs All scopes, Manager-session vs Date sort, ★/📝/⚖️ Desk-turn filter + on-demand /api/v2/decisions/<id> disclosure (labelling retired Docket D-<n> rows historical), dynamically loaded shared OR/AND/NOT filter and chip gestures, page-local note folds with 6-line summary, All-scope unstar confirmation + dim-in-place, on-demand saved body expansion via GET /api/v2/notes/turn/<id>, Conversation-only read dots + Mark all read with 10 s inline Undo, header ▶ Play unread / ▶ Play and row 🔊 opening immutable per-reading playlist snapshots, and calm HTTP 503 degradation.,
   // ]
   function mountV2Rounds(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Rounds requires a host element');
@@ -253,6 +604,12 @@
     const undoHost = doc.createElement('span');
     undoHost.className = 'v2-undo-inline';
     undoHost.hidden = true;
+    const btnPlay = doc.createElement('button');
+    btnPlay.type = 'button';
+    btnPlay.className = 'v2-mini v2-play-unread-btn';
+    btnPlay.hidden = true;
+    btnPlay.textContent = '▶ Play unread';
+    btnPlay.title = 'Play the earliest unread reply aloud, then Next unread';
     const btnMarkAll = doc.createElement('button');
     btnMarkAll.type = 'button';
     btnMarkAll.className = 'v2-mini v2-mark-all-btn';
@@ -264,7 +621,8 @@
     btnLatest.className = 'v2-mini';
     btnLatest.textContent = '↓ Latest';
     btnLatest.title = 'Jump to latest turn';
-    metaRow.append(summaryEl, spacer, undoHost, btnMarkAll, btnLatest);
+    metaRow.append(summaryEl, spacer, undoHost, btnPlay, btnMarkAll, btnLatest);
+    let lastSpeakableAll = [];
 
     head.append(row1, searchRow, tagsBar, metaRow);
 
@@ -614,6 +972,22 @@
       }
 
       const unreadCount = state.scope === 'conversation' ? Number((data && data.unread_count) || 0) : 0;
+      const speakableAll = state.scope === 'all' ? items.filter(isSpeakableStarredItem) : [];
+      lastSpeakableAll = speakableAll;
+      const hasUnreadRound = state.scope === 'conversation' && rawItems.some(it => isManagerRoundItem(it) && it.read === false);
+      if (typeof callbacks.onReadAloud === 'function') {
+        if (state.scope === 'conversation') {
+          btnPlay.textContent = '▶ Play unread';
+          btnPlay.title = 'Play the earliest unread reply aloud, then Next unread';
+          btnPlay.hidden = !(unreadCount > 0 && hasUnreadRound);
+        } else {
+          btnPlay.textContent = '▶ Play';
+          btnPlay.title = 'Play the visible starred items aloud in order';
+          btnPlay.hidden = speakableAll.length === 0;
+        }
+      } else {
+        btnPlay.hidden = true;
+      }
       btnMarkAll.hidden = !(state.scope === 'conversation' && unreadCount > 0);
       const parts = [`${items.length}${items.length !== rawItems.length ? '/' + rawItems.length : ''} items`];
       if (state.scope === 'conversation' && unreadCount > 0) parts.push(`${unreadCount} unread`);
@@ -629,6 +1003,8 @@
       const frag = doc.createDocumentFragment();
       let lastGroupSid = null;
       const tagDefsMap = marksClient.getTagDefsMap();
+      const convSnapshot = state.scope === 'conversation' ? rawItems.map(x => ({ ...x })) : null;
+      const starredSnapshot = state.scope === 'all' ? speakableAll.map(x => ({ ...x })) : null;
 
       for (const it of items) {
         if (state.scope === 'all' && state.sortMode === 'manager' && it.session_id !== lastGroupSid) {
@@ -706,10 +1082,16 @@
             acts.append(wbtn);
           }
 
-          if (typeof callbacks.onReadAloud === 'function') {
+          if (typeof callbacks.onReadAloud === 'function' && (state.scope !== 'all' || isSpeakableStarredItem(it))) {
+            const capturedSid = state.scope === 'all' ? (it.session_id || null) : (state.sessionId || it.session_id || null);
             const rowReadAloudOpts = {
               sourceKind: state.scope === 'all' ? 'starred' : 'conversation',
-              sessionId: state.scope === 'all' ? (it.session_id || null) : (state.sessionId || it.session_id || null),
+              sessionId: capturedSid,
+              playlistSpec: state.scope === 'all'
+                ? { kind: 'items', entries: starredSnapshot, currentSubject: it.subject }
+                : (isManagerRoundItem(it)
+                  ? { kind: 'rounds', sessionId: capturedSid, currentSubject: it.subject, initialItems: convSnapshot }
+                  : null),
             };
             const abtn = doc.createElement('button');
             abtn.type = 'button';
@@ -982,6 +1364,40 @@
     btnRefresh.onclick = () => void poll(true);
     searchInput.addEventListener('input', () => { state.search = searchInput.value; clearDimmedUnstarred(); render({ forceDom: true }); });
 
+    btnPlay.onclick = () => {
+      if (typeof callbacks.onReadAloud !== 'function') return;
+      if (state.scope === 'conversation') {
+        const convItems = (state.data && Array.isArray(state.data.items))
+          ? state.data.items.map(x => ({ ...x }))
+          : [];
+        const firstUnread = convItems.find(it => isManagerRoundItem(it) && it.read === false);
+        if (!firstUnread) return;
+        const sid = state.sessionId || firstUnread.session_id || null;
+        callbacks.onReadAloud(firstUnread, {
+          sourceKind: 'conversation',
+          sessionId: sid,
+          playlistSpec: {
+            kind: 'rounds',
+            sessionId: sid,
+            currentSubject: firstUnread.subject,
+            initialItems: convItems,
+          },
+        });
+      } else {
+        const entries = lastSpeakableAll.map(x => ({ ...x }));
+        if (!entries.length) return;
+        callbacks.onReadAloud(entries[0], {
+          sourceKind: 'starred',
+          sessionId: entries[0].session_id || null,
+          playlistSpec: {
+            kind: 'items',
+            entries,
+            currentSubject: entries[0].subject,
+          },
+        });
+      }
+    };
+
     btnMarkAll.onclick = async () => {
       if (!state.sessionId || !state.data) return;
       const items = {};
@@ -1112,5 +1528,7 @@
     mountV2Rounds,
     deskEntriesFor,
     sortAllItems,
+    buildRoundsPlaylist,
+    buildItemsPlaylist,
   });
 })();

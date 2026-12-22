@@ -3891,11 +3891,7 @@ A **↩** on the head of every settled message with an identity (desktop: first 
 The TypingMind widget's Read Aloud, rebuilt for the conversation viewer: a turn is **rewritten for listening**, saved,
 and read by ElevenLabs in a pop-over player.
 
-- **Where:** 🔊 in the second slot of the head's fixed rail (↩ · 🔊 · ● · 📝 · ☆ · ⋯) on every user and assistant message (shown on hover or keyboard focus; not on
-  tool rows or a message still streaming), on the desktop viewer for both backends, and on each thinking block's header
-  there; on the phone `/m`, beside the message's Copy (Manager chats and viewed sessions; no thinking button); and in
-  **View** (`#g-aloud` beside ★ Saved views and `#g-menu-aloud` in ⋯) whenever one rendered Anchor Point is on screen in
-  `/m` or the desktop App.
+- **Where:** 🔊 on every markable user and assistant turn in V2 Conversation (`v2-conversation-core.js`, both desktop and `/m`), on each `<details class="v2-thinking"><summary>` header whenever `turn.thinking` is non-empty (both desktop and `/m`, calling `part: 'thinking:0'`, `sourceKind: 'conversation'`, `playlist: null`, `preventDefault()` so `<details>` stays as it is), on every speakable row in V2 Rounds / ★ Starred (`v2-rounds-pane.js`, skipping tool calls in `All` scope), in the Rounds header (`▶ Play unread` in `This conv` when `unread_count > 0`, `▶ Play` in `All` when speakable items exist), and in **View** (`#g-aloud` beside ★ Saved views and `#g-menu-aloud` in ⋯) whenever one rendered Anchor Point is on screen in `/m` or the desktop App.
 - **One player per top window (desktop and `/m`):** on the desktop, `index.html` loads `read-aloud-doc.js` before
   `read-aloud.js` and is the sole `opcReadAloud` owner, injected into `#claude-sessions-frame` through
   `opcDesktopView.attachReadAloud` once the frame's deferred scripts settle (`opcAppMetadata.scriptsReady()`). Embedded
@@ -3905,17 +3901,13 @@ and read by ElevenLabs in a pop-over player.
   visible over an expanded or maximized View.
 - **View single Anchor Point (`openViewDocument`):** each host (`m.js`, `sessions.js`, `app.js`) attaches a synchronous
   opener to `opcGlimpseView.attachReadAloud` via `opcAppMetadata.scriptsReady().then(attach)` (no `read-aloud.js` inside
-  `glimpse.html`, no `window.parent.opcReadAloud` lookup, detached on `pagehide`). `readAloudSpecFor` admits only one
+  `glimpse.html`, no `window.parent.opcReadAloud` lookup; callback survives `pagehide`/`pageshow` bfcache restores). `readAloudSpecFor` admits only one
   rendered Anchor Point (`resolution.kind === 'node'`, non-empty `canonical_handle` and Markdown, not image-only, not a
   focused subtree row or named estate, Boom and Desk hidden), keyed by stable semantic identity
   `'wf:node:' + canonical_handle` with exact numeric `row.modified` or `null` and zero `/api/read-aloud/context` calls.
   A single-section Anchor Point (`<= 24,000` chars or one indivisible unit) starts playing immediately; two or more
   sections open on the Contents sheet. Standalone `/glimpse.html` keeps 🔊 hidden.
-- **From the rounds list:** a readable row (one whose whole message carries a uuid) gets a **🔊** before its **⋯** (or
-  where the ⋯ would sit): it reads that exact message and never jumps, holds or marks; the row's **⋯** menu leads with
-  the same **🔊 Read aloud**. The list's head carries **🔊 Play unread**: the earliest unread completed reply in the
-  ledger, then Next unread; with nothing unread it opens nothing and writes nothing. Both are drawn only where the
-  player is loaded, and opening either writes no read mark.
+- **From the V2 Rounds & ★ Starred pane (`v2-rounds-pane.js`):** every readable row carries **🔊**, opening that message through `phoneV2ReadAloud` / `desktopV2ReadAloud` without marking it read. In `This conv`, the header shows **▶ Play unread** whenever `unread_count > 0`, opening the earliest unread Manager assistant prose turn with an immutable `buildRoundsPlaylist` (`kind: 'rounds'`, anchored to that `sessionId` and `currentSubject`). In `All` (★ Starred), the header shows **▶ Play** whenever at least one speakable `turn:` entry is visible (tool calls are skipped), opening with an immutable `buildItemsPlaylist` (`kind: 'items'`, capturing the visible displayed list at open time, `◂ Previous` / `Next ▸`, `Auto-play next`, `{ time, conversation }` lead-in, full saved body via `marksClient.fetchNote`, and zero read marks). Archived Starred items whose Room session row is gone read their engine from `meta.backend` (projected by `manager-v2/reader.py:_rounds_all` and `read-aloud.js:buildV2TurnSpec`, with zero prefix inference). Switching the UI pane to another session or `This conv ↔ All` mid-reading leaves active playlists bound to their original captured session/list; every `go()` advance constructs a fresh per-reading playlist closure anchored to `next.subject`, and any `postMark`, `fetchRounds`, or `fetchNote` failure rejects loudly without returning `'All read'` or advancing. Dead listening hooks in unloaded `item-stars.js` (`itemsPlaylist`, `listenFrom`, `opc-pane@starredListening`) are removed (`starReadingKey` retained for `agy-manager.test.cjs`).
 - **The pop-over** opens at once over the conversation: a status line (looking for a saved reading · reading the
   conversation before this message · rewriting · synthesizing part N of M · playing), the elapsed time, then the spoken
   text in bordered **paragraph-sized tap blocks**, with real `##`/`###` section headings (the playing block highlighted),
@@ -7088,18 +7080,7 @@ area, at most one line taller; and a reply narrowed a pixel at a time until its 
 a line lower at the right over no text, exactly one line taller, no line above rewrapped. Where B places the ● it
 measures its ink (canvas `measureText` on the glyph's baseline), not its glyph box, which is taller than the line. Every
 part of B fails on the code before it (a654dca); its size check fails on the smaller dot before it (fc7bed1).
-`read-aloud-next` loads the same actual pages with the actual `read-aloud.js` (every message a saved reading, one fixture
-audio element) over twenty rounds, four unread, the first above both loaded windows: in the player of a Manager's reply
-both buttons at the top, side by side, at least 44 px; Next unread playing the next unread reply and leaving the round as
-it was; ✓ Read & next writing exactly that round read and passing over a read round; with none after, the oldest unread
-before it, said on the note line, read whole by its position; the conversation brought to each round; the last unread
-round with Next unread disabled, then "All read"; one audio element for every reading; none of it in a Conductor's
-conversation. It fails on the code before the buttons. Its auto-play walk (each device): the switch off by default and
-kept across a reload; with it off a reply played out advances nothing; on, the countdown with its Cancel, then that reply
-written read and the next playing in the same element; Cancel, +10 s past the end and closing part-way marking and
-advancing nothing; the wrap with its notice; at the last unread "✓ Marked read · All read" and a stop. Its count walk:
-"Next unread · 3 more" against the pill's 4, then equal to the pill once the reply is read, falling with a write from
-the other device and rising when a round finishes. Those fail on the code before auto-play (6988bd7).
+`read-aloud-next` loads the real V2 `v2-rounds-pane.js`, `v2-conversation-core.js`, `v2-marks-client.js`, and `read-aloud.js` with inert fetch and one deterministic Audio element (replacing the retired V1 `read-aloud-next` and `starred-listening` suites, the latter removed from `run_browser_checks.py`): `▶ Play unread` and `A → B → C` Rounds walk with fresh per-reading closures, one-ahead preparation without opening, `below`-only spoken lead-ins, single `<audio>` reuse, conversation jump, Auto-play countdown and wrap to the oldest unread surviving a UI session + `This conv → All` switch mid-`postMark`, loud failure on `postMark`/`fetchRounds` (never `'All read'`), non-Manager hiding playlist controls, `★ Starred` (`All` scope) `▶ Play`, tool-call skipping, archived Neon `runtime: 'antigravity'`, `Next ▸` / `◂ Previous`, failed `fetchNote` rejecting loudly without advancing, Auto-play stopping at `End of the list` with zero mark writes, and thinking-block `🔊` opening `part: 'thinking:0'` with `turn.thinking` and `playlist: null`. Companion offline unit tests live in `manager-v2/tests/v2-rounds-playlist.test.cjs` and `manager-v2/tests/test_manager_v2.py` (`test_rounds_scope_all_projects_meta_backend_when_session_row_gone`).
 `rounds-list` loads the actual `/m` page and the actual desktop viewer with the actual `handle-links.js`, `item-stars.js` and
 `note-editor.js` against inert readers and an in-memory `/api/item-stars`: no handle in the rounds list is tinted; a tap
 (phone) or click (desktop) on an `[ap:…]` handle, a bare AP core or a short UUID in a round's preview jumps to that message

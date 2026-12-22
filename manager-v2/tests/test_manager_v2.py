@@ -374,6 +374,46 @@ def test_rounds_scope_all_lists_one_session_per_item(tmp_path):
     assert payload["items"][0]["session_id"] == CLAUDE_SID
 
 
+def test_rounds_scope_all_projects_meta_backend_when_session_row_gone():
+    _ensure_store()
+    gone_neon = "agy-99999999-8888-4777-8666-555555555555"
+    gone_unknown = "cc-88888888-7777-4666-8555-444444444444"
+    store = marks_bridge._open_mark_store(marks_bridge.USE_DEFAULT_ENGINE_DB)
+    try:
+        store.set_mark(
+            f"turn:{gone_neon}@step_1",
+            "star",
+            meta={
+                "role": "assistant",
+                "time": 1800000100.0,
+                "excerpt": "archived neon turn",
+                "seq": 1,
+                "backend": "antigravity",
+                "label": {"title": "Archived Neon"},
+            },
+        )
+        store.set_mark(
+            f"turn:{gone_unknown}@msg_1",
+            "star",
+            meta={
+                "role": "assistant",
+                "time": 1800000050.0,
+                "excerpt": "turn without backend metadata",
+                "seq": 1,
+                "label": {"title": "No Backend"},
+            },
+        )
+    finally:
+        store.close()
+    handler = FakeHandler()
+    assert v2server.dispatch(handler, "/api/v2/rounds", "scope=all") is True
+    _kind, code, payload = handler.answer
+    assert code == 200 and payload["scope"] == "all"
+    by_subject = {row["subject"]: row for row in payload["items"]}
+    assert by_subject[f"turn:{gone_neon}@step_1"]["runtime"] == "antigravity"
+    assert by_subject[f"turn:{gone_unknown}@msg_1"]["runtime"] is None
+
+
 # --------------------------------------------------------------------------- sessions, turns and tools
 
 

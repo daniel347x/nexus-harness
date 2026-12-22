@@ -1461,26 +1461,62 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       apiKey: (setting('refine_' + r.provider + '_api_key', '') || '').trim(),
       thinking: r.thinking, historyMode: r.historyMode, budgetKb: r.budget };
   }
+  function phoneV2JumpTurnIfShowing({sessionId,subject,seq}={}) {
+    const canonical=v2CanonicalId(sessionId);
+    if (!canonical || canonical !== activeV2SessionId()) return;
+    v2ConvCtrl?.jumpToTurn?.({sessionId:canonical,subject:subject || null,seq:typeof seq === 'number' ? seq : null});
+    thumbStrip?.reading?.();
+  }
   // @beacon[
   //   id=opc-pane@phoneV2ReadAloud,
   //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-read-aloud,
   //   kind=ast,
-  //   comment=Thin phone V2 host adapter delegating Conversation and Rounds clicks to shared opcReadAloud.openV2Turn (canonical conversationKey, unified {session} context, explicit sourceKind, full-text loadText, and phoneReadAloudSettings).,
+  //   comment=Thin phone V2 host adapter delegating Conversation, thinking-block, Rounds and Starred clicks to shared opcReadAloud.openV2Turn with immutable opcV2Rounds playlists (buildRoundsPlaylist / buildItemsPlaylist over pure buildV2TurnSpec), canonical conversationKey, unified {session} context, explicit sourceKind, full-text loadText, and phoneReadAloudSettings.,
   // ]
   function phoneV2ReadAloud(turnOrItem, opts = {}) {
-    if (!globalThis.opcReadAloud?.openV2Turn || !turnOrItem) return false;
+    const owner = globalThis.opcReadAloud;
+    if (!owner?.openV2Turn || !turnOrItem) return false;
+    const activeSid = activeV2SessionId();
+    const capturedSid = String(turnOrItem.session_id || opts.sessionId || activeSid || '').trim();
+    const lookupEngine = sid => (state.target && mid(state.target) === sid ? engineOf(state.target)
+      : state.viewing && v2CanonicalId(state.viewing) === sid ? engineOf(state.viewing) : null);
+    const lookupTitle = (it, sid) => (state.viewing && v2CanonicalId(state.viewing) === sid ? state.viewing.title
+      : state.target && mid(state.target) === sid ? state.target.title
+      : it?.session_name || state.viewing?.title || state.target?.title || 'Manager');
+    const capturedEngine = lookupEngine(capturedSid);
+    const capturedTitle = lookupTitle(turnOrItem, capturedSid);
     const host = {
       doc: document,
       marksClient: v2MarksClient,
-      activeSessionId: activeV2SessionId(),
-      engineFor: sid => (state.target && mid(state.target) === sid ? engineOf(state.target)
-        : state.viewing && v2CanonicalId(state.viewing) === sid ? engineOf(state.viewing) : null),
-      titleFor: (it, sid) => (state.viewing && v2CanonicalId(state.viewing) === sid ? state.viewing.title
-        : state.target && mid(state.target) === sid ? state.target.title
-        : it.session_name || state.viewing?.title || state.target?.title || 'Manager'),
+      activeSessionId: activeSid,
+      engineFor: sid => (sid === capturedSid && capturedEngine) || lookupEngine(sid),
+      titleFor: (it, sid) => it?.session_name || (sid === capturedSid && capturedTitle) || lookupTitle(it, sid),
       settings: phoneReadAloudSettings,
     };
-    try { return globalThis.opcReadAloud.openV2Turn(turnOrItem, host, opts); }
+    const buildTurnSpec = (item, extraOpts = {}) => owner.buildV2TurnSpec(item, host, extraOpts);
+    let playlist = opts.playlist !== undefined ? opts.playlist : null;
+    if (playlist === null && opts.playlist !== null && opts.playlistSpec && globalThis.opcV2Rounds) {
+      const ps = opts.playlistSpec;
+      if (ps.kind === 'rounds' && typeof globalThis.opcV2Rounds.buildRoundsPlaylist === 'function') {
+        playlist = globalThis.opcV2Rounds.buildRoundsPlaylist({
+          marksClient: v2MarksClient,
+          sessionId: ps.sessionId || capturedSid,
+          currentSubject: ps.currentSubject || turnOrItem.subject,
+          initialItems: ps.initialItems,
+          onJumpTurn: typeof phoneV2JumpTurnIfShowing === 'function' ? phoneV2JumpTurnIfShowing : null,
+          buildTurnSpec,
+        });
+      } else if (ps.kind === 'items' && typeof globalThis.opcV2Rounds.buildItemsPlaylist === 'function') {
+        playlist = globalThis.opcV2Rounds.buildItemsPlaylist({
+          marksClient: v2MarksClient,
+          entries: ps.entries,
+          currentSubject: ps.currentSubject || turnOrItem.subject,
+          buildTurnSpec,
+        });
+      }
+    }
+    const openOpts = playlist ? { ...opts, playlist } : opts;
+    try { return owner.openV2Turn(turnOrItem, host, openOpts); }
     catch (e) { if (e?.reason === 'engine_not_known') { notice(e.message, true); return false; } throw e; }
   }
   async function phoneV2OpenDecision(rulingId, anchorOrData) {

@@ -1273,25 +1273,57 @@
         text: turn.text || turn.excerpt || '',
       });
     }
+    function desktopV2JumpTurnIfShowing({ sessionId, subject, seq } = {}) {
+      const cur = state.v2SelectedId || v2CanonicalId(state.session);
+      if (!sessionId || sessionId !== cur) return;
+      v2ConvCtrl?.jumpToTurn?.({ sessionId, subject: subject || null, seq: typeof seq === 'number' ? seq : null });
+    }
     // @beacon[
     //   id=opc-read-aloud@desktopV2ReadAloud,
     //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-read-aloud,
     //   kind=ast,
-    //   comment=Thin desktop V2 host adapter delegating Conversation and Rounds clicks to the single desktop opcReadAloud owner (injected index.html owner when embedded, standalone local fallback only when window.parent === window) via openV2Turn (canonical conversationKey, unified {session} context for every live/archived engine, epoch-second time, explicit sourceKind, and full-text loadText).,
+    //   comment=Thin desktop V2 host adapter delegating Conversation, thinking-block, Rounds and Starred clicks to the single desktop opcReadAloud owner (injected index.html owner when embedded, standalone local fallback only when window.parent === window) via openV2Turn with immutable opcV2Rounds playlists (buildRoundsPlaylist / buildItemsPlaylist over readAloudOwner().buildV2TurnSpec), canonical conversationKey, unified {session} context, epoch-second time, explicit sourceKind, and full-text loadText.,
     // ]
     function desktopV2ReadAloud(turnOrItem, opts = {}) {
       const owner = readAloudOwner();
       if (!owner?.openV2Turn || !turnOrItem) return false;
       const curSid = v2CanonicalId(state.session);
+      const activeSid = state.v2SelectedId || curSid || '';
+      const capturedSid = String(turnOrItem.session_id || opts.sessionId || activeSid || '').trim();
+      const capturedEngine = state.session && curSid === capturedSid ? engineOf(state.session) : null;
+      const capturedTitle = state.session && (!capturedSid || curSid === capturedSid) ? sessionName(state.session) : (turnOrItem.session_name || capturedSid);
       const host = {
         doc,
         marksClient: v2MarksClient,
-        activeSessionId: state.v2SelectedId || curSid || '',
-        engineFor: sid => (state.session && curSid === sid ? engineOf(state.session) : null),
-        titleFor: (it, sid) => (state.session && (!sid || curSid === sid) ? sessionName(state.session) : (it.session_name || sid)),
+        activeSessionId: activeSid,
+        engineFor: sid => (sid === capturedSid && capturedEngine) || (state.session && v2CanonicalId(state.session) === sid ? engineOf(state.session) : null),
+        titleFor: (it, sid) => it?.session_name || (sid === capturedSid && capturedTitle) || (state.session && (!sid || v2CanonicalId(state.session) === sid) ? sessionName(state.session) : (it?.session_name || sid)),
         settings: readAloudSettings,
       };
-      try { return owner.openV2Turn(turnOrItem, host, opts); }
+      const buildTurnSpec = (item, extraOpts = {}) => owner.buildV2TurnSpec(item, host, extraOpts);
+      let playlist = opts.playlist !== undefined ? opts.playlist : null;
+      if (playlist === null && opts.playlist !== null && opts.playlistSpec && globalThis.opcV2Rounds) {
+        const ps = opts.playlistSpec;
+        if (ps.kind === 'rounds' && typeof globalThis.opcV2Rounds.buildRoundsPlaylist === 'function') {
+          playlist = globalThis.opcV2Rounds.buildRoundsPlaylist({
+            marksClient: v2MarksClient,
+            sessionId: ps.sessionId || capturedSid,
+            currentSubject: ps.currentSubject || turnOrItem.subject,
+            initialItems: ps.initialItems,
+            onJumpTurn: typeof desktopV2JumpTurnIfShowing === 'function' ? desktopV2JumpTurnIfShowing : null,
+            buildTurnSpec,
+          });
+        } else if (ps.kind === 'items' && typeof globalThis.opcV2Rounds.buildItemsPlaylist === 'function') {
+          playlist = globalThis.opcV2Rounds.buildItemsPlaylist({
+            marksClient: v2MarksClient,
+            entries: ps.entries,
+            currentSubject: ps.currentSubject || turnOrItem.subject,
+            buildTurnSpec,
+          });
+        }
+      }
+      const openOpts = playlist ? { ...opts, playlist } : opts;
+      try { return owner.openV2Turn(turnOrItem, host, openOpts); }
       catch (e) { if (e?.reason === 'engine_not_known') { notice(e.message, true); return false; } throw e; }
     }
     function desktopV2InspectTool({ sessionId, turn, tool }) {
