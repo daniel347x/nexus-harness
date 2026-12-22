@@ -2099,7 +2099,14 @@
   gap: 6px;
 }
 
+.v2-mount a.v2-mini {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
 .v2-mount .v2-report-title {
+  flex: 1 1 auto;
   font-size: 13px;
   font-weight: 600;
   color: var(--v2-link);
@@ -2115,6 +2122,37 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.v2-mount .v2-report-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.v2-mount .v2-report-path {
+  font-family: var(--v2-mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.v2-mount .v2-card-report-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.v2-mount .v2-card-report-link {
+  color: var(--v2-link);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.v2-mount .v2-card-report-link:hover {
+  text-decoration: underline;
 }
 
 .v2-mount .v2-report-links {

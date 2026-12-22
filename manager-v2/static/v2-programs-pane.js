@@ -473,7 +473,7 @@
   //   id=opc-v2@mountV2Programs,
   //   slice_labels=opc-v2,opc-v2-programs,opc-programs,opc-cards-reports,
   //   kind=ast,
-  //   comment=Shared desktop/phone/standalone Programs pane: 24h default with 1h/6h/7d and independent mark pills (no unbounded All) selecting bounded Room views on request, server-owned running-first activity order, full wrapping program titles with waiting-on lines beneath, Last active + open count row, top-level open-root card preview (from existing seat_cards), bottom-row actions/reports/arrow, four persisted expandable sections keeping (none) headers when empty, and honest visible cap notices. Program detail performs one bounded program-specific Room read on open (open forest from recorded parent only), one bounded open-first combined forest read on Load closed (300 cap with honest cap/unloaded-closed notice), detail-only manual refresh, and a single-shot 60s refresh strictly while one detail view is visible (stopped on close, setVisible(false), doc.hidden, destroy, or stale sequence; zero list polling). Preserve provenance, closed-row mark adoption, reports, lifecycle controls and purged-session calm handling.,
+  //   comment=Shared desktop/phone/standalone Programs pane: 24h default with 1h/6h/7d and independent mark pills (no unbounded All) selecting bounded Room views on request, server-owned running-first activity order, full wrapping program titles with waiting-on lines beneath, Last active + open count row, top-level open-root card preview (from existing seat_cards), bottom-row actions/reports/arrow, four persisted expandable sections keeping (none) headers when empty, and honest visible cap notices. Reports popover fetches /api/v2/reports?program=...&include_also=1 with clickable /r/<ID>/ title and HTML ↗ link beside Page ↗; hover card renders Reports (N) links after open Owed. Program detail performs one bounded program-specific Room read on open (open forest from recorded parent only), one bounded open-first combined forest read on Load closed (300 cap with honest cap/unloaded-closed notice), detail-only manual refresh, and a single-shot 60s refresh strictly while one detail view is visible (stopped on close, setVisible(false), doc.hidden, destroy, or stale sequence; zero list polling). Preserve provenance, closed-row mark adoption, reports, lifecycle controls and purged-session calm handling.,
   // ]
   function mountV2Programs(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Programs requires a host element');
@@ -1150,6 +1150,50 @@
           }
           detailSlot.append(sec);
         }
+        const reports = Array.isArray(res.reports)
+          ? res.reports.filter(r => r && typeof r === 'object')
+          : [];
+        if (reports.length) {
+          const sec = doc.createElement('div');
+          sec.className = 'v2-card-section';
+          const l = doc.createElement('div');
+          l.className = 'v2-card-label';
+          l.textContent = `Reports (${reports.length})`;
+          sec.append(l);
+          for (const r of reports) {
+            const row = doc.createElement('div');
+            row.className = 'v2-card-report-row';
+            const titleText = r.title || r.report_ap || 'Untitled report';
+            const href = r.state === 'landed' ? safeReportHref(r.address) : null;
+            if (href) {
+              const link = doc.createElement('a');
+              link.className = 'v2-card-report-link';
+              link.href = href;
+              link.target = '_blank';
+              link.rel = 'noopener';
+              link.textContent = titleText;
+              link.onclick = e => e.stopPropagation();
+              row.append(link);
+            } else {
+              const span = doc.createElement('span');
+              span.className = 'v2-card-report-title';
+              span.textContent = titleText;
+              row.append(span);
+              const stateEl = doc.createElement('span');
+              stateEl.className = 'v2-dim';
+              stateEl.textContent = r.state === 'archived' ? '(archived)' : '(being written)';
+              row.append(stateEl);
+            }
+            if (r.home_program && r.home_program !== prog.handle) {
+              const alsoEl = doc.createElement('span');
+              alsoEl.className = 'v2-meta-chip';
+              alsoEl.textContent = 'also';
+              row.append(alsoEl);
+            }
+            sec.append(row);
+          }
+          detailSlot.append(sec);
+        }
       }
       positionFloating(doc, cardEl, anchorEl, mode);
     }
@@ -1217,7 +1261,7 @@
       if (!caps.reports) return;
       let res;
       try {
-        res = await marksClient.fetchJson(`/api/v2/reports?home_program=${encodeURIComponent(handle)}`);
+        res = await marksClient.fetchJson(`/api/v2/reports?program=${encodeURIComponent(handle)}&include_also=1`);
       } catch (err) {
         res = { ok: false, available: false, reason: err.message || 'Reports read failed', items: [] };
       }
@@ -1242,7 +1286,7 @@
           const rowTop = doc.createElement('div');
           rowTop.className = 'v2-report-top';
 
-          const href = safeReportHref(item.artifact_path);
+          const href = safeReportHref(item.address);
           const nameEl = doc.createElement(href ? 'a' : 'span');
           nameEl.className = 'v2-report-title';
           nameEl.textContent = item.title || item.report_ap || 'Untitled report';
@@ -1252,31 +1296,63 @@
             nameEl.rel = 'noopener';
             nameEl.onclick = e => e.stopPropagation();
           }
+          rowTop.append(nameEl);
+          if (item.home_program && item.home_program !== handle) {
+            const alsoEl = doc.createElement('span');
+            alsoEl.className = 'v2-meta-chip';
+            alsoEl.textContent = 'also';
+            rowTop.append(alsoEl);
+          }
           const stEl = doc.createElement('span');
           stEl.className = 'v2-meta-chip';
           stEl.textContent = item.state || 'open';
-          rowTop.append(nameEl, stEl);
+          rowTop.append(stEl);
 
           const metaRow = doc.createElement('div');
           metaRow.className = 'v2-report-meta';
-          const parts = [item.report_ap, fmtTimestamp(item.created_at), item.trigger_kind].filter(Boolean);
+          const parts = [
+            item.report_ap,
+            fmtTimestamp(item.updated_at || item.landed_at || item.created_at),
+            item.trigger_kind,
+          ].filter(Boolean);
           const metaTxt = doc.createElement('span');
           metaTxt.className = 'v2-dim';
           metaTxt.textContent = parts.join(' · ');
           metaRow.append(metaTxt);
 
+          const actions = doc.createElement('div');
+          actions.className = 'v2-report-actions';
+          if (href) {
+            const htmlLink = doc.createElement('a');
+            htmlLink.className = 'v2-mini';
+            htmlLink.href = href;
+            htmlLink.target = '_blank';
+            htmlLink.rel = 'noopener';
+            htmlLink.textContent = 'HTML ↗';
+            htmlLink.onclick = e => e.stopPropagation();
+            actions.append(htmlLink);
+          }
           const openBtn = doc.createElement('button');
           openBtn.type = 'button';
           openBtn.className = 'v2-mini';
-          openBtn.textContent = 'View ↗';
+          openBtn.textContent = 'Page ↗';
           openBtn.onclick = e => {
             e.stopPropagation();
             closeReportsPopover();
             if (typeof callbacks.onOpenReport === 'function') callbacks.onOpenReport(item, item.links || []);
             else if (typeof callbacks.onOpenView === 'function' && item.report_ap) callbacks.onOpenView(item.report_ap, { from: 'programs' });
           };
-          metaRow.append(openBtn);
+          actions.append(openBtn);
+          metaRow.append(actions);
           li.append(rowTop, metaRow);
+
+          if (typeof item.artifact_path === 'string' && item.artifact_path.trim()) {
+            const pathEl = doc.createElement('div');
+            pathEl.className = 'v2-dim v2-report-path';
+            pathEl.textContent = item.artifact_path.trim();
+            pathEl.title = item.artifact_path.trim();
+            li.append(pathEl);
+          }
 
           if (Array.isArray(item.links) && item.links.length) {
             const linksRow = doc.createElement('div');

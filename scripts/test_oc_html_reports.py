@@ -75,7 +75,8 @@ async def no_card_write(wf, program, *, caller):
 
 def opened(world, **extra):
     store, repo, wf = world
-    return asyncio.run(H.open_report(wf, about="[ap:ABOUT1]", name="Report words", trigger="stop", brief="The brief",
+    extra.setdefault("trigger", "request" if extra.get("program") is None else "stop")
+    return asyncio.run(H.open_report(wf, about="[ap:ABOUT1]", name="Report words", brief="The brief",
                                      by=S, store=store, repo=repo, cards_sync=no_card_write, **extra))
 
 
@@ -386,7 +387,7 @@ def test_open_and_land_default_cards_sync_uses_explicit_store(world, tmp_path, m
             wf,
             about="[ap:ABOUT1]",
             name="Also report",
-            trigger="stop",
+            trigger="request",
             brief="Also brief",
             also=[P],
             by=S,

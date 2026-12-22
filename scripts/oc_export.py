@@ -31,11 +31,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Mapping
 import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fnmatch
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -44,6 +46,7 @@ import statistics
 import subprocess
 import sys
 import time
+from typing import Any
 import uuid
 
 import anchor_ids
@@ -255,6 +258,121 @@ def artifact_dir(repository: Path, ident: str) -> Path | None:
     return found[0] if found else None
 
 
+def _index_manifest(repo: Repo, *, now: float | None = None) -> dict:
+    """The root manifest; a repository with committed export content but no manifest is refused, never
+    read as empty (a fresh repository bootstraps to an empty index)."""
+    if (repo.path / "manifest.json").is_file():
+        return M.load_index_manifest(repo.path)
+    if repo.ls_files("programs") or repo.ls_files("docks") or repo.ls_files("reports"):
+        raise M.ManifestMissingError("Root manifest.json is missing beside committed export content.")
+    stamp = time.time() if now is None else now
+    return M.empty_index_manifest(L.iso_utc(stamp))
+
+
+def unit_folder(repo: Repo, *, kind: str, core: str, now: float | None = None) -> str | None:
+    """The unit's committed folder, from the root manifest's unit entry (zero directory walk)."""
+    if not core:
+        return None
+    entry = (_index_manifest(repo, now=now).get("units") or {}).get(core)
+    return entry.get("folder") if entry and entry.get("unit_kind") == kind else None
+
+
+def match_opted_in_dock(settings: Settings | None, handle: str | None) -> dict[str, str] | None:
+    """Pure exact match of an explicit handle (canonical AP core or exact root_id) against Settings.docks."""
+    if settings is None or not isinstance(handle, str):
+        return None
+    raw = handle.strip()
+    if not raw:
+        return None
+    core = L.ap_of(raw)
+    for dock in settings.docks:
+        if (core is not None and dock["core"] == core) or raw == dock["root_id"]:
+            return dict(dock)
+    return None
+
+
+def resolve_report_parent(
+    repo: Repo,
+    *,
+    program: Mapping[str, Any] | None = None,
+    program_kind: str | None = None,
+    dock: Mapping[str, str] | None = None,
+    now: float | None = None,
+) -> Path:
+    """Resolve the parent directory for a new report folder (manifest-first, zero Workflowy calls)."""
+    stamp = time.time() if now is None else now
+    if program is not None:
+        pid = str(program.get("id") or "")
+        if _require_export_opt_out(program, pid):
+            day = L.eastern(stamp)
+            return repo.path / "reports" / f"{day:%Y}" / f"{day:%m}"
+        core = L.ap_of(pid)
+        if core is not None:
+            existing = unit_folder(repo, kind="program", core=core, now=stamp)
+            if existing is not None:
+                return repo.path / existing / "artifacts"
+        started = program.get("started_at")
+        title = program.get("title")
+        started_ok = (
+            isinstance(started, (int, float))
+            and not isinstance(started, bool)
+            and math.isfinite(float(started))
+        )
+        title_ok = isinstance(title, str) and bool(title.strip())
+        if core is not None and started_ok and title_ok and program_kind in ("quick", "full"):
+            return repo.path / L.program_folder(float(started), core, title, program_kind == "quick") / "artifacts"
+        raise ExportFailed(
+            f"program {pid}: cannot determine report folder "
+            "(not in manifest.json and missing recorded started_at/title/kind)",
+            code="program_folder_not_recorded",
+        )
+    if dock is not None:
+        dock_core = str(dock.get("core") or "").strip()
+        existing = unit_folder(repo, kind="dock", core=dock_core, now=stamp) if dock_core else None
+        if existing is not None:
+            return repo.path / existing / "artifacts"
+        raise ExportFailed(
+            f"dock [ap:{dock_core}]: opted-in Dock is not exported in manifest.json "
+            "(run oc.sh export dock add / export now first)",
+            code="dock_not_exported",
+        )
+    day = L.eastern(stamp)
+    return repo.path / "reports" / f"{day:%Y}" / f"{day:%m}"
+
+
+# @beacon[
+#   id=oc-export@report_folder,
+#   slice_labels=opc-export,opc-html-report,
+#   kind=ast,
+#   comment=Single manifest-first report folder locator shared with oc_html: checks artifact_dir first (preserving existing folders and /r/<ID>/ URLs), then resolves via export_opt_out, manifest.json unit_folder, Settings.docks, or pure L.program_folder with zero Workflowy calls.,
+# ]
+def report_folder(
+    repo: Repo,
+    ident: str,
+    *,
+    program: Mapping[str, Any] | None = None,
+    program_kind: str | None = None,
+    dock: Mapping[str, str] | None = None,
+    now: float | None = None,
+    create: bool = True,
+) -> Path:
+    """Existing artifact_dir(ident) first, else resolve_report_parent(...) / ident (mkdir when create=True)."""
+    found = artifact_dir(repo.path, ident)
+    if found is not None:
+        return found
+    parent = resolve_report_parent(
+        repo,
+        program=program,
+        program_kind=program_kind,
+        dock=dock,
+        now=now,
+    )
+    folder = parent / ident
+    if create:
+        folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
 # ============================================================================= the daemon, behind one seam
 
 _WIN_MOUNT_RE = re.compile(r"^/mnt/[A-Za-z]/")
@@ -382,7 +500,7 @@ def parse_trailer(message: str, key: str) -> str | None:
 
 # ============================================================================= Room & cut-ledger readers
 
-def _require_export_opt_out(row: dict, program_id: str) -> bool:
+def _require_export_opt_out(row: Mapping[str, Any], program_id: str) -> bool:
     """Require SQLite int|None export_opt_out on Room program rows (F4 §3.14.6: NULL/0 = False, 1 = True)."""
     if "export_opt_out" not in row:
         raise ExportFailed(
@@ -738,11 +856,7 @@ class Exporter:
     def _load_index(self) -> dict:
         """The root manifest; a repository with committed export content but no manifest is refused, never
         read as empty (a fresh repository bootstraps to an empty index)."""
-        if (self.repo.path / "manifest.json").is_file():
-            return M.load_index_manifest(self.repo.path)
-        if self.repo.ls_files("programs") or self.repo.ls_files("docks") or self.repo.ls_files("reports"):
-            raise M.ManifestMissingError("Root manifest.json is missing beside committed export content.")
-        return M.empty_index_manifest(L.iso_utc(self.clock()))
+        return _index_manifest(self.repo, now=self.clock())
 
     def _load_unit_manifest(self, folder: str | None, *, advertised: bool = False) -> dict | None:
         """The unit's manifest from its folder. `advertised` (a folder the root manifest already names) fails
@@ -755,11 +869,7 @@ class Exporter:
 
     def find_folder(self, unit: Unit) -> str | None:
         """The unit's committed folder, from the root manifest's unit entry (zero directory walk)."""
-        core = unit.core
-        if not core:
-            return None
-        entry = (self._load_index().get("units") or {}).get(core)
-        return entry.get("folder") if entry and entry.get("unit_kind") == unit.kind else None
+        return unit_folder(self.repo, kind=unit.kind, core=unit.core, now=self.clock())
 
     # ------------------------------------------------------------------ stage helper (prepare phase)
     def _stage_file(self, staged_dir: Path, staged_files: dict[str, Path], rel: str, data: bytes) -> None:
@@ -1636,7 +1746,7 @@ class Exporter:
     #   id=oc-export@folder_for,
     #   slice_labels=opc-export,opc-html-report,
     #   kind=ast,
-    #   comment=oc.sh export dir finds an existing identifier folder first without a daemon call when token is given; otherwise walks ancestors innermost-first over ALL Room programs (stopping immediately to reports/yyyy/mm on export_opt_out) and Settings.docks. oc_html.open_report currently uses its separate _report_folder instead. Nothing is committed here; identifier-named report folders are committed only by commit_artifact through html land.,
+    #   comment=oc.sh export dir path: finds an existing identifier folder first without a daemon call when token is given; otherwise walks ancestors innermost-first over ALL Room programs (stopping immediately to reports/yyyy/mm on export_opt_out) and Settings.docks. oc_html delegates to report_folder sharing unit_folder and artifact_dir. Nothing is committed here; identifier-named report folders are committed only by commit_artifact through html land.,
     # ]
     async def folder_for(self, handle: str, *, token: str | None = None) -> Path:
         """oc.sh export dir: the folder for a page's artifacts, named by `token` when given, else its AP-ID/uuid8."""

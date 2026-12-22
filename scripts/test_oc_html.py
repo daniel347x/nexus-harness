@@ -329,7 +329,7 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
         f"folder   {world['repo'].path / quick}",
         f"address  {ADDRESS.format('RPT001')}",
         f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --ladder prose_writers '
-        '--socket [ap:RPT001] --program [ap:PROGAA] --no-map --row RESEARCH.explain --no-wait',
+        '--socket [ap:RPT001] --key html-report:RPT001:brief:1 --program [ap:PROGAA] --no-map --row RESEARCH.explain --no-wait',
         f'land     bash {H.stable_entry("scripts/oc.sh", origin=H.__file__)} html land "[ap:RPT001]"',
     ]
     pages = world['pages']
@@ -366,6 +366,7 @@ def test_report_start_receipt_and_printed_command_match_open_and_reuse(world, up
     assert '--agent' not in argv and '--kind' not in argv
     assert '--ladder' in argv and argv[argv.index('--ladder') + 1] == 'prose_writers'
     assert '--socket' in argv and '[ap:RPT001]' in argv
+    assert '--key' in argv and argv[argv.index('--key') + 1] == f"html-report:RPT001:brief:{2 if update else 1}"
     assert '--program' in argv and '[ap:PROGAA]' in argv
     assert '--no-map' in argv and '--row' in argv and 'RESEARCH.explain' in argv and '--no-wait' in argv
     assert receipt['root'] == '[ap:PROGAA]'
@@ -385,7 +386,7 @@ def test_open_report_emits_prose_writers_ladder_and_deletes_writer_agent(world):
     receipt_reuse = {}
     lines_reuse = opened(world, program='[ap:PROGAA]', reuse='[ap:RPT001]', receipt_out=receipt_reuse)
     receipt_free = {}
-    lines_free = opened(world, about='[ap:LOOSE1]', program=None, under='[ap:ELSEAA]', receipt_out=receipt_free)
+    lines_free = opened(world, about='[ap:LOOSE1]', program=None, under='[ap:ELSEAA]', trigger='request', receipt_out=receipt_free)
 
     for lines, receipt, expected_socket, expect_homed in (
         (lines_fresh, receipt_fresh, '[ap:RPT001]', True),
@@ -422,13 +423,14 @@ def test_emitted_start_command_parses_and_launches_through_real_oc_seat(
     _prepare_seat_store(store, seed_prose_writers=True)
 
     if reuse:
-        opened(world, program=program, under=under)
+        opened(world, program=program, under=under, trigger='request' if program is None else 'stop')
 
     receipt = {}
     lines = opened(
         world,
         program=program,
         under=under,
+        trigger='request' if program is None else 'stop',
         reuse='[ap:RPT001]' if reuse else None,
         receipt_out=receipt,
     )
@@ -509,7 +511,7 @@ def test_emitted_start_command_parses_and_launches_through_real_oc_seat(
     assert sess['close_on_done'] is True
     assert store.read('SELECT close_on_done FROM sessions WHERE id = ?', ('cc-report-1',))[0][0] == 1
 
-    m1_key = f"quick:{program or 'freestanding'}:[ap:RPT001]"
+    m1_key = f"html-report:RPT001:brief:{2 if reuse else 1}"
     m1_ans = room.message_by_key(m1_key)
     assert m1_ans['ok'] is True
     assert m1_ans['data']['to'] == 'cc-report-1'
@@ -542,6 +544,7 @@ def test_emitted_start_walks_real_prose_writers_ladder_across_closures_exclusion
             about='[ap:SUBJ01]' if program else '[ap:LOOSE1]',
             program=program,
             under=under,
+            trigger='stop' if program else 'request',
             receipt_out=receipt,
         )
         start_line = next(line for line in lines if line.startswith('start    '))
@@ -872,7 +875,7 @@ def test_sealed_program_refuses_and_home_free_report_uses_under_or_about(world):
     assert not world['pages'].writes()
     assert folder(world) is None
 
-    lines = opened(world, about='[ap:LOOSE1]', program=None, under='[ap:ELSEAA]')
+    lines = opened(world, about='[ap:LOOSE1]', program=None, under='[ap:ELSEAA]', trigger='request')
     assert world['pages'].parents['[ap:RPT001]'] == '[ap:ELSEAA]'
     assert '--kind' not in lines[3]
     assert '--program' not in lines[3] and '--no-map' not in lines[3]

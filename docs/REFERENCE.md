@@ -1151,7 +1151,8 @@ reports a failed destination; exit 2 means no unique program). Script-only activ
 
 ```bash
 bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request|desk
-                             [--brief-file ‹file | -›] [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
+                             [--program "[ap:‹program›]"] [--brief-file ‹file | -›] [--words "[ap:…]" …]
+                             [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
                              [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
 bash scripts/oc.sh html land "[ap:‹ID›]" [--name "…"|--name-file F] [--human "[ap:…]" …] [--also "[ap:…]" …]
 ```
@@ -1160,29 +1161,30 @@ An HTML report is one Anchor Point with one folder and one address; `oc.sh html`
 and the truth about it is typed: one `prog_reports` row, its `prog_report_briefs` and its
 `prog_report_links`, all in `engine.sqlite3` (`ReportsStore`). The page, the card's Reports lines
 and the `For the human` lines are one-way projections of those rows; the page's own note is never
-read back as report state. **Identity comes first, meaning second:** `open` validates, then mints
-the page's AP-ID, then commits the row; nothing semantic is rendered before the row exists. Before
-the cards migration the door refuses with exit **75** (`cards_migration_pending`), before any page,
-folder or mirror. `open` finds the
-program X sits in (a sealed, archived or missing one needs `--under`), mints the report page (`🖼️ HTML report ·
-‹name›`, `#prog-html`; its AP-ID is the identifier) with its head, the brief and the writer's briefing, makes its
-folder in nexus-data (`oc.sh export dir "[ap:‹ID›]"` prints it), shows it on the program's card as being written
-(`oc.sh card`'s Reports part), and prints the writer's start command and the `land` command. The brief is what only
-the taker holds: at a stop or a wave's end it may be left out, and one standing line takes its place; at discretion
-and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update): it
-reads the committed row, appends a new brief and mints nothing; a page with no committed row is never taken
+read back as report state. **Identity comes first, meaning second:** `open` validates, preflights
+folder placement through `oc_export.resolve_report_parent` (manifest-first `manifest.json` `unit_folder`,
+`export_opt_out`, `Settings.docks`, or pure `program_folder`, with zero Workflowy ancestor walk),
+mints the page's AP-ID, then commits the row; nothing semantic is rendered before the row exists.
+Program reports (`--trigger stop|wave`) require `--program "[ap:‹program›]"` (a sealed program refuses).
+`open` mints the report page (`🖼️ HTML report · ‹name›`, `#prog-html`; its AP-ID is the identifier) under
+`--under`, `--program`, or `--about` with its head, any `--words` handles read verbatim, the brief, and the
+writer's briefing; creates its folder in nexus-data via `oc_export.report_folder` (`oc.sh export dir "[ap:‹ID›]"`
+prints it); shows it on the program's card as being written (`oc.sh card`'s Reports part); and prints the
+writer's start command and the `land` command. The brief is what only the taker holds: at a stop or a wave's
+end it may be left out, and one standing line takes its place; at discretion and on request or for `desk` it
+is required. `--reuse` takes a report up again (a dead writer's, or an update): it reads the committed row,
+preserves `home_program` when `--program` is omitted (refusing a conflicting `--program` with
+`home_program_conflict`), appends a new brief, and mints nothing; a page with no committed row is never taken
 as authority.
-The printed start and structured `report.start` both emit `oc_seat.sh quick --ladder prose_writers --socket "[ap:‹report›]"` (no
+The printed start and structured `report.start` both emit `oc_seat.sh quick --ladder prose_writers --socket "[ap:‹report›]" --key "html-report:‹ID›:brief:‹seq›"` (no
 hardcoded `--agent`), with `--row RESEARCH.explain`, `--no-wait`, and `--program <P> --no-map` when homed.
 Launch resolves writer choice strictly through `oc_seat_posture.choose_seat` over `program:<P>:prose_writers`
 or `global:*:prose_writers` (with quick-twin resolution, program exclusions, allocator closures, and
 admission-refusal walk); explicit `--model` or `--agent` overrides remain honored on `oc_seat.sh quick`.
 The selected Claude login is checked separately from its family: report support uses subscription room, never
-paid extra usage reserved for Managers. Updates through `--reuse` follow the same launch path. Nothing running is moved.
-Between the head and the brief, `open` (and each `--reuse`, afresh) lists Dan's recorded words: his `↪ Follow-up` and
-`Ruling` nodes and the recorded steers labelled `Dan rules:` / `Dan writes:` in the program, since its last report
-landed, newest first, dated, with handles, each marked when another report's brief quotes it or it was sent to another
-report's writer, and the older ones on one `Earlier` line; the briefing tells the writer to begin there.
+paid extra usage reserved for Managers. Each `--reuse` increments `prog_report_briefs.seq` and emits a fresh
+deterministic `--key html-report:‹ID›:brief:‹seq›` so retries of the same brief stay idempotent while reuse
+launches a fresh writer. Nothing running is moved.
 For card-linked reports, use `oc.sh desk explain DR-… --write-report` (without the flag it only prints the stored
 ruling): [Manager memory](memory.md#grill-me-and-explanation-reports).
 

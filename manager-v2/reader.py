@@ -21,6 +21,7 @@ import json
 import re
 import sys
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,8 @@ from . import marks_bridge  # noqa: E402
 import oc_claude  # noqa: E402
 import opencode_records  # noqa: E402
 from engine.room import Room  # noqa: E402
+import phone_links_server  # noqa: E402
+from program_cards import core_of  # noqa: E402
 import seat_roles  # noqa: E402
 from .marks_bridge import MarkBridgeError  # noqa: E402
 
@@ -1401,6 +1404,15 @@ def program_sessions_payload(
     }
 
 
+def _project_report_item(item: Mapping[str, Any]) -> dict[str, Any]:
+    projected = dict(item)
+    if projected.get("state") == "landed":
+        projected["address"] = phone_links_server.address(core_of(projected["report_ap"]))
+    else:
+        projected["address"] = None
+    return projected
+
+
 def program_card(room: Room, handle: str) -> dict[str, Any]:
     """`GET /api/v2/programs/<P>/card`: Room.program(P) membership and Room.card(P) detail."""
     program = room.program(handle)
@@ -1422,7 +1434,7 @@ def program_card(room: Room, handle: str) -> dict[str, Any]:
             "program_row": program.get("data"),
             "card": data,
             "owed": list(owed.get("items") or []) if isinstance(owed, dict) else list(owed or []),
-            "reports": list(reports or []),
+            "reports": [_project_report_item(item) for item in (reports or [])],
         }
     error = card.get("error") if isinstance(card, dict) else None
     if str((error or {}).get("code") or "") == "not_found":
@@ -1431,9 +1443,15 @@ def program_card(room: Room, handle: str) -> dict[str, Any]:
     raise _room_failure(card, "Room.card")
 
 
+# @beacon[
+#   id=opc-v2@reports_payload,
+#   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-cards-reports,opc-html-report,
+#   kind=ast,
+#   comment=GET /api/v2/reports reader over Room.reports(include_also=...): projects address via phone_links_server.address for landed reports and None otherwise, matching program_card and program_cards.typed_card.,
+# ]
 def reports_payload(room: Room, *, home_program: str | None, program: str | None,
-                    state: str | None, limit: int) -> dict[str, Any]:
-    """`GET /api/v2/reports`: the one universal Room.reports(home_program, program, state, limit) read."""
+                    include_also: bool = False, state: str | None, limit: int) -> dict[str, Any]:
+    """`GET /api/v2/reports`: the one universal Room.reports(home_program, program, include_also, state, limit) read."""
     if state is not None and str(state).strip():
         state = str(state).strip().lower()
         if state not in REPORT_STATES:
@@ -1441,9 +1459,18 @@ def reports_payload(room: Room, *, home_program: str | None, program: str | None
     else:
         state = None
     cap = max(1, min(int(limit), 200))
-    items = answer_items(room.reports(home_program=home_program, program=program, state=state, limit=cap),
-                         "Room.reports")
-    return {"ok": True, "available": True, "count": len(items), "items": items}
+    items = answer_items(
+        room.reports(
+            home_program=home_program,
+            program=program,
+            include_also=bool(include_also),
+            state=state,
+            limit=cap,
+        ),
+        "Room.reports",
+    )
+    projected = [_project_report_item(item) for item in items]
+    return {"ok": True, "available": True, "count": len(projected), "items": projected}
 
 
 # @beacon[
