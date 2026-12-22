@@ -582,6 +582,7 @@ def wrap_error(error, wrapping):
 @pytest.mark.parametrize('fault', ['404', 'recover-404'])
 def test_structured_session_rejection_reopens_actual_adapter_with_same_key(adapter, fault, wrapping, record_property):
     """The SDK preserves JSON errors on 404; plain text exercises a different path."""
+    from mcp.shared.exceptions import MCPError
     peer = Peer(fault, rejection=(404, {'code': -32600, 'message': 'Session not found'}))
     failures = []
     with serving(peer) as url:
@@ -593,6 +594,7 @@ def test_structured_session_rejection_reopens_actual_adapter_with_same_key(adapt
                 return await original(family, args)
             except Exception as error:
                 failures.append({'type': type(error).__module__ + '.' + type(error).__name__,
+                                 'sdk_error': isinstance(error, MCPError),
                                  'error': I.as_dict(getattr(error, 'error', None)),
                                  'not_sent': I.not_sent(error)})
                 raise wrap_error(error, wrapping)
@@ -614,7 +616,7 @@ def test_structured_session_rejection_reopens_actual_adapter_with_same_key(adapt
     if isinstance(wf, oc_view.WorkflowyHTTP):
         assert rejection['type'] == 'workflowy_invocation.TransportFailure' and rejection['not_sent']
     else:
-        assert rejection['type'] == 'mcp.shared.exceptions.MCPError'
+        assert rejection['sdk_error'] is True
         assert rejection['error'] == {'code': -32600, 'message': 'Session not found'}
     record_property('actual_failures', json.dumps(failures))
     record_property('carriers', json.dumps(sent))
