@@ -123,7 +123,11 @@ def test_transitions_hand_over_from_the_line_that_finished_last_never_across_a_r
 
 def test_digest_classification_reads_recorded_facts_only_and_counts_unrecorded_as_not_known():
     cases = {
-        "helper": (worker("h", [(0, 1)]), "w1", "support"),
+        "parented IMPL.primary": (worker("w1", [(0, 1)]), "c1", "primary"),
+        "helper row": (session("h1", "UNKNOWN", [(0, 1)], row="HELPER.quick"), "w1", "support"),
+        "conductor row": (session("c0", "UNKNOWN", [(0, 1)], row="CONDUCTOR"), "c_prev", "support"),
+        "audit_impl row": (session("a1", "UNKNOWN", [(0, 1)], row="AUDIT_IMPL.single"), "c1", "support"),
+        "undeclared row": (session("x1", "UNKNOWN", [(0, 1)], row="NOT_A_REAL_ROW"), "c1", "not known"),
         "typed implementation": (session("i1", "UNKNOWN", [(0, 1)], purpose="implementation"), None, "primary"),
         "typed support": (session("s1", "IMPLEMENTER", [(0, 1)], row="IMPL.repair", purpose="support"), None, "support"),
         "row IMPL.primary": (worker("p1", [(0, 1)]), None, "primary"),
@@ -131,6 +135,7 @@ def test_digest_classification_reads_recorded_facts_only_and_counts_unrecorded_a
         "row ANALYST.wallclock": (session("o1", "UNKNOWN", [(0, 1)], row=O.ROW), None, "support"),
         "role IMPLEMENTER": (session("p2", "IMPLEMENTER", [(0, 1)]), None, "primary"),
         "role CONDUCTOR": (session("c1", "CONDUCTOR", [(0, 1)]), None, "support"),
+        "parent alone without row or role": (session("u0", "UNKNOWN", [(0, 1)]), "w1", "not known"),
         "no recorded facts": (session("u1", "UNKNOWN", [(0, 1)]), None, "not known"),
     }
     got = {name: O.classify_session(s, parent)[0] for name, (s, parent, _want) in cases.items()}
@@ -170,7 +175,7 @@ def test_digest_renders_its_sections():
     ]
     res = {"sessions": sessions, "total": {"test_side": {"test_ms": 20 * MIN}, "tool_execution": {"tests": 0}}}
     d = O.build_digest(res, P, 0, 130 * MIN, {}, "open_sessions: 2")
-    assert d["schema"] == "wallclock-digest/1"
+    assert d["schema"] == "wallclock-digest/2"
     assert d["primary_test_side"]["test_ms"] == 20 * MIN
     assert d["critical_path"]["not_known_sessions"] == ["u1"]
     text = O.render(d)
@@ -939,6 +944,319 @@ def test_veto_author_session_excludes_author_family(tmp_path: Path, monkeypatch,
             dry_run=True, store=st, room=room, env=lead_env, now=NOW, catalog=catalog,
         ) == 2
         capsys.readouterr()
+
+
+def test_cleanliness_transcript_checks_all_three_engines_and_false_alarm_exclusions(monkeypatch):
+    """Checks 2–5: Claude/OpenCode/Neon truncations, MCP errors, unpaged searches, error bursts & write resets."""
+    import oc_claude_view
+
+    oc_msgs = [
+        # Prose quoting *_guard.txt with metadata.truncated=False must NOT be flagged.
+        {
+            "type": "assistant",
+            "content": [
+                {
+                    "type": "tool",
+                    "name": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": {"path": "/scratch/notes.md"},
+                        "content": [{"type": "text", "text": "quoted tool-output/tool_deadbeef_guard.txt here"}],
+                        "metadata": {"truncated": False},
+                    },
+                },
+                # Typed OpenCode truncation (unreferenced -> flagged as read truncation).
+                {
+                    "type": "tool",
+                    "name": "workflowy_node",
+                    "state": {
+                        "status": "completed",
+                        "input": {"verb": "read", "params": {"node_handle": "[ap:SPEC01]"}},
+                        "content": [{"type": "text", "text": "stub"}],
+                        "metadata": {"truncated": True, "outputPath": "/tmp/tool_abc_guard.txt", "stubTotalBytes": 90000},
+                    },
+                },
+                # Describe output mentioning PAGINATION ACTIVE must NOT be flagged.
+                {
+                    "type": "tool",
+                    "name": "workflowy_slice_group",
+                    "state": {
+                        "status": "completed",
+                        "input": {"verb": "describe", "params": {"of": "sift"}},
+                        "content": [{"type": "text", "text": "opens with PAGINATION ACTIVE banner"}],
+                    },
+                },
+                # Read-verb ECONNRESET must NOT be flagged as unverified write reset.
+                {
+                    "type": "tool",
+                    "name": "workflowy_node",
+                    "state": {
+                        "status": "error",
+                        "input": {"verb": "read", "params": {"node_handle": "[ap:READ01]"}},
+                        "error": "ECONNRESET: socket hang up",
+                    },
+                },
+                # Write-verb ECONNRESET without subsequent read MUST be flagged.
+                {
+                    "type": "tool",
+                    "name": "workflowy_node",
+                    "state": {
+                        "status": "error",
+                        "input": {"verb": "edit", "params": {"node_handle": "[ap:WRIT01]"}},
+                        "error": "Connection lost while reading the response: ECONNRESET",
+                    },
+                },
+            ],
+        }
+    ]
+    # Claude conversation projected via real transcript_messages carrying persistedOutputPath!
+    cc_records = [
+        {
+            "type": "assistant",
+            "uuid": "u-a1",
+            "timestamp": "2026-12-22T10:00:00Z",
+            "message": {
+                "id": "m1",
+                "model": "claude-opus-5-6",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "mcp__workflowy__node", "input": {"verb": "read", "params": {"node_handle": "[ap:CLSPEC]"}}},
+                    {"type": "tool_use", "id": "t2", "name": "mcp__workflowy__node", "input": {"verb": "search", "params": {"node_handle": "[ap:BIVE2U]", "query": "emergency", "max_matches": 24}}},
+                    {"type": "tool_use", "id": "t3", "name": "Bash", "input": {"command": "rg foo scripts/"}},
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u-u1",
+            "timestamp": "2026-12-22T10:00:01Z",
+            "toolUseResult": {"persistedOutputPath": "/home/u/.claude/tool-results/t1.txt", "persistedOutputSize": 75000},
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "preview", "is_error": False},
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u-u2",
+            "timestamp": "2026-12-22T10:00:02Z",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "PAGINATION ACTIVE. page 1 (matches 1-24); offset=24", "is_error": False},
+                    {"type": "tool_result", "tool_use_id": "t3", "content": "Exit code 1", "is_error": True},
+                ],
+            },
+        },
+    ]
+    cc_msgs = oc_claude_view.transcript_messages(cc_records)
+    agy_msgs = [
+        {
+            "type": "assistant",
+            "content": [
+                {
+                    "type": "tool",
+                    "name": "mcp_workflowy_node",
+                    "state": {
+                        "status": "error",
+                        "input": {"verb": "read"},
+                        "error": 'unknown tool: "mcp_workflowy_node"',
+                    },
+                },
+                {
+                    "type": "tool",
+                    "name": "mcp_workflowy_anchor",
+                    "state": {
+                        "status": "completed",
+                        "input": {"verb": "dock.render", "params": {"dock_handle": "[ap:K8FSEV]"}},
+                        "content": [{
+                            "type": "text",
+                            "text": (
+                                "Created At: 2026-12-22T10:00:00Z\nCompleted At: 2026-12-22T10:00:01Z\n"
+                                "The tool's output was truncated due to being too long. "
+                                "You can find the full output in a file at "
+                                "file:///home/u/.gemini/antigravity-cli/brain/cid/.system_generated/steps/5/output.txt."
+                            ),
+                        }],
+                    },
+                },
+                # Interruption display excluded (§3.2).
+                {
+                    "type": "tool",
+                    "name": "read_file",
+                    "state": {
+                        "status": "error",
+                        "input": {"Path": "/x"},
+                        "error": "[Tool call interrupted: the session ended before this call's output]",
+                    },
+                },
+                # 3x repeated run_command errors with Created At: headers must normalize and group into a burst.
+                *[
+                    {
+                        "type": "tool",
+                        "name": "run_command",
+                        "state": {
+                            "status": "error",
+                            "input": {"CommandLine": "oc.sh bad"},
+                            "error": f"Created At: 2026-12-22T10:00:0{n}Z\nCompleted At: 2026-12-22T10:00:0{n}Z\noc.sh: command not found",
+                        },
+                    }
+                    for n in range(3)
+                ],
+            ],
+        }
+    ]
+    convs = {
+        "ses_oc": {"messages": oc_msgs},
+        "cc-01": {"messages": cc_msgs},
+        "agy-01": {"messages": agy_msgs},
+    }
+    monkeypatch.setattr(oc_claude_view, "conversation", lambda sid, **kw: convs[sid])
+
+    agg = O._aggregate_session_scans(
+        [
+            {"id": "ses_oc", "engine": "opencode"},
+            {"id": "cc-01", "engine": "claude"},
+            {"id": "agy-01", "engine": "antigravity", "stop_kind": "failed", "stop_note": "Workflowy MCP unavailable"},
+        ],
+        room=object(),
+    )
+    assert len(agg["failed_stops"]) == 1 and agg["failed_stops"][0]["sid"] == "agy-01"
+    assert len(agg["mcp_missing"]) == 1 and agg["mcp_missing"][0]["sid"] == "agy-01"
+    # All three engines produced one typed read truncation each; prose *_guard.txt excluded.
+    assert sorted(t["sid"] for t in agg["read_truncations"]) == ["agy-01", "cc-01", "ses_oc"]
+    # Only Claude's real search flagged (OpenCode's describe excluded).
+    assert len(agg["unpaged_searches"]) == 1 and agg["unpaged_searches"][0]["sid"] == "cc-01"
+    # Only write-verb ECONNRESET flagged (read-verb excluded).
+    assert len(agg["unverified_write_resets"]) == 1 and agg["unverified_write_resets"][0]["handle"] == "[ap:WRIT01]"
+    # Only the 3x normalized run_command burst flagged (rg exit 1 and interruption excluded).
+    assert len(agg["error_bursts"]) == 1 and agg["error_bursts"][0]["count"] == 3
+    assert agg["error_bursts"][0]["error"] == "oc.sh: command not found"
+
+
+def test_check6_room_waits_covered_vs_passed_seq_and_healthy_hold():
+    """Check 6: covered_seq compares with passed_seq, stopped recipients always flag, active Hold suppresses due rings on role:primary."""
+
+    class FakeRoom:
+        def __init__(self, hold_mode: str) -> None:
+            self.hold_mode = hold_mode
+            self._sessions = {
+                "cc-live-run": {"id": "cc-live-run", "live_state": "running", "covered_seq": 5, "stop_kind": "done"},
+                "cc-live-wait": {"id": "cc-live-wait", "live_state": "running", "covered_seq": 1, "stop_kind": "waiting"},
+                "agy-stopped-01": {"id": "agy-stopped-01", "live_state": "stopped", "covered_seq": 0, "stop_kind": None},
+                "cc-stopped-gone": {"id": "cc-stopped-gone", "live_state": "stopped", "covered_seq": 2, "stop_kind": "done"},
+            }
+            self._messages = {
+                38273: {"id": 38273, "state": "passed", "to": "cc-live-run", "passed_to": "cc-live-run", "passed_seq": 5},
+                35203: {"id": 35203, "state": "passed", "to": "agy-stopped-01", "passed_to": "agy-stopped-01", "passed_seq": 1},
+                38300: {"id": 38300, "state": "passed", "to": "cc-live-wait", "passed_to": "cc-live-wait", "passed_seq": 2},
+            }
+
+        def manager_away(self):
+            return {"ok": True, "data": {"mode": self.hold_mode}}
+
+        def session(self, sid, *, live=False):
+            row = self._sessions.get(sid)
+            return {"ok": True, "data": row} if row else {"ok": False, "error": {"code": "not_found"}}
+
+        def message(self, mid):
+            row = self._messages.get(int(mid))
+            return {"ok": True, "data": row} if row else {"ok": False, "error": {"code": "not_found"}}
+
+    running = [
+        {
+            "id": "cc-primary-mgr",
+            "holds_seat": True,
+            "seat": "role:primary",
+            "program": None,
+            "role": "manager",
+            "oldest_refused": None,
+            "waiting_rings": [
+                {"id": 9001, "wake": "covered:38273"},        # due on running recipient (held during Hold)
+                {"id": 9002, "wake": f"at:{NOW - 1200}"},     # overdue at: (held during Hold)
+                {"id": 9003, "wake": "gone:cc-live-run"},     # healthy live watch -> NEVER flagged
+                {"id": 9004, "wake": "gone:cc-stopped-gone"}, # dead gone: -> ALWAYS flagged
+            ],
+        },
+        {
+            "id": "agy-waiter",
+            "holds_seat": False,
+            "seat": None,
+            "program": P,
+            "role": "worker",
+            "oldest_refused": {"id": 8888, "refused_why": "no_authority"},
+            "waiting_rings": [
+                {"id": 9010, "wake": "covered:35203"},        # stopped recipient (passed_seq=1, covered_seq=0) -> ALWAYS flagged
+                {"id": 9011, "wake": "covered:38300"},        # running uncovered (covered_seq=1 < passed_seq=2) -> quiet
+                {"id": 9012, "wake": "covered:38273"},        # due on non-primary -> ALWAYS flagged even during Hold
+            ],
+        },
+    ]
+
+    # Active Hold: M-9001 and M-9002 on role:primary are suppressed; M-9004 (gone stopped), M-9010 (stopped recipient),
+    # M-9012 (non-primary due), and refused M-8888 are flagged; M-9003 (active gone:) and M-9011 (uncovered) stay quiet.
+    res_hold = O._check_room_waits(FakeRoom("holding"), running, NOW)
+    assert res_hold["hold_mode"] == "holding"
+    assert sorted(r["ring_id"] for r in res_hold["stale_rings"]) == [9004, 9010, 9012]
+    assert [m["message_id"] for m in res_hold["refused_messages"]] == [8888]
+
+    # Not holding: M-9001 and M-9002 on role:primary ARE flagged as well.
+    res_open = O._check_room_waits(FakeRoom("not_holding"), running, NOW)
+    assert sorted(r["ring_id"] for r in res_open["stale_rings"]) == [9001, 9002, 9004, 9010, 9012]
+
+
+def test_cleanliness_quiet_rendering_and_once_over_brief():
+    quiet_clean = {
+        "quiet": True,
+        "sessions_scanned": 4,
+        "engines": {"antigravity": 2, "claude": 2},
+        "arrival": {
+            "program": P,
+            "kind": "full",
+            "seat_number": 3,
+            "snapshot_timestamp": "2026-12-22T14:00:00Z",
+            "snapshot_error": None,
+            "root_in_snapshot": True,
+            "root_bytes": 4096,
+            "state_handle": "[ap:STAT01]",
+            "state_bytes": 8192,
+            "state_error": None,
+            "brief_bytes": 2048,
+            "skyview_bytes": None,
+            "card_bytes": 512,
+            "open_owed_count": 0,
+            "open_owed_bytes": 0,
+            "max_owed_bytes": 0,
+            "large_pages": [],
+            "frozen_large_count": 0,
+        },
+        "waits": {"hold_mode": "not_holding", "stale_rings": [], "refused_messages": []},
+    }
+    rendered = "\n".join(O._render_cleanliness(quiet_clean))
+    assert "## Program cleanliness & handoff signals" in rendered
+    assert "ConductorState [ap:STAT01] 8.0 KiB" in rendered
+    assert "Cleanliness signals: quiet (4 sessions scanned: antigravity:2, claude:2)" in rendered
+
+    brief = O.once_over_brief(
+        NOW,
+        [{"program": P, "title": "Alpha", "kind": "full", "last_done": None, "last_skip": None, "open_clock_passes": []}],
+        cleanliness={
+            "window_hours": 6,
+            "snapshot_error": None,
+            "arrivals": [quiet_clean["arrival"]],
+            "sessions_scanned": 5,
+            "engines": {"claude": 3, "opencode": 2},
+            "failed_stops": [],
+            "mcp_missing": [],
+            "error_bursts": [],
+            "unverified_write_resets": [],
+            "unpaged_searches": [],
+            "unread": [],
+            "waits": {"hold_mode": "not_holding", "stale_rings": [], "refused_messages": []},
+        },
+    )
+    assert "## Fleet cleanliness rollup (last 6h)" in brief
+    assert "all open programs quiet" in brief
+    assert "Session & Room signals: quiet (5 sessions scanned: claude:3, opencode:2)" in brief
 
 
 def test_no_runtime_dispatch_or_deleted_state_imports():

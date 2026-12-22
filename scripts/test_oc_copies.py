@@ -169,3 +169,41 @@ def test_reader_launcher_fast_path_preserves_args_cwd_exit_and_program_setup(tmp
         "-X", "utf8", str(root / "_oc_cli_run.py"), str(root / ("oc_" + name + ".py")), *args]
     assert (tmp_path / "cwd").read_text() == str(caller)
     assert (tmp_path / "setup").read_text() == ("yes" if setup else "no")
+
+
+def test_transcript_messages_carries_claude_persisted_output_path_into_metadata():
+    import oc_claude_view
+
+    records = [
+        {
+            "type": "assistant",
+            "uuid": "a1",
+            "timestamp": "2026-12-22T10:00:00Z",
+            "message": {
+                "id": "msg1",
+                "model": "claude-opus-5-6",
+                "content": [
+                    {"type": "tool_use", "id": "tu1", "name": "mcp__workflowy__node", "input": {"verb": "read"}},
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u1",
+            "timestamp": "2026-12-22T10:00:01Z",
+            "toolUseResult": {
+                "persistedOutputPath": "/home/u/.claude/tool-results/tu1.txt",
+                "persistedOutputSize": 91234,
+            },
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "preview", "is_error": False}],
+            },
+        },
+    ]
+    msgs = oc_claude_view.transcript_messages(records)
+    tool_parts = [p for p in msgs[0]["content"] if p["type"] == "tool"]
+    assert tool_parts[0]["state"]["metadata"] == {
+        "truncated": True,
+        "outputPath": "/home/u/.claude/tool-results/tu1.txt",
+        "stubTotalBytes": 91234,
+    }

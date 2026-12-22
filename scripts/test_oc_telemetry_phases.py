@@ -195,7 +195,33 @@ def test_program_includes_unlabelled_native_children_and_helpers_not_unrelated_s
             return dict(item)
 
     assert {s["sid"] for s in T.phase_program_targets(Family(), "ABCDEF")} == {
-        "ses_author", "ses_helper", "cc-native", "child", "grandchild"}
+        "ses_author", "ses_helper", "cc-native"}
+
+
+def test_phase_program_targets_windowed_uses_sessions_overlapping_strictly_by_program():
+    from engine.purge.schema import ensure as ensure_purge
+    from engine.room import Room
+    from engine.state.schema import ensure as ensure_state
+    from engine.store import Store
+
+    store = Store.memory()
+    ensure_state(store)
+    ensure_purge(store)
+    try:
+        with store.write("state") as tx:
+            tx.execute("INSERT INTO programs (id, kind, started_at) VALUES ('[ap:WIN001]', 'full', 1000.0)")
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, started_at, last_activity_at, live_state, program) VALUES "
+                "('cc-old', 'claude', 'worker', 0, 0, 1, 1000.0, 1500.0, 'stopped', '[ap:WIN001]'), "
+                "('cc-overlap', 'claude', 'worker', 0, 0, 1, 1800.0, 2200.0, 'stopped', '[ap:WIN001]'), "
+                "('agy-running', 'antigravity', 'worker', 0, 0, 1, 2100.0, 2100.0, 'running', '[ap:WIN001]'), "
+                "('ses-other', 'opencode', 'worker', 0, 0, 1, 2050.0, 2150.0, 'stopped', '[ap:OTH001]')"
+            )
+        inv = T.Inventory(room=Room.over(store))
+        got = [s["sid"] for s in T.phase_program_targets(inv, "[ap:WIN001]", since=2000 * 1000, until=2500 * 1000)]
+        assert got == ["cc-overlap", "agy-running"]
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("args", [["--since", "2026-01-01"], ["--phases", "--since", "bad"],

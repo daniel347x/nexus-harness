@@ -2389,7 +2389,21 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
             live=live,
         )
     if verb == "session":
-        return room.session(a["target"], live=live)
+        ans = room.session(a["target"], live=live)
+        err = ans.get("error") if isinstance(ans, dict) else None
+        if isinstance(err, dict) and err.get("code") == "not_found":
+            pref = room.session_by_prefix(a["target"])
+            if (
+                isinstance(pref, dict)
+                and pref.get("ok")
+                and isinstance(pref.get("data"), dict)
+                and pref["data"].get("id")
+            ):
+                return room.session(pref["data"]["id"], live=live)
+            perr = pref.get("error") if isinstance(pref, dict) else None
+            if isinstance(perr, dict) and perr.get("code") == "ambiguous_prefix":
+                return pref
+        return ans
     if verb == "sessions":
         has_parent = a.get("parent") is not None
         has_program = a.get("program") is not None

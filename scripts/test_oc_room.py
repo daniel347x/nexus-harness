@@ -336,3 +336,42 @@ def test_room_purge_pk_reader_distinguishes_states_not_found_and_unknown_coverag
     finally:
         check_store.close()
     assert rows_after == rows_before
+
+
+def test_room_session_resolves_unique_prefix_and_preserves_ambiguous_or_not_found(tmp_path: Path, capsys):
+    import json
+    from engine.purge.schema import ensure as ensure_purge
+    from engine.state.schema import ensure as ensure_state
+
+    db = tmp_path / "prefix_session.sqlite3"
+    store = Store.open(db, create=True)
+    try:
+        ensure_state(store)
+        ensure_purge(store)
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, program_kind, holds_seat, covered_seq, close_on_done, started_at, live_state, last_activity_at) "
+                "VALUES ('cc-aabbccdd-1111-4111-8111-111111111111', 'claude', 'worker', 'freestanding', 0, 0, 1, 100.0, 'running', 100.0), "
+                "('cc-deadbeef-1111-4111-8111-111111111111', 'claude', 'worker', 'freestanding', 0, 0, 1, 101.0, 'running', 101.0), "
+                "('cc-deadbeef-2222-4222-8222-222222222222', 'claude', 'worker', 'freestanding', 0, 0, 1, 102.0, 'running', 102.0)"
+            )
+    finally:
+        store.close()
+
+    # Unique prefix resolves to the full session view.
+    rc = oc_room.main(["session", "cc-aabbccdd", "--index-only", "--json", "--db", str(db)])
+    ans = json.loads(capsys.readouterr().out)
+    assert rc == 0 and ans["ok"] is True
+    assert ans["data"]["id"] == "cc-aabbccdd-1111-4111-8111-111111111111"
+
+    # Ambiguous prefix returns ambiguous_prefix.
+    rc_amb = oc_room.main(["session", "cc-deadbeef", "--index-only", "--json", "--db", str(db)])
+    ans_amb = json.loads(capsys.readouterr().out)
+    assert rc_amb != 0 and ans_amb["ok"] is False
+    assert ans_amb["error"]["code"] == "ambiguous_prefix"
+
+    # Unknown prefix returns not_found.
+    rc_miss = oc_room.main(["session", "cc-00000000", "--index-only", "--json", "--db", str(db)])
+    ans_miss = json.loads(capsys.readouterr().out)
+    assert rc_miss != 0 and ans_miss["ok"] is False
+    assert ans_miss["error"]["code"] == "not_found"

@@ -150,8 +150,8 @@ def test_program_helper_suites_are_measured_on_helper_once_even_across_backends(
                 "VALUES ('ses_parent', 'opencode', 'worker', 0, 0, 0, 1.0, '[ap:P00001]')"
             )
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, started_at, parent) "
-                "VALUES ('cc-helper', 'claude', 'helper', 0, 0, 0, 2.0, 'ses_parent')"
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, started_at, parent, program) "
+                "VALUES ('cc-helper', 'claude', 'helper', 0, 0, 0, 2.0, 'ses_parent', '[ap:P00001]')"
             )
         inv = T.Inventory(room=Room.over(store))
         assert [r["sid"] for r in T.phase_program_targets(inv, "[ap:P00001]")] == ["ses_parent", "cc-helper"]

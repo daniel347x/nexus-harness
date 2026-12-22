@@ -421,8 +421,8 @@ def test_optimizer_digest_reference_uses_recorded_classification_not_socket_titl
     digest = text.split('- `digest "[ap:ROOT]"', 1)[1].split("- `once-over", 1)[0]
     assert "current Workflowy cache title" not in digest
     for current in (
-        "recorded parent", "before assignment_purpose", "IMPL.",
-        "not known", "no socket-title or Workflowy-cache classification",
+        "assignment_purpose", "allocator_providers.declared_rows()", "IMPL.",
+        "parentage never classifies", "not known", "no socket-title or Workflowy-cache classification",
         "not a productive-time or utilization certificate",
     ):
         assert current in digest
@@ -433,7 +433,7 @@ def test_optimizer_digest_reference_does_not_promise_native_hook_clocks():
     digest = text.split('- `digest "[ap:ROOT]"', 1)[1].split("- `once-over", 1)[0]
     assert "timed from the host's own hook records" not in digest
     for current in (
-        "Room program members", "transitive recorded children",
+        "Room program members", "sessions.program",
         "Claude phases are unavailable", "problems and unsupported",
         "question-wait and audit-gating measurements remain required",
     ):

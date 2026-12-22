@@ -154,7 +154,7 @@ def phase_note(session: Any) -> str:
 #   id=oc-claude-view@transcript_messages,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Project claude_records.merge_answer items into OpenCode-shaped CLI messages; delegates parsing, mid-turn queued_delivery, and answer merging completely to claude_records.,
+#   comment=Project claude_records.merge_answer items into OpenCode-shaped CLI messages; delegates parsing, mid-turn queued_delivery, and answer merging completely to claude_records, and carries tool_use_result.persistedOutputPath (and persistedOutputSize) into state.metadata.,
 # ]
 def transcript_messages(records: Any, agent: str | None = None) -> list[dict[str, Any]]:
     """Convert raw Claude JSONL records via `claude_records.merge_answer` into CLI message dicts."""
@@ -181,6 +181,18 @@ def transcript_messages(records: Any, agent: str | None = None) -> list[dict[str
                         st["content"] = [{"type": "text", "text": block["result"]}]
                     if block.get("is_error") and block.get("result"):
                         st["error"] = str(block["result"])[:2000]
+                    tur = block.get("tool_use_result")
+                    if isinstance(tur, Mapping):
+                        persisted = tur.get("persistedOutputPath")
+                        if isinstance(persisted, str) and persisted.strip():
+                            meta: dict[str, Any] = {
+                                "truncated": True,
+                                "outputPath": persisted.strip(),
+                            }
+                            size = tur.get("persistedOutputSize")
+                            if type(size) is int and size >= 0:
+                                meta["stubTotalBytes"] = size
+                            st["metadata"] = meta
                     parts.append(
                         {
                             "type": "tool",

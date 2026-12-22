@@ -54,8 +54,9 @@ KEEP_DIGESTS = 6                      # per program; older digest folders are pr
 GAP_MS = 10 * 60 * 1000               # a primary-idle interval shorter than this is ordinary turn-taking
 REPEAT_SESSIONS = 3                   # read or run by at least this many sessions = worth preparing once
 PRIMARY_RULE = (
-    "Primary/support split reads only recorded facts (parent seat, typed assignment_purpose, "
-    "recorded row, recorded role); sessions with no recorded classification fact are counted `not known`. "
+    "Primary/support split reads only recorded facts (typed assignment_purpose when supplied, "
+    "recorded codebook row via allocator_providers.declared_rows() where IMPL.* is primary and other declared rows are support, "
+    "then recorded role); parentage never classifies a session, and sessions with no recorded classification fact are counted `not known`. "
     "No socket title or Workflowy cache is consulted."
 )
 WF_READ_VERBS = {
@@ -63,6 +64,37 @@ WF_READ_VERBS = {
     "estate", "run", "render", "sift", "render_tags", "render_search", "render_symbols", "render_nodes",
     "snippet", "ancestors",
 }
+WF_WRITE_VERBS = frozenset({
+    "edit", "etch", "move", "complete", "uncomplete", "delete", "append_note", "prepend_note",
+    "point.capture", "point.extract", "point.promote", "point.assign_id", "point.remove_id",
+    "dock.create", "dock.update", "dock.promote", "dock.demote",
+    "add", "remove", "rename", "batch", "purge.apply",
+    "freeze", "unfreeze", "pin", "unpin",
+})
+WF_SEARCH_VERBS = frozenset({"search", "sift", "render_search"})
+WF_READ_TRUNC_VERBS = frozenset({
+    "read", "point.read", "dock.render", "dock.get_description", "estate", "run", "scry", "snippet",
+})
+FILE_READ_TOOLS = frozenset({"read_file", "read", "Read", "view", "view_file"})
+PATH_CONSUME_TOOLS = frozenset({"read_file", "read", "Read", "view", "view_file", "run_command", "bash", "shell", "Bash"})
+CLEANLINESS_PAGE_MIN_BYTES = 40 * 1024
+CLEANLINESS_OWED_NOTE_BYTES = 10 * 1024
+CLEANLINESS_ERROR_BURST_MIN = 3
+CLEANLINESS_AT_OVERDUE_S = 600
+FLEET_CLEANLINESS_WINDOW_S = 6 * 3600
+_AGY_HEADER_RX = re.compile(r"^(?:(?:Created|Completed) At:[^\n]*\n)+")
+_AGY_TRUNC_RX = re.compile(
+    r"^The tool's output was truncated due to being too long\.\s+"
+    r"You can find the full output in a file at file://(/[^\s'\"]+?/\.system_generated/steps/\d+/output\.txt)"
+)
+_MCP_UNKNOWN_RX = re.compile(r"""unknown tool:\s*["']mcp_workflowy""", re.IGNORECASE)
+_INTERRUPTED_RX = re.compile(
+    r"\[Tool call interrupted|Step was canceled|Command interrupted by the user|ERROR:\s*HANDOFF|\bexit(?: code)?\s+137\b",
+    re.IGNORECASE,
+)
+_ECONN_RX = re.compile(r"ECONNRESET|socket hang up|Connection lost while reading", re.IGNORECASE)
+_SHELL_GREP_RX = re.compile(r"(?:^|[;&|]\s*)(?:rg|grep|egrep|fgrep|diff|git\s+diff)\b")
+_SHELL_EXIT1_RX = re.compile(r"^(?:Exit code 1\b|Command exited with code 1\b)", re.IGNORECASE)
 NORMALIZE = (
     (re.compile(r"\bses_[0-9A-Za-z]{10,40}|\bcc-[0-9a-f-]{20,40}|\bagy-[0-9a-f-]{20,40}"), "‹session›"),
     (re.compile(r"\[ap:[0-9A-Za-z]{6}\]"), "‹ap›"),
@@ -99,9 +131,6 @@ SID = re.compile(
 SUPPORT_PURPOSES = frozenset({
     "support", "audit", "spec", "conductor", "manager", "helper", "housekeeping", "experiment",
 })
-SUPPORT_ROW_PREFIXES = (
-    "ANALYST.", "SPEC_AUTHOR.", "AUDIT.", "ORCH.", "SUPPORT.", "HELPER.", "RESEARCH.", "PROSE.",
-)
 PRIMARY_ROLES = frozenset({"worker", "implementer", "primary", "lead"})
 SUPPORT_ROLES = frozenset({
     "conductor", "conductor_fork", "manager", "manager_fork", "helper", "inbox", "desk", "allocator",
@@ -339,10 +368,17 @@ def is_pass_session(session: Mapping[str, Any] | None, target: Mapping[str, Any]
     return False
 
 
-def classify_session(session: Mapping[str, Any], parent: str | None) -> tuple[str, str]:
+# @beacon[
+#   id=oc-optimizer@classify_session,
+#   slice_labels=opc-optimizer-clock,opc-basic,
+#   kind=ast,
+#   comment=Classify a digest session strictly from recorded facts: explicit assignment_purpose when supplied, then recorded codebook row via allocator_providers.declared_rows() (IMPL.* primary, any other declared row support, undeclared not known), then recorded role; parentage never classifies a session.,
+# ]
+def classify_session(session: Mapping[str, Any], parent: str | None = None) -> tuple[str, str]:
     """Classify a digest session strictly from recorded facts -> ('primary'|'support'|'not known', why)."""
-    if parent:
-        return "support", "helper (has a parent seat)"
+    import allocator_providers
+
+    _ = parent  # parentage records launcher lineage, never helper/support status ([ap:IHRJ71])
     purpose = session.get("assignment_purpose")
     if isinstance(purpose, str) and purpose.strip():
         p = purpose.strip().lower()
@@ -356,7 +392,7 @@ def classify_session(session: Mapping[str, Any], parent: str | None) -> tuple[st
         r = row.strip()
         if r.startswith("IMPL."):
             return "primary", f"row {r}"
-        if r.startswith(SUPPORT_ROW_PREFIXES):
+        if r in allocator_providers.declared_rows():
             return "support", f"row {r}"
         return "not known", f"row {r}"
     role = session.get("role")
@@ -544,11 +580,951 @@ def _meta_now(program: str, *, room: Any = None) -> str:
         _close_if_owned(store, owned)
 
 
+# --------------------------------------------------------------------------------------------- cleanliness checks (Room + snapshot + transcript evidence)
+
+
+def _fmt_kib(nbytes: int | None) -> str:
+    if nbytes is None:
+        return "not known"
+    if nbytes >= 1024 * 1024:
+        return f"{nbytes / (1024 * 1024):.2f} MiB"
+    if nbytes >= 1024:
+        return f"{nbytes / 1024:.1f} KiB"
+    return f"{nbytes} B"
+
+
+def _is_wf_tool(name: str) -> bool:
+    low = (name or "").lower()
+    return low.startswith(("wf.", "workflowy_", "mcp_workflowy_", "mcp__workflowy__"))
+
+
+def _wf_verb_and_params(inp: Any) -> tuple[str | None, dict[str, Any]]:
+    if not isinstance(inp, Mapping):
+        return None, {}
+    verb = inp.get("verb") if isinstance(inp.get("verb"), str) and inp.get("verb").strip() else None
+    params = inp.get("params") if isinstance(inp.get("params"), Mapping) else inp
+    return verb, dict(params)
+
+
+def _wf_target_handle(params: Mapping[str, Any]) -> str | None:
+    for key in ("node_handle", "dock_handle", "root_handle", "parent_handle", "source_handle", "handle", "target"):
+        val = params.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _tool_target_label(name: str, inp: Any) -> str:
+    if _is_wf_tool(name):
+        verb, params = _wf_verb_and_params(inp)
+        tgt = _wf_target_handle(params)
+        bits = [b for b in (verb, tgt) if b]
+        return " ".join(bits) if bits else name
+    if isinstance(inp, Mapping):
+        for key in ("Path", "path", "file_path", "CommandLine", "command", "cmd", "query"):
+            val = inp.get(key)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.strip().split())[:80]
+    return ""
+
+
+def _snapshot_wfsize(room: Any) -> dict[str, Any]:
+    """Read the manifest-named disk snapshot once via oc_archive.measure_cache + oc_wfsize.measure_records."""
+    try:
+        import oc_archive
+        import oc_wfsize
+
+        runtime = oc_archive.runtime_path()
+        cache = oc_archive.measure_cache(runtime, include_nodes=True, room=room)
+        if cache.get("status") in ("missing", "changed_during_read") and (cache.get("source") or {}).get("snapshot"):
+            cache = oc_archive.measure_cache(runtime, include_nodes=True, room=room)
+        if "node_records" not in cache:
+            return {"error": f"snapshot {cache.get('status')}: {cache.get('detail') or 'unavailable'}"}
+        nodes = cache.pop("node_records")
+        wf = oc_wfsize.measure_records(nodes, room=room)
+        return {
+            "error": None,
+            "snapshot_timestamp": cache.get("snapshot_timestamp"),
+            "nodes": {row["id"]: row for row in nodes},
+            "wf": wf,
+        }
+    except Exception as exc:  # noqa: BLE001 — degrade visibly to not known
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def _node_frozen_in_program(node_id: str, prog_nodes_by_id: Mapping[str, Mapping[str, Any]], cache: dict[str, bool]) -> bool:
+    """Display-only snapshot tag check via nexus_vocab.trailing_tags along program ancestors (not freeze-register authority)."""
+    if node_id in cache:
+        return cache[node_id]
+    import nexus_vocab
+
+    chain: list[str] = []
+    seen: set[str] = set()
+    cur: str | None = node_id
+    frozen = False
+    while cur and cur in prog_nodes_by_id and cur not in seen:
+        if cur in cache:
+            frozen = cache[cur]
+            break
+        seen.add(cur)
+        chain.append(cur)
+        tags = {t.casefold() for t in nexus_vocab.trailing_tags(prog_nodes_by_id[cur].get("name"))}
+        if "frozen" in tags:
+            frozen = True
+            break
+        cur = prog_nodes_by_id[cur].get("parent_id")
+    for cid in chain:
+        cache[cid] = frozen
+    return frozen
+
+
+def _program_arrival_cleanliness(
+    program: str,
+    room: Any,
+    *,
+    snap: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Check 1: arrival-body, ConductorState (_state_record), Card, open Owed, and large non-#frozen pages."""
+    import oc_view_story
+
+    out: dict[str, Any] = {
+        "program": program,
+        "kind": None,
+        "seat_number": None,
+        "snapshot_timestamp": None,
+        "snapshot_error": None,
+        "root_in_snapshot": None,
+        "root_bytes": None,
+        "state_handle": None,
+        "state_bytes": None,
+        "state_error": None,
+        "brief_handle": None,
+        "brief_bytes": None,
+        "skyview_handle": None,
+        "skyview_bytes": None,
+        "card_bytes": None,
+        "open_owed_count": 0,
+        "open_owed_bytes": 0,
+        "max_owed_bytes": 0,
+        "max_owed_id": None,
+        "large_pages": [],
+        "frozen_large_count": 0,
+    }
+    prog_ans = room.program(program, live=False) if hasattr(room, "program") else {}
+    prog = prog_ans.get("data") if isinstance(prog_ans, Mapping) and prog_ans.get("ok") else {}
+    if isinstance(prog, Mapping):
+        out["kind"] = prog.get("kind")
+        lead_state = prog.get("lead_state") if isinstance(prog.get("lead_state"), Mapping) else {}
+        out["seat_number"] = lead_state.get("seat_number")
+        out["brief_handle"] = prog.get("brief")
+        out["skyview_handle"] = prog.get("skyview")
+
+    if hasattr(room, "card"):
+        card_ans = room.card(program)
+        if isinstance(card_ans, Mapping) and card_ans.get("ok") and isinstance(card_ans.get("data"), Mapping):
+            cdata = card_ans["data"]
+            out["card_bytes"] = sum(
+                len((cdata.get(k) or "").encode("utf-8"))
+                for k in ("purpose_text", "progress_text", "result_text")
+                if isinstance(cdata.get(k), str)
+            )
+    if hasattr(room, "owed"):
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            owed_ans = room.owed(program=program, state="open", limit=100, cursor=cursor)
+            if not isinstance(owed_ans, Mapping) or not owed_ans.get("ok"):
+                break
+            for item in owed_ans.get("items") or ():
+                if not isinstance(item, Mapping):
+                    continue
+                b = len(str(item.get("text") or "").encode("utf-8"))
+                out["open_owed_count"] += 1
+                out["open_owed_bytes"] += b
+                if b > out["max_owed_bytes"]:
+                    out["max_owed_bytes"] = b
+                    out["max_owed_id"] = item.get("owed_id")
+            nxt = owed_ans.get("next_cursor") if owed_ans.get("has_more") else None
+            if not nxt or nxt in seen_cursors:
+                break
+            seen_cursors.add(nxt)
+            cursor = nxt
+
+    if snap is None:
+        snap = _snapshot_wfsize(room)
+    if snap.get("error"):
+        out["snapshot_error"] = str(snap["error"])
+        return out
+
+    out["snapshot_timestamp"] = snap.get("snapshot_timestamp")
+    wf = snap["wf"]
+    nodes_by_id = snap["nodes"]
+    root_id = None
+    for nid, pinfo in (wf.get("programs") or {}).items():
+        if pinfo.get("handle") == program:
+            root_id = nid
+            break
+    if root_id is None:
+        out["root_in_snapshot"] = False
+        return out
+
+    out["root_in_snapshot"] = True
+    out["root_bytes"] = wf["nodes"].get(root_id)
+    root_rec = nodes_by_id[root_id]
+    prog_nodes = [
+        nodes_by_id[nid]
+        for nid, ident in (wf.get("identities") or {}).items()
+        if ident.get("program") == program and nid in nodes_by_id
+    ]
+    prog_by_id = {n["id"]: n for n in prog_nodes}
+    by_handle = {
+        wf["identities"][nid]["handle"]: wf["nodes"].get(nid)
+        for nid in prog_by_id
+        if nid in wf.get("identities", {})
+    }
+    if out["brief_handle"] and out["brief_handle"] in by_handle:
+        out["brief_bytes"] = by_handle[out["brief_handle"]]
+    if out["skyview_handle"] and out["skyview_handle"] in by_handle:
+        out["skyview_bytes"] = by_handle[out["skyview_handle"]]
+
+    state_rec = oc_view_story._state_record(root_rec, prog_nodes)
+    st_node = state_rec.get("node")
+    if isinstance(st_node, Mapping) and st_node.get("id") in wf.get("nodes", {}):
+        st_id = st_node["id"]
+        out["state_handle"] = wf["identities"][st_id]["handle"]
+        out["state_bytes"] = wf["nodes"][st_id]
+    if state_rec.get("error"):
+        out["state_error"] = str(state_rec["error"])
+
+    frozen_cache: dict[str, bool] = {}
+    large_unfrozen: list[dict[str, Any]] = []
+    frozen_large = 0
+    for node in prog_nodes:
+        nid = node["id"]
+        sz = wf["nodes"].get(nid, 0)
+        if sz < CLEANLINESS_PAGE_MIN_BYTES:
+            continue
+        if _node_frozen_in_program(nid, prog_by_id, frozen_cache):
+            frozen_large += 1
+            continue
+        ident = wf["identities"][nid]
+        large_unfrozen.append({
+            "handle": ident["handle"],
+            "bytes": sz,
+            "title": ident["title"][:80],
+        })
+    large_unfrozen.sort(key=lambda r: -r["bytes"])
+    out["large_pages"] = large_unfrozen[:5]
+    out["frozen_large_count"] = frozen_large
+    return out
+
+
+def _clean_error_head(text: str) -> str:
+    body = _AGY_HEADER_RX.sub("", text or "").strip()
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if not lines:
+        return "error"
+    if len(lines) > 1 and _SHELL_EXIT1_RX.match(lines[0]):
+        return lines[1][:100]
+    return lines[0][:100]
+
+
+def _scan_session_cleanliness(
+    sid: str,
+    room_row: Mapping[str, Any],
+    *,
+    room: Any,
+) -> dict[str, Any]:
+    """Checks 2–5 on one session via oc_claude_view.conversation + oc_client.msg_tools (evidence only, never state)."""
+    import oc_claude_view
+    import oc_client
+
+    engine = str(room_row.get("engine") or room_row.get("backend") or "unknown")
+    result: dict[str, Any] = {
+        "sid": sid,
+        "engine": engine,
+        "unread": None,
+        "mcp_missing": [],
+        "read_truncations": [],
+        "shell_truncation_count": 0,
+        "truncations": [],
+        "unpaged_searches": [],
+        "error_buckets": [],
+        "unverified_write_resets": [],
+    }
+    try:
+        conv = oc_claude_view.conversation(sid, include_tool_bodies=True, room=room)
+    except Exception as exc:  # noqa: BLE001 — unreadable transcripts stay explicitly not known
+        result["unread"] = {"sid": sid, "engine": engine, "reason": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        return result
+
+    msgs = conv.get("messages") or []
+    previews: list[dict[str, Any]] = []
+    consumed_inputs: list[tuple[int, str]] = []
+    paginated_searches: list[dict[str, Any]] = []
+    offset_search_indices: list[int] = []
+    write_resets: list[dict[str, Any]] = []
+    wf_reads_by_handle: dict[str, list[int]] = defaultdict(list)
+    err_counts: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for idx, m in enumerate(msgs):
+        if not isinstance(m, Mapping) or m.get("type") != "assistant":
+            continue
+        for tc in oc_client.msg_tools(m):
+            tname = str(tc.get("name") or "?")
+            status = str(tc.get("status") or "")
+            out = str(tc.get("output") or "")
+            err = str(tc.get("error") or "")
+            inp = tc.get("input")
+            meta = tc.get("metadata") if isinstance(tc.get("metadata"), Mapping) else {}
+            is_wf = _is_wf_tool(tname)
+            wf_verb, wf_params = _wf_verb_and_params(inp) if is_wf else (None, {})
+            wf_handle = _wf_target_handle(wf_params) if is_wf else None
+
+            if tname in PATH_CONSUME_TOOLS:
+                inp_text = json.dumps(inp, ensure_ascii=False) if not isinstance(inp, str) else inp
+                consumed_inputs.append((idx, inp_text))
+
+            if is_wf and status != "error" and not err and wf_verb in WF_READ_VERBS and wf_handle:
+                wf_reads_by_handle[wf_handle].append(idx)
+
+            # Check 3: typed metadata (Claude persistedOutputPath + OpenCode tool-output-stub) or Neon native prefix.
+            preview_path: str | None = None
+            total_bytes: int | None = None
+            if meta.get("truncated") is True and isinstance(meta.get("outputPath"), str) and meta["outputPath"].strip():
+                preview_path = meta["outputPath"].strip()
+                if isinstance(meta.get("stubTotalBytes"), int):
+                    total_bytes = meta["stubTotalBytes"]
+            elif engine == "antigravity" and out:
+                stripped = _AGY_HEADER_RX.sub("", out).lstrip()
+                m_agy = _AGY_TRUNC_RX.match(stripped)
+                if m_agy:
+                    preview_path = m_agy.group(1)
+            if preview_path:
+                is_read = (tname in FILE_READ_TOOLS) or (is_wf and wf_verb in WF_READ_TRUNC_VERBS)
+                previews.append({
+                    "sid": sid,
+                    "msg_idx": idx,
+                    "tool": tname,
+                    "target": _tool_target_label(tname, inp),
+                    "path": preview_path,
+                    "bytes": total_bytes,
+                    "is_read": is_read,
+                })
+
+            # Check 4: unconsumed PAGINATION ACTIVE / has_more on actual Workflowy search/sift verbs (never describe).
+            if is_wf and wf_verb in WF_SEARCH_VERBS:
+                off = wf_params.get("offset")
+                if isinstance(off, int) and not isinstance(off, bool) and off > 0:
+                    offset_search_indices.append(idx)
+                max_m = wf_params.get("max_matches")
+                small_cap = isinstance(max_m, int) and not isinstance(max_m, bool) and max_m <= 10
+                if not small_cap and ("PAGINATION ACTIVE" in out or '"has_more": true' in out or '"has_more":true' in out):
+                    paginated_searches.append({
+                        "sid": sid,
+                        "msg_idx": idx,
+                        "tool": tname,
+                        "verb": wf_verb,
+                        "target": wf_handle or str(wf_params.get("query") or "")[:60],
+                    })
+
+            # Checks 2 & 5: typed tool errors only (never prose grep).
+            if status == "error" or err:
+                combined = err or out
+                if _MCP_UNKNOWN_RX.search(combined):
+                    result["mcp_missing"].append({"sid": sid, "msg_idx": idx, "tool": tname})
+                    continue
+                if _INTERRUPTED_RX.search(combined):
+                    continue
+                head = _clean_error_head(combined)
+                if tname in ("Bash", "bash", "shell", "run_command") and _SHELL_EXIT1_RX.match(head):
+                    continue
+                if is_wf and _ECONN_RX.search(combined):
+                    if wf_verb in WF_WRITE_VERBS or wf_verb is None:
+                        write_resets.append({
+                            "sid": sid,
+                            "msg_idx": idx,
+                            "tool": tname,
+                            "verb": wf_verb or "unknown",
+                            "handle": wf_handle,
+                        })
+                key = (tname, head)
+                bucket = err_counts.setdefault(key, {"tool": tname, "error": head, "count": 0, "sample_idx": idx})
+                bucket["count"] += 1
+
+    for p in previews:
+        p_idx = p["msg_idx"]
+        p_path = p["path"]
+        if any(c_idx > p_idx and p_path in c_inp for c_idx, c_inp in consumed_inputs):
+            continue
+        result["truncations"].append(p)
+        if p["is_read"]:
+            result["read_truncations"].append(p)
+        else:
+            result["shell_truncation_count"] += 1
+
+    for srch in paginated_searches:
+        if not any(oi > srch["msg_idx"] for oi in offset_search_indices):
+            result["unpaged_searches"].append(srch)
+
+    for wr in write_resets:
+        h = wr.get("handle")
+        if h and any(ri > wr["msg_idx"] for ri in wf_reads_by_handle.get(h, ())):
+            continue
+        result["unverified_write_resets"].append(wr)
+
+    result["error_buckets"] = list(err_counts.values())
+    return result
+
+
+def _parse_at_wake(raw: str) -> float | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+        return val if math.isfinite(val) else None
+    except ValueError:
+        return parse_time(text, 0.0)
+
+
+def _check_room_waits(
+    room: Any,
+    running_rows: Sequence[Mapping[str, Any]],
+    now: float,
+) -> dict[str, Any]:
+    """Check 6: stale/orphaned Room waits and refused messages, honoring active ManagerAway Hold on role:primary."""
+    primary_held = False
+    hold_mode: str | None = None
+    if hasattr(room, "manager_away"):
+        away_ans = room.manager_away()
+        if isinstance(away_ans, Mapping) and away_ans.get("ok") and isinstance(away_ans.get("data"), Mapping):
+            hold_mode = away_ans["data"].get("mode")
+            primary_held = hold_mode in ("holding", "catching_up")
+
+    stale_rings: list[dict[str, Any]] = []
+    refused_messages: list[dict[str, Any]] = []
+    sess_cache: dict[str, Mapping[str, Any] | None] = {}
+
+    def _get_sess(target_sid: str) -> Mapping[str, Any] | None:
+        if target_sid not in sess_cache:
+            ans = room.session(target_sid, live=False) if hasattr(room, "session") else {}
+            sess_cache[target_sid] = (
+                ans["data"]
+                if isinstance(ans, Mapping) and ans.get("ok") and isinstance(ans.get("data"), Mapping)
+                else None
+            )
+        return sess_cache[target_sid]
+
+    for s in running_rows:
+        sid = str(s.get("id") or "")
+        if not sid:
+            continue
+        ref = s.get("oldest_refused")
+        if isinstance(ref, Mapping) and ref.get("id") is not None:
+            refused_messages.append({
+                "sid": sid,
+                "program": s.get("program"),
+                "role": s.get("role"),
+                "message_id": ref.get("id"),
+                "why": ref.get("refused_why") or "refused",
+            })
+
+        is_primary_held = primary_held and bool(s.get("holds_seat")) and s.get("seat") == "role:primary"
+        for ring in s.get("waiting_rings") or ():
+            if not isinstance(ring, Mapping):
+                continue
+            rid = ring.get("id")
+            wake = str(ring.get("wake") or "").strip()
+            if wake.startswith("gone:"):
+                target_sid = wake[5:].strip()
+                if not target_sid:
+                    continue
+                target = _get_sess(target_sid)
+                if target is None or target.get("live_state") == "stopped":
+                    stale_rings.append({
+                        "sid": sid,
+                        "program": s.get("program"),
+                        "ring_id": rid,
+                        "wake": wake,
+                        "reason": "target not found" if target is None else "target stopped",
+                    })
+            elif wake.startswith("covered:"):
+                raw_mid = wake[8:].strip()
+                if raw_mid.startswith("M-"):
+                    raw_mid = raw_mid[2:]
+                if not raw_mid.isdigit():
+                    continue
+                mid = int(raw_mid)
+                msg_ans = room.message(mid) if hasattr(room, "message") else {}
+                msg = (
+                    msg_ans["data"]
+                    if isinstance(msg_ans, Mapping) and msg_ans.get("ok") and isinstance(msg_ans.get("data"), Mapping)
+                    else None
+                )
+                if msg is None:
+                    stale_rings.append({
+                        "sid": sid,
+                        "program": s.get("program"),
+                        "ring_id": rid,
+                        "wake": wake,
+                        "reason": f"M-{mid} not found",
+                    })
+                    continue
+                if msg.get("state") == "returned":
+                    stale_rings.append({
+                        "sid": sid,
+                        "program": s.get("program"),
+                        "ring_id": rid,
+                        "wake": wake,
+                        "reason": f"M-{mid} returned",
+                    })
+                    continue
+                passed_to = msg.get("passed_to")
+                to_val = msg.get("to")
+                rec_sid = (
+                    str(passed_to)
+                    if isinstance(passed_to, str) and passed_to.strip()
+                    else (str(to_val) if isinstance(to_val, str) and SID.fullmatch(to_val.strip()) else None)
+                )
+                if rec_sid is None:
+                    continue
+                rec = _get_sess(rec_sid)
+                if rec is None or rec.get("live_state") == "stopped":
+                    stale_rings.append({
+                        "sid": sid,
+                        "program": s.get("program"),
+                        "ring_id": rid,
+                        "wake": wake,
+                        "reason": (
+                            f"recipient {rec_sid} not found"
+                            if rec is None
+                            else f"recipient {rec_sid} stopped"
+                        ),
+                    })
+                elif not is_primary_held:
+                    passed_seq = msg.get("passed_seq")
+                    cov_seq = rec.get("covered_seq")
+                    if (
+                        msg.get("state") == "passed"
+                        and passed_to is not None
+                        and isinstance(passed_seq, int)
+                        and isinstance(cov_seq, int)
+                        and cov_seq >= passed_seq
+                        and rec.get("stop_kind") != "waiting"
+                    ):
+                        stale_rings.append({
+                            "sid": sid,
+                            "program": s.get("program"),
+                            "ring_id": rid,
+                            "wake": wake,
+                            "reason": f"M-{mid} already covered (seq {cov_seq} >= {passed_seq}, stop_kind={rec.get('stop_kind')})",
+                        })
+            elif wake.startswith("at:"):
+                if is_primary_held:
+                    continue
+                due_at = _parse_at_wake(wake[3:])
+                if due_at is not None and due_at < now - CLEANLINESS_AT_OVERDUE_S:
+                    stale_rings.append({
+                        "sid": sid,
+                        "program": s.get("program"),
+                        "ring_id": rid,
+                        "wake": wake,
+                        "reason": f"overdue by {_span(now - due_at)}",
+                    })
+
+    return {
+        "hold_mode": hold_mode,
+        "stale_rings": stale_rings,
+        "refused_messages": refused_messages,
+    }
+
+
+def _aggregate_session_scans(
+    session_rows_list: Sequence[Mapping[str, Any]],
+    *,
+    room: Any,
+) -> dict[str, Any]:
+    engines: dict[str, int] = defaultdict(int)
+    failed_stops: list[dict[str, Any]] = []
+    mcp_missing: list[dict[str, Any]] = []
+    read_truncations: list[dict[str, Any]] = []
+    shell_truncations_by_sid: dict[str, int] = {}
+    all_truncations: list[dict[str, Any]] = []
+    unpaged_searches: list[dict[str, Any]] = []
+    unverified_write_resets: list[dict[str, Any]] = []
+    unread: list[dict[str, Any]] = []
+    grouped_errors: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for row in session_rows_list:
+        sid = str(row.get("id") or row.get("sid") or "")
+        if not sid:
+            continue
+        eng = str(row.get("engine") or row.get("backend") or "unknown")
+        engines[eng] += 1
+        if row.get("stop_kind") == "failed":
+            failed_stops.append({
+                "sid": sid,
+                "engine": eng,
+                "program": row.get("program"),
+                "stop_note": str(row.get("stop_note") or "")[:160],
+            })
+        scan = _scan_session_cleanliness(sid, row, room=room)
+        if scan["unread"]:
+            unread.append(scan["unread"])
+            continue
+        mcp_missing.extend(scan["mcp_missing"])
+        read_truncations.extend(scan["read_truncations"])
+        if scan["shell_truncation_count"]:
+            shell_truncations_by_sid[sid] = scan["shell_truncation_count"]
+        all_truncations.extend(scan["truncations"])
+        unpaged_searches.extend(scan["unpaged_searches"])
+        unverified_write_resets.extend(scan["unverified_write_resets"])
+        for bucket in scan["error_buckets"]:
+            key = (bucket["tool"], bucket["error"])
+            entry = grouped_errors.setdefault(
+                key,
+                {
+                    "tool": bucket["tool"],
+                    "error": bucket["error"],
+                    "count": 0,
+                    "sessions": [],
+                    "sample": {"sid": sid, "msg_idx": bucket["sample_idx"]},
+                },
+            )
+            entry["count"] += bucket["count"]
+            if sid not in entry["sessions"]:
+                entry["sessions"].append(sid)
+
+    error_bursts = sorted(
+        (e for e in grouped_errors.values() if e["count"] >= CLEANLINESS_ERROR_BURST_MIN),
+        key=lambda e: (-e["count"], e["tool"], e["error"]),
+    )
+    return {
+        "sessions_scanned": len(session_rows_list),
+        "engines": dict(sorted(engines.items())),
+        "failed_stops": failed_stops,
+        "mcp_missing": mcp_missing,
+        "read_truncations": read_truncations,
+        "shell_truncations_by_sid": shell_truncations_by_sid,
+        "truncations": all_truncations,
+        "unpaged_searches": unpaged_searches,
+        "error_bursts": error_bursts,
+        "unverified_write_resets": unverified_write_resets,
+        "unread": unread,
+    }
+
+
+# @beacon[
+#   id=oc-optimizer@build_program_cleanliness,
+#   slice_labels=opc-optimizer-clock,opc-basic,
+#   kind=ast,
+#   comment=Build all six program-cleanliness signals strictly from Room, manifest snapshot (oc_archive/oc_wfsize + oc_view_story._state_record), and three-engine transcript evidence (oc_claude_view.conversation); zero side channels or inferred session state.,
+# ]
+def build_program_cleanliness(
+    program: str,
+    room: Any,
+    session_rows_list: Sequence[Mapping[str, Any]],
+    *,
+    now: float | None = None,
+    snap: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble Checks 1–6 for one program over its windowed Room sessions."""
+    ts = _now() if now is None else float(now)
+    arrival = _program_arrival_cleanliness(program, room, snap=snap)
+    scanned = _aggregate_session_scans(session_rows_list, room=room)
+    running_ans = room.running_sessions(program=program, live=False) if hasattr(room, "running_sessions") else {}
+    running_rows = running_ans.get("items") if isinstance(running_ans, Mapping) and running_ans.get("ok") else []
+    waits = _check_room_waits(room, running_rows, ts)
+
+    arrival_noisy = bool(
+        arrival.get("snapshot_error")
+        or arrival.get("state_error")
+        or arrival.get("large_pages")
+        or (arrival.get("max_owed_bytes") or 0) >= CLEANLINESS_OWED_NOTE_BYTES
+    )
+    quiet = not (
+        arrival_noisy
+        or scanned["failed_stops"]
+        or scanned["mcp_missing"]
+        or scanned["read_truncations"]
+        or scanned["unpaged_searches"]
+        or scanned["error_bursts"]
+        or scanned["unverified_write_resets"]
+        or scanned["unread"]
+        or waits["stale_rings"]
+        or waits["refused_messages"]
+    )
+    return {
+        "quiet": quiet,
+        "arrival": arrival,
+        "waits": waits,
+        **scanned,
+    }
+
+
+def _build_fleet_cleanliness(
+    room: Any,
+    open_progs: Sequence[Mapping[str, Any]],
+    *,
+    now: float,
+) -> dict[str, Any]:
+    """Build the 6-hour fleet cleanliness rollup for once_over_brief using one shared snapshot load."""
+    since = now - FLEET_CLEANLINESS_WINDOW_S
+    open_ids = {str(p["id"]) for p in open_progs if isinstance(p, Mapping) and p.get("id")}
+    snap = _snapshot_wfsize(room)
+    arrivals = [
+        _program_arrival_cleanliness(str(p["id"]), room, snap=snap)
+        for p in open_progs
+        if isinstance(p, Mapping) and p.get("id")
+    ]
+    running_ans = room.running_sessions(live=False) if hasattr(room, "running_sessions") else {}
+    running_rows = list(running_ans.get("items") or ()) if isinstance(running_ans, Mapping) and running_ans.get("ok") else []
+    by_sid: dict[str, Mapping[str, Any]] = {}
+    if hasattr(room, "sessions_overlapping"):
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            ans = room.sessions_overlapping(since, now, limit=500, cursor=cursor)
+            if not isinstance(ans, Mapping) or not ans.get("ok"):
+                break
+            for item in ans.get("items") or ():
+                if isinstance(item, Mapping) and item.get("id"):
+                    prog_id = item.get("program")
+                    if prog_id is None or prog_id in open_ids:
+                        by_sid[str(item["id"])] = item
+            nxt = ans.get("next_cursor") if ans.get("has_more") else None
+            if not nxt or nxt in seen_cursors:
+                break
+            seen_cursors.add(nxt)
+            cursor = nxt
+    for s in running_rows:
+        if isinstance(s, Mapping) and s.get("id"):
+            prog_id = s.get("program")
+            if prog_id is None or prog_id in open_ids:
+                by_sid[str(s["id"])] = s
+
+    scanned = _aggregate_session_scans(list(by_sid.values()), room=room)
+    waits = _check_room_waits(room, running_rows, now)
+    return {
+        "window_hours": int(FLEET_CLEANLINESS_WINDOW_S // 3600),
+        "snapshot_timestamp": snap.get("snapshot_timestamp"),
+        "snapshot_error": snap.get("error"),
+        "arrivals": arrivals,
+        "waits": waits,
+        **scanned,
+    }
+
+
+def _render_cleanliness(clean: Mapping[str, Any]) -> list[str]:
+    arr = clean.get("arrival") or {}
+    engs = clean.get("engines") or {}
+    eng_desc = ", ".join(f"{k}:{v}" for k, v in engs.items()) or "none"
+    lines = ["", "## Program cleanliness & handoff signals"]
+
+    # Check 1 summary line
+    bits = [
+        f"kind={arr.get('kind') or 'not recorded'}",
+        f"seat={arr.get('seat_number') if arr.get('seat_number') is not None else '—'}",
+    ]
+    if arr.get("snapshot_error"):
+        bits.append(f"snapshot unavailable ({arr['snapshot_error']})")
+    elif arr.get("root_in_snapshot") is False:
+        bits.append(f"root not in snapshot ({arr.get('snapshot_timestamp') or 'unknown'})")
+    else:
+        bits.append(f"root {_fmt_kib(arr.get('root_bytes'))}")
+        if arr.get("state_handle"):
+            bits.append(f"ConductorState {arr['state_handle']} {_fmt_kib(arr.get('state_bytes'))}")
+        elif arr.get("state_error"):
+            bits.append(f"ConductorState error: {arr['state_error']}")
+        if arr.get("brief_bytes") is not None:
+            bits.append(f"brief {_fmt_kib(arr['brief_bytes'])}")
+        if arr.get("skyview_bytes") is not None:
+            bits.append(f"skyview {_fmt_kib(arr['skyview_bytes'])}")
+    bits.append(f"Card {_fmt_kib(arr.get('card_bytes'))}")
+    bits.append(
+        f"open Owed {arr.get('open_owed_count', 0)} ({_fmt_kib(arr.get('open_owed_bytes', 0))}, "
+        f"max {_fmt_kib(arr.get('max_owed_bytes', 0))})"
+    )
+    if arr.get("snapshot_timestamp") and arr.get("root_in_snapshot") is not False:
+        bits.append(f"snapshot {arr['snapshot_timestamp']}")
+    lines.append("Arrival & state: " + " · ".join(bits))
+
+    if clean.get("quiet"):
+        lines.append(
+            f"Cleanliness signals: quiet ({clean.get('sessions_scanned', 0)} sessions scanned: {eng_desc})"
+        )
+        return lines
+
+    large = arr.get("large_pages") or []
+    frozen_n = arr.get("frozen_large_count") or 0
+    if large or frozen_n:
+        if large:
+            lines.append(f"- **Large non-#frozen pages ≥ 40 KiB** (snapshot tag display; #frozen ≥ 40 KiB: {frozen_n}):")
+            for p in large:
+                lines.append(f"  - {p['handle']} · {_fmt_kib(p['bytes'])} · {p['title']}")
+        else:
+            lines.append(f"- Large non-#frozen pages ≥ 40 KiB: none (#frozen ≥ 40 KiB: {frozen_n})")
+
+    if clean.get("failed_stops"):
+        lines.append(f"- **Failed session stops (Room, {len(clean['failed_stops'])}):**")
+        for f in clean["failed_stops"][:10]:
+            lines.append(f"  - {f['sid']} ({f['engine']}) · {f.get('stop_note') or 'no stop_note'}")
+
+    if clean.get("mcp_missing"):
+        lines.append(f"- **Confirmed zero-MCP tool errors ({len(clean['mcp_missing'])}):**")
+        for m in clean["mcp_missing"][:10]:
+            lines.append(f"  - {m['sid']} msg #{m['msg_idx']} · {m['tool']}")
+
+    read_tr = clean.get("read_truncations") or []
+    shell_tr = clean.get("shell_truncations_by_sid") or {}
+    if read_tr or shell_tr:
+        lines.append(
+            f"- **Unread truncation candidates (frontier-judged — read tools: {len(read_tr)}, "
+            f"shell/search: {sum(shell_tr.values())}):**"
+        )
+        per_sid: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+        for item in read_tr:
+            per_sid[item["sid"]].append(item)
+        shown = 0
+        for rsid, items in per_sid.items():
+            for item in items[:5]:
+                if shown >= 15:
+                    break
+                sz = f" · {_fmt_kib(item['bytes'])}" if item.get("bytes") is not None else ""
+                lines.append(f"  - {rsid} msg #{item['msg_idx']} · {item['tool']} {item['target']}{sz}")
+                shown += 1
+        if len(read_tr) > shown:
+            lines.append(f"  - +{len(read_tr) - shown} more read-truncation candidates in digest.json")
+        if shell_tr:
+            sh_desc = ", ".join(f"{k}:{v}" for k, v in list(shell_tr.items())[:8])
+            lines.append(f"  - shell/search unreferenced previews by session: {sh_desc}")
+
+    unpaged = clean.get("unpaged_searches") or []
+    if unpaged:
+        lines.append(f"- **Unconsumed paginated searches ({len(unpaged)}):**")
+        for u in unpaged[:10]:
+            lines.append(f"  - {u['sid']} msg #{u['msg_idx']} · {u['tool']} {u['verb']} {u['target']}")
+        if len(unpaged) > 10:
+            lines.append(f"  - +{len(unpaged) - 10} more in digest.json")
+
+    bursts = clean.get("error_bursts") or []
+    if bursts:
+        lines.append(f"- **Grouped tool-error bursts (≥ {CLEANLINESS_ERROR_BURST_MIN}):**")
+        for b in bursts[:10]:
+            lines.append(
+                f"  - {b['count']}× {b['tool']} ({len(b['sessions'])} session(s), e.g. "
+                f"{b['sample']['sid']} #{b['sample']['msg_idx']}) · {b['error']}"
+            )
+
+    resets = clean.get("unverified_write_resets") or []
+    if resets:
+        lines.append(f"- **Unverified write/unknown-verb transport resets ({len(resets)}):**")
+        for r in resets[:10]:
+            lines.append(
+                f"  - {r['sid']} msg #{r['msg_idx']} · {r['tool']} verb={r['verb']} handle={r.get('handle') or 'unknown'}"
+            )
+
+    waits = clean.get("waits") or {}
+    stale = waits.get("stale_rings") or []
+    refused = waits.get("refused_messages") or []
+    if stale or refused:
+        hold_note = f" (ManagerAway mode={waits['hold_mode']})" if waits.get("hold_mode") in ("holding", "catching_up") else ""
+        lines.append(f"- **Stale Room waits / refused messages{hold_note}:**")
+        for r in stale[:10]:
+            lines.append(f"  - {r['sid']} · ring M-{r['ring_id']} ({r['wake']}) · {r['reason']}")
+        for m in refused[:10]:
+            lines.append(f"  - {m['sid']} · refused M-{m['message_id']} · {m['why']}")
+
+    unread = clean.get("unread") or []
+    if unread:
+        lines.append(f"- **Unreadable transcripts (coverage gap — `not known`, {len(unread)}):**")
+        for u in unread[:10]:
+            lines.append(f"  - {u['sid']} ({u['engine']}) · {u['reason']}")
+        if len(unread) > 10:
+            lines.append(f"  - +{len(unread) - 10} more in digest.json")
+
+    lines.append(f"Scanned {clean.get('sessions_scanned', 0)} sessions ({eng_desc}).")
+    return lines
+
+
+def _render_fleet_cleanliness(clean: Mapping[str, Any]) -> list[str]:
+    engs = clean.get("engines") or {}
+    eng_desc = ", ".join(f"{k}:{v}" for k, v in engs.items()) or "none"
+    lines = ["", f"## Fleet cleanliness rollup (last {clean.get('window_hours', 6)}h)"]
+    flagged_arr: list[str] = []
+    for arr in clean.get("arrivals") or ():
+        large = arr.get("large_pages") or []
+        big_owed = (arr.get("max_owed_bytes") or 0) >= CLEANLINESS_OWED_NOTE_BYTES
+        st_err = arr.get("state_error")
+        if large or big_owed or st_err:
+            parts = []
+            if arr.get("state_handle") and arr.get("state_bytes"):
+                parts.append(f"State {arr['state_handle']} {_fmt_kib(arr['state_bytes'])}")
+            if st_err:
+                parts.append(f"State error: {st_err}")
+            if large:
+                top = large[0]
+                parts.append(f"top non-#frozen {top['handle']} {_fmt_kib(top['bytes'])} ({len(large)} ≥40 KiB)")
+            if big_owed:
+                parts.append(f"max open Owed {_fmt_kib(arr['max_owed_bytes'])}")
+            flagged_arr.append(f"- {arr['program']}: " + " · ".join(parts))
+    if clean.get("snapshot_error"):
+        lines.append(f"- Snapshot unavailable: {clean['snapshot_error']}")
+    elif flagged_arr:
+        lines.append("Open-program page/state sizes (≥ 40 KiB non-#frozen or ≥ 10 KiB open Owed):")
+        lines.extend(flagged_arr)
+    else:
+        lines.append("- Open-program page/state sizes: all open programs quiet")
+
+    waits = clean.get("waits") or {}
+    stale = waits.get("stale_rings") or []
+    refused = waits.get("refused_messages") or []
+    has_sig = bool(
+        clean.get("failed_stops")
+        or clean.get("mcp_missing")
+        or clean.get("error_bursts")
+        or clean.get("unverified_write_resets")
+        or clean.get("unpaged_searches")
+        or clean.get("unread")
+        or stale
+        or refused
+    )
+    if not has_sig:
+        lines.append(f"- Session & Room signals: quiet ({clean.get('sessions_scanned', 0)} sessions scanned: {eng_desc})")
+        return lines
+
+    lines.append(f"- Scanned {clean.get('sessions_scanned', 0)} sessions ({eng_desc}):")
+    if clean.get("failed_stops"):
+        sids = ", ".join(f"{f['sid']}({f.get('program') or 'fleet'})" for f in clean["failed_stops"][:8])
+        lines.append(f"  - failed stops ({len(clean['failed_stops'])}): {sids}")
+    if clean.get("mcp_missing"):
+        sids = ", ".join(sorted({m["sid"] for m in clean["mcp_missing"]})[:8])
+        lines.append(f"  - confirmed zero-MCP tool errors ({len(clean['mcp_missing'])}): {sids}")
+    for b in (clean.get("error_bursts") or [])[:8]:
+        lines.append(f"  - error burst {b['count']}× {b['tool']} ({len(b['sessions'])} sess) · {b['error']}")
+    if clean.get("unverified_write_resets"):
+        for r in clean["unverified_write_resets"][:6]:
+            lines.append(f"  - unverified write reset: {r['sid']} #{r['msg_idx']} {r['tool']} verb={r['verb']} {r.get('handle') or ''}")
+    if clean.get("unpaged_searches"):
+        lines.append(f"  - unconsumed paginated searches: {len(clean['unpaged_searches'])}")
+    if stale or refused:
+        hold_note = f" (Hold mode={waits['hold_mode']})" if waits.get("hold_mode") in ("holding", "catching_up") else ""
+        lines.append(f"  - stale Room waits ({len(stale)}) / refused ({len(refused)}){hold_note}:")
+        for r in stale[:8]:
+            lines.append(f"    - {r['sid']} · ring M-{r['ring_id']} ({r['wake']}) · {r['reason']}")
+        for m in refused[:6]:
+            lines.append(f"    - {m['sid']} · refused M-{m['message_id']} · {m['why']}")
+    if clean.get("unread"):
+        lines.append(f"  - unreadable transcripts (`not known`): {len(clean['unread'])}")
+    return lines
+
+
 # @beacon[
 #   id=oc-optimizer@build_digest,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds the wall-clock digest purely from telemetry and recorded session facts (parent, assignment_purpose, row, role; sessions with none count as not known; zero socket-title or Workflowy cache reads), with Room's program summary passed in.,
+#   comment=Builds the wallclock-digest/2 payload from telemetry, recorded session facts (assignment_purpose, codebook row via allocator_providers.declared_rows(), role; parentage never classifies), Room's live program summary, and optional cleanliness signals.,
 # ]
 def build_digest(
     res: dict[str, Any],
@@ -557,6 +1533,8 @@ def build_digest(
     until: int | None,
     parents: Mapping[str, str | None],
     meta_text: str = "",
+    *,
+    cleanliness: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     sessions_list = res.get("sessions") or []
     path = critical_path(sessions_list, parents, since, until)
@@ -566,8 +1544,8 @@ def build_digest(
         for k, v in (s.get("test_side") or {}).items():
             side[k] += v
     total = res.get("total") or {}
-    return {
-        "schema": "wallclock-digest/1",
+    out: dict[str, Any] = {
+        "schema": "wallclock-digest/2",
         "program": program,
         "generated_at": int(time.time() * 1000),
         "window": {"since": path.get("start"), "until": path.get("end")},
@@ -588,6 +1566,9 @@ def build_digest(
         "problems": res.get("problems") or [],
         "unsupported": res.get("unsupported") or [],
     }
+    if cleanliness is not None:
+        out["cleanliness"] = dict(cleanliness)
+    return out
 
 
 def render(d: dict[str, Any]) -> str:
@@ -650,6 +1631,8 @@ def render(d: dict[str, Any]) -> str:
         for r in rep["commands"]
     ] or ["- none"]
     lines += ["", "## Program Core now (Room)", "```", d["program_core_now"] or "(not read)", "```"]
+    if isinstance(d.get("cleanliness"), Mapping):
+        lines += _render_cleanliness(d["cleanliness"])
     if d["problems"] or d["unsupported"]:
         lines += ["", "## Unread (lower bounds above)"]
         lines += [f"- {r['sid']} · {r.get('error') or r.get('reason')}" for r in d["problems"] + d["unsupported"]]
@@ -668,17 +1651,24 @@ def _telemetry_phase_run(
     since: int | None,
     until: int | None,
     use_cache: bool,
+    *,
+    room: Any = None,
 ) -> tuple[dict[str, str | None], dict[str, Any]]:
     import oc_telemetry as T
 
-    inv = T.Inventory()
-    targets = T.phase_program_targets(inv, program)
-    parents = {t["sid"]: t.get("parent") for t in targets}
-    res = T.phase_run(inv, targets, use_cache, since, until, calls=True)
+    inv = T.Inventory(room=room)
+    try:
+        targets = T.phase_program_targets(inv, program, since=since, until=until)
+        parents = {t["sid"]: t.get("parent") for t in targets}
+        res = T.phase_run(inv, targets, use_cache, since, until, calls=True)
+    finally:
+        if room is None:
+            inv.close()
     by_sid = {t["sid"]: t for t in targets}
     for s in res.get("sessions") or []:
         if s.get("role") in (None, "UNKNOWN") and is_pass_session(s, by_sid.get(s["sid"])):
             s["role"] = "WALL-CLOCK OPTIMIZER"
+    res["_targets"] = targets
     return parents, res
 
 
@@ -686,7 +1676,7 @@ def _telemetry_phase_run(
 #   id=oc-optimizer@digest,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer digest "[ap:ROOT]" [--since/--until ISO] [--out DIR] [--json]: runs oc_telemetry over the program's sessions, classifies primary/support/not-known strictly from recorded facts (Room role/parent/row and telemetry typed fields, zero Workflowy cache or launch-stamp reads), includes Room's live program summary, and writes digest.md + digest.json.,
+#   comment=oc.sh optimizer digest "[ap:ROOT]" [--since/--until ISO] [--out DIR] [--json]: runs windowed oc_telemetry over Room sessions.program targets, classifies primary/support/not-known strictly from recorded facts (codebook row via allocator_providers.declared_rows(), role; never parentage), builds all six program-cleanliness signals across Claude/OpenCode/Antigravity, and writes wallclock-digest/2 digest.md + digest.json.,
 # ]
 def digest(
     program: str,
@@ -697,9 +1687,26 @@ def digest(
     *,
     room: Any = None,
 ) -> tuple[Path, dict[str, Any]]:
-    parents, res = _telemetry_phase_run(program, since, until, use_cache)
+    if room is None:
+        parents, res = _telemetry_phase_run(program, since, until, use_cache)
+    else:
+        parents, res = _telemetry_phase_run(program, since, until, use_cache, room=room)
+    targets = res.pop("_targets", None)
     meta_text = _meta_now(program) if room is None else _meta_now(program, room=room)
-    d = build_digest(res, program, since, until, parents, meta_text)
+    cleanliness: dict[str, Any] | None = None
+    if targets is not None or room is not None:
+        active_store, active_room, owned = _open_store_and_room(room=room, read_only=True)
+        try:
+            scan_rows = targets or []
+            cleanliness = build_program_cleanliness(
+                program,
+                active_room,
+                scan_rows,
+                now=(until / 1000.0) if until is not None else None,
+            )
+        finally:
+            _close_if_owned(active_store, owned)
+    d = build_digest(res, program, since, until, parents, meta_text, cleanliness=cleanliness)
     folder = out or DIGEST_DIR / _core(program) / time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "digest.json").write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -1304,7 +2311,7 @@ def cmd_start(
     row_name = TOWER_ROW if tower else VETO_ROW if veto else ROW
     ladder_name = VETO_LADDER if veto else LADDER
 
-    active_store, active_room, owned = _open_store_and_room(store=store, room=room)
+    active_store, active_room, owned = _open_store_and_room(store=store, room=room, read_only=dry_run)
     try:
         try:
             _require_holder(active_store, program, caller=caller, env=env)
@@ -1456,7 +2463,12 @@ def cmd_start(
                 digest_path = f"{DIGEST_DIR}/{_core(program)}/‹stamp›/digest.md"
                 window_since = since
             else:
-                path, d = digest(program, int(since * 1000) if since else None, room=active_room)
+                path, d = digest(
+                    program,
+                    int(since * 1000) if since else None,
+                    int(ts * 1000),
+                    room=active_room,
+                )
                 digest_path = str(path)
                 window_since = (d["window"]["since"] or 0) / 1000 or since
                 print(f"   digest: {digest_path}")
@@ -1620,7 +2632,7 @@ def cmd_resume(
     ts = _now() if now is None else float(now)
     expected_row = VETO_ROW if veto else TOWER_ROW
 
-    active_store, active_room, owned = _open_store_and_room(store=store, room=room)
+    active_store, active_room, owned = _open_store_and_room(store=store, room=room, read_only=dry_run)
     try:
         try:
             _require_holder(active_store, program, caller=caller, env=env)
@@ -2106,8 +3118,13 @@ def cmd_status(
 # --------------------------------------------------------------------------------------------- once-over (job:oc-optimizer)
 
 
-def once_over_brief(now: float, rows: list[dict[str, Any]]) -> str:
-    """Compose the once-over brief strictly from Room open-program facts (zero FO-* folder or side state)."""
+def once_over_brief(
+    now: float,
+    rows: list[dict[str, Any]],
+    *,
+    cleanliness: Mapping[str, Any] | None = None,
+) -> str:
+    """Compose the once-over brief strictly from Room open-program facts and optional 6h cleanliness rollup (zero FO-* side state)."""
     oc = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
     lines = [
         f"Wall-clock once-over · {_iso(now)}",
@@ -2139,6 +3156,8 @@ def once_over_brief(now: float, rows: list[dict[str, Any]]) -> str:
             f"- {row['program']} · {(_title(str(row.get('title') or '')) or '—')[:100]} · "
             f"{row.get('kind') or 'not recorded'} · {done_desc}{skip_desc}{open_desc}"
         )
+    if cleanliness is not None:
+        lines += _render_fleet_cleanliness(cleanliness)
     lines += [
         "",
         "## Where to look",
@@ -2276,7 +3295,7 @@ def cmd_once_over(
     from engine.state import StateRefused
 
     ts = _now() if now is None else float(now)
-    active_store, active_room, owned = _open_store_and_room(store=store, room=room)
+    active_store, active_room, owned = _open_store_and_room(store=store, room=room, read_only=dry_run)
     try:
         open_ans = active_room.running_sessions(live=False)
         if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
@@ -2367,7 +3386,8 @@ def cmd_once_over(
             print(f"❌ program status unreadable for once-over: {exc}")
             return 1
 
-        brief = once_over_brief(ts, rows)
+        fleet_clean = _build_fleet_cleanliness(active_room, open_progs, now=ts)
+        brief = once_over_brief(ts, rows, cleanliness=fleet_clean)
         prompt = once_over_prompt(brief)
         title = f"🌐 WALL-CLOCK ONCE-OVER · {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ts))} · {seat['agent']}"
         if dry_run:

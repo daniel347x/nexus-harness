@@ -1966,9 +1966,11 @@ reads `Room.running_sessions(engine="antigravity")` and `scripts/adapters/os_pro
 exists. Full switch control
 (`drain`, `gate status|close|open`, `check`): `docs/claude-headless-host.md` and [ap:DSXMTG] §4.8.2.
 
-- `start "[ap:ROOT]" [--mode clock|tower|veto] [--socket "[ap:PARENT]"] [--hot-list "[ap:H]"] [--note-file F] [--agent A] [--dry-run]`:
+- `start "[ap:ROOT]" [--mode clock|tower|veto] [--socket "[ap:PARENT]"] [--hot-list "[ap:H]"] [--note-file F] [--author-session SID] [--agent A] [--dry-run]`:
   enforces core program-authority preflight (`program:[ap:P]`, `role:primary`, or attested open non-legacy `desk-run`;
-  standing `role:desk` excluded), checks `engine.neon_gate.require_open` before socket capture,
+  standing `role:desk` excluded), checks `engine.neon_gate.require_open` before socket capture (and in `--mode veto`,
+  when `--author-session SID` is given, reads `Room.session(SID)` and excludes the author's declared maker family from
+  `config/allocator-providers.json` before choosing),
   and selects a seat through `oc_seat_posture.choose_seat(..., prefer_quick=True)` over `wallclock_optimizers`
   (`clock`/`tower`) or `side_channel_veto` (`veto`); refuses exit 3 with zero socket written when the ladder is absent
   (`unmapped_role`) or exhausted (`ladder_exhausted`). In `clock` mode (default), refuses while an unreleased
@@ -1990,14 +1992,20 @@ exists. Full switch control
   (`ANALYST.wallclock`) call `done` then `oc.sh card --done --covers M-‹n› --close`; Towers, vetoes, and programless
   once-overs never call `done` (refused `no_authority`). Declarations (`next_at`, `skip`) are display-only and drive no
   doorbell or schedule; `release` frees the per-program clock-pass slot without cancelling the session.
-- `digest "[ap:ROOT]" [--since/--until ISO]`: builds the digest a pass reads first, writing `digest.md` and `digest.json` in
-  `…/optimizer/‹program›/‹stamp›/`, or the supplied `--out DIR`. It selects Room program members
-  and transitive recorded children, then summarizes the available engine-decoder observations.
+- `digest "[ap:ROOT]" [--since/--until ISO]`: builds the `wallclock-digest/2` digest a pass reads first, writing `digest.md` and `digest.json` in
+  `…/optimizer/‹program›/‹stamp›/`, or the supplied `--out DIR`. It selects Room program members strictly by
+  `sessions.program` (windowed via `Room.sessions_overlapping` union `Room.running_sessions` when bounded),
+  summarizes available engine-decoder phase observations, and builds the six-check `## Program cleanliness & handoff signals`
+  block across Claude, OpenCode, and Antigravity (Room arrival/Card/Owed + manifest-snapshot `oc_wfsize`/`oc_view_story._state_record`,
+  confirmed zero-MCP errors, typed truncation candidates via OpenCode `metadata.truncated`, Claude `toolUseResult.persistedOutputPath`,
+  and Neon native `output.txt` prefixes, unconsumed paginated searches, grouped tool-error bursts and unverified write resets,
+  and Room stale waits/refusals honoring active `Room.manager_away` Hold on `role:primary`).
   Claude phases are unavailable; inspect the reported problems and unsupported sessions rather
-  than treating an omitted session as idle. The current classifier checks a recorded parent
-  before assignment_purpose, row and role: any parent means support, even for an `IMPL.` row.
-  Without a parent, a supplied typed purpose takes precedence over row, then role; unrecognized
-  or absent classification facts remain not known. There is no socket-title or Workflowy-cache classification.
+  than treating an omitted session as idle. The classifier reads only recorded facts — explicit
+  assignment_purpose when supplied, then recorded codebook `row` via `allocator_providers.declared_rows()` (`IMPL.`
+  primary, any other declared row support, undeclared not known), then recorded role; parentage never
+  classifies a session, and unrecognized or absent classification facts remain not known. There is no
+  socket-title or Workflowy-cache classification.
   The reported primary busy span is a union of classified primary step intervals; gaps of at
   least ten minutes and transitions use that classification. Per-session active and test-side
   totals can overlap: this is not a productive-time or utilization certificate. Reconcile the
