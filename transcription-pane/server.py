@@ -504,17 +504,11 @@ def _resolve_companion_module_files(c0_root: pathlib.Path, top_dir: str, parts: 
     return found
 
 
-# @beacon[
-#   id=opc-pane@server_python_closure,
-#   slice_labels=opc-pane,opc-runtime-code,
-#   kind=ast,
-#   comment=Reads the immutable pane and in-process V2 Python import closure for same-snapshot asset selection, failing visibly on unreadable source; no status cache or filesystem-time witness.,
-# ]
-def _compute_server_python_closure(c0_root: pathlib.Path) -> frozenset[str]:
-    """Compute the exact server-executing companion Python closure of C0:
-    top-level pane and V2 Python + transitive eager/lazy AST imports under scripts/**/*.py
-    + loaded sys.modules under C0 (explicitly excluding tests, tools, static, agents, docs, config,
-    and unimported CLI scripts)."""
+_SERVER_CLOSURE_LOCK = threading.Lock()
+
+
+def _parse_server_python_closure(c0_root: pathlib.Path) -> frozenset[str]:
+    """Parse C0's immutable top-level pane/V2 Python files and transitive scripts/ AST imports."""
     visited: set[str] = set()
     queue: list[str] = []
 
@@ -580,7 +574,43 @@ def _compute_server_python_closure(c0_root: pathlib.Path) -> frozenset[str]:
                         if alias.name and alias.name != "*":
                             _add_dotted(cur_top, target + (alias.name,))
 
+    return frozenset(visited)
+
+
+# @beacon[
+#   id=opc-pane@server_python_closure,
+#   slice_labels=opc-pane,opc-runtime-code,
+#   kind=ast,
+#   comment=Returns the running C0 snapshot's server-executing Python closure: parses C0's immutable pane/V2/scripts AST import graph once per server/process (bound to httpd) and unions live sys.modules per request, failing visibly on unreadable source; no cache of changing state or filesystem-time witness.,
+# ]
+def _compute_server_python_closure(c0_root: pathlib.Path, httpd=None) -> frozenset[str]:
+    """Compute the exact server-executing companion Python closure of C0:
+    top-level pane and V2 Python + transitive eager/lazy AST imports under scripts/**/*.py
+    + loaded sys.modules under C0 (explicitly excluding tests, tools, static, agents, docs, config,
+    and unimported CLI scripts).
+
+    C0 is this process's one immutable published snapshot, so its static AST import closure
+    cannot change while the process lives and is parsed once per server instance (bound to
+    httpd) rather than re-parsed on every request. Loaded sys.modules can still grow while
+    the App runs and are read live on each request.
+    """
     c0_resolved = c0_root.resolve()
+    if httpd is None:
+        parsed = _parse_server_python_closure(c0_root)
+    else:
+        bound = getattr(httpd, "_server_python_parsed_closure", None)
+        if bound is not None and bound[0] == c0_resolved:
+            parsed = bound[1]
+        else:
+            with _SERVER_CLOSURE_LOCK:
+                bound = getattr(httpd, "_server_python_parsed_closure", None)
+                if bound is not None and bound[0] == c0_resolved:
+                    parsed = bound[1]
+                else:
+                    parsed = _parse_server_python_closure(c0_root)
+                    httpd._server_python_parsed_closure = (c0_resolved, parsed)
+
+    loaded: set[str] = set()
     for mod in list(sys.modules.values()):
         mod_file = getattr(mod, "__file__", None)
         if not isinstance(mod_file, str) or not mod_file:
@@ -594,9 +624,9 @@ def _compute_server_python_closure(c0_root: pathlib.Path) -> frozenset[str]:
         if (len(rel_path.parts) == 2 and rel_path.parts[0] in ("transcription-pane", "manager-v2")) or (
             len(rel_path.parts) >= 2 and rel_path.parts[0] == "scripts"
         ):
-            visited.add(rel_path.as_posix())
+            loaded.add(rel_path.as_posix())
 
-    return frozenset(visited)
+    return parsed | loaded
 
 
 def files_path(raw: str, *, encoded: bool) -> str:
@@ -948,11 +978,16 @@ def glimpse_archives_left_out(reply):
 
 
 def _server_compat(httpd, c0, c1):
-    """Compare immutable source snapshots per request, without App state caches."""
+    """Compare immutable source snapshots per request, reusing C0's once-per-process parsed import closure.
+
+    C0's static AST import closure is an immutable property of the running process's bound
+    published snapshot (not a cache of changing state); loaded sys.modules and the file
+    comparison against C1 are read live on each request without App state caches.
+    """
     if c0["commit"] == c1["commit"]:
         return _ServerCompat(True, (), False)
     root0, root1 = pathlib.Path(c0["root"]), pathlib.Path(c1["root"])
-    files = _compute_server_python_closure(root0)
+    files = _compute_server_python_closure(root0, httpd=httpd)
     files |= frozenset("transcription-pane/" + path.name
                        for path in (root1 / "transcription-pane").glob("*.py"))
     files |= frozenset("manager-v2/" + path.name
