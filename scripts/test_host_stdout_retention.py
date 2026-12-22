@@ -1789,11 +1789,14 @@ def test_r01_neon_silent_exit_during_busy_post_pub_wait_raises_and_frees_spawn_l
             # Hold engine.sqlite3 state write lock during the second call in Runtime._attach and let gen 2 exit silently.
             orig_truncate = h.truncate_superseded_stdout
             probe_calls: list[dict[str, float]] = []
+            hold_used = False
 
             def _wrapped_truncate(target_id: str) -> None:
-                if target_id != exec_id:
+                nonlocal hold_used
+                if target_id != exec_id or hold_used:
                     orig_truncate(target_id)
                     return
+                hold_used = True
                 lock_held = threading.Event()
                 timings: dict[str, float] = {}
 
