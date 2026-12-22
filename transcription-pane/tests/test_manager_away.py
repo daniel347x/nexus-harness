@@ -412,8 +412,33 @@ def test_app_away_set_canonicalizes_uuid_forms_through_real_adapter_and_catch_up
 
         monkeypatch.setattr(identity, "attested_unit", attested)
 
-        def start(store_arg, _room_arg, *, key, body, env):
+        def start(store_arg, _room_arg, *, key, body, env, **kw):
             starts.append(key)
+            if key.endswith(":dan:m1"):
+                _insert_session(store_arg, proc, "cc-app-uuid-dan-writer", engine="claude",
+                                role="catch-up", pid=4900, alive=True)
+                row, _ = Mail(store_arg).send(
+                    kind="steer", to="cc-app-uuid-dan-writer", key=key, body=body,
+                    attested_actor=True, act="scheduled_start", env=env,
+                )
+                with store_arg.write("state") as tx:
+                    tx.execute(
+                        "UPDATE messages SET state='passed', passed_to='cc-app-uuid-dan-writer', "
+                        "passed_seq=2, native_id='uuid-app-dan-native', generation=1 WHERE id=?",
+                        (row["id"],),
+                    )
+                    tx.execute(
+                        "UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='cc-app-uuid-dan-writer'"
+                    )
+                dan_path = tmp_path / "transport" / stored_op / str(release_rev) / "dan" / "report.md"
+                dan_path.parent.mkdir(parents=True, exist_ok=True)
+                dan_tmp = dan_path.with_suffix(".md.tmp-publish")
+                dan_tmp.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
+                dan_tmp.replace(dan_path)
+                status_code, status_payload = srv.call("GET", "/api/away/status", headers=headers)
+                status_during_http["code"] = status_code
+                status_during_http["payload"] = status_payload
+                return
             _insert_session(store_arg, proc, "agy-app-uuid-writer", engine="antigravity",
                             role="catch-up", pid=4899, alive=True)
             row, _ = Mail(store_arg).send(
@@ -433,9 +458,6 @@ def test_app_away_set_canonicalizes_uuid_forms_through_real_adapter_and_catch_up
             tmp_digest = digest_path.with_suffix(".md.tmp-publish")
             tmp_digest.write_text(f"Complete digest for M-{original['id']}.\n", encoding="utf-8")
             tmp_digest.replace(digest_path)
-            status_code, status_payload = srv.call("GET", "/api/away/status", headers=headers)
-            status_during_http["code"] = status_code
-            status_during_http["payload"] = status_payload
 
         def capture(text, operation, parent_handle):
             captures.append((operation, parent_handle))
@@ -483,23 +505,34 @@ def test_app_away_set_canonicalizes_uuid_forms_through_real_adapter_and_catch_up
         assert released["control"]["door"] == expected_door
         assert released_msg["author_kind"] == "app_notice"
         assert descriptor_row["ok"] is True
-        assert starts == [f"hold-manager-writer:{expected_operation}:{release_rev}:0:m1"]
-        assert parsed == [{
-            "operation": expected_operation, "revision": release_rev, "chunk": 0,
-            "phase": "m1", "covered_seq": None,
-        }]
+        assert starts == [
+            f"hold-manager-writer:{expected_operation}:{release_rev}:0:m1",
+            f"hold-manager-writer:{expected_operation}:{release_rev}:dan:m1",
+        ]
+        assert parsed == [
+            {
+                "operation": expected_operation, "revision": release_rev, "chunk": 0,
+                "phase": "m1", "covered_seq": None,
+            },
+            {
+                "operation": expected_operation, "revision": release_rev, "chunk": "dan",
+                "phase": "m1", "covered_seq": None,
+            },
+        ]
         assert status_during_http["code"] == 200
         writers_during = status_during_http["payload"]["data"]["writers"]["data"]
-        assert len(writers_during) == 1
+        assert len(writers_during) == 2
+        assert [w["chunk"] for w in writers_during] == [0, "dan"]
         assert writers_during[0]["operation"] == expected_operation
         assert writers_during[0]["revision"] == release_rev
-        assert writers_during[0]["chunk"] == 0
         assert writers_during[0]["m1"]["key"] == starts[0]
+        assert writers_during[1]["m1"]["key"] == starts[1]
         assert result["ok"] is True and result["code"] == 0 and result["created"] is True
         assert captures == [(expected_operation, PRIMARY_SOCKET)]
         assert report_row["ok"] is True and report_row["data"]["ref"] == "[ap:REPORT]"
         assert report_row["data"]["state"] == "waiting"
-        assert status_after_code == 200 and len(status_after["data"]["writers"]["data"]) == 1
+        assert status_after_code == 200 and len(status_after["data"]["writers"]["data"]) == 2
+        assert [w["chunk"] for w in status_after["data"]["writers"]["data"]] == [0, "dan"]
         assert status_after["data"]["report_message"]["data"]["key"] == f"catch-up:{expected_operation}"
         assert original_after["state"] == "waiting"
     finally:

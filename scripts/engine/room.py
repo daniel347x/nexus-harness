@@ -249,6 +249,50 @@ def _epoch_seconds(value: Any) -> float | None:
     return fval / 1000.0 if fval > 1e11 else fval
 
 
+def _timestamp_epoch(value: Any) -> float | None:
+    numeric = _epoch_seconds(value)
+    if numeric is not None:
+        return numeric
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        moment = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
+
+
+def _undrained_live_input_turn(
+    data: dict[str, Any],
+    sess_row: Mapping[str, Any],
+    msg_gen: int,
+    *,
+    source: str,
+    note: str | None = None,
+) -> None:
+    data["source"] = source
+    sess_gen = sess_row["generation"]
+    if isinstance(sess_gen, bool) or not isinstance(sess_gen, int) or sess_gen != msg_gen:
+        reason = (
+            f"generation {msg_gen} does not match current session generation "
+            f"{sess_gen!r} without a recorded drain"
+        )
+        data["reason"] = f"{reason}; {note}" if note else reason
+        return
+    proc_state = read_process(sess_row["pid"], sess_row["pid_start"], sess_row["boot_id"])
+    if proc_state == "alive":
+        data["state"] = "turn_open"
+        if note:
+            data["reason"] = note
+    else:
+        reason = f"generation {msg_gen} process is {proc_state} without a recorded drain"
+        data["reason"] = f"{reason}; {note}" if note else reason
+
+
 def _format_neon_reply_error(reply_error: Any) -> dict[str, Any]:
     return {
         "type": "neon_reply_error",
@@ -2134,18 +2178,117 @@ class Room:
         elif not isinstance(drained_gen, bool) and isinstance(drained_gen, int) and drained_gen >= msg_gen:
             data.update(state="turn_ended", source="generation_drained", outcome="ended_without_reply")
         else:
-            data["source"] = "neon_live"
-            if isinstance(sess_gen, bool) or not isinstance(sess_gen, int) or sess_gen != msg_gen:
-                data["reason"] = (
-                    f"generation {msg_gen} does not match current session generation "
-                    f"{sess_gen!r} without a recorded drain"
+            _undrained_live_input_turn(data, sess_row, msg_gen, source="neon_live")
+        return self._answer(data=data)
+
+    # @beacon[
+    #   id=engine-room@Room.claude_input_turn,
+    #   slice_labels=opc-room-api,opc-claude-host-sessions,opc-away,
+    #   kind=ast,
+    #   comment=Read-only single-input Claude turn state by message_id: reads messages/sessions PKs plus transcript_path in one snapshot, refuses non-Claude engines, then off-snapshot checks drained_generation >= message.generation, claude_records.read_conversation(transcript_path) for the first main-chain assistant terminal stop_reason after native_id, or the shared undrained I-9 live branch (preserving transcript absence/read errors in reason).,
+    # ]
+    @_query
+    def claude_input_turn(self, message_id: int | str) -> dict[str, Any]:
+        """Read one Claude input's drain or transcript turn-end fact, checking undrained liveness off-snapshot."""
+        import claude_records
+
+        mid = _parse_message_id(message_id)
+        sess_row = None
+        with self.store.read_snapshot() as snap:
+            rows = snap.read(
+                "SELECT id, state, passed_to, native_id, generation FROM messages WHERE id = ?",
+                (mid,),
+            )
+            if not rows:
+                return self._answer(error=("not_found", f"message M-{mid} not found"))
+            row = rows[0]
+            if row["passed_to"]:
+                sess_rows = snap.read(
+                    "SELECT id, engine, generation, drained_generation, pid, pid_start, boot_id, transcript_path "
+                    "FROM sessions WHERE id = ?",
+                    (row["passed_to"],),
                 )
+                if sess_rows:
+                    sess_row = sess_rows[0]
+
+        if sess_row is not None and sess_row["engine"] != "claude":
+            return self._answer(error=(
+                "invalid_argument",
+                f"message M-{mid} targets engine {sess_row['engine']!r}, not 'claude'",
+            ))
+
+        data = {
+            "message_id": mid,
+            "session_id": row["passed_to"],
+            "native_id": row["native_id"],
+            "generation": row["generation"],
+            "message_state": row["state"],
+            "state": "not_known",
+            "source": "message_state",
+            "outcome": None,
+            "replied_at": None,
+            "error": None,
+            "reason": None,
+        }
+        if row["state"] != "passed":
+            data["reason"] = f"message state is {row['state']!r}, not 'passed'"
+        elif not row["passed_to"]:
+            data["reason"] = "message has no passed_to session"
+        elif sess_row is None:
+            data["reason"] = f"passed_to session {row['passed_to']!r} has no session row"
+        elif isinstance(row["generation"], bool) or not isinstance(row["generation"], int):
+            data["reason"] = "message has no generation"
+        elif not isinstance(row["native_id"], str) or not row["native_id"]:
+            data["reason"] = "message has no native_id"
+        if data["reason"] is not None:
+            return self._answer(data=data)
+
+        msg_gen = int(row["generation"])
+        drained_gen = sess_row["drained_generation"]
+        if not isinstance(drained_gen, bool) and isinstance(drained_gen, int) and drained_gen >= msg_gen:
+            data.update(state="turn_ended", source="generation_drained", outcome="ended_without_reply")
+            return self._answer(data=data)
+
+        transcript_path = sess_row["transcript_path"]
+        transcript_note: str | None = None
+        if not isinstance(transcript_path, str) or not transcript_path.strip():
+            transcript_note = "session has no recorded transcript_path"
+        else:
+            try:
+                conv = claude_records.read_conversation(transcript_path)
+            except (claude_records.ClaudeRecordError, OSError) as exc:
+                transcript_note = str(exc) or type(exc).__name__
             else:
-                proc_state = read_process(sess_row["pid"], sess_row["pid_start"], sess_row["boot_id"])
-                if proc_state == "alive":
-                    data["state"] = "turn_open"
+                items = conv.get("items") or ()
+                target_idx: int | None = None
+                for idx, item in enumerate(items):
+                    if isinstance(item, Mapping) and item.get("id") == row["native_id"]:
+                        target_idx = idx
+                        break
+                if target_idx is None:
+                    transcript_note = f"native_id {row['native_id']!r} not found in transcript"
                 else:
-                    data["reason"] = f"generation {msg_gen} process is {proc_state} without a recorded drain"
+                    for later in items[target_idx + 1:]:
+                        if (
+                            isinstance(later, Mapping)
+                            and later.get("kind") == "assistant"
+                            and not later.get("is_sidechain")
+                        ):
+                            stop_reason = later.get("stop_reason")
+                            if (
+                                isinstance(stop_reason, str)
+                                and stop_reason
+                                and stop_reason not in ("tool_use", "pause_turn")
+                            ):
+                                data.update(
+                                    state="turn_ended",
+                                    source="claude_transcript",
+                                    outcome=stop_reason,
+                                    replied_at=_timestamp_epoch(later.get("timestamp")),
+                                )
+                                return self._answer(data=data)
+
+        _undrained_live_input_turn(data, sess_row, msg_gen, source="claude_live", note=transcript_note)
         return self._answer(data=data)
 
     @staticmethod

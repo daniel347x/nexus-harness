@@ -3390,7 +3390,8 @@ outside. It is one control and one reading: `away-mode.js` names that item to th
 
 **Hold** and **Release** use CLASS_A `POST /api/away/set` with exactly
 `{hold:boolean, requestId:string}`. Hold uses the UUID as its operation; Release reads the
-current operation fresh and calls the shared release act. **Retry** is offered only for a fresh,
+current operation fresh and calls the shared release act, bringing Dan's Simple English report
+with a link to the full record. **Retry** is offered only for a fresh,
 reportless Catching up reading and posts exactly `{operation, expectedRevision}` to CLASS_A
 `/api/away/retry`. The one product adapter calls `ManagerAway.retry_catch_up`; a stale revision
 refuses rather than starting another writer. A returned control revision is an act receipt,

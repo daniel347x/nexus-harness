@@ -254,7 +254,8 @@ manager = "system"
 class = "on_demand_job"
 halt_class = "pause"
 # Writer inputs use hold-manager-writer:<operation>:<revision>:<chunk>:m1 or
-# hold-manager-writer:<operation>:<revision>:<chunk>:continue:<covered_seq>.
+# hold-manager-writer:<operation>:<revision>:<chunk>:continue:<covered_seq>,
+# where <chunk> is a non-negative integer chunk number or the literal 'dan' for Dan's report writer.
 # oc_away owns their grammar; the shared unique message key owns idempotence.
 
 [[non_session_actors]]
