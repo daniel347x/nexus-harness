@@ -208,3 +208,101 @@ def test_install_unit_writes_the_tracked_template_with_the_canonical_source_entr
     text = (snap_dir / S.UNIT).read_text(encoding="utf-8")
     assert f'ExecStart=/bin/bash "{checkout}/scripts/source_entry.sh"' in text
     assert str(snap) not in text
+
+
+def test_p6_phone_links_serves_strictly_from_room_report_artifact_path_with_zero_artifact_dir(tmp_path, monkeypatch):
+    """P6 ([ap:T97NBK] rev 2 R2/§4): /r/<ID>/ reads strictly Store.reader -> Room.report(ident).artifact_path."""
+    from pathlib import Path
+    from engine.prog.reports import ReportsStore
+    from engine.state import schema as state_schema
+    import engine.store as engine_store
+    from engine.store import Store
+
+    # Source contract: artifact_dir is completely absent from phone_links_server.py.
+    source_text = Path(S.__file__).read_text(encoding="utf-8")
+    assert "artifact_dir" not in source_text
+
+    repo = tmp_path / "nexus-data"
+    (repo / ".git").mkdir(parents=True)
+    # Tracked reports on disk: legacy, C-lite program (+ asset), C-lite standalone.
+    leg_dir = repo / "programs/2026/11/28--PROG01--old/artifacts/LEG001"
+    prg_dir = repo / "reports/programs/PROG01--demo/202612/PRG001"
+    std_dir = repo / "reports/standalone/202612/STD001"
+    unrow_dir = repo / "reports/2026/11/UNROW1"
+    slice_dir = repo / "beacon-slices"
+    for d in (leg_dir, prg_dir / "img", std_dir, unrow_dir, slice_dir):
+        d.mkdir(parents=True)
+    (leg_dir / "index.html").write_text("<title>Legacy</title>[ap:LEG001]", encoding="utf-8")
+    (prg_dir / "index.html").write_text("<title>Program</title>[ap:PRG001]", encoding="utf-8")
+    (prg_dir / "img/a.svg").write_text("<svg/>", encoding="utf-8")
+    (std_dir / "index.html").write_text("<title>Standalone</title>[ap:STD001]", encoding="utf-8")
+    (unrow_dir / "index.html").write_text("<title>Unrowed</title>[ap:UNROW1]", encoding="utf-8")
+    (slice_dir / "x.html").write_text("<title>Slice</title>", encoding="utf-8")
+    (repo / "secret.txt").write_text("never served", encoding="utf-8")
+    (prg_dir / "escape.txt").symlink_to(repo / "secret.txt")
+
+    settings = tmp_path / "export.json"
+    settings.write_text(json.dumps({"repository": str(repo)}), encoding="utf-8")
+    monkeypatch.setattr(S.oc_export, "DEFAULT_SETTINGS_PATH", settings)
+
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    monkeypatch.setenv("OC_ENGINE_DIR", str(engine_dir))
+    db_path = engine_dir / "engine.sqlite3"
+    with Store.open(db_path, create=True) as store:
+        state_schema.ensure(store)
+        ReportsStore(store)
+        with store.write("prog") as tx:
+            tx.execute(
+                "INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, artifact_path, created_at, landed_at, version) "
+                "VALUES ('[ap:LEG001]', 'Legacy', '[ap:PROG01]', 'stop', 'landed', "
+                "'programs/2026/11/28--PROG01--old/artifacts/LEG001/index.html', 1796000000.0, 1796000100.0, 1)"
+            )
+            tx.execute(
+                "INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, artifact_path, created_at, landed_at, version, report_kind, repository) "
+                "VALUES ('[ap:PRG001]', 'Prog', '[ap:PROG01]', 'stop', 'landed', "
+                "'reports/programs/PROG01--demo/202612/PRG001/index.html', 1796000000.0, 1796000100.0, 1, 'program', 'nexus-data')"
+            )
+            tx.execute(
+                "INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, artifact_path, created_at, landed_at, version, report_kind, repository) "
+                "VALUES ('[ap:STD001]', 'Std', NULL, 'request', 'landed', "
+                "'reports/standalone/202612/STD001/index.html', 1796000000.0, 1796000100.0, 1, 'standalone', 'nexus-data')"
+            )
+            tx.execute(
+                "INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, artifact_path, created_at, version) "
+                "VALUES ('[ap:OPEN01]', 'Open null path', NULL, 'request', 'open', NULL, 1796000000.0, 1)"
+            )
+
+    old = tmp_path / "phone-links"
+    old.mkdir()
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(S.Handler, directory=str(old)))
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    srv = {"port": httpd.server_address[1]}
+    try:
+        # 200 OK for tracked legacy, program (+ asset), standalone.
+        assert get(srv, "/r/LEG001/")[0] == 200
+        assert get(srv, "/r/PRG001/")[0] == 200
+        st_svg, hdr_svg, body_svg = get(srv, "/r/PRG001/img/a.svg")
+        assert (st_svg, hdr_svg["Content-type"], body_svg) == (200, "image/svg+xml", b"<svg/>")
+        assert get(srv, "/r/STD001/")[0] == 200
+
+        # 404 for unrowed disk files, beacon-slices, symlink/.. escapes, and NULL artifact_path.
+        assert get(srv, "/r/UNROW1/")[0] == 404
+        assert get(srv, "/r/OPEN01/")[0] == 404
+        assert get(srv, "/r/PRG001/escape.txt")[0] == 404
+        assert get(srv, "/r/PRG001/../../../../secret.txt")[0] == 404
+        assert get(srv, "/r/PRG001/../../../../beacon-slices/x.html")[0] == 404
+
+        # 503 under exclusive maintenance.lock (store_maintenance).
+        with Store.open(db_path, exclusive=True):
+            assert get(srv, "/r/PRG001/")[0] == 503
+
+        # 503 under stale reader build.
+        with monkeypatch.context() as mp:
+            mp.setitem(engine_store.SCHEMA_CODE_VERSIONS, "prog.reports", (0, "kept"))
+            assert get(srv, "/r/PRG001/")[0] == 503
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+

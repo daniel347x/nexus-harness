@@ -1622,3 +1622,109 @@ def test_proof9_reuse_emits_distinct_brief_key_and_starts_fresh_writer_via_real_
     assert seat_r2_retry['session'] == s2
     assert len(fake_host.calls) == 2
 
+
+# ----------------------------------------------------------------------------- Step 2 (Option C-lite) proofs P3 & P4 ([ap:T97NBK] rev 2)
+
+def test_p3_kind_program_path_provenance_and_promotion_immunity(world):
+    """P3 ([ap:T97NBK] §4): --kind program lands at reports/programs/<folder_name>/<YYYYMM>/<ID>/index.html,
+    records report_kind/repository/socket_ap/session_id/artifact_path at open, leaves programs/ empty, and survives promote."""
+    from engine.state import programs as state_programs
+
+    store = world['store']
+    repo = world['repo']
+    with store.write('state') as tx:
+        tx.execute("UPDATE sessions SET socket = '[ap:SOCK01]' WHERE id = 'ses_taker'")
+        tx.execute(
+            "INSERT INTO sessions(id, engine, role, seat, holds_seat, covered_seq, close_on_done, live_state) "
+            "VALUES ('ses_progaa_lead', 'opencode', 'conductor', 'program:[ap:PROGAA]', 1, 0, 0, 'running')"
+        )
+
+    opened(world, kind='program', program='[ap:PROGAA]', trigger='stop', brief='First program report.')
+    expected_rel = 'reports/programs/PROGAA--a-scratch-program/202611/RPT001/index.html'
+    expected_dir = repo.path / 'reports/programs/PROGAA--a-scratch-program/202611/RPT001'
+    assert expected_dir.is_dir()
+    assert not (repo.path / 'programs').exists()
+
+    row = report_row(world, 'RPT001')
+    assert row['report_kind'] == 'program'
+    assert row['repository'] == 'nexus-data'
+    assert row['socket_ap'] == '[ap:SOCK01]'
+    assert row['session_id'] == 'ses_taker'
+    assert row['artifact_path'] == expected_rel
+
+    (expected_dir / 'index.html').write_text(
+        PAGE.format('RPT001') + '<section id="lead">Program report lead.</section>', encoding='utf-8'
+    )
+    land_lines = landed(world, 'RPT001')
+    assert any(line.startswith('commit   ') and line != 'commit   none' for line in land_lines)
+    assert not (repo.path / 'programs').exists()
+
+    # Promote [ap:PROGAA] with a brand new title: first report stays untouched, second uses the SAME birth folder_name.
+    with store.write('state') as tx:
+        state_programs.promote(tx, id='[ap:PROGAA]', title='Brand new title', caller='ses_progaa_lead')
+    assert report_row(world, 'RPT001')['artifact_path'] == expected_rel
+
+    opened(world, kind='program', program='[ap:PROGAA]', trigger='wave', brief='Second program report.')
+    expected_rel2 = 'reports/programs/PROGAA--a-scratch-program/202611/RPT002/index.html'
+    assert (repo.path / 'reports/programs/PROGAA--a-scratch-program/202611/RPT002').is_dir()
+    assert report_row(world, 'RPT002')['artifact_path'] == expected_rel2
+
+
+def test_p4_kind_standalone_required_kind_and_historical_reuse_preserves_null(world):
+    """P4 ([ap:T97NBK] §4): --kind standalone path, required --kind on new reports, forbidden combos, NULL reuse."""
+    store = world['store']
+    repo = world['repo']
+
+    # 1. --kind standalone creates reports/standalone/<YYYYMM>/<ID>/index.html with report_kind='standalone', home_program=NULL.
+    opened(world, kind='standalone', about='[ap:SUBJ01]', program=None, trigger='request', brief='Standalone brief.')
+    expected_dir = repo.path / 'reports/standalone/202611/RPT001'
+    assert expected_dir.is_dir()
+    row = report_row(world, 'RPT001')
+    assert row['report_kind'] == 'standalone'
+    assert row['home_program'] is None
+    assert row['repository'] == 'nexus-data'
+    assert row['artifact_path'] == 'reports/standalone/202611/RPT001/index.html'
+
+    # 2. Forbidden combos and omitted --kind on new reports refuse before capture or DB write.
+    rows_before = store.read('SELECT COUNT(*) FROM prog_reports')[0][0]
+    for bad_kw in (
+        dict(kind='standalone', program='[ap:PROGAA]', trigger='request'),
+        dict(kind='standalone', program=None, trigger='stop'),
+        dict(kind=None, program='[ap:PROGAA]', trigger='stop'),
+        dict(kind=None, program=None, trigger='request'),
+        dict(kind='beacon_slice', program=None, trigger='request'),
+    ):
+        world['pages'].calls.clear()
+        with pytest.raises(H.Refused):
+            opened(world, about='[ap:SUBJ01]', brief='Must refuse.', **bad_kw)
+        assert not world['pages'].writes()
+    assert store.read('SELECT COUNT(*) FROM prog_reports')[0][0] == rows_before
+
+    # 3. Historical pre-v2 row with report_kind=NULL: --reuse preserves NULL and existing folder without backfill.
+    hist_ap = '[ap:HIST99]'
+    hist_dir = repo.path / 'reports/2026/11/HIST99'
+    hist_dir.mkdir(parents=True)
+    world['pages'].notes[hist_ap] = (
+        '**HTML report** · being written since 2026-11-28 17:00 · opened by ses_taker · trigger: request\n'
+        'Home → no home program\n\nBody.'
+    )
+    with store.write('prog') as tx:
+        tx.execute(
+            "INSERT INTO prog_reports(report_ap, title, home_program, about_ref, trigger_kind, state, created_at, version) "
+            "VALUES (?, 'Legacy loose', NULL, '[ap:SUBJ01]', 'request', 'open', ?, 1)",
+            (hist_ap, T0),
+        )
+    opened(world, kind=None, program=None, trigger='request', brief='Reuse historical.', reuse=hist_ap)
+    reused = ReportsStore.get_report(store, hist_ap)
+    assert reused['report_kind'] is None
+    assert reused['repository'] is None
+    assert reused['artifact_path'] is None
+    assert Room.over(store).report(hist_ap)['data']['report_kind'] == 'not_recorded'
+
+    # Passing --kind on historical NULL reuse refuses report_kind_conflict with zero writes.
+    world['pages'].calls.clear()
+    with pytest.raises(H.Refused, match='report_kind_conflict'):
+        opened(world, kind='standalone', program=None, trigger='request', brief='Bad backfill.', reuse=hist_ap)
+    assert not world['pages'].writes()
+
+

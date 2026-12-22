@@ -1185,3 +1185,20 @@ def test_resolve_report_parent_and_report_folder_manifest_first_opt_out_and_dock
     # Existing artifact_dir wins even when program is now opted out or changed.
     assert E.report_folder(repo, "RPT101", program=opted_out, program_kind="full", now=T0, create=True) == created
 
+
+def test_p7_repo_move_drops_dash_k_and_fails_closed_on_conflict(world):
+    """P7 ([ap:T97NBK] §4): Repo.move drops -k so move collisions raise GitError instead of silently skipping."""
+    from oc_export_git import GitError
+
+    repo = world["repo"]
+    src = "programs/2026/12/quick/18--P--s"
+    dst = "programs/2026/12/18--P--s"
+    repo.write(f"{src}/PROGRAM.md", b"# quick program\n")
+    repo.write(f"{dst}/PROGRAM.md", b"# colliding destination\n")
+    repo.add([f"{src}/PROGRAM.md", f"{dst}/PROGRAM.md"])
+    repo.commit("Seed colliding src and dst\n")
+
+    with pytest.raises(GitError):
+        repo.move(src, dst)
+
+

@@ -466,3 +466,40 @@ def test_claim_quotation_cannot_verify_pasted_words_in_the_named_turn(tmp_path):
     assert l45.quote.check(text, db.doc_text("h:fixture#turn¶0"))
     assert not l45.verified_quote(db, text, "h:fixture#turn¶0")
     db.close()
+
+
+def test_p8_l3_nexus_excludes_artifacts_markdown_while_keeping_html_reports(tmp_path):
+    """P8 ([ap:T97NBK] §4): l3_nexus._record_path and ingest exclude /artifacts/*.md while keeping HTML & normal MD."""
+    for excluded in (
+        "programs/2026/12/18--P--s/artifacts/notes.md",
+        "programs/2026/12/18--P--s/artifacts/RPT001/extra.md",
+        "docks/D1--d/artifacts/a.md",
+    ):
+        assert l3._record_path(excluded) is False
+
+    for admitted in (
+        "programs/2026/12/18--P--s/PROGRAM.md",
+        "programs/2026/12/18--P--s/artifacts/RPT001/index.html",
+        "reports/programs/P--s/202612/RPT002/index.html",
+        "reports/standalone/202612/RPT003/index.html",
+    ):
+        assert l3._record_path(admitted) is True
+
+    db = store.open_index(tmp_path / "index.sqlite3")
+    repo = fixture_repo(tmp_path)
+    commit(repo, {
+        "programs/2026/12/18--P--s/PROGRAM.md": header() + "# [ap:ROOTAP] PROGRAM · Demo\n\nReal program body.",
+        "programs/2026/12/18--P--s/artifacts/notes.md": "# Attachment note\n\nMust not be indexed.",
+        "programs/2026/12/18--P--s/artifacts/RPT001/extra.md": "# Report sidecar md\n\nMust not be indexed.",
+        "reports/programs/P--s/202612/RPT002/index.html": "<html><title>Prog Rpt</title><h1>Program report</h1><p>Body.</p></html>",
+        "reports/standalone/202612/RPT003/index.html": "<html><title>Std Rpt</title><h1>Standalone report</h1><p>Body.</p></html>",
+    })
+    l3.ingest(args(db), config(repo), wf=FakeWF([]), room=FakeRoom())
+    paths = {row[0] for row in db.execute("SELECT path FROM docs WHERE level=3").fetchall()}
+    assert "programs/2026/12/18--P--s/PROGRAM.md" in paths
+    assert "reports/programs/P--s/202612/RPT002/index.html" in paths
+    assert "reports/standalone/202612/RPT003/index.html" in paths
+    assert "programs/2026/12/18--P--s/artifacts/notes.md" not in paths
+    assert "programs/2026/12/18--P--s/artifacts/RPT001/extra.md" not in paths
+    db.close()
+
