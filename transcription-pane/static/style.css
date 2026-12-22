@@ -267,8 +267,8 @@ body.claude-mode #claude-viewer { display: flex; min-width: 0; min-height: 600px
    off that frame goes, as does the editor with ✎ and ⚙ off. */
 /* All seven stay available in a narrow CodeNomad split too: wrap the buttons, never widen the page or hide an action. */
 .pane-toggles { display: inline-flex; flex-wrap: wrap; max-width: 100%; gap: 3px; }
-/* 💾 Desktop backup warning (backup-warning.js): compact amber item right of #pane-toggles, taking no extra
-   header height; clicking expands the full amber .claude-login-warning in a fixed overlay over the panes. */
+/* Desktop title-bar items (titlebar-item.js: away-mode, page-source, backup-warning, native-warning): compact amber
+   buttons right of #pane-toggles taking no extra header height; clicking expands a solid amber overlay over the panes. */
 .backup-warning-bar { position: relative; display: inline-flex; align-items: center; flex: none; max-width: 100%; }
 .backup-warning-bar[hidden], .backup-warning-panel[hidden] { display: none; }
 .backup-warning-toggle {
@@ -283,15 +283,43 @@ body.claude-mode #claude-viewer { display: flex; min-width: 0; min-height: 600px
 .backup-warning-panel {
   position: fixed; z-index: 55; top: 44px; left: 12px;
   width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 60px); overflow-y: auto;
-  border-radius: 8px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58);
+  padding: 10px 12px; border: 2px solid #b3813d; border-radius: 8px;
+  background: #352713; color: #fff0cf;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58);
 }
 .backup-warning-panel .claude-login-warning {
-  width: 100%; align-items: flex-start; padding: 8px 10px; gap: 6px 12px;
+  width: 100%; align-items: flex-start; padding: 0; border: 0; border-radius: 0; gap: 6px 12px;
 }
 .backup-warning-panel .claude-login-warning code {
   padding: 2px 6px; border-radius: 4px; background: rgba(0, 0, 0, 0.35);
   border: 1px solid rgba(234, 179, 92, 0.45); color: #fff6e0;
   font: 12px/1.35 ui-monospace, Consolas, monospace; user-select: text;
+}
+.backup-warning-panel .away-reading {
+  display: flex; flex-direction: column; gap: 6px;
+}
+.backup-warning-panel .away-reading-title { font-size: 14px; line-height: 1.35; }
+.backup-warning-panel .away-reading-line { font-size: 13px; line-height: 1.4; }
+.backup-warning-panel .away-reading-notice {
+  padding: 6px 8px; border-radius: 6px; font-size: 13px; line-height: 1.4;
+  background: rgba(0, 0, 0, 0.28); border: 1px solid rgba(234, 179, 92, 0.45);
+}
+.backup-warning-panel .away-reading-actions { margin-top: 2px; }
+.backup-warning-panel .away-reading-actions:empty { display: none; }
+.backup-warning-panel .away-action-btn {
+  padding: 5px 14px; font-weight: 600;
+  border: 1px solid #eab35c; background: #593611; color: #fff7e6;
+}
+.backup-warning-panel .away-action-btn:hover { background: #784613; border-color: #ffcc73; }
+.backup-warning-panel .away-action-btn:focus-visible { outline: 2px solid #ffcc73; outline-offset: 1px; }
+.backup-warning-panel .away-reading-details {
+  margin-top: 2px; border-top: 1px solid rgba(234, 179, 92, 0.35); padding-top: 6px;
+}
+.backup-warning-panel .away-reading-details > summary { color: rgba(255, 240, 207, 0.82); }
+.backup-warning-panel .away-reading-details > pre {
+  margin: 6px 0 0; padding: 8px 10px; border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(234, 179, 92, 0.35);
+  color: #fff6e0; font: 12px/1.4 ui-monospace, Consolas, monospace;
 }
 /* Pane titles, Claude mode only: each desktop pane opens with one small, bright, bold title and a thin rule across the pane
    under it, Dictation's and Tool's here, the sessions frame's four the same in sessions.css (.pane-title). */

@@ -128,24 +128,29 @@
     function paint(view) {
       caption = view.title;
       const row = doc.createElement('div');
+      row.className = 'away-reading';
       row.setAttribute('data-away-reading', '');
       row.style.cssText = 'white-space:normal;overflow-wrap:anywhere;';
       const heading = doc.createElement('strong');
+      heading.className = 'away-reading-title';
       heading.textContent = view.title;
       row.append(heading);
       for (const text of view.lines) {
         const line = doc.createElement('div');
+        line.className = 'away-reading-line';
         line.textContent = text;
         row.append(line);
       }
       if (notice) {
         const result = doc.createElement('div');
+        result.className = 'away-reading-notice';
         result.setAttribute('data-away-action-result','');
         result.textContent = notice;
         row.append(result);
       }
       if (current) {
         const actions = doc.createElement('div');
+        actions.className = 'away-reading-actions';
         actions.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;';
         const name = current.mode === 'not_holding' ? 'hold' : current.mode === 'holding' ? 'release'
           : current.report === null && Number.isInteger(current.revision) && current.revision > 0
@@ -153,6 +158,7 @@
         if (name) {
           const button = doc.createElement('button');
           button.type = 'button';
+          button.className = 'away-action-btn';
           button.textContent = {hold:'Hold',release:'Release',retry:'Retry'}[name];
           button.setAttribute('data-away-action',name);
           button.addEventListener('click', () => { void act(name); });
@@ -162,6 +168,7 @@
       }
       if (view.diagnostics.length) {
         const details = doc.createElement('details'), summary = doc.createElement('summary'), body = doc.createElement('pre');
+        details.className = 'away-reading-details';
         summary.textContent = 'Source details';
         body.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;';
         body.textContent = view.diagnostics.join('\n\n');
