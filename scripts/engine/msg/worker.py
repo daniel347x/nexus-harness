@@ -668,7 +668,7 @@ evaluate_wake = state_messages.evaluate_wake
 #   id=msg@check_claim_predicates,
 #   slice_labels=opc-mail,opc-away,
 #   kind=ast,
-#   comment=Every claim predicate in its existing order: away_internal first, supersession, recipient close/idle/first-input/native gates, X21 and one passing row, X11, evaluate_wake, ManagerAway.delivery_hold, step 11 O(1) FloodGuard.delivery_hold, and step 12 FIFO per literal address delegating held-target bypass to FloodGuard.waiting_exempt_rows (zero exemption SQL here).,
+#   comment=Every claim predicate in its existing order: away_internal first, supersession, recipient close/idle/first-input/native gates, X21 and one passing row, X11, evaluate_wake, ManagerAway.delivery_hold, step 11 O(1) FloodGuard.delivery_hold, and step 12 FIFO per literal address skipping every away-held row for every candidate (a held row never blocks another row) and delegating flood-held bypass to FloodGuard.waiting_exempt_rows (zero exemption SQL here).,
 # ]
 def check_claim_predicates(
     tx: Any,
@@ -775,8 +775,6 @@ def check_claim_predicates(
     if flood_hold != "none":
         return False, flood_hold, None, None, None
 
-    bypass = root["key"].startswith(("emergency:", "catch-up:"))
-
     # Step 12: FIFO per address and delivery class on Neon: a held queue must not strand a steer.
     # The holder's own seat_input still leads all other messages.
     # Under an active flood hold, exempt rows check only earlier exempt rows via FloodGuard.waiting_exempt_rows.
@@ -804,7 +802,7 @@ def check_claim_predicates(
         for erow in earlier_rows:
             if erow["kind"] == "away":
                 continue
-            if bypass and ManagerAway.delivery_hold(tx, erow) != "none":
+            if ManagerAway.delivery_hold(tx, erow) != "none":
                 continue
             if engine == "antigravity" and row["delivery"] == "steer" and erow["delivery"] == "queue":
                 continue
@@ -1094,7 +1092,7 @@ def _maybe_carry_on_holder_change(
 #   id=msg@_record_passed,
 #   slice_labels=opc-mail,opc-away,
 #   kind=ast,
-#   comment=The one passed transition for pass_one, settle_one and Mail.step._settle_neon, under each caller's witness CAS. A catch-up report to the current role:primary holder first passes its waiting members and aliases, then itself last with the highest sequence, and completes the control; then the holder-change carry.,
+#   comment=The one passed transition for pass_one, settle_one and Mail.step._settle_neon, under each caller's witness CAS. For catch-up:<op>:dan to the current role:primary holder, Dan's report passes alone (zero members) and ends the hold via ManagerAway.complete; for catch-up:<op>, waiting members and aliases pass first, the record message passes last with the highest sequence, and complete ends any matching catching_up control; then the holder-change carry.,
 # ]
 def _record_passed(tx, *, row, passed_to, cas, now):
     """Record one witness-proven outcome and any batch block atomically; no native witness is copied."""

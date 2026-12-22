@@ -4484,7 +4484,7 @@ class Room:
     #   id=engine-room@Room.manager_away,
     #   slice_labels=opc-room-api,opc-away,
     #   kind=ast,
-    #   comment=App/CLI status of the explicit hold: current mode, operation, away_since, held_count and arrived_since_release via the shared ManagerAway.is_held_now rule at self.clock() (matching ManagerAway.begin_catch_up), active descriptor and report by key, pending_batch_aliases via delivery_hold, and control revision, control_id, control_sender and control_created_at (None when never held); no presence or deliverability inference.,
+    #   comment=App/CLI status of the explicit hold: current mode, operation, away_since, held_count and arrived_since_release via the shared ManagerAway.is_held_now rule at self.clock() (matching ManagerAway.begin_catch_up), active descriptor and report by key, pending_batch_aliases via delivery_hold, pending release record via ManagerAway.pending_record, and control revision, control_id, control_sender and control_created_at (None when never held); no presence or deliverability inference.,
     # ]
     @_query
     def manager_away(self, *, tx: Any = None) -> dict[str, Any]:
@@ -4527,6 +4527,7 @@ class Room:
                     and ManagerAway.delivery_hold(reader, row) == "batch_alias_pending"
                     for row in waiting
                 ),
+                "record": ManagerAway.pending_record(reader),
             })
         if tx is not None:
             return run(tx)

@@ -202,51 +202,51 @@ def test_report_parent_unavailable_is_terminal_without_capture(
             dan_path.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
             with store_arg.write("state") as tx:
                 tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dm1["to"],))
-            if case == "no_holder":
-                with store_arg.write("state") as tx:
-                    tx.execute("UPDATE sessions SET holds_seat=0 WHERE id='ses-primary'")
-            elif case == "seat_reader_error":
-                monkeypatch.setattr(
-                    Room, "seat",
-                    lambda self, seat_name, **k: {"ok": False, "code": "unknown_coverage", "message": "Exact seat reader refusal"},
-                )
-            elif case == "session_not_found":
-                def missing_session(self, sid, **k):
-                    if sid == "ses-primary":
-                        return {"ok": False, "code": "not_found", "message": f"session not found: {sid}"}
-                    return real_session(self, sid, **k)
-                monkeypatch.setattr(Room, "session", missing_session)
-            elif case == "session_reader_error":
-                def failed_session(self, sid, **k):
-                    if sid == "ses-primary":
-                        return {"ok": False, "code": "unknown_coverage", "message": "Exact session reader refusal"}
-                    return real_session(self, sid, **k)
-                monkeypatch.setattr(Room, "session", failed_session)
-            elif case == "socket_none":
-                _set_socket(store_arg, "ses-primary", None)
-            elif case == "socket_absent":
-                def no_socket_key(self, sid, **k):
-                    ans = real_session(self, sid, **k)
-                    if sid == "ses-primary" and ans["ok"]:
-                        ans["data"].pop("socket", None)
-                    return ans
-                monkeypatch.setattr(Room, "session", no_socket_key)
-            elif case == "socket_empty":
-                _set_socket(store_arg, "ses-primary", "")
-            elif case == "socket_whitespace":
-                _set_socket(store_arg, "ses-primary", "   \t\n  ")
-            elif case == "socket_non_string":
-                def bad_socket_type(self, sid, **k):
-                    ans = real_session(self, sid, **k)
-                    if sid == "ses-primary" and ans["ok"]:
-                        ans["data"]["socket"] = 12345
-                    return ans
-                monkeypatch.setattr(Room, "session", bad_socket_type)
             return
         m1 = _m1(store_arg, product)
         (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n")
         with store_arg.write("state") as tx:
             tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+        if case == "no_holder":
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET holds_seat=0 WHERE id='ses-primary'")
+        elif case == "seat_reader_error":
+            monkeypatch.setattr(
+                Room, "seat",
+                lambda self, seat_name, **k: {"ok": False, "code": "unknown_coverage", "message": "Exact seat reader refusal"},
+            )
+        elif case == "session_not_found":
+            def missing_session(self, sid, **k):
+                if sid == "ses-primary":
+                    return {"ok": False, "code": "not_found", "message": f"session not found: {sid}"}
+                return real_session(self, sid, **k)
+            monkeypatch.setattr(Room, "session", missing_session)
+        elif case == "session_reader_error":
+            def failed_session(self, sid, **k):
+                if sid == "ses-primary":
+                    return {"ok": False, "code": "unknown_coverage", "message": "Exact session reader refusal"}
+                return real_session(self, sid, **k)
+            monkeypatch.setattr(Room, "session", failed_session)
+        elif case == "socket_none":
+            _set_socket(store_arg, "ses-primary", None)
+        elif case == "socket_absent":
+            def no_socket_key(self, sid, **k):
+                ans = real_session(self, sid, **k)
+                if sid == "ses-primary" and ans["ok"]:
+                    ans["data"].pop("socket", None)
+                return ans
+            monkeypatch.setattr(Room, "session", no_socket_key)
+        elif case == "socket_empty":
+            _set_socket(store_arg, "ses-primary", "")
+        elif case == "socket_whitespace":
+            _set_socket(store_arg, "ses-primary", "   \t\n  ")
+        elif case == "socket_non_string":
+            def bad_socket_type(self, sid, **k):
+                ans = real_session(self, sid, **k)
+                if sid == "ses-primary" and ans["ok"]:
+                    ans["data"]["socket"] = 12345
+                return ans
+            monkeypatch.setattr(Room, "session", bad_socket_type)
 
     result = product.run(
         store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
@@ -446,7 +446,7 @@ def test_terminal_writer_keeps_actual_reason_and_never_continues(world, product,
         start_writer=lambda *a, **k: (_ for _ in ()).throw(StateRefused("no_authority", "dan writer stub")),
     )
     assert result["code"] == 2
-    assert len(room.messages(sender=product.ACTOR)["items"]) == 1
+    assert len([r for r in room.messages(sender=product.ACTOR)["items"] if r["key"].startswith("hold-manager-writer:")]) == 1
     if terminal == "returned":
         assert result["input"]["returned_why"] == "session_deleted"
     else:
@@ -621,7 +621,7 @@ def test_run_ended_m1_continues_once_then_ended_continuation_is_terminal_partial
                          live_input=lambda *a: {}, start_writer=start)
     assert result["code"] == 2 and result["input_turn"]["outcome"] == outcome
     assert result["input_turn"]["error"] == error and len(launched) == 1
-    rows = Room.over(store).messages(sender=product.ACTOR)["items"]
+    rows = [r for r in Room.over(store).messages(sender=product.ACTOR)["items"] if r["key"].startswith("hold-manager-writer:")]
     assert len(rows) == 2 and len(called) == 2
     assert product.parse_writer_key(rows[-1]["key"])["phase"] == "continue"
     assert _row(store, original["id"])["state"] == "waiting"
@@ -635,7 +635,7 @@ def test_run_ended_m1_continues_once_then_ended_continuation_is_terminal_partial
     again = product.run(store, env={}, scratch_root=tmp_path / "transport",
                         live_input=lambda *a: {}, start_writer=no_record_dup)
     assert again["code"] == 2
-    assert len(Room.over(store).messages(sender=product.ACTOR)["items"]) == 2
+    assert len([r for r in Room.over(store).messages(sender=product.ACTOR)["items"] if r["key"].startswith("hold-manager-writer:")]) == 2
 
 
 def test_run_unknown_preserves_exact_public_reason_and_sends_nothing(world, product, monkeypatch, tmp_path):
@@ -651,7 +651,7 @@ def test_run_unknown_preserves_exact_public_reason_and_sends_nothing(world, prod
         start_writer=lambda *a, **k: (_ for _ in ()).throw(StateRefused("no_authority", "dan writer stub")),
     )
     assert result["code"] == 1 and result["reason"] == "Exact shared uncertainty"
-    assert len(room.messages(sender=product.ACTOR)["items"]) == 1
+    assert len([r for r in room.messages(sender=product.ACTOR)["items"] if r["key"].startswith("hold-manager-writer:")]) == 1
 
 
 def test_run_open_waits_with_watch_armed_and_rechecks_after_wake(world, product, monkeypatch, tmp_path):
@@ -852,7 +852,6 @@ def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
                 dan_tmp = dan_path.with_suffix(".md.tmp-publish")
                 dan_tmp.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
                 dan_tmp.replace(dan_path)
-                status_during_run.update(product.status(room_arg, unit_reader=inert_unit))
                 return
             _session(store_arg, "agy-uuid-writer", engine="antigravity")
             with store_arg.write("state") as tx:
@@ -874,6 +873,7 @@ def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
             tmp_digest = digest_path.with_suffix(".md.tmp-publish")
             tmp_digest.write_text(f"Complete digest for M-{original['id']}.\n", encoding="utf-8")
             tmp_digest.replace(digest_path)
+            status_during_run.update(product.status(room_arg, unit_reader=inert_unit))
 
         def capture(text, operation, parent_handle):
             captures.append((operation, parent_handle))
@@ -912,16 +912,16 @@ def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
     assert released["control"]["operation"] == expected_operation
     assert descriptor_row["ok"] is True
     assert starts == [
-        f"hold-manager-writer:{expected_operation}:{release_rev}:0:m1",
         f"hold-manager-writer:{expected_operation}:{release_rev}:dan:m1",
+        f"hold-manager-writer:{expected_operation}:{release_rev}:0:m1",
     ]
     assert parsed == [
         {
-            "operation": expected_operation, "revision": release_rev, "chunk": 0,
+            "operation": expected_operation, "revision": release_rev, "chunk": "dan",
             "phase": "m1", "covered_seq": None,
         },
         {
-            "operation": expected_operation, "revision": release_rev, "chunk": "dan",
+            "operation": expected_operation, "revision": release_rev, "chunk": 0,
             "phase": "m1", "covered_seq": None,
         },
     ]
@@ -931,8 +931,8 @@ def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
     assert [w["chunk"] for w in writers_during] == [0, "dan"]
     assert writers_during[0]["operation"] == expected_operation
     assert writers_during[0]["revision"] == release_rev
-    assert writers_during[0]["m1"]["key"] == starts[0]
-    assert writers_during[1]["m1"]["key"] == starts[1]
+    assert writers_during[0]["m1"]["key"] == starts[1]
+    assert writers_during[1]["m1"]["key"] == starts[0]
     assert result["ok"] is True and result["code"] == 0 and result["created"] is True
     assert captures == [(expected_operation, PRIMARY_SOCKET)]
     assert report_row["ok"] is True and report_row["data"]["ref"] == "[ap:REPORT]"
@@ -1001,69 +1001,75 @@ def _dan_m1(store, *, revision=2, phase="m1", engine="claude", writer="cc-dan-wr
     return _row(store, row["id"])
 
 
-def test_dan_writer_starts_beside_the_record_writer(world, product, monkeypatch, tmp_path):
-    store, room, original = world
-    events = []
-    dan_bodies = []
+def test_dan_report_is_sent_before_any_part_is_waited_for(three_part_world, product, monkeypatch, tmp_path):
+    store, room, originals, _packet, _chunks = three_part_world
+    scratch = tmp_path / "rev13-order"
+    events: list[tuple[str, object]] = []
+    dan_bodies: list[str] = []
+    dan_report_text = "**Nothing needs you right now.**\n\nEverything is on track.\n"
+    dan_existed_at_first_part_wait: list[bool] = []
 
     def start(store_arg, room_arg, **kw):
         key = kw["key"]
         events.append(("start", key))
-        if key.endswith(":0:m1"):
-            m1 = _m1(store_arg, product)
-            (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n", encoding="utf-8")
-            with store_arg.write("state") as tx:
-                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
-        elif key.endswith(":dan:m1"):
+        if key.endswith(":dan:m1"):
             dan_bodies.append(kw["body"])
-            m1 = _dan_m1(store_arg)
-            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dm1 = _dan_m1(store_arg)
+            dan_path = scratch / OP / "2" / "dan" / "report.md"
             dan_path.parent.mkdir(parents=True, exist_ok=True)
-            dan_path.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
+            dan_path.write_text(dan_report_text, encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dm1["to"],))
+        else:
+            chunk = product.parse_writer_key(key)["chunk"]
+            m1 = _chunk_m1(store_arg, chunk)
+            (scratch / OP / "2" / str(chunk) / "digest.md").write_text(
+                f"Digest {chunk} for M-{originals[chunk]['id']}.\n", encoding="utf-8",
+            )
             with store_arg.write("state") as tx:
                 tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
-        else:
-            pytest.fail(f"unexpected writer key {key}")
 
     real_wait = product.wait_for_digest
 
     def tracked_wait(*args, **kw):
         events.append(("wait", kw["chunk"]))
+        if kw["chunk"] == 0:
+            dan_existed_at_first_part_wait.append(room.message_by_key(f"catch-up:{OP}:dan")["ok"])
         return real_wait(*args, **kw)
 
     monkeypatch.setattr(product, "wait_for_digest", tracked_wait)
-    # Fail capture on the first run (unstructured) so both M1s exist for the second-run recovery check.
-    first = product.run(
-        store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
-        capture_report=lambda *a: (_ for _ in ()).throw(RuntimeError("transient capture failure")),
+    result = product.run(
+        store, env={}, scratch_root=scratch, start_writer=start,
+        live_input=lambda *a: {}, capture_report=lambda text, op, parent: "[ap:RECR13]",
     )
-    assert first["code"] == 1
+    assert result["ok"] is True and result["code"] == 0
     assert events == [
-        ("start", f"hold-manager-writer:{OP}:2:0:m1"),
         ("start", f"hold-manager-writer:{OP}:2:dan:m1"),
-        ("wait", 0),
+        ("start", f"hold-manager-writer:{OP}:2:0:m1"),
+        ("start", f"hold-manager-writer:{OP}:2:1:m1"),
+        ("start", f"hold-manager-writer:{OP}:2:2:m1"),
         ("wait", "dan"),
+        ("wait", 0),
+        ("wait", 1),
+        ("wait", 2),
     ]
-    assert len(dan_bodies) == 1
+    assert dan_existed_at_first_part_wait == [True]
     expected_prompt = (product.REPO / "agents/prompts/catch_up_dan.md").read_text(encoding="utf-8")
     assert dan_bodies[0].startswith(expected_prompt)
-    for expected_path in (
-        str(tmp_path / OP / "2" / "packet.json"),
-        str(tmp_path / OP / "2" / "dan" / "conversation-previous.md"),
-        str(tmp_path / OP / "2" / "dan" / "conversation-current.md"),
-        str(tmp_path / OP / "2" / "live.json"),
-        str(tmp_path / OP / "2" / "dan" / "report.md"),
-    ):
-        assert expected_path in dan_bodies[0]
+    assert "A line after your text tells him that the full record is still being written and will follow." in expected_prompt
 
-    # A second run of the same revision starts neither writer again.
-    second = product.run(
-        store, env={}, scratch_root=tmp_path,
-        start_writer=lambda *a, **k: pytest.fail("second run must recover both existing M1s"),
-        live_input=lambda *a: {},
-        capture_report=lambda text, op, parent: "[ap:REPORT]",
+    dan_msg = room.message_by_key(f"catch-up:{OP}:dan")["data"]
+    assert dan_msg["ref"] is None
+    body = dan_msg["body"]
+    assert body.startswith(dan_report_text)
+    assert "\n---\n\nThe full record is still being written and will follow by itself.\n\n" in body
+    assert body.endswith(
+        "Manager: the held messages (3) come with the full record, under their own M-numbers. Answer and cover them then."
     )
-    assert second["ok"] is True and second["code"] == 0
+    assert "[ap:RECR13]" not in body
+    assert result["packet_hash"] not in body
+    for orig in originals:
+        assert f"M-{orig['id']}" not in body
 
 
 def test_dan_ladder_is_opus_then_neon_and_never_gpt(world, product, monkeypatch):
@@ -1182,7 +1188,7 @@ def test_record_ladder_moves_on_when_a_start_is_refused(world, product, monkeypa
     assert tried == ["antigravity"]
 
 
-def test_message_is_dans_report_with_one_link_and_record_is_unchanged(world, product, tmp_path):
+def test_record_message_is_one_line_and_the_record_is_unchanged(world, product, tmp_path):
     store, room, original = world
     digest_text = f"Lossless chunk digest for M-{original['id']} with technical ledger details.\n"
     dan_report_text = "**Nothing needs you right now.**\n\n**Holding your messages.** Everything looks good.\n"
@@ -1205,7 +1211,7 @@ def test_message_is_dans_report_with_one_link_and_record_is_unchanged(world, pro
     packet, manifest = product.build_packet(room, OP)
     raw_packet = product.canonical(packet)
     live = {"reading_pages": {"program_phrases": "not_recorded", "doorbells": "not_recorded"}}
-    expected_rev10_record = (
+    expected_rev12_record = (
         "# Manager Mail catch-up\n\n"
         + digest_text
         + "\n\n## Complete manifest and chunk hashes\n\n```json\n"
@@ -1227,18 +1233,12 @@ def test_message_is_dans_report_with_one_link_and_record_is_unchanged(world, pro
     assert result["ok"] is True and result["code"] == 0
     assert result["dan_report"] == {"ok": True, "sha256": product._hash(dan_report_text.encode("utf-8"))}
     assert len(captured) == 1
-    assert captured[0] == expected_rev10_record
+    assert captured[0] == expected_rev12_record
     assert dan_report_text not in captured[0]
 
     msg = room.message_by_key(f"catch-up:{OP}")["data"]
-    body = msg["body"]
-    assert body.startswith(dan_report_text)
-    assert "\n---\n" in body
-    assert body.count("[ap:REC001]") == 1
-    assert f"Full record for the Manager: [ap:REC001]. It holds all 1 held messages word for word." in body
-    assert digest_text.strip() not in body
-    assert f"M-{original['id']}" not in body
-    assert result["packet_hash"] not in body
+    assert msg["ref"] == "[ap:REC001]"
+    assert msg["body"] == "Full record of the held messages (1): [ap:REC001]"
 
 
 @pytest.mark.parametrize(
@@ -1253,11 +1253,12 @@ def test_message_is_dans_report_with_one_link_and_record_is_unchanged(world, pro
         ("ended_continuation", "continuation ended without a verified digest and covering done stop"),
     ],
 )
-def test_failed_dan_half_still_delivers_the_record(
+def test_failed_dan_half_is_told_at_once(
     world, product, monkeypatch, tmp_path, failure_case, expected_reason,
 ):
     store, room, original = world
     captures = []
+    dan_existed_before_part_wait = []
 
     def start(store_arg, room_arg, **kw):
         if kw["key"].endswith(":0:m1"):
@@ -1329,6 +1330,15 @@ def test_failed_dan_half_still_delivers_the_record(
 
         monkeypatch.setattr(product.Mail, "send", send_pass)
 
+    real_wait = product.wait_for_digest
+
+    def tracked_wait(*args, **kw):
+        if kw["chunk"] == 0:
+            dan_existed_before_part_wait.append(room.message_by_key(f"catch-up:{OP}:dan")["ok"])
+        return real_wait(*args, **kw)
+
+    monkeypatch.setattr(product, "wait_for_digest", tracked_wait)
+
     result = product.run(
         store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
         capture_report=lambda text, op, parent: captures.append(text) or "[ap:REC002]",
@@ -1336,16 +1346,68 @@ def test_failed_dan_half_still_delivers_the_record(
     assert result["ok"] is True and result["code"] == 0
     assert result["dan_report"]["ok"] is False
     assert expected_reason in result["dan_report"]["reason"]
+    assert dan_existed_before_part_wait == [True]
     assert len(captures) == 1
-    msg = room.message_by_key(f"catch-up:{OP}")["data"]
-    assert msg["ref"] == "[ap:REC002]" and msg["state"] == "waiting"
-    assert msg["body"].startswith("Dan, your own report is missing this time. The full record below is complete.")
-    assert "[ap:REC002]" in msg["body"]
-    assert expected_reason in msg["body"]
+
+    dan_msg = room.message_by_key(f"catch-up:{OP}:dan")["data"]
+    assert dan_msg["ref"] is None
+    assert dan_msg["body"].startswith("Dan, your own report is missing this time.\n\n---\n\nThe full record is still being written and will follow by itself.")
+    assert f"Dan's report is missing because: {result['dan_report']['reason']}" in dan_msg["body"]
+    rec_msg = room.message_by_key(f"catch-up:{OP}")["data"]
+    assert rec_msg["ref"] == "[ap:REC002]" and rec_msg["state"] == "waiting"
+    assert rec_msg["body"] == "Full record of the held messages (1): [ap:REC002]"
     assert _row(store, original["id"])["state"] == "waiting"
 
 
-def test_record_failure_is_unchanged_when_dan_report_is_ready(world, product, tmp_path):
+def test_record_start_refusal_does_not_delay_dan_report(world, product, tmp_path):
+    store, room, original = world
+    dan_report_text = "**Dan's report arrived despite record refusal.**\n"
+
+    def start_run1(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":dan:m1"):
+            dm1 = _dan_m1(store_arg)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text(dan_report_text, encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dm1["to"],))
+            return
+        raise StateRefused("no_authority", "all record models refused")
+
+    res1 = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start_run1, live_input=lambda *a: {},
+        capture_report=lambda *a: pytest.fail("must not capture when record failed to start"),
+    )
+    assert res1["ok"] is False and res1["code"] == 1
+    assert "all record models refused" in res1["reason"]
+    dan_msg = room.message_by_key(f"catch-up:{OP}:dan")
+    assert dan_msg["ok"] is True and dan_msg["data"]["body"].startswith(dan_report_text)
+    assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
+
+    # Next run starts NO dan writer and finishes the record.
+    run2_starts = []
+
+    def start_run2(store_arg, room_arg, **kw):
+        run2_starts.append(kw["key"])
+        assert not kw["key"].endswith(":dan:m1"), "must not start dan writer once catch-up:<op>:dan exists"
+        m1 = _m1(store_arg, product)
+        (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n", encoding="utf-8")
+        with store_arg.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+
+    res2 = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start_run2, live_input=lambda *a: {},
+        capture_report=lambda text, op, parent: "[ap:RECAFTER]",
+    )
+    assert res2["ok"] is True and res2["code"] == 0
+    assert run2_starts == [f"hold-manager-writer:{OP}:2:0:m1"]
+    assert room.message_by_key(f"catch-up:{OP}")["data"]["body"] == "Full record of the held messages (1): [ap:RECAFTER]"
+
+
+def test_record_failure_after_dan_report(world, product, monkeypatch, tmp_path):
+    import oc_engine
+    from test_manager_away import _claim, _pass, OP2
+
     store, room, original = world
 
     def start(store_arg, room_arg, **kw):
@@ -1363,14 +1425,155 @@ def test_record_failure_is_unchanged_when_dan_report_is_ready(world, product, tm
 
     result = product.run(
         store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
-        capture_report=lambda *a: pytest.fail("record failure must never capture or deliver Dan's report alone"),
+        capture_report=lambda *a: pytest.fail("record failure must never capture"),
     )
     assert result["ok"] is False and result["code"] == 2
+    dan_msg = room.message_by_key(f"catch-up:{OP}:dan")["data"]
+    assert dan_msg["body"].startswith("**Dan's report is ready.**")
     assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
     assert _row(store, original["id"])["state"] == "waiting"
 
+    # Real oc_engine.stopped fault notice for that run: claimable once Dan's message passes, held under a new hold.
+    monkeypatch.setattr(oc_engine, "_attest_stopped_unit", lambda **kw: ("job:oc-catch-up", "oc-catch-up.service"))
+    stop_res = oc_engine.stopped(
+        store,
+        env={"SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "2", "INVOCATION_ID": "inv-rev13-1"},
+        launch_unit=lambda cmd: subprocess.CompletedProcess(cmd, 0, "", ""),
+        halt_lock_path=tmp_path / "absent.lock",
+        clock=lambda: 2050.0,
+    )
+    assert stop_res["ok"] is True and stop_res["action"] == "fault"
+    notice_id = stop_res["message_id"]
+    assert _claim(store, notice_id, now=2060.0)[1] == "manager_away"
+    assert _pass(store, dan_msg["id"], tmp_path)["outcome"] == "passed"
+    assert _claim(store, notice_id, now=2060.0)[0]
 
-def test_working_dan_writer_is_waited_for(world, product, monkeypatch, tmp_path):
+    # Under a new hold, a subsequent fault notice is held.
+    ManagerAway(store, clock=lambda: 2070.0).set_hold(
+        OP2, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+    )
+    stop_res2 = oc_engine.stopped(
+        store,
+        env={"SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "2", "INVOCATION_ID": "inv-rev13-2"},
+        launch_unit=lambda cmd: subprocess.CompletedProcess(cmd, 0, "", ""),
+        halt_lock_path=tmp_path / "absent.lock",
+        clock=lambda: 2080.0,
+    )
+    assert _claim(store, stop_res2["message_id"], now=2090.0)[1] == "manager_away"
+
+
+def test_rerun_and_retry_never_send_dan_report_again(world, product, tmp_path):
+    store, room, original = world
+    dan_starts = []
+
+    # 1. Stop after Dan's message was inserted (transient capture error): rerun starts record only.
+    def start_first(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":dan:m1"):
+            dan_starts.append(kw["key"])
+            dm1 = _dan_m1(store_arg)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**First Dan report.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dm1["to"],))
+            return
+        m1 = _m1(store_arg, product)
+        (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n", encoding="utf-8")
+        with store_arg.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+
+    r1 = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start_first, live_input=lambda *a: {},
+        capture_report=lambda *a: (_ for _ in ()).throw(RuntimeError("transient capture failure")),
+    )
+    assert r1["code"] == 1
+    dan_row = room.message_by_key(f"catch-up:{OP}:dan")["data"]
+
+    # Rerun at same revision starts NO writer at all (dan message exists, chunk 0 M1 exists).
+    r2 = product.run(
+        store, env={}, scratch_root=tmp_path,
+        start_writer=lambda *a, **k: pytest.fail(f"unexpected start on rerun: {k['key']}"),
+        live_input=lambda *a: {},
+        capture_report=lambda *a: (_ for _ in ()).throw(RuntimeError("still failing")),
+    )
+    assert r2["code"] == 1
+
+    # Retry AFTER Dan's message exists -> rev 3 starts ONLY chunk 0, never Dan!
+    ManagerAway(store, clock=lambda: 2100.0).retry_catch_up(
+        OP, 2, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+    )
+    rev3_starts = []
+
+    def start_rev3(store_arg, room_arg, **kw):
+        rev3_starts.append(kw["key"])
+        assert not kw["key"].endswith(":dan:m1")
+        m1 = _m1(store_arg, product, revision=3, writer="agy-writer-r3")
+        (tmp_path / OP / "3" / "0" / "digest.md").write_text(f"Rev 3 digest for M-{original['id']}.\n", encoding="utf-8")
+        with store_arg.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+
+    r3 = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start_rev3, live_input=lambda *a: {},
+        capture_report=lambda text, op, parent: "[ap:RECR3]",
+    )
+    assert r3["ok"] is True and r3["code"] == 0
+    assert rev3_starts == [f"hold-manager-writer:{OP}:3:0:m1"]
+    assert room.message_by_key(f"catch-up:{OP}:dan")["data"]["id"] == dan_row["id"]
+
+    # 2. Retry BEFORE Dan's message exists starts BOTH Dan and record at the new revision.
+    from test_manager_away import OP2
+    ManagerAway(store, clock=lambda: 2200.0).set_hold(
+        OP2, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+    )
+    _insert(store, "retry-before-dan-held")
+    rel2 = ManagerAway(store, clock=lambda: 2250.0).begin_catch_up(
+        OP2, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+    )
+    ret2 = ManagerAway(store, clock=lambda: 2260.0).retry_catch_up(
+        OP2, rel2["revision"], caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+    )
+    op2_starts = []
+
+    def start_op2(store_arg, room_arg, **kw):
+        op2_starts.append(kw["key"])
+        rev = ret2["revision"]
+        if kw["key"].endswith(":dan:m1"):
+            _session(store_arg, "cc-dan-op2", engine="claude")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET role='catch-up' WHERE id='cc-dan-op2'")
+                row, _ = messages.send_message(
+                    tx, kind="steer", to="cc-dan-op2", key=kw["key"], body=kw["body"],
+                    attested_actor=True, act="scheduled_start", env={},
+                )
+                tx.execute("UPDATE messages SET state='passed', passed_to='cc-dan-op2', passed_seq=2, native_id='n-d2', generation=1 WHERE id=?", (row["id"],))
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='cc-dan-op2'")
+            p = tmp_path / OP2 / str(rev) / "dan" / "report.md"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("**OP2 Dan report.**\n", encoding="utf-8")
+            return
+        _session(store_arg, "agy-rec-op2", engine="antigravity")
+        with store_arg.write("state") as tx:
+            tx.execute("UPDATE sessions SET role='catch-up' WHERE id='agy-rec-op2'")
+            row, _ = messages.send_message(
+                tx, kind="steer", to="agy-rec-op2", key=kw["key"], body=kw["body"],
+                attested_actor=True, act="scheduled_start", env={},
+            )
+            tx.execute("UPDATE messages SET state='passed', passed_to='agy-rec-op2', passed_seq=2, native_id='n-r2', generation=1 WHERE id=?", (row["id"],))
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='agy-rec-op2'")
+        (tmp_path / OP2 / str(rev) / "0" / "digest.md").write_text("OP2 digest.\n", encoding="utf-8")
+
+    r_op2 = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start_op2, live_input=lambda *a: {},
+        capture_report=lambda text, op, parent: "[ap:RECOP2]",
+    )
+    assert r_op2["ok"] is True and r_op2["code"] == 0
+    assert op2_starts == [
+        f"hold-manager-writer:{OP2}:{ret2['revision']}:dan:m1",
+        f"hold-manager-writer:{OP2}:{ret2['revision']}:0:m1",
+    ]
+
+
+def test_finished_record_waits_for_dan_report(world, product, monkeypatch, tmp_path):
     store, room, original = world
     events = []
     dan_report_text = "**Here is your delayed report.**\n"
@@ -1397,6 +1600,7 @@ def test_working_dan_writer_is_waited_for(world, product, monkeypatch, tmp_path)
 
         def wait(self):
             events.append("waited")
+            assert room.message_by_key(f"catch-up:{OP}:dan")["code"] == "not_found"
             assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
             dan_path = tmp_path / OP / "2" / "dan" / "report.md"
             dan_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1425,8 +1629,130 @@ def test_working_dan_writer_is_waited_for(world, product, monkeypatch, tmp_path)
     assert result["ok"] is True and result["code"] == 0
     assert events[0] == "armed"
     assert "waited" in events and events.index("waited") < events.index("captured")
-    msg = room.message_by_key(f"catch-up:{OP}")["data"]
-    assert msg["body"].startswith(dan_report_text)
+    dan_msg = room.message_by_key(f"catch-up:{OP}:dan")["data"]
+    rec_msg = room.message_by_key(f"catch-up:{OP}")["data"]
+    assert dan_msg["id"] < rec_msg["id"]
+    assert dan_msg["body"].startswith(dan_report_text)
+    assert rec_msg["body"] == "Full record of the held messages (1): [ap:REC003]"
+
+
+def test_run_goes_on_under_a_new_hold_and_serves_the_newest_release_first(world, product, tmp_path):
+    from test_manager_away import OP2
+
+    store, room, _original = world
+    env = {"OPENCODE_SESSION_ID": "ses-primary"}
+
+    # Start a new hold OP2, hold a second message, and release OP2 -> both OP and OP2 are pending.
+    ManagerAway(store, clock=lambda: 2100.0).set_hold(OP2, caller="ses-primary", env=env)
+    _insert(store, "op2-held-msg")
+    rel2 = ManagerAway(store, clock=lambda: 2200.0).begin_catch_up(OP2, caller="ses-primary", env=env)
+    # Start a third hold OP3 so current mode is 'holding' while both OP and OP2 are pending.
+    op3 = "33333333-3333-4333-8333-333333333333"
+    ManagerAway(store, clock=lambda: 2300.0).set_hold(op3, caller="ses-primary", env=env)
+
+    served_ops = []
+
+    def start(store_arg, room_arg, **kw):
+        parsed = product.parse_writer_key(kw["key"])
+        op, rev, chunk = parsed["operation"], parsed["revision"], parsed["chunk"]
+        sid = f"{'cc-d' if chunk == 'dan' else 'agy-r'}-{op[:4]}-{rev}"
+        eng = "claude" if chunk == "dan" else "antigravity"
+        if not Room.over(store_arg).session(sid, live=False)["ok"]:
+            _session(store_arg, sid, engine=eng)
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET role='catch-up' WHERE id=?", (sid,))
+        with store_arg.write("state") as tx:
+            row, _ = messages.send_message(
+                tx, kind="steer", to=sid, key=kw["key"], body=kw["body"],
+                attested_actor=True, act="scheduled_start", env={},
+            )
+            tx.execute("UPDATE messages SET state='passed', passed_to=?, passed_seq=2, native_id=?, generation=1 WHERE id=?",
+                       (sid, f"nat:{row['id']}", row["id"]))
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (sid,))
+        out = tmp_path / op / str(rev) / ("dan/report.md" if chunk == "dan" else f"{chunk}/digest.md")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(f"Output for {op} {chunk}\n", encoding="utf-8")
+
+    # Run 1 serves OP2 (newest release) while mode stays 'holding' on OP3.
+    r1 = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
+        capture_report=lambda text, op, parent: served_ops.append(op) or f"[ap:REC{op[:4]}]",
+    )
+    assert r1["ok"] is True and r1["code"] == 0
+    assert served_ops == [OP2]
+    assert room.message_by_key(f"catch-up:{OP2}:dan")["ok"] is True
+    assert room.message_by_key(f"catch-up:{OP2}")["ok"] is True
+    assert room.manager_away()["data"]["mode"] == "holding"
+    assert room.manager_away()["data"]["operation"] == op3
+
+    # Run 2 now serves OP (the older pending release).
+    r2 = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
+        capture_report=lambda text, op, parent: served_ops.append(op) or f"[ap:REC{op[:4]}]",
+    )
+    assert r2["ok"] is True and r2["code"] == 0
+    assert served_ops == [OP2, OP]
+    assert room.manager_away()["data"]["record"] is None
+
+
+def test_reconcile_starts_for_a_pending_release_in_every_mode(world, product, tmp_path):
+    from test_manager_away import OP2, _pass
+
+    store, room, _ = world
+    env = {"OPENCODE_SESSION_ID": "ses-primary"}
+
+    # 1. catching_up: inactive starts; active/auto-restart does not; failed starts only when M1 not_found.
+    for active, sub, expect in (
+        ("inactive", "dead", "start"),
+        ("failed", "failed", "start"),
+        ("active", "running", "none"),
+        ("activating", "start", "none"),
+        ("failed", "auto-restart", "none"),
+    ):
+        cmds = []
+        res = product.reconcile_catch_up(
+            store, room=room,
+            unit_reader=lambda a=active, s=sub: {"ok": True, "load_state": "loaded", "active_state": a, "sub_state": s},
+            launch_unit=lambda cmd: cmds.append(cmd) or subprocess.CompletedProcess(cmd, 0),
+        )
+        assert res["ok"] and res["action"] == expect and bool(cmds) == (expect == "start")
+
+    # 2. not_holding (after Dan's report passed): STILL starts because record is pending!
+    dan_msg, _ = ManagerAway(store, clock=lambda: 2010.0).insert_dan_report(
+        OP, "Dan's report.", caller="ses-primary", env=env,
+    )
+    assert _pass(store, dan_msg["id"], tmp_path)["outcome"] == "passed"
+    assert room.manager_away()["data"]["mode"] == "not_holding"
+    cmds = []
+    res_nh = product.reconcile_catch_up(
+        store, room=room,
+        unit_reader=lambda: {"ok": True, "load_state": "loaded", "active_state": "inactive", "sub_state": "dead"},
+        launch_unit=lambda cmd: cmds.append(cmd) or subprocess.CompletedProcess(cmd, 0),
+    )
+    assert res_nh["ok"] and res_nh["action"] == "start" and res_nh["operation"] == OP and len(cmds) == 1
+
+    # 3. holding a newer operation OP2: STILL starts for pending OP!
+    ManagerAway(store, clock=lambda: 2020.0).set_hold(OP2, caller="ses-primary", env=env)
+    assert room.manager_away()["data"]["mode"] == "holding"
+    cmds.clear()
+    res_h = product.reconcile_catch_up(
+        store, room=room,
+        unit_reader=lambda: {"ok": True, "load_state": "loaded", "active_state": "inactive", "sub_state": "dead"},
+        launch_unit=lambda cmd: cmds.append(cmd) or subprocess.CompletedProcess(cmd, 0),
+    )
+    assert res_h["ok"] and res_h["action"] == "start" and res_h["operation"] == OP and len(cmds) == 1
+
+    # 4. Once catch-up:<OP> exists, nothing is pending -> returns action='none' (no 'mail' answer, zero unit reads).
+    ManagerAway(store, clock=lambda: 2030.0).insert_report(
+        OP, "[ap:RECREC]", "Full record of the held messages (1): [ap:RECREC]",
+        caller="ses-primary", env=env,
+    )
+    res_done = product.reconcile_catch_up(
+        store, room=room,
+        unit_reader=lambda: pytest.fail("must not read unit when nothing is pending"),
+        launch_unit=lambda cmd: pytest.fail("must not start unit when nothing is pending"),
+    )
+    assert res_done == {"ok": True, "action": "none"}
 
 
 def test_primary_conversations_come_from_the_seat_record(world, product, tmp_path):
@@ -1552,17 +1878,24 @@ def test_primary_conversations_come_from_the_seat_record(world, product, tmp_pat
 
 
 @pytest.mark.parametrize(
-    "arrivals,expected_line",
+    "arrivals,other_op_current,expected_suffix",
     [
-        (0, None),
-        (1, "1 more message came in while this was being written. It comes next."),
-        (2, "2 more messages came in while this was being written. They come next."),
+        (0, False, None),
+        (1, False, "The full record is still being written and will follow by itself. 1 more message came in meanwhile and comes next."),
+        (2, False, "The full record is still being written and will follow by itself. 2 more messages came in meanwhile and come next."),
+        (2, True, None),
     ],
 )
-def test_message_counts_later_arrivals(world, product, tmp_path, arrivals, expected_line):
+def test_first_message_counts_arrivals(world, product, tmp_path, arrivals, other_op_current, expected_suffix):
+    from test_manager_away import OP2
+
     store, room, original = world
     for idx in range(arrivals):
         _insert(store, f"later-arrival-{idx}", body=f"Arrived while catching up #{idx}")
+    if other_op_current:
+        ManagerAway(store, clock=lambda: 2100.0).set_hold(
+            OP2, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+        )
 
     def start(store_arg, room_arg, **kw):
         if kw["key"].endswith(":0:m1"):
@@ -1583,11 +1916,102 @@ def test_message_counts_later_arrivals(world, product, tmp_path, arrivals, expec
         live_input=lambda *a: {}, capture_report=lambda text, op, parent: "[ap:REC005]",
     )
     assert result["ok"] is True and result["code"] == 0
-    body = room.message_by_key(f"catch-up:{OP}")["data"]["body"]
-    if expected_line is None:
+    body = room.message_by_key(f"catch-up:{OP}:dan")["data"]["body"]
+    if expected_suffix is None:
+        assert "The full record is still being written and will follow by itself.\n\n" in body
         assert "more message" not in body
     else:
-        assert expected_line in body
+        assert expected_suffix in body
+
+
+@pytest.mark.parametrize("stage", ["m1s_only", "dan_written", "combined_waiting"])
+def test_release_started_under_rev12_finishes(tmp_path, monkeypatch, product, stage):
+    from test_manager_away import _pass
+
+    with Store.open(tmp_path / f"rev12-{stage}.sqlite3", create=True) as store:
+        for _, ensure in cutover.KEPT_SCHEMA_ENSURERS:
+            ensure(store)
+        _session(store, "ses-primary", primary=True)
+        _set_socket(store, "ses-primary", PRIMARY_SOCKET)
+        _session(store, "ses-sender")
+        monkeypatch.setattr(identity, "attested_unit", lambda **k: ("job", "oc-catch-up"))
+
+        _hold(store)
+        original = _insert(store, "rev12-compat-held", body="Held before rev 13 published.")
+        _release(store)
+        room = Room.over(store)
+
+        if stage == "combined_waiting":
+            # Pre-rev-13 combined message already inserted under catch-up:<OP>.
+            combined, _ = ManagerAway(store, clock=lambda: 2050.0).insert_report(
+                OP, "[ap:REV12COMB]", "**Old combined report**\n\n---\n\nFull record for the Manager: [ap:REV12COMB].",
+                attested_actor=True, env={},
+            )
+            res = product.run(
+                store, env={}, scratch_root=tmp_path / "run",
+                start_writer=lambda *a, **k: pytest.fail("combined rev 12 message means nothing is pending"),
+                live_input=lambda *a: {},
+                capture_report=lambda *a: pytest.fail("must not capture when rev 12 combined message exists"),
+            )
+            assert res["ok"] is True and res["code"] == 0
+            assert room.message_by_key(f"catch-up:{OP}:dan")["code"] == "not_found"
+            assert _pass(store, combined["id"], tmp_path)["outcome"] == "passed"
+            assert _row(store, original["id"])["state"] == "passed"
+            assert room.manager_away()["data"]["mode"] == "not_holding"
+            return
+
+        # Seed existing rev 12 M1s for chunk 0 and dan.
+        chunk0_m1 = _m1(store, product)
+        dan_m1 = _dan_m1(store)
+        (tmp_path / "run" / OP / "2" / "0").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "run" / OP / "2" / "0" / "digest.md").write_text("Rev 12 chunk 0 digest.\n", encoding="utf-8")
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (chunk0_m1["to"],))
+
+        if stage == "dan_written":
+            dan_path = tmp_path / "run" / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Rev 12 Dan report already on disk.**\n", encoding="utf-8")
+            with store.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dan_m1["to"],))
+        else:
+            # M1s recorded only: Dan finishes after watch wakes.
+            class Watch:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    pass
+                def drain(self):
+                    pass
+                def wait(self):
+                    dan_path = tmp_path / "run" / OP / "2" / "dan" / "report.md"
+                    dan_path.parent.mkdir(parents=True, exist_ok=True)
+                    dan_path.write_text("**Dan finished under rev 13.**\n", encoding="utf-8")
+                    with store.write("state") as tx:
+                        tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dan_m1["to"],))
+
+            monkeypatch.setattr(Room, "open_state_watch", lambda self: Watch())
+            monkeypatch.setattr(
+                Room, "claude_input_turn",
+                lambda self, mid: {"ok": True, "data": {
+                    "message_id": mid, "session_id": "cc-dan-writer", "native_id": f"native:{mid}",
+                    "generation": 1, "message_state": "passed",
+                    "state": "turn_open", "source": "claude_live",
+                    "outcome": None, "replied_at": None, "error": None, "reason": None,
+                }},
+            )
+
+        res = product.run(
+            store, env={}, scratch_root=tmp_path / "run",
+            start_writer=lambda *a, **k: pytest.fail(f"existing rev 12 M1 must be reused: {k['key']}"),
+            live_input=lambda *a: {},
+            capture_report=lambda text, op, parent: "[ap:RECREV12]",
+        )
+        assert res["ok"] is True and res["code"] == 0
+        dan_msg = room.message_by_key(f"catch-up:{OP}:dan")["data"]
+        rec_msg = room.message_by_key(f"catch-up:{OP}")["data"]
+        assert dan_msg["id"] < rec_msg["id"]
+        assert rec_msg["body"] == "Full record of the held messages (1): [ap:RECREV12]"
 
 
 @pytest.mark.parametrize("engine", ["antigravity", "claude"])
@@ -1853,9 +2277,10 @@ def test_pre_publication_hold_and_catching_up_compatibility(tmp_path, monkeypatc
         assert res["ok"] is True and res["code"] == 0
         # Chunk 0 was reused without restarting; Dan's writer was started once.
         assert started_keys == [f"hold-manager-writer:{OP}:2:dan:m1"]
+        dan_msg = room.message_by_key(f"catch-up:{OP}:dan")["data"]
+        assert dan_msg["body"].startswith("**Overnight hold released cleanly.**")
         msg = room.message_by_key(f"catch-up:{OP}")["data"]
-        assert msg["body"].startswith("**Overnight hold released cleanly.**")
-        assert "[ap:RECCOMPAT]" in msg["body"]
+        assert msg["body"] == "Full record of the held messages (1): [ap:RECCOMPAT]"
         assert _row(store, original["id"])["state"] == "waiting"
 
 
@@ -1910,8 +2335,8 @@ def test_multi_part_starts_every_writer_before_waiting_and_preserves_record(
     store, room, originals, packet, chunks = three_part_world
     scratch = tmp_path / "run"
     expected_starts = [
-        f"hold-manager-writer:{OP}:2:0:m1",
         f"hold-manager-writer:{OP}:2:dan:m1",
+        f"hold-manager-writer:{OP}:2:0:m1",
         f"hold-manager-writer:{OP}:2:1:m1",
         f"hold-manager-writer:{OP}:2:2:m1",
     ]
@@ -1995,6 +2420,15 @@ def test_multi_part_starts_every_writer_before_waiting_and_preserves_record(
     monkeypatch.setattr(product, "wait_for_digest", tracked_wait)
     monkeypatch.setattr(Room, "open_state_watch", lambda self: Watch())
     monkeypatch.setattr(Room, "neon_input_turn", fake_neon_turn)
+    monkeypatch.setattr(
+        Room, "claude_input_turn",
+        lambda self, mid: {"ok": True, "data": {
+            "message_id": mid, "session_id": "cc-dan-writer", "native_id": f"native:{mid}",
+            "generation": 1, "message_state": "passed",
+            "state": "turn_open", "source": "claude_live",
+            "outcome": None, "replied_at": None, "error": None, "reason": None,
+        }},
+    )
 
     _, manifest = product.build_packet(room, OP)
     raw_packet = product.canonical(packet)
@@ -2025,7 +2459,7 @@ def test_multi_part_starts_every_writer_before_waiting_and_preserves_record(
 
     assert started_before_first_wait == expected_starts
     assert events == [("start", k) for k in expected_starts] + [
-        ("wait", 0), ("wait", 1), ("wait", 2), ("wait", "dan"),
+        ("wait", "dan"), ("wait", 0), ("wait", 1), ("wait", 2),
     ]
     assert result["ok"] is True and result["code"] == 0
     assert result["dan_report"] == {"ok": True, "sha256": product._hash(dan_report_text.encode("utf-8"))}
@@ -2034,10 +2468,11 @@ def test_multi_part_starts_every_writer_before_waiting_and_preserves_record(
         key = f"hold-manager-writer:{OP}:2:{idx}:m1"
         assert f"Chunk: {idx} of 3" in m1_bodies[key]
         assert f"Packet SHA-256: {product._hash(product.canonical(chunks[idx]))}" in m1_bodies[key]
+    dan_msg = room.message_by_key(f"catch-up:{OP}:dan")["data"]
+    assert dan_msg["body"].startswith(dan_report_text)
     msg = room.message_by_key(f"catch-up:{OP}")["data"]
     assert msg["ref"] == "[ap:RECMULTI]"
-    assert msg["body"].startswith(dan_report_text)
-    assert "It holds all 3 held messages word for word." in msg["body"]
+    assert msg["body"] == "Full record of the held messages (3): [ap:RECMULTI]"
     assert not (scratch / OP / "2").exists()
     assert all(_row(store, orig["id"])["state"] == "waiting" for orig in originals)
 
@@ -2054,10 +2489,15 @@ def test_multi_part_recovery_reuses_all_keyed_m1s_without_duplicate_writers(
         run1_started.append(key)
         if key.endswith(":dan:m1"):
             _dan_m1(store_arg)
+            dan_path = scratch / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Recovered Dan report.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='cc-dan-writer'")
         else:
             _chunk_m1(store_arg, product.parse_writer_key(key)["chunk"])
 
-    # Run 1 starts every writer, then stops transiently before digests arrive.
+    # Run 1 starts every writer, sends Dan's report, then stops transiently before digests arrive.
     monkeypatch.setattr(
         Room, "neon_input_turn",
         lambda self, mid: {"ok": True, "data": {
@@ -2075,28 +2515,24 @@ def test_multi_part_recovery_reuses_all_keyed_m1s_without_duplicate_writers(
     )
     assert first["ok"] is False and first["code"] == 1
     assert run1_started == [
-        f"hold-manager-writer:{OP}:2:0:m1",
         f"hold-manager-writer:{OP}:2:dan:m1",
+        f"hold-manager-writer:{OP}:2:0:m1",
         f"hold-manager-writer:{OP}:2:1:m1",
         f"hold-manager-writer:{OP}:2:2:m1",
     ]
+    assert room.message_by_key(f"catch-up:{OP}:dan")["ok"] is True
     assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
     m1_ids_before = {
         k: room.message_by_key(k)["data"]["id"] for k in run1_started
     }
 
-    # Every writer finishes before run 2 of the same revision runs.
+    # Every record writer finishes before run 2 of the same revision runs.
     for idx in range(3):
         (scratch / OP / "2" / str(idx) / "digest.md").write_text(
             f"Recovered digest {idx} for M-{originals[idx]['id']}.\n", encoding="utf-8",
         )
         with store.write("state") as tx:
             tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (f"agy-writer-{idx}",))
-    dan_path = scratch / OP / "2" / "dan" / "report.md"
-    dan_path.parent.mkdir(parents=True, exist_ok=True)
-    dan_path.write_text("**Recovered Dan report.**\n", encoding="utf-8")
-    with store.write("state") as tx:
-        tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='cc-dan-writer'")
 
     captured = []
     second = product.run(
@@ -2149,7 +2585,6 @@ def test_multi_part_refusal_part_way_exits_transient_and_reuses_started_writers(
         return real_wait(*args, **kw)
 
     monkeypatch.setattr(product, "wait_for_digest", tracked_wait)
-    # Fail fast if sequential base attempts to wait on part 0 before reaching part 2.
     monkeypatch.setattr(
         Room, "neon_input_turn",
         lambda self, mid: {"ok": True, "data": {
@@ -2169,6 +2604,11 @@ def test_multi_part_refusal_part_way_exits_transient_and_reuses_started_writers(
             return
         if key.endswith(":dan:m1"):
             _dan_m1(store_arg)
+            dan_path = scratch / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Dan report sent before part 2 retry.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='cc-dan-writer'")
             return
         _chunk_m1(store_arg, product.parse_writer_key(key)["chunk"])
 
@@ -2177,35 +2617,32 @@ def test_multi_part_refusal_part_way_exits_transient_and_reuses_started_writers(
         live_input=lambda *a: {},
         capture_report=lambda *a: pytest.fail("run 1 must not capture after part 2 refusal"),
     )
-    assert wait_calls == []
+    # Rev 13: Dan's half settles and sends before run exits 1 with the part 2 refusal.
+    assert wait_calls == ["dan"]
     assert first["ok"] is False and first["code"] == 1
     assert first["error_type"] == "StateRefused"
     assert "Neon gate closed" in first["reason"] and "OpenCode pool capped" in first["reason"]
     assert refused_engines == ["antigravity", "opencode"]
     assert run1_started == [
-        f"hold-manager-writer:{OP}:2:0:m1",
         f"hold-manager-writer:{OP}:2:dan:m1",
+        f"hold-manager-writer:{OP}:2:0:m1",
         f"hold-manager-writer:{OP}:2:1:m1",
         f"hold-manager-writer:{OP}:2:2:m1",
     ]
+    assert room.message_by_key(f"catch-up:{OP}:dan")["ok"] is True
     for existing_key in run1_started[:3]:
         assert room.message_by_key(existing_key)["ok"] is True
     assert room.message_by_key(f"hold-manager-writer:{OP}:2:2:m1")["code"] == "not_found"
     assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
     reused_ids = {k: room.message_by_key(k)["data"]["id"] for k in run1_started[:3]}
 
-    # Five minutes later, parts 0, 1, and Dan have finished; run 2 reuses them and starts only part 2.
+    # Five minutes later, parts 0 and 1 have finished; run 2 reuses them, skips Dan (already sent), and starts only part 2.
     for idx in (0, 1):
         (scratch / OP / "2" / str(idx) / "digest.md").write_text(
             f"Digest {idx} for M-{originals[idx]['id']}.\n", encoding="utf-8",
         )
         with store.write("state") as tx:
             tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (f"agy-writer-{idx}",))
-    dan_path = scratch / OP / "2" / "dan" / "report.md"
-    dan_path.parent.mkdir(parents=True, exist_ok=True)
-    dan_path.write_text("**Dan report after retry.**\n", encoding="utf-8")
-    with store.write("state") as tx:
-        tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='cc-dan-writer'")
 
     run2_started = []
 
@@ -2228,7 +2665,7 @@ def test_multi_part_refusal_part_way_exits_transient_and_reuses_started_writers(
     )
     assert second["ok"] is True and second["code"] == 0
     assert run2_started == [f"hold-manager-writer:{OP}:2:2:m1"]
-    assert wait_calls == [0, 1, 2, "dan"]
+    assert wait_calls == ["dan", 0, 1, 2]
     for existing_key, mid in reused_ids.items():
         assert room.message_by_key(existing_key)["data"]["id"] == mid
     assert len(captured) == 1
@@ -2248,8 +2685,11 @@ def test_multi_part_one_partial_exits_terminal_without_touching_other_writers(
         started.append(key)
         if key.endswith(":dan:m1"):
             dm1 = _dan_m1(store_arg)
+            dan_path = scratch / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Dan report ready before part 1 fails.**\n", encoding="utf-8")
             with store_arg.write("state") as tx:
-                tx.execute("UPDATE sessions SET live_state='running' WHERE id=?", (dm1["to"],))
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dm1["to"],))
             return
         chunk = product.parse_writer_key(key)["chunk"]
         m1 = _chunk_m1(store_arg, chunk)
@@ -2275,22 +2715,22 @@ def test_multi_part_one_partial_exits_terminal_without_touching_other_writers(
         capture_report=lambda *a: pytest.fail("terminal PARTIAL on part 1 must never capture"),
     )
     assert started == [
-        f"hold-manager-writer:{OP}:2:0:m1",
         f"hold-manager-writer:{OP}:2:dan:m1",
+        f"hold-manager-writer:{OP}:2:0:m1",
         f"hold-manager-writer:{OP}:2:1:m1",
         f"hold-manager-writer:{OP}:2:2:m1",
     ]
     assert result["ok"] is False and result["code"] == 2
     assert result["reason"] == "writer input cannot complete"
+    assert room.message_by_key(f"catch-up:{OP}:dan")["ok"] is True
     assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
     assert all(_row(store, orig["id"])["state"] == "waiting" for orig in originals)
-    # Other writers (part 2 and Dan) stay running untouched; no stop, cancel, close or cleanup is sent.
-    for sid in ("agy-writer-2", "cc-dan-writer"):
-        sess = room.session(sid, live=False)["data"]
-        assert sess["live_state"] == "running"
-        assert sess["stop_kind"] is None
-        assert sess["explicit_closed"] is None
-    actor_keys = [r["key"] for r in room.messages(sender=product.ACTOR)["items"]]
+    # Other writer (part 2) stays running untouched; no stop, cancel, close or cleanup is sent.
+    sess = room.session("agy-writer-2", live=False)["data"]
+    assert sess["live_state"] == "running"
+    assert sess["stop_kind"] is None
+    assert sess["explicit_closed"] is None
+    actor_keys = [r["key"] for r in room.messages(sender=product.ACTOR)["items"] if r["key"].startswith("hold-manager-writer:")]
     assert sorted(actor_keys) == sorted(started)
     reconcile = product.reconcile_catch_up(
         store, room=room,

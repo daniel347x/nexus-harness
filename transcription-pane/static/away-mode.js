@@ -26,10 +26,11 @@
     if (!data || !['not_holding','holding','catching_up'].includes(data.mode))
       throw new Error('Away status unavailable; read the current status before changing it.');
     if (action === 'retry') {
-      if (data.mode !== 'catching_up' || data.report !== null || !Number.isInteger(data.revision) ||
-          data.revision < 1 || typeof data.operation !== 'string' || !data.operation)
-        throw new Error('Retry needs the current reportless catch-up operation and revision.');
-      return {url:'/api/away/retry',body:{operation:data.operation,expectedRevision:data.revision}};
+      const pending = data.record;
+      if (!pending || typeof pending.operation !== 'string' || !pending.operation ||
+          !Number.isInteger(data.revision) || data.revision < 1)
+        throw new Error('Retry needs a pending release and the current control revision.');
+      return {url:'/api/away/retry',body:{operation:pending.operation,expectedRevision:data.revision}};
     }
     if (!['hold','release'].includes(action)) throw new Error('Unknown away action');
     if (typeof requestId !== 'string' || !requestId) throw new Error('A request UUID is unavailable');
@@ -39,7 +40,7 @@
   //   id=opc-pane@sendSummary,
   //   slice_labels=opc-away,opc-app-surface,
   //   kind=ast,
-  //   comment=Render only the Send reply's committed M-id and actual release receipt, post-fence disposition or named error. A failed release never becomes an uncommitted Send, and accepted control is never report completion.,
+  //   comment=Render only the Send reply's committed M-id and actual release receipt, after-report disposition ('goes to the Manager right after your report') or named error. A failed release never becomes an uncommitted Send, and accepted control is never report completion.,
   // ]
   function sendSummary(reply) {
     const release = reply?.release;
@@ -47,7 +48,7 @@
     const id = reply?.message?.id ?? 'not known';
     if (release.ok !== true) return 'Mail M-' + id + ' committed; release failed: ' + errorText(release);
     if (release.disposition === 'after_release')
-      return 'Mail M-' + id + ' committed after the release fence; held until the report passes.';
+      return 'Mail M-' + id + ' is committed and goes to the Manager right after your report.';
     if (release.disposition === 'batch_pending') return 'Mail M-' + id + ' is waiting for an existing batch report.';
     if (release.disposition === 'held_during_catch_up')
       return 'Mail M-' + id + ' is held until the current report passes; it was not added to that batch.';
@@ -63,7 +64,7 @@
   //   id=opc-pane@readingView,
   //   slice_labels=opc-away,opc-app-surface,
   //   kind=ast,
-  //   comment=Present the single product status envelope without reconstructing hold, writer or recovery facts. Shared counts remain distinct; unit, writer and report diagnostics retain their labelled envelopes, exact errors and per-input sources.,
+  //   comment=Present the single product status envelope without reconstructing hold, writer or recovery facts. Shows the pending-release line in any mode when record is non-null (switching wording once Dan's report has passed); shared counts remain distinct; unit, writer and report diagnostics retain their labelled envelopes, exact errors and per-input sources.,
   // ]
   function readingView(answer) {
     if (!answer || answer.ok !== true) throw new Error(String(errorText(answer)));
@@ -73,6 +74,11 @@
     const title = data.mode === 'holding' ? 'Holding · ' + countText(data.held_count)
       : data.mode === 'catching_up' ? 'Catching up' : 'Not holding';
     const lines = ['Control revision: ' + (data.revision ?? 'not recorded')];
+    if (data.record) {
+      lines.push(data.record.dan_report?.state === 'passed'
+        ? 'Still coming from the last release: the full record (' + countText(data.record.member_count) + ' messages).'
+        : 'Still coming from the last release: your report and the full record (' + countText(data.record.member_count) + ' messages).');
+    }
     if (data.mode === 'catching_up') {
       lines.push('Active batch: ' + countText(data.member_count) + ' messages through M-' + (data.through ?? 'not known'),
         'Arrivals since release: ' + countText(data.arrived_since_release),
@@ -92,7 +98,7 @@
   //   id=opc-pane@mountAwayMode,
   //   slice_labels=opc-away,opc-app-surface,
   //   kind=ast,
-  //   comment=One desktop/phone controller through OCTitleBarItem.mount (desktop: the title-bar button and its overlay; /m: the Mail hold item of the top ⋯ menu, labelled with the current state, and its pop-up; nothing of it sits on the phone page): shared mode/count/diagnostic reads on mount, actions, visibility and one visible-page 60-second cadence; explicit Hold/Release and reportless revision-CAS Retry use the existing routes. Preserve act receipts and failures, never infer a mode, and keep phone warnings and emergency choice independent.,
+  //   comment=One desktop/phone controller through OCTitleBarItem.mount (desktop: the title-bar button and its overlay; /m: the Mail hold item of the top ⋯ menu, labelled with the current state, and its pop-up; nothing of it sits on the phone page): shared mode/count/diagnostic reads on mount, actions, visibility and one visible-page 60-second cadence; offers Release when holding and Hold in both other modes, plus revision-CAS Retry beside it whenever record names a pending release. Preserve act receipts and failures, never infer a mode, and keep phone warnings and emergency choice independent.,
   // ]
   function mountAwayMode(doc, {fetchStatus, postAction, every = (fn, ms) => setInterval(fn, ms)} = {}) {
     if (controllers.has(doc)) return controllers.get(doc);
@@ -152,10 +158,11 @@
         const actions = doc.createElement('div');
         actions.className = 'away-reading-actions';
         actions.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;';
-        const name = current.mode === 'not_holding' ? 'hold' : current.mode === 'holding' ? 'release'
-          : current.report === null && Number.isInteger(current.revision) && current.revision > 0
-            && typeof current.operation === 'string' && current.operation ? 'retry' : null;
-        if (name) {
+        const names = [current.mode === 'holding' ? 'release' : 'hold'];
+        if (current.record && typeof current.record.operation === 'string' && current.record.operation &&
+            Number.isInteger(current.revision) && current.revision > 0)
+          names.push('retry');
+        for (const name of names) {
           const button = doc.createElement('button');
           button.type = 'button';
           button.className = 'away-action-btn';

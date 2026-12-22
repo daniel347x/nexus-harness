@@ -78,16 +78,28 @@ function awayModule() {
   vm.runInNewContext(source('away-mode.js'),{module});
   return module.exports;
 }
-test('the shared reading presents Room counts without combining the active batch and later arrivals', () => {
+test('the shared reading presents Room counts and the pending release line in every mode', () => {
   const away=awayModule();
-  assert.equal(away.readingView({ok:true,data:{mode:'holding',held_count:7}}).title,'Holding · 7');
+  assert.equal(away.readingView({ok:true,data:{mode:'holding',held_count:7,record:null}}).title,'Holding · 7');
   const view=away.readingView({ok:true,data:{mode:'catching_up',revision:4,
-    member_count:11,through:38,arrived_since_release:3,pending_batch_aliases:2}});
+    member_count:11,through:38,arrived_since_release:3,pending_batch_aliases:2,
+    record:{operation:'op-1',revision:4,member_count:11,dan_report:null}}});
   assert.equal(view.title,'Catching up');
+  assert.ok(view.lines.includes('Still coming from the last release: your report and the full record (11 messages).'));
   assert.ok(view.lines.includes('Active batch: 11 messages through M-38'));
   assert.ok(view.lines.includes('Arrivals since release: 3'));
   assert.ok(view.lines.includes('Pending batch aliases: 2'));
-  assert.equal(away.readingView({ok:true,data:{mode:'not_holding'}}).title,'Not holding');
+  const afterDan=away.readingView({ok:true,data:{mode:'not_holding',revision:5,
+    record:{operation:'op-1',revision:4,member_count:27,dan_report:{id:90,state:'passed'}}}});
+  assert.equal(afterDan.title,'Not holding');
+  assert.ok(afterDan.lines.includes('Still coming from the last release: the full record (27 messages).'));
+  const underHold=away.readingView({ok:true,data:{mode:'holding',held_count:2,revision:6,
+    record:{operation:'op-1',revision:4,member_count:27,dan_report:{id:90,state:'passed'}}}});
+  assert.equal(underHold.title,'Holding · 2');
+  assert.ok(underHold.lines.includes('Still coming from the last release: the full record (27 messages).'));
+  const none=away.readingView({ok:true,data:{mode:'not_holding',record:null}});
+  assert.equal(none.title,'Not holding');
+  assert.equal(none.lines.some(s=>s.includes('Still coming')),false);
 });
 test('the shared reading retains failed diagnostic envelopes and labels actual unit terminal PARTIAL', () => {
   const writers={ok:false,error:{code:'writer_scan_failed',message:'Fixture exact scan error'}};
@@ -103,13 +115,19 @@ test('a failed base reading stays unavailable with its named error, never Not ho
   assert.throws(()=>awayModule().readingView({ok:true,data:{}}),/mode was not recorded/);
 });
 
-test('control requests use the shown operation/revision and expose no blind or report-present Retry', () => {
-  const away=awayModule(), data={mode:'catching_up',operation:'held-operation',revision:6,report:null};
-  assert.deepEqual(JSON.parse(JSON.stringify(away.controlRequest('retry',data,null))),
-    {url:'/api/away/retry',body:{operation:'held-operation',expectedRevision:6}});
-  for (const missing of [null,{...data,revision:null},{...data,report:{}},{...data,report:undefined}])
+test('control requests use the pending release operation and current control revision in any mode', () => {
+  const away=awayModule(), rec={operation:'pending-op',revision:4,member_count:3,dan_report:null};
+  for (const mode of ['catching_up','not_holding','holding']) {
+    const data={mode,operation:'other-op',revision:6,report:null,record:rec};
+    assert.deepEqual(JSON.parse(JSON.stringify(away.controlRequest('retry',data,null))),
+      {url:'/api/away/retry',body:{operation:'pending-op',expectedRevision:6}});
+  }
+  for (const missing of [null,{mode:'catching_up',operation:'op',revision:null,record:rec},
+      {mode:'catching_up',operation:'op',revision:6,record:null},{mode:'not_holding',operation:'op',revision:6}])
     assert.throws(()=>away.controlRequest('retry',missing,null),/unavailable|Retry needs/);
   assert.deepEqual(JSON.parse(JSON.stringify(away.controlRequest('hold',{mode:'not_holding'},'operation-uuid'))),
+    {url:'/api/away/set',body:{hold:true,requestId:'operation-uuid'}});
+  assert.deepEqual(JSON.parse(JSON.stringify(away.controlRequest('hold',{mode:'catching_up'},'operation-uuid'))),
     {url:'/api/away/set',body:{hold:true,requestId:'operation-uuid'}});
   assert.equal(away.controlRequest('release',{mode:'holding'},'request-uuid').body.hold,false);
 });
@@ -118,8 +136,8 @@ test('Send summary preserves a committed M-id and named release error without cl
   const away=awayModule();
   const summary=away.sendSummary({message:{id:27},release:{ok:false,error:{code:'away_moved',message:'Fixture race'}}});
   assert.match(summary,/Mail M-27 committed; release failed: away_moved: Fixture race/);
-  assert.match(away.sendSummary({message:{id:28},release:{ok:true,disposition:'after_release'}}),
-    /after the release fence; held until the report passes/);
+  assert.equal(away.sendSummary({message:{id:28},release:{ok:true,disposition:'after_release'}}),
+    'Mail M-28 is committed and goes to the Manager right after your report.');
   assert.match(away.sendSummary({message:{id:29},release:{ok:true,control:{revision:8},status:{ok:false,error:{code:'read_failed'}}}}),
     /accepted at control revision 8; later status unavailable: read_failed/);
 });

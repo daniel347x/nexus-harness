@@ -17,7 +17,7 @@
   const manager={id:sid,engine:'claude',role:'manager',is_manager:true,is_primary:true,seat:'role:primary',state:'open',title:'Manager-Session-185',
     display_name:'Manager-Session-185',generation:1,turn_live:false,model:'claude-opus-5-5',context:{state:'unknown'},created_at:1792300000};
   const fx=window.phoneFixture={errors:[],store:new Map(),awayPosts:[],awayReads:0,
-    away:{mode:'not_holding',revision:4,report:null,held_count:0,unit:{ok:true,active_state:'inactive'},writers:{ok:true,data:[]},report_message:null}};
+    away:{mode:'not_holding',revision:4,report:null,record:null,held_count:0,unit:{ok:true,active_state:'inactive'},writers:{ok:true,data:[]},report_message:null}};
   const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
   try{
     fx.metadata=await(await fetch('/api/app/metadata')).json();
@@ -34,8 +34,11 @@
       if(u.pathname==='/api/away/status'){fx.awayReads++;return json({ok:true,data:fx.away});}
       if(u.pathname.startsWith('/api/away/')){
         fx.awayPosts.push([u.pathname,body]);
-        const revision=fx.away.revision+1,mode=body.hold===true?'holding':'catching_up';
-        fx.away={...fx.away,mode,revision,operation:body.requestId||fx.away.operation,held_count:mode==='holding'?3:0,member_count:3,through:40,arrived_since_release:0,pending_batch_aliases:0};
+        const revision=fx.away.revision+1,isRetry=u.pathname==='/api/away/retry';
+        const mode=isRetry?fx.away.mode:(body.hold===true?'holding':'catching_up');
+        const op=isRetry?fx.away.operation:(body.requestId||fx.away.operation);
+        const record=isRetry?{...fx.away.record,revision}:(body.hold===true?fx.away.record:{operation:op,revision,member_count:3,dan_report:null});
+        fx.away={...fx.away,mode,revision,operation:op,record,held_count:mode==='holding'?3:0,member_count:3,through:40,arrived_since_release:0,pending_batch_aliases:0};
         return json({ok:true,control:{revision,mode},status:{ok:true,data:fx.away}});
       }
       if(u.pathname==='/api/claude/accounts')return json({schemaVersion:1,backend:'claude',available:true,selected:{label:'personal',identity:{email:'personal@fixture.invalid'}},accounts:[{label:'personal',enrolled:true}],operation:null});
@@ -157,9 +160,23 @@
     check('Hold acts through the existing route; the pop-up and the menu item both say Holding · 3',fx.awayPosts.length===1&&fx.awayPosts[0][0]==='/api/away/set'&&fx.awayPosts[0][1].hold===true&&
       sheet.open&&sheet.querySelector('.away-reading-title').textContent==='Holding · 3'&&label()==='Holding · 3'&&/Accepted control revision 5/.test(sheet.querySelector('[data-away-action-result]').textContent));
     act('release').click();await until(()=>act('retry'),'Catching up');
-    check('Release, then Retry is offered while catching up',fx.awayPosts[1][1].hold===false&&label()==='Catching up');
-    act('retry').click();await until(()=>fx.awayPosts.length===3,'Retry');
+    check('Release, then Hold beside Retry is offered while catching up with pending release line',
+      fx.awayPosts[1][1].hold===false&&label()==='Catching up'&&!!act('hold')&&!!act('retry')&&
+      sheet.textContent.includes('Still coming from the last release: your report and the full record (3 messages).'));
+    act('retry').click();await until(()=>fx.awayPosts.length===3&&/Accepted control revision 7/.test(sheet.querySelector('[data-away-action-result]')?.textContent||''),'Retry');
     check('Retry posts the shown operation and revision',fx.awayPosts[2][0]==='/api/away/retry'&&fx.awayPosts[2][1].expectedRevision===6);
+    fx.away={...fx.away,mode:'not_holding',record:{...fx.away.record,dan_report:{id:80,state:'passed'}}};
+    await w.OCAwayMode.mountAwayMode(d).poll();
+    check('After Dan report passes, not_holding shows full-record line with Hold beside Retry',
+      label()==='Not holding'&&!!act('hold')&&!!act('retry')&&
+      sheet.textContent.includes('Still coming from the last release: the full record (3 messages).'));
+    fx.away={...fx.away,mode:'holding',held_count:2};
+    await w.OCAwayMode.mountAwayMode(d).poll();
+    check('Holding with pending release shows full-record line with Release beside Retry',
+      label()==='Holding · 2'&&!!act('release')&&!!act('retry')&&
+      sheet.textContent.includes('Still coming from the last release: the full record (3 messages).'));
+    fx.away={...fx.away,mode:'catching_up',record:{...fx.away.record,dan_report:null}};
+    await w.OCAwayMode.mountAwayMode(d).poll();
     sheet.querySelector('[data-titlebar-sheet-close]').click();await sleep(20);
     check('Close closes it, and focus goes back to ⋯',!sheet.open&&!shown(sheet)&&d.activeElement===more&&el('hold').getAttribute('aria-expanded')==='false');
     choose('hold');sheet.dispatchEvent(new w.MouseEvent('click',{bubbles:true}));check('a tap outside closes it',!sheet.open);

@@ -317,7 +317,7 @@ def _insert_message_impl(
 #   id=engine.state.messages@insert_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Sole SQL INSERT into messages: enforces the private mints for away:, away-batch:, catch-up:, flood-hold:, emergency:engine:flood-stop: and emergency: and for kind away before key idempotency; preserves explicit delivery, ref, program existence, ring X12, X14 wake/provenance hooks and sealed-program return semantics.,
+#   comment=Sole SQL INSERT into messages: enforces the unchanged reserved family mints for away:, away-batch:, catch-up: (ManagerAway.insert_dan_report and insert_report), flood-hold:, emergency:engine:flood-stop: and emergency: and for kind away before key idempotency; preserves explicit delivery, ref, program existence, ring X12, X14 wake/provenance hooks and sealed-program return semantics.,
 # ]
 def insert_message(
     tx: Any,
@@ -1645,7 +1645,7 @@ def withdraw_waiting_bulk(
 #   id=engine.state.messages@resolve_not_known,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Resolves not known through the existing sender/primary admission and Neon generation hold; refuses dropping a catch-up report while its operation is catching up. Resend preserves sealed-program handling and clears delivery/reply fields while keeping claims.,
+#   comment=Resolves not known through the existing sender/primary admission and Neon generation hold; refuses dropping either catch-up message (catch-up:<op> or catch-up:<op>:dan) while its operation is catching up or while any member or alias of that release still waits. Resend preserves sealed-program handling and clears delivery/reply fields while keeping claims.,
 # ]
 def resolve_not_known(
     tx: Any,
@@ -1689,10 +1689,16 @@ def resolve_not_known(
     if action == "drop":
         from ..msg.away import ManagerAway
         root = root_of(tx, row)
-        current = ManagerAway.current(tx)
-        if (root["key"].startswith("catch-up:") and current is not None
-                and current["mode"] == "catching_up" and current["operation"] == root["key"][9:]):
-            raise StateRefused("catch_up_report_pending", "resend the report while its batch is catching up")
+        if root["key"].startswith("catch-up:"):
+            rest = root["key"][9:]
+            op = rest[:-4] if rest.endswith(":dan") else rest
+            current = ManagerAway.current(tx)
+            if current is not None and current["mode"] == "catching_up" and current["operation"] == op:
+                raise StateRefused("catch_up_report_pending", "resend the report while its batch is catching up")
+            holder = ManagerAway._primary(tx)
+            members, aliases = ManagerAway.batch_outcome_rows(tx, op, None if holder is None else holder["id"])
+            if members or aliases:
+                raise StateRefused("catch_up_report_pending", "resend the report while its batch has waiting members")
         tx.execute(
             "UPDATE messages SET state = 'returned', returned_why = 'dropped' WHERE id = ? AND state = 'not known'",
             (id,),
