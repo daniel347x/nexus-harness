@@ -815,3 +815,107 @@ def test_app_away_acts_carry_actual_request_door_and_preserve_x14_and_non_app_do
     assert j_retry["door"] is None
     j_rep, _ = owner.insert_report(op_job, "[ap:REPJOB]", "Job report", attested_actor=True, env={}, door="loopback")
     assert j_rep["door"] is None
+
+
+def test_held_count_excludes_future_wakes_until_due_and_superseded_rows(store):
+    _hold(store)
+    _insert(store, "count-due-now")
+    future = _insert(store, "count-future-ring", kind="ring", wake="at:3000")
+    worker_input = _insert(store, "count-worker-input", to="ses-sender")
+    _insert(store, "count-unmet-covered", kind="ring", wake=f"covered:{worker_input['id']}")
+    old = _insert(store, "count-superseded-old")
+    _insert(store, "count-superseded-replacement", supersedes=old["id"])
+    Mail(store, clock=lambda: NOW).send(
+        kind="notice", key="count-bypass", to="role:primary", body="Bypass",
+        emergency=True, env={"OPENCODE_SESSION_ID": "ses-sender"},
+    )
+
+    assert Room.over(store, clock=lambda: NOW).manager_away()["data"]["held_count"] == 2
+    assert Room.over(store, clock=lambda: 2999.9).manager_away()["data"]["held_count"] == 2
+    assert Room.over(store, clock=lambda: 3000.0).manager_away()["data"]["held_count"] == 3
+
+    _insert(store, "count-future-ring-v2", kind="ring", wake="at:4000", supersedes=future["id"])
+    assert Room.over(store, clock=lambda: 3500.0).manager_away()["data"]["held_count"] == 2
+    assert Room.over(store, clock=lambda: 4000.0).manager_away()["data"]["held_count"] == 3
+
+
+def test_held_count_matches_release_member_count_and_arrived_since_release_uses_same_rule(store):
+    _hold(store)
+    due = _insert(store, "match-due")
+    exact = _insert(store, "match-exact", to="ses-primary", kind="ask")
+    due_ring = _insert(store, "match-due-ring", kind="ring", wake="at:1500")
+    _insert(store, "match-future-ring", kind="ring", wake="at:3000")
+    _insert(store, "match-unmet-covered", kind="ring", to="ses-primary", wake=f"covered:{exact['id']}")
+    old = _insert(store, "match-old")
+    replacement = _insert(store, "match-replacement", supersedes=old["id"])
+    _session(store, "ses-former")
+    _insert(store, "match-former", to="ses-former")
+    Mail(store, clock=lambda: NOW).send(
+        kind="notice", key="match-emergency", to="role:primary", body="Bypass",
+        emergency=True, env={"OPENCODE_SESSION_ID": "ses-sender"},
+    )
+
+    before_release = Room.over(store, clock=lambda: NOW).manager_away()["data"]
+    assert before_release["mode"] == "holding"
+    assert before_release["held_count"] == 4
+
+    control = _release(store)
+    assert control["mode"] == "catching_up"
+    batch = Room.over(store, clock=lambda: NOW).manager_away_batch(OP)["data"]
+    after_release = Room.over(store, clock=lambda: NOW).manager_away()["data"]
+    assert batch["descriptor"]["members"] == [due["id"], exact["id"], due_ring["id"], replacement["id"]]
+    assert before_release["held_count"] == after_release["member_count"] == len(batch["descriptor"]["members"]) == 4
+    assert after_release["held_count"] == 0
+    assert after_release["arrived_since_release"] == 0
+
+    _insert(store, "later-future", kind="ring", wake="at:3500")
+    later_old = _insert(store, "later-old")
+    _insert(store, "later-replacement", supersedes=later_old["id"])
+
+    during = Room.over(store, clock=lambda: NOW).manager_away()["data"]
+    assert during["held_count"] == 1
+    assert during["arrived_since_release"] == 1
+
+    mid = Room.over(store, clock=lambda: 3200.0).manager_away()["data"]
+    assert mid["held_count"] == 2
+    assert mid["arrived_since_release"] == 1
+
+    later = Room.over(store, clock=lambda: 3500.0).manager_away()["data"]
+    assert later["held_count"] == 3
+    assert later["arrived_since_release"] == 2
+
+
+def test_held_count_is_zero_when_only_future_or_superseded_rows_exist(store):
+    _hold(store)
+    _insert(store, "only-future-count", kind="ring", wake="at:3000")
+    old = _insert(store, "only-superseded-old")
+    _insert(store, "only-superseded-rep", kind="ring", wake="at:3100", supersedes=old["id"])
+
+    before_release = Room.over(store, clock=lambda: NOW).manager_away()["data"]
+    assert before_release["mode"] == "holding"
+    assert before_release["held_count"] == 0
+    assert _release(store)["mode"] == "not_holding"
+    assert store.read("SELECT id FROM messages WHERE key GLOB 'away-batch:*'") == []
+
+
+def test_is_held_now_guards_non_waiting_away_and_superseded_carry(store):
+    from engine.msg.away import ManagerAway
+
+    control = _hold(store)
+    live = _insert(store, "guard-live")
+    carried_root = _insert(store, "guard-carried-root")
+    with store.write("state") as tx:
+        tx.execute("UPDATE messages SET state='passed', passed_to='ses-primary', passed_seq=2 WHERE id=?", (carried_root["id"],))
+        carried_alias, _ = messages.carry(tx, carried_root["id"], now=NOW)
+    assert Room.over(store, clock=lambda: NOW).manager_away()["data"]["held_count"] == 2
+    with store.write("state") as tx:
+        assert ManagerAway.is_held_now(tx, _row(store, control["id"]), now=NOW) is False
+        assert ManagerAway.is_held_now(tx, _row(store, carried_root["id"]), now=NOW) is False
+        assert ManagerAway.is_held_now(tx, _row(store, live["id"]), now=NOW) is True
+        assert ManagerAway.is_held_now(tx, _row(store, carried_alias["id"]), now=NOW) is True
+
+    _insert(store, "guard-carried-replacement", wake="at:3000", supersedes=carried_root["id"])
+    with store.write("state") as tx:
+        assert ManagerAway.is_held_now(tx, _row(store, carried_alias["id"]), now=NOW) is False
+        assert Room.over(store, clock=lambda: NOW).manager_away(tx=tx)["data"]["held_count"] == 1
+    assert Room.over(store, clock=lambda: NOW).manager_away()["data"]["held_count"] == 1

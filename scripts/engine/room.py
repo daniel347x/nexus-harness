@@ -4341,12 +4341,14 @@ class Room:
     #   id=engine-room@Room.manager_away,
     #   slice_labels=opc-room-api,opc-away,
     #   kind=ast,
-    #   comment=App/CLI status of the explicit hold: current mode, operation, away_since, held count, active descriptor and report by key, and counts of arrivals since release and pending aliases, including control revision, control_id, control_sender and control_created_at (None when never held); no presence or deliverability inference.,
+    #   comment=App/CLI status of the explicit hold: current mode, operation, away_since, held_count and arrived_since_release via the shared ManagerAway.is_held_now rule at self.clock() (matching ManagerAway.begin_catch_up), active descriptor and report by key, pending_batch_aliases via delivery_hold, and control revision, control_id, control_sender and control_created_at (None when never held); no presence or deliverability inference.,
     # ]
     @_query
     def manager_away(self, *, tx: Any = None) -> dict[str, Any]:
-        """Project explicit away and current control-revision facts through the one hold predicate, in one read snapshot."""
+        """Project explicit away and current control-revision facts through the shared hold predicates, in one read snapshot."""
         from .msg.away import ManagerAway
+
+        now = float(self.clock())
 
         def run(reader):
             current = ManagerAway.current(reader)
@@ -4354,7 +4356,7 @@ class Room:
             operation = current["operation"] if current is not None else None
             descriptor = ManagerAway._descriptor(reader, operation) if mode == "catching_up" else None
             waiting = ManagerAway._waiting(reader)
-            holds = [(row, ManagerAway.delivery_hold(reader, row)) for row in waiting]
+            held_now = [row for row in waiting if ManagerAway.is_held_now(reader, row, now=now)]
             report = None
             if descriptor is not None:
                 result = self.message_by_key(f"catch-up:{operation}", tx=reader)
@@ -4370,16 +4372,17 @@ class Room:
                 "control_sender": str(current["sender"]) if current is not None else None,
                 "control_created_at": float(current["created_at"]) if current is not None else None,
                 "away_since": current["away_since"] if current is not None else None,
-                "held_count": sum(hold == "away_held" for _, hold in holds),
+                "held_count": len(held_now),
                 "through": descriptor["through"] if descriptor is not None else None,
                 "member_count": len(descriptor["members"]) if descriptor is not None else 0,
                 "report": report,
                 "arrived_since_release": sum(
-                    hold == "away_held" and row["id"] > descriptor["through"] for row, hold in holds
+                    row["id"] > descriptor["through"] for row in held_now
                 ) if descriptor is not None else 0,
                 "pending_batch_aliases": sum(
-                    row["kind"] == "carry" and row["id"] not in members and hold == "batch_alias_pending"
-                    for row, hold in holds
+                    row["kind"] == "carry" and row["id"] not in members
+                    and ManagerAway.delivery_hold(reader, row) == "batch_alias_pending"
+                    for row in waiting
                 ),
             })
         if tx is not None:
