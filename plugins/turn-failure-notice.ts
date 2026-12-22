@@ -237,7 +237,7 @@ export function effectTurnFailureNotice(ctx: any, options: TurnFailureNoticeOpti
 //   id=opc-plugin@TurnFailureNoticePlugin,
 //   slice_labels=opc-proxy-plugins,opc-opencode-sessions,opc-session-lifecycle,
 //   kind=ast,
-//   comment=Process-singleton Effect plugin subscribing strictly to OpenCode Bus session.execution.failed (volatile immediate best-effort) with 256-entry FIFO dedup, multi-location handoff, and clean Scope teardown: bridges validated failure payloads into oc.sh room report-turn-failure --json through runScopedJSON and clean O21 opencodeSessionEnv(sessionID) with zero auto-close.,
+//   comment=Process-singleton Effect plugin subscribing strictly to OpenCode Bus session.execution.failed (volatile immediate best-effort) with 256-entry FIFO dedup, bridging validated failure payloads into oc.sh room report-turn-failure --json through runScopedJSON and clean O21 opencodeSessionEnv(sessionID) with zero auto-close; current Before defect ([ap:3DT500]): detach() inside Scope.close inherits the closing Location's ambient Location.Service so handoff startFeed is filtered by Bus.local() to that closed Location (dropping other Locations), overlapping reloads retain the old observer closure, and errors log only via console.error.,
 // ]
 const TurnFailureNoticePlugin = {
   id: "opencode-companion.turn-failure-notice",
