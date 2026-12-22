@@ -2174,7 +2174,7 @@ current behavior only.
   any model the host's own launch rule accepts, so a new release needs no pane change; paid-context/provider
   routes stay refused by the host; `GET /api/claude/launch-defaults` exposes additive `antigravity`
   defaults beside Claude's) and thinking
-  (default Opus 5.5 / xhigh for Claude, `gemini-4-neon` / `xhigh` for Neon; an explicit choice is kept). An accepted **Launch & select** or sub-session **Send**
+  (default Opus 5.6 / xhigh for Claude, `gemini-4-neon` / `xhigh` for Neon; an explicit choice is kept). An accepted **Launch & select** or sub-session **Send**
   closes its box immediately, with status still visible; a refusal reopens the draft, but a waiting launch
   stays closed. **Launch & select** posts
   `POST /api/claude/launch-manager` `{schemaVersion, backend, nativeUuid, name, model, effort, managerSession?}`
@@ -2240,7 +2240,7 @@ current behavior only.
   right after the colon, anything longer (paragraphs, a heading, a list) after a blank line; an empty
   reason box sends the opening exactly as before. Under the boxes sit **New Manager's own runtime, model and thinking controls** (one set of controls that
   moves into whichever box is open, desktop and phone alike, so the two never differ; Native Claude
-  and Opus 5.5 / xhigh by default). Dan says the reason, picks the runtime if Claude is
+  and Opus 5.6 / xhigh by default). Dan says the reason, picks the runtime if Claude is
   not the one that works (OpenCode → persona, catalog model such as `openai/gpt-6.1-sol-fast`,
   thinking such as `xhigh`), and presses **Send**, which posts `subSessionOf` (and `opening`) to
   `POST /api/launch-manager`, births a `manager_sub` row under primary `N` with that opening as its
@@ -3109,7 +3109,7 @@ and before the PC page adapter, `app.js`, and other pages can load defaults + co
 **One settings resolver** (`static/refine-settings.js`, `opcRefineResolver`): every surface — the desktop main box,
 the phone, the Edit Note window, Reply and Read Aloud's rewrite — resolves provider, model, thinking, output cap,
 history mode, history budget and the four prompt parts through it, so the same saved values give the same effective
-settings everywhere. A fresh origin takes the shared default (Anthropic `claude-opus-5-5` at medium thinking), not the
+settings everywhere. A fresh origin takes the shared default (Anthropic `claude-opus-5-6` at medium thinking), not the
 first catalogue entry; an explicitly saved model id is honored on every surface, in the catalogue or not. The one
 invalid-value policy: a saved value that is invalid (an output cap outside the model's range, a history budget outside
 5–400 KiB, a prompt override that lost its required placeholder) never blocks, throws or silently clamps anything — it is
@@ -3274,11 +3274,11 @@ are **not automatically retried** (they are not network errors). A provider can 
 reporting a normal stop: completion status is not proof of semantic fidelity. Keep/check the recovered original.
 
 **Output cap** is model-specific and travels to the subscription call as `outputTokens`, which the pane server
-sets as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` on the admitted session: **`claude-opus-5-5` defaults to its supported
-128,000 tokens** (Manager verified 1,000,000 context / 128,000 output in the live catalogue). Medium adaptive
-thinking is unchanged. Its input accepts 1024–128000, not the former artificial 65536 ceiling. Other
-providers/models keep the existing 8192 default / 65536 editable ceiling; no inference that aliases/routed models
-support the same allowance.
+sets as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` on the admitted session: **`claude-opus-5-6` and retained
+`claude-opus-5-5` default to 128,000 tokens**. The exact OpenRouter model `anthropic/claude-opus-5.6`
+also has an explicit 128,000 default and maximum. These limits come from the provider-confirmed model
+capabilities, not an inference from an alias or route. Medium adaptive thinking is unchanged. Their input
+accepts 1024–128000; other provider/model pairs keep the existing 8192 default / 65536 editable ceiling.
 An **explicit saved override is preserved**, even an old 8192 value. Click **Use model default** to remove it;
 changing provider/model updates the displayed default and allowed maximum, not the override. An override outside
 the newly selected model's allowed range fails visibly, never silently clamps or changes the model.
@@ -5717,7 +5717,7 @@ with ＋ inside it (`setChatMenu` in `m.js`).
 desktop's New Manager at phone size, with **Native Claude | OpenCode** runtime choice. OpenCode
 offers catalog model/thinking/persona, entirely from `/m`. Native Claude's form
 is pre-filled from the same
-`GET /api/claude/launch-defaults`: the next `Manager-Session-NNN` name and Opus 5.5 / xhigh, with
+`GET /api/claude/launch-defaults`: the next `Manager-Session-NNN` name and Opus 5.6 / xhigh, with
 model and thinking folded under *Model and thinking*. **Start** posts the desktop's exact
 `POST /api/claude/launch-manager` with a UUID the phone allocates (see *New Manager, way-out
 controls and honest refusals*). Both routes already sat behind the same origin policy as `/m`
@@ -6345,7 +6345,7 @@ their send id, and a later explicit Send can duplicate them. No persistence gate
 closes that accepted limitation.
 
 **Refine's key and model on the phone:** enter the provider, model and, for a router, the key in **Refine setup**; fields
-    save when changed (there is no settings import, since 2026-11-26). With no saved choice the default is Anthropic `claude-opus-5-5`, medium
+    save when changed (there is no settings import, since 2026-11-26). With no saved choice the default is Anthropic `claude-opus-5-6`, medium
     thinking, model-default output allowance — the same shared default as the desktop, and Claude needs no key on either device. A rejected
     router key can be replaced there without clearing other settings. Reading and Send already work before any of this.
 

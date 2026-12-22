@@ -120,6 +120,10 @@
       "family": "claude",
       "window": 1000000
     },
+    "anthropic/claude-opus-5-6": {
+      "family": "claude",
+      "window": 1000000
+    },
     "anthropic/claude-sonnet-5-5": {
       "family": "claude",
       "window": 1000000
@@ -215,6 +219,10 @@
       "window": 1000000
     },
     "openrouter/anthropic/claude-opus-5.5": {
+      "family": "claude",
+      "window": 1000000
+    },
+    "openrouter/anthropic/claude-opus-5.6": {
       "family": "claude",
       "window": 1000000
     },

@@ -8,8 +8,9 @@
   "claude_max": {
     "families": ["haiku", "sonnet", "opus", "fable"],
     "id_pattern": "^claude-(?:haiku|sonnet|opus|fable)-[0-9][0-9.-]*$",
-    "launch_default": {"model": "claude-opus-5-5", "effort": "xhigh"},
+    "launch_default": {"model": "claude-opus-5-6", "effort": "xhigh"},
     "launch_suggestions": [
+      {"id": "claude-opus-5-6", "label": "Opus 5.6"},
       {"id": "claude-opus-5-5", "label": "Opus 5.5"},
       {"id": "claude-fable-5-1", "label": "Fable 5.1"},
       {"id": "claude-fable-5-2", "label": "Fable 5.2"},
@@ -17,8 +18,9 @@
       {"id": "claude-haiku-5-5", "label": "Haiku 5.5"}
     ],
     "note_writer": {
-      "default": {"model": "claude-opus-5-5", "effort": "medium"},
+      "default": {"model": "claude-opus-5-6", "effort": "medium"},
       "options": [
+        {"id": "claude-opus-5-6", "label": "Opus 5.6"},
         {"id": "claude-opus-5-5", "label": "Opus 5.5"},
         {"id": "claude-fable-5-1", "label": "Fable 5.1"},
         {"id": "claude-fable-5-2", "label": "Fable 5.2"},
@@ -62,13 +64,13 @@
     "providers": {
       "anthropic": {
         "label": "Anthropic (Claude)",
-        "default_model": "claude-opus-5-5",
-        "models": ["claude-opus-4-8", "claude-sonnet-5", "claude-opus-4-7", "claude-haiku-4-5", "claude-opus-5-5"]
+        "default_model": "claude-opus-5-6",
+        "models": ["claude-opus-5-6", "claude-opus-4-8", "claude-sonnet-5", "claude-opus-4-7", "claude-haiku-4-5", "claude-opus-5-5"]
       },
       "openrouter": {
         "label": "OpenRouter",
-        "default_model": "anthropic/claude-opus-5.5",
-        "models": ["anthropic/claude-opus-4.8", "anthropic/claude-sonnet-5", "anthropic/claude-haiku-4.5", "anthropic/claude-opus-5.5"]
+        "default_model": "anthropic/claude-opus-5.6",
+        "models": ["anthropic/claude-opus-5.6", "anthropic/claude-opus-4.8", "anthropic/claude-sonnet-5", "anthropic/claude-haiku-4.5", "anthropic/claude-opus-5.5"]
       },
       "deepinfra": {
         "label": "DeepInfra",
@@ -79,6 +81,8 @@
     "output_policies": {
       "default": {"default_tokens": 8192, "max_tokens": 65536},
       "overrides": [
+        {"provider": "anthropic", "model": "claude-opus-5-6", "default_tokens": 128000, "max_tokens": 128000},
+        {"provider": "openrouter", "model": "anthropic/claude-opus-5.6", "default_tokens": 128000, "max_tokens": 128000},
         {"provider": "anthropic", "model": "claude-opus-5-5", "default_tokens": 128000, "max_tokens": 128000}
       ]
     },
@@ -92,6 +96,7 @@
         "claude-haiku-5-5": {"threshold_tokens": 100000, "base": [0.10, 0.50, 0.01], "over": [0.50, 2.50, 0.05]}
       },
       "exact": {
+        "claude-opus-5-6": [4.0, 20.0, 0.20],
         "claude-opus-5-5": [4.0, 20.0, 0.20],
         "claude-opus-5": [5.0, 25.0, 0.50], "claude-opus-4-8": [5.0, 25.0, 0.50],
         "claude-opus-4-7": [5.0, 25.0, 0.50], "claude-opus-4-6": [5.0, 25.0, 0.50], "claude-opus-4-5": [5.0, 25.0, 0.50],

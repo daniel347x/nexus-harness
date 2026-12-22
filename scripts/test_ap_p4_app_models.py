@@ -154,6 +154,7 @@ def test_at_ap06_claude_launch_note_writer_and_read_aloud_project_from_model_cat
     import claude_launch
     import note_writer
     import read_aloud
+    monkeypatch.setattr(claude_launch, "next_manager_session", lambda: 1)
 
     # Deleted hardcoded constants
     for attr in ("DEFAULT_MODEL", "DEFAULT_EFFORT", "MODELS", "AGY_DEFAULT_MODEL", "AGY_DEFAULT_EFFORT", "AGY_MODELS", "AGY_EFFORTS"):

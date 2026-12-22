@@ -783,7 +783,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- Each new search builds a fresh Room/History index: there is no one-hour answer cache or six-hour Manager Sessions search cache. `--wait-on find-…` observes the existing search; it does not send the question again. `--refresh` is accepted, but the current index builder does not use it to renew a private cache.',
-              '- The finder uses the current `helpers` ladder and explicit `--find-agent AGENT`, with no environment override. Its run is programless with an empty exclusions list; automatic exclusion-policy inheritance remains unresolved, not inferred from a program name. A search takes from one to about ten minutes. Finding nothing on a question that matters: once more with `--find-agent quick-opus55-high`.',
+              '- The finder uses the current `helpers` ladder and explicit `--find-agent AGENT`, with no environment override. Its run is programless with an empty exclusions list; automatic exclusion-policy inheritance remains unresolved, not inferred from a program name. A search takes from one to about ten minutes. Finding nothing on a question that matters: once more with `--find-agent quick-opus56-high`.',
               '- `--since 30d` narrows the index. A quick worker or a helper has no such page and is never indexed.',
             ],
           },
@@ -946,7 +946,7 @@ window.opcHelpContent = {
               ['Where it is written', 'THE BOOM [ap:2BZ6DY]. Code: `scripts/oc_view_summary.py` (`summarize_rows`), `scripts/oc_view_run.py` (`observe`).'],
             ],
             fine: [
-              '- The writer is Claude Opus 5.5 at high by default (`--summary-model`; refused beside a question, which never calls it).',
+              '- The writer is Claude Opus 5.6 at high by default (`--summary-model`; refused beside a question, which never calls it). Opus 5.5 remains an explicit choice.',
               '- A cached account shows at once, with the last hour\'s Conductor messages appended, while a new one is built behind it. `--refresh` forces a rebuild.',
               '- Looking again within the compatible account\'s hour shows it without a model call. After the hour, the next verbose request queues a full build; a failed attempt keeps its recorded cooldown. Compact, no-summary and history reads do not generate.',
               '- One deterministic packet and one shared writer call. The writer receives no references block or file-search task: it has no tools.',
@@ -6415,7 +6415,7 @@ window.opcHelpContent = {
           {
             id: 'ab-m-trip', cat: 'ab-tell', name: 'A sentinel trips', tag: 'your standing ruling for a real trip',
             in: 'The Manager is told at once, with everything it needs, and with your permission to recover on your behalf.',
-            lives: 'One message labelled `Sentinel tripwire writes:`: what went, what was frozen, the suspected culprit, where the record is, and your ruling word for word. It asks the Manager to start a worker on Claude Opus 5.5 at max thinking.',
+            lives: 'One message labelled `Sentinel tripwire writes:`: what went, what was frozen, the suspected culprit, where the record is, and your ruling word for word. It asks the Manager to start a worker on Claude Opus 5.6 at max thinking.',
             back: '**At the trip**, by the tripwire. **The Manager** then acts, or keeps everything frozen for you.',
             brief: [
               {title: 'Your ruling', lines: [
@@ -7137,7 +7137,7 @@ window.opcHelpContent = {
         {term: 'Seat', text: 'Any top-level worker session a script starts for a job: a quick worker, a program worker, a helper. In the seat allocator, a seat is what fills a role: a model at a thinking level, written by its agent name (`sol61-xhigh`) or as `model@level` (`gpt-6.1-sol@xhigh`).'},
         {term: 'Lead seat', text: 'A program worker that may run helpers of its own.'},
         {term: 'Helper', also: ['helpers'], text: 'A quick worker started by another worker for one piece of legwork. Its lead collects its result. A helper never starts helpers.'},
-        {term: 'Agent name', text: 'The name of a registered agent, which fixes a model and a thinking level: `quick-opus55-xhigh` is a quick worker on Claude Opus 5.5 at xhigh.'},
+        {term: 'Agent name', text: 'The name of a registered agent, which fixes a model and a thinking level: `quick-opus56-xhigh` is a quick worker on Claude Opus 5.6 at xhigh. The `quick-opus55-*` agents remain available.'},
         {term: 'Turn', also: ['round'], text: 'Everything an agent does between one incoming message and going quiet: its replies and its tool calls. The boom and the App call a turn a round.'},
         {term: 'Reply', also: ['final message', 'assistant message'], text: 'One piece of text an agent writes during a turn. There can be several, split around tool calls. The final message is the last one.'},
         {term: 'Busy', also: ['idle'], text: 'Busy: the agent is in a turn. Idle: it has stopped and waits for input. In between: its turn has ended, but background tasks of its own still run (a Conductor waiting on its worker). `ask` treats that as free; a wait on it rings only once those tasks end too.'},

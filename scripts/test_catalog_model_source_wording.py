@@ -136,6 +136,7 @@ def test_opencode_quick_descriptions_separate_catalog_body_and_launch_doctrine(n
     "quick-haiku55-high", "quick-haiku55-low", "quick-haiku55-max",
     "quick-haiku55-medium", "quick-haiku55-xhigh",
     "quick-opus55-high", "quick-opus55-max", "quick-opus55-medium", "quick-opus55-xhigh",
+    "quick-opus56-high", "quick-opus56-max", "quick-opus56-medium", "quick-opus56-xhigh",
 ])
 def test_claude_quick_descriptions_name_declared_doctrine_not_legacy_input(name):
     catalog = tomllib.loads((ROOT / "config/agents.toml").read_text(encoding="utf-8"))

@@ -1372,8 +1372,9 @@ def test_conductor_help_separates_lead_input_coverage_from_whole_program_finish(
 
 def test_active_allocator_help_does_not_teach_retired_lifecycle_or_queue_flags() -> None:
     text = "\n".join(_load_help_strings(entry_id="allocator"))
+    assert "declares its `allocator_agent` ladder" in text
     for retired in (
-        "allocator_agent", "oc.sh timer", "--queue-note", "--queue-hold", "--queue-class",
+        "oc.sh allocator_agent", "oc.sh timer", "--queue-note", "--queue-hold", "--queue-class",
         "--queue-care", "--keep-hold", "--self-resume", "--buffer", "--next-wake", "--no-view",
     ):
         assert retired not in text

@@ -619,7 +619,7 @@ stay distinct (code: implemented, tested, reviewed, accepted, activated; a docum
 reviewed, approved, sent). `--no-summary` leaves the account out: none is shown or built and no
 model or agent runs, a question or tool mode included (every other account option yields to it), while
 `-v` still shows the rest of each block at once; `--summary-model MODEL[:EFFORT]` selects the standing account's sealed
-writer (default `claude-opus-5-5:high`, an unsuffixed model retains medium; refused beside a question). Explicit flags
+writer (default `claude-opus-5-6:high`, an unsuffixed model retains medium; refused beside a question). Explicit flags
 win over defaults. The explicit OpenCode writer uses the existing stateless text route, with no tools, MCP,
 session history, automatic retry or Claude fallback. The answerer and finder use their declared seat ladders.
 
@@ -2078,7 +2078,7 @@ list, without repository-map inference). Automatic repository-map discovery and 
 remain requirements. Other checks include the optional `SkyView:` line in the job file (under
 `## Purpose` or above the first heading; resolves to `seed.skyview`, placeholder/none records none, unknown or two
 different handles refuse), Purpose/Owed card limits, and Claude host / quota / seat-cap checks for Claude workers
-(`quick-opus55-*`, `quick-fable51-*`, `quick-fable52-*`) or Claude Conductors (`--model anthropic/claude-…`). Writes
+(`quick-opus56-*`, retained `quick-opus55-*`, `quick-fable51-*`, `quick-fable52-*`) or Claude Conductors (`--model anthropic/claude-…`). Writes
 then run in order: (1) local Anchor Dock root `⚡ QUICK PROGRAM · ‹title›` under `--parent` with the five program-root
 tags (`prog-root`, `sift-programs--expand`, `sift-sessions--suppress`, `curated--suppress`, `meta-meta--suppress`),
 unstarred; (2) job `⚡ QUICK · ‹title›` (`prog-result`, verbatim job file);

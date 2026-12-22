@@ -106,6 +106,7 @@ def test_at_ap01_single_edit_pane_and_metadata_propagation(tmp_path, monkeypatch
     import claude_launch
     import note_writer
     import server as pane_server
+    monkeypatch.setattr(claude_launch, "next_manager_session", lambda: 1)
 
     # claude_launch.launch_defaults_payload()
     assert hasattr(claude_launch, "launch_defaults_payload"), "claude_launch.launch_defaults_payload() missing (AP-P4)"

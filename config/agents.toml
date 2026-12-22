@@ -691,6 +691,72 @@ body_template = "cast_worker"
 status = "active"
 description = "[THINKING LEVEL XHIGH] Same identity as opus55-or (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh (added Manager-Session-089-a). Claude Opus 5.5 via OpenRouter — 1M window, 128K output, released 2026-09-22. $4 in / $20 out per M. Same model as opus55, routed; use when the direct route is degraded or for provider diversity. "
 
+[agents.opus56]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-6"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist] Claude Opus 5.6 on Dan's Claude Max subscription through Claude Code, never the Anthropic API — 1M window, 128K output. Primary Claude Opus choice for spec authorship, hard audits and adjudication; opus55 remains available. The -or twin is an emergency OpenRouter backup at $4 input / $20 output per M."
+
+[agents.opus56-max]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-6"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] Claude Opus 5.6 on Dan's Claude Max subscription through Claude Code, never the Anthropic API — 1M window, 128K output. Same identity as opus56 at max effort; the -or twin is an emergency OpenRouter backup at $4 input / $20 output per M."
+
+[agents.opus56-max-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/anthropic/claude-opus-5.6"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] Claude Opus 5.6 via OpenRouter — 1M window, 128K output, $4 input / $20 output / $0.20 cache read per M. Emergency backup for opus56-max on Dan's Claude Max subscription."
+
+[agents.opus56-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/anthropic/claude-opus-5.6"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist] Claude Opus 5.6 via OpenRouter — 1M window, 128K output, $4 input / $20 output / $0.20 cache read per M. Emergency backup for opus56 on Dan's Claude Max subscription."
+
+[agents.opus56-xhigh]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-6"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL XHIGH] Claude Opus 5.6 on Dan's Claude Max subscription through Claude Code, never the Anthropic API — 1M window, 128K output. Same identity as opus56 at extra high effort; the -or twin is an emergency OpenRouter backup at $4 input / $20 output per M."
+
+[agents.opus56-xhigh-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/anthropic/claude-opus-5.6"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL XHIGH] Claude Opus 5.6 via OpenRouter — 1M window, 128K output, $4 input / $20 output / $0.20 cache read per M. Emergency backup for opus56-xhigh on Dan's Claude Max subscription."
+
 [agents.quick-astra-high]
 mode = "subagent"
 backend = "opencode"
@@ -1242,6 +1308,50 @@ permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
 description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
+
+[agents.quick-opus56-high]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-6"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Opus 5.6 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
+
+[agents.quick-opus56-max]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-6"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Opus 5.6 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
+
+[agents.quick-opus56-medium]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-6"
+effort = "medium"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Opus 5.6 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
+
+[agents.quick-opus56-xhigh]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-6"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Opus 5.6 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-sol61-fast-high]
 mode = "subagent"

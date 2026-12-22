@@ -48,3 +48,21 @@ class Grammar(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_opus56_launch_refine_and_writer_choices_are_catalog_backed(monkeypatch):
+    import claude_launch
+    import model_catalog
+    import note_writer
+
+    monkeypatch.setattr(claude_launch, "next_manager_session", lambda: 1)
+    launch = claude_launch.launch_defaults_payload()
+    assert launch["model"] == "claude-opus-5-6"
+    assert launch["effort"] == "xhigh"
+    assert note_writer.parse_choice("claude-opus-5-6:max") == ("claude-opus-5-6", "max")
+    assert note_writer.parse_choice("openrouter/anthropic/claude-opus-5.6:high") == (
+        "openrouter/anthropic/claude-opus-5.6", "high",
+    )
+    metadata = model_catalog.app_metadata_projection()
+    assert metadata["refine"]["providers"]["anthropic"]["default_model"] == "claude-opus-5-6"
+    assert metadata["refine"]["providers"]["openrouter"]["default_model"] == "anthropic/claude-opus-5.6"

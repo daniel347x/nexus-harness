@@ -27,11 +27,11 @@ USAGE (the Manager: oc.sh measure …  ·  RECON in WSL: bash scripts/oc_measure
   a file: the whole file), or a RECON's PROPOSED LINES (its socket: the ONE fenced block under `## Proposed lines`;
   RECON drafts lines, only the conductor writes the manifest). No fallback: a missing heading is an error.
       --manifest-ap "[ap:X]" | --proposed-ap "[ap:RECON socket]" | --manifest FILE | --resource "KIND ARG" [--resource …]
-      [--agent opus55] [--target 100000] [--role lead|helper] [--cut 10] [--tiers] [--map-root UUID]
+      [--agent opus56] [--target 100000] [--role lead|helper] [--cut 10] [--tiers] [--map-root UUID]
   (A manifest's `map` and `skyview` lines are measured first, as `create` renders them; a RECON's proposed lines have none.)
   Size candidate symbols BEFORE including them (three tiers each; needs a map root: --map-root, or the root_handles of
   the manifest's `render lightning_rod render_symbols` line):
-      --symbols NAME [NAME …] --map-root UUID [--agent opus55]
+      --symbols NAME [NAME …] --map-root UUID [--agent opus56]
   --tiers   also size every `symbol` line of the manifest at tiers 1 and 2 (one extra render each).
   --cut N   how many of the largest items to list as cut candidates (default 10; tier 2 sized for each symbol).
 Exit code: 0 at or under the target (or no target), 3 over it, 1 on a usage/render error.
@@ -51,7 +51,8 @@ OVERHEAD = 26_000        # OpenCode's system prompt + tool definitions in every 
 DEFAULT_BPT = (("opus", 2.8), ("fable", 2.8), ("ds41", 4.6), ("deepseek", 4.6), ("qwen", 3.3))
 # $ per million tokens: (cache read, cache write AS BILLED here). Estimates for orientation (5m write rate 1.25x).
 _W = 1.25
-RATES = {"opus55": (0.20, 4.0 * _W), "opus55-or": (0.20, 4.0 * _W), "fable51": (0.25, 10.0 * _W),
+RATES = {"opus56": (0.20, 4.0 * _W), "opus56-or": (0.20, 4.0 * _W),
+         "opus55": (0.20, 4.0 * _W), "opus55-or": (0.20, 4.0 * _W), "fable51": (0.25, 10.0 * _W),
          "fable51-or": (0.25, 10.0 * _W), "fable52": (0.20, 8.0 * _W), "qwen3-max": (0.25, 2.50),
          "ds41-flash": (0.006, 0.30)}
 
@@ -334,7 +335,7 @@ async def measure_symbols(a, bpt: float, roots: list[str], wf) -> list[str]:
 #   role=measure,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc_measure entry point — size a seat-base manifest before building it; three read tiers per symbol; per-agent calibration,
+#   comment=Size a seat-base manifest before building it at three read tiers per symbol with per-agent calibration and public-price estimates; defaults to Opus 5.6 while retaining Opus 5.5 rates.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
@@ -348,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--resource", action="append", help='one manifest line, e.g. "symbol reconcile_tree" (repeatable)')
     p.add_argument("--symbols", nargs="+", help="candidate symbols to size at tiers 1–3 (no manifest needed)")
     p.add_argument("--map-root", help="Cartographer map root UUID for tier renders (default: the manifest's render_symbols root)")
-    p.add_argument("--agent", default="opus55", help="the agent that will read the base (calibration + rates); default opus55")
+    p.add_argument("--agent", default="opus56", help="the agent that will read the base (calibration + rates); default opus56")
     p.add_argument("--target", type=int, help="target prefix in tokens on that agent, e.g. 100000")
     p.add_argument("--target-kb", type=int, help="target rendered size in KB (the snapshot text, fixed overhead excluded)")
     p.add_argument("--role", choices=("lead", "helper"), default="lead", help="lead or helper base (its opening wording)")

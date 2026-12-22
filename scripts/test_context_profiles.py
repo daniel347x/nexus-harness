@@ -11,6 +11,7 @@ from __future__ import annotations
 import subprocess
 import inspect
 import json
+import re
 import sys
 import tomllib
 import unittest
@@ -243,6 +244,12 @@ class ContextProfiles(unittest.TestCase):
         self.assertAlmostEqual(profile_target(context_profile("claude-opus-5-5"), 1_000_000, worker=False), 0.60)
 
     def test_opus_versions_are_told_apart(self):
+        for mid in ("claude-opus-5-6", "claude-opus-5.6", "anthropic/claude-opus-5-6",
+                    "anthropic/claude-opus-5.6", "openrouter/anthropic/claude-opus-5.6"):
+            self.assertEqual(context_profile(mid)["name"], "Claude Opus 5.6")
+        opus5 = next(p for p in context_profiles() if p["name"] == "Claude Opus 5")
+        for mid in ("claude-opus-5-6", "claude-opus-5.6", "claude-opus-5-5", "claude-opus-5.5"):
+            self.assertIsNone(re.search(opus5["match"], mid))
         self.assertEqual(context_profile("claude-opus-5-5")["name"], "Claude Opus 5.5")
         self.assertEqual(context_profile("anthropic/claude-opus-5.5")["name"], "Claude Opus 5.5")
         self.assertEqual(context_profile("claude-opus-5")["name"], "Claude Opus 5")

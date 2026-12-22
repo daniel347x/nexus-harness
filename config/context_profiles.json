@@ -63,6 +63,22 @@
       "refuse": 0.9
     },
     {
+      "name": "Claude Opus 5.6",
+      "ids": [
+        "claude-opus-5-6",
+        "claude-opus-5.6",
+        "anthropic/claude-opus-5-6",
+        "anthropic/claude-opus-5.6",
+        "openrouter/anthropic/claude-opus-5.6"
+      ],
+      "match": "claude-opus-5[-.]6",
+      "window": 1000000,
+      "conductor": 0.7,
+      "handoff": 0.6,
+      "land_by": 0.65,
+      "refuse": 0.65
+    },
+    {
       "name": "Claude Opus 5.5",
       "ids": [
         "claude-opus-5-5",
@@ -84,7 +100,7 @@
         "anthropic/claude-opus-5",
         "openrouter/anthropic/claude-opus-5"
       ],
-      "match": "claude-opus-5(?![-.]5)",
+      "match": "claude-opus-5(?![-.][56])",
       "conductor": 0.7,
       "handoff": 0.6,
       "land_by": 0.65,

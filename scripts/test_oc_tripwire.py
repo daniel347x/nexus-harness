@@ -145,7 +145,7 @@ def test_real_trip_message_carries_dans_ruling_and_drill_authorizes_nothing(tmp_
     assert "--override-context" in message
     assert "--forklift" not in message
     assert "--allow-high-context" not in message
-    assert "claude-opus-5-5" in message and "--variant max" in message
+    assert "claude-opus-5-6" in message and "--variant max" in message
     assert "cc-x" in message and "wsl-backup-15m.timer (system)" in message
     assert "--kill-culprits" not in message
     cfg.drill = True
@@ -171,7 +171,7 @@ def test_fork_commands_omit_dead_forklift_and_allow_high_context_flags(tmp_path:
         seat_argv = [t for t in tokens[seat_idx + 1:] if t != "--halt-recovery"]
         parsed = parser.parse_args(seat_argv)
         assert parsed.fork_self is True
-        assert parsed.model == "anthropic/claude-opus-5-5"
+        assert parsed.model == "anthropic/claude-opus-5-6"
         assert parsed.variant == "max"
     assert "--override-context" in cmds[0]
     assert "--row RESEARCH.diagnosis" in cmds[0]

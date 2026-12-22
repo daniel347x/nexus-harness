@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-DEFAULT_MODEL = "claude-opus-5-5:high"
+DEFAULT_MODEL = "claude-opus-5-6:high"
 PANE = Path(__file__).resolve().parents[1] / "transcription-pane"
 
 SYSTEM = """You write one account of an AI-agent program for Dan, who follows dozens of programs over hours or days.

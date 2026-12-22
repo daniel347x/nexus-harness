@@ -241,22 +241,27 @@ def test_at_ap03_146_agent_completeness_and_parity():
     assert ac.MANAGED_AGENT_HEADER == "---\n# managed-by: opencode-companion/agent-catalog\n"
 
     catalog = ac.load_catalog()
-    assert len(catalog) == 145, f"expected 145 agents (143 legacy + 2 antigravity), got {len(catalog)}"
+    opus56_names = {
+        "opus56", "opus56-max", "opus56-xhigh",
+        "opus56-or", "opus56-max-or", "opus56-xhigh-or",
+        "quick-opus56-medium", "quick-opus56-high", "quick-opus56-xhigh", "quick-opus56-max",
+    }
+    assert len(catalog) == 155, f"expected 155 agents, got {len(catalog)}"
 
-    expected_names = {r[0] for r in LEGACY_144_AGENTS} | set(AGY_2_AGENTS)
+    expected_names = {r[0] for r in LEGACY_144_AGENTS} | set(AGY_2_AGENTS) | opus56_names
     assert set(catalog.keys()) == expected_names, (
         f"agent set mismatch: missing={sorted(expected_names - set(catalog))}, "
         f"extra={sorted(set(catalog) - expected_names)}"
     )
 
-    assert len(ac.opencode_agents()) == 116
-    assert len(ac.claude_only_agents()) == 27
+    assert len(ac.opencode_agents()) == 119
+    assert len(ac.claude_only_agents()) == 34
     assert len(ac.antigravity_agents()) == 2
     assert sum(1 for s in catalog.values() if s.mode == "primary") == 3
-    assert sum(1 for s in catalog.values() if s.mode == "subagent") == 142
+    assert sum(1 for s in catalog.values() if s.mode == "subagent") == 152
     assert sum(1 for s in catalog.values() if s.status == "not_for_use") == 31
     assert sum(1 for s in catalog.values() if s.status == "retired") == 2
-    assert sum(1 for s in catalog.values() if s.status == "active") == 112
+    assert sum(1 for s in catalog.values() if s.status == "active") == 122
 
     for name, mode, backend, model, effort, perm, bt, status, expected_twin in LEGACY_144_AGENTS:
         spec = catalog[name]

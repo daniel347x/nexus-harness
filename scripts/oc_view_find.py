@@ -1090,7 +1090,7 @@ def render_find(run, *, now=None) -> list[str]:
         lines += match_lines(number, match, now=now)
     if not matches:
         lines.append(f"   searched: {crop(run.get('none'), 400)}")
-        lines.append("   Try other words, a date or part of its title, or a frontier finder: --find-agent quick-opus55-high.")
+        lines.append("   Try other words, a date or part of its title, or a frontier finder: --find-agent quick-opus56-high.")
     lines.append(f"Finder's socket: {run.get('socket')} · its index: {run.get('indexPath')}")
     return lines
 

@@ -1683,15 +1683,21 @@ def thaw_pass_units(
 
 # ----------------------------------------------------------------------------------------------- messages & notices
 
+# @beacon[
+#   id=oc-tripwire@fork_commands,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=Format the existing recovery fork and program-launch fork commands for Opus 5.6 at max effort without changing recovery authority or admission.,
+# ]
 def fork_commands(cfg: Config, incident_id: str) -> list[str]:
     oc = f'bash {cfg.repo}/scripts/oc.sh'
     title = f'Tripwire recovery {incident_id}'
     return [
-        f'{oc} seat quick --fork-self --halt-recovery --model anthropic/claude-opus-5-5 --variant max '
+        f'{oc} seat quick --fork-self --halt-recovery --model anthropic/claude-opus-5-6 --variant max '
         f'--row RESEARCH.diagnosis --title "{title}"   (past 65% of your window add --override-context)',
-        f'{oc} seat quick --fork-self --halt-recovery --model anthropic/claude-opus-5-5 --variant max '
+        f'{oc} seat quick --fork-self --halt-recovery --model anthropic/claude-opus-5-6 --variant max '
         f'--row FORKLIFT.seed_launch --title "{title} program"   (your own context low: the fork launches a '
-        'recovery quick program whose worker is quick-opus55-max)',
+        'recovery quick program whose worker is quick-opus56-max)',
     ]
 
 
@@ -1733,10 +1739,10 @@ def interrupted_sessions_from_incident(incident: dict[str, Any]) -> dict[str, li
 #   id=oc-tripwire@compose_messages,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Formats popup and Manager trip notice from the durable incident WAL: the popup points to the recorded Manager notice outcome instead of assuming receipt; quotes DAN_WORDS verbatim, names Route (a) halted CLI commands (--halt-recovery fork, backup status/list/restore, seat close, resume --kill-pid/--force, mode off), states per-scope freeze and X-13 mail gating, and includes plain (b)-skipped text when host SO_PEERCRED or spared-process exclusions (OpenCode PID / unit cgroups) could not be read.,
+#   comment=Formats popup and Manager trip notice from the durable incident WAL with Opus 5.6 max recovery commands; preserves DAN_WORDS verbatim and all recovery authority, recorded notice outcomes, per-scope freeze, X-13 mail gating and explicit skipped-stop evidence.,
 # ]
 def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, str]:
-    """Format popup title/text and Manager notice; the popup points to the recorded Manager notice outcome."""
+    """Format recorded trip outcomes and current recovery commands, preserving Dan's quoted words."""
     iid, mode, drill = incident['id'], incident['mode'], cfg.drill
     phases = incident.get('phases') or {}
     scopes = _all_frozen_scopes(incident)
@@ -1870,7 +1876,7 @@ def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, s
     if not drill:
         m.append(
             f"Dan's standing ruling for a real trip ({FOLLOW_UP}): review this very carefully. Fork a worker, or "
-            'launch a recovery quick program via a fork if your own context is low, on Opus 5.5 at max thinking. That worker is '
+            'launch a recovery quick program via a fork if your own context is low, using the current Opus 5.6 choice at max thinking. That worker is '
             'empowered, on Dan\'s standing authority, to do a careful reconnaissance; to restore deleted material '
             'from the 15-minute backups; to cross-check everything; to resume the frozen programs itself when, '
             'in its best judgment, that is reasonably safe; or to keep the halt until Dan returns.'
@@ -1881,7 +1887,7 @@ def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, s
     else:
         m.append(
             f'(The real message adds Dan\'s standing ruling {FOLLOW_UP} verbatim, with the recovery fork '
-            'commands for an Opus 5.5 max worker; a drill carries none of that authority.)'
+            'commands for an Opus 5.6 max worker; a drill carries none of that authority.)'
         )
     return title, popup_text, '\n\n'.join(m)
 

@@ -54,6 +54,9 @@
         "baseURL": "http://127.0.0.1:4097/v1",
         "headerTimeout": 3600000,
         "chunkTimeout": 900000
+      },
+      "models": {
+        "claude-opus-5-6": { "limit": { "context": 1000000, "output": 128000 } }
       }
     },
     "openai": {
@@ -227,6 +230,7 @@
         "chunkTimeout": 900000
       },
       "models": {
+        "anthropic/claude-opus-5.6": { "limit": { "context": 1000000, "output": 128000 } },
         "deepseek/deepseek-v4.1-flash-1214": {
           "body": {
             "provider": {

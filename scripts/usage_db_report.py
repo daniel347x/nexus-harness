@@ -10,6 +10,7 @@ import statistics
 from usage_db_prices import FAST_MULTIPLIER, glm_cost
 from usage_db_store import classify_quota_window
 import allocator_providers as ap
+import agent_catalog
 
 TOKENS = ("cache_read", "cache_write", "input_uncached", "output", "reasoning", "context_tokens", "total_tokens")
 # the matrix's axes: "program" is keyed directly on sessions.program_root (from Room)
@@ -459,19 +460,6 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
 
 
 RATE_BANDS = ("under 150K", "150–300K", "over 300K")
-RATE_MODEL_AGENTS = {
-    ("anthropic", "claude-opus-5-5"): "opus55",
-    ("openai", "gpt-6.1-sol"): "sol61",
-    ("openai", "gpt-6.1-sol-fast"): "sol61-fast",
-    ("openai", "gpt-6.2-sol"): "sol62",
-    ("openai", "gpt-6.2-sol-fast"): "sol62-fast",
-    ("openai", "gpt-6.2-astra"): "astra62",
-    ("xai", "grok-4.7"): "grok47sub",
-    ("zai-coding-plan", "glm-5.3"): "glm53sub",
-    ("zai-coding-plan", "glm-5.4"): "glm54sub",
-    ("zai-coding-plan", "glm-5.3-flash"): "glm53sub-flash",
-    ("kimi-code-plan-global", "k3.1-pro"): "kimi31",
-}
 PRELOAD_REWRITE_AT = datetime(2026, 11, 10, tzinfo=timezone.utc).timestamp()
 
 
@@ -515,7 +503,14 @@ def busy_exposure(rows):
     return union / 3600, complete
 
 
+# @beacon[
+#   id=usage-db-report@_rate_agent,
+#   slice_labels=opc-provider-billing,opc-usage-store,
+#   kind=ast,
+#   comment=Keep recorded worker agent identities and resolve Conductor model and effort to the shortest registered cast-style name through agent_catalog; native and OpenRouter routes stay distinct without a second model table.,
+# ]
 def _rate_agent(session, calls):
+    """Use recorded worker identity or the catalog's exact Conductor model and effort."""
     agent = session.get("agent") or (calls[0].get("agent") if calls else None)
     if agent != "conductor":
         return agent or "unknown"
@@ -525,14 +520,13 @@ def _rate_agent(session, calls):
     provider = session.get("provider") or first.get("provider")
     model = session.get("model") or first.get("model")
     level = session.get("thinking_level") or first.get("thinking_level") or "unknown"
-    base = RATE_MODEL_AGENTS.get((provider, model))
-    if not base:
-        return "unknown"
-    if provider == "xai" and model == "grok-4.7" and level == "xhigh":
-        return "grok47"
-    if level == "high" and base in ("opus55", "sol61", "sol62", "astra62"):
-        return base
-    return base + "-" + level
+    identities = {
+        spec.name.removeprefix("quick-")
+        for spec in agent_catalog.load_catalog().values()
+        if spec.model == f"{provider}/{model}" and spec.effort == level
+        and spec.body_template in ("cast_worker", "quick_worker")
+    }
+    return min(identities, key=lambda name: (len(name), name), default="unknown")
 
 
 def _pool_fits(fits):

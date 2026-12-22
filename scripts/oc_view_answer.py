@@ -21,7 +21,7 @@ import oc_view_research as research
 from oc_client import msg_tokens, msg_tools, msg_type
 from oc_running import brief as _brief
 
-DEFAULT_ANSWER_AGENT = "quick-opus55-xhigh"
+DEFAULT_ANSWER_AGENT = "quick-opus56-xhigh"
 LAUNCHER, DEFAULT_ROW = "oc_view.answer", "MGR_TOOL.boom"
 CLAUSES = ("[ap:SIICV9]", "[ap:70F9IK]", "[ap:FUQ5BQ]")
 CLAUSES_LINE = "You only read: their rules about changing code, beacons and dispatch fields do not apply to you."

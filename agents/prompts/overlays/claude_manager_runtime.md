@@ -33,8 +33,9 @@ only what is specific to this native Claude Code runtime.
     scripts (`seat`, `steer`, `ask`, `peek`, `seal`).
 - **Top-level quick seats and helpers** (native subagents are retired — never spawn them):
   - For a fresh Claude quick seat, capture a complete socket and run
-    `oc.sh seat quick --agent quick-opus55-‹level› --socket "[ap:JOB]" --row CODE --no-wait`
-    (`quick-fable51-‹level›` / `quick-fable52-‹level›` for Fable; `quick-sol61-…` for OpenCode).
+    `oc.sh seat quick --agent quick-opus56-‹level› --socket "[ap:JOB]" --row CODE --no-wait`
+    (`quick-opus55-‹level›` remains available; `quick-fable51-‹level›` / `quick-fable52-‹level›`
+    for Fable; `quick-sol61-…` for OpenCode).
   - Authorized helpers use `oc.sh seat quick --socket "[ap:JOB]" --helper --no-wait` and follow
     CAST `[ap:DDXU5A]`: helpers use the four DeepSeek pools by room left, chosen at start
     (`quick-ds41go-flash`, `quick-ds41ollama-flash`, `quick-ds41cmdcode-flash`,
