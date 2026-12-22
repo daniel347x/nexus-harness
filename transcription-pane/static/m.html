@@ -36,19 +36,26 @@
       <div id="m-app">
         <header id="m-top">
           <h1 class="m-sr">Managers</h1>
+          <!-- One row at every width: Chat · Programs · View, then (in View only) expand / contract, then ⋯ (m.js setTopMenu). -->
           <div class="m-top-nav">
             <div id="m-views" role="group" aria-label="Phone views">
               <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
               <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
-              <button id="m-view-context" type="button" aria-pressed="false">Context</button>
               <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
             </div>
-            <button id="m-pair-device" type="button" aria-label="Pair device" title="Pair this device: request a code, then have Dan type it on a Cloudflare-admitted page">Pair device</button>
-            <button id="m-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print everywhere, for reading in the sun. Stays on until you tap it again."><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
-            <!-- ❓ Help (help.js; content in help-content.js): the row's last button, a modal with tabs. -->
-            <button id="m-help" type="button" data-opc-help aria-haspopup="dialog" aria-expanded="false" aria-label="Help" title="Help: every way to ask an agent, and where its answer comes back">?</button>
+            <!-- Expand / Contract (m.js setViewExpanded): View without the text box under it; this row stays. View's own Maximize is the other way round. -->
+            <button id="m-view-expand" type="button" aria-pressed="false" aria-label="Expand View" hidden></button>
+            <button id="m-top-more" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="m-top-menu" aria-label="More: Context, bright sunlight, Help, Pair device, Mail hold" title="More: Context · Bright sunlight · Help · Pair device · Mail hold"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
+            <div id="m-top-menu" role="group" aria-label="More" hidden>
+              <button id="m-view-context" type="button" aria-pressed="false"><span class="m-menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 12V3.4a8.6 8.6 0 0 1 8.6 8.6z" fill="currentColor"/></svg></span><span class="m-menu-label">Context</span><small>Manager context and the allotments</small></button>
+              <button id="m-glare" type="button" data-glare-toggle aria-pressed="false" title="Outdoor glare mode: bright white text and larger small print everywhere, for reading in the sun. Stays on until you tap it again."><span class="m-menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></span><span class="m-menu-label">Bright sunlight</span><small>White text, larger small print</small></button>
+              <!-- ❓ Help (help.js; content in help-content.js): a modal with tabs. -->
+              <button id="m-help" type="button" data-opc-help aria-haspopup="dialog" aria-expanded="false" title="Help: every way to ask an agent, and where its answer comes back"><span class="m-menu-icon" aria-hidden="true">?</span><span class="m-menu-label">Help</span><small>Every way to ask an agent</small></button>
+              <button id="m-pair-device" type="button" aria-haspopup="dialog" title="Pair this device: request a code, then have Dan type it on a Cloudflare-admitted page"><span class="m-menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><rect x="6.4" y="2.6" width="11.2" height="18.8" rx="2.6"/><path d="M10.8 18.2h2.4"/></svg></span><span class="m-menu-label">Pair device</span><small>Request or approve a pairing code</small></button>
+              <!-- Manager Mail hold (away-mode.js through titlebar-item.js): the label is the current state; a tap opens its pop-up. -->
+              <button id="m-hold" type="button" data-away-open aria-haspopup="dialog" aria-expanded="false" title="Manager Mail hold: the state, Hold / Release / Retry, and the source details"><span class="m-menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 5.5v13M15 5.5v13"/></svg></span><span class="m-menu-label" data-titlebar-caption>Mail hold</span><small>Manager Mail: hold, release or retry</small></button>
+            </div>
           </div>
-          <div data-away-status-slot></div>
           <section class="phone-warning-stack" data-phone-warning-stack aria-label="Warnings" hidden>
             <button class="phone-warning-toggle" data-phone-warning-toggle type="button" aria-controls="m-warning-list" aria-expanded="false" hidden></button>
             <div id="m-warning-list" class="phone-warning-list" data-phone-warning-list role="region" aria-label="Active warnings and Claude renewal">

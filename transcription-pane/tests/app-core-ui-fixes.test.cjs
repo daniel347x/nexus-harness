@@ -251,12 +251,19 @@ test('app.js binds Claude and Neon Room Managers via GET /api/v2/sessions/<sid>,
   }
 });
 
-test('m.html and m.css stack .m-send-target-row above .m-actions-row and give #m-views a 4-column narrow layout', () => {
+test('m.html and m.css stack .m-send-target-row above .m-actions-row and keep the phone top row on one line', () => {
   assert.match(M_HTML, /<div class="m-compose-footer">[\s\S]*?<div class="m-send-target-row">[\s\S]*?id="m-send-target"[\s\S]*?<\/div>[\s\S]*?<div class="m-actions-row">[\s\S]*?id="m-actions"[\s\S]*?id="m-send"[\s\S]*?id="m-draft-max"[\s\S]*?<\/div>/);
   assert.match(M_CSS, /\.m-compose-footer \{[^}]*flex-direction: column;/);
   assert.match(M_CSS, /\.m-send-target-row \{[^}]*display: flex;/);
   assert.match(M_CSS, /\.m-actions-row \{[^}]*display: flex;/);
-  assert.match(M_CSS, /@media \(max-width: 560px\) \{[\s\S]*?\.m-top-nav \{ flex-wrap: wrap;[\s\S]*?#m-views \{ flex: 1 0 100%; display: grid; grid-template-columns: repeat\(4, minmax\(0, 1fr\)\);/);
+  assert.match(M_CSS, /#m-views \{[^}]*display: grid; grid-template-columns: repeat\(3, minmax\(max-content, 1fr\)\);/);
+  assert.doesNotMatch(M_CSS, /\.m-top-nav \{[^}]*flex-wrap/, 'the top row never wraps to a second line');
+  // The row is Chat, Programs, View, then expand (View only) and ⋯; everything else is in ⋯'s menu, Hold's status a pop-up.
+  const nav = M_HTML.slice(M_HTML.indexOf('<div class="m-top-nav">'), M_HTML.indexOf('<section class="phone-warning-stack"'));
+  assert.deepEqual([...nav.matchAll(/<button id="m-([^"]+)"/g)].map(m => m[1]),
+    ['view-chat', 'view-programs', 'view-glimpse', 'view-expand', 'top-more', 'view-context', 'glare', 'help', 'pair-device', 'hold']);
+  assert.ok(nav.indexOf('id="m-top-menu"') < nav.indexOf('id="m-view-context"') && nav.indexOf('id="m-top-more"') < nav.indexOf('id="m-top-menu"'));
+  assert.doesNotMatch(M_HTML, /data-away-status-slot/);
 });
 
 test('WO-1: sessions.js selectFromV2, openCurrentManager, and cardStateFromRoom reconnect stopped Room Managers and keep purged/archived/worker rows read-only', async () => {

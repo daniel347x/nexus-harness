@@ -22,7 +22,7 @@ async function evaluate(expression){const r=await call('Runtime.evaluate',{expre
       if(suite==='phone-running'&&x.method==='Runtime.consoleAPICalled')fs.appendFileSync(path.join(receipt,suite+'-events.jsonl'),JSON.stringify(x.params)+'\n');});
     await call('Page.enable');await call('Runtime.enable');
     // These fixtures' draft.focus() needs a focused document to deliver the shell's native focus event.
-    if(suite==='phone-manager'||suite==='item-stars')await call('Emulation.setFocusEmulationEnabled',{enabled:true});
+    if(suite==='phone-manager'||suite==='item-stars'||suite==='phone-top-row')await call('Emulation.setFocusEmulationEnabled',{enabled:true});
     await call('Page.navigate',{url});
     await until(async()=>{
       if(await evaluate('document.body?.dataset.testPassed'))return true;

@@ -1,6 +1,6 @@
 'use strict';
 
-// ❓ Help, on the desktop header and the /m top row: one button ([data-opc-help]) opens one wide modal. At its top, always,
+// ❓ Help, on the desktop header and in the /m top row's ⋯ menu: one button ([data-opc-help]) opens one wide modal. At its top, always,
 // an organizing table (At a glance): the Help's own (three kinds, one rule each, and why), or the open tab's own when that
 // tab carries one. Below it the tabs: any tab with sections (a table of contents on the left, one section on the right
 // whose expandable rows repeat that tab's three columns; in a tab that asks for it, a row of chips that jump to the
@@ -445,7 +445,7 @@ const managerHelp = (() => {
   //   id=opc-pane@openHelp,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the ❓ Help modal (desktop header and /m top row): built once from window.opcHelpContent (help-content.js, data only) and kept as left (tab, each tab's section, open entries). Its organizing table (the open tab's own - else the Help's) restores that tab's browser-local fold across closes and reloads; untouched tabs start unfolded. Focus on Close; Escape, Close or the backdrop hides it and returns focus to the button. A tab id opens that tab.,
+  //   comment=Opens the ❓ Help modal (desktop header, and /m's top ⋯ menu): built once from window.opcHelpContent (help-content.js, data only) and kept as left (tab, each tab's section, open entries). Its organizing table (the open tab's own - else the Help's) restores that tab's browser-local fold across closes and reloads; untouched tabs start unfolded. Focus on Close; Escape, Close or the backdrop hides it and returns focus to the button. A tab id opens that tab.,
   // ]
   function openHelp(tabId) {
     if (!overlay) build();

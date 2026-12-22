@@ -40,29 +40,18 @@ button:disabled { opacity: .5; cursor: default; }
 #m-app { height: 100vh; height: 100svh; min-height: 460px; display: flex; flex-direction: column; gap: 8px;
   padding: max(8px, env(safe-area-inset-top)) 0 max(8px, env(safe-area-inset-bottom)); }
 #m-chat-view, #m-programs, #m-context, #m-glimpse { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
-/* Primary views: a switch whose buttons share the row but never shrink below a thumb's width;
-   past three or four they slide sideways instead of squeezing. The ☀ glare switch sits at the row's end. */
+/* The top row, one line at every width: the three views share it evenly (never narrower than their words), then View's
+   expand / contract (shown in View only), then ⋯. Its menu (m.js setTopMenu) drops over the page, so nothing below moves. */
 #m-top { display: flex; flex-direction: column; gap: 6px; }
-.m-top-nav { display: flex; align-items: center; gap: 6px; min-width: 0; }
-#m-views { flex: 1 1 auto; min-width: 0; display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c;
-  overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x proximity; scrollbar-width: none; }
-#m-views::-webkit-scrollbar { display: none; }
-#m-views button { flex: 1 0 72px; scroll-snap-align: start; padding: 5px 8px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); white-space: nowrap; }
+.m-top-nav { position: relative; display: flex; align-items: stretch; gap: 6px; min-width: 0; }
+#m-views { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: repeat(3, minmax(max-content, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c; }
+#m-views button { min-width: 0; min-height: 34px; padding: 5px 4px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); white-space: nowrap; }
 #m-views button[aria-pressed="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
-#m-pair-device { flex: 0 0 auto; padding: 6px 10px; font-size: 13.5px; line-height: 1.2; white-space: nowrap; border-color: var(--line); border-radius: 10px; background: #1b212c; color: var(--dim); }
-/* Four phone views share one full-width row on narrow screens so labels never collide or wrap;
-   Pair device, glare and Help sit on one compact utility row beneath them. Wider screens keep one row. */
-@media (max-width: 560px) {
-  .m-top-nav { flex-wrap: wrap; justify-content: flex-end; row-gap: 4px; }
-  #m-views { flex: 1 0 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); overflow-x: hidden; }
-  #m-views button { min-width: 0; padding: 6px 4px; font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; }
-  #m-pair-device { margin-right: auto; min-height: 36px; padding: 5px 10px; font-size: 13.5px; }
-  #m-glare, #m-help { align-self: center; min-height: 36px; height: 36px; }
-}
-/* Outdoor glare mode (glare.js, glare.css): one tap, on every view; lit, it is the sun itself. */
-#m-glare { flex: 0 0 46px; padding: 0; display: grid; place-items: center; border-color: var(--line); border-radius: 10px; background: #1b212c; color: var(--dim); }
-#m-glare svg { width: 22px; height: 22px; }
-#m-glare[aria-pressed="true"] { border-color: #ffe9a3; background: #ffd75e; color: #2a1d00; }
+:is(#m-view-expand, #m-top-more) { flex: 0 0 44px; min-height: 42px; padding: 0; display: grid; place-items: center; border-color: var(--line); border-radius: 10px; background: #1b212c; color: var(--dim); }
+:is(#m-view-expand, #m-top-more) svg { width: 21px; height: 21px; }
+#m-view-expand[aria-pressed="true"], #m-top-more[aria-expanded="true"], body[data-view="context"] #m-top-more { color: #fff; border-color: #91baff; background: #283d5b; }
+/* Outdoor glare mode (glare.js, glare.css): its icon in the menu is the sun itself while it is on. */
+#m-glare[aria-pressed="true"] .m-menu-icon { color: #ffd75e; }
 .m-bar { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .m-bar > nav { flex: 1; min-width: 0; }
 .m-caption { flex: 1; min-width: 0; font-size: 13px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -123,18 +112,18 @@ button:disabled { opacity: .5; cursor: default; }
 #m-chat-more svg { width: 19px; height: 19px; }
 #m-chat-more[aria-expanded="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
 #m-chat-more[data-busy="true"] svg { animation: m-pulse 1.4s ease-in-out infinite; }
-/* The ⋯ menu: the composer ⋯ menu's look, one thumb-sized row per item; a switch's row is lit while it is on. */
-#m-chat-menu { position: absolute; z-index: 13; top: calc(100% + 6px); right: 0; width: min(310px, 100%); display: flex; flex-direction: column; gap: 2px; padding: 4px;
+/* The chat row's ⋯ menu and the top row's: the composer ⋯ menu's look, one thumb-sized row per item; a switch's row is lit while it is on. */
+:is(#m-chat-menu, #m-top-menu) { position: absolute; z-index: 13; top: calc(100% + 6px); right: 0; width: min(310px, 100%); display: flex; flex-direction: column; gap: 2px; padding: 4px;
   border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
-#m-chat-menu button { display: grid; grid-template-columns: 26px 1fr; column-gap: 8px; align-items: center; width: 100%; padding: 8px 12px 8px 6px;
+:is(#m-chat-menu, #m-top-menu) button { display: grid; grid-template-columns: 26px 1fr; column-gap: 8px; align-items: center; width: 100%; padding: 8px 12px 8px 6px;
   text-align: left; font-size: 16px; font-weight: 600; line-height: 1.3; border: 1px solid transparent; border-radius: 8px; background: transparent; }
-#m-chat-menu button:active { background: #283d5b; }
-#m-chat-menu button[aria-pressed="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
+:is(#m-chat-menu, #m-top-menu) button:active { background: #283d5b; }
+:is(#m-chat-menu, #m-top-menu) button[aria-pressed="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
 #m-chat-menu button[aria-expanded="true"] { color: #fff; background: #1f4d37; }
 .m-menu-icon { grid-row: 1 / span 2; display: grid; place-items: center; font-size: 19px; line-height: 1; }
 .m-menu-icon svg { width: 19px; height: 19px; }
 .m-menu-icon.m-launch { color: #9fe3bb; }
-#m-chat-menu small { grid-column: 2; display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
+:is(#m-chat-menu, #m-top-menu) small { grid-column: 2; display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
 #m-new[data-busy="true"] svg { animation: m-pulse 1.4s ease-in-out infinite; }
 #m-new-form { position: absolute; z-index: 12; top: calc(100% + 6px); right: 0; width: min(420px, 100%); display: flex; flex-direction: column; gap: 6px;
   padding: 10px 12px 12px; border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
@@ -650,6 +639,11 @@ body[data-maximized="draft"] #m-chat, body.m-maximized:not([data-maximized="draf
 /* View maximized by its own button (m.js phoneViewMaximized): while View is the tab, the top bar and tabs go and View takes
    their room; the text box and its buttons stay under it (the ordinary layout and keyboard shell, not a panel maximize). */
 body[data-view="glimpse"][data-view-max="true"]:not(.m-maximized) #m-top { display: none; }
+/* View expanded by the top row's button (m.js setViewExpanded), the other way round: the top row stays and everything under
+   it but View goes, the text box, its buttons and Refine setup, and nothing else: Read Aloud's player (on the body) stays.
+   With both on, the document has the whole screen. */
+body[data-view="glimpse"][data-view-expand="true"] :is(#m-composer, #m-extras) { display: none; }
+body[data-view="glimpse"][data-view-expand="true"] #m-page { padding-bottom: 0; }
 body[data-keyboard="true"] #m-composer.m-maximized-panel { padding-bottom: 6px; }
 #m-composer.m-maximized-panel #m-draft { flex: 1 1 0; height: auto; max-height: none; min-height: 0; min-width: 0; }
 /* The maximized text box is its own scroll container: its body fills the screen exactly as before, and a
@@ -726,6 +720,23 @@ body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-pr
 #m-strip-log-box button { min-height: 44px; padding: 6px 12px; }
 #m-strip-log-status { min-height: 2.6em; }
 #m-strip-log-text { box-sizing: border-box; width: 100%; height: 52dvh; min-height: 180px; font: 11px/1.35 var(--mono); white-space: pre; overflow-wrap: normal; -webkit-user-select: text; user-select: text; touch-action: auto; }
+
+/* A title-bar item's pop-up on this page (titlebar-item.js mountSheet): the Mail hold's, opened from the top ⋯ menu. */
+.titlebar-sheet { width: min(94vw, 460px); max-height: 80dvh; box-sizing: border-box; padding: 0; overflow-y: auto; overscroll-behavior: contain;
+  border: 1px solid var(--control-border); border-radius: 14px; background: #1d2431; color: var(--text); }
+.titlebar-sheet::backdrop { background: rgba(5,8,14,.62); }
+.titlebar-sheet-head { display: flex; align-items: center; gap: 10px; padding: 12px 12px 0 14px; }
+.titlebar-sheet-head strong { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; color: var(--dim); }
+.titlebar-sheet-head button { flex: none; min-height: 40px; padding: 6px 14px; font-size: 15px; }
+.titlebar-sheet-body { padding: 4px 14px 14px; }
+.titlebar-sheet .away-reading { display: flex; flex-direction: column; gap: 8px; }
+.titlebar-sheet .away-reading-title { font-size: 20px; line-height: 1.3; }
+.titlebar-sheet .away-reading-line { font-size: 14px; line-height: 1.4; color: var(--dim); }
+.titlebar-sheet .away-reading-notice { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #151a24; font-size: 14px; line-height: 1.4; }
+.titlebar-sheet .away-reading-actions:empty { display: none; }
+.titlebar-sheet .away-action-btn { flex: 1 1 auto; min-height: 48px; font-size: 16.5px; font-weight: 650; border-color: #4a6ea8; border-radius: 12px; background: #23375a; }
+.titlebar-sheet .away-reading-details > summary { padding: 8px 0; font-size: 14px; color: var(--dim); cursor: pointer; }
+.titlebar-sheet .away-reading-details > pre { margin: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #0e1219; font: 12px/1.4 var(--mono); }
 
 /* What Refine sends (⋯ menu): the shared refine-view.js body as a full-screen sheet over every
    view; the chat history fills it, an empty draft side is one line, Close returns. */

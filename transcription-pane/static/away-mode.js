@@ -92,16 +92,15 @@
   //   id=opc-pane@mountAwayMode,
   //   slice_labels=opc-away,opc-app-surface,
   //   kind=ast,
-  //   comment=One desktop/phone controller through OCTitleBarItem.mount: shared mode/count/diagnostic reads on mount, actions, visibility and one visible-page 60-second cadence; explicit Hold/Release and reportless revision-CAS Retry use the existing routes. Preserve act receipts and failures, never infer a mode, and keep phone warnings and emergency choice independent.,
+  //   comment=One desktop/phone controller through OCTitleBarItem.mount (desktop: the title-bar button and its overlay; /m: the Mail hold item of the top ⋯ menu, labelled with the current state, and its pop-up; nothing of it sits on the phone page): shared mode/count/diagnostic reads on mount, actions, visibility and one visible-page 60-second cadence; explicit Hold/Release and reportless revision-CAS Retry use the existing routes. Preserve act receipts and failures, never infer a mode, and keep phone warnings and emergency choice independent.,
   // ]
   function mountAwayMode(doc, {fetchStatus, postAction, every = (fn, ms) => setInterval(fn, ms)} = {}) {
     if (controllers.has(doc)) return controllers.get(doc);
     const shared = root.OCTitleBarItem || (typeof require === 'function' ? require('./titlebar-item.js') : null);
     const item = shared?.mount(doc, {key:'away-mode',closedText:'Mail hold ▾',openText:'Mail hold ▴',
-      closedTitle:'Show Manager Mail hold status',openTitle:'Hide Manager Mail hold status',label:'Manager Mail hold status'});
+      closedTitle:'Show Manager Mail hold status',openTitle:'Hide Manager Mail hold status',label:'Manager Mail hold status',
+      sheetTrigger:'[data-away-open]'});
     if (!item) return null;
-    const slot = doc.querySelector('[data-away-status-slot]');
-    if (slot) slot.append(item.box);
     const read = fetchStatus || (async () => {
       const response = await root.fetch('/api/away/status', {cache:'no-store',credentials:'same-origin'});
       const answer = await response.json();
@@ -121,7 +120,8 @@
     });
     let sequence = 0, caption = 'Away status unavailable', current = null, notice = '';
     const paintCaption = () => {
-      if (item.trigger) item.trigger.textContent = caption +
+      if (item.setCaption) item.setCaption(caption);
+      else if (item.trigger) item.trigger.textContent = caption +
         (item.trigger.getAttribute('aria-expanded') === 'true' ? ' ▴' : ' ▾');
     };
     item.trigger?.addEventListener('click', paintCaption);

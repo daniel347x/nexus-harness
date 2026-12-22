@@ -1,5 +1,5 @@
 /* ❓ Help (help.js): one wide modal over either page, in its own colours (the same on the desktop and on /m, brighter in
-   the phone's ☀ glare mode), and the phone's ? button at the end of the /m top row. Top to bottom: the bar, the organizing
+   the phone's ☀ glare mode). On /m its button is an item of the top row's ⋯ menu (m.css). Top to bottom: the bar, the organizing
    table (At a glance: the open tab's own, else the Help's), the tabs, then the open tab: a table of contents beside one
    section, or the Glossary.
    Wide (over 1240 px): a section's rows line up under one column header. Narrower: each row's cells carry their own label.
@@ -317,7 +317,3 @@
   .opc-help-gloss-groups { columns: auto; }
   .opc-help-tip { font-size: 14px; }
 }
-/* /m: the ? at the end of the top row, after ☀ (m.html #m-top), sized and coloured like it. */
-#m-help { flex: 0 0 40px; padding: 0; display: grid; place-items: center; border-color: var(--line, #394254); border-radius: 10px;
-  background: #1b212c; color: var(--dim, #b8c2d4); font-size: 19px; font-weight: 700; line-height: 1; }
-#m-help[aria-expanded="true"] { border-color: #8fb8ff; color: #fff; }

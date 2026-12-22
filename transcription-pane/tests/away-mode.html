@@ -49,6 +49,9 @@
       check(kind+' '+width+': actual unchecked emergency choice and shared module',choice&&!choice.checked&&!!w.OCAwayMode);
       await until(()=>d.querySelector('[data-away-reading]')?.textContent.includes('Not holding'));
       const controller=w.OCAwayMode.mountAwayMode(d);
+      if(kind==='phone')check(kind+' '+width+': the status is a closed pop-up of the ⋯ menu\'s Mail hold item, labelled with the state; nothing of it is on the page',
+        controller.box.tagName==='DIALOG'&&!controller.box.open&&!d.querySelector('[data-away-reading]').getClientRects().length&&
+        controller.trigger===d.getElementById('m-hold')&&d.querySelector('#m-top-menu #m-hold .m-menu-label').textContent==='Not holding');
       check(kind+' '+width+': one mount reader and one 60-second cadence',fx.reads===1&&fx.ticks.length===1);
       fx.reading={ok:true,data:{mode:'holding',revision:1,held_count:7,unit:{ok:false,error:'Fixture unit unavailable'},writers:{ok:false,error:{code:'writer_scan_failed',message:'Fixture writer unavailable'}},report_message:null}};
       await fx.ticks[0]();
@@ -109,6 +112,10 @@
       await controller.poll();
       check(kind+' '+width+': a present report removes Retry without disabling the independent emergency choice',
         !d.querySelector('[data-away-action="retry"]')&&!choice.disabled);
+      if(kind==='phone'){
+        check(kind+' '+width+': the pop-up fits the screen and Close ends it, giving the page back',controller.box.open&&controller.box.getBoundingClientRect().left>=0&&
+          controller.box.getBoundingClientRect().right<=width+1&&(d.querySelector('[data-titlebar-sheet-close]').click(),!controller.box.open));
+      }
       choice.scrollIntoView({block:'center'});
       const rect=choice.getBoundingClientRect();
       check(kind+' '+width+': checkbox is contained and hit-test reachable',rect.width>0&&rect.left>=0&&rect.right<=width+1&&d.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)===choice);

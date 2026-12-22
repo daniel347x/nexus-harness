@@ -69,8 +69,8 @@ sign-in display still needs that integration; no automatic closer is supplied. C
 Activate with the guarded pane-server restart after publication, then desktop and `/m` page reloads.
 **Usage**, right of the header's **Status**, shows or hides three uniform popover buttons (**Claude ▾**, **GPT ▾**, **Neon ▾**)
 as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
-Claude switch in progress marks the button (**· switching…**). **❓ Help**, the header's last button (on `/m`, **?** after ☀
-at the end of the top row), opens one wide modal (`static/help.js`, `help.css`); its content is data, `static/help-content.js`.
+Claude switch in progress marks the button (**· switching…**). **❓ Help**, the header's last button (on `/m`, **Help** in
+the top row's **⋯**), opens one wide modal (`static/help.js`, `help.css`); its content is data, `static/help-content.js`.
 At its top, always, the organizing table (*At a glance*): the selected tab's own `glance`, or the shared
 `window.opcHelpContent.glance` when it has none. It folds into the bar; each tab remembers its own open or folded
 choice in this browser across closes and page reloads (`pane_help_glance_v1`), on desktop and `/m`.
@@ -3381,8 +3381,12 @@ The shared status display reads `GET /api/away/status`, which delegates to Line 
 Source details retain the adapter's unit, writer and report envelopes, including unavailable
 reads, exact input-turn sources and terminal unit exit status 2. A failed base read replaces
 the mode with **Away status unavailable**, never a guessed mode. Reads happen on mount,
-after an action, visibility and one visible-page 60-second cadence. The phone status sits outside its unchanged
-warning stack.
+after an action, visibility and one visible-page 60-second cadence. On the desktop it is a title-bar button with an
+overlay. On `/m` it takes no room on the page: the last item of the top row's **⋯** carries the current state as its
+label (**Not holding**, **Holding · N**, **Catching up**, or **Away status unavailable**) and opens the same control as a
+modal (the state, Hold / Release / Retry, the result line, the source details), closed by Close, Escape or a tap
+outside. It is one control and one reading: `away-mode.js` names that item to the shared mount
+(`OCTitleBarItem.mount`, `sheetTrigger` → `mountSheet`).
 
 **Hold** and **Release** use CLASS_A `POST /api/away/set` with exactly
 `{hold:boolean, requestId:string}`. Hold uses the UUID as its operation; Release reads the
@@ -3413,7 +3417,10 @@ No local source commit or isolated browser fixture is a deployment receipt.
 Focused checks are `tests/test_manager_away.py`, `tests/away-mode.test.cjs`,
 `tests/composer-delivery.test.cjs` and the `away-mode` browser suite. The browser fixture
 uses actual page markup, the shared status mount and actual body-builder functions with inert
-transport at desktop, 390 px and 320 px widths. It is not real catch-up production, native Mail delivery,
+transport at desktop, 390 px and 320 px widths. `--suite phone-top-row` runs the whole actual `/m` page at iPhone and iPad
+Mini sizes, in Chat, Programs and View, keyboard shell off and on: the top row on one line, each ⋯ item reaching its own
+action, the Hold pop-up opening and acting, and View's Expand / Contract; its receipt records the row's and the reading
+area's heights (`geometry`). It is not real catch-up production, native Mail delivery,
 physical iPhone or WebKit acceptance.
 
 ### Send integrity and evidence boundaries
@@ -4790,8 +4797,8 @@ listings.
   carry `allow="fullscreen"`), zoom on a mouse screen, **✕**. Foot: caption, title line, the file name with the whole
   heading, and the group's filmstrip (tap to jump). A missing file is its own slide saying so with its path; neighbours
   (±2) preload. **Phone:** swipe; pinch to about 4×; double-tap to zoom at that point and back; drag to pan while
-  zoomed; drag down at fit to close; a tap hides or shows the chrome. On `/m` the View frame goes edge to edge (top bar
-  and tabs away, `opcViewImmersive`). **Desktop keys:** ← →; PageUp/PageDown (↑ ↓ at fit) the previous/next group;
+  zoomed; drag down at fit to close; a tap hides or shows the chrome. On `/m` the View frame goes edge to edge (top row
+  away, `opcViewImmersive`). **Desktop keys:** ← →; PageUp/PageDown (↑ ↓ at fit) the previous/next group;
   Home/End the group's first/last; + − zoom, 0 fit, 1 actual pixels; Space hides the chrome; F fullscreen; Esc. A click
   on the image zooms (PhotoSwipe's own), a click beside it closes, the wheel zooms at the pointer. **Back** closes it
   everywhere (it pushes one history entry). Glare brightens its captions.
@@ -5071,11 +5078,18 @@ short frame (the phone's keyboard up) the row folds away, as the strip did.
 
 **Two modes:** View as it is (the header row, the outline, the status lines, the document) and **Maximized**: the maximize
 button keeps only the header row (⋯ still reaching every control, an open Find bar kept) and the document, hiding the
-outline and ordinary status lines (a render error and the dedicated pending refresh line still show). In `/m` View also takes the room of the top bar and tabs and
+outline and ordinary status lines (a render error and the dedicated pending refresh line still show). In `/m` View also takes the room of the top row and
 keeps the text box under it (`opcViewMaximized` → `phoneViewMaximized`: `body[data-view-max]`, not a panel maximize, so the
 dictation box and its keyboard shell stay as they are; the image lightbox still takes the whole screen, `opcViewImmersive`;
 asked again when the View tab is shown or the lightbox closes). The same button, in the same place, restores. Kept per
 device (`pane_view_max_v1:‹embed›`), applied while a document is shown.
+
+**Expand View (phone and iPad, `/m`):** while View shows, the top row has one more button, diagonal arrows just left of
+its **⋯**. It is the other way round from Maximize: the top row stays, and everything under it but View goes (the text
+box, its buttons, the draft chips, Refine setup), so the document runs to the bottom of the screen. The keyboard goes
+down; the draft is untouched. The same button, now **Contract View**, brings it all back. With both on, only View's own
+header row and the document are left; Restore there brings the top row back. It is not remembered: leaving View ends it
+(`setViewExpanded` in `m.js`, `body[data-view-expand]` in `m.css`). Read Aloud's player stays on the screen over it.
 
 Strip and sheet cards are whole targets: handles inside them are not decorated (`[data-opc-no-handles]`), except in a
 Recent-roots or saved card's note (`[data-opc-handles]`).
@@ -5333,7 +5347,7 @@ The tunnel sends the Access token in `Cf-Access-Jwt-Assertion`. The App verifies
 issuer, audience, expiry and configured email with 60 s clock-skew leeway. A signing-key
 fetch or verification failure is an explicit error, with no stale-key fallback.
 
-Pair desktop and phone separately through the wired core pairing routes (`POST /api/pairing/{request,approve,finish,revoke}` backed by `engine.app.pairings`):
+Pair desktop and phone separately (**Pair device**: in the desktop header; on `/m`, in the top row's **⋯**) through the wired core pairing routes (`POST /api/pairing/{request,approve,finish,revoke}` backed by `engine.app.pairings`):
 
 1. On the device, **Request** pairing (`POST /api/pairing/request`) and display its one-time code.
 2. On a Cloudflare-admitted page, **Approve** (`POST /api/pairing/approve`) by typing that code. There is no list of
@@ -5364,9 +5378,11 @@ even after resume; the browser does not guess from emojis or process state.
 The held primary comes first, then recorded activity
 and id descending, with unknown activity last. Other sessions (Conductors,
 seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
-*Reading other sessions* below). It is one screen: **Chat · Programs · Running · ★ · Context · View** at
-the top (on a phone the six use two rows, with no squeezed labels or sideways navigation; wider, each keeps a thumb-sized
-minimum width and the row may slide sideways) with the **☀** outdoor glare switch, then **?** (❓ Help, as on the desktop), at the row's end, a one-line strip of Manager chips in Room's returned order, with no browser age filter or extra selected pill. An older unlisted selection retains its exact-session lookup and draft-safe target. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its weekly limit: the top half fades in crimson from 65% used to full at 95%; Claude Code chips use their actual generation's login reading, OpenCode `openai/*` chips use the ChatGPT plan's, any other model none.
+*Reading other sessions* below). It is one screen: one top row, the same on an iPhone and an iPad: **Chat · Programs · View**, then
+(in View only) **Expand View**, then **⋯** at the right end. **⋯** holds **Context**, **Bright sunlight** (outdoor glare mode),
+**Help**, **Pair device** and the Mail hold item, labelled with its current state (*Emergency Send and Hold Manager Mail* above);
+each choice closes the menu, as do a tap outside, Escape and a view change, and ⋯ is lit while Context shows (`setTopMenu` in
+`m.js`). Under the row, a one-line strip of Manager chips in Room's returned order, with no browser age filter or extra selected pill. An older unlisted selection retains its exact-session lookup and draft-safe target. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its weekly limit: the top half fades in crimson from 65% used to full at 95%; Claude Code chips use their actual generation's login reading, OpenCode `openai/*` chips use the ChatGPT plan's, any other model none.
 The strip and Context share the browser-held result of `phoneReadUsage`: Chat requests it on its
 90 s cadence (`STRIP_USAGE_MS`), and Context uses 15 s, while the page is visible. This is
 not a server cache or a promise of no provider calls. The production route returns a raw CLI object;
@@ -5417,10 +5433,10 @@ finished, desktop and phone; empty notes take no line. Programs currently have n
 their sessions' notes remain on those sessions, never substituted for the program's note. The shared strip and its
 lazy desktop-inventory frame stop new reads while hidden; the phone Programs frame is unchanged. Run a guarded pane-server restart, then reload `/m` and the desktop App to activate (including the note previews).
 
-**Outdoor glare mode: tap ☀.** For reading in the sun: every dim grey on every view turns bright,
+**Outdoor glare mode: the top row's ⋯ → Bright sunlight.** For reading in the sun: every dim grey on every view turns bright,
 near white, and the small print grows (role labels and times, tool names and previews, status lines,
 the Programs rows' meta lines, telemetry and glances); backgrounds, layout and colour meanings
-stay. The button turns yellow while it is on; tap it again for the normal look. The choice is kept
+stay. The item is lit and its sun yellow while it is on; choose it again for the normal look. The choice is kept
 on the phone (`pane_m_v1:glare`), so a reload or a new tab opens the same way, and the Programs
 frame follows it at once without storing anything itself. It is one switch over the pages' own
 theme variables: `static/glare.js` sets `data-glare="on"` on `<html>` before the first paint, and
@@ -5821,10 +5837,9 @@ first tap and kept while you switch tabs (its document, scroll and choices stay)
 page container, not a sandbox. It follows ☀ at once, and reads nothing until you choose and nothing
 while hidden; meanwhile the phone page polls only Send receipts, controls and the selected Manager's state (for
 the text box under it), as for Programs. On a
-390 or 375 px phone all five tabs, **View** included, are in view at once (**★ Starred** is a tab of its own, under
-☆ Starred items above).
+390 or 375 px phone the three tabs (Chat, Programs, View) and the row's buttons are all in view at once.
 
-**Context** shows five sections, in this order. **Manager context**: one line each, the desktop's
+**Context** (the top row's **⋯ → Context**) shows five sections, in this order. **Manager context**: one line each, the desktop's
 context gauge, percent and `current / allowed` (e.g. `412K / 1M`) for every live Claude Manager and
 the selected one (marked). Then Dan's subscription allotments, each window with its percent and when
 it resets: **Claude Max** (weekly and Fable weekly windows, with Fable's share of the
@@ -5922,7 +5937,7 @@ login-renewal forms do not opt into message copying. Native press-and-hold selec
 These browser-only changes activate with a guarded pane-server restart after push, then a desktop and `/m` page reload.
 
 **The text box under every view.** The one text box (the same box, drafts, chips and buttons) is the last block
-of the page, under **Chat, Programs, ★, View and Context**, so you can talk about what is on screen without going
+of the page, under **Chat, Programs, View and Context** (away only while View is expanded or a panel is maximized), so you can talk about what is on screen without going
 back to Chat. It always talks to the **selected Manager** (the lit chip in Chat): Send, Refine, RA&S, Interrupt and
 Re-check act on it from every view, and outside Chat the page reads that Manager's state every 3 s
 (`OBSERVE_AWAY_MS` in `m.js`) so Interrupt stays honest (Send re-reads it before it posts anyway). Outside Chat, and
@@ -6137,7 +6152,7 @@ is put back as Chat returns. The restore is neither Dan's scroll to Following no
 resize and do not rotate, so a real device still has to show a real rotation; `/m?thumbdebug=1` logs each
 hold as `width-hold`. A
 finger on one of the text box's buttons (Refine…, ⋯ and their menus' items, Send, maximize) or the
-top view buttons (Chat, Programs, ★, Context, View), the **Rounds** pill or its 📝 notes badge holds the
+top row's buttons (Chat, Programs, View, Expand, ⋯ and its menu's items), the **Rounds** pill or its 📝 notes badge holds the
 frame still until that tap is done: the keyboard resizing or the box losing
 focus waits until the click has landed (heard before any control's own handler, so ☆ and ● count too), or for the
 action row until the lift it acts on, or the touch was cancelled, moved off beyond a tap's slop, or the next touch
@@ -6889,8 +6904,8 @@ frame, every message whole in large white type, no read of its own, following th
 at the place scrolled to, Close, closing with the glance) and the glance in glare mode (bright, larger, and back), with the
 frame storing nothing; and the pinned Manager family's one-line fold (folded by default, real touch taps showing and folding
 it, the kept choice, its busy count, sideways and iPad-sized frames). `help-modal.html` loads the actual desktop header and
-`/m` top row with `help.js`, `help-content.js` and `help.css`: the button last in each row with the existing order kept, the five
-phone views, ☀ and ? on one line at 390 and 375 px; the content's shape (the table's three kinds and their sections, the Jobs
+`/m` top row with `help.js`, `help-content.js` and `help.css`: the button last in the desktop row and in the phone's ⋯ menu, the three
+phone views and ⋯ on one line at 390 and 375 px; the content's shape (the table's three kinds and their sections, the Jobs
 order, every entry's three cells and its two table-named fields, every `[[term]]` in the Glossary, no bare internal name in a
 closed row); the wide modal with the selected tab's organizing table on top, all seven tabs, the contents beside one section, a colour to each
 category, rows under their column header, an opened entry (the reasons, the command, the labelled details, the fine print
@@ -6901,8 +6916,8 @@ example recomputed from its readings, and the formulas, thresholds and no-solver
 sections, own organizing table and navigation, and the reply grammar, relay labels, cadence and start line it states; and at
 phone width one scrolling column (the table as cards, the contents as chips, rows and fields stacked, glare) with the seven
 tabs scrolling sideways. `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
-where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the views
-keeping their thumb width and sliding on 390 and 375 px phones, the normal colours and sizes untouched, one tap on (kept as `pane_m_v1:glare`,
+where they load it, in `<head>`: off at the first paint by default, the ☀ in the ⋯ menu with the three views
+and ⋯ on one line on 390 and 375 px phones, the normal colours and sizes untouched, one tap on (kept as `pane_m_v1:glare`,
 greys near white, small print larger), a Programs frame and a View frame opened then starting lit with no storage of their own, a tap off
 reaching the frames at once, another tab's change followed, and a reload starting lit before the first paint.
 `phone-viewer.html` loads the actual `/m` page with the actual `/m-programs.html` sidebar in its frame:

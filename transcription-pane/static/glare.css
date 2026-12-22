@@ -56,7 +56,7 @@
 :root[data-glare="on"] .m-tool-line::before { position: absolute; left: 0; }
 :root[data-glare="on"] .m-tool-preview { font-size: 13.5px; }
 :root[data-glare="on"] .running-tools { font-size:14px; }
-:root[data-glare="on"] :is(.m-tool-top, .m-io-head, .m-modes button, .m-io, .rv-cap, .rv-text, .m-tune-hint, #m-more-menu small, #m-chat-menu small) { font-size: 13.5px; }
+:root[data-glare="on"] :is(.m-tool-top, .m-io-head, .m-modes button, .m-io, .rv-cap, .rv-text, .m-tune-hint, #m-more-menu small, #m-chat-menu small, #m-top-menu small) { font-size: 13.5px; }
 :root[data-glare="on"] .m-io-caption { font-size: 13px; }
 :root[data-glare="on"] .m-diff-note { font-size: 13.5px; }
 :root[data-glare="on"] :is(.m-io, .opc-stars-reader) .inspector-document-index { font-size: 12px; }

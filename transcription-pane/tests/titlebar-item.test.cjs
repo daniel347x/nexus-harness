@@ -218,3 +218,44 @@ test('no anchor, or a key already on the page, mounts nothing', () => {
   assert.ok(shared.mount(desktop, { key: 'probe', ...params }));
   assert.equal(shared.mount(desktop, { key: 'probe', ...params }), null);
 });
+
+test('/m: an item that names a button of the page mounts its row in a modal that button opens, nothing in the header', () => {
+  const { doc, header } = makeDoc('phone');
+  const button = element('button'), caption = element('span');
+  button.setAttribute('data-probe-open', '');
+  caption.setAttribute('data-titlebar-caption', '');
+  button.append(caption);
+  header.append(button);
+  doc.body = element('body');
+  const make = doc.createElement;
+  doc.createElement = tag => {
+    const node = make(tag);
+    if (tag === 'dialog') Object.assign(node, { open: false, showModal() { this.open = true; },
+      close() { this.open = false; this.dispatchEvent({ type: 'close', target: this }); } });
+    return node;
+  };
+  const params = { key: 'probe', closedText: 'a', openText: 'b', closedTitle: 'c', openTitle: 'd', label: 'Probe status', sheetTrigger: '[data-probe-open]' };
+  const before = header.children.length, item = shared.mount(doc, params);
+  assert.equal(header.children.length, before, 'no row in the header');
+  assert.equal(item.box.parent, doc.body);
+  assert.equal(item.trigger, button);
+  const row = element('div');
+  item.show(row);
+  assert.equal(item.box.open, false, 'a repaint never opens it');
+  assert.equal(item.panel.children[0], row);
+  item.setCaption('Holding · 2');
+  assert.equal(caption.textContent, 'Holding · 2');
+  button.click();
+  assert.equal(item.box.open, true);
+  assert.equal(button.getAttribute('aria-expanded'), 'true');
+  item.box.dispatchEvent({ type: 'click', target: row });
+  assert.equal(item.box.open, true, 'a tap inside leaves it open');
+  item.box.dispatchEvent({ type: 'click', target: item.box });
+  assert.equal(item.box.open, false, 'a tap on the backdrop closes it');
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  // The desktop ignores sheetTrigger: the same compact button and overlay as every other item.
+  const { doc: desktop } = makeDoc('desktop');
+  const compact = shared.mount(desktop, params);
+  assert.equal(compact.box.className, 'backup-warning backup-warning-bar');
+  assert.equal(compact.setCaption, undefined);
+});

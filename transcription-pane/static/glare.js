@@ -27,7 +27,7 @@
   //   id=opc-pane@setGlare,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Outdoor glare mode (glare.js, loaded in the phone pages' <head>): data-glare="on" on <html> before the first paint, and glare.css brightens every dim grey and lifts the small print through the pages' own theme variables. The ☀ button ([data-glare-toggle], /m) flips it here: /m keeps the choice (pane_m_v1:glare) and passes it to its same-origin frames at once; a page marked data-glare-follow (the Programs sidebar in /m's frame) never touches storage and starts from the page around it. Other open /m tabs follow through the storage event.,
+  //   comment=Outdoor glare mode (glare.js, loaded in the phone pages' <head>): data-glare="on" on <html> before the first paint, and glare.css brightens every dim grey and lifts the small print through the pages' own theme variables. Bright sunlight in /m's top ⋯ menu ([data-glare-toggle]) flips it here: /m keeps the choice (pane_m_v1:glare) and passes it to its same-origin frames at once; a page marked data-glare-follow (the Programs sidebar in /m's frame) never touches storage and starts from the page around it. Other open /m tabs follow through the storage event.,
   // ]
   function setGlare(value) {
     const next = value === true;

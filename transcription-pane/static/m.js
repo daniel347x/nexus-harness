@@ -396,6 +396,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const PENDING=new Set(['not-final-fragment','streaming','pending-or-missing']);
   const MAXIMIZE='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const RESTORE='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  // View's Expand / Contract (setViewExpanded): diagonal arrows, so it never reads as the corner-bracket Maximize.
+  const EXPAND='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const CONTRACT='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10h-6V4M14 10l7-7M4 14h6v6M10 14l-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   function clockTime(seconds) {
     if (!Number.isFinite(seconds)) return '';
     const date=new Date(seconds*1000), today=new Date(Date.now()).toDateString() === date.toDateString();
@@ -1874,6 +1877,17 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('chat-menu').hidden=!open; $('chat-more').setAttribute('aria-expanded',String(open));
   }
   // @beacon[
+  //   id=opc-pane@setTopMenu,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The top row's ⋯ (right end, every view and width), the chat row ⋯'s look and closing rules: Context (showPhoneView), Bright sunlight (glare.js), Help (help.js), Pair device (pairing.js) and the Mail hold item, labelled with the current state, which opens its pop-up (away-mode.js). Every choice closes it first; so do an outside tap, a tap in a frame, Escape and a view change. A closing menu that held the focus hands it to ⋯, so a pop-up it opened gives focus back there. ⋯ is lit while Context, which has no tab of its own, is showing (m.css).,
+  // ]
+  function setTopMenu(open) {
+    const menu=$('top-menu'), more=$('top-more'); if (!menu || !more) return;
+    if (!open && !menu.hidden && menu.contains?.(document.activeElement)) more.focus({preventScroll:true});
+    menu.hidden=!open; more.setAttribute('aria-expanded',String(open));
+  }
+  // @beacon[
   //   id=opc-pane@setRefineMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
@@ -2929,14 +2943,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@showPhoneView,
   //   slice_labels=opc-pane,opc-view,opc-v2-programs,
   //   kind=ast,
-  //   comment=The phone view switch preserves Manager draft and existing keyboard controls across Chat, direct-mounted V2 Programs, Context, and View, updating V2 Programs and Conversation visibility cleanly with zero iframes for Programs.,
+  //   comment=The phone view switch preserves Manager draft and existing keyboard controls across Chat, direct-mounted V2 Programs, Context (opened from the top ⋯ menu), and View, whose expand button shows only there and whose expanded state ends as View is left, updating V2 Programs and Conversation visibility cleanly with zero iframes for Programs.,
   // ]
   function showPhoneView(view) {
     if (!PHONE_VIEWS.includes(view)) view='chat';
     stripLog?.record('view-request:'+view);
-    setMaximized(null); setMoreMenu(false); setChatMenu(false); closeTune(); setRounds(false);
+    setMaximized(null); setMoreMenu(false); setChatMenu(false); setTopMenu(false); closeTune(); setRounds(false);
     if (view !== state.view) $('draft').blur();
     state.view=view; document.body.dataset.view=view;
+    if (view !== 'glimpse') setViewExpanded(false);
+    if ($('view-expand')) $('view-expand').hidden=view !== 'glimpse';
     $('chat-view').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
     $('glimpse').hidden=view !== 'glimpse';
     for (const name of PHONE_VIEWS) $('view-'+name)?.setAttribute('aria-pressed',String(view === name));
@@ -2983,7 +2999,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns the phone keyboard shell and strip, in every view: in Chat as before, outside Chat as the dock (m.css: the same lifecycle, the page keeps its width with no strip, the view's panel exactly filling the screen above the composer at home from the composer block fit() publishes, ⌄ blurring; no strip drag, reading-line hold or frame scroll writes there). ⌨ (resume, synchronously inside its tap's own trusted pointerup and click, its pointerdown cancelled so the draft keeps any focus it has): never a blur, the caret and the box's inner scroll go to the draft's end, then focus() for WebKit to raise the keyboard; the shell follows the measured keyboard, not any focus (the dismissal stays remembered, so iOS's own refocus at the tap moves nothing, until fit() sees the visual viewport shrink below its height at the tap, then opens at home with the end pinned), so a tap that brings no keyboard leaves ⌨ and no strip. Focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. Home reached with the keyboard (an opening at home, ⌨'s included, or a tap's shell meeting it as the frame resizes) holds through the keyboard's settling until Dan's own press, wheel or touch (homePin): a scroll of the frame he did not make (iOS's own as the keyboard rises) no longer takes it off home, so every later resize brings the box home, as the reply sheet follows the visual viewport. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ or ● and the ★ sheet's keep geometry through blur and viewport changes until their tap is done, and whatever ends the tap always ends the press: its click (heard in the capture phase, before a handler such as ●'s or ☆'s can stop it), the action row's lift (wireTapOnLift acts there or declines it, and a declined lift gets no click), any touch lift beyond a tap's slop (liftStayed, the keyboard's pan reset allowed for), cancellation or the next press elsewhere; so a press whose click never comes no longer holds the keyboard-up frame after the keyboard has gone. A blur during the press that no focus followed ends the shell at its release, even with the draft still reported active. wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. A change of the page's own width (a rotation, an iPad's window; never a height, never the shell's narrowing) makes the line last remembered as the conversation scrolled the held line (widthChanged), kept through every later resize with no timer, unless Following or Dan's own scroll is moving (nothing written then); a conversation off the screen waits for Chat's return. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press (its control and age)/home/hold and scroll writers.,
+  //   comment=Owns the phone keyboard shell and strip, in every view: in Chat as before, outside Chat as the dock (m.css: the same lifecycle, the page keeps its width with no strip, the view's panel exactly filling the screen above the composer at home from the composer block fit() publishes, ⌄ blurring; no strip drag, reading-line hold or frame scroll writes there). ⌨ (resume, synchronously inside its tap's own trusted pointerup and click, its pointerdown cancelled so the draft keeps any focus it has): never a blur, the caret and the box's inner scroll go to the draft's end, then focus() for WebKit to raise the keyboard; the shell follows the measured keyboard, not any focus (the dismissal stays remembered, so iOS's own refocus at the tap moves nothing, until fit() sees the visual viewport shrink below its height at the tap, then opens at home with the end pinned), so a tap that brings no keyboard leaves ⌨ and no strip. Focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. Home reached with the keyboard (an opening at home, ⌨'s included, or a tap's shell meeting it as the frame resizes) holds through the keyboard's settling until Dan's own press, wheel or touch (homePin): a scroll of the frame he did not make (iOS's own as the keyboard rises) no longer takes it off home, so every later resize brings the box home, as the reply sheet follows the visual viewport. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/top-row (its ⋯ menu's items too)/Latest/rounds-sheet presses, a conversation ☆ or ● and the ★ sheet's keep geometry through blur and viewport changes until their tap is done, and whatever ends the tap always ends the press: its click (heard in the capture phase, before a handler such as ●'s or ☆'s can stop it), the action row's lift (wireTapOnLift acts there or declines it, and a declined lift gets no click), any touch lift beyond a tap's slop (liftStayed, the keyboard's pan reset allowed for), cancellation or the next press elsewhere; so a press whose click never comes no longer holds the keyboard-up frame after the keyboard has gone. A blur during the press that no focus followed ends the shell at its release, even with the draft still reported active. wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. A change of the page's own width (a rotation, an iPad's window; never a height, never the shell's narrowing) makes the line last remembered as the conversation scrolled the held line (widthChanged), kept through every later resize with no timer, unless Following or Dan's own scroll is moving (nothing written then); a conversation off the screen waits for Chat's return. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press (its control and age)/home/hold and scroll writers.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), convFallback=$('conversation');
@@ -3142,7 +3158,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (press) { press.blurred=true; stripLog?.record('press-blur'); }
       else { stripLog?.record('blur-off'); off(); }
     });
-    // A finger on a text-box button (or its release link), a top view button, Latest or the rounds sheet holds the shell until that tap is done: no
+    // A finger on a text-box button (or its release link), a top-row button (its ⋯ menu's items too), Latest or the rounds sheet holds the shell until that tap is done: no
     // home keeping (the status line changing size), no new frame height (the keyboard resizing; updatePhoneViewport) and
     // no shell going off on a blur moves the button between the touch and the click, which iOS hit-tests again where the
     // finger lifted. With the top row revealed by a native slide, off() would also restore the document's pre-focus scroll
@@ -3161,7 +3177,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       updatePhoneViewport();  // the screen's size now, then fit
     }
     document.addEventListener('pointerdown',event=>{
-      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-rounds, #m-messages .v2-mark-btn, #m-messages .v2-read-btn, #m-messages .v2-reply-btn, #m-messages .m-reply, #m-messages .m-star, #m-messages .m-read')) {
+      if (shell && event.target.closest?.('#m-composer button, #m-composer a, .m-top-nav button, #m-latest, #m-rounds, #m-messages .v2-mark-btn, #m-messages .v2-read-btn, #m-messages .v2-reply-btn, #m-messages .m-reply, #m-messages .m-star, #m-messages .m-read')) {
         // A press on a held control while another is held takes the hold over: its own lift or click now ends it.
         const lift=event.pointerType !== 'mouse' && event.isPrimary && !!event.target.closest(LIFT_CONTROLS), node=event.target.closest('[id]');
         press={blurred:!!press?.blurred,id:event.pointerId,touch:event.pointerType !== 'mouse',lift,x:event.clientX,y:event.clientY,pan:pressPan(),
@@ -3176,7 +3192,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (held.lift || !liftStayed(held,event)) letGo(event);
       else stripLog?.record('press-lift',undefined,{target:held.target,waiting:'click'});
     });
-    for (const node of [$('composer'),$('views'),$('latest'),$('rounds'),$('messages')].filter(Boolean)) node.addEventListener('pointercancel',letGo);
+    for (const node of [$('composer'),$('top'),$('latest'),$('rounds'),$('messages')].filter(Boolean)) node.addEventListener('pointercancel',letGo);
     function stripScroll(delta) {
       let want=delta+carry, open=false, convMoved=false; carry=0;
       const cNode=convBox(), chat=chatAt(), stages=want > 0 ? [[view,chat],[cNode,room(cNode)],[view,room(view)]] : [[view,chat],[cNode,0],[view,0]];
@@ -3637,10 +3653,30 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return state.maximized === 'glimpse';
   }
   // @beacon[
+  //   id=opc-pane@setViewExpanded,
+  //   slice_labels=opc-pane,opc-view,
+  //   kind=ast,
+  //   comment=The top row's Expand / Contract button, shown only in View: body data-view-expand hides everything under the top row but View (the text box, its buttons, the draft chips, Refine setup; m.css) and lowers the keyboard, with the top row kept; the same button puts it all back, the draft untouched. The opposite of View's own Maximize (phoneViewMaximized: the top row away, the text box kept); with both on the document has the whole screen. Not kept: leaving View ends it (showPhoneView).,
+  // ]
+  function setViewExpanded(on) {
+    const now=!!on && state.view === 'glimpse', was=document.body.dataset.viewExpand === 'true', button=$('view-expand');
+    if (now) document.body.dataset.viewExpand='true'; else delete document.body.dataset.viewExpand;
+    if (button) {
+      const label=now ? 'Contract View' : 'Expand View';
+      button.innerHTML=now ? CONTRACT : EXPAND;
+      button.setAttribute('aria-pressed',String(now)); button.setAttribute('aria-label',label);
+      button.title=label+(now ? ': bring the text box back' : ': hide the text box, so the document fills the page under this row');
+    }
+    if (now === was) return now;
+    if (now) $('draft').blur();
+    updatePhoneViewport(); thumbStrip?.sync(); fitDraft();
+    return now;
+  }
+  // @beacon[
   //   id=opc-pane@phoneViewMaximized,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View maximized by its own button (its frame calls parent.opcViewMaximized): body data-view-max, so while View is the tab the top bar and tabs go (m.css) and View takes their room, with the text box and its buttons kept under it, Dan's dictation box while reading. Not a panel maximize (setMaximized): the page keeps its ordinary layout and keyboard shell. The lightbox's whole screen (opcViewImmersive) may take over meanwhile; View asks again when it closes and whenever the View tab is shown.,
+  //   comment=View maximized by its own button (its frame calls parent.opcViewMaximized): body data-view-max, so while View is the tab the top bar and tabs go (m.css) and View takes their room, with the text box and its buttons kept under it, Dan's dictation box while reading (the top row's Expand, setViewExpanded, is the other way round). Not a panel maximize (setMaximized): the page keeps its ordinary layout and keyboard shell. The lightbox's whole screen (opcViewImmersive) may take over meanwhile; View asks again when it closes and whenever the View tab is shown.,
   // ]
   function phoneViewMaximized(on) {
     if (on) document.body.dataset.viewMax = 'true'; else delete document.body.dataset.viewMax;
@@ -3763,7 +3799,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Start main and New Manager on one composer recorder and Send slot, mounting the shared V2 views and the one live Room read loop. The stored selection, draft and settings restore; the one metadata read fills the dynamic model lists; Reply delivers through the same explicit-target phone Send. Conversation and keyboard owners stay unchanged.,
+  //   comment=Start main and New Manager on one composer recorder and Send slot, mounting the shared V2 views and the one live Room read loop. The stored selection, draft and settings restore; the one metadata read fills the dynamic model lists; Reply delivers through the same explicit-target phone Send. The top row's ⋯ menu (setTopMenu) and View's expand button (setViewExpanded) are wired here. Conversation and keyboard owners stay unchanged.,
   // ]
   async function phoneStart() {
     const problemCopy=globalThis.opcStatusToast?.copyControl(phoneFailureDiagnostics,document);
@@ -3788,6 +3824,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     for (const key of Object.keys(EXTRAS)) $(key+'-toggle').addEventListener('click',()=>setExtra($(EXTRAS[key]).hidden ? key : null));
     $('original-copy').addEventListener('click',()=>void copyOriginal());
     for (const view of PHONE_VIEWS) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
+    // ⋯ at the top row's right end (setTopMenu): a choice closes the menu first (capture), then runs its own handler.
+    $('top-more')?.addEventListener('click',()=>setTopMenu($('top-menu').hidden));
+    $('top-menu')?.addEventListener('click',event=>{ if (event.target.closest?.('button')) setTopMenu(false); },true);
+    // A tap inside View's frame never reaches this page's own pointerdown: the frame taking the focus closes the menu.
+    window.addEventListener('blur',()=>{ if (document.activeElement?.tagName === 'IFRAME') setTopMenu(false); });
+    $('view-expand')?.addEventListener('click',()=>setViewExpanded(document.body.dataset.viewExpand !== 'true'));
+    setViewExpanded(false);
     $('usage-refresh').addEventListener('click',()=>void phoneReadUsage(true));
     for (const kind of ['draft','chat','programs']) $(kind+'-max')?.addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
     wireChatStatusDisclosure();
@@ -3884,10 +3927,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     document.addEventListener('pointerdown',event=>{if (!$('more-menu').hidden && !event.target.closest?.('#m-more-menu, #m-more')) setMoreMenu(false);},true);
     document.addEventListener('pointerdown',event=>{if (!$('refine-choices').hidden && !event.target.closest?.('#m-refine-choices, #m-refine-menu')) setRefineMenu(false);},true);
     document.addEventListener('pointerdown',event=>{if (!$('chat-menu').hidden && !event.target.closest?.('#m-chat-menu, #m-chat-more')) setChatMenu(false);},true);
+    document.addEventListener('pointerdown',event=>{if ($('top-menu')?.hidden === false && !event.target.closest?.('#m-top-menu, #m-top-more')) setTopMenu(false);},true);
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
       const addedMenu=Object.keys(ADDED).find(which=>$(which+'-more-menu')?.hidden === false || $(which+'-ras-menu')?.hidden === false);
-      if (addedMenu) setAddedMenu(addedMenu); else if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('refine-choices').hidden) setRefineMenu(false); else if (!$('chat-menu').hidden) setChatMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false); else if ($('sub-form') && !$('sub-form').hidden) setSubForm(false);
+      if (addedMenu) setAddedMenu(addedMenu); else if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('refine-choices').hidden) setRefineMenu(false); else if (!$('chat-menu').hidden) setChatMenu(false); else if ($('top-menu')?.hidden === false) setTopMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false); else if ($('sub-form') && !$('sub-form').hidden) setSubForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));
@@ -3930,7 +3974,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     paste:phonePaste,refine:()=>phoneRefine(),refineBreak:()=>phoneRefine('break'),send:()=>phoneSend(),refineSend:phoneRefineAndSend,interrupt:phoneInterrupt,reconnect:phoneReconnect,closeSession:phoneCloseSession,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchNewBox,openNewSub:phoneOpenNewSub,launchNewSub:phoneLaunchNewSub,first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,rounds:setRounds,
-    leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,state,
+    leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,viewExpanded:setViewExpanded,state,
     starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,
     v2Direct:()=>({marks:v2MarksClient,conv:v2ConvCtrl,rounds:v2RoundsCtrl,programs:v2ProgramsCtrl}),
     // Pure rules for the targeted Node checks: engine identity, Room row mapping, send target and control evidence.

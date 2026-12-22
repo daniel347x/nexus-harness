@@ -1227,18 +1227,18 @@
     help.click();await sleep(10);q('.opc-help-box').dispatchEvent(new dw.MouseEvent('click',{bubbles:true}));await sleep(10);
     check('desktop: a click inside the box leaves it open; Help again closes it',!ov().hidden&&(help.click(),ov().hidden));
 
-    // ---- phone: the row's last button, after ☀, every view still in view
+    // ---- phone: Help in the top row's ⋯ menu, the three views and ⋯ on one line (phone-top-row.html drives the menu itself)
     localStorage.removeItem(foldKey);
     const frame=document.getElementById('phone'),pw=await load(frame,page(phone,[mcss,helpCss,glareCss],glareJs)),pd=pw.document,p=id=>pd.getElementById(id);
-    const top=pd.querySelector('#m-top > .m-top-nav'),ph=p('m-help');
-    check('phone: ? is the top row\'s last button, right after ☀; the views keep their order',top.lastElementChild===ph&&ph.previousElementSibling===p('m-glare')&&
-       [...p('m-views').children].map(c=>c.textContent).join('|')==='Chat|Programs|Running|★|Context|View'&&ph.getAttribute('aria-label')==='Help');
+    const ph=p('m-help');
+    check('phone: Help is in the top row\'s ⋯ menu, after Bright sunlight; the views keep their order',ph.parentElement===p('m-top-menu')&&ph.previousElementSibling===p('m-glare')&&
+       [...p('m-views').children].map(c=>c.textContent).join('|')==='Chat|Programs|View'&&ph.querySelector('.m-menu-label').textContent==='Help');
     const scrollbar=390-pd.documentElement.clientWidth,width=async px=>{frame.style.width=(px+scrollbar)+'px';await sleep(30);return pd.documentElement.clientWidth===px;};
-    const fits=()=>{const views=p('m-views'),v=views.getBoundingClientRect(),g=p('m-glare').getBoundingClientRect(),h=ph.getBoundingClientRect();
+    const fits=()=>{const views=p('m-views'),v=views.getBoundingClientRect(),m=p('m-top-more').getBoundingClientRect();p('m-top-menu').hidden=false;const h=ph.getBoundingClientRect();p('m-top-menu').hidden=true;
       return views.scrollWidth<=views.clientWidth+1&&[...views.children].every(c=>c.getBoundingClientRect().right<=v.right+1&&c.scrollWidth<=c.clientWidth+1)&&
-         g.left>v.right&&h.left>g.right&&h.width>=40&&h.height>=44&&h.top>=v.top-1&&h.bottom<=v.bottom+1&&h.right<=pd.documentElement.clientWidth+1&&
+         m.left>=v.right&&Math.abs(m.top-v.top)<=1&&h.height>=44&&h.right<=pd.documentElement.clientWidth+1&&
         pd.documentElement.scrollWidth<=pd.documentElement.clientWidth+1;};
-    for(const px of [390,375])check('phone: at '+px+' px all six views fit in two rows beside ☀ and ?, none clipped; the page never widens',await width(px)&&fits());
+    for(const px of [390,375])check('phone: at '+px+' px the three views and ⋯ share one line, Help thumb-sized in the menu; the page never widens',await width(px)&&fits());
     await width(390);
     ph.click();await sleep(20);
     const pov=pd.querySelector('.opc-help-overlay'),pq=s=>pov.querySelector(s),pqa=s=>[...pov.querySelectorAll(s)],pbox=rect(pq('.opc-help-box')),pbody=pq('.opc-help-body');

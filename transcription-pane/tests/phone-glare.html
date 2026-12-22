@@ -315,14 +315,15 @@ async function u25TouchHost(checks) {
     const button=()=>$('m-glare'),on=doc=>doc.documentElement.dataset.glare==='on';
     check('off by default: no glare at the first paint, ☀ not pressed, nothing kept',fx.probes.at(-1)?.join()==='pageStorage,off'&&!on(d)&&
       button().getAttribute('aria-pressed')==='false'&&!fx.store.has(KEY)&&fx.pageStorage.every(([op,key])=>op==='get'&&key===KEY));
-    // Layout: ☀ beside the six views' two rows; all labels remain in view at 390 and 375 px, and the page never widens.
-    const fits=()=>{const views=$('m-views'),b=button().getBoundingClientRect(),v=views.getBoundingClientRect();
-       return views.scrollWidth<=views.clientWidth+1&&b.width>=44&&b.height>=44&&b.top>=v.top-1&&b.bottom<=v.bottom+1&&b.left>v.right&&
-         d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&[...views.children].map(c=>c.textContent).join('|')==='Chat|Programs|Running|★|Context|View'&&
+    // Layout: ☀ is Bright sunlight in the top row's ⋯ menu (phone-top-row.html drives the menu itself; m.js is not loaded
+    // here, so it is opened by hand); the three views and ⋯ stay on one line at 390 and 375 px, and the page never widens.
+    const fits=()=>{const menu=$('m-top-menu');menu.hidden=false;const views=$('m-views'),b=button().getBoundingClientRect(),v=views.getBoundingClientRect(),more=$('m-top-more').getBoundingClientRect();menu.hidden=true;
+       return views.scrollWidth<=views.clientWidth+1&&b.width>=44&&b.height>=44&&b.top>=v.bottom&&b.right<=d.documentElement.clientWidth&&more.left>=v.right&&Math.abs(more.top-v.top)<=1&&
+         d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&[...views.children].map(c=>c.textContent).join('|')==='Chat|Programs|View'&&
         [...views.children].every(c=>c.getBoundingClientRect().right<=v.right+1&&c.scrollWidth<=c.clientWidth+1);};
     // The page widths of real phones (desktop Chrome's frame scrollbar taken off; an iPhone's overlays): 390 and 375 (the smallest current iPhone).
     const scrollbar=390-d.documentElement.clientWidth,width=async px=>{frame.style.width=(px+scrollbar)+'px';await sleep(30);return d.documentElement.clientWidth===px;};
-    check('☀ sits beside the two view rows, thumb-sized; all six views fit without clipping on a 390 px phone',await width(390)&&fits());
+    check('☀ sits in the ⋯ menu, thumb-sized; the three views and ⋯ fit on one line on a 390 px phone',await width(390)&&fits());
     check('… and on a 375 px phone',await width(375)&&fits());
     frame.style.width='390px';await sleep(30);
     // Without glare nothing changes: the phone's own colours and sizes.

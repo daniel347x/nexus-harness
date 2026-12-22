@@ -104,6 +104,7 @@ SUITES += ('phone-draft-storage-mirror-busy',)
 SUITES += ('view-frame-back',)
 SUITES += ('phone-warning-stack',)
 SUITES += ('away-mode',)
+SUITES += ('phone-top-row',)
 # ⚖️ The Desk's decisions (desk-history.js): alone, and in View's actual sheet on the phone and the desktop.
 SUITES += ('desk-history',)
 SUITES += ('desk-explain',)
@@ -145,6 +146,7 @@ CDP_SUITES += ('item-stars',)
 CDP_SUITES += ('view-frame-back',)
 CDP_SUITES += ('phone-warning-stack',)
 CDP_SUITES += ('away-mode',)
+CDP_SUITES += ('phone-top-row',)
 # The Starred hide witness needs real frames: a folded note body's geometry is real layout, and hide/show and
 # leave/return must settle across actual frames before the next action.
 CDP_SUITES += ('starred-hide-witness', 'starred-hide-witness-no-anchor')
@@ -169,6 +171,7 @@ CDP_OBSERVER_MS.update(dict.fromkeys(U23_SUITES, 60000))
 # progress at the former 30 s cut (retained phase/requests/timings). Collect the unchanged fault trace.
 CDP_OBSERVER_MS['conversation-faults'] = 180000
 CDP_OBSERVER_MS['rounds-pane'] = 90000
+CDP_OBSERVER_MS['phone-top-row'] = 60000
 # The rounds fixtures traverse both hosts and native popovers. Real frames retain the desktop
 # half after the phone sequence; the old virtual-time horizon could end between their asset reads.
 CDP_OBSERVER_MS['rounds-list'] = 90000
