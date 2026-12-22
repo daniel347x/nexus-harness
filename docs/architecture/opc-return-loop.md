@@ -160,8 +160,9 @@ flowchart TB
     PACK --> WR["Quick light writer per chunk<br/>hold-manager-writer:operation:revision:chunk:m1<br/>atomic digest + covering done stop"]
     WR --> INPUT["Armed Room watch, then off-snapshot public per-input read<br/>OpenCode: Room.opencode_input_turn<br/>Neon: Room.neon_input_turn<br/>turn_open / in_inbox wait · not_known exits 1 with exact reason<br/>M1 ended: one ordinary continuation<br/>continuation ended incomplete: terminal PARTIAL"]
     INPUT --> WR
-    WR -->|"all chunks verified; stable packet rebuilt twice"| CAP["Immutable report AP under RJHG2Y<br/>complete manifest + verbatim packet + live inputs<br/>exact NEXUS note readback and hash"]
-    CAP -->|"ManagerAway.insert_report only"| REP
+    WR -->|"all chunks verified; stable packet rebuilt before capture"| HOME["Room.seat(role:primary) -> Room.session(holder, live=False).socket<br/>read now · missing/unresolvable = terminal PARTIAL exit 2"]
+    HOME --> CAP["Immutable report AP under current primary holder's declared socket<br/>capture error incl frozen_target = exit 2 · no fallback<br/>complete manifest + verbatim packet + live inputs<br/>exact NEXUS note readback and hash"]
+    CAP -->|"second stable rebuild before insertion; ManagerAway.insert_report only"| REP
 ```
 
 The release fences `MAX(messages.id)` and records only due, non-superseded, away-held rows in one immutable descriptor. Future wakes remain intact; arrivals after release wait until the report outcome, then use ordinary Mail with no next batch. Member aliases use the existing deterministic `carry:<id>` chain and wait for the report carry. Exact former-primary addresses are never rewritten.

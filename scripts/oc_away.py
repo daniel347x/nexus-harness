@@ -207,7 +207,6 @@ STABLE_FIELDS = (
 )
 CHUNK_BYTES = 96 * 1024
 REPO = Path(__file__).resolve().parent.parent
-REPORT_PARENT = "[ap:RJHG2Y]"
 
 
 def canonical(value: Any) -> bytes:
@@ -269,7 +268,6 @@ def _command_input(args: list[str]) -> dict[str, Any]:
 
 
 def _live_packet(room: Room, env: Mapping[str, Any] | None) -> dict[str, Any]:
-    import oc_common
     import oc_managers
     result: dict[str, Any] = {}
     for name, args in (("programs", ["view", "--no-modal"]), ("desk_cards", ["desk", "cards", "--open", "--json"])):
@@ -283,16 +281,10 @@ def _live_packet(room: Room, env: Mapping[str, Any] | None) -> dict[str, Any]:
         result["open_asks"] = {"ok": False, "reason": "collect_view does not project open asks"}
     except Exception as exc:
         result["manager_waits"] = {"ok": False, "error": str(exc)}
-    async def readings():
-        async with oc_common.WorkflowyHTTP() as wf:
-            return {
-                name: await wf.call("node", "read", {"node_handle": handle, "as_raw_node": False})
-                for name, handle in (("program_phrases", "[ap:5VFGUZ]"), ("doorbells", "[ap:KROCB1]"))
-            }
-    try:
-        result["reading_pages"] = asyncio.run(readings())
-    except Exception as exc:
-        result["reading_pages"] = {"ok": False, "error": str(exc)}
+    result["reading_pages"] = {
+        "program_phrases": "not_recorded",
+        "doorbells": "not_recorded",
+    }
     return result
 
 
@@ -451,15 +443,63 @@ def wait_for_digest(
             )
 
 
-def _capture_report(text: str, operation: str) -> str:
+def _report_parent(room: Room) -> str:
+    seat = room.seat("role:primary")
+    if not seat.get("ok"):
+        raise _ProductionExit(
+            2,
+            "report_parent_unavailable",
+            detail=f"Room.seat('role:primary') failed: {seat.get('code')}: {seat.get('message')}",
+        )
+    seat_data = seat.get("data")
+    holder = seat_data.get("holder") if isinstance(seat_data, Mapping) else None
+    if (
+        not isinstance(seat_data, Mapping)
+        or seat_data.get("status") != "held"
+        or not isinstance(holder, str)
+        or not holder.strip()
+    ):
+        status_name = seat_data.get("status") if isinstance(seat_data, Mapping) else None
+        raise _ProductionExit(
+            2,
+            "report_parent_unavailable",
+            detail=f"role:primary has no holder (status={status_name!r})",
+        )
+    session = room.session(holder, live=False)
+    if not session.get("ok"):
+        raise _ProductionExit(
+            2,
+            "report_parent_unavailable",
+            detail=f"Room.session({holder!r}, live=False) failed: {session.get('code')}: {session.get('message')}",
+        )
+    session_data = session.get("data")
+    socket = session_data.get("socket") if isinstance(session_data, Mapping) else None
+    parent = socket.strip() if isinstance(socket, str) else ""
+    if not parent:
+        raise _ProductionExit(
+            2,
+            "report_parent_unavailable",
+            detail=f"primary holder {holder} has no usable declared socket ({socket!r})",
+        )
+    return parent
+
+
+def _capture_report(text: str, operation: str, parent_handle: str) -> str:
     import oc_common
     async def capture():
         async with oc_common.WorkflowyHTTP() as wf:
-            reply = await wf.call("anchor", "point.capture", {
-                "parent_handle": REPORT_PARENT, "ap_id": "auto",
-                "name": f"Manager Mail catch-up · {operation}", "content": text,
-            })
-            handle = oc_common.captured_ap(reply)
+            try:
+                reply = await wf.call("anchor", "point.capture", {
+                    "parent_handle": parent_handle, "ap_id": "auto",
+                    "name": f"Manager Mail catch-up · {operation}", "content": text,
+                })
+                handle = oc_common.captured_ap(reply)
+            except oc_common.WorkflowyToolError as exc:
+                if exc.code and exc.error:
+                    raise _ProductionExit(
+                        2, "report_capture_not_acknowledged", refusal=exc.error,
+                    ) from exc
+                raise
             readback = await wf.call("node", "read", {"node_handle": handle, "as_raw_node": False})
             node = json.loads(readback) if isinstance(readback, str) else readback
             actual = html.unescape(node["note"])
@@ -473,14 +513,14 @@ def _capture_report(text: str, operation: str) -> str:
 #   id=oc-away@run,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=Attested on-demand producer rebuilds canonical Room packets, launches or recovers revision-scoped light writers, verifies every digest/covering stop and complete report readback, then calls ManagerAway.insert_report only. Exit 1 is systemd-owned transient retry, exit 2 is visible PARTIAL after M1, and only report existence or no longer required production exits 0.,
+#   comment=Attested on-demand producer rebuilds canonical Room packets with reading_pages marked not_recorded (zero Workflowy reading-page calls), launches or recovers revision-scoped light writers, resolves the current role:primary holder's declared Room socket after the pre-capture stable rebuild, verifies complete report readback under that socket, rebuilds the stable packet again, then calls ManagerAway.insert_report only. Exit 1 is systemd-owned transient retry; missing/unusable report parent (report_parent_unavailable), structured capture errors (report_capture_not_acknowledged, incl. frozen_target/upstream_outcome_unknown) and other post-M1 terminal PARTIALs exit 2 for explicit Retry; only report existence or no longer required production exits 0.,
 # ]
 def run(
     store: Store, *, env: Mapping[str, Any] | None = None,
     scratch_root: Path = Path("/tmp/opencode/oc-catch-up"),
     start_writer: Callable[..., None] | None = None,
     live_input: Callable[[Room, Mapping[str, Any] | None], dict[str, Any]] | None = None,
-    capture_report: Callable[[str, str], str] | None = None,
+    capture_report: Callable[[str, str, str], str] | None = None,
 ) -> dict[str, Any]:
     room = Room.over(store)
     try:
@@ -544,7 +584,8 @@ def run(
             + "```\n\n## Live inputs and bypass outcomes\n\n```json\n"
             + canonical({"live": live, "bypass": bypass}).decode("utf-8") + "```\n"
         )
-        handle = (capture_report or _capture_report)(report_text, operation)
+        parent_handle = _report_parent(room)
+        handle = (capture_report or _capture_report)(report_text, operation, parent_handle)
         final_packet, _ = build_packet(room, operation)
         if canonical(final_packet) != raw_packet:
             raise _ProductionExit(1, "stable packet changed before report insertion", report=handle)

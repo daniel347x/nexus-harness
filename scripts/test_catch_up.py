@@ -21,12 +21,21 @@ def product():
     return importlib.import_module("oc_away")
 
 
+PRIMARY_SOCKET = "[ap:MGRSOC]"
+
+
+def _set_socket(store, sid, socket):
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET socket=? WHERE id=?", (socket, sid))
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     with Store.open(tmp_path / "engine.sqlite3", create=True) as store:
         for _, ensure in cutover.KEPT_SCHEMA_ENSURERS:
             ensure(store)
         _session(store, "ses-primary", primary=True)
+        _set_socket(store, "ses-primary", PRIMARY_SOCKET)
         _session(store, "ses-sender")
         _hold(store)
         original = _insert(store, "held", body="Original <text> with literal &amp; characters.")
@@ -81,13 +90,13 @@ def test_report_readback_requires_exact_complete_text(product, monkeypatch):
         async def call(self, family, verb, params):
             if verb == "point.capture":
                 captured.append(params["content"])
-                assert params["ap_id"] == "auto" and params["parent_handle"] == "[ap:RJHG2Y]"
+                assert params["ap_id"] == "auto" and params["parent_handle"] == PRIMARY_SOCKET
                 return json.dumps({"success": True, "detail": {"ap_id": "[ap:REPORT]"}})
             assert family == "node" and verb == "read" and params["as_raw_node"] is False
             return json.dumps({"note": html.escape(captured[-1], quote=False)})
     monkeypatch.setattr(oc_common, "WorkflowyHTTP", Workflowy)
     text = "Exact <text> and literal &amp;.\nSecond line.\n"
-    assert product._capture_report(text, OP) == "[ap:REPORT]"
+    assert product._capture_report(text, OP, PRIMARY_SOCKET) == "[ap:REPORT]"
     class Truncated(Workflowy):
         async def call(self, family, verb, params):
             if verb == "read":
@@ -95,7 +104,282 @@ def test_report_readback_requires_exact_complete_text(product, monkeypatch):
             return await super().call(family, verb, params)
     monkeypatch.setattr(oc_common, "WorkflowyHTTP", Truncated)
     with pytest.raises(ValueError, match="readback"):
-        product._capture_report(text, OP)
+        product._capture_report(text, OP, PRIMARY_SOCKET)
+
+
+def test_report_parent_uses_current_primary_socket_after_stable_rebuild(world, product, monkeypatch, tmp_path):
+    store, room, original = world
+    _set_socket(store, "ses-primary", "[ap:OLD001]")
+    events = []
+    real_build = product.build_packet
+    real_seat = Room.seat
+    real_session = Room.session
+    build_count = 0
+
+    def tracked_build(room_arg, operation):
+        nonlocal build_count
+        build_count += 1
+        events.append(("build_packet", build_count))
+        return real_build(room_arg, operation)
+
+    def tracked_seat(self, seat_name, **kw):
+        events.append(("seat", seat_name))
+        return real_seat(self, seat_name, **kw)
+
+    def tracked_session(self, sid, **kw):
+        if sid == "ses-primary":
+            events.append(("session", sid, kw.get("live", True)))
+        return real_session(self, sid, **kw)
+
+    monkeypatch.setattr(product, "build_packet", tracked_build)
+    monkeypatch.setattr(Room, "seat", tracked_seat)
+    monkeypatch.setattr(Room, "session", tracked_session)
+
+    def start(store_arg, room_arg, **kw):
+        m1 = _m1(store_arg, product)
+        (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n")
+        with store_arg.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+        # Rotate the declared socket after packet build so a stale packet-time value would fail.
+        _set_socket(store_arg, "ses-primary", "  [ap:SWFPVX]  ")
+
+    def capture(text, operation, parent_handle):
+        events.append(("capture", operation, parent_handle))
+        assert original["body"] in text
+        return "[ap:REPORT]"
+
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start,
+        live_input=lambda *a: {}, capture_report=capture,
+    )
+    assert result["ok"] is True and result["code"] == 0
+    rebuild_idx = events.index(("build_packet", 2))
+    assert events[rebuild_idx:] == [
+        ("build_packet", 2),
+        ("seat", "role:primary"),
+        ("session", "ses-primary", False),
+        ("capture", OP, "[ap:SWFPVX]"),
+        ("build_packet", 3),
+    ]
+    assert room.message_by_key(f"catch-up:{OP}")["data"]["ref"] == "[ap:REPORT]"
+    assert not hasattr(product, "REPORT_PARENT")
+
+
+@pytest.mark.parametrize(
+    "case,expected_detail",
+    [
+        ("no_holder", "no_holder"),
+        ("seat_reader_error", "Exact seat reader refusal"),
+        ("session_not_found", "not_found"),
+        ("session_reader_error", "Exact session reader refusal"),
+        ("socket_none", "socket"),
+        ("socket_absent", "socket"),
+        ("socket_empty", "socket"),
+        ("socket_whitespace", "socket"),
+        ("socket_non_string", "socket"),
+    ],
+)
+def test_report_parent_unavailable_is_terminal_without_capture(
+    world, product, monkeypatch, tmp_path, case, expected_detail,
+):
+    store, room, original = world
+    captures = []
+    real_session = Room.session
+
+    def start(store_arg, room_arg, **kw):
+        m1 = _m1(store_arg, product)
+        (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n")
+        with store_arg.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+        if case == "no_holder":
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET holds_seat=0 WHERE id='ses-primary'")
+        elif case == "seat_reader_error":
+            monkeypatch.setattr(
+                Room, "seat",
+                lambda self, seat_name, **k: {"ok": False, "code": "unknown_coverage", "message": "Exact seat reader refusal"},
+            )
+        elif case == "session_not_found":
+            def missing_session(self, sid, **k):
+                if sid == "ses-primary":
+                    return {"ok": False, "code": "not_found", "message": f"session not found: {sid}"}
+                return real_session(self, sid, **k)
+            monkeypatch.setattr(Room, "session", missing_session)
+        elif case == "session_reader_error":
+            def failed_session(self, sid, **k):
+                if sid == "ses-primary":
+                    return {"ok": False, "code": "unknown_coverage", "message": "Exact session reader refusal"}
+                return real_session(self, sid, **k)
+            monkeypatch.setattr(Room, "session", failed_session)
+        elif case == "socket_none":
+            _set_socket(store_arg, "ses-primary", None)
+        elif case == "socket_absent":
+            def no_socket_key(self, sid, **k):
+                ans = real_session(self, sid, **k)
+                if sid == "ses-primary" and ans["ok"]:
+                    ans["data"].pop("socket", None)
+                return ans
+            monkeypatch.setattr(Room, "session", no_socket_key)
+        elif case == "socket_empty":
+            _set_socket(store_arg, "ses-primary", "")
+        elif case == "socket_whitespace":
+            _set_socket(store_arg, "ses-primary", "   \t\n  ")
+        elif case == "socket_non_string":
+            def bad_socket_type(self, sid, **k):
+                ans = real_session(self, sid, **k)
+                if sid == "ses-primary" and ans["ok"]:
+                    ans["data"]["socket"] = 12345
+                return ans
+            monkeypatch.setattr(Room, "session", bad_socket_type)
+
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
+        capture_report=lambda *a: captures.append(a) or "[ap:SHOULDNOT]",
+    )
+    assert result["ok"] is False
+    assert result["code"] == 2
+    assert result["reason"] == "report_parent_unavailable"
+    assert isinstance(result.get("detail"), str) and expected_detail in result["detail"]
+    assert captures == []
+    assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
+    assert _row(store, original["id"])["state"] == "waiting"
+
+
+@pytest.mark.parametrize(
+    "error_code,error_message",
+    [
+        ("frozen_target", "anchor.point.capture: [ap:MGRSOC] is frozen"),
+        ("target_not_found", "anchor.point.capture: [ap:MGRSOC] could not be resolved"),
+        ("upstream_outcome_unknown", "anchor.point.capture: upstream outcome unknown after disconnect"),
+    ],
+)
+def test_report_capture_frozen_target_is_terminal_without_insert_or_retry(
+    world, product, monkeypatch, tmp_path, error_code, error_message,
+):
+    import oc_common
+    store, room, original = world
+    calls = []
+
+    def start(store_arg, room_arg, **kw):
+        m1 = _m1(store_arg, product)
+        (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n")
+        with store_arg.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+
+    class RefusingWorkflowy:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def call(self, family, verb, params):
+            assert family == "anchor" and verb == "point.capture"
+            assert params["parent_handle"] == PRIMARY_SOCKET and params["ap_id"] == "auto"
+            calls.append(params)
+            return json.dumps({
+                "success": False,
+                "operation": "anchor.point.capture",
+                "error": {"code": error_code, "message": error_message},
+            })
+
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", RefusingWorkflowy)
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
+    )
+    assert result["ok"] is False
+    assert result["code"] == 2
+    assert result["reason"] == "report_capture_not_acknowledged"
+    assert result["refusal"]["code"] == error_code
+    assert result["refusal"]["message"] == error_message
+    assert len(calls) == 1
+    assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
+    assert _row(store, original["id"])["state"] == "waiting"
+    assert (tmp_path / OP / "2").exists()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["unreadable_reply", "missing_ap_id", "readback_mismatch", "readback_structured_tool_error"],
+)
+def test_report_capture_unstructured_and_readback_failures_retain_existing_behavior(
+    world, product, monkeypatch, tmp_path, mode,
+):
+    import html
+    import oc_common
+    store, room, original = world
+    capture_calls = []
+
+    def start(store_arg, room_arg, **kw):
+        m1 = _m1(store_arg, product)
+        (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n")
+        with store_arg.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+
+    class FailingWorkflowy:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def call(self, family, verb, params):
+            if verb == "point.capture":
+                assert params["parent_handle"] == PRIMARY_SOCKET
+                capture_calls.append(params)
+                if mode == "unreadable_reply":
+                    return "not-json-at-all"
+                if mode == "missing_ap_id":
+                    return json.dumps({"success": True, "detail": {}})
+                return json.dumps({"success": True, "detail": {"ap_id": "[ap:REPORT]"}})
+            assert family == "node" and verb == "read"
+            if mode == "readback_mismatch":
+                return json.dumps({"note": html.escape(capture_calls[-1]["content"][:-4], quote=False)})
+            raise oc_common.WorkflowyToolError(
+                "node.read failed", error={"code": "frozen_target", "message": "read error"},
+            )
+
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", FailingWorkflowy)
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
+    )
+    assert result["ok"] is False
+    assert result["code"] == 1
+    assert result["reason"] != "report_capture_not_acknowledged"
+    assert "refusal" not in result
+    if mode == "readback_mismatch":
+        assert result["error_type"] == "ValueError" and "readback" in result["reason"]
+    else:
+        assert result["error_type"] == "WorkflowyToolError"
+    assert len(capture_calls) == 1
+    assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
+    assert _row(store, original["id"])["state"] == "waiting"
+
+
+def test_live_packet_omits_reading_pages_as_not_recorded(world, product, monkeypatch):
+    import oc_common
+    import oc_managers
+    store, room, _ = world
+    monkeypatch.setattr(
+        product, "_command_input",
+        lambda args: {"ok": True, "command": args, "code": 0, "text": "", "error": None},
+    )
+    monkeypatch.setattr(oc_managers, "collect_view", lambda **kw: {"dan_waits": []})
+
+    class ForbiddenWorkflowy:
+        def __init__(self, *args, **kwargs):
+            pytest.fail("_live_packet must make zero WorkflowyHTTP reading-page calls")
+
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", ForbiddenWorkflowy)
+    before_messages = store.read("SELECT id, key, state FROM messages ORDER BY id")
+    before_sessions = store.read("SELECT id, socket FROM sessions ORDER BY id")
+
+    live = product._live_packet(room, {})
+    assert live["reading_pages"] == {
+        "program_phrases": "not_recorded",
+        "doorbells": "not_recorded",
+    }
+    serialized = json.dumps(live)
+    for forbidden in ("5VFGUZ", "KROCB1", "3J7T4A"):
+        assert forbidden not in serialized
+    assert store.read("SELECT id, key, state FROM messages ORDER BY id") == before_messages
+    assert store.read("SELECT id, socket FROM sessions ORDER BY id") == before_sessions
 
 
 def test_single_oversized_message_stays_whole_and_is_not_truncated(product):
@@ -357,9 +641,9 @@ def test_complete_digest_report_is_lossless_and_never_settles_original(world, pr
         tmp.replace(path)
         with store.write("state") as tx:
             tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
-    def capture(text, operation):
+    def capture(text, operation, parent_handle):
         captures.append(text)
-        assert operation == OP and original["body"] in text
+        assert operation == OP and parent_handle == PRIMARY_SOCKET and original["body"] in text
         assert f'"id":{original["id"]}' in text and "Immutable verbatim packet" in text
         return "[ap:REPORT]"
     result = product.run(store, env={}, scratch_root=tmp_path, start_writer=start,
@@ -449,6 +733,7 @@ def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
         for _, ensure in cutover.KEPT_SCHEMA_ENSURERS:
             ensure(db)
         _session(db, "ses-primary", primary=True)
+        _set_socket(db, "ses-primary", PRIMARY_SOCKET)
         _session(db, "ses-sender")
 
     inert_unit = lambda: {"ok": True, "unit": product.UNIT, "load_state": "loaded",
@@ -472,7 +757,7 @@ def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
     stored_op = released["control"]["operation"]
     release_rev = released["control"]["revision"]
     starts: list[str] = []
-    captures: list[str] = []
+    captures: list[tuple[str, str]] = []
     status_during_run: dict[str, object] = {}
 
     with Store.open(db_path) as db:
@@ -503,8 +788,9 @@ def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
             tmp_digest.replace(digest_path)
             status_during_run.update(product.status(room_arg, unit_reader=inert_unit))
 
-        def capture(text, operation):
-            captures.append(operation)
+        def capture(text, operation, parent_handle):
+            captures.append((operation, parent_handle))
+            assert parent_handle == PRIMARY_SOCKET
             assert original["body"] in text
             return "[ap:REPORT]"
 
@@ -551,7 +837,7 @@ def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
     assert writers_during[0]["chunk"] == 0
     assert writers_during[0]["m1"]["key"] == starts[0]
     assert result["ok"] is True and result["code"] == 0 and result["created"] is True
-    assert captures == [expected_operation]
+    assert captures == [(expected_operation, PRIMARY_SOCKET)]
     assert report_row["ok"] is True and report_row["data"]["ref"] == "[ap:REPORT]"
     assert report_row["data"]["state"] == "waiting"
     assert status_after_run["ok"] is True and len(status_after_run["data"]["writers"]["data"]) == 1
@@ -572,6 +858,7 @@ def test_cli_hold_rejects_invalid_operation_and_preserves_authority(
         for _, ensure in cutover.KEPT_SCHEMA_ENSURERS:
             ensure(db)
         _session(db, "ses-primary", primary=True)
+        _set_socket(db, "ses-primary", PRIMARY_SOCKET)
         _session(db, "ses-sender")
 
     _clear_session_env(monkeypatch)
