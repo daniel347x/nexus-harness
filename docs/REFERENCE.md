@@ -890,10 +890,15 @@ is not an attempt counter.
 `handoff`) first; `stop_kind = "waiting"` is an intermediate pause and never terminates the wait. Next,
 `purge_state = "purged"` supplies `gone` (`deleted`). When `ended_by_act` is true, Part C administrative close
 (`explicit_closed = 1`) supplies `stopped` (`closed`), while a non-explicit act stop (`explicit_closed IS NULL`,
-such as Rule C idle eviction) holds so Mail / `job:oc-session-recover` can wake the seat when its correlated
-answer lands. When `ended_by_act` is false, Claude or Neon I-9 process disappearance supplies `gone`
+such as Rule C idle eviction) holds only when `stop_kind = "waiting"` so Mail / `job:oc-session-recover` can wake
+the seat when its correlated answer lands; a non-explicit act stop when `stop_kind IS NULL` terminates as
+`stopped` (`stopped`). When `ended_by_act` is false, Claude or Neon I-9 process disappearance supplies `gone`
 (`process_gone`) and OpenCode `live_state = stopped` supplies `stopped` (`stopped`).
 No terminal fact means waiting for a Room state change, with no unknown-state deadline or prose-error classifier.
+Tolerated (`[ap:UD010Y]`): if a Claude Boom answerer omits `card --done` despite `prepare_answer`'s explicit
+instruction, the sole Boom question lane holds until `role:primary` acts on the existing 1-hour F5 O22 check-in
+deadline (`oc.sh seat close` → `stopped`/`closed`) or `job:oc-lifecycle` Rule C evicts at Dan's 3-hour Claude
+limit (`[ap:0G71TF]`, terminating cleanly as `stopped`/`stopped`).
 After an end, the role checks only its recorded attempt-scoped deliverable: nonblank
 `answer.md` or parseable finder match/none lines. Usable output is retained with its recorded end category.
 There is no same-seat nudge in this runner. Each run has one recorded attempt and no second selection,
