@@ -31,6 +31,7 @@ import secrets
 import signal
 import socket
 import sqlite3
+import stat
 import struct
 import sys
 import threading
@@ -1618,7 +1619,7 @@ class NativeSession:
     #   id=opc@NativeSession.exited,
     #   slice_labels=opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Await verified exit and successful output readers, then retry record_drained on host-db for typed SQLite locks until clear or host stopping, with no numeric cap and no mark_stopped write. Keep the resident and drain event pending during retries; fatal failures withhold drain and always release writer, event and the matching resident entry.,
+    #   comment=Await verified exit and successful output readers, then retry record_drained on host-db for typed SQLite locks until clear or host stopping, with no numeric cap and no mark_stopped write; when completed is True, delegate outside that tx via host.run_db to Host.truncate_superseded_stdout. Keep the resident and drain event pending during retries; fatal failures withhold drain and always release writer, event and the matching resident entry.,
     # ]
     async def exited(self) -> None:
         """Retain exit ownership through off-loop lock retry; never write stopped state."""
@@ -1662,10 +1663,14 @@ class NativeSession:
                             tx, session=self.execution_id, generation=self.generation,
                         )
 
-                await _run_db_step_with_lock_retry(
+                completed, _ = await _run_db_step_with_lock_retry(
                     self.host, record_drain,
                     label=f"Claude drain {self.execution_id} generation {self.generation}",
                 )
+                if completed:
+                    await self.host.run_db(
+                        lambda: self.host.truncate_superseded_stdout(self.execution_id)
+                    )
         except Exception:
             logger.exception("Claude drain failed for %s generation %s", self.execution_id, self.generation)
             raise
@@ -1847,6 +1852,218 @@ class Host:
     async def run_db(self, fn: Callable[[], _T]) -> _T:
         """Submit one DB step containing at most one Store.write transaction."""
         return await asyncio.get_running_loop().run_in_executor(self._db_executor, fn)
+
+    # @beacon[
+    #   id=opc@Host.truncate_superseded_stdout,
+    #   slice_labels=opc-claude-host-sessions,opc-neon-host,opc-stores,
+    #   kind=ast,
+    #   comment=Single open-phase host stdout retirement for Claude and Neon ([ap:88JSZE] rev 3): reads Room recorded live_state=='running', generation, drain, root and spool facts, derives issued ordinals 1..min(G-1,D) on canonical run_dir/gNNNNNN/stdout.bin paths, excludes null or matching replay spool, opens only existing non-symlink regular files outside SQLite, rechecks Room in the short immediate state tx with zero DB writes, performs ftruncate(0) + size check, leaves all roots/siblings/inodes untouched, and logs retirement errors locally without altering launch/drain/adoption semantics.,
+    # ]
+    def truncate_superseded_stdout(self, execution_id: str) -> None:
+        """Zero-length retire eligible superseded drained stdout for one running Claude or Neon session."""
+        if self.engine_store is None or not isinstance(execution_id, str) or not execution_id:
+            return
+        room = Room.over(self.engine_store)
+        try:
+            ans = room.session(execution_id, live=False)
+        except Exception as error:
+            logger.warning(
+                "truncate_superseded_stdout: Room.session failed for %s: %s: %s",
+                execution_id,
+                type(error).__name__,
+                error,
+            )
+            return
+        if not isinstance(ans, Mapping) or ans.get("ok") is not True:
+            logger.warning(
+                "truncate_superseded_stdout: Room.session returned non-ok for %s: %r",
+                execution_id,
+                ans,
+            )
+            return
+        row = ans.get("data")
+        if not isinstance(row, Mapping):
+            logger.warning("truncate_superseded_stdout: Room.session returned no row for %s", execution_id)
+            return
+        if row.get("engine") not in ("claude", "antigravity"):
+            return
+        if row.get("live_state") != "running":
+            return
+        gen = row.get("generation")
+        drained = row.get("drained_generation")
+        if type(gen) is not int or type(drained) is not int or gen < 1 or drained < 1:
+            return
+        upper = min(gen - 1, drained)
+        if upper < 1:
+            return
+        run_dir = row.get("run_dir")
+        outer_spool = row.get("spool")
+        if not isinstance(run_dir, str) or not run_dir.strip():
+            return
+        if not isinstance(outer_spool, str) or not outer_spool.strip():
+            return
+
+        run_dir_path = Path(run_dir)
+        try:
+            run_st = os.lstat(run_dir_path)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            logger.warning(
+                "truncate_superseded_stdout: lstat run_dir failed for %s path=%s: %s",
+                execution_id,
+                run_dir_path,
+                error,
+            )
+            return
+        if stat.S_ISLNK(run_st.st_mode) or not stat.S_ISDIR(run_st.st_mode):
+            logger.warning(
+                "truncate_superseded_stdout: run_dir is not a real directory for %s path=%s",
+                execution_id,
+                run_dir_path,
+            )
+            return
+
+        norm_outer_spool = os.path.normpath(os.path.abspath(outer_spool))
+        try:
+            outer_spool_st = os.lstat(outer_spool)
+        except OSError:
+            outer_spool_st = None
+
+        for g in range(1, upper + 1):
+            gen_dir = run_dir_path / f"g{g:06d}"
+            candidate = gen_dir / "stdout.bin"
+            norm_candidate = os.path.normpath(os.path.abspath(str(candidate)))
+            if norm_candidate == norm_outer_spool:
+                continue
+
+            try:
+                dir_fd = os.open(gen_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                logger.warning(
+                    "truncate_superseded_stdout: open dir failed for %s g=%d path=%s: %s",
+                    execution_id,
+                    g,
+                    gen_dir,
+                    error,
+                )
+                continue
+
+            try:
+                fd = os.open("stdout.bin", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                logger.warning(
+                    "truncate_superseded_stdout: open failed for %s g=%d path=%s: %s",
+                    execution_id,
+                    g,
+                    candidate,
+                    error,
+                )
+                continue
+            finally:
+                os.close(dir_fd)
+
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    logger.warning(
+                        "truncate_superseded_stdout: non-regular stdout candidate for %s g=%d path=%s mode=%#o",
+                        execution_id,
+                        g,
+                        candidate,
+                        st.st_mode,
+                    )
+                    continue
+                if st.st_size == 0:
+                    continue
+                if outer_spool_st is not None and (outer_spool_st.st_dev, outer_spool_st.st_ino) == (
+                    st.st_dev,
+                    st.st_ino,
+                ):
+                    continue
+
+                with self.engine_store.write("state") as tx:
+                    tx_ans = room.session(execution_id, tx=tx, live=False)
+                    if not isinstance(tx_ans, Mapping) or tx_ans.get("ok") is not True:
+                        logger.warning(
+                            "truncate_superseded_stdout: transactional Room.session failed for %s g=%d path=%s: %r",
+                            execution_id,
+                            g,
+                            candidate,
+                            tx_ans,
+                        )
+                        continue
+                    tx_row = tx_ans.get("data")
+                    if not isinstance(tx_row, Mapping):
+                        logger.warning(
+                            "truncate_superseded_stdout: transactional Room.session returned no row for %s g=%d path=%s",
+                            execution_id,
+                            g,
+                            candidate,
+                        )
+                        continue
+                    if tx_row.get("engine") not in ("claude", "antigravity"):
+                        continue
+                    if tx_row.get("live_state") != "running":
+                        return
+                    tx_gen = tx_row.get("generation")
+                    tx_drained = tx_row.get("drained_generation")
+                    tx_run_dir = tx_row.get("run_dir")
+                    tx_spool = tx_row.get("spool")
+                    if (
+                        type(tx_gen) is not int
+                        or type(tx_drained) is not int
+                        or not (g < tx_gen and tx_drained >= g)
+                    ):
+                        continue
+                    if not isinstance(tx_run_dir, str) or tx_run_dir != run_dir:
+                        logger.warning(
+                            "truncate_superseded_stdout: run_dir mismatch for %s g=%d expected=%r got=%r",
+                            execution_id,
+                            g,
+                            run_dir,
+                            tx_run_dir,
+                        )
+                        continue
+                    if not isinstance(tx_spool, str) or not tx_spool.strip():
+                        continue
+                    if os.path.normpath(os.path.abspath(tx_spool)) == norm_candidate:
+                        continue
+                    os.ftruncate(fd, 0)
+                    after_st = os.fstat(fd)
+                    if after_st.st_size != 0:
+                        logger.warning(
+                            "truncate_superseded_stdout: post-truncate size nonzero (%d) for %s g=%d path=%s",
+                            after_st.st_size,
+                            execution_id,
+                            g,
+                            candidate,
+                        )
+            except OSError as error:
+                logger.warning(
+                    "truncate_superseded_stdout: truncate failed for %s g=%d path=%s: %s",
+                    execution_id,
+                    g,
+                    candidate,
+                    error,
+                )
+                continue
+            except Exception as error:
+                logger.warning(
+                    "truncate_superseded_stdout: failed for %s g=%d path=%s: %s: %s",
+                    execution_id,
+                    g,
+                    candidate,
+                    type(error).__name__,
+                    error,
+                )
+                continue
+            finally:
+                os.close(fd)
 
     def _drain_holders(self) -> list[dict[str, Any]]:
         holders: list[dict[str, Any]] = []
@@ -2905,7 +3122,7 @@ class Host:
     #   id=opc@Host.resume,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Resume Claude with expected generation, verified birth snapshot and host-owned F1 preflight outside launch_lock and SQLite; preserve CH-R recovery attestation and next_generation ordering, require successful resident drain or replay every nonresident spool frame under R32-1 before record_drained releases X12, then spawn with the admitted account and initialize the new generation. Host-verified replace_deaf=True (requires recovery=True and a resident live generation with input_stream_known=False) forwards deaf_replacement=True to sessions.next_generation.,
+    #   comment=Resume Claude with expected generation, verified birth snapshot and host-owned F1 preflight outside launch_lock and SQLite; preserve CH-R recovery attestation and next_generation ordering, require successful resident drain or replay every nonresident spool frame under R32-1 before record_drained releases X12, delegate to truncate_superseded_stdout after nonresident drain commit and after successful successor record_process (published and not stop_requested) plus started I/O (before optional initialize waits), keeping unchanged reader/drain and stop semantics. Host-verified replace_deaf=True (requires recovery=True and a resident live generation with input_stream_known=False) forwards deaf_replacement=True to sessions.next_generation.,
     # ]
     async def resume(
         self,
@@ -3235,6 +3452,7 @@ class Host:
                         _drain_spool_file_to_eof(self, exec_id, g, g_spool, g_offset, applied_model=row["model"])
                     with self.engine_store.write(engine_state.drain_write_modules()) as tx:
                         session_writers.record_drained(tx, session=exec_id, generation=g)
+                    self.truncate_superseded_stdout(exec_id)
 
             # Step 5: read {requested_model, cwd, effort, run_dir} strictly from next_res & root birth snapshot.
             session_dir = Path(next_res["run_dir"])
@@ -3290,6 +3508,7 @@ class Host:
 
             witness_dict = process.proof
             stop_requested = False
+            published = False
             if witness_dict is not None:
                 with self.engine_store.write("state") as tx:
                     rp = session_writers.record_process(
@@ -3301,6 +3520,7 @@ class Host:
                         spool=new_spool,
                         engine_session_id=sid,
                     )
+                    published = bool(rp["updated"])
                     stop_requested = bool(rp["stop_requested"])
 
             if stop_requested:
@@ -3348,6 +3568,8 @@ class Host:
             session.initialize_reply = None
             self.sessions[sid] = session
             session.start()
+            if published and not stop_requested:
+                self.truncate_superseded_stdout(exec_id)
             if auto_initialize and witness_dict is not None:
                 if await_confirmation:
                     await self._initialize_session(session, is_new_start=False, raise_on_error=True)

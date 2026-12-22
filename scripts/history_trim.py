@@ -1361,9 +1361,16 @@ def _resolve_claude_rowed_paths(target, facts, explicit_paths, *, con, sources):
     return tpath, run_dir
 
 
+# @beacon[
+#   id=history-trim@_collect_claude_files,
+#   slice_labels=opc-trim,opc-history,
+#   kind=ast,
+#   comment=Collect Claude transcript, sibling files and run_dir members for F2 purge: keeps transcript/siblings regular-only, separates run_dir regular byte-bearing files from kernel-typed S_ISFIFO runtime_channels (never reading FIFOs or following symlinks), and refuses other non-regular objects.,
+# ]
 def _collect_claude_files(transcript_path, run_dir, *, native_uuid, sources=None):
-    """Build exact Claude archive members and disk manifest entries (non-symlink files only)."""
+    """Build exact Claude regular archive members, typed run_dir FIFO channels, and dirs (no symlinks)."""
     file_specs = []  # (tar_name, disk_path, is_transcript, witness_key)
+    channel_specs = []  # (chan_name, disk_path, kind, dev, ino)
     dirs_to_remove = []
     if transcript_path is not None:
         tpath = Path(transcript_path)
@@ -1401,17 +1408,41 @@ def _collect_claude_files(transcript_path, run_dir, *, native_uuid, sources=None
                 subdirs.sort()
                 files.sort()
                 root_p = Path(root)
+                for sub in subdirs:
+                    sub_p = root_p / sub
+                    if sub_p.is_symlink():
+                        raise PurgeHold(f'claude_rundir_member_not_regular:{sub_p}')
                 for fname in files:
                     fpath = root_p / fname
-                    if fpath.is_symlink() or not fpath.is_file():
+                    try:
+                        st = os.lstat(fpath)
+                    except FileNotFoundError:
+                        raise PurgeHold(f'claude_source_changed:{fpath} is gone') from None
+                    except OSError as error:
+                        raise PurgeHold(f'claude_source_changed:{fpath}: {error}') from None
+                    if stat.S_ISLNK(st.st_mode):
                         raise PurgeHold(f'claude_rundir_member_not_regular:{fpath}')
                     rel = fpath.relative_to(rpath).as_posix()
-                    file_specs.append((f'run/{native_uuid}/{rel}', fpath, False, None))
-    return file_specs, dirs_to_remove
+                    tar_name = f'run/{native_uuid}/{rel}'
+                    if stat.S_ISREG(st.st_mode):
+                        file_specs.append((tar_name, fpath, False, None))
+                    elif stat.S_ISFIFO(st.st_mode):
+                        channel_specs.append((tar_name, fpath, 'fifo', st.st_dev, st.st_ino))
+                    else:
+                        raise PurgeHold(f'claude_rundir_member_not_regular:{fpath}')
+    return file_specs, channel_specs, dirs_to_remove
 
 
-def _build_claude_original(target, facts, file_specs, *, con, settings, required_actions=None):
-    """Read Claude original members; preview reports publication work instead of writing an archive."""
+# @beacon[
+#   id=history-trim@_build_claude_original,
+#   slice_labels=opc-trim,opc-history,
+#   kind=ast,
+#   comment=Build and readback-verify a Claude v1 .tar.gz original (or validate members on keyed purge preview when required_actions is given): archives remaining regular files (including legitimately empty retired stdout) with exact SHA-256, rechecks FIFO runtime_channels by kernel S_ISFIFO and (dev, ino) into manifest.runtime_channels without tar payload, and verifies publication through oc_history.read_original.,
+# ]
+def _build_claude_original(
+    target, facts, file_specs, *, runtime_channels=(), con, settings, required_actions=None,
+):
+    """Read Claude original members and validate FIFO runtime_channels; preview stops before publishing."""
     native = target.removeprefix('cc-')
     key = 'claude:' + target
     created_at = None
@@ -1425,8 +1456,10 @@ def _build_claude_original(target, facts, file_specs, *, con, settings, required
     now_sec = int(datetime.now(timezone.utc).timestamp())
     tar_members = []
     manifest_files = []
+    manifest_channels = []
     witnesses = {}
     disk_entries = []
+    channel_entries = []
 
     for tar_name, disk_path, is_transcript, wkey in file_specs:
         try:
@@ -1460,12 +1493,33 @@ def _build_claude_original(target, facts, file_specs, *, con, settings, required
                 'last_uuid': last_uuid,
             }
 
+    for chan_name, chan_path, chan_kind, collected_dev, collected_ino in runtime_channels:
+        try:
+            st = os.lstat(chan_path)
+        except FileNotFoundError:
+            raise PurgeHold(f'claude_source_changed:{chan_path} is gone') from None
+        except OSError as error:
+            raise PurgeHold(f'claude_source_changed:{chan_path}: {error}') from None
+        if chan_kind != 'fifo' or stat.S_ISLNK(st.st_mode) or not stat.S_ISFIFO(st.st_mode):
+            raise PurgeHold(f'claude_source_changed:{chan_path} is not a fifo')
+        if (st.st_dev, st.st_ino) != (collected_dev, collected_ino):
+            raise PurgeHold(f'claude_source_changed:{chan_path} changed while read')
+        channel_entry = {
+            'name': chan_name,
+            'path': str(chan_path),
+            'kind': 'fifo',
+            'dev': st.st_dev,
+            'ino': st.st_ino,
+        }
+        manifest_channels.append(channel_entry)
+        channel_entries.append(channel_entry)
+
     if key not in witnesses:
         witnesses[key] = {'kind': 'claude-no-transcript'}
 
     if required_actions is not None:
         required_actions.append({'action': 'publish_original', 'target': target})
-        return None, None, disk_entries
+        return None, None, disk_entries, channel_entries
 
     raw_cwd = facts.get('cwd')
     cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
@@ -1491,16 +1545,27 @@ def _build_claude_original(target, facts, file_specs, *, con, settings, required
         'key': key,
         'witnesses': witnesses,
         'files': manifest_files,
+        'runtime_channels': manifest_channels,
     }
     manifest_bytes = _original_json(manifest)
     all_members = [('manifest.json', manifest_bytes, now_sec), *tar_members]
     archive_path = _staging_archive_path(settings, key, created_at)
     published_path, archive_sha256, _ = _publish_original(archive_path, all_members, no_replace=True)
-    return published_path, archive_sha256, disk_entries
+    parsed = history.read_original(published_path)
+    if parsed.get('runtime_channels') != manifest_channels:
+        _remove_unreferenced_archive(published_path)
+        raise PurgeHold(f'claude_original_channel_readback_mismatch:{published_path}')
+    return published_path, archive_sha256, disk_entries, channel_entries
 
 
-def _unlink_claude_verified(disk_entries, dirs_to_remove, *, require_dev_ino=True):
-    """Unlink each Claude member ONLY while (dev, ino, size, sha256) matches manifest; dirs last."""
+# @beacon[
+#   id=history-trim@_unlink_claude_verified,
+#   slice_labels=opc-trim,
+#   kind=ast,
+#   comment=Exact-member Claude unlink for fresh purge and deleting recovery: verifies regular files by (bytes, sha256) and optional (dev, ino), verifies recorded FIFO runtime_channels strictly by kernel S_ISFIFO and exact (dev, ino) without reading bytes, removes directories deepest-first, and positively verifies zero remaining regular, channel or directory members.,
+# ]
+def _unlink_claude_verified(disk_entries, dirs_to_remove, *, runtime_channels=(), require_dev_ino=True):
+    """Unlink verified regular files and typed FIFO channels, remove dirs last, and verify zero remain."""
     already_absent = []
     for entry in disk_entries:
         path = Path(entry['path'])
@@ -1521,11 +1586,28 @@ def _unlink_claude_verified(disk_entries, dirs_to_remove, *, require_dev_ino=Tru
             if (st.st_dev, st.st_ino) != (entry['dev'], entry['ino']):
                 raise PurgeHold(f'claude_member_inode_changed:{path}')
         os.unlink(path)
+    for entry in runtime_channels:
+        path = Path(entry['path'])
+        try:
+            st_check = os.lstat(path)
+        except FileNotFoundError:
+            already_absent.append(str(path))
+            continue
+        if entry.get('kind') != 'fifo' or stat.S_ISLNK(st_check.st_mode) or not stat.S_ISFIFO(st_check.st_mode):
+            raise PurgeHold(f'claude_channel_changed:{path}')
+        dev = entry.get('dev')
+        ino = entry.get('ino')
+        if type(dev) is not int or type(ino) is not int or (st_check.st_dev, st_check.st_ino) != (dev, ino):
+            raise PurgeHold(f'claude_channel_inode_changed:{path}')
+        os.unlink(path)
     _rmdir_if_empty_bottom_up(dirs_to_remove)
     # Positive end-state verification: zero recorded members remain.
     for entry in disk_entries:
         if os.path.lexists(entry['path']):
             raise PurgeHold(f"claude_member_still_present:{entry['path']}")
+    for entry in runtime_channels:
+        if os.path.lexists(entry['path']):
+            raise PurgeHold(f"claude_channel_still_present:{entry['path']}")
     for d in dirs_to_remove:
         if os.path.lexists(d):
             raise PurgeHold(f'claude_dir_still_present:{d}')
@@ -2584,6 +2666,12 @@ def _is_neon_run_dir_only_members(members, *, run_dir, antigravity_root=None):
     return True
 
 
+# @beacon[
+#   id=history-trim@_recover_deleting_rowed,
+#   slice_labels=opc-trim,
+#   kind=ast,
+#   comment=Step 1 crash-in-deleting recovery for one rowed target: for Claude reconstructs regular files and typed FIFO runtime_channels from the verified original manifest and delegates to _unlink_claude_verified (preserving exact FIFO type/dev/ino checks and honest deleting state on mismatch); retains OpenCode and Neon OFD-locked deleting recovery.,
+# ]
 def _recover_deleting_rowed(
     prow,
     *,
@@ -2621,19 +2709,28 @@ def _recover_deleting_rowed(
         )
         if live_hold:
             raise PurgeHold(live_hold)
-        # Match manifest entries from archive to disk paths recorded in members_json.
+        # Match manifest entries and typed runtime_channels from archive to disk paths recorded in members_json.
         by_path = {}
         for item in parsed['manifest']['files']:
             if isinstance(item, dict) and item.get('path'):
                 by_path[item['path']] = item
+        channels_by_path = {}
+        for item in parsed.get('runtime_channels', ()):
+            if isinstance(item, dict) and item.get('path'):
+                channels_by_path[item['path']] = item
         disk_entries = []
+        channel_entries = []
         dirs = []
         for p in members:
             if p in by_path:
                 disk_entries.append(by_path[p])
+            elif p in channels_by_path:
+                channel_entries.append(channels_by_path[p])
             else:
                 dirs.append(p)
-        already_absent = _unlink_claude_verified(disk_entries, dirs, require_dev_ino=False)
+        already_absent = _unlink_claude_verified(
+            disk_entries, dirs, runtime_channels=channel_entries, require_dev_ino=False,
+        )
         _verify_archive_file(prow['archive_path'], prow.get('archive_sha256'))
         why = ('already_absent:' + ','.join(already_absent)) if already_absent else None
         _commit_purged(store, target, why=why, now_iso=now_iso)
@@ -2713,6 +2810,12 @@ def _recover_deleting_rowed(
     raise PurgeHold(f'unsupported_engine:{engine}')
 
 
+# @beacon[
+#   id=history-trim@_execute_rowed_purge,
+#   slice_labels=opc-trim,
+#   kind=ast,
+#   comment=Execute or read-only assess one rowed F2 purge across Claude, OpenCode and Neon: for Claude collects regular files plus typed FIFO runtime_channels (validating on preview and archiving into the verified original on apply), includes all regular/channel/dir paths in members_json before the deleting CAS, unlinks via _unlink_claude_verified, and commits purged only after positive absence verification.,
+# ]
 def _execute_rowed_purge(
     target,
     *,
@@ -2791,11 +2894,12 @@ def _execute_rowed_purge(
             raise PurgeHold(live_hold)
 
         native = target.removeprefix('cc-')
-        file_specs, dirs = _collect_claude_files(tpath, run_dir, native_uuid=native, sources=sources)
-        archive_path, archive_sha256, disk_entries = _build_claude_original(
-            target, facts, file_specs, con=con, settings=settings, required_actions=required_actions,
+        file_specs, channel_specs, dirs = _collect_claude_files(tpath, run_dir, native_uuid=native, sources=sources)
+        archive_path, archive_sha256, disk_entries, channel_entries = _build_claude_original(
+            target, facts, file_specs, runtime_channels=channel_specs,
+            con=con, settings=settings, required_actions=required_actions,
         )
-        members_list = [e['path'] for e in disk_entries] + list(dirs)
+        members_list = [e['path'] for e in disk_entries] + [e['path'] for e in channel_entries] + list(dirs)
         if required_actions is not None:
             return {
                 **assessed(members_list),
@@ -2828,7 +2932,9 @@ def _execute_rowed_purge(
             _remove_unreferenced_archive(archive_path)
             raise PurgeHold('cas_lost')
 
-        already_absent = _unlink_claude_verified(disk_entries, dirs, require_dev_ino=True)
+        already_absent = _unlink_claude_verified(
+            disk_entries, dirs, runtime_channels=channel_entries, require_dev_ino=True,
+        )
         _verify_archive_file(archive_path, archive_sha256)
         why_parts = []
         if already_absent:

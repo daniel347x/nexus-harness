@@ -2704,7 +2704,7 @@ def _neon_read_original(manifest, members, mtimes, names, damaged, missing, vers
 #   id=opc-history@read_original,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Decode existing full originals entirely before extraction: validate regular unique relative members, manifest identities, nullable unrecorded Claude cwd, and exact size and SHA-256 for Claude, OpenCode and legacy Neon archives; native-only Neon originals remain offline-readable with no restore route.,
+#   comment=Decode existing full originals entirely before extraction: validate regular unique relative tar members, manifest identities, nullable unrecorded Claude cwd, optional Claude v1 runtime_channels FIFO metadata (unique non-overlapping run/<native>/ locators, no tar payload), and exact size and SHA-256 for Claude, OpenCode and legacy Neon archives; native-only Neon originals remain offline-readable with no restore route.,
 # ]
 def read_original(path):
     path = Path(path)
@@ -2753,6 +2753,8 @@ def read_original(path):
             data = members[row['name']]
             if len(data) != row['bytes'] or hashlib.sha256(data).hexdigest() != row['sha256']:
                 damaged('size or SHA-256 mismatch: ' + row['name'])
+        if backend != 'claude' and 'runtime_channels' in manifest:
+            damaged('runtime_channels is supported only for Claude originals')
         if native_only:
             if str(uuid.UUID(ident)) != ident:
                 damaged('native id is not canonical')
@@ -2810,13 +2812,69 @@ def read_original(path):
                 if len(matches) != 1:
                     missing('transcript for ' + witness_key)
                 transcripts[matches[0]] = witness
+        runtime_channels = []
+        if 'runtime_channels' in manifest:
+            raw_channels = manifest['runtime_channels']
+            if not isinstance(raw_channels, list):
+                damaged('invalid runtime_channels manifest')
+            file_names = set(names)
+            file_paths = {row['path'] for row in files if isinstance(row.get('path'), str)}
+            file_norm_paths = {os.path.normpath(p) for p in file_paths}
+            seen_chan_names = set()
+            seen_chan_paths = set()
+            seen_chan_norm_paths = set()
+            for entry in raw_channels:
+                if not isinstance(entry, dict) or set(entry.keys()) != {'name', 'path', 'kind', 'dev', 'ino'}:
+                    damaged('invalid runtime channel entry')
+                cname = entry['name']
+                cpath = entry['path']
+                ckind = entry['kind']
+                cdev = entry['dev']
+                cino = entry['ino']
+                if ckind != 'fifo':
+                    damaged('unsupported runtime channel kind: ' + repr(ckind))
+                if not isinstance(cname, str) or cname.startswith('/'):
+                    damaged('invalid runtime channel name')
+                cparts = cname.split('/')
+                if any(part in ('', '.', '..') for part in cparts) or len(cparts) < 3 or cparts[:2] != ['run', native]:
+                    damaged('invalid Claude runtime channel name ' + cname)
+                if cname in seen_chan_names or cname in file_names or cname == 'manifest.json' or cname in members:
+                    damaged('duplicate or overlapping runtime channel name ' + cname)
+                if (
+                    not isinstance(cpath, str)
+                    or not cpath.startswith('/')
+                    or '\x00' in cpath
+                    or any(part in ('.', '..') for part in cpath.split('/'))
+                ):
+                    damaged('invalid runtime channel path')
+                cpath_norm = os.path.normpath(cpath)
+                if (
+                    cpath in seen_chan_paths
+                    or cpath_norm in seen_chan_norm_paths
+                    or cpath in file_paths
+                    or cpath_norm in file_norm_paths
+                ):
+                    damaged('duplicate or overlapping runtime channel path ' + cpath)
+                if type(cdev) is not int or cdev < 0 or type(cino) is not int or cino <= 0:
+                    damaged('invalid runtime channel device or inode')
+                seen_chan_names.add(cname)
+                seen_chan_paths.add(cpath)
+                seen_chan_norm_paths.add(cpath_norm)
+                runtime_channels.append({
+                    'name': cname,
+                    'path': cpath,
+                    'kind': ckind,
+                    'dev': cdev,
+                    'ino': cino,
+                })
         run_folder = any(name.startswith('run/' + native + '/') for name in names)
         if run_folder and record.get('run_dir'):
             prompt = 'run/' + native + '/' + Path(record['run_dir']).name + '/prompt.md'
             if prompt not in members:
                 missing(prompt)
         return {'manifest': manifest, 'members': members, 'mtimes': mtimes,
-                'record': record, 'transcripts': transcripts, 'run_folder': run_folder}
+                'record': record, 'transcripts': transcripts, 'run_folder': run_folder,
+                'runtime_channels': runtime_channels}
     except OriginalUnusable:
         raise
     except (OSError, EOFError, tarfile.TarError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:

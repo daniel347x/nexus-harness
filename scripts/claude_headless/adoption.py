@@ -44,7 +44,7 @@ def report(host: Any, session_id: str | None, outcome: str) -> None:
 #   id=opc-adoption@adopt_all,
 #   slice_labels=opc-claude-restart,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Host-start adoption loop: reads every open or undrained Claude and Neon row from engine.sqlite3 and hands each to takeover; one row that raises is logged with its session id and reported uncertain, so a single bad row never stops a host start.,
+#   comment=Host-start adoption loop: reads generation-bearing undrained Claude and Neon rows (including stopped undrained rows) from engine.sqlite3 and hands each to takeover; one row that raises is logged with its session id and reported uncertain, so a single bad row never stops a host start.,
 # ]
 def adopt_all(
     host: Any,
@@ -52,7 +52,7 @@ def adopt_all(
     proc: Path = PROC,
     boot_id_path: Path = BOOT_ID_PATH,
 ) -> dict[str, list[str]]:
-    """Adopt all open or undrained Claude and Neon sessions from engine.sqlite3 without polling."""
+    """Adopt generation-bearing undrained Claude and Neon rows, including stopped rows, without polling."""
     engine_store = getattr(host, "engine_store", None)
     if engine_store is None:
         return {k: list(v) for k, v in host.warm.items()}
@@ -257,15 +257,46 @@ def build(
 
 # @beacon[
 #   id=opc-adoption@start,
-#   slice_labels=opc-basic,opc-claude-restart,
+#   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=Start I/O tasks for all adopted Claude and Neon sessions built from engine.sqlite3, with zero sleep loops, zero receipt replay, and zero fabricated EOF.,
+#   comment=Start I/O tasks for all adopted Claude and Neon sessions built from engine.sqlite3 with zero sleep loops, zero receipt replay, and zero fabricated EOF, then read Room.running_sessions(engine='claude'|'antigravity', live=False) to delegate missed superseded stdout retirement (including fully drained running rows omitted by adopt_all) to Host.truncate_superseded_stdout.,
 # ]
 async def start(host: Any) -> None:
-    """Start ordinary I/O for every session queued by adoption.build."""
+    """Start ordinary I/O for every session queued by adoption.build, then reconcile missed running stdout retirement."""
     starting, host.adopted_starts = host.adopted_starts, []
     for session in starting:
         if hasattr(session, "start_io"):
             await session.start_io()
         else:
             session.start()
+    engine_store = getattr(host, "engine_store", None)
+    truncate = getattr(host, "truncate_superseded_stdout", None)
+    if engine_store is None or not callable(truncate):
+        return
+    from engine.room import Room
+
+    room = Room.over(engine_store)
+    for engine_name in ("claude", "antigravity"):
+        try:
+            ans = room.running_sessions(engine=engine_name, live=False)
+        except Exception as error:
+            logger.warning(
+                "adoption.start: Room.running_sessions(engine=%r) failed during stdout retirement catch-up: %s: %s",
+                engine_name,
+                type(error).__name__,
+                error,
+            )
+            continue
+        if not isinstance(ans, Mapping) or ans.get("ok") is not True:
+            logger.warning(
+                "adoption.start: Room.running_sessions(engine=%r) returned non-ok during stdout retirement catch-up: %r",
+                engine_name,
+                ans,
+            )
+            continue
+        for item in ans.get("items") or ():
+            if not isinstance(item, Mapping):
+                continue
+            exec_id = item.get("id")
+            if isinstance(exec_id, str) and exec_id:
+                truncate(exec_id)

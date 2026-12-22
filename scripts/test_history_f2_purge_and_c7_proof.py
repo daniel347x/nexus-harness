@@ -761,13 +761,13 @@ def test_claude_in_use_holds_modified_file_hold_cas_loser_and_carried_paths(env)
     assert tpath.exists()
 
     # 5. Modified-before-unlink hold: changing file bytes after manifest capture refuses unlink.
-    file_specs, dirs = trim._collect_claude_files(str(tpath), str(run_dir), native_uuid=native)
-    _, _, disk_entries = trim._build_claude_original(
-        sid, {'generation': 1}, file_specs, con=env.con, settings=env.settings,
+    file_specs, channel_specs, dirs = trim._collect_claude_files(str(tpath), str(run_dir), native_uuid=native)
+    _, _, disk_entries, channel_entries = trim._build_claude_original(
+        sid, {'generation': 1}, file_specs, runtime_channels=channel_specs, con=env.con, settings=env.settings,
     )
     tpath.write_bytes(tpath.read_bytes() + b'{"extra":true}\n')
     with pytest.raises(trim.PurgeHold, match='claude_member_changed'):
-        trim._unlink_claude_verified(disk_entries, dirs, require_dev_ino=True)
+        trim._unlink_claude_verified(disk_entries, dirs, runtime_channels=channel_entries, require_dev_ino=True)
     assert tpath.exists()
 
     # 6. Two-purge CAS loser deletes ONLY its own staging archive and leaves winner's canonical archive intact.
@@ -944,9 +944,9 @@ def test_claude_d744_proc_unreadable_counts_without_holding_and_preserves_holds(
     rec_tpath = _write_jsonl(slug_dir / f'{rec_native}.jsonl', _claude_records('Recover', 'Yes'))
     env.insert_session(rec_sid, engine='claude', transcript_path=str(rec_tpath), run_dir=None)
     env.close_via_x6(rec_sid)
-    fspecs, fdirs = trim._collect_claude_files(str(rec_tpath), None, native_uuid=rec_native)
-    rec_apath, rec_asha, rec_entries = trim._build_claude_original(
-        rec_sid, {'generation': 1}, fspecs, con=env.con, settings=env.settings,
+    fspecs, fchans, fdirs = trim._collect_claude_files(str(rec_tpath), None, native_uuid=rec_native)
+    rec_apath, rec_asha, rec_entries, _ = trim._build_claude_original(
+        rec_sid, {'generation': 1}, fspecs, runtime_channels=fchans, con=env.con, settings=env.settings,
     )
     with env.store.write('purge') as tx:
         tx.execute(
@@ -1962,11 +1962,11 @@ def test_crash_recovery_in_deleting_claude_antigravity_and_opencode(env, tmp_pat
     env.insert_session(c_sid, engine='claude', transcript_path=str(c_tpath), run_dir=str(c_rd))
     env.close_via_x6(c_sid)
 
-    specs, dirs = trim._collect_claude_files(str(c_tpath), str(c_rd), native_uuid=c_uuid)
-    apath, asha, disk_entries = trim._build_claude_original(
-        c_sid, {'generation': 1}, specs, con=env.con, settings=env.settings,
+    specs, chans, dirs = trim._collect_claude_files(str(c_tpath), str(c_rd), native_uuid=c_uuid)
+    apath, asha, disk_entries, chan_entries = trim._build_claude_original(
+        c_sid, {'generation': 1}, specs, runtime_channels=chans, con=env.con, settings=env.settings,
     )
-    members_c = [e['path'] for e in disk_entries] + list(dirs)
+    members_c = [e['path'] for e in disk_entries] + [e['path'] for e in chan_entries] + list(dirs)
     # Simulate crash halfway through unlink: subagent file already gone, main transcript & run_dir remain!
     c_sub.unlink()
     with env.store.write('purge') as tx:
@@ -2269,9 +2269,9 @@ def test_wo2_cli_and_sweep_purges_require_i13_or_i3_attestation_before_writes_or
         env.claude_projects / 'wo2-d' / f'{c_del_native}.jsonl', _claude_records('wo2 deleting'))
     env.insert_session(c_del_sid, engine='claude', transcript_path=str(c_del_tpath), run_dir=None)
     env.close_via_x6(c_del_sid)
-    del_specs, del_dirs = trim._collect_claude_files(str(c_del_tpath), None, native_uuid=c_del_native)
-    del_apath, del_asha, del_entries = trim._build_claude_original(
-        c_del_sid, {'generation': 1}, del_specs, con=env.con, settings=env.settings)
+    del_specs, del_chans, del_dirs = trim._collect_claude_files(str(c_del_tpath), None, native_uuid=c_del_native)
+    del_apath, del_asha, del_entries, _ = trim._build_claude_original(
+        c_del_sid, {'generation': 1}, del_specs, runtime_channels=del_chans, con=env.con, settings=env.settings)
     with env.store.write('purge') as tx:
         tx.execute(
             "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, members_json=?, "

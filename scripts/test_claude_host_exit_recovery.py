@@ -330,6 +330,8 @@ def test_p3a_claude_exited_survives_sustained_typed_sqlite_busy_and_resume_waits
             assert not resume_task.done(), "concurrent Host.resume returned before the exit drain committed"
             assert h.sessions.get(uid) is sess and not sess.drained_event.is_set()
 
+            g1_spool_size = Path(spool).stat().st_size
+            assert g1_spool_size > 0
             busy.release(exec_id)
             res2 = await asyncio.wait_for(resume_task, timeout=12.0)
             pending.clear()
@@ -343,9 +345,10 @@ def test_p3a_claude_exited_survives_sustained_typed_sqlite_busy_and_resume_waits
             ), dict(row)
             out_calls = [c for c in output_calls if c.get("session") == exec_id]
             assert any(
-                c.get("context_tokens") == 512 and c.get("read_offset") == Path(spool).stat().st_size
+                c.get("context_tokens") == 512 and c.get("read_offset") == g1_spool_size
                 for c in out_calls
             ), out_calls
+            assert Path(spool).stat().st_size == 0
             assert mark_calls == [], f"exited() called mark_stopped: {mark_calls!r}"
             assert proc_mod.read_process(witness["pid"], witness["pid_start"], witness["boot_id"]) == "gone"
 
@@ -499,6 +502,8 @@ def test_p3a_neon_exited_survives_sustained_typed_sqlite_busy_and_input_turn_end
             assert not resume_task.done(), "concurrent Runtime._attach returned before exit drain committed"
             assert h.antigravity.sessions.get(uid) is sess and not sess.drained_event.is_set()
 
+            g1_spool_size = Path(spool).stat().st_size
+            assert g1_spool_size > 0
             busy.release(exec_id)
             res2 = await asyncio.wait_for(resume_task, timeout=12.0)
             pending.clear()
@@ -517,9 +522,10 @@ def test_p3a_neon_exited_survives_sustained_typed_sqlite_busy_and_input_turn_end
             ) == (2, 1, 0, 444, 1048576), dict(row)
             out_calls = [c for c in output_calls if c.get("session") == exec_id]
             assert any(
-                c.get("context_tokens") == 444 and c.get("read_offset") == Path(spool).stat().st_size
+                c.get("context_tokens") == 444 and c.get("read_offset") == g1_spool_size
                 for c in out_calls
             ), out_calls
+            assert Path(spool).stat().st_size == 0
             assert mark_calls == [], f"exited() called mark_stopped: {mark_calls!r}"
 
             after_turn = room.neon_input_turn(mid)
@@ -1053,6 +1059,7 @@ def test_p3b_neon_nonresident_live_replacement_replays_spool_frames_without_acti
             await _wait_for(ready.exists, timeout=5.0)
 
             real_stop = close_task.stop_generation
+            pre_retire_spool: dict[str, int] = {}
 
             async def stop_and_reap(owner, session_id, generation, **kwargs):
                 result = await real_stop(owner, session_id, generation, **kwargs)
@@ -1060,6 +1067,7 @@ def test_p3b_neon_nonresident_live_replacement_replays_spool_frames_without_acti
                     # The positive pgrp proof needs our private child reaped, not
                     # merely a readable pidfd whose callback is still queued.
                     await g1["process"].wait()
+                    pre_retire_spool["size"] = Path(g1["spool"]).stat().st_size
                 return result
 
             monkeypatch.setattr(close_task, "stop_generation", stop_and_reap)
@@ -1072,8 +1080,9 @@ def test_p3b_neon_nonresident_live_replacement_replays_spool_frames_without_acti
                 stop_grace_s=2.0,
                 kill_grace_s=1.0,
             )
-            spool_size = Path(g1["spool"]).stat().st_size
+            spool_size = pre_retire_spool.get("size", 0)
             assert spool_size > 0, "real child wrote no spool bytes"
+            assert Path(g1["spool"]).stat().st_size == 0
             assert res["generation"] == 2 and res["pid"] != g1["proof"]["pid"]
 
             assert output_calls, "process=None replay performed no record_output commit (skip-only replay)"

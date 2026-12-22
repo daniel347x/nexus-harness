@@ -2302,7 +2302,7 @@ class Native:
     #   id=opc-neon-host@Native.exited,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Await verified exit and successful readers, then use the sole _prove_neon_drain pgrp and scope proof before record_drained on host-db. Retry typed SQLite locks until clear or host stopping with no cap or mark_stopped write; retain resident and drain event while retrying, and always release the matching generation in cleanup.,
+    #   comment=Await verified exit and successful readers, then use the sole _prove_neon_drain pgrp and scope proof before record_drained on host-db. Retry typed SQLite locks until clear or host stopping with no cap or mark_stopped write; when completed is True, delegate outside that tx via host.run_db to Host.truncate_superseded_stdout. Retain resident and drain event while retrying, and always release the matching generation in cleanup.,
     # ]
     async def exited(self) -> None:
         """Retain exit ownership through the shared Neon proof and off-loop drain retry."""
@@ -2357,10 +2357,14 @@ class Native:
                             tx, session=self.execution_id, generation=self.generation,
                         )
 
-                await _run_db_step_with_lock_retry(
+                completed, _ = await _run_db_step_with_lock_retry(
                     self.host, record_drain,
                     label=f"Neon drain {self.execution_id} generation {self.generation}",
                 )
+                if completed:
+                    await self.host.run_db(
+                        lambda: self.host.truncate_superseded_stdout(self.execution_id)
+                    )
         except Exception:
             logger.exception("Neon drain failed for %s generation %s", self.execution_id, self.generation)
             raise
@@ -2944,7 +2948,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._attach,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Resume or load Neon through recorded generation, birth snapshot and native drain proof. Host-verified replace_deaf requires recovery and a live resident with unknown input, forwarding deaf_replacement to Core. Existing non-resident live replacement replays all frames with process=None and shares _prove_neon_drain before record_drained. Preserve Room deletion, CH-R and F3 admission, post-drain scope-clear CAS, private hooks and ACP setup.,
+    #   comment=Resume or load Neon through recorded generation, birth snapshot and native drain proof. Host-verified replace_deaf requires recovery and a live resident with unknown input, forwarding deaf_replacement to Core. Existing non-resident live replacement replays all frames with process=None and shares _prove_neon_drain before record_drained. Delegate to Host.truncate_superseded_stdout after nonresident drain commit and after successful successor record_process (published and not stop_requested) plus start_io (before optional setup_acp waits). Preserve Room deletion, CH-R and F3 admission, post-drain scope-clear CAS, private hooks and ACP setup.,
     # ]
     async def _attach(
         self,
@@ -3167,6 +3171,7 @@ class Runtime:
                         )
                     with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
                         session_writers.record_drained(tx, session=exec_id, generation=g)
+                    self.host.truncate_superseded_stdout(exec_id)
 
                 # Step 5: Core clears the old scope only after the admitted generation's drain.
                 with self.host.engine_store.write("state") as tx:
@@ -3232,6 +3237,7 @@ class Runtime:
             witness_dict = process.proof
             attested_scope = process.run_scope
             stop_requested = False
+            published = False
             if witness_dict is not None:
                 with self.host.engine_store.write("state") as tx:
                     rp = session_writers.record_process(
@@ -3243,6 +3249,7 @@ class Runtime:
                         spool=new_spool,
                         run_scope=attested_scope,
                     )
+                    published = bool(rp["updated"])
                     stop_requested = bool(rp["stop_requested"])
 
             if stop_requested:
@@ -3294,6 +3301,8 @@ class Runtime:
             session.confirmed_canonical_model = None
             self.sessions[sid] = session
             await session.start_io()
+            if published and not stop_requested:
+                self.host.truncate_superseded_stdout(exec_id)
             if auto_setup and witness_dict is not None:
                 try:
                     await session.setup_acp(
