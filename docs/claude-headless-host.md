@@ -132,14 +132,16 @@ standalone credential-free binary transport probe, not a pipe-fallback gate in `
   input framing **this host knew** (`input_stream_known == True`). It then exits via
   `os._exit(0)`, sending no signal, interrupt, or close to any native child.
 
-### Adoption at every host start
+### Adoption at every host start and open-phase stdout retirement
 
-`scripts/claude_headless/adoption.py` (`adopt_all` / `takeover`) runs at every `Host.__init__`,
-strictly from `engine.sqlite3`, `host.sqlite3`, and I-9 `/proc` reads (zero sleep or backoff
-loops):
+`scripts/claude_headless/adoption.py` (`adopt_all` / `takeover` / `start`) runs at every
+`Host.__init__` / `Host.serve`, strictly from `engine.sqlite3`, `host.sqlite3`, and I-9 `/proc`
+reads (zero sleep or backoff loops):
 
-1. Queries `engine.sqlite3` for `claude` and `antigravity` rows with `generation IS NOT NULL`
-   and `(drained_generation IS NULL OR drained_generation < generation)`.
+1. `adopt_all` queries `engine.sqlite3` for generation-bearing undrained `claude` and
+   `antigravity` rows (`generation IS NOT NULL` and
+   `(drained_generation IS NULL OR drained_generation < generation)`, including stopped undrained
+   rows).
 2. Calls `restart_record.adopted_drained_streams(host.store, start_operation, host_witness)` to
    determine the allowed writable `(session_id, generation)` set.
 3. Judges each row via `engine.state.process.read_process(pid, pid_start, boot_id)`:
@@ -160,6 +162,32 @@ loops):
      once at successful EOF, before committing `sessions.record_drained` monotonically.
    - **`not known`** (or missing witness with non-null spool): records `session_id` in
      `health.warm.uncertain` and touches nothing (no signal, no drain, no close).
+4. `adoption.start(host)` (awaited by `Host.serve` before socket bind/readiness) starts queued
+   adopted I/O, then reads `Room.running_sessions(engine='claude', live=False)` and
+   `Room.running_sessions(engine='antigravity', live=False)` and delegates each recorded ID to
+   `Host.truncate_superseded_stdout` so fully drained running rows omitted by `adopt_all` also
+   reconcile any missed open-phase stdout retirement after a crash/restart.
+
+**Host output lifetime split (running-phase rollover vs final F2 root removal, `[ap:88JSZE]` rev 3):**
+- **Running-phase superseded stdout retirement (`Host.truncate_superseded_stdout`):** one shared
+  internal host method for both Claude and Neon, called after lock-retry `record_drained` commits
+  with `completed is True` in `NativeSession.exited` / `Native.exited` (off-loop via `host.run_db`),
+  after nonresident replacement drain commits in `Host.resume` / `Runtime._attach`, after successful
+  successor `record_process` (`published and not stop_requested`) plus started I/O before optional
+  init/ACP waits, and during `adoption.start`. It reads recorded `live_state == 'running'`,
+  `generation` (`G`), `drained_generation` (`D`), `run_dir`, and `spool` strictly through `Room`,
+  enumerates issued ordinals `1..min(G-1, D)` on canonical `run_dir/gNNNNNN/stdout.bin`, excludes
+  any null or matching recorded replay `sessions.spool` (preserving the preceding spool across
+  `next_generation` until successor `record_process` detaches it), opens only existing non-symlink
+  regular files outside SQLite, rechecks Room in a short immediate `state` tx with zero DB writes,
+  and performs `ftruncate(0)` + size check. Retirement errors log locally without altering
+  launch/drain/adoption outcomes. Current/replay stdout, birth snapshots, `stderr.bin`, `stdin.fifo`,
+  Neon generation `g<gen>/queue.json` & `g<gen>/retained/`, and native transcripts stay intact.
+  *Tolerated:* older superseded stdout of a stopped session stays until it resumes or is purged;
+  C7-carried direct-root `run_dir/stdout.bin` residue (D2-023) remains until final F2 removal.
+- **Final root removal:** once `live_state == 'stopped'`, the host does not touch the root; F2
+  (`scripts/history_trim.py`, [session-history.md](session-history.md)) remains the sole final
+  owner of recorded run-root archiving/capture and exact-member removal.
 
 ### Generation stop actuator (`close_task`)
 

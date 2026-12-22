@@ -3,9 +3,12 @@
 **Beacon tags:** `opc-history`, `opc-trim`, `opc-stores`.
 **Related diagrams:** [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [host persistence](opc-host-store.md) (`opc-host-store`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [Workflowy archiving](opc-archive.md) (`opc-archive`), [delete guard](opc-delete-guard.md) (`opc-delete-guard`).
 **Status:** F2 capture, purge and restore with the shared keyed preview assessment
-from [ap:YSP1VD] rev 1, locked by [ap:Y6E3ZT]. The native decoder and strict final
-capture behavior from [ap:1QSDVF], sole purge truth from [ap:82ZNOZ], and existing
-lock and transaction seams remain unchanged.
+from [ap:YSP1VD] rev 1 (locked by [ap:Y6E3ZT]) and `[ap:88JSZE]` rev 3 (re-veto pass `[ap:JFUDVI]`,
+Tower `[ap:3XDB0F]`): typed Claude FIFO `runtime_channels` metadata in v1 originals / exact-member
+unlink / `deleting` recovery (validated identically on keyed preview without archive publication),
+and open-vs-final host stdout lifetime split. The native decoder and strict final capture behavior
+from [ap:1QSDVF], sole purge truth from [ap:82ZNOZ], and existing lock and transaction seams remain
+unchanged.
 
 ## 1. F2 purge state machine, actual OS locks, and transaction seams (`§3.9`)
 
@@ -30,7 +33,10 @@ flowchart TD
     AS --> EX["explicit apply: attest caller; stop through stop_session<br/>insert pending if absent; skip age, not the nine facts"]
     EX --> EN
 
-    EN -- "Claude & OpenCode<br/>(rowed & foreign:opencode:*)" --> AR["global history_lock (no per-key history_session_locks on purge)<br/>Claude rowed paths: recorded / --path / pre-C7 boot_id IS NULL carried only<br/>publish .tar.gz + fsync + SHA-256 readback<br/>check live in-use across target & siblings"]
+    EN -- "Claude (rowed)" --> CF["After existing Claude quiescence &amp; live-in-use checks:<br/>_collect_claude_files keeps transcript/siblings regular-only<br/>and separates run_dir regular files (incl. empty retired stdout)<br/>from kernel S_ISFIFO runtime_channels (no symlink/special fallback)"]
+    CF -- "symlink or unsupported special object" --> WD
+    CF -- "regular files + typed FIFO channels" --> AR
+    EN -- "OpenCode (rowed &amp; foreign:opencode:*)" --> AR["global history_lock (no per-key history_session_locks on purge)<br/>Claude rowed paths: recorded / --path / pre-C7 boot_id IS NULL carried only<br/>_build_claude_original archives remaining regular payloads + rechecks FIFO (dev, ino)<br/>into v1 manifest runtime_channels (no FIFO tar payload; preview validates without publishing);<br/>publish .tar.gz + fsync + SHA-256 readback + read_original validation<br/>check live in-use across target & siblings"]
     EN -- "Antigravity / Neon<br/>(purge-only; no .tar.gz, no restore)" --> NG["actual Neon purge locks: global history_lock -> _neon_ofd_locks (F_OFD_SETLK on closure *.db)<br/>calls capture_neon(under_purge_lock=True, _session_locked=True, allow_incomplete=False) -> short archive.sqlite3 tx<br/>[no per-key history_session_locks on purge; write_session takes per-key lock only when _session_locked=False;<br/>ordinary capture/archive uses global history_lock -> per-key history_session_locks, ZERO F_OFD_SETLK]<br/>reduce_antigravity requires committed_end &amp; incomplete_tail, physical-offset witness sort, raw_bytes = committed_end;<br/>final purge keeps strict allow_incomplete=False so incomplete parallel EOF holds capture_decode_failed:step_order_invalid;<br/>Room.purge sole purge-state gate; write_session raises ArchiveWriteRefused on older_capture,<br/>ignores legacy pruned_at &amp; advances archived_at past old pruned_at;<br/>all 7 NeonCaptureError catch sites preserve code:detail into PurgeHold;<br/>records history_captures in separate short engine.sqlite3 tx;<br/>sibling run_dir-only checks prior_purged + facts 1-8; compact-month holds bodies under history_lock until ALL owners purged"]
     EN -- "foreign:claude:* / foreign:antigravity:*" --> FD["unowned/unmarked check + live in-use check<br/>-> deleting (members_json) -> plain unlink -> purged"]
 
@@ -41,11 +47,11 @@ flowchart TD
     TB -- "stale manifest (sibling already purged C)" --> WD
     TB --> LR{"last read before first delete"}
     LR -- "changed" --> WD
-    LR -- "same" --> DL["delete exact members<br/>(OpenCode: DELETE leaves first;<br/>Neon: run_dir, brain, annotations, .db last)"]
+    LR -- "same" --> DL["delete exact members<br/>(Claude: _unlink_claude_verified checks regular bytes/sha256 + FIFO S_ISFIFO &amp; (dev,ino), dirs last;<br/>OpenCode: DELETE leaves first;<br/>Neon: run_dir, brain, annotations, .db last)"]
     DL --> EQ{"zero members remain<br/>(and archive verifies on Claude/OpenCode)?"}
     EQ -- "yes" --> PU["purged"]
-    EQ -- "crash or mismatch" --> TB2["stays deleting: step 1 (rowed) / --apply (foreign)<br/>finishes under history_lock (+ _neon_ofd_locks on Neon) from archive manifest or members_json"]
-    PU -- "archived Claude & OpenCode ONLY<br/>(Neon refuses antigravity_not_archived)" --> RS["restore -> restored<br/>(never auto-purged again)"]
+    EQ -- "crash or mismatch" --> TB2["stays deleting: step 1 (rowed) / --apply (foreign)<br/>finishes under history_lock (+ _neon_ofd_locks on Neon) from verified original (incl. runtime_channels) or members_json;<br/>substituted FIFO inode/type stays untouched and keeps deleting"]
+    PU -- "archived Claude & OpenCode ONLY<br/>(Neon refuses antigravity_not_archived)" --> RS["restore -> restored<br/>(files-only no-replace incl. empty stdout; zero FIFO/process revival; never auto-purged again)"]
     WD -- "later run (rowed)" --> PL
 ```
 
@@ -118,6 +124,10 @@ flowchart LR
 - **Actual OS lock coverage and separate short single-database transactions (verified in `oc_history.py` & `history_trim.py`):**
   1. **Global `history_lock`** (`<lock_dir>/history-run.lock`): non-blocking `LOCK_EX | LOCK_NB` across every mutating History/purge/replan/compact-month/restore entrypoint (`capture`, `archive`, `capture_neon`, `compact_month`, `purge_one`, `purge_batch`, `replan_purge`, `restore_purged`, interactive `sweep` / `sweep_purges`); kernel-blocking `LOCK_EX` strictly for attested `job:oc-history-sweep`. Ordinary capture shares this single unified lock (no separate capture lock exists).
   2. **Per-key `history_session_locks`** (`<lock_dir>/history-sessions/<sha256(key)>.lock`): acquired only by `oc_history.write_session()` when `_session_locked=False` (ordinary capture/archive and standalone `capture_neon`) and by `history_trim` restore flows (`_restore_from_f2_purge`, `_restore_{claude,opencode,antigravity}_flow`). Neither Claude/OpenCode purges nor Neon purges (`capture_neon(..., under_purge_lock=True, _session_locked=True)`) take `history_session_locks`.
+- **Landed `[ap:88JSZE]` rev 3 typed Claude FIFO metadata and open-vs-final output split (`scripts/history_trim.py`, `scripts/oc_history.py`):**
+  1. `_collect_claude_files` keeps transcript and sibling directories regular-only and separates `run_dir` regular byte-bearing files (including legitimately zero-length retired `stdout.bin`) from kernel-typed `S_ISFIFO` entries (`runtime_channels`), refusing symlinks and unsupported special objects (`claude_rundir_member_not_regular`) without reading FIFOs.
+  2. `_build_claude_original` rechecks each FIFO's kernel type and `(dev, ino)` into `manifest.runtime_channels` (array, possibly empty, format version 1, entries `{name, path, kind: 'fifo', dev, ino}`, zero tar payload) and verifies readback through `oc_history.read_original`; on keyed purge preview (`required_actions is not None`), it performs that same channel validation and returns `channel_entries` without publishing an archive so preview `members_list` matches apply. Existing Claude v1 originals without `runtime_channels` stay supported with `runtime_channels == []`; malformed entries and special tar members are refused by `read_original`.
+  3. `_execute_rowed_purge` includes channel paths in `purges.members_json`; `_unlink_claude_verified` checks regular files and enforces `S_ISFIFO` + exact `(dev, ino)` on recorded channels (including during `_recover_deleting_rowed` recovery) before removing directories bottom-up and positively verifying absence. `_restore_claude_original` restores remaining regular bytes only (including empty retired stdout) and never recreates a FIFO or revives a process. Running-phase superseded stdout zero-length retirement belongs to `Host.truncate_superseded_stdout` (`opc-claude-host-sessions.md`, `opc-neon-host.md`), not F2.
   3. **Native SQLite OFD locks (`_neon_ofd_locks`):** Linux `F_OFD_SETLK` (`F_WRLCK` on SQLite's lock byte range of sorted `conversations/<cid>.db`) is acquired only on final Neon purge (`_execute_rowed_purge`, `_execute_foreign_purge`) and Neon `deleting` recovery (`_recover_deleting_rowed`), strictly after `history_lock`, and never on ordinary live capture or `compact_month`.
   4. **Transaction seams:** SQLite writes run in separate, short, single-database `BEGIN IMMEDIATE` transactions (`archive.sqlite3` in `write_session`, `engine.sqlite3` in `_upsert_history_capture`, `_verify_all_9_facts_in_tx` → `deleting` CAS, and `_commit_purged`), never nested across databases and never conflated with the outer `history_lock` OS flock. Before unlinking Neon files, `_verify_all_9_facts_in_tx` rechecks all nine facts (including marks, quiescence/drain, sibling owners, active `purge_uses`, and `history_captures` + `stored_turns` readback) inside `engine.sqlite3` `BEGIN IMMEDIATE` before CAS into `deleting`.
 - **Landed `[ap:82ZNOZ]` rev 2 / `[ap:VTKLWH]` sole purge truth, error-detail, and read-only PK observation state:**

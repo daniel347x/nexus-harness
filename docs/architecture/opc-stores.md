@@ -24,7 +24,7 @@ flowchart LR
 
     subgraph HISTORY["History, Archives & Native Engine Stores"]
         ADB[("archive.sqlite3 + .tar.gz originals<br/>sole writer: oc_history.py<br/>reduced History (3 engines)<br/>originals: Claude & OpenCode ONLY")]
-        NAT[("Native Engine Stores<br/>Claude ~/.claude/projects/<slug>/*.jsonl<br/>OpenCode opencode.db (HTTP API)<br/>Neon ~/.gemini/antigravity-cli + run_dir spool<br/>(Neon purge-only [ap:TNKX15])")]
+        NAT[("Native Engine Stores & Host Run Roots<br/>Claude ~/.claude/projects/<slug>/*.jsonl (native transcript)<br/>OpenCode opencode.db (HTTP API)<br/>Neon ~/.gemini/antigravity-cli/brain/<cid>/.../transcript_full.jsonl (purge-only [ap:TNKX15])<br/>Host run_dir/g<gen>/stdout.bin wire spools (running-phase truncate: Host; final root: F2)")]
         WFA[("Workflowy archives & nexus-data Git<br/>oc_archive_{cut,sealed,daily} · oc_carry_forward<br/>oc_export.py -> nexus-data")]
     end
 
@@ -44,7 +44,7 @@ flowchart LR
     HDB -. "Group F" .-> BAK
     ADB -. "Group D" .-> BAK
     UDB -. "usage-db-backup" .-> BAK
-    NAT -. "Group C (Claude only; Neon excluded)" .-> BAK
+    NAT -. "Group C (Claude native + shared host state root w/ exclusions; Neon native excluded)" .-> BAK
 ```
 
 ## 2. Store-by-store ownership, retention, and backup contract (`2a578068a`)
@@ -56,7 +56,7 @@ flowchart LR
 | `usage.sqlite` | `scripts/oc_usage_db.py` (`usage-db-build.{service,timer}`) | `oc.sh usage_db`, `oc.sh usage`, `oc_meter_check`, Manager App (`9h` UI) | Due daily `usage_db_horizon.run_daily` calls the order-closed `fold` (`fold_anchor_id`), reading / `meter_builds` retention and `PRAGMA incremental_vacuum`; `VACUUM` runs only when the ledger first needs conversion to incremental auto-vacuum | `usage-db-backup.{service,timer}` compressed copy to Manager Library (X-12 gated in `J2`) |
 | `index.sqlite3` / `vectors/` / `claims.sqlite3` | `scripts/oc_mem.py` (`oc-mem-ingest`, `oc-mem-claims`) | `oc.sh mem search \| show \| walk \| status` | `oc.sh mem prune` strictly on recorded timestamps (zero `st_mtime` fallback) | Declared Group M backs up the search index, including paid embeddings; Group P backs up authoritative `claims.sqlite3`. A search index or one-way Git render is not a claims-database restore; complete preservation and recovery remain required |
 | `archive.sqlite3` + originals | `scripts/oc_history.py` (History) + `scripts/history_trim.py` (F2 originals) | `oc.sh history`, `oc_mem.py` (read-only), `history_trim.restore` | Permanent reduced History; `.tar.gz` originals for Claude & OpenCode only | Group D (`archive.sqlite3`); zero new Neon `.tar.gz` originals (`[ap:TNKX15]`) |
-| Native engine stores + Neon wire spool (`transcript_full.jsonl`) | Each engine + Claude/Neon host (`run_dir` spool) | Pure `scripts/{claude,opencode,agy}_records.py` | F2 `purges` state machine (`history_trim.py`); unowned foreign Claude/Neon plain unlink (`[ap:HAOAN5]`) | Group C = Claude only (Neon raw `conversations`/`brain`/`annotations`/`hooks.bin` excluded `[ap:TNKX15]`; `.config/antigravity` in Group A, binary in Group J) |
+| Native engine stores & host wire spools (`run_dir/g<gen>/stdout.bin` vs native `transcript_full.jsonl` / `*.jsonl`) | Each engine (native transcripts) + Claude/Neon host (`run_dir` spools/channels) | Pure `scripts/{claude,opencode,agy}_records.py` (native transcripts); host `channels` / `adoption` (wire spools) | Running-phase superseded drained stdout zero-length retirement via `Host.truncate_superseded_stdout` (`live_state == 'running'`, excluding replay spool; no root/sibling removal; *Tolerated:* stopped sessions wait until resume or F2 purge; D2-023 direct-root residue waits for F2); final recorded run-root & native removal solely via F2 `purges` (`history_trim.py`, with typed Claude FIFO `runtime_channels`); unowned foreign Claude/Neon plain unlink (`[ap:HAOAN5]`) | Group C covers Claude native plus shared host state root with declared exclusions; Neon native raw `conversations`/`brain`/`annotations`/`hooks.bin` excluded (`[ap:TNKX15]`; `.config/antigravity` in Group A, binary in Group J) |
 | Workflowy exports & `workflowy-size/` | `oc_archive_{cut,sealed,daily}.py`, `oc_carry_forward.py`, `oc_export.py`, `oc_wfsize.py` | NEXUS archives, `nexus-data` Git, `oc_managers.py`, `oc_census.py` | `workflowy-size/nights/` 30-night retention; `archive_daily` / `carry_forward` receipt count retention | Library `workflowy/` folder + `nexus-data` Git; `oc_archive.py` watch census covers 23 locations (deleted `CACHE_DIR` removed in `G2`) |
 
 ## 3. Daily census rule ownership and process-memory route
