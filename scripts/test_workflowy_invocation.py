@@ -397,9 +397,14 @@ def test_external_nexus_private_not_sent_recovery(tmp_path, monkeypatch, record_
         async with wf:
             assert wf._invocation_capable is True
             answer = json.loads(await wf.call('system', 'effect', params))
-            assert answer['success']
+            assert answer['params'] == params and isinstance(answer['worker_pid'], int)
+            assert not I.tool_error(wf.last_result)
             return I.as_dict(wf.last_result)
     reply = asyncio.run(run())
+    assert len(reply['content']) == 2
+    assert reply['content'][0]['text'] == 'complete result ' * 25000
+    assert reply['content'][1]['data'] == 'AA==' and reply['content'][1]['mimeType'] == 'image/png'
+    assert reply['_meta']['fixture'] == 'retained upstream metadata'
     sent = [a['arguments']['params']['_nexus'] for a in attempts]
     assert len({item['invocation_id'] for item in sent}) == 1
     I.validate_invocation_id(sent[0]['invocation_id'])
