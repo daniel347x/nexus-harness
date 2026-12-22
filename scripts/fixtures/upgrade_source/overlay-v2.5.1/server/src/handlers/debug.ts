@@ -1,4 +1,4 @@
-// ── excerpt · packages/server/src/handlers/debug.ts lines 41–48 · upstream v2.5.1 d98c6c1 ──
+// ── excerpt · packages/server/src/handlers/debug.ts lines 41–56 · upstream v2.5.1 d98c6c1 ──
         "debug.location",
         Effect.fnUntraced(function* () {
           const locations = Option.getOrThrow(yield* Effect.serviceOption(LocationServiceMap.Service))
@@ -7,3 +7,9 @@
       )
       .handle(
         "debug.location.evict",
+        Effect.fnUntraced(function* (ctx) {
+          const locations = Option.getOrThrow(yield* Effect.serviceOption(LocationServiceMap.Service))
+          yield* locations.invalidate(requestRef(ctx.request))
+        }),
+      )
+  }),

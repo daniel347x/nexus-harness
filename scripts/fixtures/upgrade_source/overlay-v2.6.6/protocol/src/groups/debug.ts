@@ -1,4 +1,4 @@
-// ── excerpt · packages/protocol/src/groups/debug.ts lines 44–55 · upstream v2.6.6 bd15a6c ──
+// ── excerpt · packages/protocol/src/groups/debug.ts lines 44–68 · upstream v2.6.6 bd15a6c ──
     HttpApiEndpoint.get("debug.location", "/api/debug/location", {
       success: Schema.Array(Location.PublicRef),
     }).annotateMerge(
@@ -11,3 +11,15 @@
   )
   .add(
     HttpApiEndpoint.delete("debug.location.evict", "/api/debug/location", {
+      query: LocationQuery,
+      success: HttpApiSchema.NoContent,
+    })
+      .annotateMerge(locationQueryOpenApi)
+      .annotateMerge(
+        OpenApi.annotations({
+          identifier: "debug.location.evict",
+          summary: "Evict a loaded location",
+          description: "Dispose the requested location's cached services so its next use boots them fresh.",
+        }),
+      ),
+  )

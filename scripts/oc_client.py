@@ -248,10 +248,40 @@ def oc_status() -> tuple[bool, dict[str, str]]:
 
 
 # @beacon[
+#   id=oc_client@oc_loaded_locations,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Read GET /api/debug/location (pinned by UP-18) and return validated cached Location directory strings without booting any Location; shared by oc_running_shells and opencode_server.reload_active_locations.,
+# ]
+def oc_loaded_locations(*, get=None) -> list[str]:
+    """Cached Location directories currently loaded in OpenCode (GET /api/debug/location, zero boots)."""
+    loaded = _unwrap((get or oc_get)("/api/debug/location"))
+    if not isinstance(loaded, list) or any(
+        not isinstance(ref, dict) or not isinstance(ref.get("directory"), str) or not ref["directory"]
+        for ref in loaded
+    ):
+        raise ValueError("unexpected loaded-location list")
+    return [ref["directory"] for ref in loaded]
+
+
+# @beacon[
+#   id=oc_client@oc_evict_location,
+#   slice_labels=opc-opencode-sessions,opc-runtime-code,
+#   kind=ast,
+#   comment=Evict one cached OpenCode Location by exact directory key via DELETE /api/debug/location?location[directory]=... (pinned by UP-18); raises OpenCodeError/OSError visibly with zero retries or swallows.,
+# ]
+def oc_evict_location(directory: str, *, call=None) -> None:
+    """Dispose one cached Location in OpenCode by exact directory string (DELETE /api/debug/location)."""
+    if not isinstance(directory, str) or not directory:
+        raise ValueError("directory must be a non-empty string")
+    (call or oc_call)("DELETE", "/api/debug/location" + _query({"location[directory]": directory}))
+
+
+# @beacon[
 #   id=oc_client@oc_running_shells,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Read GET /api/debug/location then GET /api/shell with no 5 s deadline loop and group running Shell.Info by metadata.sessionID for display only (never state); states D529-1 post-restart unbooted-directory incompleteness and Design §6.5 Shell.Info.metadata same-user deliberate-bypass limit.,
+#   comment=Read loaded directories via shared oc_loaded_locations (GET /api/debug/location) then GET /api/shell with no 5 s deadline loop and group running Shell.Info by metadata.sessionID for display only (never state); retains D529-1 and Design §6.5 limits.,
 # ]
 def oc_running_shells(*, directories=None, get=None) -> dict[str, list[dict]]:
     """Running shells grouped by Shell.Info.metadata.sessionID for displays only (decides no state).
@@ -268,11 +298,7 @@ def oc_running_shells(*, directories=None, get=None) -> dict[str, list[dict]]:
     def read(path):
         return _unwrap(get(path))
 
-    loaded = read("/api/debug/location")
-    if not isinstance(loaded, list) or any(not isinstance(ref, dict) or not isinstance(ref.get("directory"), str)
-                                           or not ref["directory"] for ref in loaded):
-        raise ValueError("unexpected loaded-location list")
-    locations = {ref["directory"] for ref in loaded}
+    locations = set(oc_loaded_locations(get=get))
     if directories is not None:
         locations.intersection_update(directories)
     owners: dict[str, list[dict]] = {}

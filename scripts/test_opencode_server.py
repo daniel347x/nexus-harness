@@ -21,7 +21,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import opencode_server as s  # noqa: E402
@@ -551,6 +551,7 @@ class LifecycleTests(unittest.TestCase):
                                               return_value={'test.md': fixture_agent('test', 'new agent')}))
         self.stack.enter_context(patch.object(s.fcntl, 'flock'))  # unit logic never takes the real lifecycle lock
         self.probe = self.stack.enter_context(patch.object(s, 'probe_candidate_config', return_value=None))
+        self.loaded_locations = self.stack.enter_context(patch.object(s, 'oc_get', return_value=[], create=True))
         self.reload = self.stack.enter_context(patch.object(s, 'oc_call', return_value=None, create=True))
         self.verify_rpc = self.stack.enter_context(patch.object(s, 'verify_active_plugin_source', return_value={
             'schema': 1, 'companion_source': None, 'plugin_dir': str((self.repo / 'plugins').resolve()),
@@ -616,9 +617,66 @@ class LifecycleTests(unittest.TestCase):
             self.assertFalse((self.config / 'plugins/index.ts').exists())
         self.probe.side_effect, self.reload.side_effect = probe, reload
         self.assertEqual(self.invoke('--activate'), 0)
+        self.loaded_locations.assert_called_once_with('/api/debug/location')
         self.reload.assert_called_once_with('POST', '/api/location/reload')
         self.verify_rpc.assert_called_once()
         self.assertEqual((self.config / 'opencode.json.bak-prev-sync').read_bytes(), self.old_config)
+
+    def test_changed_config_evicts_only_vanished_cached_locations_before_single_reload(self):
+        (self.repo / 'config/opencode.json').write_text('{"model":"p/new"}')
+        live_dir = self.home / 'live-dir'
+        live_dir.mkdir()
+        vanished_dir = self.home / 'vanished-wt'
+        broken_link = self.home / 'broken-link'
+        broken_link.symlink_to(self.home / 'missing-target')
+        not_a_dir_parent = self.home / 'plain-file'
+        not_a_dir_parent.write_text('x', encoding='utf-8')
+        under_file = not_a_dir_parent / 'child'
+        unreadable_dir = self.home / 'unreadable-dir'
+        unreadable_dir.mkdir()
+
+        self.loaded_locations.return_value = [
+            {'directory': str(live_dir)},
+            {'directory': str(vanished_dir)},
+            {'directory': str(vanished_dir)},  # duplicate entry evicted once
+            {'directory': str(broken_link)},
+            {'directory': str(under_file)},
+            {'directory': str(unreadable_dir)},
+        ]
+        real_stat = os.stat
+
+        def _stat(path, *args, **kwargs):
+            if str(path) == str(unreadable_dir):
+                raise PermissionError(13, 'Permission denied', str(path))
+            return real_stat(path, *args, **kwargs)
+
+        with patch.object(s.os, 'stat', side_effect=_stat):
+            self.assertEqual(self.invoke('--activate'), 0)
+
+        from urllib.parse import urlencode
+        expected_calls = [
+            call('DELETE', '/api/debug/location?' + urlencode({'location[directory]': str(vanished_dir)})),
+            call('DELETE', '/api/debug/location?' + urlencode({'location[directory]': str(broken_link)})),
+            call('DELETE', '/api/debug/location?' + urlencode({'location[directory]': str(under_file)})),
+            call('POST', '/api/location/reload'),
+        ]
+        self.assertEqual(self.reload.call_args_list, expected_calls)
+        self.verify_rpc.assert_called_once()
+
+    def test_loaded_locations_malformed_or_evict_error_aborts_activate_without_retry(self):
+        (self.repo / 'config/opencode.json').write_text('{"model":"p/new-bad"}')
+        self.loaded_locations.return_value = {'not': 'a-list'}
+        with self.assertRaisesRegex(RuntimeError, 'Files were installed, but config reload completion was not confirmed.*unexpected loaded-location list'):
+            self.invoke('--activate')
+        self.reload.assert_not_called()
+
+        vanished = self.home / 'vanished-fail'
+        (self.repo / 'config/opencode.json').write_text('{"model":"p/new-bad-2"}')
+        self.loaded_locations.return_value = [{'directory': str(vanished)}]
+        self.reload.side_effect = RuntimeError('HTTP 500 evict boom')
+        with self.assertRaisesRegex(RuntimeError, 'Files were installed, but config reload completion was not confirmed.*HTTP 500 evict boom'):
+            self.invoke('--activate')
+        self.assertEqual(self.reload.call_count, 1)
 
     def test_unchanged_config_never_reloads_even_on_repeated_activation(self):
         self.assertEqual(self.invoke('--activate'), 0)

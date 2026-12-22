@@ -216,6 +216,28 @@ def test_running_shells_no_deadline_display_only() -> None:
     assert "6.5" in doc
 
 
+def test_loaded_locations_and_evict_location() -> None:
+    """oc_loaded_locations validates GET /api/debug/location and oc_evict_location sends URL-encoded DELETE."""
+    dirs = oc_client.oc_loaded_locations(
+        get=lambda path: {"data": [{"directory": "/repo/a"}, {"directory": "/repo/with space#1"}]}
+        if path == "/api/debug/location"
+        else None
+    )
+    assert dirs == ["/repo/a", "/repo/with space#1"]
+
+    for bad in (None, {}, [{"directory": ""}], [{"directory": 123}], ["not-a-dict"]):
+        with pytest.raises(ValueError, match="unexpected loaded-location list"):
+            oc_client.oc_loaded_locations(get=lambda _path, payload=bad: payload)
+
+    seen: list[tuple[str, str]] = []
+    oc_client.oc_evict_location("/tmp/wt with space#1", call=lambda m, p: seen.append((m, p)))
+    assert seen == [("DELETE", "/api/debug/location?location%5Bdirectory%5D=%2Ftmp%2Fwt+with+space%231")]
+
+    for invalid in ("", None):
+        with pytest.raises(ValueError, match="non-empty string"):
+            oc_client.oc_evict_location(invalid, call=lambda m, p: seen.append((m, p)))  # type: ignore[arg-type]
+
+
 def test_oc_wait_and_oc_delete_refuse_rowed_or_unreadable_room(monkeypatch: pytest.MonkeyPatch) -> None:
     """oc_wait/probe_wait and probe_delete fail closed on rowed, unknown_coverage, legacy, or unreadable Room."""
     assert oc_client.probe_wait is oc_client.oc_wait

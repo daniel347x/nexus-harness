@@ -1926,21 +1926,27 @@ def check_not_sent_messages(c: Check, src: SourceTree, called: str) -> None:
 
 
 def check_up18(rep: Report, src: SourceTree) -> None:
-    """GET /api/debug/location must keep listing loaded {directory} records and must not boot one."""
+    """GET/DELETE /api/debug/location must list loaded {directory} records without booting and evict by directory."""
     c = rep.check(
-        "UP-18", "SOURCE", "GET /api/debug/location lists loaded {directory} records without booting",
-        "the Manager App activity sweep reads loaded locations only through this endpoint",
+        "UP-18", "SOURCE", "GET/DELETE /api/debug/location lists loaded {directory} records without booting and evicts one",
+        "the Manager App activity sweep reads loaded locations via GET and --activate evicts host-absent locations via DELETE before reload",
         "protocol/src/groups/debug.ts; server/src/handlers/debug.ts; schema/src/location.ts; "
         "core/src/location-service{-map,s}.ts (2.4.5's keys)",
-        "loaded directories may disappear, or listing may boot a location; the sweep fails safe "
-        "(unknown shell marks, never the old all-folders sweep) but review before upgrading",
-        "source only: not a live GET; a newly named boot call kept beside RcMap.keys would not be caught",
+        "loaded directories may disappear, listing may boot a location, or DELETE eviction may move/break; "
+        "review before upgrading",
+        "source only: not a live GET/DELETE; a newly named boot call kept beside RcMap.keys would not be caught",
     )
     src.need_window(
         c, "protocol/src/groups/debug.ts",
         'HttpApiEndpoint.get("debug.location", "/api/debug/location"',
         'HttpApiEndpoint.delete("debug.location.evict"',
         ("success: Schema.Array(Location.PublicRef),",),
+    )
+    src.need_window(
+        c, "protocol/src/groups/debug.ts",
+        'HttpApiEndpoint.delete("debug.location.evict", "/api/debug/location"',
+        ".annotateMerge(locationQueryOpenApi)",
+        ("query: LocationQuery,", "success: HttpApiSchema.NoContent,"),
     )
     handler, locus = src.window(
         "server/src/handlers/debug.ts", '"debug.location",', '"debug.location.evict",',
@@ -1963,6 +1969,12 @@ def check_up18(rep: Report, src: SourceTree) -> None:
         for forbidden in ("locations.get(", "contextEffect(", "LocationServiceMap.get(", "invalidate("):
             c.need(forbidden not in handler,
                    f"{locus}: `{forbidden}` is present and must not be (listing must not boot or evict)")
+    src.need_window(
+        c, "server/src/handlers/debug.ts",
+        '"debug.location.evict",',
+        "  }),",
+        ("yield* locations.invalidate(requestRef(ctx.request))",),
+    )
     src.need_window(
         c, "schema/src/location.ts",
         "export const Ref = Schema.Struct({",

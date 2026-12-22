@@ -138,7 +138,14 @@ from engine.store import Store as EngineStore  # noqa: E402
 import prompt_composer  # noqa: E402
 import published_source  # noqa: E402
 import transport_routes  # noqa: E402
-from oc_client import OpenCodeError, oc_call, oc_get, oc_info  # noqa: E402
+from oc_client import (  # noqa: E402
+    OpenCodeError,
+    oc_call,
+    oc_evict_location,
+    oc_get,
+    oc_info,
+    oc_loaded_locations,
+)
 import service_env as service_env_module  # noqa: E402  — the one builder of a service's environment (P5 §3.4)
 import memory_cap_exec  # noqa: E402
 import oc_engine  # noqa: E402
@@ -2009,6 +2016,39 @@ def read_mcp_states(settle_s: float = MCP_SETTLE_S, *, get=None, sleep=time.slee
         sleep(1.0)
 
 
+def _directory_vanished(directory: str) -> bool:
+    """True strictly when the host path is absent (ENOENT/ENOTDIR); live paths and EACCES stay False."""
+    try:
+        os.stat(directory)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+# @beacon[
+#   id=oc-server@reload_active_locations,
+#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
+#   kind=ast,
+#   comment=Sole --activate config-reload owner: reads cached Locations via oc_loaded_locations, evicts strictly host-absent directories (os.stat ENOENT/ENOTDIR only; never live or EACCES) via oc_evict_location, and invokes POST /api/location/reload once with zero retries or 503 swallows.,
+# ]
+def reload_active_locations() -> list[str]:
+    """Evict cached OpenCode Locations whose directories no longer exist on disk, then reload once."""
+    loaded = oc_loaded_locations(get=oc_get)
+    evicted: list[str] = []
+    seen: set[str] = set()
+    for directory in loaded:
+        if directory in seen:
+            continue
+        seen.add(directory)
+        if _directory_vanished(directory):
+            oc_evict_location(directory, call=oc_call)
+            evicted.append(directory)
+    oc_call('POST', '/api/location/reload')
+    return evicted
+
+
 def _run_service_operation(
     args: argparse.Namespace,
     *,
@@ -2065,10 +2105,15 @@ def _run_service_operation(
         config_changed = install_files()
         if config_changed:
             try:
-                oc_call('POST', '/api/location/reload')
-            except (OSError, RuntimeError) as e:
+                evicted = reload_active_locations()
+            except (OSError, RuntimeError, ValueError) as e:
                 raise RuntimeError(f'Files were installed, but config reload completion was not confirmed: {e}. '
                                    'OpenCode and the proxy were not restarted.') from e
+            if evicted:
+                print(
+                    f"Evicted {len(evicted)} vanished cached OpenCode Location(s) before reload: {', '.join(evicted)}.",
+                    flush=True,
+                )
             print('Reloaded OpenCode once: opencode.json changed (POST /api/location/reload).', flush=True)
         else:
             print('No reload: opencode.json is unchanged.', flush=True)

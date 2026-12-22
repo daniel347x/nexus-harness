@@ -59,9 +59,15 @@ its new bytes. The current versioned OpenCode source selects context before a mo
 durable instruction-update notices against the stored epoch baseline. Check actual Location, configured/discovered sources,
 loaded agent and admitted instruction state separately. The clone is advisory source, not a running-binary observation;
 installation neither rewrites every stored baseline nor proves that existing sessions can never receive later updates.
-A change to **`opencode.json` alone** triggers one `POST /api/location/reload`,
-which activates configuration and rebuilds MCP connections without restarting or stopping running turns. On
-OpenCode 2.3+, which runs local shells in its process daemon, it **ends no shell**: a background one keeps running
+A change to **`opencode.json` alone** triggers `reload_active_locations()`: it reads cached Locations via
+`GET /api/debug/location`, evicts strictly host-absent directories (`os.stat` `ENOENT`/`ENOTDIR` only; never live or
+`EACCES` paths) via `DELETE /api/debug/location?location[directory]=…` (pinned in `UP-18`), and then triggers one
+`POST /api/location/reload` (with zero retries or 503 swallows), which activates configuration and rebuilds MCP
+connections without restarting or stopping running turns. **Tolerated:** between a directory deletion and either the
+next `--activate` or OpenCode's 60-minute `LocationActivity` sweep, OpenCode retains the idle Location graph/watchers
+in memory (no second eviction owner in `oc_worktree.py` or `oc_dev_artifacts.py`); and if a cached directory vanishes
+in the milliseconds between the `os.stat` check and `POST /api/location/reload`, `--activate` fails loudly with no retry
+loop. On OpenCode 2.3+, which runs local shells in its process daemon, it **ends no shell**: a background one keeps running
 and its completion notice arrives, and a foreground one finishes in its turn (`scripts/oc_warm_handoff_check.py
 --reload`, with `--foreground` for a busy turn). On 2.2.x it ended every shell of each rebuilt folder, a background
 one with no notice at all ([below](#background-shells-across-reloads-and-restarts)). An
