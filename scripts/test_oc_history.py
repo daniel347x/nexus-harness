@@ -172,3 +172,174 @@ def test_facts_backfill_can_read_the_validated_original_without_a_live_copy(tmp_
         assert json.loads(h.meta_get(con, 'export_stale_periods')) == ['2026-10']
     finally:
         con.close()
+
+
+def test_read_original_claude_runtime_channels_legacy_valid_and_empty_stdout(tmp_path):
+    """P6: read_original preserves legacy Claude v1 originals and validates new runtime_channels metadata."""
+    from test_history_restore import original_file
+
+    # 1. Legacy v1 Claude original without runtime_channels stays supported.
+    legacy_dir = tmp_path / 'legacy_ok'
+    legacy_dir.mkdir()
+    legacy_path = original_file(legacy_dir, 'claude')
+    legacy_parsed = h.read_original(legacy_path)
+    assert legacy_parsed['manifest']['format_version'] == 1
+    assert 'runtime_channels' not in legacy_parsed['manifest']
+    assert legacy_parsed['runtime_channels'] == []
+
+    # 2. New v1 Claude original with empty runtime_channels: [].
+    empty_dir = tmp_path / 'empty_chan'
+    empty_dir.mkdir()
+    empty_path = original_file(
+        empty_dir,
+        'claude',
+        mutate=lambda manifest, _files: manifest.__setitem__('runtime_channels', []),
+    )
+    empty_parsed = h.read_original(empty_path)
+    assert empty_parsed['runtime_channels'] == []
+
+    # 3. New v1 Claude original with typed FIFO metadata and legitimately 0-byte retired stdout.
+    fifo_dir = tmp_path / 'with_fifo'
+    fifo_dir.mkdir()
+    chan_entry = {
+        'name': f'run/{NATIVE}/g000001/stdin.fifo',
+        'path': f'/state/{NATIVE}/g000001/stdin.fifo',
+        'kind': 'fifo',
+        'dev': 2049,
+        'ino': 987654,
+    }
+
+    def add_fifo_and_zero_stdout(manifest, files):
+        files[f'run/{NATIVE}/prompt.md'] = b'root prompt'
+        files[f'run/{NATIVE}/g000001/stdout.bin'] = b''
+        manifest['runtime_channels'] = [chan_entry]
+
+    fifo_path = original_file(fifo_dir, 'claude', mutate=add_fifo_and_zero_stdout)
+    fifo_parsed = h.read_original(fifo_path)
+    assert fifo_parsed['manifest']['format_version'] == 1
+    assert fifo_parsed['runtime_channels'] == [chan_entry]
+    assert fifo_parsed['members'][f'run/{NATIVE}/g000001/stdout.bin'] == b''
+    assert f'run/{NATIVE}/g000001/stdin.fifo' not in fifo_parsed['members']
+
+
+@pytest.mark.parametrize(
+    'case',
+    [
+        'not_list',
+        'missing_key',
+        'extra_bytes_key',
+        'wrong_kind',
+        'outside_run_ns',
+        'other_uuid_ns',
+        'traversal_name',
+        'relative_path',
+        'dotdot_path',
+        'dup_name',
+        'dup_path',
+        'overlap_file_name',
+        'overlap_file_path',
+        'bool_dev',
+        'zero_ino',
+        'negative_dev',
+        'opencode_backend',
+        'tar_fifo_member',
+    ],
+)
+def test_read_original_rejects_malformed_runtime_channels_and_tar_fifos(tmp_path, case):
+    """P6: single read_original decoder rejects malformed runtime_channels and special tar payloads."""
+    import tarfile
+    from test_history_restore import original_file, rewrite_tar
+
+    valid_entry = {
+        'name': f'run/{NATIVE}/g000001/stdin.fifo',
+        'path': f'/state/{NATIVE}/g000001/stdin.fifo',
+        'kind': 'fifo',
+        'dev': 2049,
+        'ino': 12345,
+    }
+
+    if case == 'opencode_backend':
+        path = original_file(
+            tmp_path,
+            'opencode',
+            mutate=lambda m, _f: m.__setitem__('runtime_channels', []),
+        )
+        with pytest.raises(h.OriginalUnusable):
+            h.read_original(path)
+        return
+
+    if case == 'tar_fifo_member':
+        path = original_file(tmp_path, 'claude')
+
+        def add_tar_fifo(items):
+            info = tarfile.TarInfo(f'run/{NATIVE}/g000001/stdin.fifo')
+            info.type = tarfile.FIFOTYPE
+            info.size = 0
+            items.append((info, b''))
+
+        rewrite_tar(path, add_tar_fifo)
+        with pytest.raises(h.OriginalUnusable):
+            h.read_original(path)
+        return
+
+    def mutate(manifest, files):
+        files[f'run/{NATIVE}/g000001/stdout.bin'] = b'abc'
+        if case == 'not_list':
+            manifest['runtime_channels'] = {'bad': True}
+        elif case == 'missing_key':
+            bad = dict(valid_entry)
+            del bad['ino']
+            manifest['runtime_channels'] = [bad]
+        elif case == 'extra_bytes_key':
+            bad = dict(valid_entry, bytes=0, sha256='0' * 64)
+            manifest['runtime_channels'] = [bad]
+        elif case == 'wrong_kind':
+            manifest['runtime_channels'] = [dict(valid_entry, kind='socket')]
+        elif case == 'outside_run_ns':
+            manifest['runtime_channels'] = [dict(valid_entry, name=f'projects/p/{NATIVE}/stdin.fifo')]
+        elif case == 'other_uuid_ns':
+            manifest['runtime_channels'] = [dict(valid_entry, name='run/other-uuid/g000001/stdin.fifo')]
+        elif case == 'traversal_name':
+            manifest['runtime_channels'] = [dict(valid_entry, name=f'run/{NATIVE}/../escape/stdin.fifo')]
+        elif case == 'relative_path':
+            manifest['runtime_channels'] = [dict(valid_entry, path='relative/stdin.fifo')]
+        elif case == 'dotdot_path':
+            manifest['runtime_channels'] = [dict(valid_entry, path='/state/../escape/stdin.fifo')]
+        elif case == 'dup_name':
+            manifest['runtime_channels'] = [
+                valid_entry,
+                dict(valid_entry, path=f'/state/{NATIVE}/g000002/stdin.fifo', ino=12346),
+            ]
+        elif case == 'dup_path':
+            manifest['runtime_channels'] = [
+                valid_entry,
+                dict(valid_entry, name=f'run/{NATIVE}/g000002/stdin.fifo', ino=12346),
+            ]
+        elif case == 'overlap_file_name':
+            manifest['runtime_channels'] = [dict(valid_entry, name=f'run/{NATIVE}/g000001/stdout.bin')]
+        elif case == 'overlap_file_path':
+            manifest['runtime_channels'] = [valid_entry]
+        elif case == 'bool_dev':
+            manifest['runtime_channels'] = [dict(valid_entry, dev=True)]
+        elif case == 'zero_ino':
+            manifest['runtime_channels'] = [dict(valid_entry, ino=0)]
+        elif case == 'negative_dev':
+            manifest['runtime_channels'] = [dict(valid_entry, dev=-1)]
+
+    path = original_file(tmp_path, 'claude', mutate=mutate)
+    if case == 'overlap_file_path':
+        # Inject a regular file entry carrying the exact same disk path as the channel entry.
+        def set_overlap_path(items):
+            for idx, (member, data) in enumerate(items):
+                if member.name == 'manifest.json':
+                    doc = json.loads(data.decode('utf-8'))
+                    for row in doc['files']:
+                        if row['name'] == f'run/{NATIVE}/g000001/stdout.bin':
+                            row['path'] = valid_entry['path']
+                    items[idx] = (member, json.dumps(doc).encode('utf-8'))
+
+        rewrite_tar(path, set_overlap_path)
+
+    with pytest.raises(h.OriginalUnusable):
+        h.read_original(path)
+

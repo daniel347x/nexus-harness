@@ -144,3 +144,58 @@ def test_read_original_accepts_unrecorded_null_claude_cwd(tmp_path):
     path = original_file(tmp_path, 'claude', mutate=set_null_cwd)
     parsed = history.read_original(path)
     assert parsed['record']['cwd'] is None
+
+
+def test_restore_claude_original_with_runtime_channels_and_empty_stdout_revives_no_fifo(tmp_path):
+    """P6: files-only no-replace restore writes remaining regular bytes (incl. 0-byte stdout) and revives zero FIFOs."""
+    state_root = tmp_path / 'host-state'
+    projects_root = tmp_path / 'projects'
+    state_root.mkdir()
+    projects_root.mkdir()
+
+    def build_with_fifo(manifest, files):
+        files[f'run/{NATIVE}/prompt.md'] = b'Birth prompt restored\n'
+        files[f'run/{NATIVE}/g000001/stdout.bin'] = b''
+        files[f'run/{NATIVE}/g000001/stderr.bin'] = b'err-line\n'
+        manifest['runtime_channels'] = [
+            {
+                'name': f'run/{NATIVE}/g000001/stdin.fifo',
+                'path': str(state_root / NATIVE / 'g000001' / 'stdin.fifo'),
+                'kind': 'fifo',
+                'dev': 2049,
+                'ino': 44444,
+            }
+        ]
+
+    archive_dir = tmp_path / 'archives'
+    archive_dir.mkdir()
+    path = original_file(archive_dir, 'claude', mutate=build_with_fifo)
+    parsed = history.read_original(path)
+    assert len(parsed['runtime_channels']) == 1
+
+    class _Sources:
+        projects = projects_root
+
+    class _Host:
+        def call(self, method, **_kw):
+            assert method == 'health'
+            return {'state_root': str(state_root)}
+
+    item = {}
+    witnesses = trim._restore_claude_original(parsed, _Sources(), _Host(), item)
+    assert item['outcome'] == 'restored'
+    assert witnesses == [f'claude:cc-{NATIVE}']
+    assert (projects_root / 'project' / f'{NATIVE}.jsonl').read_bytes() == b'{"type":"user"}\n'
+    assert (state_root / NATIVE / 'prompt.md').read_bytes() == b'Birth prompt restored\n'
+    assert (state_root / NATIVE / 'g000001' / 'stdout.bin').read_bytes() == b''
+    assert (state_root / NATIVE / 'g000001' / 'stderr.bin').read_bytes() == b'err-line\n'
+    # FIFO is NEVER recreated or revived!
+    assert not (state_root / NATIVE / 'g000001' / 'stdin.fifo').exists()
+
+    # Conflict refusal on differing existing regular target stays intact.
+    (state_root / NATIVE / 'g000001' / 'stdout.bin').write_bytes(b'altered')
+    conflict_item = {}
+    assert trim._restore_claude_original(parsed, _Sources(), _Host(), conflict_item) == []
+    assert conflict_item['outcome'] == 'conflict'
+    assert (state_root / NATIVE / 'g000001' / 'stdout.bin').read_bytes() == b'altered'
+

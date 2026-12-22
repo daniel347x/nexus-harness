@@ -3985,3 +3985,380 @@ def test_forward_recorded_path_neon_and_unmodified_holds_unaffected(env):
     r_drain = trim.purge_one(s_drain, require_caller=True, **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}))
     assert r_drain['ok'] is False and r_drain['reason'] == 'drain_not_observed'
     assert f_drain['db'].exists()
+
+
+def _spawn_real_channel_generation(gen_dir: Path, *, stdout_text: str, stderr_text: str) -> tuple[int, int]:
+    """Produce a real producer channel directory via channels.spawn with a credential-free local Python child."""
+    from claude_headless import channels
+
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    child_code = (
+        'import sys\n'
+        'sys.stdout.write(sys.argv[1])\n'
+        'sys.stdout.flush()\n'
+        'sys.stderr.write(sys.argv[2])\n'
+        'sys.stderr.flush()\n'
+    )
+    proc = channels.spawn(
+        [sys.executable, '-c', child_code, stdout_text, stderr_text],
+        run_dir=gen_dir,
+        cwd=str(gen_dir),
+        env=dict(os.environ),
+    )
+    try:
+        if proc.popen is not None:
+            proc.popen.wait(timeout=10)
+    finally:
+        proc.close_readers()
+    fifo_st = os.lstat(gen_dir / 'stdin.fifo')
+    return fifo_st.st_dev, fifo_st.st_ino
+
+
+def test_p1_claude_real_channels_spawn_fifo_layout_end_to_end_and_retired_empty_stdout(env):
+    """P1 semantic red on old code: real channels.spawn stdin.fifo archives as typed metadata and purges cleanly."""
+    native = _uuid(9901)
+    sid = 'cc-' + native
+    slug_dir = env.claude_projects / 'proj-p1-fifo'
+    tpath = _write_jsonl(slug_dir / f'{native}.jsonl', _claude_records('P1 FIFO prompt', 'P1 FIFO reply'))
+    run_dir = env.host_state / native
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / 'prompt.md').write_text('P1 root birth prompt', encoding='utf-8')
+    (run_dir / 'settings.json').write_text('{"p1":true}', encoding='utf-8')
+    (run_dir / 'mcp.json').write_text('{"mcpServers":{}}', encoding='utf-8')
+    (run_dir / 'launch.json').write_text('{"argv":["claude"]}', encoding='utf-8')
+
+    g1_dir = run_dir / 'g000001'
+    g2_dir = run_dir / 'g000002'
+    g1_dev, g1_ino = _spawn_real_channel_generation(g1_dir, stdout_text='superseded-wire-output\n', stderr_text='g1-err\n')
+    g2_dev, g2_ino = _spawn_real_channel_generation(g2_dir, stdout_text='current-wire-output\n', stderr_text='g2-err\n')
+    # Simulate legitimately retired superseded stdout (0-byte regular file under C3/C9).
+    with open(g1_dir / 'stdout.bin', 'r+b') as handle:
+        os.ftruncate(handle.fileno(), 0)
+    assert (g1_dir / 'stdout.bin').stat().st_size == 0
+    assert (g2_dir / 'stdout.bin').read_bytes() == b'current-wire-output\n'
+
+    env.insert_session(
+        sid,
+        engine='claude',
+        transcript_path=str(tpath),
+        run_dir=str(run_dir),
+        generation=2,
+        drained_generation=2,
+    )
+    with env.store.write('state') as tx:
+        tx.execute('UPDATE sessions SET spool = ? WHERE id = ?', (str(g2_dir / 'stdout.bin'), sid))
+    env.close_via_x6(sid)
+
+    sw_plan = trim.sweep_purges(**env.sweep_kwargs())
+    assert [p['target'] for p in sw_plan['planned']] == [sid]
+    env.mark_notice(sw_plan['notice_key'], 'passed')
+
+    sw_apply = trim.sweep_purges(**env.sweep_kwargs())
+    # On old production code, this fails specifically with claude_rundir_member_not_regular and purges nothing!
+    assert [p['target'] for p in sw_apply['purged']] == [sid], f"unexpected sweep outcome: {sw_apply!r}"
+    assert not run_dir.exists()
+    assert not tpath.exists()
+
+    prow = env.room.purge(sid)['data']
+    assert prow['state'] == 'purged'
+    assert prow['archive_path'] and Path(prow['archive_path']).is_file()
+    members = json.loads(prow['members_json'])
+    assert str(g1_dir / 'stdin.fifo') in members
+    assert str(g2_dir / 'stdin.fifo') in members
+
+    parsed = history.read_original(prow['archive_path'])
+    assert parsed['manifest']['format_version'] == 1
+    assert parsed['runtime_channels'] == [
+        {
+            'name': f'run/{native}/g000001/stdin.fifo',
+            'path': str(g1_dir / 'stdin.fifo'),
+            'kind': 'fifo',
+            'dev': g1_dev,
+            'ino': g1_ino,
+        },
+        {
+            'name': f'run/{native}/g000002/stdin.fifo',
+            'path': str(g2_dir / 'stdin.fifo'),
+            'kind': 'fifo',
+            'dev': g2_dev,
+            'ino': g2_ino,
+        },
+    ]
+    # FIFOs have zero tar payload; legitimately retired stdout archives as 0 bytes (never reconstructed).
+    assert f'run/{native}/g000001/stdin.fifo' not in parsed['members']
+    assert f'run/{native}/g000002/stdin.fifo' not in parsed['members']
+    assert parsed['members'][f'run/{native}/g000001/stdout.bin'] == b''
+    assert parsed['members'][f'run/{native}/g000002/stdout.bin'] == b'current-wire-output\n'
+    assert parsed['members'][f'run/{native}/g000001/stderr.bin'] == b'g1-err\n'
+    assert parsed['members'][f'run/{native}/prompt.md'] == b'P1 root birth prompt'
+
+    # Unsupported special objects inside run_dir (symlinks and Unix sockets) MUST still hold.
+    for idx, kind in enumerate(('symlink', 'socket'), start=1):
+        bad_native = _uuid(9901 + idx)
+        bad_sid = 'cc-' + bad_native
+        bad_tpath = _write_jsonl(slug_dir / f'{bad_native}.jsonl', _claude_records('Bad special', 'Hold'))
+        bad_rd = env.host_state / bad_native
+        bad_rd.mkdir(parents=True, exist_ok=True)
+        (bad_rd / 'prompt.md').write_text('prompt', encoding='utf-8')
+        if kind == 'symlink':
+            outside = env.root / 'outside-target.txt'
+            outside.write_text('keep', encoding='utf-8')
+            os.symlink(str(outside), bad_rd / 'escape-link')
+        else:
+            subprocess.run(
+                [sys.executable, '-c', 'import socket; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind("extra.sock"); s.close()'],
+                cwd=str(bad_rd),
+                check=True,
+            )
+        env.insert_session(bad_sid, engine='claude', transcript_path=str(bad_tpath), run_dir=str(bad_rd))
+        env.close_via_x6(bad_sid)
+        res_bad = trim.purge_one(bad_sid, require_caller=True, **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}))
+        assert res_bad['ok'] is False and res_bad['reason'].startswith('claude_rundir_member_not_regular:')
+        assert bad_rd.exists() and bad_tpath.exists()
+
+
+def test_p3_claude_fifo_deleting_recovery_interruptions_and_substituted_fifo(env):
+    """P3 F2: recover interrupted Claude FIFO purges across all unlink phases and refuse substituted FIFOs."""
+    from engine.room import Room
+    from engine.store import Store
+
+    def _seed_deleting_fifo_case(seed_num: int, *, post_cas_action=None):
+        native = _uuid(seed_num)
+        sid = 'cc-' + native
+        slug_dir = env.claude_projects / f'proj-p3-{seed_num}'
+        tpath = _write_jsonl(slug_dir / f'{native}.jsonl', _claude_records(f'P3 {seed_num}', 'Reply'))
+        run_dir = env.host_state / native
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / 'prompt.md').write_text(f'prompt-{seed_num}', encoding='utf-8')
+        g1_dir = run_dir / 'g000001'
+        _spawn_real_channel_generation(g1_dir, stdout_text='out\n', stderr_text='err\n')
+        env.insert_session(sid, engine='claude', transcript_path=str(tpath), run_dir=str(run_dir))
+        env.close_via_x6(sid)
+        fspecs, cspecs, dirs = trim._collect_claude_files(str(tpath), str(run_dir), native_uuid=native)
+        apath, asha, disk_entries, chan_entries = trim._build_claude_original(
+            sid, {'generation': 1}, fspecs, runtime_channels=cspecs, con=env.con, settings=env.settings,
+        )
+        members = [e['path'] for e in disk_entries] + [e['path'] for e in chan_entries] + list(dirs)
+        with env.store.write('purge') as tx:
+            tx.execute(
+                "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, members_json=?, "
+                "started_at='2026-10-01T12:00:00Z', started_by='job:oc-history-sweep' WHERE target=?",
+                (str(apath), asha, trim._canonical_json(members), sid),
+            )
+        if post_cas_action is not None:
+            post_cas_action(tpath, run_dir, g1_dir)
+        return sid, tpath, run_dir, g1_dir, apath, asha
+
+    # A. Interrupted after deleting CAS BEFORE first unlink -> reopen Store and recover cleanly.
+    sid_a, tpath_a, rd_a, _, _, _ = _seed_deleting_fifo_case(9911)
+    # B. Interrupted AFTER one regular unlink (stderr.bin gone, FIFO & transcript still present).
+    sid_b, tpath_b, rd_b, _, _, _ = _seed_deleting_fifo_case(
+        9912, post_cas_action=lambda _t, _rd, g1: (g1 / 'stderr.bin').unlink(),
+    )
+    # C. Interrupted AFTER FIFO unlink (stdin.fifo gone, regular files still present).
+    sid_c, tpath_c, rd_c, _, _, _ = _seed_deleting_fifo_case(
+        9913, post_cas_action=lambda _t, _rd, g1: (g1 / 'stdin.fifo').unlink(),
+    )
+
+    # Reopen a fresh real Store & Room against the same engine.sqlite3 to exercise cold recovery.
+    store_path = env.store.path
+    reopened_store = Store.open(store_path)
+    reopened_room = Room.over(reopened_store)
+    try:
+        sw = trim.sweep_purges(**env.sweep_kwargs(store=reopened_store, room=reopened_room))
+        recovered_by_target = {r['target']: r for r in sw['recovered']}
+        assert set(recovered_by_target) == {sid_a, sid_b, sid_c}
+        for sid, tp, rd in ((sid_a, tpath_a, rd_a), (sid_b, tpath_b, rd_b), (sid_c, tpath_c, rd_c)):
+            assert recovered_by_target[sid]['outcome'] == 'purged'
+            assert not tp.exists() and not rd.exists()
+            assert reopened_room.purge(sid)['data']['state'] == 'purged'
+        assert any(p.endswith('stderr.bin') for p in recovered_by_target[sid_b]['already_absent'])
+        assert any(p.endswith('stdin.fifo') for p in recovered_by_target[sid_c]['already_absent'])
+
+        # D1. Substituted FIFO (new FIFO with different inode after one regular file already unlinked):
+        # MUST leave the replacement FIFO intact and leave purges.state honestly in 'deleting'!
+        def _swap_fifo_inode(_t, _rd, g1):
+            (g1 / 'stderr.bin').unlink()  # partial prior deletion before late FIFO mismatch
+            fifo = g1 / 'stdin.fifo'
+            orig_ino = os.lstat(fifo).st_ino
+            # Create the replacement FIFO beside the original BEFORE replacing so ext4 cannot reuse the freed inode.
+            fifo_new = g1 / 'stdin.fifo.new'
+            os.mkfifo(fifo_new, 0o600)
+            assert os.lstat(fifo_new).st_ino != orig_ino
+            os.replace(fifo_new, fifo)
+
+        sid_d1, _, rd_d1, g1_d1, _, _ = _seed_deleting_fifo_case(9914, post_cas_action=_swap_fifo_inode)
+        sub_fifo_st = os.lstat(g1_d1 / 'stdin.fifo')
+        res_d1 = trim.purge_one(
+            sid_d1, require_caller=True,
+            **env.sweep_kwargs(store=reopened_store, room=reopened_room, env={'OPENCODE_SESSION_ID': env.caller_id}),
+        )
+        assert res_d1['ok'] is False and res_d1['reason'].startswith('claude_channel_inode_changed:')
+        assert os.lstat(g1_d1 / 'stdin.fifo').st_ino == sub_fifo_st.st_ino
+        assert reopened_room.purge(sid_d1)['data']['state'] == 'deleting'
+
+        # D2. Substituted FIFO replaced by a regular file -> refused, replacement intact, stays 'deleting'!
+        def _swap_fifo_to_reg(_t, _rd, g1):
+            fifo = g1 / 'stdin.fifo'
+            fifo.unlink()
+            fifo.write_bytes(b'replacement-regular-file')
+
+        sid_d2, _, _, g1_d2, _, _ = _seed_deleting_fifo_case(9915, post_cas_action=_swap_fifo_to_reg)
+        res_d2 = trim.purge_one(
+            sid_d2, require_caller=True,
+            **env.sweep_kwargs(store=reopened_store, room=reopened_room, env={'OPENCODE_SESSION_ID': env.caller_id}),
+        )
+        assert res_d2['ok'] is False and res_d2['reason'].startswith('claude_channel_changed:')
+        assert (g1_d2 / 'stdin.fifo').read_bytes() == b'replacement-regular-file'
+        assert reopened_room.purge(sid_d2)['data']['state'] == 'deleting'
+    finally:
+        reopened_store.close()
+
+
+def test_p5_neon_real_channels_spawn_and_queue_retained_f2_purge(env):
+    """P5 F2: real channels.spawn + queue/retained Neon roots keep failed-capture holds, zero raw originals, and sibling run_dir-only removal."""
+    cid = _uuid(9920)
+    sid1 = 'agy-' + _uuid(9921)
+    sid2 = 'agy-' + _uuid(9922)
+    native_files = env.create_neon_native(cid, records=_neon_records('P5 Neon prompt', 'P5 Neon reply'))
+
+    rd1 = env.host_state / 'antigravity' / _uuid(9921)
+    rd1.mkdir(parents=True, exist_ok=True)
+    (rd1 / 'system-prompt.txt').write_text('Neon prompt 1', encoding='utf-8')
+    _spawn_real_channel_generation(rd1 / 'g000001', stdout_text='', stderr_text='n1-err\n')
+    _spawn_real_channel_generation(rd1 / 'g000002', stdout_text='n1-g2\n', stderr_text='n1-g2-err\n')
+    (rd1 / 'g000001' / 'queue.json').write_text('{"next_seq":2,"watermark":0,"pending":[]}', encoding='utf-8')
+    (rd1 / 'g000001' / 'retained').mkdir(parents=True, exist_ok=True)
+    (rd1 / 'g000001' / 'retained' / 'tc-p5').write_bytes(b'retained-body-p5')
+
+    rd2 = env.host_state / 'antigravity' / _uuid(9922)
+    rd2.mkdir(parents=True, exist_ok=True)
+    (rd2 / 'system-prompt.txt').write_text('Neon prompt 2', encoding='utf-8')
+    _spawn_real_channel_generation(rd2 / 'g000001', stdout_text='n2-g1\n', stderr_text='n2-err\n')
+
+    scope1 = '/engine-room.slice/agy-9921-g2.scope'
+    scope2 = '/engine-room.slice/agy-9922-g1.scope'
+    env.set_scope_populated(scope1, 0)
+    env.set_scope_populated(scope2, 0)
+
+    # First verify failed/incomplete capture keeps the recorded root and native store untouched!
+    bad_transcript = native_files['transcript'].read_text(encoding='utf-8')
+    native_files['transcript'].write_text('not-valid-json\n', encoding='utf-8')
+    env.insert_session(
+        sid1, engine='antigravity', engine_session_id=cid,
+        transcript_path=str(native_files['transcript']), run_dir=str(rd1), run_scope=scope1,
+        generation=2, drained_generation=2,
+    )
+    env.insert_session(
+        sid2, engine='antigravity', engine_session_id=cid,
+        transcript_path=str(native_files['transcript']), run_dir=str(rd2), run_scope=scope2,
+        generation=1, drained_generation=1,
+    )
+    env.close_via_x6(sid1)
+    env.close_via_x6(sid2)
+
+    res_fail = trim.purge_one(sid1, require_caller=True, **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}))
+    assert res_fail['ok'] is False and res_fail['reason'].startswith('capture_decode_failed:')
+    assert rd1.exists() and (rd1 / 'g000001' / 'retained' / 'tc-p5').is_file()
+    assert native_files['db'].exists()
+
+    # Restore valid transcript -> final reduced-History capture + readback precedes removal; zero new .tar.gz!
+    native_files['transcript'].write_text(bad_transcript, encoding='utf-8')
+    originals_before = sorted(Path(env.settings.originals_dir).rglob('*.tar.gz'))
+    res_ok1 = trim.purge_one(sid1, require_caller=True, **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}))
+    assert res_ok1['ok'] is True and res_ok1['outcome'] == 'purged'
+    assert not rd1.exists()
+    assert not native_files['db'].exists()
+    assert not native_files['brain'].exists()
+    assert env.room.purge(sid1)['data']['archive_path'] is None
+    assert env.room.history_capture(sid1)['data']['status'] == 'captured'
+    assert sorted(Path(env.settings.originals_dir).rglob('*.tar.gz')) == originals_before
+    # Sibling rd2 is still present until its own run_dir-only purge runs.
+    assert rd2.exists()
+
+    res_ok2 = trim.purge_one(sid2, require_caller=True, **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}))
+    assert res_ok2['ok'] is True and res_ok2['outcome'] == 'purged'
+    assert not rd2.exists()
+    assert env.room.purge(sid2)['data']['state'] == 'purged'
+    assert sorted(Path(env.settings.originals_dir).rglob('*.tar.gz')) == originals_before
+
+
+def test_p6_p7_claude_fifo_original_restore_and_unrelated_locality(env):
+    """P6/P7 F2: restore purged FIFO-layout Claude original without reviving FIFO while unrelated roots stay byte/inode identical."""
+    # Eligible closed session with real channels.spawn layout and legitimately empty retired stdout.
+    native = _uuid(9931)
+    sid = 'cc-' + native
+    slug_dir = env.claude_projects / 'proj-p6-restore'
+    tpath = _write_jsonl(slug_dir / f'{native}.jsonl', _claude_records('P6 restore user', 'P6 restore reply'))
+    run_dir = env.host_state / native
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / 'prompt.md').write_text('P6 restore prompt', encoding='utf-8')
+    _spawn_real_channel_generation(run_dir / 'g000001', stdout_text='old-bytes\n', stderr_text='g1-err\n')
+    with open(run_dir / 'g000001' / 'stdout.bin', 'r+b') as handle:
+        os.ftruncate(handle.fileno(), 0)
+    _spawn_real_channel_generation(run_dir / 'g000002', stdout_text='g2-bytes\n', stderr_text='g2-err\n')
+
+    # Unrelated protected open session + unrecorded sibling directory on disk.
+    prot_native = _uuid(9932)
+    prot_sid = 'cc-' + prot_native
+    prot_tpath = _write_jsonl(slug_dir / f'{prot_native}.jsonl', _claude_records('Protected', 'Keep'))
+    prot_rd = env.host_state / prot_native
+    prot_rd.mkdir(parents=True, exist_ok=True)
+    (prot_rd / 'prompt.md').write_text('Protected prompt', encoding='utf-8')
+    _spawn_real_channel_generation(prot_rd / 'g000001', stdout_text='protected-out\n', stderr_text='protected-err\n')
+    prot_out_st = os.lstat(prot_rd / 'g000001' / 'stdout.bin')
+    prot_fifo_st = os.lstat(prot_rd / 'g000001' / 'stdin.fifo')
+    prot_t_st = os.lstat(prot_tpath)
+
+    unrec_rd = env.host_state / 'unrecorded-root'
+    unrec_rd.mkdir(parents=True, exist_ok=True)
+    unrec_file = unrec_rd / 'stdout.bin'
+    unrec_file.write_bytes(b'unrecorded-keep')
+    unrec_st = os.lstat(unrec_file)
+
+    env.insert_session(sid, engine='claude', transcript_path=str(tpath), run_dir=str(run_dir), generation=2, drained_generation=2)
+    env.insert_session(prot_sid, engine='claude', transcript_path=str(prot_tpath), run_dir=str(prot_rd), generation=1, drained_generation=1)
+    env.close_via_x6(sid)
+    # prot_sid stays open (ineligible for F2).
+
+    res = trim.purge_one(sid, require_caller=True, **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}))
+    assert res['ok'] is True and res['outcome'] == 'purged'
+    assert not run_dir.exists() and not tpath.exists()
+
+    # Protected open root & unrecorded root remain byte-for-byte and inode-for-inode identical!
+    assert os.lstat(prot_rd / 'g000001' / 'stdout.bin').st_ino == prot_out_st.st_ino
+    assert (prot_rd / 'g000001' / 'stdout.bin').read_bytes() == b'protected-out\n'
+    assert os.lstat(prot_rd / 'g000001' / 'stdin.fifo').st_ino == prot_fifo_st.st_ino
+    assert os.lstat(prot_tpath).st_ino == prot_t_st.st_ino
+    assert os.lstat(unrec_file).st_ino == unrec_st.st_ino and unrec_file.read_bytes() == b'unrecorded-keep'
+
+    # Restore via real restore_purged: regular files back (incl. 0-byte g1 stdout), ZERO FIFOs revived!
+    restored = trim.restore_purged(
+        sid,
+        con=env.con,
+        settings=env.settings,
+        sources=history.Sources(projects=env.claude_projects, room=env.room),
+        host=_FakeHost(env.host_state),
+        room=env.room,
+        store=env.store,
+        env={'OPENCODE_SESSION_ID': env.caller_id},
+        require_caller=True,
+    )
+    assert restored['conversations'][0]['outcome'] == 'restored'
+    assert env.room.purge(sid)['data']['state'] == 'restored'
+    assert tpath.is_file()
+    assert (run_dir / 'prompt.md').read_text(encoding='utf-8') == 'P6 restore prompt'
+    assert (run_dir / 'g000001' / 'stdout.bin').read_bytes() == b''
+    assert (run_dir / 'g000002' / 'stdout.bin').read_bytes() == b'g2-bytes\n'
+    assert not (run_dir / 'g000001' / 'stdin.fifo').exists()
+    assert not (run_dir / 'g000002' / 'stdin.fifo').exists()
+
+    # Automatic sweep on restored row skips/holds it and touches neither restored files nor unrelated roots.
+    rep_sw = trim.sweep_purges(**env.sweep_kwargs())
+    assert rep_sw['planned'] == [] and rep_sw['purged'] == []
+    assert env.room.purge(sid)['data']['state'] == 'restored'
+    assert (run_dir / 'g000002' / 'stdout.bin').read_bytes() == b'g2-bytes\n'
+    assert (prot_rd / 'g000001' / 'stdout.bin').read_bytes() == b'protected-out\n'
+    assert unrec_file.read_bytes() == b'unrecorded-keep'
+
+
