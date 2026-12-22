@@ -1445,3 +1445,121 @@ def test_scope_event_errors_follow_the_same_single_reader_rule(tmp_path, monkeyp
     finally:
         os.close(read_fd)
         os.close(write_fd)
+
+
+def test_by_binding_skips_setuid_and_vanished_environ_eacces_but_keeps_own_uid_nondumpable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PermissionError on environ re-checks kernel ownership: vanished/setuid skip; own-UID non-dumpable stays unknown."""
+    import shutil
+
+    uid = os.getuid()
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    boot_file = tmp_path / "boot_id"
+    boot_file.write_text("boot-test\n", encoding="utf-8")
+
+    # PID 401: setuid sudo post-exec (euid=0, suid=0) racing between initial lstat and environ read.
+    # PID 404: setuid sudo temporarily dropping euid=uid while suid=0.
+    # PID 402: transient process that vanishes immediately on/after environ EACCES.
+    # PID 403: genuinely own-UID (ruid=euid=suid=fsuid=uid) non-dumpable post-floor process -> stays honest unknown.
+    specs = {
+        401: f"Name:\tsudo\nUid:\t{uid}\t0\t0\t0\n",
+        404: f"Name:\tsudo\nUid:\t{uid}\t{uid}\t0\t{uid}\n",
+        402: f"Name:\tsudo\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+        403: f"Name:\tagent\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+    }
+    for pid, status_text in specs.items():
+        d = proc_root / str(pid)
+        d.mkdir()
+        (d / "stat").write_text(_make_stat_text(pid, "S", 1, 2000), encoding="utf-8")
+        (d / "status").write_text(status_text, encoding="utf-8")
+        (d / "environ").write_bytes(b"")
+
+    real_read_bytes = Path.read_bytes
+    denied = {proc_root / str(pid) / "environ" for pid in specs}
+
+    def fake_read_bytes(path: Path) -> bytes:
+        if path in denied:
+            if path.parent.name == "402" and path.parent.exists():
+                shutil.rmtree(path.parent)
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", fake_read_bytes)
+    res = census.by_binding(
+        "cc-eacces", 1, proc=proc_root, host_uid=uid,
+        pid_start=1000, boot_id="boot-test", boot_id_path=boot_file,
+    )
+    assert res["processes"] == []
+    assert [(row["pid"], row["step"]) for row in res["unknown_proc_entries"]] == [(403, "environ")]
+
+
+def test_stop_generation_uses_post_signal_rescan_unknowns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient unreadable entry present only during pre-signal scan must not poison a clean post-signal rescan."""
+    import shutil
+
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    child = _spawn_sleeper(env={"CC_CONTEXT_EXECUTION_ID": "cc-rescan-clean", "CC_CONTEXT_GENERATION": "1"})
+    try:
+        witness = _mirror_live_child_proc(proc_root, child.pid)
+        transient = proc_root / "98765"
+        transient.mkdir()
+        (transient / "stat").write_text(
+            _make_stat_text(98765, "S", 1, witness["pid_start"] + 10), encoding="utf-8",
+        )
+        (transient / "status").write_text(
+            f"Name:\ttransient\nUid:\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\n",
+            encoding="utf-8",
+        )
+        transient_env = transient / "environ"
+        transient_env.write_bytes(b"")
+
+        real_read_bytes = Path.read_bytes
+
+        def fake_read_bytes(path: Path) -> bytes:
+            if path == transient_env:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", fake_read_bytes)
+
+        orig_by_binding = census.by_binding
+        calls = 0
+
+        def _syncing(*a, **kw):
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                _refresh_mirrored_stat(proc_root, child.pid)
+                if transient.exists():
+                    shutil.rmtree(transient)
+            return orig_by_binding(*a, **kw)
+
+        monkeypatch.setattr(census, "by_binding", _syncing)
+        res = asyncio.run(
+            close_task.stop_generation(
+                None,
+                "cc-rescan-clean",
+                1,
+                witness=witness,
+                run_scope=None,
+                reason="close",
+                stop_grace_s=2.0,
+                kill_grace_s=1.0,
+                proc=proc_root,
+            )
+        )
+        assert calls == 2
+        assert res["status"] == "orphans_ended"
+        assert res["code"] is None
+        assert res["pids"] == [child.pid]
+        assert res["unknown_proc_entries"] == []
+        child.wait(timeout=5)
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)

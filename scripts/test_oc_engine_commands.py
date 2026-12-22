@@ -212,7 +212,8 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
         "oc-workflowy-tab.timer",
         "oc-windows-watch.timer",
     ):
-        assert ["sudo", "-n", "systemctl", "enable", "--now", timer_name] in cmds
+        assert ["sudo", "-n", "systemctl", "enable", timer_name] in cmds
+        assert ["sudo", "-n", "systemctl", "enable", "--now", timer_name] not in cmds
     # The root cgroup-namespace boot pin rides the one install path: tee + chmod, then enable --now after daemon-reload.
     pin = str(tmp_path / "oc-cgroup-ns-pin.service")
     assert ["sudo", "-n", "tee", pin] in cmds and ["sudo", "-n", "chmod", "0644", pin] in cmds

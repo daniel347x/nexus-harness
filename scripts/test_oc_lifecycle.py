@@ -2197,3 +2197,61 @@ def test_stop_act_opencode_mail_and_settlement_serialization(
     external.recent["ses_settle_first"] = [{"info": {"time": {"created": int((NOW + 350) * 1000)}}}]
     _pass(lifecycle, store, now=NOW + 360)
     assert (_row(store, "ses_settle_first")["live_state"], _row(store, "ses_settle_first")["ended_by_act"]) == ("running", False)
+
+
+def test_distinct_stop_not_known_fault_codes_do_not_collide(
+    lifecycle, store, child, monkeypatch,
+):
+    """[ap:NW7P8Q] Item 2B: host_unreachable and proc_entries_unreadable get distinct keys while repeats deduplicate."""
+    _seed(store, "cc-collide", engine="claude", child=child, activity=NOW - 10_801)
+    monkeypatch.setattr(oc_client, "oc_get", lambda path, *a, **kw: {})
+
+    mode = {"step": "host_down"}
+
+    class _Host:
+        def call(self, method: str, **params: Any) -> dict[str, Any]:
+            assert method == "close_session"
+            if mode["step"] == "host_down":
+                raise oc_backend.SeatError(
+                    "❌ no Claude host at /tmp/opencode/cc-1000/host.sock (ConnectionRefusedError).",
+                    oc_backend.EXIT_NO_HOST,
+                )
+            return {
+                "status": "not_known",
+                "code": "proc_entries_unreadable",
+                "reason": "close",
+                "pids": [child.pid],
+                "scope": "identity_carrying_only",
+                "detail": "not known (unreadable same-user /proc entries)",
+                "unknown_proc_entries": [
+                    {"pid": 2707136, "step": "environ", "error": "PermissionError: [Errno 13] Permission denied"},
+                ],
+            }
+
+    host = _Host()
+    key_host = "lifecycle-unsettled:cc-collide:3:stop_not_known:host_unreachable"
+    key_proc = "lifecycle-unsettled:cc-collide:3:stop_not_known:proc_entries_unreadable"
+
+    # Pass 1: host unreachable -> files host_unreachable notice (Core marks stopped, child stays alive).
+    ledger1 = lifecycle.run_pass(store, env={}, host=host, now=NOW)
+    assert key_host in ledger1["desk"]
+    assert len(_desk_items(store, key_host)) == 1
+
+    # Pass 2: host returns, Phase 1 reconciles running, Phase 2 hits proc_entries_unreadable -> distinct notice!
+    mode["step"] = "proc_unreadable"
+    ledger2 = lifecycle.run_pass(store, env={}, host=host, now=NOW + 300)
+    assert "cc-collide" in ledger2["reconciled"]
+    assert key_proc in ledger2["desk"]
+    assert len(_desk_items(store, key_proc)) == 1
+
+    # Pass 3: repeated proc_entries_unreadable deduplicates without creating a third notice.
+    ledger3 = lifecycle.run_pass(store, env={}, host=host, now=NOW + 600)
+    assert key_proc in ledger3["desk"]
+
+    all_rows = store.read(
+        'SELECT key, kind, sender, "to", body FROM messages WHERE key LIKE ? ORDER BY id ASC',
+        ("lifecycle-unsettled:cc-collide:3:%",),
+    )
+    assert [row["key"] for row in all_rows] == [key_host, key_proc]
+    assert "ConnectionRefusedError" in all_rows[0]["body"]
+    assert "proc_entries_unreadable" in all_rows[1]["body"]
