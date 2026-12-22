@@ -926,7 +926,7 @@
   //   id=opc-pane@readAloudPlayer,
   //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
-  //   comment=One generation-pinned audio/load/timeline owner with bounded URLs, ticket-scoped waitingPlay, source-bound dur()/resumeOffset(), synchronous audio.load() on ended/error reset, explicit per-request voice, and honest event-only recovery. Zero-offset play skips metadata wait ([ap:4CSY6G]) and skips currentTime on new src; load(i)===null fails cleanly; -10s/+10s clamp cleanly. Pause close recovery and playlist intent retain their owners; only genuine body completion reaches playlist policy.,
+  //   comment=One generation-pinned audio/load/timeline owner with bounded URLs, ticket-scoped waitingPlay, source-bound dur()/resumeOffset(), synchronous audio.load() when the source ended or failed or never loaded, explicit per-request voice, and honest event-only recovery. Zero-offset play skips metadata wait ([ap:4CSY6G]) and skips currentTime on new src; load(i)===null fails cleanly; -10s/+10s clamp cleanly. Pause close recovery and playlist intent retain their owners; only genuine body completion reaches playlist policy.,
   // ]
   function createPlayer(view, item) {
     const audio = view.audio, count = () => item.chunks.length;
@@ -951,8 +951,13 @@
     const startOf = i => { let t = 0; for (let j = 0; j < i; j++) t += length(j); return t; };
     const total = () => startOf(count());
     const currentSource = () => P.audible === P.index && audio.src === P.loaded.get(P.index)?.url;
+    // The source failed or never loaded, so only a fresh load brings its sound back. The element answers, because its
+    // play event means play was asked for, not that sound began ([ap:CGDBS0]).
+    const unloaded = () => !!audio.error || audio.readyState === 0;
     const resumeOffset = () => (currentSource() && !P.switching && Number.isFinite(audio.currentTime) && audio.currentTime > 0 ? audio.currentTime : Math.max(0, P.offset));
     const position = () => startOf(P.index) + resumeOffset();
+    // A switch still fetching its part plays by itself when that lands. One stuck on a source that never loaded does not.
+    const arriving = () => waiting() || (P.switching && !(currentSource() && unloaded()));
     function measure() {
       if (!currentSource() || audio.readyState < 1 || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
       const chunk = item.chunks[P.index], entry = P.loaded.get(P.index);
@@ -1024,9 +1029,9 @@
         // Pre-swap past() checks strictly index i's own metadata, never audio.duration from the previous source.
         const preDur = known(i) || entry.seconds;
         if (preDur && offset >= preDur && i + 1 < count()) return playFrom(i + 1, offset - preDur, play);
-        const wasEnded = !!audio.ended, hasError = !!audio.error, srcChanged = audio.src !== entry.url;
+        const wasEnded = !!audio.ended, srcChanged = audio.src !== entry.url;
         if (srcChanged) { P.audible = i; audio.src = entry.url; }
-        const needLoad = (srcChanged && wasEnded) || forceReload || (!srcChanged && (wasEnded || hasError));
+        const needLoad = (srcChanged && wasEnded) || forceReload || (!srcChanged && (wasEnded || unloaded()));
         if (needLoad) { P.audible = i; try { audio.load?.(); } catch (_) {} }
         // A normal block starts at zero. Calling play first lets WebKit activate loading in the background; waiting
         // for loadedmetadata first can leave an ended element with no new play request at all ([ap:4CSY6G]). Nonzero
@@ -1141,13 +1146,11 @@
         throw error;
       }
     }
-    // The source failed or never loaded, so only a fresh load brings its sound back. The element answers, because its
-    // play event means play was asked for, not that sound began ([ap:CGDBS0]).
-    const unloaded = () => !!audio.error || audio.readyState === 0;
     // A switch in progress (a skip waiting for its part's synthesis) owns what plays next, not the old part's end.
     const wants = () => (P.switching || P.interrupted ? P.intent : P.held ? P.held.play : P.playing || P.ended || !audio.src);
     const ended = () => {
-      // The element says whether this part ended. The state set below (switching, held or no intent) stops a second end event.
+      // The element says whether this part ended. Moving on resets that, or sets switching, held or no intent, so a second
+      // end event does nothing.
       if (P.destroyed || P.switching || P.held || !P.intent || !audio.ended || !currentSource()) return;
       if (P.index + 1 < count()) run(playFrom(P.index + 1));
       else if (P.more) hold(true);
@@ -1181,8 +1184,8 @@
       view.interruptCue?.();
       P.intent = true; P.interrupted = null;
       if (P.held) { P.held.play = true; view.status('Waiting for the next part of the rewrite…'); view.paint(); return; }
-      if (P.switching || waiting()) { view.paint(); return; }
-      if (P.playing && !audio.paused && !audio.ended) return;
+      if (arriving()) { view.paint(); return; }
+      if (P.playing && !audio.paused && !audio.ended && !unloaded()) return;
       if (P.ended) return run(playFrom(0, 0, true, false, null, null, true));
       if (audio.ended && currentSource()) {
         if (P.index + 1 < count()) return run(playFrom(P.index + 1, 0, true));
@@ -1202,7 +1205,7 @@
     //   comment=Event-driven recovery only (visibilitychange, pageshow, audioSession interrupted->active): advances an ended current source, reloads a source that is not set, failed or never loaded (readyState 0) at resumeOffset(), or resumes an interrupted paused source at its current position. No timer replay, no producer restart, and never overrides Pause or Stop.,
     // ]
     function recover() {
-      if (P.destroyed || !P.intent || P.ended || P.held || P.switching || waiting() || P.recovering === P.ticket) return;
+      if (P.destroyed || !P.intent || P.ended || P.held || arriving() || P.recovering === P.ticket) return;
       if (audio.ended && currentSource()) return ended();
       if (!audio.paused && !P.interrupted && !unloaded()) return;
       const work = !currentSource() || unloaded()
@@ -1267,8 +1270,7 @@
       jump(i) {
         view.interruptCue?.();
         const target = Math.max(0, Math.min(count() - 1, i));
-        const forceReload = P.loaded.get(target)?.url === audio.src && (audio.ended || unloaded());
-        run(playFrom(target, 0, true, true, null, null, forceReload));
+        run(playFrom(target, 0, true, true));
       },
       rate(r) { audio.defaultPlaybackRate = audio.playbackRate = r; },
       destroy() {

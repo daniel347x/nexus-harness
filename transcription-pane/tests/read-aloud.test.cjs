@@ -871,12 +871,15 @@ function skipRig({ seconds = [30, 30, 30], header = seconds, chars = null, held 
   return { player, audio, statuses, failures, fetched, release: (i, error) => release.get(i)(error), item };
 }
 
-// Dan's iPhone went silent after the first part. A part whose load hangs must come back on Play, on a tap of that same
-// part and on returning to the page, not only on a tap of another part ([ap:CGDBS0] Finding 1).
-for (const [control, press] of [
+// Dan's iPhone went silent after the first part. A part whose load hangs must come back on every control, not only on a
+// tap of another part ([ap:CGDBS0] Finding 1, [ap:NY3S3U]).
+for (const [control, press, at = 0] of [
   ['Play', player => { player.toggle(); player.toggle(); }],
+  ['Play on the lock screen', player => player.resume()],
   ['a tap on that part', player => player.jump(1)],
   ['returning to the page', player => player.recover()],
+  ['+10 s', player => player.skip(10), 10],
+  ['the seek bar', player => player.seek(45), 15],
 ]) test('a part that never starts is loaded again by ' + control, async () => {
   const r = skipRig();
   r.player.start(); await settle();
@@ -884,8 +887,22 @@ for (const [control, press] of [
   assert.deepEqual([r.player.index, r.audio.paused, r.audio.readyState], [1, false, 0]);  // asked to play, no sound
   r.audio.hang = false; press(r.player); await settle();
   assert.deepEqual([r.player.index, r.audio.paused, r.audio.readyState, r.player.playing], [1, false, 1, true]);
+  assert.equal(r.audio.currentTime, at);
   assert.equal(r.statuses.at(-1), 'Playing part 2 of 3');
   assert.deepEqual(r.failures, []);
+  r.player.destroy();
+});
+
+for (const [control, press] of [
+  ['Play', player => { player.toggle(); player.toggle(); }],
+  ['returning to the page', player => player.recover()],
+]) test('a skip whose own load hangs is taken up again by ' + control + ', at the place skipped to', async () => {
+  const r = skipRig();
+  r.player.start(); await settle();
+  r.audio.hang = true; r.player.skip(40); await settle();
+  assert.deepEqual([r.player.index, r.audio.readyState], [1, 0]);
+  r.audio.hang = false; press(r.player); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.audio.paused, r.player.playing], [1, 10, false, true]);
   r.player.destroy();
 });
 
@@ -3247,7 +3264,7 @@ function u60Playlist(rig, here, next, commands, { kind = 'items', prepare = true
     state: () => ({ position: 1, count: next ? 2 : 1, previous: false, next: !!next,
       more: kind === 'rounds' ? (next ? 1 : 0) : null, upcoming: next ? rig.api.itemKey(next) : null,
       labels: { previous: kind === 'items' ? '◂ Previous' : null,
-        next: kind === 'items' ? (next ? 'Next ▸' : 'End of the list') : (next ? 'Next unread · 1 more' : 'No more unread'),
+        next: kind === 'items' ? (next ? 'Next ▸' : 'End of the list') : (next ? 'Next unread · 1 more' : 'Next unread'),
         markNext: kind === 'rounds' ? '✓ Read & next' : null } }),
     ...(prepare ? { prepare: () => next } : {}),
     go({ direction, mark, open }) {

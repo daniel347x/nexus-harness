@@ -397,9 +397,9 @@
     // ✓ Read & next on B -> marks B (never re-marking A!), opens C
     q('.ra-read-next').click();
     await until(() => opcReadAloud.current?.spec?.message === 'msg-C' && opcReadAloud.current?.player, 'Player advanced to C');
-    check('B -> C marks B (not A), disables Next unread as No more unread, and omits below count on C',
+    check('B -> C marks B (not A), keeps Next unread tappable without a count, and omits below count on C',
       F.markPosts.length === 2 && F.markPosts[1].subject === 'turn:' + F.sid1 + '@msg-B' &&
-      q('.ra-next-unread').textContent === 'No more unread' && q('.ra-next-unread').disabled &&
+      q('.ra-next-unread').textContent === 'Next unread' && !q('.ra-next-unread').disabled &&
       !F.cuePosts.at(-1).includes('more unread below'));
 
     // ✓ Read & next on C -> marks C and says All read
