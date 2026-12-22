@@ -22,7 +22,7 @@ flowchart TB
     end
 
     subgraph ENGINES["Three-Engine Native Fork & Launch Mechanics (H4 C2b · H6)"]
-        CL_AG["Claude Code (host.py · launch.py · H6) & Antigravity (antigravity.py)<br/>whole-conversation native fork on host · kernel SO_PEERPIDFD peer attestation (H4 C2b)<br/>H6 sealed one-shot Claude writer (one_shot_future / writer_result)<br/>Claude admission via F1 X1 (cap 50, D5 quota, fork limit 12)<br/>Neon admission via F3 X1 (neon_gate.require_open) + background_seat_policy"]
+        CL_AG["Claude Code (host.py · launch.py · H6) & Antigravity (antigravity.py)<br/>whole-conversation native fork on host · kernel SO_PEERPIDFD peer attestation (H4 C2b)<br/>H6 sealed one-shot Claude writer (one_shot_future / writer_result)<br/>Claude admission via F1 X1 (cap 50, D5 quota, fork limit 12)<br/>Neon admission via F3 X1 (neon_gate.require_open)"]
         OC_FK["OpenCode (oc_client.oc_fork -> POST /api/session/ID/fork)<br/>forks at explicit --before <calling messageID> from oc_self_fork plugin tool (no implicit cut guessing)<br/>native fork projects parent_id=NULL, fork_session_id=parent & copies instructionEntries"]
     end
 

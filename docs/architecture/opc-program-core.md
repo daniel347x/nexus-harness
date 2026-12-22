@@ -81,13 +81,13 @@ flowchart TB
     subgraph TX["Birth & Resume Transactions (sessions.py + F1)"]
         S_START["sessions.start (rejects row in core_row; Rule 7 requires F1 on Claude/manager_fork)<br/>runs X1(phase='gate', mode='start'), inserts 43 core cols,<br/>calls X1(phase='record', mode='start', start_args) in same tx"]
         S_NEXT["sessions.next_generation (Claude/Neon resume)<br/>X1(mode='resume') reads immutable existing['row'] via Room.session(..., tx=tx, live=False); never writes row"]
-        F1_OK["F1 fillers.py (AFTER)<br/>1) phase='gate' (mode='start'): validates non-empty trimmed row across all 3 engines<br/>2) _record_f1_session_columns (mode='start'): writes row & context_target across all 3 engines<br/>3) mode='resume' (X1): reads sessions.row via Room.over(store) on active tx (F1 registers X1/X4 initialize/X13; X3/X4 send/X15 deleted)"]
+        F1_OK["F1 fillers.py (AFTER)<br/>1) phase='gate' (mode='start'): validates declared codebook row against config/allocator-providers.json rows across all 3 engines<br/>2) _record_f1_session_columns (mode='start'): writes row & context_target across all 3 engines<br/>3) mode='resume' (X1): reads sessions.row via Room.over(store) on active tx (F1 registers X1/X4 initialize/X13; X3/X4 send/X15 deleted)"]
     end
 
     subgraph CONS["Single Read API (Room) & Consumers (After)"]
         ROOM["room._project_session_core -> Room._project_session_view<br/>Room.session / running_sessions / stopped_sessions / sessions + Room.messages<br/>non-secret current facts include row, app_act, live_state, last_activity_at and the cause helper"]
         OPT["oc_optimizer (cmd_start / cmd_resume / program_status) & optimizer/store.py<br/>enforce sessions.row == ANALYST.{wallclock,tower,veto}<br/>-> new Claude/OpenCode/Neon seats persist row; pre-fix NULL rows stay honestly refused"]
-        CLI_INFO["oc_seat.cmd_info (projects row beside role)<br/>oc_room / oc_telemetry / background_seat_policy / F1 X1 (all via Room)"]
+        CLI_INFO["oc_seat.cmd_info (projects row beside role)<br/>oc_room / oc_telemetry / F1 X1 (all via Room)"]
     end
 
     P_FWD --> SE

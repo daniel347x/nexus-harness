@@ -459,7 +459,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- --no-wait returns after committing M1 without observing its delivery. Delivery observation is separate from completion and from reading the Result.',
-              '- --row CODE is optional classification for usage records; declared row codes live in config/allocator-providers.json under background_work.rows (list them with `oc.sh seat rows`).',
+              '- --row CODE is optional classification for usage records; declared row codes live in config/allocator-providers.json under rows (list them with `oc.sh seat rows`).',
               '- --socket is required for an ordinary quick worker. A receipt that does not supply a first-input M number does not authorize inventing one or restoring a completion command.',
               '- Which engine a worker runs on is its Room-recorded `engine`: `claude`, `antigravity` or `opencode`, not the prefix of its agent or session id. Fresh starts use the shared `oc_backend.backend_for` router: catalog backend pins, native Antigravity aliases, the model reference and the configured Claude backend select the route. Read the actual recorded engine; an agent name alone is not a universal engine rule.',
               '- A worker starts its own [[helper|helpers]] the same way, with `--parent-seat ‹its own id›`. A helper never starts helpers.',
@@ -3965,7 +3965,7 @@ window.opcHelpContent = {
           {
             id: 'ps-f-test', cat: 'ib-record', name: 'Wall-clock optimizer', small: true, tag: 'clock mode, every few hours',
             in: 'Looks across the whole program for shorter wall-clock time: primary work, tests and fixtures, reading, hand-overs, audits, seats and the Conductor itself. It rewrites the one hot list and sends its Act-now rulings to the Conductor, beside ongoing work without holding up the next worker.',
-            lives: 'A frontier request from the current Room `wallclock_optimizers` ladder or another frontier seat explicitly authorized for the program; the actual exclusions, closures and background-role rules still apply.',
+            lives: 'A frontier request from the current Room `wallclock_optimizers` ladder or another frontier seat explicitly authorized for the program; the actual exclusions and closures still apply.',
             back: 'The Universal template [ap:CDRDBM] §7 and WALL-CLOCK OPTIMIZER [ap:3XGMY1], clock mode; the seat-ladders page [ap:UM3CSW] is a one-way display.',
           },
           {

@@ -3848,7 +3848,7 @@ the existing note and accepted blocks recoverable; the in-flight request is trac
 quiet restarts.
 
 **OpenCode route:** `note_writer.write` also accepts an explicit `provider/model` and effort, calling the
-stateless `POST /api/experimental/generate/text` directly through `backend_for` and `background_seat_policy`
+stateless `POST /api/experimental/generate/text` directly through `backend_for`
 with no tools, MCP, session or transcript. This public route returns text only (usage, account, and native
 cancellation receipt remain unavailable, and the model is labelled requested rather than independently
 echoed), failing loudly on errors.

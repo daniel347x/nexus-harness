@@ -287,8 +287,8 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
 ## The codebook row of a seat (`--row`)
 
 A start can record the codebook row the session fills (`sessions.row` in `engine.sqlite3`). The closed code list is
-`config/allocator-providers.json` `background_work.rows`; run `oc.sh seat rows` (`--json` for JSON) to print every
-declared code and its foreground/background flag. Optional `--row CODE` on `oc_seat quick | dispatch | fork`,
+`config/allocator-providers.json` `rows`; run `oc.sh seat rows` (`--json` for JSON) to print every
+declared code. Optional `--row CODE` on `oc_seat quick | dispatch | fork`,
 `quick --fork-self` and `oc_quick` sets it explicitly (e.g. `--row RESEARCH.measure`); an unknown code is refused
 before anything starts. `oc.sh room` (`Room.session`) reads the stored row and role across OpenCode, Claude and
 Antigravity.
@@ -1415,11 +1415,11 @@ Destination 2 retires the separate `#mgr-watch` role, background timer shells, c
 
 > Reconciled against joined `O1` (`scripts/oc_standing.py`, `oc-standing-recover.{service,timer}`, `oc-check-in.{service,timer}`), `O2` (`scripts/oc_managers.py`), `O9` (`scripts/oc_tripwire.py`), and Unit 4 (`scripts/oc_engine.py`, `scripts/engine/capture.py`) at `d2/part2 @ c0d11e6e1` (active Unit 4 Chain 1 seam on `oc_engine.py` and `windows_duties.py`).
 
-The primary, inbox, desk and allocator are the four standing roles declared in `config/standing_roles.toml` (`scripts/oc_standing.py`, Unit 8 `O1`). All live standing state lives in `engine.sqlite3` via `Room`, core `sessions`/`messages` writers, `operations` stand-down (`N-1`) and program-wait (`N-2`) tables, F5 deadlines, Unit 6 `choose_seat` / `background_seat_policy` (Neon is forbidden for declared background work in `config/allocator-providers.json` `background_work`, including direct `--agent` and `--to agy-…` overrides; the human primary Manager is adopted, not started as a background role), and U2-P5 start/close helpers. Launch instructions for inbox, Desk and allocator require a no-argument `context_status` call after the initial `oc.sh checkin` and between batches during a long pass. At the reported target, the holder finishes the coherent item, covers only handled inputs and uses `oc.sh standing hand-over ROLE --carry FILE` before another batch. This is existing self-handover advice, not automatic context eviction; the primary and existing recovery and cutoff rules are unchanged.
+The primary, inbox, desk and allocator are the four standing roles declared in `config/standing_roles.toml` (`scripts/oc_standing.py`, Unit 8 `O1`). All live standing state lives in `engine.sqlite3` via `Room`, core `sessions`/`messages` writers, `operations` stand-down (`N-1`) and program-wait (`N-2`) tables, F5 deadlines, Unit 6 `choose_seat`, and U2-P5 start/close helpers. Launch instructions for inbox, Desk and allocator require a no-argument `context_status` call after the initial `oc.sh checkin` and between batches during a long pass. At the reported target, the holder finishes the coherent item, covers only handled inputs and uses `oc.sh standing hand-over ROLE --carry FILE` before another batch. This is existing self-handover advice, not automatic context eviction; the primary and existing recovery and cutoff rules are unchanged.
 
 - **Kept `oc.sh standing` verbs (6):**
   - `oc.sh standing holder [ROLE] [--json]`: shows current holder(s) for `primary`, `inbox`, `desk`, `allocator` with seat number, session, deadline, and stand-down facts.
-  - `oc.sh standing hand-over ROLE [--to SESSION] [--number N] [--carry FILE|-] [--agent AGENT] [--dry-run] [--json]`: seats an existing (`--to`) or freshly started session into `ROLE` (using Unit 6's `choose_seat` and `config/standing_roles.toml`, refusing Neon for declared background work), closes the outgoing holder atomically (`handoff_close_outgoing=True`) and stops its engine via I-8.
+  - `oc.sh standing hand-over ROLE [--to SESSION] [--number N] [--carry FILE|-] [--agent AGENT] [--dry-run] [--json]`: seats an existing (`--to`) or freshly started session into `ROLE` (using Unit 6's `choose_seat` and `config/standing_roles.toml`), closes the outgoing holder atomically (`handoff_close_outgoing=True`) and stops its engine via I-8.
   - `oc.sh standing recover [--role ROLE] [--dry-run] [--json]`: evaluates and recovers eligible dead/unseated recoverable roles (`inbox`, `desk`, `allocator`); sole scheduled owner is `job:oc-standing-recover` (`oc-standing-recover.{service,timer}`). Stopped roles carrying a matching seat-number stand-down are left alone.
   - `oc.sh standing stop ROLE [--json]`: closes the current holder of a recoverable role (`inbox`, `desk`, `allocator`) and records a seat-number-scoped stand-down (`N-1`).
   - `oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]`: sets, clears (`--clear`), or lists Dan-waits-on marks (`N-2`, `operations.program_waits`, `role:primary` writes; displayed on `oc.sh managers`'s `Dan waits on:` line; preserved across lead `--done` `F8 X5` and non-primary auto/lead seals so `role:inbox` sees it at the 5-minute `X14` boundary, and cleared only by `role:primary` `--clear` or `role:primary`/`app:*` `F8 X7` seal).
@@ -1952,17 +1952,6 @@ the socket through Core Mail with steering delivery. A close-requested session r
 For both start and resume, `--socket "[ap:PARENT]"` is required when Room.program has no recorded `notes_ap`;
 otherwise that recorded pointer supplies the parent. Supply an actual permitted parent, never an inferred one.
 
-`background_seat_policy` enforces Dan's Neon background exclusion independently of posture and editable or
-cached ladders for the inbox, allocator, watch, non-Desk memory seats, engine daily pass,
-boom finder, sealed writers and background/tool-mode helpers of those excluded roles, with every classification declared in
-`config/allocator-providers.json` `background_work`; other model families remain subject only to their existing rules.
-Boom answerers (`MGR_TOOL.boom`, `oc_view.answer`) and wall-clock optimizers,
-Towers, vetoes, and the scheduled once-over (`ANALYST.wallclock`, `ANALYST.tower`, `ANALYST.veto`) are allowed on Neon again (Dan, 2026-12-11;
-both sides of the Tower may run on Neon), counted as host `job` sessions by `oc.sh neon_switch quiet`/`drain` and
-skipped to the next open rung whenever the H2 start gate is closed.
-Retained background Neon executions cannot create a new resume/load generation. Ordinary program workers,
-Conductors and Dan's own Manager conversation are not banned.
-
 For a Neon account switch, `oc.sh neon_switch quiet [--json]` is the machine's quiet reading (`census.agy_processes`,
 via host `health(neon_quiet=true)` with a 10 s local `/proc` fallback when the host does not answer): it checks every
 exact `comm == "agy"` process across all users, every host-user descriptor on the shared Neon login file (naming the
@@ -1976,9 +1965,8 @@ exists. Full switch control
 
 - `start "[ap:ROOT]" [--mode clock|tower|veto] [--socket "[ap:PARENT]"] [--hot-list "[ap:H]"] [--note-file F] [--agent A] [--dry-run]`:
   enforces core program-authority preflight (`program:[ap:P]`, `role:primary`, or attested open non-legacy `desk-run`;
-  standing `role:desk` excluded), reads Neon background admission solely through
-  `background_seat_policy.neon_allowed`, checks `engine.neon_gate.require_open` before socket capture when Neon is
-  allowed, and selects a seat through `oc_seat_posture.choose_seat(..., prefer_quick=True)` over `wallclock_optimizers`
+  standing `role:desk` excluded), checks `engine.neon_gate.require_open` before socket capture,
+  and selects a seat through `oc_seat_posture.choose_seat(..., prefer_quick=True)` over `wallclock_optimizers`
   (`clock`/`tower`) or `side_channel_veto` (`veto`); refuses exit 3 with zero socket written when the ladder is absent
   (`unmapped_role`) or exhausted (`ladder_exhausted`). In `clock` mode (default), refuses while an unreleased
   `ANALYST.wallclock` pass runs (exit 2), clears an active skip (`skip_clear`), builds the digest, writes
@@ -2016,9 +2004,8 @@ exists. Full switch control
   `job:oc-optimizer`): checks `Room.open_sessions()` for `started_by_job == 'job:oc-optimizer'` — exits 0 if open `< 1h`,
   or if `>= 1h` closes the session via listed-job `sessions.request_close` + engine stop with exact recorded generation and
   sends one act-2 `optimizer-timed-out:<sid>` notice to `role:primary`. Otherwise requires `>= 2` open `Room.programs()`,
-  resolves `role:primary`'s recorded `socket`, reads Neon background admission solely through
-  `background_seat_policy.neon_allowed` (`ANALYST.wallclock`, `oc_optimizer.fleet`) + conditional pre-capture
-  `engine.neon_gate.require_open`, chooses via `oc_seat_posture.choose_seat(..., prefer_quick=True)` on
+  resolves `role:primary`'s recorded `socket`, checks `engine.neon_gate.require_open` before socket capture,
+  chooses via `oc_seat_posture.choose_seat(..., prefer_quick=True)` on
   `wallclock_optimizers` (exiting 0 waiting with zero socket when exhausted), captures its socket beneath `role:primary`'s
   socket, and launches in-process via attested `oc_seat.cmd_quick` with `agent=None, socket=socket_ap, program=None, ladder=‹resolved SeatChoice.ladder›, row="ANALYST.wallclock"`
   (`socket_ap` is the captured pass socket; the call stamps `requested_ladder`/`requested_rung` and walks admission refusals). The once-over concludes with
@@ -2087,7 +2074,7 @@ LEVEL is low, medium, high, xhigh or max. Birth records the caller's chosen EXCL
 seeded launch requires the kind already recorded by the birth act. Resume uses the existing program.
 
 **Quick launch checks, creation order and flags (`oc.sh quick`):** everything is checked before the first write —
-The optional `--row` codebook code (`config/allocator-providers.json` `background_work.rows`),
+The optional `--row` codebook code (`config/allocator-providers.json` `rows`),
 required `--exclusions` and `--authority` or `--authority-file`, non-empty `--job` file (becomes the verbatim job note),
 `--route {fork,fresh,scouted}` (on `fork`, `--fork-from` names the Manager's own session id and
 `--before` defaults to the first message after its latest user message so the fork holds Dan's request and none of the
@@ -2139,9 +2126,7 @@ provider meter readings (not a seat-selection cache or derived-band authority). 
 selects among candidate DeepSeek subscription pools **by room left** directly from each candidate pool's live provider
 usage answer (failed or partial reads are `not known`, never free capacity), honoring `Room.allocator(program)`
 `closed_families`, `programs.excluded_families`, and the declared ladders (`alloc_ladders` / `alloc_ladder_rungs`).
-Background admission uses `background_seat_policy` (`neon_allowed` / `check_launch` over
-`config/allocator-providers.json`'s `background_work` table plus one-hop parent/fork-source `seat` and `row`, zero
-dedicated DB table). Kimi's R17 gate counts running OpenCode rows (`Room.running_sessions`) for its pool inside the start transaction against the
+Kimi's R17 gate counts running OpenCode rows (`Room.running_sessions`) for its pool inside the start transaction against the
 declared concurrency limit; stopped rows are excluded. Resuming a stopped OpenCode session rechecks the stored birth pool.
 Dan's three protections (Claude cap 50, D5 quota admission, Manager fork limit 12) are read
 from `scripts/.oc_config.json` at the start act. OpenRouter cash is closed at C7 under Dan `[ap:IS1M0D]`. See

@@ -11,7 +11,7 @@ Subscription meters follow their provider-owned readers. The `oc_usage_api.py` a
 ```mermaid
 flowchart TB
     subgraph CONFIG["Static Provider, Pricing & Account Registry Authority (A4)"]
-        PROV["config/allocator-providers.json + scripts/allocator_providers.py<br/>exact model_entry · call_families · background_work · pool_start_gate ·<br/>route_providers · extract_structured_refusal_code"]
+        PROV["config/allocator-providers.json + scripts/allocator_providers.py<br/>exact model_entry · call_families · rows · pool_start_gate ·<br/>route_providers · extract_structured_refusal_code"]
         PRICE["allocator_providers.resolve_catalog_cost(model_id) + oc_provider_check.py<br/>direct catalog fetch · exact-id pricing lookup ONLY · agent_catalog only · loud --live<br/>(zero -fast stripping or dated-family proxies)"]
         ENROLL["oc_subscriptions.py (snapshot | use | enroll · R16 directory-locked enroll)<br/>fixed ~/.config/opencode-companion/subscriptions.json<br/>oc_chatgpt_accounts.py (use | list | status · R18 3-step switch; zero verification turn)"]
     end
