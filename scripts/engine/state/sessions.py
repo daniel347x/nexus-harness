@@ -1411,7 +1411,7 @@ def begin_opencode_model_switch(
 #   id=engine.state.sessions@complete_opencode_model_switch,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode two-tx model switch Tx2: writes requested_* and validated canonical effort (or NULL) strictly on 2xx succeeded=True for an unclosed OpenCode session, leaving NULL on any failure. The CAS matches the logical-open predicate, so a closed (flag or everyday) row is never updated; idle stays eligible.,
+#   comment=OpenCode model switch Tx2: when succeeded is true, validate optional canonical effort and update requested_* and effort for the exact OpenCode row. The predicate checks id and engine only, so stopped rows remain eligible. A false succeeded value returns updated=False without writing.,
 # ]
 def complete_opencode_model_switch(
     tx: Any,
@@ -1423,7 +1423,7 @@ def complete_opencode_model_switch(
     requested_rung: str | None = None,
     effort: str | None = None,
 ) -> dict[str, Any]:
-    """Tx2 of OpenCode model switch: record `requested_*` and validated canonical `effort` on 2xx, else keep NULL."""
+    """Tx2: record `requested_*` and canonical `effort` when succeeded is true; otherwise write nothing."""
     if not succeeded:
         return {"updated": False}
     if effort is not None:
@@ -2159,7 +2159,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Covering-stop CAS preserves coverage, stop_note, lead stance and stop-done notices, quick auto-seal, generation fencing and X5. A changed card touches monotonic activity; a closing card records an act stop through X22 in the same transaction. Closing done retires a held lead's waiting program-seat gone ring; seal keeps its sealed return. Already-covered retries write nothing.,
+#   comment=Covering-stop CAS preserves coverage, stop_note, lead stance and stop-done notices, quick auto-seal, generation fencing and X5. A changed card touches monotonic activity; a closing card records an act stop through X22 in the same transaction before X5. Closing done retires a held lead's waiting program-seat gone ring; seal keeps its sealed return. Already-covered retries write nothing.,
 # ]
 def stop(
     store: Any,
@@ -2175,7 +2175,7 @@ def stop(
     now: float | None = None,
     poll_interval: float = 0.02,
 ) -> dict[str, Any]:
-    """Record coverage and outcome atomically, discharging a closing lead's done ring after park.
+    """Record coverage and outcome atomically, retiring a closing done lead's gone ring after its act stop.
 
     Preserve the current last-stop note, quick seal's ring return, and total no-op covered retries.
     """
@@ -2450,8 +2450,8 @@ def stop(
                 entry_point="sessions.stop.auto_seal",
             )
 
-        # 4. Own close (--close or close_on_done=1 at --done) is an everyday park, committed before the engine stop;
-        # skipped when Step 3 sealed (the seal wrote the flag, and park refuses a flagged row).
+        # 4. Own close (--close or close_on_done=1 at --done) records an act stop and its receipt before engine actuation;
+        # skipped when Step 3 sealed, since the seal owns its member stops and receipts.
         own_park: dict[str, Any] | None = None
         sealed_in_step_3 = seal_answer is not None and bool(seal_answer["sealed"])
         if closing_self and not sealed_in_step_3:
@@ -2468,7 +2468,7 @@ def stop(
                 (f"gone:{caller_seat}:{caller}",),
             )
 
-        # 5. X5 last so F5 R35b-2 sees close_requested_at and F8 CH-W sees holds_seat == 0 on sealing stops.
+        # 5. X5 runs after the own act stop or quick seal, with owes_work read from the resulting transaction state.
         still_owes = owes_work(tx, caller)
         for _piece, hook in exts.hooks_for("X5"):
             hook(
@@ -2838,7 +2838,7 @@ def recovery_work(
 #   id=engine.state.sessions@next_generation,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Advance a drained or boot-proved Claude/Neon generation with existing X11, cwd/effort and X1 caps. Read deletion and coverage through Room.purge. The stored cause selects ordinary wake versus X20 crash recovery; only crashes get the recovery ledger. deaf_replacement=True (requires recovery=True and host-proved live_replacement=True) is the non-crash branch for a host-proved live deaf generation: no X20, no recovered_generations row, standing seats kept. Preserve carries, spool drain, running state and monotonic activity.,
+#   comment=Advance a drained or boot-proved Claude/Neon generation with existing X11, cwd/effort and X1 caps, invoking the X1 resume gate before the generation update. Read deletion and coverage through Room.purge. The stored cause selects ordinary wake versus X20 crash recovery; only crashes get the recovery ledger. deaf_replacement=True (requires the attested recovery peer and host-proved live_replacement=True) is the non-crash branch for a host-proved live deaf generation: no X20, no recovered_generations row, standing seats kept. Preserve carries, spool drain, running state and monotonic activity.,
 # ]
 def next_generation(
     tx: Any,
@@ -2861,7 +2861,7 @@ def next_generation(
     attested_peer: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Advance a Claude or Neon session to `expected_generation + 1` inside `tx`."""
+    """Advance a Claude or Neon session to `expected_generation + 1` inside `tx` after its existing resume gate."""
     from . import messages
 
     if attested_peer is not None and attested_peer != "job:oc-session-recover":
@@ -3012,12 +3012,12 @@ def next_generation(
 
     new_gen = expected_generation + 1
 
-    # Crash-recovery mechanics (the X20 gate and X1-record recovered_generations) apply to unparked rows only: the
-    # recovery job waking an idle park is the non-crash wake, not a crash recovery (spec [ap:8A9S5O] rev 14).
+    # Only automatic recovery without an act-stop cause or deaf replacement uses the crash caller and X20.
+    # Ordinary wakes and manual resumes pass no crash caller to X1.
     crash_peer = attested_peer if (is_recovery and not ended_by_act(row) and not deaf_replacement) else None
 
-    # Resume-from-parked gates while the row is still parked, then clears the park in this same transaction;
-    # an ordinary resume of an unparked row keeps its existing X1 resume gate.
+    # Invoke the existing X1 resume gate before the generation update; the same transaction then sets running
+    # and clears stop_act_generation.
     gate_args = dict(
         generation=new_gen,
         caller=crash_peer,

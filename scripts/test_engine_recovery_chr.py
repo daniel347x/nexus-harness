@@ -402,6 +402,8 @@ def test_next_generation_attested_peer_x20_read_only_and_manual_resume(
     state_schema.ensure(store)
     from engine.purge.schema import ensure as ensure_purge
     ensure_purge(store)
+    from engine.operations.schema import ensure as ensure_operations
+    ensure_operations(store)
     with store.write("supervision") as tx:
         tx.execute(
             "CREATE TABLE recovered_generations("
