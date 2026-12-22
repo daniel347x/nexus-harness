@@ -297,7 +297,7 @@ def test_legacy_choose_seat_removed_and_posture_chooser_used(tmp_path: Path, cap
         set_neon_gate(st, state="open", expected_version=0, caller="ses_mgr00000000001", env=mgr_env, now=NOW - 10.0)
         capsys.readouterr()
 
-        # Once-over reads background_seat_policy.neon_allowed + prefer_quick=True over real bare-rung ladders.
+        # Once-over checks pre-capture neon_gate + prefer_quick=True over real bare-rung ladders.
         seat, passed, err = O._once_over_seat(room=Room.over(st))
         assert err is None and seat is not None
         assert seat["agent"] == "quick-sol61-xhigh"
@@ -535,10 +535,10 @@ def _attest_optimizer_unit(tmp_path: Path, monkeypatch) -> None:
         monkeypatch.delenv(var, raising=False)
 
 
-def test_clock_tower_and_once_over_use_single_background_policy_quick_twins_and_ladder(
+def test_clock_tower_and_once_over_use_neon_gate_quick_twins_and_ladder(
     tmp_path: Path, monkeypatch, capsys
 ):
-    """T6: clock/tower/once-over resolve quick-* twins, forward ladder, use sole background_seat_policy + require_open, and keep zero hardcoded neon_allowed."""
+    """T6: clock/tower/once-over resolve quick-* twins, forward ladder, check require_open, and keep zero background_seat_policy / neon_allowed."""
     import allocator_providers
     import oc_backend
     import oc_client
@@ -753,65 +753,18 @@ def test_clock_tower_and_once_over_use_single_background_policy_quick_twins_and_
         assert len(socket_calls) == sockets_before
         assert "neon_gate_closed" in out_c
 
-        # (d) Flip background_work.rows["ANALYST.wallclock"] = True in a temp allocator-providers.json copy
-        # while neon_gate='open': BOTH cmd_once_over and cmd_start skip Neon via neon_forbidden_for_background
-        # without calling engine.neon_gate.require_open.
-        set_neon_gate(st, state="open", expected_version=2, caller="ses_mgr_t6_000001", env=mgr_env, now=NOW + 8)
-        # Release prior clock pass so cmd_start(mode="clock") reaches seat choice.
-        assert O.cmd_release(P, launched_receipts[0]["session"], "free slot for policy flip test", store=st, env=lead_env, now=NOW + 9) == 0
-        capsys.readouterr()
-
-        flipped_data = json.loads((ROOT / "config" / "allocator-providers.json").read_text(encoding="utf-8"))
-        flipped_data["background_work"]["rows"]["ANALYST.wallclock"] = True
-        flipped_cfg = tmp_path / "flipped-allocator-providers.json"
-        flipped_cfg.write_text(json.dumps(flipped_data), encoding="utf-8")
-
-        require_open_calls: list[Any] = []
-        import engine.neon_gate.store as ng_store
-        orig_require_open = ng_store.require_open
-
-        def _spy_require_open(*args, **kwargs):
-            require_open_calls.append((args, kwargs))
-            return orig_require_open(*args, **kwargs)
-
-        monkeypatch.setattr(allocator_providers, "DATA_PATH", flipped_cfg)
-        monkeypatch.setattr(ng_store, "require_open", _spy_require_open)
-        monkeypatch.setattr("engine.neon_gate.require_open", _spy_require_open)
-        allocator_providers.load_provider_data.cache_clear()
-        try:
-            sockets_before = len(socket_calls)
-            assert O.cmd_once_over(store=st, now=NOW + 10, env={}, write=_fake_write_socket, host=birth_host, catalog=catalog) == 0
-            out_oo_flip = capsys.readouterr().out
-            assert len(socket_calls) == sockets_before
-            assert "neon_forbidden_for_background" in out_oo_flip
-            assert require_open_calls == []
-
-            rc_clock_flip = O.cmd_start(P, mode="clock", store=st, env=lead_env, now=NOW + 11)
-            out_clk_flip = capsys.readouterr().out
-            assert rc_clock_flip == 3
-            assert len(socket_calls) == sockets_before
-            assert "neon_forbidden_for_background" in out_clk_flip
-            assert require_open_calls == []
-        finally:
-            allocator_providers.load_provider_data.cache_clear()
-
-    # Mechanical AST check: zero hardcoded neon_allowed literals or defaults in scripts/oc_optimizer.py.
+    # Mechanical AST check: zero background_seat_policy imports or neon_allowed literals/params in scripts/oc_optimizer.py.
     source = Path(O.__file__).read_text(encoding="utf-8")
+    assert "background_seat_policy" not in source
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             all_args = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
             for arg in all_args:
-                assert arg.arg != "neon_allowed", f"hardcoded neon_allowed parameter on {node.name}"
+                assert arg.arg != "neon_allowed", f"leftover neon_allowed parameter on {node.name}"
         elif isinstance(node, ast.Call):
             for kw in node.keywords:
-                if kw.arg == "neon_allowed" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
-                    raise AssertionError(f"hardcoded neon_allowed={kw.value.value!r} keyword literal at line {node.lineno}")
-            fn_name = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
-            if fn_name in ("posture_choose_seat", "choose_seat") and len(node.args) >= 6:
-                arg6 = node.args[5]
-                if isinstance(arg6, ast.Constant) and isinstance(arg6.value, bool):
-                    raise AssertionError(f"hardcoded positional neon_allowed={arg6.value!r} at line {node.lineno}")
+                assert kw.arg != "neon_allowed", f"leftover neon_allowed keyword at line {node.lineno}"
 
 
 def test_install_runs_commands_without_timeout(capsys):

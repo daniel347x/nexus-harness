@@ -799,7 +799,7 @@ def test_p10b_claims_timeout_keeps_domain_state_and_releases_only_when_gone(
     kwargs = dict(
         store_handle=store, room=Room(store), env={},
         dispatch=lambda **kw: dispatches.append(kw) or {"session": "cc-claims-next"},
-        check_policy=lambda **kw: None, resolve_backend=lambda ref: "claude",
+        resolve_backend=lambda ref: "claude",
         ingest_fn=lambda levels: None,
     )
     try:

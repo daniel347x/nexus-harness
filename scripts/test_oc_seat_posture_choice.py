@@ -120,7 +120,7 @@ def test_passes_over_excluded_and_closed_rungs(tmp_path: Path):
             ],
         )
         # glm is excluded by maker family; go is closed by subscription pool; ollama (also DeepSeek!) is admitted.
-        choice = posture.choose_seat("helper", "[ap:P00001]", None, None, None, True, room=room)
+        choice = posture.choose_seat("helper", "[ap:P00001]", None, None, None, room=room)
         assert choice.agent == "quick-ds41ollama-flash"
         assert choice.model == "ollama-cloud/deepseek-v4.1-flash:1214"
         assert choice.variant == "max"
@@ -152,7 +152,6 @@ def test_explicit_model_excluded_refused_not_swapped(tmp_path: Path):
                 None,
                 "opencode-go/deepseek-v4.1-flash",
                 "max",
-                True,
                 room=room,
             )
         assert exc.value.code == "not_proved"
@@ -176,7 +175,7 @@ def test_unknown_catalog_model_passed_over_while_exclusions_set(tmp_path: Path):
                 ("acceptable", "quick-sol61-xhigh"),
             ],
         )
-        choice = posture.choose_seat("implementer", "[ap:P00003]", None, None, None, True, room=room)
+        choice = posture.choose_seat("implementer", "[ap:P00003]", None, None, None, room=room)
         assert choice.agent == "quick-sol61-xhigh"
         assert choice.model == "openai/gpt-6.1-sol"
         assert choice.ladder == lid
@@ -198,7 +197,7 @@ def test_failed_ladder_read_refuses(tmp_path: Path, monkeypatch):
             lambda **kw: {"ok": False, "error": {"code": "unknown_coverage", "message": "alloc tables absent"}},
         )
         with pytest.raises(posture.SeatChoiceError) as exc:
-            posture.choose_seat("implementer", None, None, None, None, True, room=room)
+            posture.choose_seat("implementer", None, None, None, None, room=room)
         assert exc.value.code == "ladder_unreadable"
 
         with pytest.raises(posture.SeatChoiceError) as exc2:
@@ -229,7 +228,7 @@ def test_no_posture_switch(tmp_path: Path, monkeypatch):
                 ("acceptable", "quick-haiku55-high"),
             ],
         )
-        choice = posture.choose_seat("helper", "[ap:P00005]", None, None, None, True, room=room)
+        choice = posture.choose_seat("helper", "[ap:P00005]", None, None, None, room=room)
         assert choice.agent == "quick-haiku55-high"
         assert choice.passed_over[0]["reason"] == "excluded_family"
     finally:
@@ -254,9 +253,8 @@ def test_standing_role_walks_its_ladder_with_no_band(tmp_path: Path):
             ],
         )
         pick = posture.standing_seat("allocator_agent", room=room)
-        assert pick.agent == "quick-opus55-xhigh"
+        assert pick.agent == "quick-neon-xhigh"
         assert lid in pick.detail
-        assert "neon_forbidden_for_background" in pick.detail
     finally:
         store.close()
 
@@ -283,7 +281,7 @@ def test_programless_start_reads_no_look_state_or_room_allocator_none(tmp_path: 
             "program",
             lambda *a, **kw: pytest.fail("programless start must not read Room.program"),
         )
-        choice = posture.choose_seat("helper", None, None, None, None, True, room=room)
+        choice = posture.choose_seat("helper", None, None, None, None, room=room)
         assert choice.agent == "quick-ds41go-flash"
         assert choice.pool == "go"
     finally:
@@ -303,7 +301,7 @@ def test_program_not_found_policy_applies_zero_closures(tmp_path: Path):
             roles=["helper"],
             rungs=[("preferred", "quick-ds41go-flash")],
         )
-        choice = posture.choose_seat("helper", "[ap:P00008]", None, None, None, True, room=room)
+        choice = posture.choose_seat("helper", "[ap:P00008]", None, None, None, room=room)
         assert choice.agent == "quick-ds41go-flash"
         assert choice.passed_over == ()
     finally:
@@ -326,7 +324,7 @@ def test_openrouter_cash_rung_admitted_and_passed_over_when_refused(tmp_path: Pa
             ],
         )
         # 1. Eligible OpenRouter rung is returned with pool="openrouter" for F3 X1 preflight.
-        choice = posture.choose_seat("helper", "[ap:P00009]", None, None, None, True, room=room)
+        choice = posture.choose_seat("helper", "[ap:P00009]", None, None, None, room=room)
         assert choice.agent == "quick-ds41-flash"
         assert choice.model == "openrouter/deepseek/deepseek-v4.1-flash-1214"
         assert choice.pool == "openrouter"
@@ -342,7 +340,6 @@ def test_openrouter_cash_rung_admitted_and_passed_over_when_refused(tmp_path: Pa
                 None,
                 None,
                 None,
-                True,
                 refused=[{
                     "rung": "preferred:0",
                     "agent": "quick-ds41-flash",
@@ -360,13 +357,13 @@ def test_openrouter_cash_rung_admitted_and_passed_over_when_refused(tmp_path: Pa
 
         # 3. Still respects excluded_families (rule:no_chinese passes over OpenRouter DeepSeek).
         _seed_program(store, "[ap:P00009B]", excluded_families=["rule:no_chinese"])
-        protected = posture.choose_seat("helper", "[ap:P00009B]", None, None, None, True, room=room)
+        protected = posture.choose_seat("helper", "[ap:P00009B]", None, None, None, room=room)
         assert protected.agent == "quick-haiku55-high"
         assert protected.passed_over[0]["reason"] == "excluded_family"
 
         # 4. Still respects closed_pools (closed_families=['openrouter']).
         _seed_policy(store, "[ap:P00009]", closed_families=["openrouter"])
-        closed = posture.choose_seat("helper", "[ap:P00009]", None, None, None, True, room=room)
+        closed = posture.choose_seat("helper", "[ap:P00009]", None, None, None, room=room)
         assert closed.agent == "quick-haiku55-high"
         assert closed.passed_over[0]["reason"] == "pool_closed"
         assert closed.passed_over[0]["pool"] == "openrouter"
@@ -392,20 +389,19 @@ def test_explicit_openrouter_cash_admitted_with_openrouter_pool_and_respects_rul
             None,
             "openrouter/openai/gpt-6.1-sol",
             "xhigh",
-            True,
             room=room,
         )
         assert model_choice.model == "openrouter/openai/gpt-6.1-sol"
         assert model_choice.variant == "xhigh"
         assert model_choice.pool == "openrouter"
 
-        agent_choice = posture.choose_seat("helper", "[ap:P00010]", "quick-ds41-flash", None, None, True, room=room)
+        agent_choice = posture.choose_seat("helper", "[ap:P00010]", "quick-ds41-flash", None, None, room=room)
         assert agent_choice.agent == "quick-ds41-flash"
         assert agent_choice.model == "openrouter/deepseek/deepseek-v4.1-flash-1214"
         assert agent_choice.pool == "openrouter"
 
         # Programless direct explicit cash also passes choose_seat with pool='openrouter'.
-        bare_choice = posture.choose_seat("helper", None, None, "openrouter/x-ai/grok-4.7", "high", True, room=room)
+        bare_choice = posture.choose_seat("helper", None, None, "openrouter/x-ai/grok-4.7", "high", room=room)
         assert bare_choice.model == "openrouter/x-ai/grok-4.7"
         assert bare_choice.variant == "high"
         assert bare_choice.pool == "openrouter"
@@ -419,7 +415,6 @@ def test_explicit_openrouter_cash_admitted_with_openrouter_pool_and_respects_rul
                 None,
                 "openrouter/openai/gpt-6.1-sol",
                 "xhigh",
-                True,
                 room=room,
             )
         assert closed_exc.value.code == "pool_closed"
@@ -436,7 +431,6 @@ def test_explicit_openrouter_cash_admitted_with_openrouter_pool_and_respects_rul
                     None,
                     excluded_or,
                     None,
-                    True,
                     room=room,
                 )
             assert excl_exc.value.code == "not_proved"
@@ -461,7 +455,7 @@ def test_no_band_ranking_by_room(tmp_path: Path):
                 ("preferred", "quick-sol61-xhigh"),
             ],
         )
-        choice = posture.choose_seat("implementer", "[ap:P00011]", None, None, None, True, room=room)
+        choice = posture.choose_seat("implementer", "[ap:P00011]", None, None, None, room=room)
         assert choice.agent == "quick-opus55-xhigh"
         assert choice.rung == "preferred:0"
     finally:
@@ -502,7 +496,7 @@ def test_protected_program_passes_over_only_excluded_family_rungs_on_every_engin
                 ("last_resort", "quick-opus55-xhigh"),
             ],
         )
-        choice = posture.choose_seat("implementer", "[ap:P00013]", None, None, None, True, room=room)
+        choice = posture.choose_seat("implementer", "[ap:P00013]", None, None, None, room=room)
         assert choice.agent == "quick-sol61-xhigh"
         assert choice.model == "openai/gpt-6.1-sol"
         assert choice.ladder == lid
@@ -515,7 +509,7 @@ def test_protected_program_passes_over_only_excluded_family_rungs_on_every_engin
 
         # Requested Chinese --agent is swapped to the first allowed rung (never refuses).
         swapped = posture.choose_seat(
-            "implementer", "[ap:P00013]", "quick-ds41go-flash", None, None, True, room=room
+            "implementer", "[ap:P00013]", "quick-ds41go-flash", None, None, room=room
         )
         assert swapped.agent == "quick-sol61-xhigh"
         assert swapped.passed_over[0]["agent"] == "quick-ds41go-flash"
@@ -542,7 +536,7 @@ def test_explicit_excluded_family_model_on_protected_program_refused_not_swapped
             "ollama-cloud/deepseek-v4.1-flash",
         ):
             with pytest.raises(posture.SeatChoiceError) as exc:
-                posture.choose_seat("implementer", "[ap:P00014]", None, excluded_model, "high", True, room=room)
+                posture.choose_seat("implementer", "[ap:P00014]", None, excluded_model, "high", room=room)
             assert exc.value.code == "not_proved"
     finally:
         store.close()
@@ -564,27 +558,28 @@ def test_protected_program_admits_opencode_and_neon_rungs_on_permitted_families(
                 ("last_resort", "quick-opus55-xhigh"),
             ],
         )
-        # Neon rung admitted when neon_allowed=True on protected program.
-        neon_pick = posture.choose_seat("implementer", "[ap:P00015]", None, None, None, True, room=room)
+        # Neon rung admitted on protected program.
+        neon_pick = posture.choose_seat("implementer", "[ap:P00015]", None, None, None, room=room)
         assert neon_pick.agent == "quick-neon-xhigh"
         assert neon_pick.model == "antigravity/gemini-4-neon"
         assert neon_pick.pool == "neon"
 
-        # GPT on OpenCode rung admitted when Neon is disallowed (e.g. background).
-        gpt_pick = posture.choose_seat("implementer", "[ap:P00015]", None, None, None, False, room=room)
-        assert gpt_pick.agent == "quick-sol61-xhigh"
-        assert gpt_pick.model == "openai/gpt-6.1-sol"
-        assert gpt_pick.pool == "chatgpt"
-
         # Explicit GPT and explicit Neon models admitted on protected program.
         exp_gpt = posture.choose_seat(
-            "implementer", "[ap:P00015]", None, "openai/gpt-6.1-sol", "xhigh", True, room=room
+            "implementer", "[ap:P00015]", None, "openai/gpt-6.1-sol", "xhigh", room=room
         )
         assert exp_gpt.model == "openai/gpt-6.1-sol" and exp_gpt.ladder is None and exp_gpt.rung is None
         exp_neon = posture.choose_seat(
-            "implementer", "[ap:P00015]", None, "antigravity/gemini-4-neon", "xhigh", True, room=room
+            "implementer", "[ap:P00015]", None, "antigravity/gemini-4-neon", "xhigh", room=room
         )
         assert exp_neon.model == "antigravity/gemini-4-neon" and exp_neon.ladder is None and exp_neon.rung is None
+
+        # GPT on OpenCode rung admitted when Neon is closed for the program.
+        _seed_policy(store, "[ap:P00015]", closed_families=["neon"])
+        gpt_pick = posture.choose_seat("implementer", "[ap:P00015]", None, None, None, room=room)
+        assert gpt_pick.agent == "quick-sol61-xhigh"
+        assert gpt_pick.model == "openai/gpt-6.1-sol"
+        assert gpt_pick.pool == "chatgpt"
     finally:
         store.close()
 
@@ -609,38 +604,10 @@ def test_existing_policy_null_closed_families_distinct_from_not_found(tmp_path: 
         assert absent_ans["ok"] is False and absent_ans["error"]["code"] == "not_found"
         assert null_ans["ok"] is True and null_ans["data"]["closed_families"] is None
 
-        c_absent = posture.choose_seat("helper", "[ap:PABS01]", None, None, None, True, room=room)
-        c_null = posture.choose_seat("helper", "[ap:PNUL01]", None, None, None, True, room=room)
+        c_absent = posture.choose_seat("helper", "[ap:PABS01]", None, None, None, room=room)
+        c_null = posture.choose_seat("helper", "[ap:PNUL01]", None, None, None, room=room)
         assert c_absent.agent == "quick-ds41go-flash"
         assert c_null.agent == "quick-ds41go-flash"
-    finally:
-        store.close()
-
-
-def test_background_true_skips_neon_rungs_and_refuses_explicit_neon(tmp_path: Path):
-    """When neon_allowed=False (background), Neon rungs are passed over via RB-3 and explicit Neon refuses."""
-    store, room, alloc, actor = _make_store(tmp_path)
-    try:
-        _seed_program(store, "[ap:P00017]", excluded_families=[])
-        _seed_ladder(
-            alloc,
-            actor,
-            ladder_name="implementers",
-            roles=["implementer"],
-            rungs=[
-                ("preferred", "quick-neon-xhigh"),
-                ("acceptable", "quick-sol61-xhigh"),
-            ],
-        )
-        choice = posture.choose_seat("implementer", "[ap:P00017]", None, None, None, False, room=room)
-        assert choice.agent == "quick-sol61-xhigh"
-        assert choice.passed_over[0]["reason"] == "neon_forbidden_for_background"
-
-        with pytest.raises(posture.SeatChoiceError) as exc:
-            posture.choose_seat(
-                "implementer", "[ap:P00017]", None, "antigravity/gemini-4-neon", "xhigh", False, room=room
-            )
-        assert exc.value.code == "neon_forbidden_for_background"
     finally:
         store.close()
 
@@ -671,14 +638,14 @@ def test_program_scoped_ladder_read_before_global(tmp_path: Path):
             ],
         )
         # Program with its own ladder uses program-scoped ladder (still minus its exclusions).
-        prog_choice = posture.choose_seat("implementer", "[ap:P00018]", None, None, None, True, room=room)
+        prog_choice = posture.choose_seat("implementer", "[ap:P00018]", None, None, None, room=room)
         assert prog_choice.ladder == prog_id
         assert prog_choice.agent == "quick-opus55-xhigh"
         assert prog_choice.rung == "preferred:1"
         assert prog_choice.passed_over[0]["reason"] == "excluded_family"
 
         # Another program falls back to the global ladder.
-        other_choice = posture.choose_seat("implementer", "[ap:POTHER]", None, None, None, True, room=room)
+        other_choice = posture.choose_seat("implementer", "[ap:POTHER]", None, None, None, room=room)
         assert other_choice.ladder == global_id
         assert other_choice.agent == "quick-sol61-xhigh"
     finally:
@@ -701,19 +668,19 @@ def test_admission_refusal_walks_on_once_per_rung(tmp_path: Path):
                 ("last_resort", "quick-grok47sub-xhigh"),
             ],
         )
-        step1 = posture.choose_seat("implementer", "[ap:P00019]", None, None, None, True, room=room)
+        step1 = posture.choose_seat("implementer", "[ap:P00019]", None, None, None, room=room)
         assert (step1.agent, step1.rung) == ("quick-opus55-xhigh", "preferred:0")
 
         refused_1 = ({"rung": step1.rung, "reason": "seat_cap"},)
         step2 = posture.choose_seat(
-            "implementer", "[ap:P00019]", None, None, None, True, refused=refused_1, room=room
+            "implementer", "[ap:P00019]", None, None, None, refused=refused_1, room=room
         )
         assert (step2.agent, step2.rung) == ("quick-sol61-xhigh", "acceptable:0")
         assert step2.passed_over[0]["reason"] == "seat_cap"
 
         refused_2 = (*refused_1, {"rung": step2.rung, "reason": "d5_quota"})
         step3 = posture.choose_seat(
-            "implementer", "[ap:P00019]", None, None, None, True, refused=refused_2, room=room
+            "implementer", "[ap:P00019]", None, None, None, refused=refused_2, room=room
         )
         assert (step3.agent, step3.rung) == ("quick-grok47sub-xhigh", "last_resort:0")
         assert [p["reason"] for p in step3.passed_over] == ["seat_cap", "d5_quota"]
@@ -721,7 +688,7 @@ def test_admission_refusal_walks_on_once_per_rung(tmp_path: Path):
         refused_3 = (*refused_2, {"rung": step3.rung, "reason": "provider_refusal"})
         with pytest.raises(posture.SeatChoiceError) as exhausted:
             posture.choose_seat(
-                "implementer", "[ap:P00019]", None, None, None, True, refused=refused_3, room=room
+                "implementer", "[ap:P00019]", None, None, None, refused=refused_3, room=room
             )
         assert exhausted.value.code == "ladder_exhausted"
         assert lid in str(exhausted.value)
@@ -752,7 +719,6 @@ def test_kimi_pool_at_limit_refused_and_walked_on(tmp_path: Path):
             None,
             None,
             None,
-            True,
             refused=({"pool": "kimi", "reason": "pool_at_limit"},),
             room=room,
         )
@@ -877,7 +843,7 @@ def test_pooled_group_takes_largest_remaining_fraction_ladder_ties(tmp_path: Pat
         }
         monkeypatch.setattr(oc_usage_api, "read_provider", lambda name, **kw: readings[name])
 
-        choice = posture.choose_seat("helper", "[ap:PR5001]", None, None, None, True, room=room)
+        choice = posture.choose_seat("helper", "[ap:PR5001]", None, None, None, room=room)
         assert choice.agent == "quick-ds41ollama-flash"
         assert choice.pool == "ollama"
         assert choice.ladder == lid
@@ -897,7 +863,7 @@ def test_pooled_group_takes_largest_remaining_fraction_ladder_ties(tmp_path: Pat
             "opendesign": _ok_opendesign(bound=False),
         }
         monkeypatch.setattr(oc_usage_api, "read_provider", lambda name, **kw: tie_readings[name])
-        tied = posture.choose_seat("helper", "[ap:PR5001]", None, None, None, True, room=room)
+        tied = posture.choose_seat("helper", "[ap:PR5001]", None, None, None, room=room)
         assert tied.agent == "quick-ds41go-flash"
         assert tied.pool == "go"
         assert tied.rung == "preferred:0"
@@ -932,7 +898,7 @@ def test_unreadable_or_refused_pool_passed_over_by_name_never_cached(tmp_path: P
 
         monkeypatch.setattr(oc_usage_api, "read_provider", live_read)
 
-        first = posture.choose_seat("helper", "[ap:PR5002]", None, None, None, True, room=room)
+        first = posture.choose_seat("helper", "[ap:PR5002]", None, None, None, room=room)
         assert first.pool == "cmdcode"
         assert calls == ["opencode-go", "ollama", "commandcode", "opendesign"]
         assert first.pool_read["pools"]["go"]["standing"] == "not known"
@@ -941,7 +907,7 @@ def test_unreadable_or_refused_pool_passed_over_by_name_never_cached(tmp_path: P
 
         # Second start must re-read every pool live (no cache): now Go succeeds with 0.95 and wins.
         go_fails[0] = False
-        second = posture.choose_seat("helper", "[ap:PR5002]", None, None, None, True, room=room)
+        second = posture.choose_seat("helper", "[ap:PR5002]", None, None, None, room=room)
         assert second.pool == "go"
         assert calls == [
             "opencode-go",
@@ -973,7 +939,7 @@ def test_open_design_ranked_only_on_an_answer_bound_to_opencodes_key(tmp_path: P
             "opendesign": _ok_opendesign(720_000, 750_000, bound=False),       # 0.96, but Vela control login!
         }
         monkeypatch.setattr(oc_usage_api, "read_provider", lambda name, **kw: base[name])
-        unbound = posture.choose_seat("helper", "[ap:PR5003]", None, None, None, True, room=room)
+        unbound = posture.choose_seat("helper", "[ap:PR5003]", None, None, None, room=room)
         assert unbound.pool == "go"
         assert unbound.pool_read["pools"]["opendesign"] == {
             "standing": "not known",
@@ -987,7 +953,7 @@ def test_open_design_ranked_only_on_an_answer_bound_to_opencodes_key(tmp_path: P
         # Once bound to OpenCode's own key, 0.96 wins over 0.20.
         bound_readings = {**base, "opendesign": _ok_opendesign(720_000, 750_000, bound=True)}
         monkeypatch.setattr(oc_usage_api, "read_provider", lambda name, **kw: bound_readings[name])
-        bound = posture.choose_seat("helper", "[ap:PR5003]", None, None, None, True, room=room)
+        bound = posture.choose_seat("helper", "[ap:PR5003]", None, None, None, room=room)
         assert bound.pool == "opendesign"
         assert bound.agent == "quick-ds41opendesign-flash"
         assert bound.pool_read["pools"]["opendesign"]["min_remaining_fraction"] == pytest.approx(0.96)
@@ -1007,7 +973,7 @@ def test_group_all_not_known_walks_on_and_exhausted_ladder_refuses_listing(tmp_p
         down = {"ok": False, "status": "unavailable", "stale": False, "error": "endpoint down"}
         monkeypatch.setattr(oc_usage_api, "read_provider", lambda name, **kw: down)
 
-        choice = posture.choose_seat("helper", "[ap:PR5004]", None, None, None, True, room=room)
+        choice = posture.choose_seat("helper", "[ap:PR5004]", None, None, None, room=room)
         assert choice.agent == "quick-haiku55-high"
         assert choice.rung == "acceptable:0"
         assert [p["pool"] for p in choice.passed_over] == ["go", "ollama", "cmdcode", "opendesign"]
@@ -1016,7 +982,7 @@ def test_group_all_not_known_walks_on_and_exhausted_ladder_refuses_listing(tmp_p
         # When the fallback rung is also closed, ladder_exhausted lists every passed-over rung and pool.
         _seed_policy(store, "[ap:PR5004]", closed_families=["claude"])
         with pytest.raises(posture.SeatChoiceError) as exc:
-            posture.choose_seat("helper", "[ap:PR5004]", None, None, None, True, room=room)
+            posture.choose_seat("helper", "[ap:PR5004]", None, None, None, room=room)
         assert exc.value.code == "ladder_exhausted"
         assert [p["pool"] for p in exc.value.passed_over] == ["go", "ollama", "cmdcode", "opendesign", "claude"]
         for expected_rung in ("preferred:0", "preferred:1", "preferred:2", "preferred:3", "acceptable:0"):
@@ -1049,7 +1015,7 @@ def test_requested_agent_joins_group_explicit_model_pins(tmp_path: Path, monkeyp
         monkeypatch.setattr(oc_usage_api, "read_provider", spy_read)
 
         # Requesting quick-ds41go-flash joins the pooled group and selects ollama (0.90 > 0.15).
-        joined = posture.choose_seat("helper", "[ap:PR5005]", "quick-ds41go-flash", None, None, True, room=room)
+        joined = posture.choose_seat("helper", "[ap:PR5005]", "quick-ds41go-flash", None, None, room=room)
         assert joined.agent == "quick-ds41ollama-flash"
         assert joined.pool == "ollama"
         assert len(read_calls) == 4
@@ -1057,7 +1023,7 @@ def test_requested_agent_joins_group_explicit_model_pins(tmp_path: Path, monkeyp
         # Explicit --model pins opencode-go/deepseek-v4.1-flash with ZERO meter reads and no ladder/rung.
         read_calls.clear()
         pinned = posture.choose_seat(
-            "helper", "[ap:PR5005]", None, "opencode-go/deepseek-v4.1-flash", "max", True, room=room
+            "helper", "[ap:PR5005]", None, "opencode-go/deepseek-v4.1-flash", "max", room=room
         )
         assert pinned.model == "opencode-go/deepseek-v4.1-flash"
         assert pinned.pool == "go"
@@ -1112,7 +1078,7 @@ def test_go_missing_percent_or_unrecognised_status_not_known(tmp_path: Path, mon
             "opendesign": _ok_opendesign(bound=False),
         }
         monkeypatch.setattr(oc_usage_api, "read_provider", lambda name, **kw: readings[name])
-        choice = posture.choose_seat("helper", "[ap:PR5006]", None, None, None, True, room=room)
+        choice = posture.choose_seat("helper", "[ap:PR5006]", None, None, None, room=room)
         assert choice.pool == "ollama"
         assert choice.pool_read["pools"]["go"]["standing"] == "not known"
     finally:
@@ -1187,7 +1153,7 @@ def test_ollama_null_boolean_or_out_of_range_window_not_known(tmp_path: Path, mo
             "opendesign": _ok_opendesign(bound=False),
         }
         monkeypatch.setattr(oc_usage_api, "read_provider", lambda name, **kw: readings[name])
-        choice = posture.choose_seat("helper", "[ap:PR5007]", None, None, None, True, room=room)
+        choice = posture.choose_seat("helper", "[ap:PR5007]", None, None, None, room=room)
         assert choice.pool == "go"
         assert choice.pool_read["pools"]["ollama"]["standing"] == "not known"
     finally:
@@ -1213,7 +1179,7 @@ def test_cmdcode_missing_window_or_monthly_not_known_never_absent(tmp_path: Path
             "opendesign": _ok_opendesign(bound=False),
         }
         monkeypatch.setattr(oc_usage_api, "read_provider", lambda name, **kw: readings[name])
-        choice = posture.choose_seat("helper", "[ap:PR5008]", None, None, None, True, room=room)
+        choice = posture.choose_seat("helper", "[ap:PR5008]", None, None, None, room=room)
         assert choice.pool == "go"
         assert choice.pool_read["pools"]["cmdcode"]["standing"] == "not known"
         assert drop_id in choice.pool_read["pools"]["cmdcode"]["reason"]
@@ -1246,7 +1212,7 @@ def test_opendesign_unknown_funding_or_null_coverage_not_known_wallet_ineligible
                 "opendesign": bad_od,
             }
             monkeypatch.setattr(oc_usage_api, "read_provider", lambda name, **kw: readings[name])
-            choice = posture.choose_seat("helper", "[ap:PR5009]", None, None, None, True, room=room)
+            choice = posture.choose_seat("helper", "[ap:PR5009]", None, None, None, room=room)
             assert choice.pool == "go", label
             assert choice.pool_read["pools"]["opendesign"]["standing"] == expected_standing, label
     finally:
@@ -1270,7 +1236,7 @@ def test_zero_limit_not_known_and_remaining_at_or_below_zero_ineligible(tmp_path
         }
         monkeypatch.setattr(oc_usage_api, "read_provider", lambda name, **kw: readings[name])
         with pytest.raises(posture.SeatChoiceError) as exc:
-            posture.choose_seat("helper", "[ap:PR5010]", None, None, None, True, room=room)
+            posture.choose_seat("helper", "[ap:PR5010]", None, None, None, room=room)
         assert exc.value.code == "ladder_exhausted"
         by_pool = {p["pool"]: p["reason"] for p in exc.value.passed_over}
         assert by_pool["go"] == "pool_exhausted"
@@ -1287,7 +1253,7 @@ def test_zero_limit_not_known_and_remaining_at_or_below_zero_ineligible(tmp_path
         }
         monkeypatch.setattr(oc_usage_api, "read_provider", lambda name, **kw: readings_2[name])
         with pytest.raises(posture.SeatChoiceError) as exc2:
-            posture.choose_seat("helper", "[ap:PR5010]", None, None, None, True, room=room)
+            posture.choose_seat("helper", "[ap:PR5010]", None, None, None, room=room)
         by_pool_2 = {p["pool"]: p["reason"] for p in exc2.value.passed_over}
         assert by_pool_2["go"] == "rate-limited"
         assert by_pool_2["ollama"] == "pool_exhausted"
@@ -1326,7 +1292,6 @@ def test_after_refusal_passes_refused_pool_over_and_records_it(tmp_path: Path, m
             None,
             None,
             None,
-            True,
             refused=({"pool": "go", "session": "ses_refused_1", "reason": "after_refusal", "error": "429 quota"},),
             room=room,
         )
@@ -1375,17 +1340,17 @@ def test_explicit_ladder_argument_prefers_program_over_global_and_refuses_unknow
         )
 
         # Named ladder prefers R14 program scope when program is passed, else global scope.
-        prog_choice = posture.choose_seat("worker", "[ap:PR5020]", None, None, None, True, ladder="custom_team", room=room)
+        prog_choice = posture.choose_seat("worker", "[ap:PR5020]", None, None, None, ladder="custom_team", room=room)
         assert prog_choice.ladder == prog_lid
         assert prog_choice.rung == "preferred:0"
         assert prog_choice.agent == "quick-haiku55-high"
 
-        glob_choice = posture.choose_seat("worker", None, None, None, None, True, ladder=glob_lid, room=room)
+        glob_choice = posture.choose_seat("worker", None, None, None, None, ladder=glob_lid, room=room)
         assert glob_choice.ladder == glob_lid
         assert glob_choice.agent == "quick-sol61-high"
 
         with pytest.raises(posture.SeatChoiceError) as err:
-            posture.choose_seat("worker", None, "quick-haiku55-high", None, None, True, ladder="no_such_ladder", room=room)
+            posture.choose_seat("worker", None, "quick-haiku55-high", None, None, ladder="no_such_ladder", room=room)
         assert err.value.code == "unknown_ladder"
     finally:
         store.close()
@@ -1417,7 +1382,6 @@ def test_freestanding_exclusions_apply_without_program_and_refuse_with_program(t
                 None,
                 None,
                 None,
-                True,
                 exclusions=["rule:no_chinese"],
                 room=room,
             )
@@ -1430,7 +1394,6 @@ def test_freestanding_exclusions_apply_without_program_and_refuse_with_program(t
             None,
             None,
             None,
-            True,
             exclusions=["rule:no_chinese"],
             room=room,
         )
@@ -1448,7 +1411,6 @@ def test_freestanding_exclusions_apply_without_program_and_refuse_with_program(t
                 None,
                 "opencode-go/deepseek-v4.1-flash",
                 None,
-                True,
                 exclusions=["rule:no_chinese"],
                 room=room,
             )
@@ -1465,7 +1427,7 @@ def test_explicit_agent_admitted_directly_when_no_ladder_maps_role(tmp_path: Pat
         _seed_policy(store, "[ap:PR5022]", closed_families=["chatgpt"])
 
         # Allowed explicit agent succeeds with ladder=None, rung=None even with zero ladders seeded.
-        ok_choice = posture.choose_seat("base", "[ap:PR5022]", "quick-haiku55-high", None, None, True, room=room)
+        ok_choice = posture.choose_seat("base", "[ap:PR5022]", "quick-haiku55-high", None, None, room=room)
         assert ok_choice.agent == "quick-haiku55-high"
         assert ok_choice.model == "anthropic/claude-haiku-5-5"
         assert ok_choice.ladder is None
@@ -1473,21 +1435,17 @@ def test_explicit_agent_admitted_directly_when_no_ladder_maps_role(tmp_path: Pat
 
         # Without agent (and without model), unmapped role still refuses unmapped_role.
         with pytest.raises(posture.SeatChoiceError) as err_unmapped:
-            posture.choose_seat("base", "[ap:PR5022]", None, None, None, True, room=room)
+            posture.choose_seat("base", "[ap:PR5022]", None, None, None, room=room)
         assert err_unmapped.value.code == "unmapped_role"
 
         # Disallowed explicit agents refuse by their real refusal code (not unmapped_role).
         with pytest.raises(posture.SeatChoiceError) as err_excl:
-            posture.choose_seat("base", "[ap:PR5022]", "quick-ds41go-flash", None, None, True, room=room)
+            posture.choose_seat("base", "[ap:PR5022]", "quick-ds41go-flash", None, None, room=room)
         assert err_excl.value.code == "not_proved"
 
         with pytest.raises(posture.SeatChoiceError) as err_closed:
-            posture.choose_seat("base", "[ap:PR5022]", "quick-sol61-high", None, None, True, room=room)
+            posture.choose_seat("base", "[ap:PR5022]", "quick-sol61-high", None, None, room=room)
         assert err_closed.value.code == "pool_closed"
-
-        with pytest.raises(posture.SeatChoiceError) as err_neon:
-            posture.choose_seat("base", "[ap:PR5022]", "quick-neon-xhigh", None, None, False, room=room)
-        assert err_neon.value.code == "neon_forbidden_for_background"
     finally:
         store.close()
 

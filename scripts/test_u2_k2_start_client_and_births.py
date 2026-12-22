@@ -1326,39 +1326,6 @@ def test_real_private_store_births_all_three_engines_protections_and_cq1_seam(tm
             )
         assert exc_ng.value.code == "neon_gate_closed"
 
-        # Background Neon ban via cmd_quick standing role.
-        bg_args = argparse.Namespace(
-            fork_self=False,
-            standing_role="inbox",
-            socket="[ap:SCKBG1]",
-            program=None,
-            parent_seat=None,
-            helper=False,
-            agent="quick-neon-xhigh",
-            model="antigravity/gemini-4-neon",
-            variant="xhigh",
-            ladder=None,
-            after_refusal=None,
-            fork_from=None,
-            before=None,
-            no_chinese=False,
-            map=None,
-            no_map=True,
-            title="bg neon",
-            row=None,
-            target=None,
-            no_auto_resume=False,
-            keep_open=False,
-            queue=False,
-            no_wait=True,
-            allow_gpt62=False,
-            key="birth:neon:bg",
-            cwd=str(cwd),
-        )
-        with pytest.raises(oc_backend.SeatError) as exc_bg:
-            oc_seat.cmd_quick(bg_args, store=store, room=room, host=host, env=env)
-        assert exc_bg.value.code == "neon_forbidden_for_background"
-
         # (d) CLI parser pins CQ-1 (--login omitted everywhere) and --after-refusal on create/dispatch/quick.
         ap = oc_seat.build_parser()
         sub = next(a for a in ap._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
@@ -2123,13 +2090,13 @@ def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: P
             store=store, room=room, engine="claude", role="worker", program="[ap:K2OPEN]",
             socket="[ap:S2CL1]", body="cl work", m1_key="s2:cl:row",
             model="anthropic/claude-opus-5-5", requested_model="anthropic/claude-opus-5-5", variant="high",
-            cwd=str(cwd), row="SPEC.author", no_wait=True, env=env, catalog=catalog, host=host,
+            cwd=str(cwd), row="SPEC_AUTHOR.write", no_wait=True, env=env, catalog=catalog, host=host,
         )
         res_ne_row = oc_seat.dispatch_two_tx(
             store=store, room=room, engine="antigravity", role="worker", program="[ap:K2OPEN]",
             socket="[ap:S2NE1]", body="ne work", m1_key="s2:ne:row",
             model="antigravity/gemini-4-neon", requested_model="antigravity/gemini-4-neon", variant="xhigh",
-            cwd=str(cwd), row="AUDIT.findings", no_wait=True, env=env, catalog=catalog, host=host,
+            cwd=str(cwd), row="AUDIT_IMPL.findings", no_wait=True, env=env, catalog=catalog, host=host,
         )
         res_ne_null = oc_seat.dispatch_two_tx(
             store=store, room=room, engine="antigravity", role="worker", program="[ap:K2OPEN]",
@@ -2140,8 +2107,8 @@ def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: P
 
         assert room.session(res_oc_row["session"], live=False)["data"]["row"] == "IMPL.primary"
         assert room.session(res_oc_null["session"], live=False)["data"]["row"] is None
-        assert room.session(res_cl_row["session"], live=False)["data"]["row"] == "SPEC.author"
-        assert room.session(res_ne_row["session"], live=False)["data"]["row"] == "AUDIT.findings"
+        assert room.session(res_cl_row["session"], live=False)["data"]["row"] == "SPEC_AUTHOR.write"
+        assert room.session(res_ne_row["session"], live=False)["data"]["row"] == "AUDIT_IMPL.findings"
         assert room.session(res_ne_null["session"], live=False)["data"]["row"] is None
 
         # 2. Explicit self-fork row forwarding & omission across OpenCode Manager fork and OpenCode/Neon Conductor fork --self.
@@ -2194,12 +2161,12 @@ def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: P
 
         # (a) OpenCode Manager self-fork with explicit row AND omitted row; preserves caller pool/model/parent.
         mf_row = oc_seat.start_manager_fork(
-            title="triage fork", before="msg_now", row="FORK.triage", no_wait=True,
+            title="triage fork", before="msg_now", row="FORKLIFT", no_wait=True,
             environ={"OPENCODE_SESSION_ID": "ses_s2_mgr"}, store=store, room=room,
             config_path=cfg, catalog=catalog,
         )
         mf_row_data = room.session(mf_row["session"], live=False)["data"]
-        assert mf_row_data["row"] == "FORK.triage"
+        assert mf_row_data["row"] == "FORKLIFT"
         assert mf_row_data["pool"] == "chatgpt"
         assert mf_row_data["requested_model"] == "openai/gpt-6.1-sol"
         assert mf_row_data["parent"] == "ses_s2_mgr"
@@ -2213,7 +2180,7 @@ def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: P
 
         # (b) Conductor `fork --self` through real parser + cmd_fork_self on OpenCode (with --row and without --row).
         parser = oc_seat.build_parser()
-        args_cf_row = parser.parse_args(["fork", "--self", "--before", "msg_now", "--row", "COND.side", "--no-wait"])
+        args_cf_row = parser.parse_args(["fork", "--self", "--before", "msg_now", "--row", "CONDUCTOR", "--no-wait"])
         capsys.readouterr()
         assert oc_seat.cmd_fork_self(
             args_cf_row, store=store, room=room, config_path=cfg, catalog=catalog,
@@ -2221,7 +2188,7 @@ def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: P
         ) == 0
         cf_row_sid = capsys.readouterr().out.strip().split()[0]
         cf_row_data = room.session(cf_row_sid, live=False)["data"]
-        assert cf_row_data["row"] == "COND.side"
+        assert cf_row_data["row"] == "CONDUCTOR"
         assert cf_row_data["program"] == "[ap:K2OPEN]"
         assert cf_row_data["pool"] == "chatgpt"
 
@@ -2239,13 +2206,13 @@ def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: P
             "AGY_CONTEXT_GENERATION": "1",
             "AGY_CONTEXT_BINDING": "agy-s2-cond-bind",
         }
-        args_ne_cf = parser.parse_args(["fork", "--self", "--row", "COND.neon", "--no-wait"])
+        args_ne_cf = parser.parse_args(["fork", "--self", "--row", "CONDUCTOR", "--no-wait"])
         assert oc_seat.cmd_fork_self(
             args_ne_cf, store=store, room=room, host=host, config_path=cfg, catalog=catalog,
             env=neon_cond_env,
         ) == 0
         ne_cf_sid = capsys.readouterr().out.strip().split()[0]
-        assert room.session(ne_cf_sid, live=False)["data"]["row"] == "COND.neon"
+        assert room.session(ne_cf_sid, live=False)["data"]["row"] == "CONDUCTOR"
         assert room.session(ne_cf_sid, live=False)["data"]["program"] == "[ap:K2OPEN]"
 
         args_ne_cf_null = parser.parse_args(["fork", "--self", "--no-wait"])
@@ -2262,7 +2229,7 @@ def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: P
         assert oc_seat.cmd_info(info_json_args, store=store, room=room, live=False) == 0
         info_payload = json.loads(capsys.readouterr().out)
         assert info_payload["role"] == "worker"
-        assert info_payload["row"] == "AUDIT.findings"
+        assert info_payload["row"] == "AUDIT_IMPL.findings"
 
         info_null_args = parser.parse_args(["info", res_oc_null["session"], "--json"])
         assert oc_seat.cmd_info(info_null_args, store=store, room=room, live=False) == 0

@@ -345,7 +345,7 @@ def test_run_quick_full_and_quick_single_tx_birth_and_delivery_watch(tmp_path, m
 
 
 def test_run_quick_fresh_route_uses_one_chooser_and_pins_ladder_rung(tmp_path, monkeypatch):
-    """C5 + D-2: _run_quick route='fresh' calls oc_seat_posture.choose_seat with neon_allowed and forwards ladder/rung."""
+    """C5 + D-2: _run_quick route='fresh' calls oc_seat_posture.choose_seat and forwards ladder/rung."""
     import allocator_providers
     import oc_seat_posture
     from engine.alloc.store import Allocator
@@ -434,10 +434,9 @@ def test_run_quick_fresh_route_uses_one_chooser_and_pins_ladder_rung(tmp_path, m
         assert rc == 0
         assert payload["worker"]["session"] == "cc-fresh-w1"
         assert len(choose_calls) == 1
-        # Pre-birth call: program=None, exclusions=['rule:no_chinese'], neon_allowed=True, concurrent_neon_allowed=False
+        # Pre-birth call: program=None, exclusions=['rule:no_chinese'], concurrent_neon_allowed=False
         assert choose_calls[0]["args"][0] == "worker"
         assert choose_calls[0]["args"][1] is None
-        assert choose_calls[0]["args"][5] is True
         assert choose_calls[0]["kwargs"]["exclusions"] == ["rule:no_chinese"]
         assert choose_calls[0]["kwargs"]["concurrent_neon_allowed"] is False
         # Chinese worker swapped by choose_seat onto non-Chinese rung; engine rerouted to claude!
@@ -791,28 +790,6 @@ def test_r3_explicit_neon_fresh_refuses_before_check_runtimes_and_background_tak
     assert connect_calls == []
     assert check_calls == []
 
-    # 3. Background row -> neon_forbidden_for_background takes precedence before check_runtimes
-    args_bg = ap.parse_args(
-        [
-            "--parent", "[ap:PAR001]",
-            "--title", "Neon Bg",
-            "--job", str(job_file),
-            "--exclusions", "none",
-            "--route", "fresh",
-            "--worker", "quick-neon-xhigh",
-            "--row", "MGR_TOOL.watch",
-            "--authority", "[ap:AUTH01]",
-            "--model", "openai/gpt-6.1-sol",
-            "--variant", "high",
-            "--no-wait",
-        ]
-    )
-    with pytest.raises(oc_backend.SeatError) as exc_bg:
-        oc_quick._run_quick(ap, args_bg)
-    assert exc_bg.value.code == "neon_forbidden_for_background"
-    assert connect_calls == []
-    assert check_calls == []
-
 
 def test_r3_prebirth_ladder_exhaustion_emits_effects_and_creates_no_orphan_root(
     tmp_path, monkeypatch, capsys
@@ -909,7 +886,6 @@ def test_r3_prebirth_ladder_exhaustion_emits_effects_and_creates_no_orphan_root(
         neon_po = [e for e in exc.value.passed_over if e.get("agent") == "quick-neon-xhigh"]
         assert len(neon_po) == 1
         assert neon_po[0]["reason"] == "concurrent_neon_worker_requires_opt_in"
-        assert neon_po[0]["reason"] != "neon_forbidden_for_background"
 
         stderr = capsys.readouterr().err
         assert "passed over" in stderr
@@ -1127,19 +1103,6 @@ def test_r3_allow_concurrent_neon_opt_in_background_precedence_and_dry_run_modes
         assert plan1["allow_concurrent_neon"] is True
         assert plan1["concurrent_neon_check"] == "checked"
 
-        # 2. Explicit Neon fresh WITH --allow-concurrent-neon on background row -> STILL refuses neon_forbidden_for_background!
-        args_bg_opt = ap.parse_args(
-            [
-                "--parent", "[ap:PAR001]", "--title", "Neon Bg OptIn", "--job", str(job_file),
-                "--exclusions", "none", "--route", "fresh", "--worker", "quick-neon-xhigh",
-                "--allow-concurrent-neon", "--row", "MGR_TOOL.watch", "--authority", "[ap:AUTH01]",
-                "--model", "openai/gpt-6.1-sol", "--variant", "high", "--dry-run",
-            ]
-        )
-        with pytest.raises(oc_backend.SeatError) as exc_bg:
-            oc_quick._run_quick(ap, args_bg_opt)
-        assert exc_bg.value.code == "neon_forbidden_for_background"
-
         # 3. Non-Neon fresh dry-run -> zero live meter read, ladder_deferred_in_dry_run
         args_non_neon = ap.parse_args(
             [
@@ -1177,7 +1140,7 @@ def test_r3_allow_concurrent_neon_opt_in_background_precedence_and_dry_run_modes
         assert rc5 == 0
         assert plan5["concurrent_neon_check"] == "not_applicable"
 
-        # 5. Fork dry-run with supplied store: foreground Neon + opt-in succeeds; background source_row still refuses!
+        # 5. Fork dry-run with supplied store: Neon + opt-in succeeds.
         args_fk_ok = ap.parse_args(
             [
                 "--parent", "[ap:PAR001]", "--title", "Fork OptIn", "--job", str(job_file),
@@ -1190,18 +1153,6 @@ def test_r3_allow_concurrent_neon_opt_in_background_precedence_and_dry_run_modes
         assert rc6 == 0
         assert plan6["fork_base_engine"] == "antigravity"
         assert plan6["concurrent_neon_check"] == "checked"
-
-        args_fk_bg = ap.parse_args(
-            [
-                "--parent", "[ap:PAR001]", "--title", "Fork Bg Source", "--job", str(job_file),
-                "--exclusions", "none", "--route", "fork", "--fork-from", "agy-bg-base",
-                "--allow-concurrent-neon", "--row", "IMPL.primary", "--authority", "[ap:AUTH01]",
-                "--model", "openai/gpt-6.1-sol", "--variant", "high", "--dry-run",
-            ]
-        )
-        with pytest.raises(oc_backend.SeatError) as exc_fk_bg:
-            oc_quick._run_quick(ap, args_fk_bg, store=store, room=room)
-        assert exc_fk_bg.value.code == "neon_forbidden_for_background"
 
         # 6. Supplied store StoreError (e.g., store_maintenance) is NEVER swallowed in dry-run fork!
         from engine.store import StoreError

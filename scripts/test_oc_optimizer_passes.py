@@ -1762,7 +1762,6 @@ def test_program_scoped_role_mapped_ladder_identity_preserved_at_launch(
             None,
             None,
             None,
-            True,
             room=ctx["room"],
             catalog=catalog,
             prefer_quick=True,

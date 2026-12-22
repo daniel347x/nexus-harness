@@ -1323,20 +1323,6 @@ def test_hand_over_fresh_start_adopt_number_carry_dry_run_neon_ban_and_tx2_close
         )
     assert exc_req.value.code == "number_required"
 
-    # Neon background ban checked strictly via Room.session(S)["engine"], NOT any id prefix!
-    _seed_session_row(store, "plain-session-no-prefix", engine="antigravity", role="worker")
-    with pytest.raises(oc_standing.StandingError) as exc_neon:
-        oc_standing.hand_over(
-            "inbox",
-            to="plain-session-no-prefix",
-            number=1,
-            store=store,
-            room=room,
-            env=primary_env,
-            catalog=_CATALOG,
-        )
-    assert exc_neon.value.code == "neon_forbidden_for_background"
-
     # --dry-run writes nothing and spawns nothing.
     dry = oc_standing.hand_over(
         "inbox",
@@ -1472,9 +1458,9 @@ def test_standing_roles_toml_schema_and_no_env_override(
         assert roles[r].template
         assert roles[r].ladder
 
-    bw_rows = allocator_providers.background_work()["rows"]
+    declared = allocator_providers.declared_rows()
     for name, cfg in roles.items():
-        assert cfg.row in bw_rows, f"{name}.row={cfg.row!r} missing from allocator-providers background_work.rows"
+        assert cfg.row in declared, f"{name}.row={cfg.row!r} missing from allocator-providers rows"
         assert cfg.instructions
 
     raw = tomllib.loads((CONFIG_DIR / "standing_roles.toml").read_text(encoding="utf-8"))
@@ -1620,7 +1606,7 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """role:desk uses row=MGR_TOOL.desk and admits Neon declaratively; inbox & allocator stay refused."""
+    """All recoverable standing roles (desk, inbox, allocator) admit Neon across hand-over, adopt, and recover."""
     roles = oc_standing.load_standing_roles()
     assert roles["desk"].row == "MGR_TOOL.desk"
     assert roles["inbox"].row == "MGR_TOOL.inbox"
@@ -1631,10 +1617,11 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
     primary_env = _seed_primary(store)
     _attest_unit(monkeypatch, tmp_path, "oc-standing-recover.service")
 
-    seen_neon_allowed: list[tuple[str | None, bool]] = []
+    seen_ladders: list[str | None] = []
 
     def _neon_choice(role_arg: Any, *_args: Any, **kwargs: Any) -> SeatChoice:
-        seen_neon_allowed.append((kwargs.get("ladder"), bool(kwargs.get("neon_allowed"))))
+        assert "neon_allowed" not in kwargs
+        seen_ladders.append(kwargs.get("ladder"))
         return SeatChoice(
             agent="quick-neon-xhigh",
             model="antigravity/gemini-4-neon",
@@ -1646,7 +1633,14 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
             rung="r1",
         )
 
-    started_sids = iter(["agy-desk-start-1", "agy-desk-recover-3"])
+    started_sids = iter([
+        "agy-desk-start-1",
+        "agy-desk-recover-3",
+        "agy-inbox-start-1",
+        "agy-inbox-recover-3",
+        "agy-allocator-start-1",
+        "agy-allocator-recover-3",
+    ])
     started_rows: list[tuple[str, str | None, str]] = []
 
     def _fake_start(**kwargs: Any) -> str:
@@ -1666,7 +1660,7 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
         )
         return sid
 
-    # 1. hand-over fresh start on desk passes neon_allowed=True and admits Neon on row MGR_TOOL.desk.
+    # 1. hand-over fresh start on desk admits Neon on row MGR_TOOL.desk.
     ho_start = oc_standing.hand_over(
         "desk",
         number=1,
@@ -1682,7 +1676,7 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
     assert ho_start["engine"] == "antigravity"
     assert ho_start["session"] == "agy-desk-start-1"
     assert ho_start["seat_number"] == 1
-    assert seen_neon_allowed[-1] == ("desk_dispatcher", True)
+    assert seen_ladders[-1] == "desk_dispatcher"
     assert started_rows[-1] == ("agy-desk-start-1", "MGR_TOOL.desk", "antigravity")
 
     # 2. hand-over --to <neon_sid> on desk admits Neon adoption cleanly and closes outgoing desk holder.
@@ -1707,7 +1701,7 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
     assert desk_out["ended_by_act"] is True
     assert stopped_desk == [("antigravity", "agy-desk-start-1", 1)]
 
-    # 3. recover(role="desk") passes neon_allowed=True, recovers desk on Neon cleanly,
+    # 3. recover(role="desk") recovers desk on Neon cleanly,
     # leaves process_gone predecessor open (N-7) and retires its waiting deadline via X2 ('retired').
     _patch_process(monkeypatch, {3002: "gone"})
     assert room.deadline("agy-desk-adopt-2")["data"]["message"]["state"] == "waiting"
@@ -1730,63 +1724,65 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
     assert desk_prev["ended_by_act"] is False
     assert room.deadline("agy-desk-adopt-2")["data"]["message"]["state"] == "returned"
     assert room.deadline("agy-desk-adopt-2")["data"]["message"]["returned_why"] == "retired"
-    assert seen_neon_allowed[-1] == ("desk_dispatcher", True)
+    assert seen_ladders[-1] == "desk_dispatcher"
     assert started_rows[-1] == ("agy-desk-recover-3", "MGR_TOOL.desk", "antigravity")
 
-    # 4. inbox and allocator pass neon_allowed=False and refuse Neon across fresh start, --to adopt, and recover.
-    _seed_session_row(store, "agy-bg-refused", engine="antigravity", role="worker")
-    for bg_role, bg_ladder in (("inbox", "inbox_agent"), ("allocator", "allocator_agent")):
-        with pytest.raises(oc_standing.StandingError) as exc_start:
-            oc_standing.hand_over(
-                bg_role,
-                number=1,
-                store=store,
-                room=room,
-                env=primary_env,
-                now=_NOW + 15.0,
-                catalog=_CATALOG,
-                choose_seat_fn=_neon_choice,
-                start_session_fn=lambda **_kw: (_ for _ in ()).throw(AssertionError("must not start Neon")),
-            )
-        assert exc_start.value.code == "neon_forbidden_for_background"
-        assert seen_neon_allowed[-1] == (bg_ladder, False)
-
-        with pytest.raises(oc_standing.StandingError) as exc_adopt:
-            oc_standing.hand_over(
-                bg_role,
-                to="agy-bg-refused",
-                number=1,
-                store=store,
-                room=room,
-                env=primary_env,
-                now=_NOW + 16.0,
-                catalog=_CATALOG,
-            )
-        assert exc_adopt.value.code == "neon_forbidden_for_background"
-
-        _seed_session_row(
-            store,
-            f"oc-{bg_role}-prev",
-            engine="opencode",
-            seat=f"role:{bg_role}",
-            seat_number=1,
-            holds_seat=0,
-            live_state="stopped",
+    # 4. inbox and allocator also admit Neon across fresh start, --to adopt, and recover.
+    for idx, (bg_role, bg_ladder, bg_row) in enumerate(
+        (("inbox", "inbox_agent", "MGR_TOOL.inbox"), ("allocator", "allocator_agent", "MGR_TOOL.allocator")),
+        start=1,
+    ):
+        ho_bg = oc_standing.hand_over(
+            bg_role,
+            number=1,
+            store=store,
+            room=room,
+            env=primary_env,
+            now=_NOW + 15.0 + idx,
+            catalog=_CATALOG,
+            choose_seat_fn=_neon_choice,
+            start_session_fn=_fake_start,
         )
+        assert ho_bg["mode"] == "start"
+        assert ho_bg["engine"] == "antigravity"
+        assert ho_bg["session"] == f"agy-{bg_role}-start-1"
+        assert seen_ladders[-1] == bg_ladder
+        assert started_rows[-1] == (f"agy-{bg_role}-start-1", bg_row, "antigravity")
+
+        adopt_sid = f"agy-{bg_role}-adopt-2"
+        adopt_pid = 3100 + idx
+        _seed_session_row(store, adopt_sid, engine="antigravity", role="standing", pid=adopt_pid, pid_start=adopt_pid * 10)
+        ho_bg_adopt = oc_standing.hand_over(
+            bg_role,
+            to=adopt_sid,
+            store=store,
+            room=room,
+            env=primary_env,
+            now=_NOW + 18.0 + idx,
+            catalog=_CATALOG,
+            stop_engine_fn=lambda *_a, **_kw: None,
+        )
+        assert ho_bg_adopt["mode"] == "adopt"
+        assert ho_bg_adopt["engine"] == "antigravity"
+        assert ho_bg_adopt["session"] == adopt_sid
+        assert ho_bg_adopt["seat_number"] == 2
+
+        _patch_process(monkeypatch, {adopt_pid: "gone"})
         rec_bg = oc_standing.recover(
             role=bg_role,
             store=store,
             room=room,
             env={},
-            now=_NOW + 20.0,
+            now=_NOW + 22.0 + idx,
             catalog=_CATALOG,
             choose_seat_fn=_neon_choice,
-            start_session_fn=lambda **_kw: (_ for _ in ()).throw(AssertionError("must not recover Neon")),
+            start_session_fn=_fake_start,
         )
-        assert rec_bg["failed"] is True
-        assert rec_bg["outcomes"][0]["status"] == "refused"
-        assert rec_bg["outcomes"][0]["code"] == "neon_forbidden_for_background"
-        assert seen_neon_allowed[-1] == (bg_ladder, False)
+        assert rec_bg["failed"] is False
+        assert rec_bg["outcomes"][0]["status"] == "recovered"
+        assert rec_bg["outcomes"][0]["session"] == f"agy-{bg_role}-recover-3"
+        assert seen_ladders[-1] == bg_ladder
+        assert started_rows[-1] == (f"agy-{bg_role}-recover-3", bg_row, "antigravity")
 
 
 # ------------------------------------------------------------------ 18. A23 planned-wait launch instructions (§3.7)

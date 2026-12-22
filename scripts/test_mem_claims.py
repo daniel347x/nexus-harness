@@ -3,7 +3,7 @@
 Every repository, index, claims database and state directory is pytest's private
 ``tmp_path``; no test reads or writes a live store, and every command receives an
 explicit ``cfg`` plus the explicit injection hooks the module offers
-(``room=``, ``env=``, ``dispatch=``, ``check_policy=``, ``resolve_backend=``,
+(``room=``, ``env=``, ``dispatch=``, ``resolve_backend=``,
 ``ingest_fn=``, ``close_session=``, ``send_notice=``).
 
 A missing claims database is created by the store itself under test. The frozen
@@ -1007,9 +1007,6 @@ def test_seats_start_seat_resolves_backend_row_policy_and_receipt(monkeypatch, t
         calls.update(kwargs)
         return {"session": "ses_dispatch", "message_id": "M-9", "key": kwargs["m1_key"]}
 
-    def check_policy(**kwargs):
-        calls["policy"] = kwargs
-
     def resolve_backend(ref):
         calls["backend_for"] = ref
         return "opencode"
@@ -1020,13 +1017,11 @@ def test_seats_start_seat_resolves_backend_row_policy_and_receipt(monkeypatch, t
         m1_key="claims:CW-20261202-120000", attested_job_start=True, close_on_done=1,
         system_prompt="Seat doctrine.", store=object(), room=object(), host="host",
         env={"CC_CONTEXT_EXECUTION_ID": "cc-caller"}, dispatch=dispatch,
-        check_policy=check_policy, resolve_backend=resolve_backend)
+        resolve_backend=resolve_backend)
     assert receipt == {"execution_id": "ses_dispatch", "session": "ses_dispatch",
                        "message_id": "M-9", "key": "claims:CW-20261202-120000",
                        "deduped": False, "engine": "opencode"}
     assert calls["backend_for"] == "anthropic/claude-opus-5-5"
-    assert calls["policy"] == {"backend": "opencode", "row": "MGR_TOOL",
-                              "launcher": "memory.claim-writer"}
     assert (calls["engine"], calls["role"], calls["row"], calls["target"]) == (
         "opencode", "worker", "MGR_TOOL", 0.6)
     assert (calls["program"], calls["socket"], calls["parent"]) == (None, None, None)
@@ -1037,37 +1032,24 @@ def test_seats_start_seat_resolves_backend_row_policy_and_receipt(monkeypatch, t
     assert calls["body"]("ses_x") == "You are the claim-writer (session ses_x).\n\nAssignment body"
 
 
-def test_seats_start_seat_refuses_unknown_kinds_models_and_policy_denials(tmp_path):
+def test_seats_start_seat_refuses_unknown_kinds_and_missing_targets(tmp_path):
     from oc_backend import SeatError
-
-    def denied(**kwargs):
-        raise ValueError("Neon is banned for background seats")
 
     with pytest.raises(SeatError, match="requires agent or model"):
         seats.start_seat("claim-writer", tmp_path, "body", system_prompt="x")
     with pytest.raises(SeatError, match="unknown memory seat kind"):
         seats.start_seat("no-such-seat", tmp_path, "body", model="m/x", system_prompt="x",
                          dispatch=lambda **kwargs: {"session": "ses"},
-                         resolve_backend=lambda ref: "opencode",
-                         check_policy=lambda **kwargs: None)
-    seen_policy = []
+                         resolve_backend=lambda ref: "opencode")
     desk_receipt = seats.start_seat(
         "desk", tmp_path, "body", model="openai/gpt-6-luna", system_prompt="x",
         dispatch=lambda **kwargs: {"session": "ses_desk"},
         resolve_backend=lambda ref: "opencode",
-        check_policy=lambda **kwargs: seen_policy.append(kwargs),
     )
     assert desk_receipt["session"] == "ses_desk"
-    assert seen_policy == [{"backend": "opencode", "row": "MGR_TOOL.desk", "launcher": "memory.desk"}]
-    with pytest.raises(SeatError, match="Neon is banned"):
-        seats.start_seat("claim-writer", tmp_path, "body", model="m/x", system_prompt="x",
-                         dispatch=lambda **kwargs: {"session": "ses"},
-                         resolve_backend=lambda ref: "antigravity",
-                         check_policy=denied)
     with pytest.raises(SeatError, match="returned no session id"):
         seats.start_seat("claim-writer", tmp_path, "body", model="m/x", system_prompt="x",
-                         dispatch=lambda **kwargs: {}, resolve_backend=lambda ref: "opencode",
-                         check_policy=lambda **kwargs: None)
+                         dispatch=lambda **kwargs: {}, resolve_backend=lambda ref: "opencode")
 
 
 def test_seats_start_seat_maps_kind_rows(tmp_path):
@@ -1077,14 +1059,12 @@ def test_seats_start_seat_maps_kind_rows(tmp_path):
     for kind in ("desk_report", "finder"):
         seats.start_seat(kind, tmp_path, "body", model="m/x", system_prompt="x",
                          dispatch=lambda **kwargs: seen.append(kwargs) or {"session": "ses"},
-                         resolve_backend=lambda ref: "opencode",
-                         check_policy=lambda **kwargs: None)
+                         resolve_backend=lambda ref: "opencode")
     assert [row["row"] for row in seen] == ["MGR_TOOL.desk_report", "MGR_TOOL.finder"]
     with pytest.raises(SeatError, match="unknown memory seat kind"):
         seats.start_seat("no-row-kind", tmp_path, "body", model="m/x", system_prompt="x",
                          dispatch=lambda **kwargs: {"session": "ses"},
-                         resolve_backend=lambda ref: "opencode",
-                         check_policy=lambda **kwargs: None)
+                         resolve_backend=lambda ref: "opencode")
 
 
 # --------------------------------------------------------------------------- the claim-writer run
@@ -1162,7 +1142,7 @@ def test_run_files_first_message_and_u2_p5_launch(env, monkeypatch, capsys):
     assert (call["attested_job_start"], call["close_on_done"]) == (True, 1)
     assert call["m1_key"] == f"claims:{run}" and call["title"] == f"Claims {run}"
     assert call["store"] is None and call["room"] is None and call["host"] is None
-    assert call["dispatch"] is None and call["check_policy"] is None
+    assert call["dispatch"] is None and "check_policy" not in call
     assert call["resolve_backend"] is None and call["env"] is None
 
     prompt = call["first_message"]("ses_x")

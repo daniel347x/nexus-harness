@@ -166,7 +166,7 @@ def _stub_choose_seat(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         oc_seat_posture,
         "choose_seat",
-        lambda role, program, agent, model, variant, neon_allowed, *args, **kw: oc_seat_posture.SeatChoice(
+        lambda role, program, agent, model, variant, *args, **kw: oc_seat_posture.SeatChoice(
             agent=agent or "quick-sol61-xhigh",
             model=model or "openai/gpt-6.1",
             variant=variant or "xhigh",

@@ -3216,19 +3216,15 @@ def test_cmd_mode_bootstraps_empty_desk_modes_and_partial_or_rule_fail_closed(tm
         store.close()
 
 
-def test_desk_run_explain_and_grill_enforce_declarative_r7_neon_policy(tmp_path, monkeypatch, capsys):
-    """Desk seats admit Neon declaratively: start_run admits role:desk and refuses role:inbox; explain and grill start Neon writers."""
+def test_desk_run_explain_and_grill_admit_neon(tmp_path, monkeypatch, capsys):
+    """Desk seats admit Neon across start_run, explain, and grill."""
     store, room, desk, cfg = _open_world(tmp_path)
     try:
         with store.write("state") as tx:
             tx.execute("UPDATE sessions SET row = 'MGR_TOOL.desk' WHERE id = 'ses_desk'")
-            tx.execute("UPDATE sessions SET row = 'MGR_TOOL.inbox' WHERE id = 'ses_inbox'")
 
         mid_ok = _insert_passed_message(
             store, key="notice:r7:ok", kind="notice", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=1
-        )
-        mid_bg = _insert_passed_message(
-            store, key="ask:r7:bg", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=2
         )
 
         # (a) Desk.start_run with engine='antigravity' and role:desk caller admits Neon and forwards row='MGR_TOOL.desk'.
@@ -3257,24 +3253,6 @@ def test_desk_run_explain_and_grill_enforce_declarative_r7_neon_policy(tmp_path,
         assert len(dispatched_runs) == 1
         assert dispatched_runs[0]["engine"] == "antigravity"
         assert dispatched_runs[0]["row"] == "MGR_TOOL.desk"
-
-        # (b) Desk.start_run with engine='antigravity' and role:inbox caller refuses neon_forbidden_for_background BEFORE dispatch_two_tx.
-        with pytest.raises(StateRefused) as exc_inbox:
-            desk.start_run(
-                "ses_inbox",
-                [mid_bg],
-                run_id="DK-20261216-000502",
-                engine="antigravity",
-                socket="[ap:DGIFE2]",
-                requested_model="antigravity/gemini-4-neon",
-                variant="xhigh",
-                agent="quick-neon-xhigh",
-                env=_env("ses_inbox"),
-                catalog=_CATALOG,
-                now=305.0,
-            )
-        assert exc_inbox.value.code == "neon_forbidden_for_background"
-        assert len(dispatched_runs) == 1
 
         # Restore real dispatch_two_tx for OpenCode setup of a ruling and open run for (c) and (d).
         monkeypatch.undo()

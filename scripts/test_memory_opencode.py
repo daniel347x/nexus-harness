@@ -1,6 +1,6 @@
 """Memory seats and settings: explicit launch through the injected U2-P5 dispatcher, and explicit config paths.
 
-``start_seat`` is given its backend resolver, policy check and dispatcher, so no seat is started and no live
+``start_seat`` is given its backend resolver and dispatcher, so no seat is started and no live
 store, catalog or environment variable is consulted. ``config.load`` reads the committed defaults and one
 explicit user overlay: its path is an argument, never an environment variable.
 """
@@ -30,10 +30,7 @@ def agent_file(root, kind, text):
 
 
 def launch(kind="desk", *, root, run_dir=None, model="xai/grok-4.7#xhigh", **kwargs):
-    policies, backends = [], []
-
-    def check_policy(**values):
-        policies.append(values)
+    backends = []
 
     def resolve_backend(ref):
         backends.append(ref)
@@ -41,15 +38,15 @@ def launch(kind="desk", *, root, run_dir=None, model="xai/grok-4.7#xhigh", **kwa
 
     dispatch = kwargs.pop("dispatch", None) or Dispatcher()
     receipt = seats.start_seat(kind, run_dir or root / "run", kwargs.pop("first_message", "Use the assignment."),
-                               model=model, repo_root=root, dispatch=dispatch, check_policy=check_policy,
+                               model=model, repo_root=root, dispatch=dispatch,
                                resolve_backend=resolve_backend, **kwargs)
-    return receipt, dispatch, policies, backends
+    return receipt, dispatch, backends
 
 
 def test_a_memory_seat_launches_through_the_dispatcher_with_its_doctrine_and_declared_row(tmp_path):
     agent_file(tmp_path, "desk", "The Desk doctrine, unchanged.")
-    receipt, dispatch, policies, backends = launch(root=tmp_path, run_dir=tmp_path / "run",
-                                                    first_message=lambda sid: f"Work as {sid}.")
+    receipt, dispatch, backends = launch(root=tmp_path, run_dir=tmp_path / "run",
+                                         first_message=lambda sid: f"Work as {sid}.")
     assert receipt == {"execution_id": "ses_desk", "session": "ses_desk", "message_id": "msg_1",
                        "key": dispatch.calls[0]["m1_key"], "deduped": False, "engine": "opencode"}
     assert backends == ["xai/grok-4.7#xhigh"]
@@ -64,67 +61,45 @@ def test_a_memory_seat_launches_through_the_dispatcher_with_its_doctrine_and_dec
     assert call["model"] == "xai/grok-4.7#xhigh" and call["variant"] is None and call["agent"] is None
     assert call["no_wait"] is True and call["attested_job_start"] is False
     assert call["m1_key"].startswith("memory:desk:")
-    assert policies == [{"backend": "opencode", "row": "MGR_TOOL.desk", "launcher": "memory.desk"}]
 
 
 @pytest.mark.parametrize(("kind", "row"), [
     ("claim-writer", "MGR_TOOL"), ("desk", "MGR_TOOL.desk"), ("proxy", "MGR_TOOL.desk"), ("engine-daily", "MGR_TOOL"),
     ("desk_report", "MGR_TOOL.desk_report"), ("finder", "MGR_TOOL.finder"),
 ])
-def test_every_memory_kind_declares_its_row_and_launcher(tmp_path, kind, row):
+def test_every_memory_kind_declares_its_row(tmp_path, kind, row):
     agent_file(tmp_path, kind, f"The {kind} doctrine.")
-    _, dispatch, policies, _ = launch(kind, root=tmp_path)
+    _, dispatch, _ = launch(kind, root=tmp_path)
     call, = dispatch.calls
     assert (call["row"], call["title"]) == (row, f"Memory {kind}")
     assert f"The {kind} doctrine." in call["system_prompt"]
-    assert policies == [{"backend": "opencode", "row": row, "launcher": f"memory.{kind}"}]
 
 
 def test_an_unknown_kind_needs_an_explicit_row_and_a_target_is_required(tmp_path):
     with pytest.raises(oc_backend.SeatError, match="requires agent or model"):
         seats.start_seat("desk", tmp_path, "Do nothing.", repo_root=tmp_path, dispatch=Dispatcher(),
-                         check_policy=lambda **kw: None, resolve_backend=lambda ref: "opencode")
+                         resolve_backend=lambda ref: "opencode")
     with pytest.raises(oc_backend.SeatError, match="unknown memory seat kind"):
         launch("mystery", root=tmp_path)
     agent_file(tmp_path, "mystery", "The mystery doctrine.")
-    _, dispatch, policies, _ = launch("mystery", root=tmp_path, row="MGR_TOOL")
+    _, dispatch, _ = launch("mystery", root=tmp_path, row="MGR_TOOL")
     assert dispatch.calls[0]["row"] == "MGR_TOOL"
-    assert policies[0]["launcher"] == "memory.mystery"
-
-
-def test_a_policy_refusal_becomes_a_named_seat_error_before_any_dispatch(tmp_path):
-    dispatch = Dispatcher()
-
-    def refuse(**values):
-        raise ValueError("Dan forbids Neon backgrounds")
-
-    with pytest.raises(oc_backend.SeatError, match="Dan forbids Neon backgrounds"):
-        seats.start_seat("desk", tmp_path, "Do nothing.", model="xai/grok-4.7", repo_root=tmp_path,
-                         dispatch=dispatch, check_policy=refuse, resolve_backend=lambda ref: "opencode")
-    assert dispatch.calls == []
-
-
-@pytest.mark.parametrize("kind", ["claim-writer", "engine-daily"])
-def test_neon_background_exclusion_precedes_dispatch(tmp_path, kind):
-    dispatch = Dispatcher()
-    with pytest.raises(oc_backend.SeatError, match="Neon"):
-        seats.start_seat(kind, tmp_path, "Do nothing.", agent="quick-neon-xhigh", repo_root=tmp_path,
-                         dispatch=dispatch, resolve_backend=lambda ref: "antigravity")
-    assert dispatch.calls == []
 
 
 @pytest.mark.parametrize(("kind", "row"), [
+    ("claim-writer", "MGR_TOOL"),
+    ("engine-daily", "MGR_TOOL"),
     ("desk", "MGR_TOOL.desk"),
     ("desk_report", "MGR_TOOL.desk_report"),
     ("proxy", "MGR_TOOL.desk"),
 ])
-def test_neon_desk_admitted_through_real_background_seat_policy(tmp_path, kind, row):
-    agent_file(tmp_path, kind, "The Desk doctrine.")
-    dispatch = Dispatcher({"session": "agy-desk-1", "message_id": "msg_1", "engine": "antigravity"})
+def test_memory_seats_launch_on_neon_without_background_refusal(tmp_path, kind, row):
+    agent_file(tmp_path, kind, f"The {kind} doctrine.")
+    dispatch = Dispatcher({"session": "agy-mem-1", "message_id": "msg_1", "engine": "antigravity"})
     receipt = seats.start_seat(
         kind,
         tmp_path / "run",
-        "Rule on batch.",
+        "Run batch.",
         agent="quick-neon-xhigh",
         model="antigravity/gemini-4-neon",
         effort="xhigh",
@@ -132,7 +107,7 @@ def test_neon_desk_admitted_through_real_background_seat_policy(tmp_path, kind, 
         dispatch=dispatch,
         resolve_backend=lambda ref: "antigravity",
     )
-    assert receipt["session"] == "agy-desk-1"
+    assert receipt["session"] == "agy-mem-1"
     assert receipt["engine"] == "antigravity"
     call, = dispatch.calls
     assert call["engine"] == "antigravity"
@@ -172,22 +147,21 @@ def test_only_desk_seat_configured_on_neon_in_memory_json():
 @pytest.mark.parametrize("kind", ["desk", "proxy"])
 def test_gpt_desk_and_proxy_launch_through_the_dispatcher(tmp_path, kind, model):
     agent_file(tmp_path, kind, f"The {kind} doctrine.")
-    receipt, dispatch, policies, backends = launch(kind, root=tmp_path, model=model, effort="xhigh")
+    receipt, dispatch, backends = launch(kind, root=tmp_path, model=model, effort="xhigh")
     assert receipt["execution_id"] == "ses_desk"
     assert backends == [model]
     call, = dispatch.calls
     assert call["engine"] == "opencode" and call["model"] == model and call["variant"] == "xhigh"
-    assert policies == [{"backend": "opencode", "row": "MGR_TOOL.desk", "launcher": f"memory.{kind}"}]
 
 
 def test_a_non_gpt_desk_model_is_allowed(tmp_path):
     agent_file(tmp_path, "desk", "The doctrine.")
-    _, dispatch, _, _ = launch(root=tmp_path, model="xai/grok-4.7#xhigh")
+    _, dispatch, _ = launch(root=tmp_path, model="xai/grok-4.7#xhigh")
     assert dispatch.calls[0]["model"] == "xai/grok-4.7#xhigh"
 
 
 def test_an_explicit_system_prompt_replaces_the_doctrine_file_unchanged(tmp_path):
-    _, dispatch, _, _ = launch(root=tmp_path, system_prompt="Given by the caller.")
+    _, dispatch, _ = launch(root=tmp_path, system_prompt="Given by the caller.")
     assert dispatch.calls[0]["system_prompt"] == "Given by the caller."
 
 
@@ -195,25 +169,25 @@ def test_a_dispatcher_answer_without_a_session_id_is_a_loud_error(tmp_path):
     agent_file(tmp_path, "desk", "The doctrine.")
     with pytest.raises(oc_backend.SeatError, match="returned no session id"):
         launch(root=tmp_path, dispatch=Dispatcher({}))
-    receipt, _, _, _ = launch(root=tmp_path, dispatch=Dispatcher({"execution_id": "ses_only"}))
+    receipt, _, _ = launch(root=tmp_path, dispatch=Dispatcher({"execution_id": "ses_only"}))
     assert receipt["execution_id"] == receipt["session"] == "ses_only"
 
 
 def test_the_receipt_reports_the_dispatcher_key_dedup_and_engine(tmp_path):
     agent_file(tmp_path, "desk", "The doctrine.")
-    receipt, dispatch, _, _ = launch(root=tmp_path,
-                                     dispatch=Dispatcher({"session": "ses_d", "key": "m1-fixed",
-                                                          "deduped": True, "engine": "opencode"}))
+    receipt, dispatch, _ = launch(root=tmp_path,
+                                  dispatch=Dispatcher({"session": "ses_d", "key": "m1-fixed",
+                                                       "deduped": True, "engine": "opencode"}))
     assert receipt == {"execution_id": "ses_d", "session": "ses_d", "message_id": None, "key": "m1-fixed",
                        "deduped": True, "engine": "opencode"}
 
 
 def test_a_supplied_message_key_is_used_and_default_keys_are_unique(tmp_path):
     agent_file(tmp_path, "desk", "The doctrine.")
-    first, _, _, _ = launch(root=tmp_path)
-    second, dispatch, _, _ = launch(root=tmp_path)
+    first, _, _ = launch(root=tmp_path)
+    second, dispatch, _ = launch(root=tmp_path)
     assert first["key"] != second["key"] and first["key"].startswith("memory:desk:")
-    fixed, dispatch, _, _ = launch(root=tmp_path, m1_key="m1-exact")
+    fixed, dispatch, _ = launch(root=tmp_path, m1_key="m1-exact")
     assert fixed["key"] == "m1-exact" and dispatch.calls[0]["m1_key"] == "m1-exact"
 
 
