@@ -332,9 +332,9 @@ Native Claude forks keep their base's login and monthly/annual credential route 
 parent-affinity rule, not the allocator's new-work default. Fresh work keeps that default.
 
 **Owned Claude base warmth.** `oc.sh base_warm` reads `Room.warm_bases`, Claude program-seat holders and
-their waiting rings. An open Claude session is retained by an active horizon or waiting rings on its held
-program seat, unless released or its program is sealed. A close request also stops retention; only a sealed program
-stops it through the program-lifecycle check, not done or halted stance. The default explicit horizon is eight hours.
+their waiting rings. A recorded running, non-purged Claude session is retained by an active horizon or waiting rings
+on its held program seat, unless released or its program is sealed. Only a sealed program stops retention through the
+program-lifecycle check, not done or halted stance. The default explicit horizon is eight hours.
 When due, the warmer sends one keyed queued Mail notice as `job:oc-base-warm`, not a direct native call.
 It skips an existing waiting/passing warm notice, a warm notice created within 50 minutes, or a completed-call
 `context_at` within 50 minutes; null `context_at` does not skip. `oc.sh base_warm release SESSION` stays off
