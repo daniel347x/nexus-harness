@@ -158,15 +158,19 @@ flowchart TB
     CTRL --> KEEP["Keeper.run_pass after Mail, outside SQLite<br/>current operation + report key + actual unit<br/>failed unit: exact current-revision chunk-0 M1 only"]
     KEEP -->|"loaded inactive; or stable failed with exact M1 not_found"| UNIT["oc-catch-up.service · on_demand_job · no timer<br/>systemd transient retry: exit 1 / 300 s<br/>terminal PARTIAL: exit 2 / explicit revision Retry"]
     UNIT --> PACK["oc_away.run: Room descriptor + stable original rows<br/>canonical JSON + SHA-256 · whole-message 96 KiB chunks<br/>mutable outcomes and bypasses in separate manifests"]
-    PACK --> WR["Quick light writer per chunk<br/>hold-manager-writer:operation:revision:chunk:m1<br/>atomic digest + covering done stop"]
-    WR --> INPUT["Armed Room watch, then off-snapshot public per-input read<br/>OpenCode: Room.opencode_input_turn<br/>Neon: Room.neon_input_turn<br/>turn_open / in_inbox wait · not_known exits 1 with exact reason<br/>M1 ended: one ordinary continuation<br/>continuation ended incomplete: terminal PARTIAL"]
-    INPUT --> WR
+    PACK --> WR["Record writer, one per chunk<br/>hold-manager-writer:operation:revision:chunk:m1<br/>atomic digest + covering done stop"]
+    PACK --> DANW["Dan's writer, one per revision, started after chunk-0 M1<br/>hold-manager-writer:operation:revision:dan:m1<br/>quick-opus56-xhigh, then quick-neon-xhigh · never GPT<br/>agents/prompts/catch_up_dan.md · atomic report.md + covering done stop"]
+    TALK["Room.seat(role:primary) + Room.seat_by_number(N-1)<br/>oc_claude_view.conversation: one decoder per engine<br/>user + assistant prose with times · unreadable = labelled unavailable"] --> DANW
+    WR & DANW --> INPUT["Armed Room watch, then off-snapshot public per-input read<br/>newest input = keyed M1 / continuation, then its exact carry:&lt;id&gt; chain<br/>OpenCode: Room.opencode_input_turn · Neon: Room.neon_input_turn · Claude: Room.claude_input_turn<br/>turn_open / in_inbox wait · first ended turn: one ordinary continuation<br/>record writer: not_known exits 1, ended continuation = terminal PARTIAL<br/>Dan's writer: either one = his half missing, the record goes on"]
+    INPUT --> WR & DANW
     WR -->|"all chunks verified; stable packet rebuilt before capture"| HOME["Room.seat(role:primary) -> Room.session(holder, live=False).socket<br/>read now · missing/unresolvable = terminal PARTIAL exit 2"]
     HOME --> CAP["Immutable report AP under current primary holder's declared socket<br/>capture error incl frozen_target = exit 2 · no fallback<br/>complete manifest + verbatim packet + live inputs<br/>exact NEXUS note readback and hash"]
-    CAP -->|"second stable rebuild before insertion; ManagerAway.insert_report only"| REP
+    DANW -->|"verified report.md, or the exact reason it is missing"| MSG["Message body: Dan's report, or the line that it is missing<br/>count of arrivals since release · one link to the full record"]
+    CAP -->|"second stable rebuild before insertion"| MSG
+    MSG -->|"ManagerAway.insert_report only"| REP
 ```
 
-The release fences `MAX(messages.id)` and records only due, non-superseded, away-held rows in one immutable descriptor. Future wakes remain intact; arrivals after release wait until the report outcome, then use ordinary Mail with no next batch. Member aliases use the existing deterministic `carry:<id>` chain and wait for the report carry. Exact former-primary addresses are never rewritten.
+The release fences `MAX(messages.id)` and records only due, non-superseded, away-held rows in one immutable descriptor. Future wakes remain intact; arrivals after release wait until the report outcome, then use ordinary Mail with no next batch. The message says how many arrivals follow it. Member aliases use the existing deterministic `carry:<id>` chain and wait for the report carry. Exact former-primary addresses are never rewritten.
 
 Every `kind='away'` body is durable control or membership state, not delivered content: `drop_body` and `Room.droppable_bodies` exclude it even after withdrawal or supersession. `mark_restored` excludes away records from its uncertainty snapshot, so waiting internal rows stay waiting and receive no `restored:` notice. This is the owner clarification in [ap:7KTLPM]; ordinary Mail retention and restore treatment are unchanged.
 

@@ -40,7 +40,7 @@ flowchart TB
     ACC_R --> CRST
     MGRS & STND --> DB
     CRST & CBOOT --> HOST & DB
-    CATCH["oc_away.launch_writer<br/>quick-neon-xhigh then quick-sol61-xhigh<br/>existing chooser + live background/start/quota gates<br/>prepare_launch_inputs(mode=quick) + dispatch_two_tx<br/>role catch-up · row MGR_TOOL.catch_up · programless<br/>check_in_s=3600 · close_on_done=1 · no primary ring"] --> HOST & DB
+    CATCH["oc_away.launch_writer (shared loop; pre-M1 admission refusal moves on via oc_seat._WALK_ADMISSION_REFUSAL_CODES)<br/>record writer: quick-neon-xhigh then quick-sol61-xhigh<br/>Dan's writer: quick-opus56-xhigh then quick-neon-xhigh (never GPT)<br/>existing chooser + live background/start/quota gates<br/>prepare_launch_inputs(mode=quick) + dispatch_two_tx<br/>role catch-up · row MGR_TOOL.catch_up · programless<br/>check_in_s=3600 · close_on_done=1 · no primary ring"] --> HOST & DB
     CLOSE["App Close / seat close / Room close / dedicated close APIs<br/>explicit_close=True"] --> STOP["shared stop_session -> admitted mark_stopped<br/>_record_stop writes explicit_closed once; X22 unchanged"]
     PAGE["session close: page and badge projection reported first"] --> LABEL["Room.session_by_label: exact NNN-x"] --> CLOSE
     STOP --> DB
@@ -50,7 +50,7 @@ flowchart TB
 
 ## 2. Key Manager boundaries verified on `2a578068a`
 
-Hold Manager Mail adds a light digest writer, not another Manager. Its M1 contains the maintained `agents/prompts/catch_up.md`, operation/revision/chunk/member identities and exact packet/live/digest paths. Neon remains subject to the background ban; the declared Sol rung remains available through normal admission. The writer only publishes its chunk digest atomically and makes a covering done stop. The product uses the sole public per-input Room readers for continuation; lifecycle/Mail owns stopped-writer wake.
+Hold Manager Mail adds two light writers, not another Manager: the record writer (`quick-neon-xhigh` then `quick-sol61-xhigh`, `agents/prompts/catch_up.md`, operation/revision/chunk/member identities and exact packet/live/digest paths) and Dan's Simple English report writer (`quick-opus56-xhigh` then `quick-neon-xhigh`, never GPT, `agents/prompts/catch_up_dan.md`, full packet, current and previous primary conversations from Room through `oc_claude_view.conversation`, and background live input). Both share `oc_away.launch_writer` (moving to the next model on pre-M1 admission refusals in `oc_seat._WALK_ADMISSION_REFUSAL_CODES`), publish their output atomically and make a covering done stop. The product uses the sole public per-input Room readers (`opencode_input_turn`, `neon_input_turn`, `claude_input_turn`) for continuation; lifecycle/Mail owns stopped-writer wake.
 
 | Surface | Source path | Verified Destination 2 behavior |
 |---|---|---|

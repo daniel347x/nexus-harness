@@ -136,6 +136,14 @@ def test_report_parent_uses_current_primary_socket_after_stable_rebuild(world, p
     monkeypatch.setattr(Room, "session", tracked_session)
 
     def start(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":dan:m1"):
+            dm1 = _dan_m1(store_arg)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dm1["to"],))
+            return
         m1 = _m1(store_arg, product)
         (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n")
         with store_arg.write("state") as tx:
@@ -187,50 +195,58 @@ def test_report_parent_unavailable_is_terminal_without_capture(
     real_session = Room.session
 
     def start(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":dan:m1"):
+            dm1 = _dan_m1(store_arg)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dm1["to"],))
+            if case == "no_holder":
+                with store_arg.write("state") as tx:
+                    tx.execute("UPDATE sessions SET holds_seat=0 WHERE id='ses-primary'")
+            elif case == "seat_reader_error":
+                monkeypatch.setattr(
+                    Room, "seat",
+                    lambda self, seat_name, **k: {"ok": False, "code": "unknown_coverage", "message": "Exact seat reader refusal"},
+                )
+            elif case == "session_not_found":
+                def missing_session(self, sid, **k):
+                    if sid == "ses-primary":
+                        return {"ok": False, "code": "not_found", "message": f"session not found: {sid}"}
+                    return real_session(self, sid, **k)
+                monkeypatch.setattr(Room, "session", missing_session)
+            elif case == "session_reader_error":
+                def failed_session(self, sid, **k):
+                    if sid == "ses-primary":
+                        return {"ok": False, "code": "unknown_coverage", "message": "Exact session reader refusal"}
+                    return real_session(self, sid, **k)
+                monkeypatch.setattr(Room, "session", failed_session)
+            elif case == "socket_none":
+                _set_socket(store_arg, "ses-primary", None)
+            elif case == "socket_absent":
+                def no_socket_key(self, sid, **k):
+                    ans = real_session(self, sid, **k)
+                    if sid == "ses-primary" and ans["ok"]:
+                        ans["data"].pop("socket", None)
+                    return ans
+                monkeypatch.setattr(Room, "session", no_socket_key)
+            elif case == "socket_empty":
+                _set_socket(store_arg, "ses-primary", "")
+            elif case == "socket_whitespace":
+                _set_socket(store_arg, "ses-primary", "   \t\n  ")
+            elif case == "socket_non_string":
+                def bad_socket_type(self, sid, **k):
+                    ans = real_session(self, sid, **k)
+                    if sid == "ses-primary" and ans["ok"]:
+                        ans["data"]["socket"] = 12345
+                    return ans
+                monkeypatch.setattr(Room, "session", bad_socket_type)
+            return
         m1 = _m1(store_arg, product)
         (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n")
         with store_arg.write("state") as tx:
             tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
-        if case == "no_holder":
-            with store_arg.write("state") as tx:
-                tx.execute("UPDATE sessions SET holds_seat=0 WHERE id='ses-primary'")
-        elif case == "seat_reader_error":
-            monkeypatch.setattr(
-                Room, "seat",
-                lambda self, seat_name, **k: {"ok": False, "code": "unknown_coverage", "message": "Exact seat reader refusal"},
-            )
-        elif case == "session_not_found":
-            def missing_session(self, sid, **k):
-                if sid == "ses-primary":
-                    return {"ok": False, "code": "not_found", "message": f"session not found: {sid}"}
-                return real_session(self, sid, **k)
-            monkeypatch.setattr(Room, "session", missing_session)
-        elif case == "session_reader_error":
-            def failed_session(self, sid, **k):
-                if sid == "ses-primary":
-                    return {"ok": False, "code": "unknown_coverage", "message": "Exact session reader refusal"}
-                return real_session(self, sid, **k)
-            monkeypatch.setattr(Room, "session", failed_session)
-        elif case == "socket_none":
-            _set_socket(store_arg, "ses-primary", None)
-        elif case == "socket_absent":
-            def no_socket_key(self, sid, **k):
-                ans = real_session(self, sid, **k)
-                if sid == "ses-primary" and ans["ok"]:
-                    ans["data"].pop("socket", None)
-                return ans
-            monkeypatch.setattr(Room, "session", no_socket_key)
-        elif case == "socket_empty":
-            _set_socket(store_arg, "ses-primary", "")
-        elif case == "socket_whitespace":
-            _set_socket(store_arg, "ses-primary", "   \t\n  ")
-        elif case == "socket_non_string":
-            def bad_socket_type(self, sid, **k):
-                ans = real_session(self, sid, **k)
-                if sid == "ses-primary" and ans["ok"]:
-                    ans["data"]["socket"] = 12345
-                return ans
-            monkeypatch.setattr(Room, "session", bad_socket_type)
 
     result = product.run(
         store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
@@ -261,6 +277,14 @@ def test_report_capture_frozen_target_is_terminal_without_insert_or_retry(
     calls = []
 
     def start(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":dan:m1"):
+            dm1 = _dan_m1(store_arg)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dm1["to"],))
+            return
         m1 = _m1(store_arg, product)
         (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n")
         with store_arg.write("state") as tx:
@@ -309,6 +333,14 @@ def test_report_capture_unstructured_and_readback_failures_retain_existing_behav
     capture_calls = []
 
     def start(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":dan:m1"):
+            dm1 = _dan_m1(store_arg)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dm1["to"],))
+            return
         m1 = _m1(store_arg, product)
         (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n")
         with store_arg.write("state") as tx:
@@ -409,7 +441,10 @@ def test_terminal_writer_keeps_actual_reason_and_never_continues(world, product,
             return result
         monkeypatch.setattr(Room, "session", session)
     monkeypatch.setattr(Room, "neon_input_turn", lambda *a: pytest.fail("terminal lifecycle/Mail fact wins"))
-    result = product.run(store, env={}, scratch_root=tmp_path, live_input=lambda *a: {})
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, live_input=lambda *a: {},
+        start_writer=lambda *a, **k: (_ for _ in ()).throw(StateRefused("no_authority", "dan writer stub")),
+    )
     assert result["code"] == 2
     assert len(room.messages(sender=product.ACTOR)["items"]) == 1
     if terminal == "returned":
@@ -421,6 +456,14 @@ def test_terminal_writer_keeps_actual_reason_and_never_continues(world, product,
 def test_packet_change_before_capture_never_inserts_report(world, product, monkeypatch, tmp_path):
     store, room, original = world
     def start(store, room, **kw):
+        if kw["key"].endswith(":dan:m1"):
+            dm1 = _dan_m1(store)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
+            with store.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dm1["to"],))
+            return
         m1 = _m1(store, product)
         (tmp_path / OP / "2" / "0" / "digest.md").write_text("Digest")
         with store.write("state") as tx:
@@ -555,6 +598,8 @@ def test_run_ended_m1_continues_once_then_ended_continuation_is_terminal_partial
     called = []
     launched = []
     def start(store, room, **kw):
+        if kw["key"].endswith(":dan:m1"):
+            raise StateRefused("no_authority", "single-writer continuation test")
         launched.append(kw)
         _m1(store, product, engine=engine)
     def turn(room, mid):
@@ -584,8 +629,12 @@ def test_run_ended_m1_continues_once_then_ended_continuation_is_terminal_partial
     # A restart recovers the full stored continuation key even after coverage advanced.
     with store.write("state") as tx:
         tx.execute("UPDATE sessions SET covered_seq=99 WHERE id='agy-writer'")
+    def no_record_dup(*a, **k):
+        if k["key"].endswith(":dan:m1"):
+            raise StateRefused("no_authority", "single-writer continuation test")
+        pytest.fail("duplicate writer")
     again = product.run(store, env={}, scratch_root=tmp_path / "transport",
-                        live_input=lambda *a: {}, start_writer=lambda *a, **k: pytest.fail("duplicate writer"))
+                        live_input=lambda *a: {}, start_writer=no_record_dup)
     assert again["code"] == 2
     assert len(Room.over(store).messages(sender=product.ACTOR)["items"]) == 2
 
@@ -598,7 +647,10 @@ def test_run_unknown_preserves_exact_public_reason_and_sends_nothing(world, prod
         return {"ok": True, "data": {"state": "not_known", "source": "neon_live",
                                     "outcome": None, "reason": "Exact shared uncertainty", "error": None}}
     monkeypatch.setattr(Room, "neon_input_turn", turn)
-    result = product.run(store, env={}, scratch_root=tmp_path, live_input=lambda *a: {})
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, live_input=lambda *a: {},
+        start_writer=lambda *a, **k: (_ for _ in ()).throw(StateRefused("no_authority", "dan writer stub")),
+    )
     assert result["code"] == 1 and result["reason"] == "Exact shared uncertainty"
     assert len(room.messages(sender=product.ACTOR)["items"]) == 1
 
@@ -625,7 +677,10 @@ def test_run_open_waits_with_watch_armed_and_rechecks_after_wake(world, product,
             return {"ok": True, "data": {"state": "turn_open"}}
         return {"ok": True, "data": {"state": "not_known", "reason": "Exact later observation"}}
     monkeypatch.setattr(Room, "neon_input_turn", turn)
-    result = product.run(store, env={}, scratch_root=tmp_path, live_input=lambda *a: {})
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, live_input=lambda *a: {},
+        start_writer=lambda *a, **k: (_ for _ in ()).throw(StateRefused("no_authority", "dan writer stub")),
+    )
     assert events == ["armed", "woke"]
     assert result["code"] == 1 and result["reason"] == "Exact later observation"
 
@@ -634,6 +689,16 @@ def test_complete_digest_report_is_lossless_and_never_settles_original(world, pr
     store, room, original = world
     captures = []
     def start(store, room, **kw):
+        if kw["key"].endswith(":dan:m1"):
+            dm1 = _dan_m1(store)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_tmp = dan_path.with_suffix(".md.tmp-publish")
+            dan_tmp.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
+            dan_tmp.replace(dan_path)
+            with store.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dm1["to"],))
+            return
         m1 = _m1(store, product)
         path = tmp_path / OP / "2" / "0" / "digest.md"
         tmp = path.with_suffix(".md.tmp-publish")
@@ -764,8 +829,32 @@ def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
         room = Room.over(db)
         monkeypatch.setattr(identity, "attested_unit", lambda **k: ("job", "oc-catch-up"))
 
-        def start(store_arg, room_arg, *, key, body, env):
+        def start(store_arg, room_arg, *, key, body, env, **kw):
             starts.append(key)
+            if key.endswith(":dan:m1"):
+                _session(store_arg, "cc-uuid-dan-writer", engine="claude")
+                with store_arg.write("state") as tx:
+                    tx.execute("UPDATE sessions SET role='catch-up' WHERE id='cc-uuid-dan-writer'")
+                row, _ = product.Mail(store_arg).send(
+                    kind="steer", to="cc-uuid-dan-writer", key=key, body=body,
+                    attested_actor=True, act="scheduled_start", env=env,
+                )
+                with store_arg.write("state") as tx:
+                    tx.execute(
+                        "UPDATE messages SET state='passed', passed_to='cc-uuid-dan-writer', "
+                        "passed_seq=2, native_id='uuid-cli-dan-native', generation=1 WHERE id=?",
+                        (row["id"],),
+                    )
+                    tx.execute(
+                        "UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='cc-uuid-dan-writer'"
+                    )
+                dan_path = tmp_path / "transport" / stored_op / str(release_rev) / "dan" / "report.md"
+                dan_path.parent.mkdir(parents=True, exist_ok=True)
+                dan_tmp = dan_path.with_suffix(".md.tmp-publish")
+                dan_tmp.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
+                dan_tmp.replace(dan_path)
+                status_during_run.update(product.status(room_arg, unit_reader=inert_unit))
+                return
             _session(store_arg, "agy-uuid-writer", engine="antigravity")
             with store_arg.write("state") as tx:
                 tx.execute("UPDATE sessions SET role='catch-up' WHERE id='agy-uuid-writer'")
@@ -786,7 +875,6 @@ def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
             tmp_digest = digest_path.with_suffix(".md.tmp-publish")
             tmp_digest.write_text(f"Complete digest for M-{original['id']}.\n", encoding="utf-8")
             tmp_digest.replace(digest_path)
-            status_during_run.update(product.status(room_arg, unit_reader=inert_unit))
 
         def capture(text, operation, parent_handle):
             captures.append((operation, parent_handle))
@@ -824,23 +912,33 @@ def test_cli_hold_canonicalizes_admitted_uuid_forms_through_real_catch_up(
     assert released["control"]["mode"] == "catching_up"
     assert released["control"]["operation"] == expected_operation
     assert descriptor_row["ok"] is True
-    assert starts == [f"hold-manager-writer:{expected_operation}:{release_rev}:0:m1"]
-    assert parsed == [{
-        "operation": expected_operation, "revision": release_rev, "chunk": 0,
-        "phase": "m1", "covered_seq": None,
-    }]
+    assert starts == [
+        f"hold-manager-writer:{expected_operation}:{release_rev}:0:m1",
+        f"hold-manager-writer:{expected_operation}:{release_rev}:dan:m1",
+    ]
+    assert parsed == [
+        {
+            "operation": expected_operation, "revision": release_rev, "chunk": 0,
+            "phase": "m1", "covered_seq": None,
+        },
+        {
+            "operation": expected_operation, "revision": release_rev, "chunk": "dan",
+            "phase": "m1", "covered_seq": None,
+        },
+    ]
     assert status_during_run["ok"] is True
     writers_during = status_during_run["data"]["writers"]["data"]
-    assert len(writers_during) == 1
+    assert len(writers_during) == 2
+    assert [w["chunk"] for w in writers_during] == [0, "dan"]
     assert writers_during[0]["operation"] == expected_operation
     assert writers_during[0]["revision"] == release_rev
-    assert writers_during[0]["chunk"] == 0
     assert writers_during[0]["m1"]["key"] == starts[0]
+    assert writers_during[1]["m1"]["key"] == starts[1]
     assert result["ok"] is True and result["code"] == 0 and result["created"] is True
     assert captures == [(expected_operation, PRIMARY_SOCKET)]
     assert report_row["ok"] is True and report_row["data"]["ref"] == "[ap:REPORT]"
     assert report_row["data"]["state"] == "waiting"
-    assert status_after_run["ok"] is True and len(status_after_run["data"]["writers"]["data"]) == 1
+    assert status_after_run["ok"] is True and len(status_after_run["data"]["writers"]["data"]) == 2
     assert status_after_run["data"]["report_message"]["data"]["key"] == f"catch-up:{expected_operation}"
     assert original_after["state"] == "waiting"
 
@@ -881,3 +979,889 @@ def test_cli_hold_rejects_invalid_operation_and_preserves_authority(
     with Store.open(db_path) as db:
         assert Room.over(db).manager_away()["data"]["revision"] is None
         assert db.read("SELECT id FROM messages WHERE kind='away'") == []
+
+
+# ------------------------------------------------------------------------------------ rev 12 tests (Dan's report, BH-01, admission-refusal move-on)
+
+
+def _dan_m1(store, *, revision=2, phase="m1", engine="claude", writer="cc-dan-writer", passed_seq=2):
+    if not Room.over(store).session(writer, live=False)["ok"]:
+        _session(store, writer, engine=engine)
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET role='catch-up' WHERE id=?", (writer,))
+    key = f"hold-manager-writer:{OP}:{revision}:dan:{phase}"
+    with store.write("state") as tx:
+        row, _ = messages.send_message(
+            tx, kind="steer", to=writer, key=key, body="Write Dan's report.",
+            attested_actor=True, act="scheduled_start" if phase == "m1" else "mail", env={},
+        )
+        tx.execute(
+            "UPDATE messages SET state='passed', passed_to=?, passed_seq=?, native_id=?, generation=? WHERE id=?",
+            (writer, passed_seq, f"native:{row['id']}", 1 if engine in ("antigravity", "claude") else None, row["id"]),
+        )
+    return _row(store, row["id"])
+
+
+def test_dan_writer_starts_beside_the_record_writer(world, product, monkeypatch, tmp_path):
+    store, room, original = world
+    events = []
+    dan_bodies = []
+
+    def start(store_arg, room_arg, **kw):
+        key = kw["key"]
+        events.append(("start", key))
+        if key.endswith(":0:m1"):
+            m1 = _m1(store_arg, product)
+            (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+        elif key.endswith(":dan:m1"):
+            dan_bodies.append(kw["body"])
+            m1 = _dan_m1(store_arg)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+        else:
+            pytest.fail(f"unexpected writer key {key}")
+
+    real_wait = product.wait_for_digest
+
+    def tracked_wait(*args, **kw):
+        events.append(("wait", kw["chunk"]))
+        return real_wait(*args, **kw)
+
+    monkeypatch.setattr(product, "wait_for_digest", tracked_wait)
+    # Fail capture on the first run (unstructured) so both M1s exist for the second-run recovery check.
+    first = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
+        capture_report=lambda *a: (_ for _ in ()).throw(RuntimeError("transient capture failure")),
+    )
+    assert first["code"] == 1
+    assert events == [
+        ("start", f"hold-manager-writer:{OP}:2:0:m1"),
+        ("start", f"hold-manager-writer:{OP}:2:dan:m1"),
+        ("wait", 0),
+        ("wait", "dan"),
+    ]
+    assert len(dan_bodies) == 1
+    expected_prompt = (product.REPO / "agents/prompts/catch_up_dan.md").read_text(encoding="utf-8")
+    assert dan_bodies[0].startswith(expected_prompt)
+    for expected_path in (
+        str(tmp_path / OP / "2" / "packet.json"),
+        str(tmp_path / OP / "2" / "dan" / "conversation-previous.md"),
+        str(tmp_path / OP / "2" / "dan" / "conversation-current.md"),
+        str(tmp_path / OP / "2" / "live.json"),
+        str(tmp_path / OP / "2" / "dan" / "report.md"),
+    ):
+        assert expected_path in dan_bodies[0]
+
+    # A second run of the same revision starts neither writer again.
+    second = product.run(
+        store, env={}, scratch_root=tmp_path,
+        start_writer=lambda *a, **k: pytest.fail("second run must recover both existing M1s"),
+        live_input=lambda *a: {},
+        capture_report=lambda text, op, parent: "[ap:REPORT]",
+    )
+    assert second["ok"] is True and second["code"] == 0
+
+
+def test_dan_ladder_is_opus_then_neon_and_never_gpt(world, product, monkeypatch):
+    import background_seat_policy
+    import oc_backend
+    import oc_seat
+    import oc_seat_posture
+    from types import SimpleNamespace
+
+    store, room, _ = world
+    assert product.DAN_WRITER_LADDER == ("quick-opus56-xhigh", "quick-neon-xhigh")
+    assert all("gpt" not in a and "sol" not in a for a in product.DAN_WRITER_LADDER)
+    monkeypatch.setattr(background_seat_policy, "neon_allowed", lambda **kw: True)
+    monkeypatch.setattr(background_seat_policy, "check_launch", lambda **kw: None)
+    monkeypatch.setattr(oc_seat, "prepare_launch_inputs", lambda *a, **k: {"requested_model": k["model"]})
+
+    def choose(**kw):
+        assert kw["role"] == "catch-up" and kw["program"] is None
+        return SimpleNamespace(agent=kw["agent"], model=kw["model"], variant="xhigh", ladder=None, rung=None)
+
+    monkeypatch.setattr(oc_seat_posture, "choose_seat", choose)
+
+    # 1. Opus refused pre-M1 with quota_exhausted -> moves on to Neon with exact same key.
+    tried = []
+
+    def dispatch_fallback(**kw):
+        tried.append((kw["engine"], kw["m1_key"], kw["title"], kw["requested_model"]))
+        if kw["engine"] == "claude":
+            raise oc_backend.SeatError("Opus at quota limit", oc_backend.EXIT_ERROR, code="quota_exhausted")
+        return {"session": "agy-dan-1", "message_id": 99}
+
+    monkeypatch.setattr(oc_seat, "dispatch_two_tx", dispatch_fallback)
+    key = f"hold-manager-writer:{OP}:2:dan:m1"
+    product.launch_writer(
+        store, room, key=key, body="Dan M1", env={},
+        agents=product.DAN_WRITER_LADDER, title="Dan's catch-up report writer",
+    )
+    assert [(e, k, t) for e, k, t, _ in tried] == [
+        ("claude", key, "Dan's catch-up report writer"),
+        ("antigravity", key, "Dan's catch-up report writer"),
+    ]
+
+    # 2. Start error outside _WALK_ADMISSION_REFUSAL_CODES (or post-M1) does NOT ask Neon.
+    for code, after_m1 in ((None, False), ("host_unreachable", False), ("quota_exhausted", True)):
+        tried.clear()
+
+        def dispatch_non_walk(**kw):
+            tried.append(kw["engine"])
+            err = oc_backend.SeatError("non-walk error", oc_backend.EXIT_ERROR, code=code)
+            if after_m1:
+                err._after_m1 = True
+            raise err
+
+        monkeypatch.setattr(oc_seat, "dispatch_two_tx", dispatch_non_walk)
+        with pytest.raises(oc_backend.SeatError):
+            product.launch_writer(
+                store, room, key=key, body="Dan M1", env={},
+                agents=product.DAN_WRITER_LADDER, title="Dan's catch-up report writer",
+            )
+        assert tried == ["claude"]
+
+    # 3. Both refused -> raises StateRefused("no_authority") with both reasons and asks nothing else.
+    tried.clear()
+
+    def dispatch_both_refused(**kw):
+        tried.append(kw["engine"])
+        if kw["engine"] == "claude":
+            raise oc_backend.SeatError("Opus cap", oc_backend.EXIT_ERROR, code="claude_seat_cap_reached")
+        raise oc_backend.SeatError("Neon gate closed", oc_backend.EXIT_ERROR, code="neon_gate_closed")
+
+    monkeypatch.setattr(oc_seat, "dispatch_two_tx", dispatch_both_refused)
+    with pytest.raises(StateRefused) as caught:
+        product.launch_writer(
+            store, room, key=key, body="Dan M1", env={},
+            agents=product.DAN_WRITER_LADDER, title="Dan's catch-up report writer",
+        )
+    assert caught.value.code == "no_authority"
+    assert tried == ["claude", "antigravity"]
+    assert "Opus cap" in caught.value.message and "Neon gate closed" in caught.value.message
+
+
+def test_record_ladder_moves_on_when_a_start_is_refused(world, product, monkeypatch):
+    import background_seat_policy
+    import oc_backend
+    import oc_seat
+    import oc_seat_posture
+    from types import SimpleNamespace
+
+    store, room, _ = world
+    assert product.RECORD_WRITER_LADDER == ("quick-neon-xhigh", "quick-sol61-xhigh")
+    monkeypatch.setattr(background_seat_policy, "neon_allowed", lambda **kw: True)
+    monkeypatch.setattr(background_seat_policy, "check_launch", lambda **kw: None)
+    monkeypatch.setattr(oc_seat, "prepare_launch_inputs", lambda *a, **k: {"requested_model": k["model"]})
+    monkeypatch.setattr(
+        oc_seat_posture, "choose_seat",
+        lambda **kw: SimpleNamespace(agent=kw["agent"], model=kw["model"], variant="xhigh", ladder=None, rung=None),
+    )
+
+    tried = []
+    key = f"hold-manager-writer:{OP}:2:0:m1"
+
+    def dispatch_gate_closed(**kw):
+        tried.append((kw["engine"], kw["m1_key"]))
+        if kw["engine"] == "antigravity":
+            raise oc_backend.SeatError("Neon gate closed", oc_backend.EXIT_ERROR, code="neon_gate_closed")
+        return {"session": "ses-sol-1", "message_id": 88}
+
+    monkeypatch.setattr(oc_seat, "dispatch_two_tx", dispatch_gate_closed)
+    product.launch_writer(store, room, key=key, body="Record M1", env={})
+    assert tried == [("antigravity", key), ("opencode", key)]
+
+    # Start error outside _WALK_ADMISSION_REFUSAL_CODES does not ask Sol.
+    tried.clear()
+
+    def dispatch_other_error(**kw):
+        tried.append(kw["engine"])
+        raise oc_backend.SeatError("Lost host reply", oc_backend.EXIT_ERROR, code=None)
+
+    monkeypatch.setattr(oc_seat, "dispatch_two_tx", dispatch_other_error)
+    with pytest.raises(oc_backend.SeatError):
+        product.launch_writer(store, room, key=key, body="Record M1", env={})
+    assert tried == ["antigravity"]
+
+
+def test_message_is_dans_report_with_one_link_and_record_is_unchanged(world, product, tmp_path):
+    store, room, original = world
+    digest_text = f"Lossless chunk digest for M-{original['id']} with technical ledger details.\n"
+    dan_report_text = "**Nothing needs you right now.**\n\n**Holding your messages.** Everything looks good.\n"
+    captured = []
+
+    def start(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":0:m1"):
+            m1 = _m1(store_arg, product)
+            (tmp_path / OP / "2" / "0" / "digest.md").write_text(digest_text, encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+        else:
+            m1 = _dan_m1(store_arg)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text(dan_report_text, encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+
+    packet, manifest = product.build_packet(room, OP)
+    raw_packet = product.canonical(packet)
+    live = {"reading_pages": {"program_phrases": "not_recorded", "doorbells": "not_recorded"}}
+    expected_rev10_record = (
+        "# Manager Mail catch-up\n\n"
+        + digest_text
+        + "\n\n## Complete manifest and chunk hashes\n\n```json\n"
+        + product.canonical({"manifest": manifest, "chunks": [
+            {"chunk": 0, "packet_hash": product._hash(raw_packet),
+             "digest_hash": product._hash(digest_text.encode("utf-8"))},
+        ]}).decode("utf-8")
+        + "```\n\n## Immutable verbatim packet\n\n"
+        + f"SHA-256: {product._hash(raw_packet)}\n\n```json\n" + raw_packet.decode("utf-8")
+        + "```\n\n## Live inputs and bypass outcomes\n\n```json\n"
+        + product.canonical({"live": live, "bypass": []}).decode("utf-8") + "```\n"
+    )
+
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start,
+        live_input=lambda *a: live,
+        capture_report=lambda text, op, parent: captured.append(text) or "[ap:REC001]",
+    )
+    assert result["ok"] is True and result["code"] == 0
+    assert result["dan_report"] == {"ok": True, "sha256": product._hash(dan_report_text.encode("utf-8"))}
+    assert len(captured) == 1
+    assert captured[0] == expected_rev10_record
+    assert dan_report_text not in captured[0]
+
+    msg = room.message_by_key(f"catch-up:{OP}")["data"]
+    body = msg["body"]
+    assert body.startswith(dan_report_text)
+    assert "\n---\n" in body
+    assert body.count("[ap:REC001]") == 1
+    assert f"Full record for the Manager: [ap:REC001]. It holds all 1 held messages word for word." in body
+    assert digest_text.strip() not in body
+    assert f"M-{original['id']}" not in body
+    assert result["packet_hash"] not in body
+
+
+@pytest.mark.parametrize(
+    "failure_case,expected_reason",
+    [
+        ("launch_refusal", "opus quota_exhausted; neon refused"),
+        ("input_error", "Exact Dan key read failure"),
+        ("purged", "writer input cannot complete"),
+        ("returned", "writer input cannot complete"),
+        ("not_known_input", "writer input is not known"),
+        ("not_known_reading", "Exact Claude uncertainty"),
+        ("ended_continuation", "continuation ended without a verified digest and covering done stop"),
+    ],
+)
+def test_failed_dan_half_still_delivers_the_record(
+    world, product, monkeypatch, tmp_path, failure_case, expected_reason,
+):
+    store, room, original = world
+    captures = []
+
+    def start(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":0:m1"):
+            m1 = _m1(store_arg, product)
+            (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+            return
+        if failure_case == "launch_refusal":
+            raise StateRefused("no_authority", expected_reason)
+        m1 = _dan_m1(store_arg)
+        if failure_case == "returned":
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE messages SET state='returned', returned_why='session_deleted' WHERE id=?", (m1["id"],))
+        elif failure_case == "not_known_input":
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE messages SET state='not known' WHERE id=?", (m1["id"],))
+
+    if failure_case == "input_error":
+        real_by_key = Room.message_by_key
+
+        def failing_dan_key(self, key, **kw):
+            if key.endswith(":dan:m1"):
+                return {"ok": False, "code": "unknown_coverage", "message": expected_reason}
+            return real_by_key(self, key, **kw)
+
+        monkeypatch.setattr(Room, "message_by_key", failing_dan_key)
+    elif failure_case == "purged":
+        real_session = Room.session
+
+        def purged_dan(self, sid, **kw):
+            ans = real_session(self, sid, **kw)
+            if sid == "cc-dan-writer" and ans["ok"]:
+                ans["data"]["purge_state"] = "purged"
+            return ans
+
+        monkeypatch.setattr(Room, "session", purged_dan)
+    elif failure_case == "not_known_reading":
+        monkeypatch.setattr(
+            Room, "claude_input_turn",
+            lambda self, mid: {"ok": True, "data": {
+                "message_id": mid, "session_id": "cc-dan-writer", "native_id": f"native:{mid}",
+                "generation": 1, "message_state": "passed",
+                "state": "not_known", "source": "claude_live",
+                "outcome": None, "replied_at": None, "error": None, "reason": expected_reason,
+            }},
+        )
+    elif failure_case == "ended_continuation":
+        monkeypatch.setattr(
+            Room, "claude_input_turn",
+            lambda self, mid: {"ok": True, "data": {
+                "message_id": mid, "session_id": "cc-dan-writer", "native_id": f"native:{mid}",
+                "generation": 1, "message_state": "passed",
+                "state": "turn_ended", "source": "claude_transcript",
+                "outcome": "end_turn", "replied_at": 1797901200.0, "error": None, "reason": None,
+            }},
+        )
+        real_send = product.Mail.send
+
+        def send_pass(mail, **kw):
+            row, created = real_send(mail, **kw)
+            if ":dan:continue:" in kw["key"]:
+                with store.write("state") as tx:
+                    tx.execute(
+                        "UPDATE messages SET state='passed', passed_to=?, passed_seq=3, native_id=?, generation=1 WHERE id=?",
+                        (kw["to"], f"native:{row['id']}", row["id"]),
+                    )
+            return row, created
+
+        monkeypatch.setattr(product.Mail, "send", send_pass)
+
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
+        capture_report=lambda text, op, parent: captures.append(text) or "[ap:REC002]",
+    )
+    assert result["ok"] is True and result["code"] == 0
+    assert result["dan_report"]["ok"] is False
+    assert expected_reason in result["dan_report"]["reason"]
+    assert len(captures) == 1
+    msg = room.message_by_key(f"catch-up:{OP}")["data"]
+    assert msg["ref"] == "[ap:REC002]" and msg["state"] == "waiting"
+    assert msg["body"].startswith("Dan, your own report is missing this time. The full record below is complete.")
+    assert "[ap:REC002]" in msg["body"]
+    assert expected_reason in msg["body"]
+    assert _row(store, original["id"])["state"] == "waiting"
+
+
+def test_record_failure_is_unchanged_when_dan_report_is_ready(world, product, tmp_path):
+    store, room, original = world
+
+    def start(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":0:m1"):
+            m1 = _m1(store_arg, product)
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE messages SET state='returned', returned_why='session_deleted' WHERE id=?", (m1["id"],))
+        else:
+            m1 = _dan_m1(store_arg)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Dan's report is ready.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
+        capture_report=lambda *a: pytest.fail("record failure must never capture or deliver Dan's report alone"),
+    )
+    assert result["ok"] is False and result["code"] == 2
+    assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
+    assert _row(store, original["id"])["state"] == "waiting"
+
+
+def test_working_dan_writer_is_waited_for(world, product, monkeypatch, tmp_path):
+    store, room, original = world
+    events = []
+    dan_report_text = "**Here is your delayed report.**\n"
+
+    def start(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":0:m1"):
+            m1 = _m1(store_arg, product)
+            (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+        else:
+            _dan_m1(store_arg)
+
+    class Watch:
+        def __enter__(self):
+            events.append("armed")
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def drain(self):
+            pass
+
+        def wait(self):
+            events.append("waited")
+            assert room.message_by_key(f"catch-up:{OP}")["code"] == "not_found"
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text(dan_report_text, encoding="utf-8")
+            with store.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id='cc-dan-writer'")
+
+    monkeypatch.setattr(Room, "open_state_watch", lambda self: Watch())
+    monkeypatch.setattr(
+        Room, "claude_input_turn",
+        lambda self, mid: (
+            events.append(("claude_turn", mid)) or
+            {"ok": True, "data": {
+                "message_id": mid, "session_id": "cc-dan-writer", "native_id": f"native:{mid}",
+                "generation": 1, "message_state": "passed",
+                "state": "turn_open", "source": "claude_live",
+                "outcome": None, "replied_at": None, "error": None, "reason": None,
+            }}
+        ),
+    )
+
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start, live_input=lambda *a: {},
+        capture_report=lambda text, op, parent: events.append("captured") or "[ap:REC003]",
+    )
+    assert result["ok"] is True and result["code"] == 0
+    assert events[0] == "armed"
+    assert "waited" in events and events.index("waited") < events.index("captured")
+    msg = room.message_by_key(f"catch-up:{OP}")["data"]
+    assert msg["body"].startswith(dan_report_text)
+
+
+def test_primary_conversations_come_from_the_seat_record(world, product, tmp_path):
+    store, room, _ = world
+    # Seat 10 (previous primary): real Neon transcript_full.jsonl
+    prev_sid = "agy-6c50ccaa-ed05-4d9c-a81c-c4bb22493693"
+    prev_native = "7ab29230-d1b4-43d0-b016-2fd0cc434618"
+    prev_transcript = tmp_path / "prev_neon.jsonl"
+    prev_rows = [
+        {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+         "content": "<USER_REQUEST>\nEarlier Dan message in session 10\n</USER_REQUEST>",
+         "created_at": "2026-12-21T20:00:00Z"},
+        {"step_index": 1, "type": "USER_INPUT", "source": "SYSTEM_SDK", "status": "DONE",
+         "content": "Synthetic SDK notice must be excluded", "created_at": "2026-12-21T20:00:30Z"},
+        {"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+         "content": "Session 10 assistant answer",
+         "thinking": "Secret Neon thinking must be excluded",
+         "tool_calls": [{"id": "c1", "name": "run_command", "args": {"CommandLine": "echo hidden"}}],
+         "created_at": "2026-12-21T20:01:00Z"},
+        {"step_index": 3, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+         "content": "Hidden Neon tool output", "created_at": "2026-12-21T20:01:05Z",
+         "tool_calls": [{"id": "c1", "name": "run_command", "args": {"CommandLine": "echo hidden"}}]},
+    ]
+    prev_transcript.write_text("\n".join(json.dumps(r) for r in prev_rows) + "\n", encoding="utf-8")
+
+    # Seat 11 (current primary): real Claude JSONL including an earlier catch-up report
+    curr_transcript = tmp_path / "curr_claude.jsonl"
+    curr_rows = [
+        {"uuid": "u-1", "type": "user", "timestamp": "2026-12-22T01:00:00Z",
+         "message": {"content": "Earlier catch-up report for Dan: Nothing needs you right now."}},
+        {"uuid": "a-1", "type": "assistant", "timestamp": "2026-12-22T01:00:10Z",
+         "message": {"id": "m-1", "stop_reason": "tool_use", "content": [
+             {"type": "thinking", "thinking": "Hidden Claude thinking"},
+             {"type": "tool_use", "id": "tu-1", "name": "Bash", "input": {"command": "echo secret-tool-input"}},
+             {"type": "text", "text": "Current primary assistant reply"},
+         ]}},
+        {"uuid": "u-tr", "type": "user", "timestamp": "2026-12-22T01:00:12Z",
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": "Hidden tool result"}]}},
+        {"uuid": "u-tn", "type": "user", "timestamp": "2026-12-22T01:00:15Z",
+         "origin": {"kind": "task-notification"},
+         "message": {"content": "Synthetic task notification must be excluded"}},
+    ]
+    curr_transcript.write_text("\n".join(json.dumps(r) for r in curr_rows) + "\n", encoding="utf-8")
+
+    # A third, more recently active non-seat session that must NEVER be read.
+    decoy_path = tmp_path / "decoy_unreadable.jsonl"
+    decoy_path.write_text("{invalid json decoy}\n", encoding="utf-8")
+
+    _session(store, prev_sid, engine="antigravity")
+    _session(store, "cc-decoy", engine="claude")
+    with store.write("state") as tx:
+        tx.execute(
+            "UPDATE sessions SET seat='role:primary', seat_number=10, holds_seat=0, live_state='running', "
+            "transcript_path=?, engine_session_id=?, last_activity_at=1000 WHERE id=?",
+            (str(prev_transcript), prev_native, prev_sid),
+        )
+        tx.execute(
+            "UPDATE sessions SET engine='claude', seat='role:primary', seat_number=11, holds_seat=1, "
+            "live_state='running', transcript_path=?, last_activity_at=2000 WHERE id='ses-primary'",
+            (str(curr_transcript),),
+        )
+        tx.execute(
+            "UPDATE sessions SET transcript_path=?, last_activity_at=9999999999 WHERE id='cc-decoy'",
+            (str(decoy_path),),
+        )
+
+    convs = product._primary_conversations(room)
+    assert convs["previous"]["ok"] is True and convs["current"]["ok"] is True
+    prev_md = convs["previous"]["markdown"]
+    curr_md = convs["current"]["markdown"]
+
+    assert "10" in prev_md and prev_sid in prev_md and "live" in prev_md
+    assert "Earlier Dan message in session 10" in prev_md
+    assert "Session 10 assistant answer" in prev_md
+    assert prev_md.index("Earlier Dan message in session 10") < prev_md.index("Session 10 assistant answer")
+    assert "2026-12-21 15:00:00 EST" in prev_md and "user" in prev_md and "assistant" in prev_md
+    assert "Secret Neon thinking" not in prev_md
+    assert "Hidden Neon tool output" not in prev_md
+    assert "Synthetic SDK notice" not in prev_md
+
+    assert "11" in curr_md and "ses-primary" in curr_md and "live" in curr_md
+    assert "Earlier catch-up report for Dan: Nothing needs you right now." in curr_md
+    assert "Current primary assistant reply" in curr_md
+    assert "2026-12-21 20:00:00 EST" in curr_md
+    assert "Hidden Claude thinking" not in curr_md
+    assert "secret-tool-input" not in curr_md
+    assert "Hidden tool result" not in curr_md
+    assert "Synthetic task notification" not in curr_md
+
+    # With unreadable transcript on current and no N-1, both carry exact errors and run still completes.
+    bad_curr = tmp_path / "missing_curr.jsonl"
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET seat_number=1, transcript_path=? WHERE id='ses-primary'", (str(bad_curr),))
+    convs_missing = product._primary_conversations(room)
+    assert convs_missing["previous"]["ok"] is False and "Unavailable:" in convs_missing["previous"]["markdown"]
+    assert convs_missing["current"]["ok"] is False
+    assert str(bad_curr) in convs_missing["current"]["error"]
+    assert f"Unavailable: {convs_missing['current']['error']}" in convs_missing["current"]["markdown"]
+
+    dan_m1_bodies = []
+
+    def start(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":0:m1"):
+            m1 = _m1(store_arg, product)
+            (tmp_path / OP / "2" / "0" / "digest.md").write_text("Digest.\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+        else:
+            dan_m1_bodies.append(kw["body"])
+            m1 = _dan_m1(store_arg)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Report without conversation.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+
+    run_res = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start,
+        live_input=lambda *a: {}, capture_report=lambda text, op, parent: "[ap:REC004]",
+    )
+    assert run_res["ok"] is True and run_res["code"] == 0
+    assert "Unavailable:" in dan_m1_bodies[0] and str(bad_curr) in dan_m1_bodies[0]
+
+
+@pytest.mark.parametrize(
+    "arrivals,expected_line",
+    [
+        (0, None),
+        (1, "1 more message came in while this was being written. It comes next."),
+        (2, "2 more messages came in while this was being written. They come next."),
+    ],
+)
+def test_message_counts_later_arrivals(world, product, tmp_path, arrivals, expected_line):
+    store, room, original = world
+    for idx in range(arrivals):
+        _insert(store, f"later-arrival-{idx}", body=f"Arrived while catching up #{idx}")
+
+    def start(store_arg, room_arg, **kw):
+        if kw["key"].endswith(":0:m1"):
+            m1 = _m1(store_arg, product)
+            (tmp_path / OP / "2" / "0" / "digest.md").write_text(f"Digest for M-{original['id']}.\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+        else:
+            m1 = _dan_m1(store_arg)
+            dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Quick report.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (m1["to"],))
+
+    result = product.run(
+        store, env={}, scratch_root=tmp_path, start_writer=start,
+        live_input=lambda *a: {}, capture_report=lambda text, op, parent: "[ap:REC005]",
+    )
+    assert result["ok"] is True and result["code"] == 0
+    body = room.message_by_key(f"catch-up:{OP}")["data"]["body"]
+    if expected_line is None:
+        assert "more message" not in body
+    else:
+        assert expected_line in body
+
+
+@pytest.mark.parametrize("engine", ["antigravity", "claude"])
+@pytest.mark.parametrize("carry_outcome", ["finishes", "record_ends_empty", "dan_ends_empty"])
+def test_carried_input_is_the_writers_newest_input(world, product, monkeypatch, tmp_path, engine, carry_outcome):
+    """BH-01: real sessions.next_generation creates carry:<id> beside the continuation."""
+    from claude_headless import accounts as claude_accounts
+    from engine.login import fillers as login_fillers
+    from engine.state import resume_write_modules, sessions as state_sessions
+
+    cfg = tmp_path / ".oc_config.json"
+    cfg.write_text(json.dumps({"claude_max_seats": 10, "claude_quota_seven_day": 0.9}), encoding="utf-8")
+    monkeypatch.setattr(login_fillers, "DEFAULT_OC_CONFIG_PATH", cfg)
+    monkeypatch.setattr(claude_accounts, "evaluate_admission_result", lambda *a, **k: {"admitted": True})
+
+    store, room, original = world
+    if engine == "antigravity":
+        with store.write("neon_gate") as tx:
+            tx.execute(
+                "INSERT OR IGNORE INTO neon_gate (id, state, set_at, set_by, version) "
+                "VALUES (1, 'open', '2026-12-15T00:00:00Z', 'cc-test-seed', 1)"
+            )
+    is_dan_case = carry_outcome == "dan_ends_empty"
+    writer = "cc-carry-writer" if engine == "claude" else "agy-carry-writer"
+    req_model = "anthropic/claude-opus-5-6" if engine == "claude" else "antigravity/gemini-4-neon"
+    chunk = "dan" if is_dan_case else 0
+
+    _session(store, writer, engine=engine)
+    with store.write("state") as tx:
+        tx.execute(
+            "UPDATE sessions SET role='catch-up', generation=1, drained_generation=1, "
+            "model=?, requested_model=?, cwd=?, effort='xhigh', covered_seq=1, boot_id='boot-1' WHERE id=?",
+            (req_model, req_model, str(tmp_path), writer),
+        )
+
+    # Seed M1 passed on generation 1 (uncovered: passed_seq=2 > covered_seq=0) and a keyed continuation.
+    m1_key = f"hold-manager-writer:{OP}:2:{chunk}:m1"
+    cont_key = f"hold-manager-writer:{OP}:2:{chunk}:continue:0"
+    with store.write("state") as tx:
+        m1_row, _ = messages.send_message(
+            tx, kind="steer", to=writer, key=m1_key, body="M1 prompt",
+            attested_actor=True, act="scheduled_start", env={},
+        )
+        tx.execute(
+            "UPDATE messages SET state='passed', passed_to=?, passed_seq=2, native_id='nat-m1', generation=1 WHERE id=?",
+            (writer, m1_row["id"]),
+        )
+        cont_row, _ = messages.send_message(
+            tx, kind="steer", to=writer, key=cont_key, body="Continuation prompt",
+            attested_actor=True, act="mail", env={},
+        )
+        tx.execute(
+            "UPDATE messages SET state='passed', passed_to=?, passed_seq=3, native_id='nat-cont', generation=2 WHERE id=?",
+            (writer, cont_row["id"]),
+        )
+
+    # Run REAL sessions.next_generation so messages._carry_impl inserts carry:<m1_id>.
+    with store.write(resume_write_modules()) as tx:
+        resumed = state_sessions.next_generation(
+            tx, session=writer, expected_generation=1,
+            boot_id="boot-2", binding_sha256="bind-2",
+            requested_model=req_model, effort="xhigh",
+            preflight={"login": "acct-test", "login_dir": str(tmp_path / "acct"), "login_scope": "acct/org"}
+            if engine == "claude" else None,
+        )
+    assert len(resumed["carries"]) == 1
+    carry_id = resumed["carries"][0]["id"]
+    assert resumed["carries"][0]["key"] == f"carry:{m1_row['id']}"
+    with store.write("state") as tx:
+        tx.execute(
+            "UPDATE messages SET state='passed', passed_to=?, passed_seq=4, native_id='nat-carry', generation=2 WHERE id=?",
+            (writer, carry_id),
+        )
+
+    # For the companion writer (whichever isn't under test), pre-complete it so run reaches completion cleanly.
+    if is_dan_case:
+        rec_m1 = _m1(store, product)
+        rec_path = tmp_path / OP / "2" / "0" / "digest.md"
+        rec_path.parent.mkdir(parents=True, exist_ok=True)
+        rec_path.write_text(f"Digest for M-{original['id']}.\n", encoding="utf-8")
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (rec_m1["to"],))
+    else:
+        dan_m1 = _dan_m1(store)
+        dan_path = tmp_path / OP / "2" / "dan" / "report.md"
+        dan_path.parent.mkdir(parents=True, exist_ok=True)
+        dan_path.write_text("**Dan report ready.**\n", encoding="utf-8")
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dan_m1["to"],))
+
+    waited = []
+    seen_mids = []
+
+    class Watch:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def drain(self):
+            pass
+
+        def wait(self):
+            waited.append("woke")
+            if carry_outcome == "finishes":
+                target_path = (tmp_path / OP / "2" / "0" / "digest.md")
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.write_text(f"Finished on carried input for M-{original['id']}.\n", encoding="utf-8")
+                with store.write("state") as tx:
+                    tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=4 WHERE id=?", (writer,))
+
+    monkeypatch.setattr(Room, "open_state_watch", lambda self: Watch())
+    reader_name = "claude_input_turn" if engine == "claude" else "neon_input_turn"
+
+    def fake_turn(self, mid):
+        seen_mids.append(mid)
+        if mid == cont_row["id"]:
+            return {"ok": True, "data": {
+                "message_id": mid, "session_id": writer, "native_id": "nat-cont",
+                "generation": 2, "message_state": "passed",
+                "state": "turn_ended", "source": "generation_drained",
+                "outcome": "ended_without_reply", "replied_at": None, "error": None, "reason": None,
+            }}
+        assert mid == carry_id, f"expected carry M-{carry_id}, got M-{mid}"
+        if carry_outcome == "finishes" and not waited:
+            return {"ok": True, "data": {
+                "message_id": mid, "session_id": writer, "native_id": "nat-carry",
+                "generation": 2, "message_state": "passed",
+                "state": "turn_open", "source": "claude_live" if engine == "claude" else "neon_live",
+                "outcome": None, "replied_at": None, "error": None, "reason": None,
+            }}
+        return {"ok": True, "data": {
+            "message_id": mid, "session_id": writer, "native_id": "nat-carry",
+            "generation": 2, "message_state": "passed",
+            "state": "turn_ended", "source": "generation_drained",
+            "outcome": "ended_without_reply", "replied_at": None, "error": None, "reason": None,
+        }}
+
+    monkeypatch.setattr(Room, reader_name, fake_turn)
+    result = product.run(
+        store, env={}, scratch_root=tmp_path,
+        start_writer=lambda *a, **k: pytest.fail("existing M1s must not relaunch"),
+        live_input=lambda *a: {},
+        capture_report=lambda text, op, parent: "[ap:RECBH01]",
+    )
+    assert seen_mids == [carry_id]
+    # No second continuation is ever sent.
+    cont_rows = [
+        r for r in room.messages(sender=product.ACTOR)["items"]
+        if ":continue:" in r["key"]
+    ]
+    assert len(cont_rows) == 1
+    if carry_outcome == "finishes":
+        assert waited == ["woke"]
+        assert result["ok"] is True and result["code"] == 0
+    elif carry_outcome == "record_ends_empty":
+        assert result["ok"] is False and result["code"] == 2
+        assert result["input"]["id"] == carry_id
+    else:
+        assert result["ok"] is True and result["code"] == 0
+        assert result["dan_report"]["ok"] is False
+        assert "continuation ended" in result["dan_report"]["reason"]
+
+
+def test_dan_part_parses_and_lists(world, product, monkeypatch):
+    store, room, _ = world
+    assert product.parse_writer_key(f"hold-manager-writer:{OP}:2:dan:m1") == {
+        "operation": OP, "revision": 2, "chunk": "dan", "phase": "m1", "covered_seq": None,
+    }
+    assert product.parse_writer_key(f"hold-manager-writer:{OP}:2:dan:continue:7") == {
+        "operation": OP, "revision": 2, "chunk": "dan", "phase": "continue", "covered_seq": 7,
+    }
+    for bad in (
+        f"hold-manager-writer:{OP}:2:DAN:m1",
+        f"hold-manager-writer:{OP}:2:dan0:m1",
+        f"hold-manager-writer:{OP}:2:other:m1",
+        f"hold-manager-writer:{OP}:2:-1:m1",
+        f"hold-manager-writer:{OP}:2:01:m1",
+    ):
+        assert product.parse_writer_key(bad) is None
+
+    # Create dan first and chunks 1 and 0 after, then assert status orders 0, 1, 'dan' and calls claude_input_turn.
+    dan_m1 = _dan_m1(store, engine="claude", writer="cc-dan-list")
+    chunk1 = _m1(store, product, engine="antigravity", writer="agy-c1")
+    with store.write("state") as tx:
+        tx.execute("UPDATE messages SET key=? WHERE id=?", (f"hold-manager-writer:{OP}:2:1:m1", chunk1["id"]))
+    chunk0 = _m1(store, product, engine="antigravity", writer="agy-c0")
+
+    claude_seen = []
+    monkeypatch.setattr(
+        Room, "claude_input_turn",
+        lambda self, mid: (
+            claude_seen.append(mid) or
+            {"ok": True, "data": {
+                "message_id": mid, "session_id": "cc-dan-list", "native_id": f"native:{mid}",
+                "generation": 1, "message_state": "passed",
+                "state": "turn_open", "source": "claude_live",
+                "outcome": None, "replied_at": None, "error": None, "reason": None,
+            }}
+        ),
+    )
+    monkeypatch.setattr(
+        Room, "neon_input_turn",
+        lambda self, mid: {"ok": True, "data": {
+            "message_id": mid, "session_id": "agy-c0", "native_id": f"native:{mid}",
+            "generation": 1, "message_state": "passed",
+            "state": "turn_open", "source": "neon_live",
+            "outcome": None, "replied_at": None, "error": None, "reason": None,
+        }},
+    )
+
+    st = product.status(room, unit_reader=lambda: {"ok": True, "load_state": "loaded", "active_state": "inactive"})
+    assert st["ok"] is True
+    writers = st["data"]["writers"]["data"]
+    assert [w["chunk"] for w in writers] == [0, 1, "dan"]
+    assert writers[0]["m1"]["id"] == chunk0["id"]
+    assert writers[2]["m1"]["id"] == dan_m1["id"]
+    assert writers[2]["input_turn"]["data"]["source"] == "claude_live"
+    assert claude_seen == [dan_m1["id"]]
+
+
+def test_pre_publication_hold_and_catching_up_compatibility(tmp_path, monkeypatch, product):
+    """Compatibility across publication: an earlier hold releases normally, and an already catching_up
+    operation with chunk-0 M1 recovers chunk-0 and starts Dan's writer."""
+    with Store.open(tmp_path / "compat.sqlite3", create=True) as store:
+        for _, ensure in cutover.KEPT_SCHEMA_ENSURERS:
+            ensure(store)
+        _session(store, "ses-primary", primary=True)
+        _set_socket(store, "ses-primary", PRIMARY_SOCKET)
+        _session(store, "ses-sender")
+        monkeypatch.setattr(identity, "attested_unit", lambda **k: ("job", "oc-catch-up"))
+
+        # (a) Hold started before publication (plain existing away:1 control + held row), released after publication.
+        _hold(store)
+        original = _insert(store, "compat-held", body="Held overnight before rev 12 published.")
+        _release(store)
+        room = Room.over(store)
+
+        # (b) Simulate an already catching_up release where pre-rev-12 code created chunk-0 M1 only.
+        chunk0_m1 = _m1(store, product)
+        (tmp_path / "run" / OP / "2" / "0").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "run" / OP / "2" / "0" / "digest.md").write_text("Pre-rev-12 chunk 0 digest.\n", encoding="utf-8")
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (chunk0_m1["to"],))
+
+        started_keys = []
+
+        def start(store_arg, room_arg, **kw):
+            started_keys.append(kw["key"])
+            assert kw["key"] == f"hold-manager-writer:{OP}:2:dan:m1"
+            dan_m1 = _dan_m1(store_arg)
+            dan_path = tmp_path / "run" / OP / "2" / "dan" / "report.md"
+            dan_path.parent.mkdir(parents=True, exist_ok=True)
+            dan_path.write_text("**Overnight hold released cleanly.**\n", encoding="utf-8")
+            with store_arg.write("state") as tx:
+                tx.execute("UPDATE sessions SET stop_kind='done', covered_seq=2 WHERE id=?", (dan_m1["to"],))
+
+        res = product.run(
+            store, env={}, scratch_root=tmp_path / "run", start_writer=start,
+            live_input=lambda *a: {}, capture_report=lambda text, op, parent: "[ap:RECCOMPAT]",
+        )
+        assert res["ok"] is True and res["code"] == 0
+        # Chunk 0 was reused without restarting; Dan's writer was started once.
+        assert started_keys == [f"hold-manager-writer:{OP}:2:dan:m1"]
+        msg = room.message_by_key(f"catch-up:{OP}")["data"]
+        assert msg["body"].startswith("**Overnight hold released cleanly.**")
+        assert "[ap:RECCOMPAT]" in msg["body"]
+        assert _row(store, original["id"])["state"] == "waiting"
+

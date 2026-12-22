@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
 import hashlib
 import html
 import json
@@ -15,6 +16,7 @@ import subprocess
 import sys
 from typing import Any
 import uuid
+from zoneinfo import ZoneInfo
 
 from engine.msg.away import ManagerAway
 from engine.msg.store import Mail, _ReadOnlyTxView, _default_launch_unit, _launch_failure_detail
@@ -24,17 +26,24 @@ from engine.store import Store, StaleBuildError
 
 ACTOR = "job:oc-catch-up"
 UNIT = "oc-catch-up.service"
+RECORD_WRITER_LADDER = ("quick-neon-xhigh", "quick-sol61-xhigh")
+DAN_WRITER_LADDER = ("quick-opus56-xhigh", "quick-neon-xhigh")
+_NY_TZ = ZoneInfo("America/New_York")
 _WRITER_KEY = re.compile(
     r"hold-manager-writer:(?P<operation>[0-9a-fA-F-]{36}):(?P<revision>[1-9][0-9]*):"
-    r"(?P<chunk>0|[1-9][0-9]*):(?:(?P<m1>m1)|continue:(?P<covered_seq>0|[1-9][0-9]*))"
+    r"(?P<chunk>0|[1-9][0-9]*|dan):(?:(?P<m1>m1)|continue:(?P<covered_seq>0|[1-9][0-9]*))"
 )
+
+
+def _part_sort_key(part: int | str) -> tuple[int, int]:
+    return (1, 0) if part == "dan" else (0, int(part))
 
 
 # @beacon[
 #   id=oc-away@parse_writer_key,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=The one product writer-key parser: exact UUID operation, control revision, chunk and m1 or stored continuation coverage. No reserved catch-up key, unscoped key or guessed current coverage is accepted.,
+#   comment=The one product writer-key parser: exact UUID operation, control revision, integer chunk or literal 'dan' part, and m1 or stored continuation coverage. No reserved catch-up key, unscoped key or guessed current coverage is accepted.,
 # ]
 def parse_writer_key(key: str) -> dict[str, Any] | None:
     match = _WRITER_KEY.fullmatch(key) if isinstance(key, str) else None
@@ -45,9 +54,11 @@ def parse_writer_key(key: str) -> dict[str, Any] | None:
         uuid.UUID(fields["operation"])
     except ValueError:
         return None
+    raw_chunk = fields["chunk"]
+    chunk: int | str = raw_chunk if raw_chunk == "dan" else int(raw_chunk)
     return {
         "operation": fields["operation"], "revision": int(fields["revision"]),
-        "chunk": int(fields["chunk"]), "phase": "m1" if fields["m1"] else "continue",
+        "chunk": chunk, "phase": "m1" if fields["m1"] else "continue",
         "covered_seq": None if fields["m1"] else int(fields["covered_seq"]),
     }
 
@@ -66,7 +77,7 @@ def _unit_read() -> dict[str, Any]:
 def _writer_inputs(room: Room, operation: str | None, *, diagnostics: bool = True) -> dict[str, Any]:
     if operation is None:
         return {"ok": True, "data": []}
-    groups: dict[tuple[int, int], dict[str, Any]] = {}
+    groups: dict[tuple[int, int | str], dict[str, Any]] = {}
     cursor = None
     while True:
         page = room.messages(sender=ACTOR, limit=200, cursor=cursor)
@@ -78,17 +89,39 @@ def _writer_inputs(room: Room, operation: str | None, *, diagnostics: bool = Tru
                 continue
             group = groups.setdefault((key["revision"], key["chunk"]), {
                 "operation": operation, "revision": key["revision"], "chunk": key["chunk"],
-                "m1": None, "current_input": None,
+                "m1": None, "continuation": None, "current_input": None,
             })
             if key["phase"] == "m1":
                 group["m1"] = row
-            if group["current_input"] is None or row["id"] > group["current_input"]["id"]:
-                group["current_input"] = row
+            elif key["phase"] == "continue":
+                if group["continuation"] is None or row["id"] > group["continuation"]["id"]:
+                    group["continuation"] = row
         cursor = page.get("next_cursor")
         if cursor is None:
             break
     items = []
-    for _, group in sorted(groups.items()):
+    for _, group in sorted(groups.items(), key=lambda pair: (pair[0][0], _part_sort_key(pair[0][1]))):
+        newest = None
+        for seed in (group["m1"], group["continuation"]):
+            if seed is None:
+                continue
+            cur = seed
+            if newest is None or cur["id"] > newest["id"]:
+                newest = cur
+            seen = {cur["id"]}
+            while True:
+                carried = room.message_by_key(f"carry:{cur['id']}")
+                if not carried["ok"]:
+                    if carried.get("code") == "not_found":
+                        break
+                    return carried
+                cur = carried["data"]
+                if cur["id"] > newest["id"]:
+                    newest = cur
+                if cur["id"] in seen:
+                    break
+                seen.add(cur["id"])
+        group["current_input"] = newest
         if not diagnostics:
             items.append(group)
             continue
@@ -104,6 +137,8 @@ def _writer_inputs(room: Room, operation: str | None, *, diagnostics: bool = Tru
                 group["input_turn"] = room.opencode_input_turn(row["id"])
             elif engine == "antigravity":
                 group["input_turn"] = room.neon_input_turn(row["id"])
+            elif engine == "claude":
+                group["input_turn"] = room.claude_input_turn(row["id"])
         items.append(group)
     return {"ok": True, "data": items}
 
@@ -328,13 +363,109 @@ def _write_transport(path: Path, raw: bytes) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _read_primary_conversation(room: Room, sid: str, seat_number: int | None) -> dict[str, Any]:
+    import oc_claude_view
+    import oc_client
+
+    try:
+        conv = oc_claude_view.conversation(sid, room=room)
+    except Exception as exc:
+        err = str(exc) or type(exc).__name__
+        return {
+            "ok": False, "session_id": sid, "seat_number": seat_number,
+            "error": err, "markdown": f"Unavailable: {err}\n",
+        }
+    copy_label = "live" if conv.get("copy") == "live" else "historical copy"
+    num_label = str(seat_number) if isinstance(seat_number, int) and not isinstance(seat_number, bool) else "?"
+    lines = [f"# Primary Manager session {num_label} (`{sid}`) — {copy_label}\n"]
+    kept: list[dict[str, Any]] = []
+    for msg in conv.get("messages") or ():
+        if not isinstance(msg, Mapping):
+            continue
+        mtype = oc_client.msg_type(msg)
+        if mtype not in ("user", "assistant"):
+            continue
+        text = oc_client.msg_text(msg)
+        if not text or not text.strip():
+            continue
+        ms = oc_client.msg_created(msg)
+        if ms:
+            stamp = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).astimezone(_NY_TZ).strftime(
+                "%Y-%m-%d %H:%M:%S %Z"
+            )
+        else:
+            stamp = "time not recorded"
+        kept.append({"type": mtype, "created_ms": ms, "time": stamp, "text": text})
+        lines.append(f"## {stamp} · {mtype}\n\n{text}\n")
+    return {
+        "ok": True,
+        "session_id": sid,
+        "seat_number": seat_number,
+        "copy": copy_label,
+        "messages": kept,
+        "markdown": "\n".join(lines),
+    }
+
+
+# @beacon[
+#   id=oc-away@_primary_conversations,
+#   slice_labels=opc-away,opc-room-api,
+#   kind=ast,
+#   comment=Read Dan's current and previous role:primary conversations strictly from Room.seat and Room.seat_by_number(N-1) through oc_claude_view.conversation off-snapshot, keeping whole user/assistant text with America/New_York times and labelling missing or unreadable sessions Unavailable with exact errors.,
+# ]
+def _primary_conversations(room: Room) -> dict[str, dict[str, Any]]:
+    seat = room.seat("role:primary")
+    if not seat.get("ok"):
+        err = f"Room.seat('role:primary') failed: {seat.get('code')}: {seat.get('message')}"
+        miss = {"ok": False, "error": err, "markdown": f"Unavailable: {err}\n"}
+        return {"previous": dict(miss), "current": dict(miss)}
+    seat_data = seat.get("data")
+    holder = seat_data.get("holder") if isinstance(seat_data, Mapping) else None
+    if (
+        not isinstance(seat_data, Mapping)
+        or seat_data.get("status") != "held"
+        or not isinstance(holder, str)
+        or not holder.strip()
+    ):
+        status_name = seat_data.get("status") if isinstance(seat_data, Mapping) else None
+        err = f"role:primary has no holder (status={status_name!r})"
+        miss = {"ok": False, "error": err, "markdown": f"Unavailable: {err}\n"}
+        return {"previous": dict(miss), "current": dict(miss)}
+    seat_num = seat_data.get("seat_number")
+    current_entry = _read_primary_conversation(room, holder, seat_num)
+    if isinstance(seat_num, bool) or not isinstance(seat_num, int) or seat_num <= 1:
+        err = f"role:primary has no previous session before seat_number={seat_num!r}"
+        prev_entry: dict[str, Any] = {"ok": False, "error": err, "markdown": f"Unavailable: {err}\n"}
+    else:
+        prev_ans = room.seat_by_number("role:primary", seat_num - 1)
+        if not prev_ans.get("ok"):
+            err = (
+                f"Room.seat_by_number('role:primary', {seat_num - 1}) failed: "
+                f"{prev_ans.get('code')}: {prev_ans.get('message')}"
+            )
+            prev_entry = {"ok": False, "error": err, "markdown": f"Unavailable: {err}\n"}
+        else:
+            prev_sid = prev_ans["data"]["id"]
+            prev_entry = _read_primary_conversation(room, prev_sid, seat_num - 1)
+    return {"previous": prev_entry, "current": current_entry}
+
+
 # @beacon[
 #   id=oc-away@launch_writer,
 #   slice_labels=opc-away,opc-manager,
 #   kind=ast,
-#   comment=Choose declared quick-neon-xhigh then quick-sol61-xhigh through the existing chooser and live background/start gates. Launch one programless catch-up role through prepare_launch_inputs and dispatch_two_tx, with a revision-scoped M1, actual job attestation and no primary completion ring.,
+#   comment=Choose a declared writer ladder (record: quick-neon-xhigh then quick-sol61-xhigh; Dan's: quick-opus56-xhigh then quick-neon-xhigh, never GPT) through the existing chooser and live background/start gates, moving to the next model on pre-M1 admission refusals in oc_seat._WALK_ADMISSION_REFUSAL_CODES. Launch one programless catch-up role through prepare_launch_inputs and dispatch_two_tx with a revision-scoped M1, actual job attestation and no primary completion ring.,
 # ]
-def launch_writer(store: Store, room: Room, *, key: str, body: str, env: Mapping[str, Any] | None) -> None:
+def launch_writer(
+    store: Store,
+    room: Room,
+    *,
+    key: str,
+    body: str,
+    env: Mapping[str, Any] | None,
+    agents: Sequence[str] = RECORD_WRITER_LADDER,
+    title: str = "Manager Mail catch-up writer",
+) -> None:
     import background_seat_policy
     import oc_backend
     import oc_seat
@@ -342,7 +473,7 @@ def launch_writer(store: Store, room: Room, *, key: str, body: str, env: Mapping
     own = background_seat_policy.Classification(row="MGR_TOOL.catch_up", launcher="oc_away.run")
     allowed = background_seat_policy.neon_allowed(own=own)
     failures = []
-    for agent in ("quick-neon-xhigh", "quick-sol61-xhigh"):
+    for agent in agents:
         try:
             model = oc_seat_posture.model_of_agent(agent)
             choice = oc_seat_posture.choose_seat(
@@ -357,13 +488,25 @@ def launch_writer(store: Store, room: Room, *, key: str, body: str, env: Mapping
                 oc_backend.SeatError) as exc:
             failures.append(str(exc))
             continue
-        oc_seat.dispatch_two_tx(
-            store=store, room=room, engine=engine, role="catch-up", program=None, socket=None,
-            body=body, m1_key=key, row="MGR_TOOL.catch_up", close_on_done=1,
-            check_in_s=3600, attested_job_start=True, env=env, no_wait=True,
-            excluded_families=[], requested_ladder=choice.ladder, requested_rung=choice.rung,
-            title="Manager Mail catch-up writer", **inputs,
-        )
+        try:
+            oc_seat.dispatch_two_tx(
+                store=store, room=room, engine=engine, role="catch-up", program=None, socket=None,
+                body=body, m1_key=key, row="MGR_TOOL.catch_up", close_on_done=1,
+                check_in_s=3600, attested_job_start=True, env=env, no_wait=True,
+                excluded_families=[], requested_ladder=choice.ladder, requested_rung=choice.rung,
+                title=title, **inputs,
+            )
+        except oc_backend.SeatError as exc:
+            if (
+                not getattr(exc, "_after_m1", False)
+                and exc.code in oc_seat._WALK_ADMISSION_REFUSAL_CODES
+            ):
+                detail = str(exc)
+                if exc.code and exc.code not in detail:
+                    detail = f"{exc.code}: {detail}"
+                failures.append(detail)
+                continue
+            raise
         return
     raise StateRefused("no_authority", "; ".join(failures))
 
@@ -386,10 +529,10 @@ def _production_current(room: Room, operation: str) -> dict[str, Any]:
 #   id=oc-away@wait_for_digest,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=Arm Room watch before reading each writer input, close caller snapshots before public per-input reads, and accept only atomic digest plus covering done proof. Reply and drain endings both drive M1's one ordinary continuation or continuation-exhausted PARTIAL; unknown preserves exact reason. Lifecycle/Mail alone owns wake; no private native, resume or drain algorithm.,
+#   comment=Arm Room watch before reading each writer input (following exact carry:<id> chains and separate continuation keys), close caller snapshots before public per-input reads (opencode_input_turn, neon_input_turn, claude_input_turn), and accept only atomic output plus covering done proof. Reply, transcript and drain endings drive M1's one ordinary continuation or continuation-exhausted PARTIAL; unknown preserves exact reason. Lifecycle/Mail alone owns wake; no private native, resume or drain algorithm.,
 # ]
 def wait_for_digest(
-    store: Store, room: Room, *, operation: str, revision: int, chunk: int,
+    store: Store, room: Room, *, operation: str, revision: int, chunk: int | str,
     m1: dict[str, Any], digest_path: Path, body: str, env: Mapping[str, Any] | None,
 ) -> bytes:
     with room.open_state_watch() as watch:
@@ -405,7 +548,11 @@ def wait_for_digest(
                 raise _ProductionExit(2, "writer input cannot complete", input=current, session=session)
             if current["state"] == "not known":
                 raise _ProductionExit(1, "writer input is not known", input=current)
-            required = (initial, current)
+            required = [initial]
+            if group["continuation"] is not None:
+                required.append(_data(room.message(group["continuation"]["id"])))
+            if all(row["id"] != current["id"] for row in required):
+                required.append(current)
             covered = (
                 session["stop_kind"] == "done"
                 and all(row["state"] == "passed" and row["passed_to"] == session["id"]
@@ -424,6 +571,8 @@ def wait_for_digest(
                 turn = _data(room.opencode_input_turn(current["id"]))
             elif session["engine"] == "antigravity":
                 turn = _data(room.neon_input_turn(current["id"]))
+            elif session["engine"] == "claude":
+                turn = _data(room.claude_input_turn(current["id"]))
             else:
                 raise _ProductionExit(1, "writer engine has no declared per-input reader", session=session)
             if turn["state"] in ("turn_open", "in_inbox"):
@@ -435,7 +584,7 @@ def wait_for_digest(
                 raise _ProductionExit(1, "unexpected public input-turn state", input_turn=turn)
             print(json.dumps({"writer_input": current["id"], "input_turn": turn}, ensure_ascii=False),
                   file=sys.stderr, flush=True)
-            if parse_writer_key(current["key"])["phase"] == "continue":
+            if group["continuation"] is not None:
                 raise _ProductionExit(2, "continuation ended without a verified digest and covering done stop",
                                       input=current, input_turn=turn)
             continuation = f"hold-manager-writer:{operation}:{revision}:{chunk}:continue:{session['covered_seq']}"
@@ -511,11 +660,44 @@ def _capture_report(text: str, operation: str, parent_handle: str) -> str:
     return asyncio.run(capture())
 
 
+def _report_message(
+    *,
+    dan_report: str | None,
+    report_handle: str,
+    member_count: int,
+    arrived_since_release: int,
+    missing_reason: str | None = None,
+) -> str:
+    if dan_report is not None:
+        head = dan_report
+        sep = "\n---\n\n" if head.endswith("\n") else "\n\n---\n\n"
+    else:
+        head = "Dan, your own report is missing this time. The full record below is complete."
+        sep = "\n\n---\n\n"
+    tail_parts: list[str] = []
+    if arrived_since_release > 0:
+        if arrived_since_release == 1:
+            tail_parts.append("1 more message came in while this was being written. It comes next.")
+        else:
+            tail_parts.append(
+                f"{arrived_since_release} more messages came in while this was being written. They come next."
+            )
+    footer = (
+        f"Full record for the Manager: {report_handle}. It holds all {member_count} held messages word for word. "
+        "Manager: read it before you act, answer each ask by its own M-number, and keep the final judgment. "
+        "Covering this message covers them all."
+    )
+    if dan_report is None and missing_reason:
+        footer = f"{footer} Dan's report was missing: {missing_reason}"
+    tail_parts.append(footer)
+    return head + sep + "\n\n".join(tail_parts)
+
+
 # @beacon[
 #   id=oc-away@run,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=Attested on-demand producer rebuilds canonical Room packets with reading_pages marked not_recorded (zero Workflowy reading-page calls), launches or recovers revision-scoped light writers, resolves the current role:primary holder's declared Room socket after the pre-capture stable rebuild, verifies complete report readback under that socket, rebuilds the stable packet again, then calls ManagerAway.insert_report only. Exit 1 is systemd-owned transient retry; missing/unusable report parent (report_parent_unavailable), structured capture errors (report_capture_not_acknowledged, incl. frozen_target/upstream_outcome_unknown) and other post-M1 terminal PARTIALs exit 2 for explicit Retry; only report existence or no longer required production exits 0.,
+#   comment=Attested on-demand producer rebuilds canonical Room packets with reading_pages marked not_recorded (zero Workflowy reading-page calls), launches or recovers revision-scoped record writers and Dan's Simple English report writer (started after chunk-0 M1 before waiting; Dan's half failing never blocks the record), resolves the current role:primary holder's declared Room socket after the pre-capture stable rebuild, verifies complete record readback under that socket, rebuilds the stable packet again, builds the message carrying Dan's report (or missing-half line with reason), later-arrival count and one link to the record, then calls ManagerAway.insert_report only. Exit 1 is systemd-owned transient retry; missing/unusable report parent (report_parent_unavailable), structured capture errors (report_capture_not_acknowledged, incl. frozen_target/upstream_outcome_unknown) and other post-M1 terminal PARTIALs exit 2 for explicit Retry; only report existence or no longer required production exits 0.,
 # ]
 def run(
     store: Store, *, env: Mapping[str, Any] | None = None,
@@ -543,6 +725,14 @@ def run(
         live = (live_input or _live_packet)(room, env)
         bypass = _bypass_manifest(room, current)
         _write_transport(folder / "live.json", canonical({"live": live, "bypass": bypass}))
+
+        dan_dir = folder / "dan"
+        dan_report_path = dan_dir / "report.md"
+        dan_key = f"hold-manager-writer:{operation}:{revision}:dan:m1"
+        dan_m1: dict[str, Any] | None = None
+        dan_body: str | None = None
+        dan_state: dict[str, Any] | None = None
+
         digests = []
         for number, part in enumerate(chunks):
             _production_current(room, operation)
@@ -562,15 +752,91 @@ def run(
             if not found["ok"]:
                 if found.get("code") != "not_found":
                     _data(found)
-                (start_writer or launch_writer)(store, room, key=key, body=body, env=env)
+                (start_writer or launch_writer)(
+                    store, room, key=key, body=body, env=env,
+                    agents=RECORD_WRITER_LADDER, title="Manager Mail catch-up writer",
+                )
                 found = room.message_by_key(key)
             m1 = _data(found)
+            if number == 0:
+                try:
+                    convs = _primary_conversations(room)
+                    prev_path = dan_dir / "conversation-previous.md"
+                    curr_path = dan_dir / "conversation-current.md"
+                    _write_transport(prev_path, convs["previous"]["markdown"].encode("utf-8"))
+                    _write_transport(curr_path, convs["current"]["markdown"].encode("utf-8"))
+                    prev_line = (
+                        f"Previous conversation: {prev_path}"
+                        if convs["previous"]["ok"]
+                        else f"Previous conversation: {prev_path} (Unavailable: {convs['previous']['error']})"
+                    )
+                    curr_line = (
+                        f"Current conversation: {curr_path}"
+                        if convs["current"]["ok"]
+                        else f"Current conversation: {curr_path} (Unavailable: {convs['current']['error']})"
+                    )
+                    dan_body = (
+                        (REPO / "agents/prompts/catch_up_dan.md").read_text(encoding="utf-8")
+                        + f"\n\nOperation: {operation}\nRevision: {revision}\n"
+                        + "Members: " + ", ".join(f"M-{row['id']}" for row in packet["members"])
+                        + f"\nPacket: {folder / 'packet.json'}\n"
+                        + f"{prev_line}\n{curr_line}\n"
+                        + f"Background (live input): {folder / 'live.json'}\n"
+                        + f"Publish report atomically to: {dan_report_path}\n"
+                    )
+                    found_dan = room.message_by_key(dan_key)
+                    if not found_dan["ok"]:
+                        if found_dan.get("code") != "not_found":
+                            _data(found_dan)
+                        (start_writer or launch_writer)(
+                            store, room, key=dan_key, body=dan_body, env=env,
+                            agents=DAN_WRITER_LADDER, title="Dan's catch-up report writer",
+                        )
+                        found_dan = room.message_by_key(dan_key)
+                    dan_m1 = _data(found_dan)
+                except StaleBuildError:
+                    raise
+                except _ProductionExit as exc:
+                    if exc.result["code"] == 0:
+                        raise
+                    dan_state = {
+                        "ok": False,
+                        "reason": exc.result["reason"],
+                        **{k: v for k, v in exc.result.items() if k not in ("ok", "code", "reason")},
+                    }
+                except Exception as exc:
+                    dan_state = {"ok": False, "reason": str(exc), "error_type": type(exc).__name__}
             digest = wait_for_digest(
                 store, room, operation=operation, revision=revision, chunk=number,
                 m1=m1, digest_path=digest_path, body=body, env=env,
             )
             digests.append({"chunk": number, "packet_hash": _hash(chunk_raw), "digest_hash": _hash(digest),
                             "digest": digest.decode("utf-8")})
+
+        dan_text: str | None = None
+        if dan_state is None and dan_m1 is not None and dan_body is not None:
+            try:
+                dan_bytes = wait_for_digest(
+                    store, room, operation=operation, revision=revision, chunk="dan",
+                    m1=dan_m1, digest_path=dan_report_path, body=dan_body, env=env,
+                )
+                dan_text = dan_bytes.decode("utf-8")
+                dan_state = {"ok": True, "sha256": _hash(dan_bytes)}
+            except StaleBuildError:
+                raise
+            except _ProductionExit as exc:
+                if exc.result["code"] == 0:
+                    raise
+                dan_state = {
+                    "ok": False,
+                    "reason": exc.result["reason"],
+                    **{k: v for k, v in exc.result.items() if k not in ("ok", "code", "reason")},
+                }
+            except Exception as exc:
+                dan_state = {"ok": False, "reason": str(exc), "error_type": type(exc).__name__}
+        elif dan_state is None:
+            dan_state = {"ok": False, "reason": "Dan's writer did not start"}
+
         rebuilt, manifest = build_packet(room, operation)
         if canonical(rebuilt) != raw_packet:
             raise _ProductionExit(1, "stable packet changed before report capture")
@@ -591,19 +857,27 @@ def run(
         final_packet, _ = build_packet(room, operation)
         if canonical(final_packet) != raw_packet:
             raise _ProductionExit(1, "stable packet changed before report insertion", report=handle)
-        ids = ", ".join(f"M-{row['id']}" for row in packet["members"])
-        body = (
-            "\n\n".join(item["digest"] for item in digests) + "\n\n"
-            +
-            f"One organized lossless catch-up for {len(packet['members'])} held messages: {ids}.\n"
-            f"Report: {handle}\nPacket SHA-256: {_hash(raw_packet)}\n"
-            "Read the report digest and immutable verbatim packet. Answer asks by their original M-id. "
-            "Covering this report covers the batch; the primary Manager retains final judgment."
+        latest = _data(room.manager_away())
+        arrived = int(latest.get("arrived_since_release") or 0)
+        missing_reason = None if dan_state.get("ok") else str(dan_state.get("reason") or "unknown")
+        body = _report_message(
+            dan_report=dan_text,
+            report_handle=handle,
+            member_count=len(packet["members"]),
+            arrived_since_release=arrived,
+            missing_reason=missing_reason,
         )
         row, created = ManagerAway(store).insert_report(operation, handle, body, attested_actor=True, env=env)
         # Only this revision's transport belongs to this invocation; a later retry may still use another.
         shutil.rmtree(folder)
-        return {"ok": True, "code": 0, "report": row, "created": created, "packet_hash": _hash(raw_packet)}
+        return {
+            "ok": True,
+            "code": 0,
+            "report": row,
+            "created": created,
+            "packet_hash": _hash(raw_packet),
+            "dan_report": dan_state,
+        }
     except _ProductionExit as exc:
         return exc.result
     except StaleBuildError:
