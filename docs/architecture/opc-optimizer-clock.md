@@ -30,8 +30,8 @@ flowchart TB
     end
 
     subgraph SESSIONS["Bounded Optimizer Sessions (U2-P5 Act 5)"]
-        CLK["Per-Program Clock Pass (ANALYST.wallclock · close_on_done=1)<br/>reads Room, digest & hot list<br/>calls oc.sh optimizer done + oc.sh card --done --covers M-n --close"]
-        OO["Scheduled Cross-Program Once-Over (job:oc-optimizer · ANALYST.wallclock · program=None)<br/>reads Room open programs & hot lists beneath role:primary socket<br/>ends with oc.sh card --done --covers M-n --close (NOT optimizer done)"]
+        CLK["Per-Program Clock Pass (ANALYST.wallclock · close_on_done=1)<br/>reads Room, digest, cleanliness clause [ap:DP9V2W] & hot list<br/>calls oc.sh optimizer done + oc.sh card --done --covers M-n --close"]
+        OO["Scheduled Cross-Program Once-Over (job:oc-optimizer · ANALYST.wallclock · program=None)<br/>reads Room open programs, cleanliness clause [ap:DP9V2W] & hot lists beneath role:primary socket<br/>ends with oc.sh card --done --covers M-n --close (NOT optimizer done)"]
         TV["Tower (ANALYST.tower) & Side-Channel Veto (ANALYST.veto) · --keep-open (Option 4A)<br/>writes cleared|not cleared or pass|fail in socket ## Result · explicit seat close after clearance<br/>NEVER calls oc.sh optimizer done (refused no_authority)<br/>warm resume via atomic authority-checked Store.write('state') steer + completion ring"]
     end
 

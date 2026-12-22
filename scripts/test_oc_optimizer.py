@@ -1259,6 +1259,47 @@ def test_cleanliness_quiet_rendering_and_once_over_brief():
     assert "Session & Room signals: quiet (5 sessions scanned: claude:3, opencode:2)" in brief
 
 
+def test_clock_prompt_and_fleet_doctrine_cite_cleanliness_clause():
+    rec = {
+        "name": "[ap:ROOTAA] PROGRAM · Cleanliness",
+        "quick": False,
+        "kind": "full",
+        "plan": "[ap:BRF001]",
+        "maps": ["[ap:K8FSEV]"],
+        "skyview": "[ap:SKYVW1]",
+        "skyview_known": True,
+        "notes_ap": NOTES_AP,
+        "hot_list": {"handle": "[ap:HOT001]"},
+    }
+    clock_prompt = O.compose_prompt(
+        program=P,
+        records=rec,
+        since=NOW - 3 * HOUR,
+        until=NOW,
+        digest_path="/tmp/d/digest.md",
+        previous=None,
+        allocator={"state": "active"},
+        closed=set(),
+        note="check cleanliness",
+        mode="clock",
+    )
+    assert O.CLEANLINESS_CLAUSE == "[ap:DP9V2W]"
+    assert O.CLEANLINESS_CLAUSE in clock_prompt
+    assert "## Cleanliness & handoff" in clock_prompt
+    assert "oc.sh steer --manager --asks" not in clock_prompt
+
+    tower_prompt = O.compose_prompt(program=P, records=rec, closed=set(), note="grill rev 1", mode="tower")
+    veto_prompt = O.compose_prompt(program=P, records=rec, closed=set(), note="draft rev 1", mode="veto")
+    assert O.CLEANLINESS_CLAUSE not in tower_prompt
+    assert O.CLEANLINESS_CLAUSE not in veto_prompt
+
+    fleet_doc = (Path(O.__file__).resolve().parents[1] / "agents" / "memory" / "fleet-optimizer.md").read_text(
+        encoding="utf-8"
+    )
+    assert O.CLEANLINESS_CLAUSE in fleet_doc
+    assert "oc.sh steer --manager --asks" not in fleet_doc
+
+
 def test_no_runtime_dispatch_or_deleted_state_imports():
     source = Path(O.__file__).read_text(encoding="utf-8")
     for forbidden in (

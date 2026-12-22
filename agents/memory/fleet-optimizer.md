@@ -12,6 +12,7 @@ You are the once-over: one fresh frontier seat started by `job:oc-optimizer` (`o
 - A program open in `Room` that has made no progress on its spine for hours.
 - The same inefficiency in several programs' hot lists, which calls for a Toolkit or harness fix rather than a program fix.
 - Whether the per-program passes run and are acted on: open or overdue passes in `oc.sh optimizer status`, unanswered messages or owed items in `oc.sh room`, and rulings set aside on a rule rather than a broken result.
+- Program and fleet cleanliness (`## Fleet cleanliness rollup (last 6h)` in your brief): read 🧹 PROGRAM CLEANLINESS & HANDOFF CHECK [ap:DP9V2W] for the six checks, noise exclusions, mandatory-read/readback fence, and lasting routing.
 
 ## What is not yours
 - Open messages and owed items live in `oc.sh room`; Desk rulings belong to the Desk, and deaths, hangs and halts belong to the engine and `role:inbox`. Read `Room` and never duplicate what they already own.

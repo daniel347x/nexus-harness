@@ -1944,8 +1944,8 @@ A frontier seat chosen through `Room.allocator_ladders` ([ap:UM3CSW] mirror; glo
 `wallclock_optimizers` (Sol 6.1 or Opus 5.5 at xhigh/max, then Neon xhigh behind the H2 start gate) for **clock mode**
 (default), **Tower mode** (`--mode tower`), and scheduled `once-over`, or `side_channel_veto` (`global:*:side_channel_veto`:
 Neon xhigh preferred, Opus 5.5 xhigh acceptable, zero last-resort rung) for **side-channel veto mode** (`--mode veto --note-file F`).
-For the veto, Tower, right-of-refusal and remediation doctrine, read its
-live owners rather than restating them here: veto seat [ap:QBVKQP], Tower [ap:3OYGGK], right of refusal [ap:6EKDRI] §4.0,
+For the veto, Tower, cleanliness, right-of-refusal and remediation doctrine, read its
+live owners rather than restating them here: veto seat [ap:QBVKQP], Tower [ap:3OYGGK], cleanliness [ap:DP9V2W], right of refusal [ap:6EKDRI] §4.0,
 and optimizer/remediation manual [ap:3XGMY1] §6. Code: `scripts/oc_optimizer.py`.
 
 `oc.sh optimizer resume "[ap:ROOT]" --session ID --mode tower|veto [--socket "[ap:PARENT]"] [--note-file F]`

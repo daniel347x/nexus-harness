@@ -113,6 +113,7 @@ VETO_ROW = "ANALYST.veto"             # side-channel veto birth row: never occup
 LADDER = "wallclock_optimizers"       # seat ladders entry for clock passes, Towers, and once-over
 MODES = ("clock", "tower", "veto")
 MANUAL = "[ap:3XGMY1]"
+CLEANLINESS_CLAUSE = "[ap:DP9V2W]"
 VETO_LADDER = "side_channel_veto"
 VETO_PAGE = "[ap:QBVKQP]"
 NEXT_RANGE_S = (3600, 12 * 3600)      # `done --next` accepts 1h-12h, or none
@@ -1793,7 +1794,7 @@ def _program_prompt_context(
 #   id=oc-optimizer@compose_prompt,
 #   slice_labels=opc-optimizer-clock,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes clock, Tower and veto prompts from Room facts and explicit flags. Clock keeps Manager notices and optimizer done followed by the closing covering stop. Tower and veto retain the SkyView and three architecture rules, finish with a covering done stop carrying the verdict note, and keep the one launch ring armed across intermediate waiting; they never call optimizer done.,
+#   comment=Composes clock, Tower and veto prompts from Room facts and explicit flags. Clock cites CLEANLINESS_CLAUSE [ap:DP9V2W], keeps Manager notices and optimizer done followed by the closing covering stop. Tower and veto retain the SkyView and three architecture rules, finish with a covering done stop carrying the verdict note, and keep the one launch ring armed across intermediate waiting; they never call optimizer done.,
 # ]
 def compose_prompt(
     *,
@@ -1955,6 +1956,7 @@ def compose_prompt(
         f"Program: {program} · {kind_word} · {title}",
         f"Window: since {_iso(since) or 'the first worker'} until {_iso(until)}",
         f"Digest: {digest_path} (JSON beside it). Read it first.",
+        f"Cleanliness & handoff clause: {CLEANLINESS_CLAUSE} (judge `## Program cleanliness & handoff signals` in the digest; write `Cleanliness: quiet` or ≤ 3 binding Fix-Now items in `## Cleanliness & handoff` on the hot list).",
         f"Hot list: {hot_line}",
         f"Previous done: {prev}",
         f"Plan: {plan_line}",
