@@ -28,6 +28,7 @@ import server
 
 
 OPERATION = "00000000-0000-4000-8000-000000000008"
+PRIMARY_SOCKET = "[ap:M444SC]"
 
 
 def seed_hold(store):
@@ -339,6 +340,8 @@ def _joined_real_away_fixture(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     _insert_session(store, proc, PRIMARY_M444, seat="role:primary", seat_number=444, holds_seat=1, pid=4804)
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET socket=? WHERE id=?", (PRIMARY_SOCKET, PRIMARY_M444))
     real_open = app_room_hub.open_room
 
     @contextmanager
@@ -397,7 +400,7 @@ def test_app_away_set_canonicalizes_uuid_forms_through_real_adapter_and_catch_up
         stored_op = released["control"]["operation"]
         release_rev = released["control"]["revision"]
         starts: list[str] = []
-        captures: list[str] = []
+        captures: list[tuple[str, str]] = []
         status_during_http: dict[str, object] = {}
 
         real_attested = identity.attested_unit
@@ -434,8 +437,9 @@ def test_app_away_set_canonicalizes_uuid_forms_through_real_adapter_and_catch_up
             status_during_http["code"] = status_code
             status_during_http["payload"] = status_payload
 
-        def capture(text, operation):
-            captures.append(operation)
+        def capture(text, operation, parent_handle):
+            captures.append((operation, parent_handle))
+            assert parent_handle == PRIMARY_SOCKET
             assert original["body"] in text
             return "[ap:REPORT]"
 
@@ -492,7 +496,7 @@ def test_app_away_set_canonicalizes_uuid_forms_through_real_adapter_and_catch_up
         assert writers_during[0]["chunk"] == 0
         assert writers_during[0]["m1"]["key"] == starts[0]
         assert result["ok"] is True and result["code"] == 0 and result["created"] is True
-        assert captures == [expected_operation]
+        assert captures == [(expected_operation, PRIMARY_SOCKET)]
         assert report_row["ok"] is True and report_row["data"]["ref"] == "[ap:REPORT]"
         assert report_row["data"]["state"] == "waiting"
         assert status_after_code == 200 and len(status_after["data"]["writers"]["data"]) == 1
