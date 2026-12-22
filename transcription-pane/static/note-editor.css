@@ -312,3 +312,6 @@ body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-msg-body {
 .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message="large"] > :is(.opc-plan-pills, .opc-plan-preview) { display: none; }
 .opc-note-editor[data-layout="sheet"].opc-two-box .opc-plan-preview { max-height: 28%; min-height: 3.5em; }
 .opc-note-editor[data-layout="sheet"].opc-two-box .opc-plan-pill { min-height: 36px; font-size: 14px; }
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"].opc-two-box .opc-plan-pills { padding: 0; }
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"].opc-two-box .opc-plan-pill { min-height: 30px; padding: 2px 9px; font-size: 13px; }
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"].opc-two-box .opc-plan-preview { flex: 0 1 22%; min-height: 2.6em; max-height: 24%; padding: 5px 8px; gap: 3px; }

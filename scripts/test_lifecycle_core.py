@@ -125,9 +125,9 @@ def test_p5_migrated_carrier_store_preserves_messages_and_resumes_parked_claude(
         )
         old_foreign_keys = inbound()
         assert len(old_foreign_keys) == 4
-        assert schema.ensure(store) == 17
+        assert schema.ensure(store) == 19
         floors = store.read("SELECT min_reader_version, min_writer_version FROM engine_schema WHERE name = 'state'")[0]
-        assert tuple(floors) == (17, 17)
+        assert tuple(floors) == (19, 19)
         assert [tuple(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == old_messages
         assert [tuple(row) for row in store.read(
             "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages' ORDER BY name"
@@ -380,15 +380,29 @@ def test_p24_explicit_close_retires_deadline_while_rule_c_keeps_single_shot_and_
                     (sid, head),
                 )
 
-        # 1. Explicit close by primary retires deadline_id immediately despite owes_work == True; repeat close changes 0 rows.
+        def expected_act(tx, result, sid, actor, at, changed):
+            receipt = Room.over(store).stop_receipt(result["stop_id"], tx=tx)["data"]
+            assert (receipt["session_id"], receipt["actor"], receipt["recorded_at"], receipt["finish_mode"]) == (
+                sid, actor, at, "immediate",
+            )
+            return {
+                "session": sid, "changed": changed, "status": "stopped" if changed else "already_stopped",
+                "explicit_closed": None, "explicit_close_recorded": False,
+                "stop_id": receipt["stop_id"], "finish_mode": "immediate", "stop_receipt": receipt,
+            }
+
+        # 1. Explicit close retires deadline_id despite owed work; a repeat adds only its new receipt.
         with store.write(park_write_modules()) as tx:
             assert sessions.owes_work(tx, "w-explicit") is True
             res1 = sessions.mark_stopped(tx, session="w-explicit", cause="act", by="ses-primary", env={}, now=30.0)
-            assert res1 == {"session": "w-explicit", "changed": True, "status": "stopped"}
+            assert res1 == expected_act(tx, res1, "w-explicit", "ses-primary", 30.0, True)
             changes_before = tx.execute("SELECT total_changes()").fetchone()[0]
+            session_before = dict(tx.execute("SELECT * FROM sessions WHERE id = 'w-explicit'").fetchone())
             res2 = sessions.mark_stopped(tx, session="w-explicit", cause="act", by="ses-primary", env={}, now=31.0)
-            assert res2 == {"session": "w-explicit", "changed": False, "status": "already_stopped"}
-            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_before
+            assert res2 == expected_act(tx, res2, "w-explicit", "ses-primary", 31.0, False)
+            assert res2["stop_id"] != res1["stop_id"]
+            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_before + 1
+            assert dict(tx.execute("SELECT * FROM sessions WHERE id = 'w-explicit'").fetchone()) == session_before
 
         # 2. Explicit close via attested App Close also retires deadline_id immediately despite owes_work == True.
         _setup_cgroup(tmp_path, monkeypatch, "oc-manager-app")
@@ -396,14 +410,14 @@ def test_p24_explicit_close_retires_deadline_while_rule_c_keeps_single_shot_and_
             res_app = sessions.mark_stopped(
                 tx, session="w-explicit-app", cause="act", actor="app:oc-manager-app", door="app:close", env={}, now=30.0
             )
-            assert res_app == {"session": "w-explicit-app", "changed": True, "status": "stopped"}
+            assert res_app == expected_act(tx, res_app, "w-explicit-app", "app:oc-manager-app", 30.0, True)
 
         # 3. Rule C idle stop via attested job:oc-lifecycle keeps single-shot deadline_id waiting while owes_work == True.
         _setup_cgroup(tmp_path, monkeypatch, "oc-lifecycle")
         with store.write(park_write_modules()) as tx:
             assert sessions.owes_work(tx, "w-rule-c") is True
             res_rc = sessions.mark_stopped(tx, session="w-rule-c", cause="act", actor="job:oc-lifecycle", env={}, now=35.0)
-            assert res_rc == {"session": "w-rule-c", "changed": True, "status": "stopped"}
+            assert res_rc == expected_act(tx, res_rc, "w-rule-c", "job:oc-lifecycle", 35.0, True)
 
         # 4. Crash reconciliation (cause='gone') keeps deadline_id waiting.
         with store.write("state") as tx:
@@ -416,15 +430,175 @@ def test_p24_explicit_close_retires_deadline_while_rule_c_keeps_single_shot_and_
         assert states[d_crash] == ("waiting", None)
 
         # 5. Later explicit close on already-Rule-C-stopped w-rule-c returns already_stopped AND retires waiting deadline_id,
-        #    and a subsequent repeat explicit close changes 0 rows.
+        #    and a subsequent repeat adds only its new receipt.
         with store.write(park_write_modules()) as tx:
             res_after = sessions.mark_stopped(tx, session="w-rule-c", cause="act", by="ses-primary", env={}, now=40.0)
-            assert res_after == {"session": "w-rule-c", "changed": False, "status": "already_stopped"}
+            assert res_after == expected_act(tx, res_after, "w-rule-c", "ses-primary", 40.0, False)
             changes_after = tx.execute("SELECT total_changes()").fetchone()[0]
             res_repeat = sessions.mark_stopped(tx, session="w-rule-c", cause="act", by="ses-primary", env={}, now=41.0)
-            assert res_repeat == {"session": "w-rule-c", "changed": False, "status": "already_stopped"}
-            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_after
+            assert res_repeat == expected_act(tx, res_repeat, "w-rule-c", "ses-primary", 41.0, False)
+            assert res_repeat["stop_id"] != res_after["stop_id"]
+            assert tx.execute("SELECT total_changes()").fetchone()[0] == changes_after + 1
 
         states2 = {row["id"]: (row["state"], row["returned_why"]) for row in store.read("SELECT * FROM messages")}
         assert states2[d_rc] == ("returned", "retired")
         assert states2[d_crash] == ("waiting", None)
+
+
+def test_stop_act_opencode_core_cause_and_admitting_mark_running():
+    """Defect A ([ap:MTAN2E] rev 2): OpenCode stop_act_generation=0 survives reconcile and clears on admitting mark_running."""
+    with _store() as store:
+        with store.write("state") as tx:
+            _primary(tx)
+            _seed(tx, "ses-act", engine="opencode", role="worker", last_activity_at=10.0)
+            _seed(tx, "ses-gone", engine="opencode", role="worker", last_activity_at=10.0)
+            _seed(tx, "ses-from-stopped", engine="opencode", role="worker", last_activity_at=10.0)
+            _seed(tx, "ses-ordinary", engine="opencode", role="worker", last_activity_at=10.0)
+
+        # 1. cause='act' writes stop_act_generation=0; cause='gone' leaves it NULL.
+        with store.write(park_write_modules()) as tx:
+            sessions.mark_stopped(tx, session="ses-act", cause="act", by="ses-primary", env={}, now=20.0)
+            sessions.mark_stopped(tx, session="ses-from-stopped", cause="act", by="ses-primary", env={}, now=20.0)
+        with store.write("state") as tx:
+            sessions.mark_stopped(tx, session="ses-gone", cause="gone", actor="job:oc-lifecycle", now=20.0)
+
+        room = Room.over(store)
+        d_act = room.session("ses-act", live=False)["data"]
+        d_gone = room.session("ses-gone", live=False)["data"]
+        assert (d_act["live_state"], d_act["stop_act_generation"], d_act["ended_by_act"]) == ("stopped", 0, True)
+        assert (d_gone["live_state"], d_gone["stop_act_generation"], d_gone["ended_by_act"]) == ("stopped", None, False)
+
+        # 2. mark_running(reconcile=True) preserves stop_act_generation=0 and ended_by_act=True.
+        with store.write("state") as tx:
+            rec = sessions.mark_running(tx, session="ses-act", actor="job:oc-lifecycle", reconcile=True, now=25.0)
+        assert rec == {"session": "ses-act", "changed": True}
+        d_rec = room.session("ses-act", live=False)["data"]
+        assert (d_rec["live_state"], d_rec["stop_act_generation"], d_rec["ended_by_act"]) == ("running", 0, True)
+
+        # 3. Admitting mark_running(reconcile=False) clears stop_act_generation=NULL from reconciled-running AND from stopped.
+        with store.write(resume_write_modules()) as tx:
+            admit_rec = sessions.mark_running(tx, session="ses-act", actor="engine", reconcile=False, now=30.0)
+            admit_stp = sessions.mark_running(tx, session="ses-from-stopped", actor="engine", reconcile=False, now=31.0)
+            admit_ord = sessions.mark_running(tx, session="ses-ordinary", actor="engine", reconcile=False, now=32.0)
+        assert admit_rec == {"session": "ses-act", "changed": True}
+        assert admit_stp == {"session": "ses-from-stopped", "changed": True}
+        assert admit_ord == {"session": "ses-ordinary", "changed": False}
+        d_cleared = room.session("ses-act", live=False)["data"]
+        d_stp_cleared = room.session("ses-from-stopped", live=False)["data"]
+        assert (d_cleared["live_state"], d_cleared["stop_act_generation"], d_cleared["ended_by_act"]) == ("running", None, False)
+        assert d_cleared["last_activity_at"] == 30.0
+        assert (d_stp_cleared["live_state"], d_stp_cleared["stop_act_generation"], d_stp_cleared["ended_by_act"]) == ("running", None, False)
+        assert d_stp_cleared["last_activity_at"] == 31.0
+
+
+def test_stop_act_opencode_explicit_seat_resume_admits_reconciled_running_only():
+    """Defect A ([ap:MTAN2E] rev 2): oc_seat.resume_session admits reconciled-running ended_by_act OpenCode rows only."""
+    import oc_backend
+    import oc_seat
+
+    with _store() as store:
+        with store.write("state") as tx:
+            _primary(tx)
+            _seed(tx, "ses-reconciled-act", engine="opencode", role="worker", last_activity_at=10.0)
+            _seed(tx, "ses-ordinary-running", engine="opencode", role="worker", last_activity_at=10.0)
+        with store.write(park_write_modules()) as tx:
+            sessions.mark_stopped(tx, session="ses-reconciled-act", cause="act", by="ses-primary", env={}, now=20.0)
+        with store.write("state") as tx:
+            sessions.mark_running(tx, session="ses-reconciled-act", actor="job:oc-lifecycle", reconcile=True, now=25.0)
+
+        room = Room.over(store)
+        pri_env = {"OPENCODE_SESSION_ID": "ses-primary"}
+
+        resumed = oc_seat.resume_session("ses-reconciled-act", store=store, room=room, env=pri_env)
+        assert resumed["session"] == "ses-reconciled-act"
+        assert resumed["engine"] == "opencode"
+        assert resumed["live_state"] == "running"
+        assert resumed["changed"] is True
+        after = room.session("ses-reconciled-act", live=False)["data"]
+        assert (after["live_state"], after["stop_act_generation"], after["ended_by_act"]) == ("running", None, False)
+
+        with pytest.raises(oc_backend.SeatError) as exc:
+            oc_seat.resume_session("ses-ordinary-running", store=store, room=room, env=pri_env)
+        assert exc.value.code == "not_offered"
+
+
+def test_step_19_opencode_stop_act_backfill_and_floors_19_19(tmp_path, monkeypatch):
+    """Defect A ([ap:MTAN2E] rev 2): state step 19 backfills stopped OpenCode rows to 0 and commits floors 19/19."""
+    from engine import store as store_module
+    from engine.store import StaleBuildError
+
+    db_path = tmp_path / "step19_upgrade.sqlite3"
+    with Store.open(db_path, create=True) as store:
+        # Build genuine v18 store (Part C explicit_closed + stop-path session_stop_receipts, floors 18/17).
+        assert store.schema("state", schema.STATE_SCHEMA[:18], min_writer_version=18, min_reader_version=17) == 18
+        for owner in (alloc_schema, login_schema, operations_schema, purge_schema, supervision_schema):
+            owner.ensure(store)
+        with store.write("state") as tx:
+            _primary(tx)
+            _seed(tx, "ses-oc-stopped-closed", engine="opencode", live_state="stopped", stop_act_generation=None, explicit_closed=1)
+            _seed(tx, "ses-oc-stopped-plain", engine="opencode", live_state="stopped", stop_act_generation=None)
+            _seed(tx, "ses-oc-running", engine="opencode", live_state="running", stop_act_generation=None)
+            _seed(tx, "cc-stopped-act", engine="claude", generation=2, live_state="stopped", stop_act_generation=2)
+            _seed(tx, "cc-stopped-crash", engine="claude", generation=2, live_state="stopped", stop_act_generation=None)
+            _seed(tx, "agy-stopped-act", engine="antigravity", generation=3, live_state="stopped", stop_act_generation=3)
+            _seed(tx, "cc-running", engine="claude", generation=1, live_state="running", stop_act_generation=None)
+            _seed(tx, "agy-running", engine="antigravity", generation=1, live_state="running", stop_act_generation=None)
+            tx.execute(
+                """INSERT INTO session_stop_receipts (
+                    stop_id, session_id, engine, generation, intent_kind, actor, entry_point,
+                    recorded_at, finish_mode
+                ) VALUES ('stop-v18-keep', 'ses-oc-stopped-closed', 'opencode', NULL,
+                          'core_act', 'ses-primary', 'oc_seat.stop_session', 50.0, 'immediate')"""
+            )
+        cols_before = [tuple(r) for r in store.read("PRAGMA table_xinfo(sessions)")]
+        idx_before = [tuple(r) for r in store.read(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' ORDER BY name"
+        )]
+
+        assert schema.ensure(store) == 19
+        assert tuple(store.read(
+            "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'"
+        )[0]) == (19, 19, 19)
+        assert store.read("PRAGMA foreign_keys")[0][0] == 1
+        assert store.read("PRAGMA integrity_check")[0][0] == "ok"
+        assert [tuple(r) for r in store.read("PRAGMA table_xinfo(sessions)")] == cols_before
+        assert [tuple(r) for r in store.read(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' ORDER BY name"
+        )] == idx_before
+        receipts = store.read("SELECT stop_id, session_id FROM session_stop_receipts")
+        assert [(r["stop_id"], r["session_id"]) for r in receipts] == [("stop-v18-keep", "ses-oc-stopped-closed")]
+
+        rows = {
+            r["id"]: (r["live_state"], r["stop_act_generation"], r["explicit_closed"])
+            for r in store.read("SELECT id, live_state, stop_act_generation, explicit_closed FROM sessions")
+        }
+        assert rows["ses-oc-stopped-closed"] == ("stopped", 0, 1)
+        assert rows["ses-oc-stopped-plain"] == ("stopped", 0, None)
+        assert rows["ses-oc-running"] == ("running", None, None)
+        assert rows["cc-stopped-act"] == ("stopped", 2, None)
+        assert rows["cc-stopped-crash"] == ("stopped", None, None)
+        assert rows["agy-stopped-act"] == ("stopped", 3, None)
+        assert rows["cc-running"] == ("running", None, None)
+        assert rows["agy-running"] == ("running", None, None)
+
+        room = Room.over(store)
+        assert room.session("ses-oc-stopped-closed", live=False)["data"]["ended_by_act"] is True
+        assert room.session("ses-oc-stopped-plain", live=False)["data"]["ended_by_act"] is True
+        assert room.session("ses-oc-running", live=False)["data"]["ended_by_act"] is False
+
+        changes = store.read("SELECT total_changes()")[0][0]
+        assert schema.ensure(store) == 19
+        assert store.read("SELECT total_changes()")[0][0] == changes
+
+    # Pinned v18 reader and writer are both refused by floors 19/19.
+    monkeypatch.setitem(store_module.SCHEMA_CODE_VERSIONS, "state", (18, "kept"))
+    with pytest.raises(StaleBuildError) as reader_exc:
+        Store.reader(db_path, raise_on_stale=True)
+    assert (reader_exc.value.schema_name, reader_exc.value.disk_floor, reader_exc.value.code_version, reader_exc.value.floor_kind) == (
+        "state", 19, 18, "reader",
+    )
+    with pytest.raises(StaleBuildError) as writer_exc:
+        Store.open(db_path)
+    assert (writer_exc.value.schema_name, writer_exc.value.disk_floor, writer_exc.value.code_version) == (
+        "state", 19, 18,
+    )

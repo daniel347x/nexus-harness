@@ -9,6 +9,7 @@ import re
 import sqlite3
 import stat
 import time
+import uuid
 from typing import Any, Mapping, Sequence
 
 from .. import identity
@@ -66,6 +67,7 @@ _CORE_SESSION_COLUMNS: frozenset[str] = frozenset({
     "live_state",
     "last_activity_at",
     "stop_act_generation",
+    "explicit_closed",
     "engine_session_id",
     "program_kind",
     "transcript_path",
@@ -250,12 +252,12 @@ def holds(tx: Any, session_id: str, seat: str) -> bool:
 #   id=engine.state.sessions@ended_by_act,
 #   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,opc-room-api,
 #   kind=ast,
-#   comment=The sole cause reader: Claude and Neon ended by our act iff the recorded stop_act_generation equals their generation; OpenCode uses its stopped live-state fact. Reconciliation never manufactures a stop act, and only a new admitted generation clears one.,
+#   comment=Sole cause reader across all three engines: stop_act_generation == generation for Claude and Neon and stop_act_generation == 0 for OpenCode, strictly independent of live_state; reconciliation neither manufactures nor clears a stop act.,
 # ]
 def ended_by_act(row: Mapping[str, Any]) -> bool:
-    """Read the stored cause independently of reconciliation's live-state mark."""
+    """Read the stored stop cause across all three engines independently of reconciliation's live_state."""
     if row["engine"] == "opencode":
-        return row["live_state"] == "stopped"
+        return row["stop_act_generation"] == 0
     return row["stop_act_generation"] is not None and row["stop_act_generation"] == row["generation"]
 
 
@@ -815,7 +817,7 @@ _DAILY_COUNTED_SESSIONS_SQL: str = (
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core birth writer preserves identity, cwd/effort, X11, caps and X1/X12 admission. Listed jobs may start through scheduled_start, standing_recover or seat_cutoff_replace on either existing attestation route. Successful birth records running and activity; failed OpenCode admission records stopped, with no close flag or X6.,
+#   comment=Core birth writer preserves identity, cwd/effort, X11, caps and X1/X12 admission. Listed jobs retain their existing attestation routes. Birth requires explicit_closed NULL and never authors administrative closure; successful birth records running/activity and failed OpenCode admission records stopped with no X6.,
 # ]
 def start(
     tx: Any,
@@ -834,7 +836,7 @@ def start(
     attested_peer: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Insert a new core `sessions` row inside `tx`.
+    """Insert a new core `sessions` row inside `tx`, requiring a NULL explicit close fact.
 
     Accepted limit (Dan [ap:JN7YK8], 2026-12-14 16:07:02 EST): on OpenCode and Neon,
     requested_model (plus Neon's immutable setup receipt) is our recorded primary-session
@@ -899,6 +901,7 @@ def start(
         "live_state",
         "last_activity_at",
         "stop_act_generation",
+        "explicit_closed",
         "engine_session_id",
         "transcript_path",
         "run_scope",
@@ -1441,17 +1444,221 @@ def complete_opencode_model_switch(
     return {"updated": cur.rowcount == 1}
 
 
+def _stop_source_commit() -> str | None:
+    """Read this loaded source identity, with no diagnostic caller override."""
+    import published_source
+    try:
+        source = published_source.identity_from_file(__file__)
+    except published_source.SourceError:
+        return None
+    return source["commit"] if source is not None else None
+
+
+# @beacon[
+#   id=engine.state.sessions@_record_stop,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-data-map,
+#   kind=ast,
+#   comment=Insert immutable stop provenance inside the existing admitted transaction, preserving the independent explicit_closed NULL-to-1 owner and first activity touch. Exact self-close is after_turn; Neon arms its conservative message-ID set atomically. No coverage or native liveness is inferred.,
+# ]
+def _record_stop(
+    tx: Any, session: str, now: float, *, actor: str, entry_point: str,
+    row: Any = None, explicit_close: bool = False, door: str | None = None,
+    intent_kind: str = "core_act", engine: str | None = None,
+    generation: int | None = None, target_witness: Mapping[str, Any] | None = None,
+    requester: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Own stop admission and the independent administrative marker, never coverage."""
+    if intent_kind == "core_act":
+        row = row if row is not None else tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
+        engine = row["engine"]
+        generation = row["generation"]
+        if engine != "opencode":
+            merged = {
+                key: row[key] for key in ("pid", "pid_start", "boot_id", "run_scope", "spool")
+            }
+            if target_witness is not None:
+                for key in ("pid", "pid_start", "boot_id", "run_scope", "spool"):
+                    if merged[key] is None and target_witness.get(key) is not None:
+                        merged[key] = target_witness[key]
+            target_witness = merged
+    generation = None if engine == "opencode" else generation
+    changed = False
+    if explicit_close:
+        changed = tx.execute(
+            "UPDATE sessions SET explicit_closed = 1 WHERE id = ? AND explicit_closed IS NULL",
+            (session,),
+        ).rowcount == 1
+        if changed:
+            touch_activity(tx, session, now)
+    finish_mode = "after_turn" if intent_kind == "core_act" and actor == session else "immediate"
+    stop_id = str(uuid.uuid4())
+    tx.execute(
+        """INSERT INTO session_stop_receipts
+           (stop_id, session_id, engine, generation, target_witness_json, intent_kind,
+            actor, entry_point, door, recorded_at, source_commit, requester_json, finish_mode)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            stop_id, session, engine, generation,
+            json.dumps(dict(target_witness), sort_keys=True) if target_witness is not None else None,
+            intent_kind, actor, entry_point, door, now, _stop_source_commit(),
+            json.dumps(dict(requester), sort_keys=True) if requester is not None else None, finish_mode,
+        ),
+    )
+    if finish_mode == "after_turn" and engine == "antigravity":
+        candidates = tx.execute(
+            """SELECT DISTINCT native_id FROM messages
+               WHERE passed_to = ? AND generation IS ?
+                 AND state IN ('passing', 'passed', 'not known')
+                 AND native_id IS NOT NULL AND replied_at IS NULL ORDER BY native_id""",
+            (session, generation),
+        ).fetchall()
+        ids = [item["native_id"] for item in candidates]
+        record_stop_actuation(
+            tx, stop_id, boundary={
+                "kind": "neon", "state": "armed" if ids else "unproved",
+                "generation": generation, "native_ids": ids,
+            }, now=now,
+        )
+    from ..room import Room
+    receipt = Room.over(tx.store).stop_receipt(stop_id, tx=tx)["data"]
+    return {
+        "stop_id": stop_id, "finish_mode": finish_mode, "stop_receipt": receipt,
+        "explicit_closed": 1 if changed else (row["explicit_closed"] if row is not None else None),
+        "explicit_close_recorded": changed,
+    }
+
+
+# @beacon[
+#   id=engine.state.sessions@record_stop_actuation,
+#   slice_labels=opc-session-lifecycle,opc-data-map,opc-neon-host,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=Sole receipt evidence SQL writer: keep an immutable arm, collect exact raw native ends before semantic suppression, return ready only on positive completion, and append actual attempts/results. It neither decides a stop nor changes admission, coverage or administrative closure.,
+# ]
+def record_stop_actuation(
+    tx: Any, stop_id: str, *, boundary: Mapping[str, Any] | None = None,
+    neon_replies: Sequence[tuple[str, float | None, str | None]] = (),
+    native_turn_end: Mapping[str, Any] | None = None,
+    event: Mapping[str, Any] | None = None, result: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Record observations and return a ready descriptor only on collecting-to-ended."""
+    row = tx.execute("SELECT * FROM session_stop_receipts WHERE stop_id = ?", (stop_id,)).fetchone()
+    if row is None:
+        raise StateRefused("not_found", f"stop receipt {stop_id!r} has no row")
+    ts = time.time() if now is None else float(now)
+    arm = json.loads(row["boundary_json"]) if row["boundary_json"] is not None else None
+    completion = json.loads(row["completion_json"]) if row["completion_json"] is not None else None
+    before = completion.get("state") if completion is not None else None
+    acts = json.loads(row["actuation_json"]) if row["actuation_json"] is not None else []
+    final = json.loads(row["result_json"]) if row["result_json"] is not None else None
+    if boundary is not None and arm is None:
+        arm = dict(boundary)
+        if arm.get("state") == "armed":
+            completion = {"state": "collecting", "replies": {}}
+    if arm is not None and arm.get("state") == "armed" and before != "ended":
+        if arm["kind"] == "neon":
+            wanted = set(arm["native_ids"])
+            replies = completion["replies"]
+            for native_id, at, error in neon_replies:
+                if native_id in wanted:
+                    replies[native_id] = {"at": at, "error": error}
+            if wanted and wanted.issubset(replies):
+                completion["state"] = "ended"
+        elif arm["kind"] == "claude" and native_turn_end is not None:
+            frame = dict(native_turn_end)
+            if (
+                frame["generation"] == row["generation"]
+                and frame["spool"] == arm["spool"]
+                and frame["start_offset"] >= arm["byte_offset"]
+            ):
+                completion = {"state": "ended", "frame": frame}
+    if event is not None:
+        observed = dict(event)
+        observed.setdefault("at", ts)
+        observed["actuator"] = {
+            "pid": os.getpid(), "witness": process.capture_witness(os.getpid()),
+            "source_commit": _stop_source_commit(),
+        }
+        acts.append(observed)
+    if result is not None:
+        final = result
+        acts.append({
+            "kind": "result", "state": "observed", "at": ts, "result": result,
+            "actuator": {
+                "pid": os.getpid(), "witness": process.capture_witness(os.getpid()),
+                "source_commit": _stop_source_commit(),
+            },
+        })
+    tx.execute(
+        """UPDATE session_stop_receipts
+           SET boundary_json = ?, completion_json = ?, actuation_json = ?, result_json = ?
+           WHERE stop_id = ?""",
+        (
+            json.dumps(arm, sort_keys=True) if arm is not None else None,
+            json.dumps(completion, sort_keys=True) if completion is not None else None,
+            json.dumps(acts, sort_keys=True) if acts else None,
+            json.dumps(final, sort_keys=True) if final is not None else None,
+            stop_id,
+        ),
+    )
+    from ..room import Room
+    receipt = Room.over(tx.store).stop_receipt(stop_id, tx=tx)["data"]
+    return {
+        "ready": before != "ended" and completion is not None and completion["state"] == "ended",
+        "stop_receipt": receipt,
+    }
+
+
+# @beacon[
+#   id=engine.state.sessions@_record_native_stop,
+#   slice_labels=opc-session-lifecycle,opc-data-map,
+#   kind=ast,
+#   comment=Private evidence-only native constructor captures this responsible process and source, never accepts an actor or grants permission, and inserts through the same Core receipt owner. Managed birth is not required and no lifecycle or coverage field is changed.,
+# ]
+def _record_native_stop(
+    store: Any, *, session: str, engine: str, generation: int | None,
+    entry_point: str, target_witness: Mapping[str, Any] | None = None,
+    requester: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evidence-only native-owner entry: capture this process, never accept an actor."""
+    own = process.capture_witness(os.getpid())
+    actor = (
+        f"process:{own['boot_id']}:{own['pid_start']}:{own['pid']}"
+        if own is not None else f"process:{os.getpid()}"
+    )
+    ts = time.time()
+    with store.write("state") as tx:
+        admitted = _record_stop(
+            tx, session, ts, actor=actor, entry_point=entry_point,
+            intent_kind="native_act", engine=engine, generation=generation,
+            target_witness=target_witness, requester=requester,
+        )
+        record_stop_actuation(
+            tx, admitted["stop_id"],
+            event={"kind": "owner", "state": "observed", "outcome": "recorded", "process": own},
+            now=ts,
+        )
+    return admitted["stop_receipt"]
+
+
 def _mark_stopped_attested(
     tx: Any,
     *,
     session: str,
     actor: str,
     cause: str = "act",
+    explicit_close: bool = False,
     door: str | None = None,
     now: float | None = None,
     exts: CoreExtensions | None = None,
     require_started_by_job: str | None = None,
+    entry_point: str = "sessions.mark_stopped",
+    requester: Mapping[str, Any] | None = None,
+    target_witness: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Record cause='act' stop_act_generation (generation on Claude/Neon, 0 on OpenCode) or cause='gone' without touching it, preserving explicit_closed, step-18 receipts, purge, and X22."""
+    if explicit_close and cause != "act":
+        raise StateRefused("invalid_argument", "explicit_close requires cause='act'")
     loaded_exts = identity.load_extension_fillers() if exts is None else exts
     if cause == "act":
         check_tx_modules(tx, loaded_exts, ("X22",))
@@ -1465,33 +1672,44 @@ def _mark_stopped_attested(
     if not purge_ans["ok"] and purge_ans["code"] != "not_found":
         raise StateRefused(purge_ans["code"], purge_ans["message"])
     if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
-        return {"session": session, "changed": False, "status": "already_stopped"}
+        return {"session": session, "changed": False, "status": "already_stopped",
+                "explicit_closed": row["explicit_closed"], "explicit_close_recorded": False}
     if require_started_by_job is not None and row["started_by_job"] != require_started_by_job:
         raise StateRefused("no_authority", f"{actor} did not start session {session!r}")
     ts = time.time() if now is None else float(now)
+    close_receipt = (
+        _record_stop(
+            tx, session, ts, actor=actor, entry_point=entry_point, row=row,
+            explicit_close=explicit_close, door=door, requester=requester,
+            target_witness=target_witness,
+        )
+        if cause == "act" else {
+            "explicit_closed": row["explicit_closed"], "explicit_close_recorded": False,
+        }
+    )
     if row["live_state"] == "stopped" and (cause == "gone" or ended_by_act(row)):
         if cause == "act" and ended_by_act(row):
             for _piece, hook in loaded_exts.hooks_for("X22"):
                 hook(tx, session=session, parker=actor, now=ts)
-        return {"session": session, "changed": False, "status": "already_stopped"}
+        return {"session": session, "changed": False, "status": "already_stopped", **close_receipt}
     if cause == "act":
         tx.execute(
             "UPDATE sessions SET live_state = 'stopped', stop_act_generation = "
-            "CASE WHEN engine IN ('claude', 'antigravity') THEN generation ELSE NULL END WHERE id = ?",
+            "CASE WHEN engine IN ('claude', 'antigravity') THEN generation ELSE 0 END WHERE id = ?",
             (session,),
         )
         for _piece, hook in loaded_exts.hooks_for("X22"):
             hook(tx, session=session, parker=actor, now=ts)
     else:
         tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = ?", (session,))
-    return {"session": session, "changed": True, "status": "stopped"}
+    return {"session": session, "changed": True, "status": "stopped", **close_receipt}
 
 
 # @beacon[
 #   id=engine.state.sessions@close_failed_start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Host stop of its failed new start records an act stop through Core and F5 X22. Preserve the explicit before_process_ran proof for X12 failed_start release; never infer that proof from an absent pid, and never schedule a purge.,
+#   comment=Host stop of its failed new start records an act stop and Core stop receipt (carrying declared entry_point, verified requester and spawned witness) through Core and F5 X22. Preserve the explicit before_process_ran proof for X12 failed_start release; never infer that proof from an absent pid, and never schedule a purge.,
 # ]
 def close_failed_start(
     tx: Any,
@@ -1499,6 +1717,10 @@ def close_failed_start(
     session: str,
     before_process_ran: bool = False,
     now: float | None = None,
+    entry_point: str = "sessions.close_failed_start",
+    requester: Mapping[str, Any] | None = None,
+    target_witness: Mapping[str, Any] | None = None,
+    receipt_out: dict[str, Any] | None = None,
 ) -> float:
     """Close a failed new start as `'claude-host'` once; emit X12 `failed_start` ONLY when `before_process_ran is True`."""
     if not isinstance(before_process_ran, bool):
@@ -1507,11 +1729,21 @@ def close_failed_start(
             f"before_process_ran must be a bool, got {before_process_ran!r}",
         )
     if not before_process_ran:
-        _mark_stopped_attested(tx, session=session, actor="claude-host", now=now)
+        res = _mark_stopped_attested(
+            tx, session=session, actor="claude-host", now=now,
+            entry_point=entry_point, requester=requester, target_witness=target_witness,
+        )
+        if receipt_out is not None and "stop_receipt" in res:
+            receipt_out["stop_receipt"] = res["stop_receipt"]
         return time.time() if now is None else float(now)
     exts = identity.load_extension_fillers()
     check_tx_modules(tx, exts, ("X22", "X12"))
-    res = _mark_stopped_attested(tx, session=session, actor="claude-host", now=now, exts=exts)
+    res = _mark_stopped_attested(
+        tx, session=session, actor="claude-host", now=now, exts=exts,
+        entry_point=entry_point, requester=requester, target_witness=target_witness,
+    )
+    if receipt_out is not None and "stop_receipt" in res:
+        receipt_out["stop_receipt"] = res["stop_receipt"]
     if res["changed"]:
         for _piece, hook in exts.hooks_for("X12"):
             hook(
@@ -1557,7 +1789,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core seating CAS preserves tenure, input, carries, X11 and X2/X12/X22 ownership. The existing attested_recovery form also admits job:oc-lifecycle listing seat_cutoff_replace when its named outgoing holder is due in this transaction and handoff_close_outgoing is true. Ordinary recovery still uses cannot-act. Room.purge owns deletion reads; outgoing hand-over records the stop act.,
+#   comment=Core seating CAS preserves tenure, input, carries, X11 and X2/X12/X22 ownership. Existing admitted recovery and handoff authority stay unchanged; an outgoing close returns its original Core stop receipt to the one post-commit consumer, without changing administrative closure or native drain ownership.,
 # ]
 def seat(
     tx: Any,
@@ -1576,6 +1808,7 @@ def seat(
     handoff_close_outgoing: bool = False,
     protected_proof: Mapping[str, Any] | None = None,
     catalog: Mapping[str, Any] | None = None,
+    entry_point: str = "sessions.seat.handoff",
     now: float | None = None,
 ) -> dict[str, Any]:
     """Seat atomically, preserving recovery and admitting the declared in-transaction lifecycle cutoff act."""
@@ -1896,15 +2129,17 @@ def seat(
                 (prev_gone_key,),
             )
 
+    outgoing_stop = None
     if handoff_close_outgoing:
         assert expect_holder is not None and caller_actor is not None
-        _mark_stopped_attested(
+        outgoing_stop = _mark_stopped_attested(
             tx,
             session=expect_holder,
             actor=caller_actor,
             door=None,
             now=ts,
             exts=exts,
+            entry_point=entry_point,
         )
 
     for _piece, hook in exts.hooks_for("X2"):
@@ -1916,6 +2151,7 @@ def seat(
         "carries": carry_rows,
         "seat_input": first_msg["id"],
         "gone_ring_id": gone_ring_id,
+        **({"stop_receipt": outgoing_stop["stop_receipt"]} if outgoing_stop is not None else {}),
     }
 
 
@@ -2051,6 +2287,7 @@ def stop(
                 "changed": False,
                 "closes": [],
                 "seal": None,
+                "stop_receipts": [],
             }
         touch_activity(tx, caller, ts)
 
@@ -2210,6 +2447,7 @@ def stop(
                 door=None,
                 now=ts,
                 exts=exts,
+                entry_point="sessions.stop.auto_seal",
             )
 
         # 4. Own close (--close or close_on_done=1 at --done) is an everyday park, committed before the engine stop;
@@ -2217,7 +2455,10 @@ def stop(
         own_park: dict[str, Any] | None = None
         sealed_in_step_3 = seal_answer is not None and bool(seal_answer["sealed"])
         if closing_self and not sealed_in_step_3:
-            own_park = _mark_stopped_attested(tx, session=caller, actor=caller, exts=exts, now=ts)
+            own_park = _mark_stopped_attested(
+                tx, session=caller, actor=caller, exts=exts, now=ts,
+                entry_point="sessions.stop.card" if close else "sessions.stop.close_on_done",
+            )
 
         # This done notice replaces the program-seat gone notice; other close doors still need their ring.
         if kind == "done" and closing_self and held_program is not None and not sealed_in_step_3:
@@ -2258,6 +2499,7 @@ def stop(
             "changed": True,
             "closes": closes,
             "seal": seal_out,
+            "stop_receipts": [own_park["stop_receipt"]] if own_park is not None else [],
         }
 
 
@@ -2265,13 +2507,14 @@ def stop(
 #   id=engine.state.sessions@mark_stopped,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Idempotent stop fact writer preserves today's I-3 check_caller admission without a primary-only restriction. Privileged seat authority applies only when expect_seat is supplied. Preserve attested App and job acts and X22 retirement; Room.purge owns deletion and coverage facts. Gone reconciliation records no stop cause. An already-act-stopped explicit close still runs X22 so waiting deadlines left by job:oc-lifecycle idle eviction retire idempotently.,
+#   comment=Admitted stop fact writer: cause='act' records stop_act_generation = generation (Claude/Neon) or 0 (OpenCode), preserves Part C explicit_closed, step-18 session_stop_receipts, I-3/expect_seat/App/job scope, purge and X22; cause='gone' writes live_state='stopped' leaving stop_act_generation untouched and never authoring close or coverage.,
 # ]
 def mark_stopped(
     tx: Any,
     *,
     session: str,
     cause: str,
+    explicit_close: bool = False,
     actor: str | None = None,
     by: str | None = None,
     expect_seat: str | None = None,
@@ -2279,11 +2522,15 @@ def mark_stopped(
     env: Mapping[str, Any] | None = None,
     failed_start_by_host: bool = False,
     attested_actor: bool = False,
+    entry_point: str = "sessions.mark_stopped",
+    requester: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Record the stop with unchanged I-3 admission; expect_seat alone adds the existing holder checks."""
+    """Keep stop admission and X22; first explicit close precedes the already-stopped return."""
     if cause not in ("act", "gone"):
         raise StateRefused("invalid_argument", f"unknown stop cause {cause!r}")
+    if explicit_close and cause != "act":
+        raise StateRefused("invalid_argument", "explicit_close requires cause='act'")
     if cause == "gone":
         return _mark_stopped_attested(tx, session=session, actor=actor or "job:oc-lifecycle", cause=cause, now=now)
     if actor is not None:
@@ -2359,8 +2606,11 @@ def mark_stopped(
         session=session,
         actor=actor,
         door=actor_door,
+        explicit_close=explicit_close,
         now=now,
         require_started_by_job=require_started_by_job,
+        entry_point=entry_point,
+        requester=requester,
     )
 
 
@@ -2451,7 +2701,7 @@ def _x1_resume_gate(
 #   id=engine.state.sessions@mark_running,
 #   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Running reconciliation records only the observed fact, without caps or cause clearing. OpenCode admission reads deletion through Room.purge, runs X1 resume gates, clears the stop cause and touches activity. Claude and Neon advance through next_generation.,
+#   comment=Reconcile=True writes live_state='running' preserving stop_act_generation with no cap admission; admitting reconcile=False checks Room.purge, runs X1 resume gates, touches activity and clears stop_act_generation = NULL even when live_state == 'running' and ended_by_act(row). Claude and Neon advance through next_generation.,
 # ]
 def mark_running(
     tx: Any,
@@ -2469,7 +2719,7 @@ def mark_running(
     exts: CoreExtensions | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Record an observation, or admit an OpenCode resume, without a second lifecycle state."""
+    """Reconcile live_state='running' preserving stop_act_generation, or admit OpenCode resume clearing it (including from reconciled-running)."""
     row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
     if row is None:
         raise StateRefused("no_session_row", f"session {session!r} has no row")
@@ -2483,7 +2733,7 @@ def mark_running(
         raise StateRefused(purge_ans["code"], purge_ans["message"])
     if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
         raise StateRefused("session_deleted", f"session {session!r} is deleted")
-    if row["live_state"] == "running":
+    if row["live_state"] == "running" and not ended_by_act(row):
         return {"session": session, "changed": False}
     loaded_exts = identity.load_extension_fillers() if exts is None else exts
     check_tx_modules(tx, loaded_exts, ("X1",))
@@ -2968,7 +3218,7 @@ def record_process(
 #   id=engine.state.sessions@record_output,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Host output CAS preserves generation/spool fences, context, replies and X13. Explicit activity_at advances the one activity fact. Act-stopped error replies are suppressed; otherwise deletion is read through Room.purge with coverage errors propagated. Genuine failures use the shared emitter.,
+#   comment=Host output CAS preserves generation/spool, context, activity, semantic replies and X13. In the same cursor transaction collect raw exact native ends into armed Core receipts before the existing error suppression fence; return original target descriptors only on positive completion, without deciding or awaiting native effects.,
 # ]
 def record_output(
     tx: Any,
@@ -2984,6 +3234,7 @@ def record_output(
     neon_replies: Sequence[tuple[str, float | None, str | None]] = (),
     wire_refusal: Mapping[str, Any] | None = None,
     turn_ended: bool = False,
+    native_turn_end: Mapping[str, Any] | None = None,
     activity_at: float | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -3026,7 +3277,23 @@ def record_output(
         params,
     )
     if cur.rowcount == 0:
-        return {"updated": False, "neon_replies_updated": 0}
+        return {"updated": False, "neon_replies_updated": 0, "ready_stops": []}
+
+    ready_stops: list[dict[str, Any]] = []
+    pending = tx.execute(
+        """SELECT stop_id FROM session_stop_receipts
+           WHERE session_id = ? AND generation IS ?
+             AND engine IN ('claude', 'antigravity')
+             AND finish_mode = 'after_turn' AND result_json IS NULL""",
+        (session, spool_generation),
+    ).fetchall() if neon_replies or native_turn_end is not None else ()
+    for stop in pending:
+        observed = record_stop_actuation(
+            tx, stop["stop_id"], neon_replies=neon_replies,
+            native_turn_end=native_turn_end, now=ts,
+        )
+        if observed["ready"]:
+            ready_stops.append(observed["stop_receipt"])
 
     exts = identity.load_extension_fillers()
     sess_row = tx.execute(
@@ -3104,6 +3371,7 @@ def record_output(
         "updated": True,
         "neon_replies_updated": neon_replies_updated,
         "owes_work": owes,
+        "ready_stops": ready_stops,
     }
 
 

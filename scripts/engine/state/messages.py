@@ -1167,7 +1167,7 @@ def _call_read_proc(
 #   id=engine.state.messages@evaluate_wake,
 #   slice_labels=opc-data-map,opc-mail,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=One wake evaluator preserves time, carry and coverage precedence. Deletion comes only from Room.purge with its coverage refusal; purged targets fire deleted. I-9 gone fires only when no act ended the generation. Hold act-stopped targets independently of live_state and never fire on unknown process state.,
+#   comment=One wake evaluator preserves time, carry, returned and purge precedence. Waiting covers remain pending; later outcome coverage releases them. Within the current-generation act-ended branch, affirmative explicit close releases closed only for the selected target's recorded pass to that session, never a queued or passing resume input. Other act stops hold and unknown process state is never gone.,
 # ]
 def evaluate_wake(
     tx: Any,
@@ -1179,7 +1179,9 @@ def evaluate_wake(
 ) -> tuple[bool, str | None, str | None]:
     """Evaluate a message's wake condition on core facts and I-9 alone.
 
-    Returns ``(is_due, rang_on, gone_detail)``. Never fires on I-9 ``'not known'``.
+    Returns ``(is_due, rang_on, gone_detail)``. Waiting covers remain pending.
+    Administrative close needs the selected input's recorded pass and current
+    act-ended evidence. Never fires on I-9 ``'not known'``.
     """
     wake = row["wake"]
     is_ring = row["kind"] == "ring"
@@ -1228,7 +1230,7 @@ def evaluate_wake(
         sess = None
         if target["passed_to"] is not None:
             sess = tx.execute(
-                "SELECT id, engine, generation, live_state, stop_act_generation, pid, pid_start, boot_id, covered_seq, stop_kind "
+                "SELECT id, engine, generation, live_state, stop_act_generation, pid, pid_start, boot_id, covered_seq, stop_kind, explicit_closed "
                 "FROM sessions WHERE id = ?",
                 (target["passed_to"],),
             ).fetchone()
@@ -1236,13 +1238,13 @@ def evaluate_wake(
             target_to = target["to"]
             if isinstance(target_to, str) and target_to:
                 sess = tx.execute(
-                    "SELECT id, engine, generation, live_state, stop_act_generation, pid, pid_start, boot_id, covered_seq, stop_kind "
+                    "SELECT id, engine, generation, live_state, stop_act_generation, pid, pid_start, boot_id, covered_seq, stop_kind, explicit_closed "
                     "FROM sessions WHERE id = ?",
                     (target_to,),
                 ).fetchone()
                 if sess is None:
                     sess = tx.execute(
-                        "SELECT id, engine, generation, live_state, stop_act_generation, pid, pid_start, boot_id, covered_seq, stop_kind "
+                        "SELECT id, engine, generation, live_state, stop_act_generation, pid, pid_start, boot_id, covered_seq, stop_kind, explicit_closed "
                         "FROM sessions WHERE seat = ? AND holds_seat = 1",
                         (target_to,),
                     ).fetchone()
@@ -1253,6 +1255,7 @@ def evaluate_wake(
             and target["passed_to"] is not None
             and target["passed_seq"] is not None
             and sess["covered_seq"] >= target["passed_seq"]
+            and sess["stop_kind"] != "waiting"
         ):
             stop_kind = sess["stop_kind"] if sess["stop_kind"] in _VALID_STOP_KINDS else "done"
             return True, (f"covered:{stop_kind}" if is_ring else None), None
@@ -1264,6 +1267,13 @@ def evaluate_wake(
         if purge_ans["ok"] and purge_ans["data"]["state"] == "purged":
             return True, ("deleted" if is_ring else None), None
         if ended_by_act(sess):
+            if (
+                sess["explicit_closed"] == 1
+                and target["state"] == "passed"
+                and target["passed_to"] == sess["id"]
+                and target["passed_seq"] is not None
+            ):
+                return True, ("closed" if is_ring else None), None
             return False, None, None
         if sess["engine"] in ("claude", "antigravity"):
             pstate = _call_read_proc(

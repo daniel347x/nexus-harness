@@ -1444,9 +1444,16 @@ def test_held_ingest_lock_refuses_loudly_and_preserves_anchor(env, monkeypatch, 
 
 
 def test_close_and_notice_hooks_receive_the_documented_arguments():
+    closes = []
+
+    def close_session(sid, *, entry_point):
+        closes.append((sid, entry_point))
+        return {"ok": True, "session": sid}
+
     assert claims._close_claims_session(
-        "ses_1", close_session=lambda sid: {"ok": True, "session": sid}) == {
+        "ses_1", close_session=close_session) == {
             "ok": True, "session": "ses_1"}
+    assert closes == [("ses_1", "claims._close_claims_session")]
     notices = []
 
     def send_notice(**kwargs):

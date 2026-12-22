@@ -241,7 +241,7 @@ def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) ->
 #   id=oc-view-answer@prepare_answer,
 #   slice_labels=opc-boom,opc-addressing,
 #   kind=ast,
-#   comment=Prepare one read-only answering brief with the whole packet and exact TOC paths, source gaps and saved-history locators, the original question last and canonical launcher commands; answer.md is the deliverable and optional unchecked.md is shown verbatim.,
+#   comment=Prepare one read-only answering brief with the whole packet and exact TOC paths, source gaps and saved-history locators, direct correlated oc.sh ask --file - plus current-input card --waiting / card --done guidance, the original question last and canonical launcher commands; answer.md is the deliverable and optional unchecked.md is shown verbatim.,
 # ]
 def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     """Prepare one read-only investigation brief, whole-packet locators and its exact attachment."""
@@ -257,7 +257,6 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     title = str(run.get("title") or target)
     launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
     exclusions = tuple(run.get("exclusions") or ())
-    ask_flags = "--wait --max 540"
 
     material = (
         "**Your starting material is in this message**, below `# The material`: the complete orientation frame, "
@@ -288,7 +287,10 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         f"- **Ask.** Dan, on asking the program's agents: {DAN_ON_ASKING} Ask the Conductor first, or the agent the "
         "sessions index shows did the work when it clearly knows better, and ask again when that helps: one specific "
         "question per ask, with handles. An idle agent: "
-        "the command below, in the foreground; on exit 2 run its `--wait-on` line again, never resending. A running "
+        "send once with the command below (without `--wait`, `--wait-on`, or a ring on the ask), then pause by "
+        f"covering your current handled input with `bash {launcher} card --waiting --covers M-‹current›` (without "
+        f"`--close`) and end your turn; the recipient answers with `bash {launcher} room answer M-‹ask› --file F`, "
+        "and Mail delivers the answer directly into your next turn. A running "
         "agent: ask the Conductor to relay, with the request at the end of this brief. A trimmed agent: read its "
         "history. Label every answer as that agent's word, and check what can be checked.\n"
         + ("- No web lookups when this program declares restricted exclusions.\n" if exclusions else
@@ -296,12 +298,15 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         + "- Check your context before a large read. At your context target, stop looking and answer with what you "
         "have. Save a usable answer early and update it as you go.\n\n"
         f"How to ask, the question in a quoted heredoc:\n```\nbash {launcher} ask ‹id or {_quoted(target)}› "
-        f"{ask_flags} <<'EOF'\n‹the question›\nEOF\n```",
+        "--file - <<'EOF'\n‹the question›\nEOF\n```",
         "**Never** write in Workflowy (no `## Result`: the boom records your answer, and `ask` writes its own Q&A); "
         "change code, records or the program; steer or rule; start helpers; run `oc.sh view` with a summary (`-v` "
         "without `--no-summary`, `--hint`, `--tools`, `--refresh`); refresh a map or cache; restart anything; open a "
         "browser.",
-        f"Answer file: {answer_path}\nUnchecked file: {unchecked_path}\n\n"
+        f"Answer file: {answer_path}\nUnchecked file: {unchecked_path}\n"
+        f"When {answer_path} (and optional {unchecked_path}) is finished, cover your newest handled input with "
+        f"`bash {launcher} card --done --covers M-‹current›` (closing via `close_on_done` / `--close`) and end your "
+        "turn; never use `--waiting` when finished.\n\n"
         f"**What Dan reads.** Write the whole answer in UTF-8 to {answer_path}; only that file reaches Dan, not chat. "
         f"If important work remains unchecked, write it plainly in {unchecked_path}: that file marks the answer "
         "partial and is shown verbatim. Otherwise leave the unchecked file absent. No chat marker is needed. "
@@ -317,7 +322,8 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         "FAR · STATUS shape is for a question about where the program stands; any other question is answered "
         "directly, as their last paragraph says.\n\n" + SYSTEM + FOCUS_SYSTEM,
         f"**A running agent, through its Conductor.** Ask the Conductor (`bash {launcher} ask {_quoted(target)} "
-        f"{ask_flags}`, the request in the heredoc) with this request, the ‹…› filled in:\n\n"
+        f"--file -`, the request in a quoted heredoc, then pause with `bash {launcher} card --waiting --covers "
+        "M-‹current›`) with this request, the ‹…› filled in:\n\n"
         + chained_ask_request("answering agent", launcher=launcher, target=target,
                               waiting=[seat["session"] for seat in waiting_seats(run)])])
     guidance = "\n\n".join(["## Tool guidance: three worker clauses, verbatim", CLAUSES_LINE,
@@ -785,7 +791,7 @@ def answerer_line(answerer) -> str:
             f"🧰 Answer · {pinned}{f' ({agent})' if agent and agent != pinned else ''} {where} · "
             f"{when} · {detail}"
         )
-    if (info.get("end") or {}).get("phase") in ("attention", "gone"):
+    if (info.get("end") or {}).get("phase") in ("attention", "gone", "stopped"):
         line += f" · incomplete ({info['end'].get('category') or info['end']['phase']})"
         if info.get("reasons"):
             line += ": " + "; ".join(info["reasons"])

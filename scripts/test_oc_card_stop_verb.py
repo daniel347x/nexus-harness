@@ -10,12 +10,23 @@ from typing import Any
 import pytest
 
 from engine.mark.schema import ensure as ensure_mark_schema
+from engine.room import Room
 from engine.state import messages, schema as state_schema
 from engine.store import Store
 import oc_card
 
 
 PROG = "[ap:CARD01]"
+
+
+def _assert_self_no_abort(store, sid):
+    answer = Room.over(store).stop_receipts(sid)
+    assert answer["ok"], answer
+    assert len(answer["items"]) == 1
+    receipt = answer["items"][0]
+    assert (receipt["actor"], receipt["session_id"], receipt["finish_mode"]) == (sid, sid, "after_turn")
+    assert receipt["result"] == {"status": "no_abort", "engine": "opencode"}
+    assert receipt["boundary"] is None and receipt["completion"] is None
 
 
 def _open_store(tmp_path: Path) -> Store:
@@ -791,8 +802,8 @@ def test_done_sends_one_inbox_notice(tmp_path: Path) -> None:
         store.close()
 
 
-def test_stop_with_close_requests_close_and_stops_engine(tmp_path: Path) -> None:
-    """Named expected-red owned by Unit 2 B8 (sessions.stop missing locked closes/seal return)."""
+def test_stop_with_close_records_self_close_without_aborting(tmp_path: Path) -> None:
+    """Core commits the self-close; the OpenCode adapter records no abort."""
     store = _open_store(tmp_path)
     try:
         _seed_program(store, PROG)
@@ -809,10 +820,11 @@ def test_stop_with_close_requests_close_and_stops_engine(tmp_path: Path) -> None
             )
         )
         assert rc == 0
-        assert stopped == [("ses_w2", 1)]
-        # The closing stop commits an everyday park (close flag unset) before the engine stop (spec [ap:8A9S5O] rev 14).
+        assert stopped == []
+        _assert_self_no_abort(store, "ses_w2")
+        # The closing stop commits an act-stop (OpenCode stop_act_generation = 0, [ap:MTAN2E] rev 2).
         row = store.read("SELECT live_state, stop_act_generation FROM sessions WHERE id = ?", ("ses_w2",))[0]
-        assert (row["live_state"], row["stop_act_generation"]) == ("stopped", None)
+        assert (row["live_state"], row["stop_act_generation"]) == ("stopped", 0)
     finally:
         store.close()
 
@@ -847,12 +859,13 @@ def test_close_on_done_closes_at_done_only(tmp_path: Path) -> None:
             )
         )
         assert rc2 == 0
-        assert stopped == [("ses_cod", 1)]
+        assert stopped == []
+        _assert_self_no_abort(store, "ses_cod")
     finally:
         store.close()
 
 
-def test_quick_lead_done_seals_in_order_and_stops_cohort_own_last(tmp_path: Path) -> None:
+def test_quick_lead_done_seals_stops_others_and_does_not_abort_self(tmp_path: Path) -> None:
     """Named expected-red owned by Unit 2 D1/B2/B8 & B6/F2 (sessions.stop returning SealAnswer + Room.dev_artifacts)."""
     store = _open_store(tmp_path)
     try:
@@ -874,7 +887,8 @@ def test_quick_lead_done_seals_in_order_and_stops_cohort_own_last(tmp_path: Path
             )
         )
         assert rc == 0
-        assert stopped == [("ses_qhelper", 1), ("ses_qlead", 1)]
+        assert stopped == [("ses_qhelper", 1)]
+        _assert_self_no_abort(store, "ses_qlead")
     finally:
         store.close()
 
@@ -916,6 +930,7 @@ def test_each_closed_pair_has_one_consumer(tmp_path: Path) -> None:
             )
         )
         assert rc == 0
-        assert stopped == [("ses_qlead3", 1)]
+        assert stopped == []
+        _assert_self_no_abort(store, "ses_qlead3")
     finally:
         store.close()

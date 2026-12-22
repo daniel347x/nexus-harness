@@ -811,8 +811,10 @@ def test_kimi_r17_refuses_pre_create_walks_ladder_refuses_explicit_and_handles_r
         assert exc_race.value.code == "pool_at_limit"
         assert interrupts == ["ses_kimi_post_refused"]
         refused_row = room.session("ses_kimi_post_refused", live=False)["data"]
-        # [ap:40QKKD] rev 5 §2.2/§4.1: refused post-create rows are act-stopped.
-        assert refused_row["live_state"] == "stopped" and refused_row["ended_by_act"] is True
+        # [ap:MTAN2E] rev 2: prospective failed-birth OpenCode rows stay stopped with stop_act_generation=NULL (ended_by_act=False).
+        assert (refused_row["live_state"], refused_row["stop_act_generation"], refused_row["ended_by_act"]) == (
+            "stopped", None, False,
+        )
     finally:
         store.close()
 

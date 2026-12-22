@@ -24,10 +24,15 @@ def test_act_stop_is_idempotent_and_reconciliation_preserves_the_cause():
         with store.write(park_write_modules()) as tx:
             first = sessions.mark_stopped(tx, session="cc-worker", cause="act", by="ses-primary", env={}, now=20.0)
             changed = tx.execute("SELECT total_changes()").fetchone()[0]
+            first_row = dict(tx.execute("SELECT * FROM sessions WHERE id = 'cc-worker'").fetchone())
             second = sessions.mark_stopped(tx, session="cc-worker", cause="act", by="ses-primary", env={}, now=30.0)
             assert first["changed"] is True
             assert second["changed"] is False
-            assert tx.execute("SELECT total_changes()").fetchone()[0] == changed
+            assert tx.execute("SELECT total_changes()").fetchone()[0] == changed + 1
+            assert dict(tx.execute("SELECT * FROM sessions WHERE id = 'cc-worker'").fetchone()) == first_row
+            history = Room.over(store).stop_receipts("cc-worker", tx=tx)["items"]
+            assert [r["stop_id"] for r in history] == [first["stop_id"], second["stop_id"]]
+            assert [r["recorded_at"] for r in history] == [20.0, 30.0]
         with store.write("state") as tx:
             sessions.mark_running(tx, session="cc-worker", actor="job:oc-lifecycle", reconcile=True, now=40.0)
             row = tx.execute("SELECT * FROM sessions WHERE id = 'cc-worker'").fetchone()

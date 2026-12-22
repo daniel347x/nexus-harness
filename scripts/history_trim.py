@@ -4045,7 +4045,7 @@ def assess_purge(
 #   id=history-trim@purge_one,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Explicit purge retains caller attestation, the stop door and pending insertion before execution. Native observation and F2 clauses are shared with assess_purge; apply alone prepares real capture/original facts and rechecks the shared predicate in the deleting transaction under its existing locks.,
+#   comment=Explicit purge retains caller attestation, the stop door carrying history_trim.purge_one provenance and pending insertion before execution. Native observation and F2 clauses are shared with assess_purge; apply alone prepares real capture/original facts and rechecks the shared predicate in the deleting transaction under its existing locks.,
 # ]
 def purge_one(
     target,
@@ -4130,7 +4130,7 @@ def purge_one(
                     import oc_seat
                     try:
                         oc_seat.stop_session(norm_target, store=engine_store, room=reading, env=env,
-                                             attested_actor=False)
+                                             attested_actor=False, entry_point="history_trim.purge_one")
                     except oc_backend.SeatError as error:
                         return {'ok': False, 'target': norm_target, 'outcome': 'held',
                                 'reason': f'stop_refused:{error.code}'}

@@ -404,10 +404,10 @@ def test_context_consumers_share_location_window_and_unknown(native, monkeypatch
     assert max(i for i, event in enumerate(transport.events) if event[0] == "http") < transport.events.index(("write", "enter"))
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
     assert not oc_room._report_turn_failure(room, {}, env={"OPENCODE_SESSION_ID": SID})["data"]["emitted"]
-    # [ap:40QKKD] rev 5 §2.1/§5.3: close_requested_at retired; OpenCode ended_by_act is live_state='stopped'
+    # [ap:MTAN2E] rev 2: OpenCode ended_by_act reads stop_act_generation == 0
     # and _report_turn_failure suppresses act-stopped rows with skipped='session_stopped'.
     with store.write("state") as tx:
-        tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = ?", (SID,))
+        tx.execute("UPDATE sessions SET live_state = 'stopped', stop_act_generation = 0 WHERE id = ?", (SID,))
     transport.calls.clear()
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({**payload, "event_id": "evt_after_close"})))
     assert oc_room._report_turn_failure(room, {}, env={"OPENCODE_SESSION_ID": SID})["data"]["skipped"] == "session_stopped"

@@ -188,20 +188,6 @@ def _file_line(repository, folder, ident):
     return (folder.relative_to(repository) / "index.html").as_posix() + ", in nexus-data"
 
 
-def _report_folder(repo, ident, *, program, kind, now):
-    """Use pure file utilities and explicit Room facts, never a Workflowy location."""
-    found = oc_export.artifact_dir(repo.path, ident)
-    if found is not None:
-        return found
-    if program is None:
-        folder = repo.path / "reports" / f"{L.eastern(now):%Y/%m}" / ident
-    else:
-        folder = repo.path / L.program_folder(program["started_at"], core_of(program["id"]),
-                                              program["title"], kind == "quick") / "artifacts" / ident
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
-
-
 async def _replace_head(wf, report_ap, new_head):
     """Locate the owned first paragraph by a simple note read and edit only those bytes."""
     note = await oc_seal.read_note(wf, report_ap)
@@ -229,11 +215,11 @@ async def _refresh_cards(wf, programs, caller, *, cards_sync=None, store=None):
 #   id=oc-html@open_report,
 #   slice_labels=opc-html-report,opc-basic,opc-addressing,opc-cards-reports,
 #   kind=ast,
-#   comment=Open or reuse a retained report with an explicit Room home and I-3 actor, read only named word handles, commit report facts before mirrors, and preserve a reused writer body by editing only its head and appending the new brief; cards refresh without a seat; emits oc_seat.sh quick --ladder prose_writers (no hardcoded writer agent).,
+#   comment=Open or reuse a retained report with an explicit Room home and I-3 actor (stop/wave require --program; --reuse preserves home_program and refuses conflict), preflight and resolve folders via oc_export.report_folder (manifest-first, export_opt_out, Settings.docks; zero ancestor walk), read only named word handles, commit report facts before mirrors, preserve a reused writer body by editing only its head and appending the new brief, refresh cards without a seat, and emit oc_seat.sh quick --ladder prose_writers --key html-report:<ID>:brief:<seq>.,
 # ]
 async def open_report(wf, *, about, name, trigger, brief, program=None, words=(), human=(), also=(),
                       under=None, reuse=None, by=None, clock=time.time, receipt_out=None,
-                      store=None, room=None, repo=None, cards_sync=None):
+                      store=None, room=None, repo=None, settings=None, cards_sync=None):
     name = " ".join(name.split())
     if not name or len(name) > NAME_CHARS:
         raise Refused(f"invalid_argument: name needs 1 to {NAME_CHARS} characters")
@@ -243,18 +229,36 @@ async def open_report(wf, *, about, name, trigger, brief, program=None, words=()
         raise Refused("invalid_argument: a request, discretion or Desk report needs its brief")
     caller = identity.session_identity() if by is None else by
     now = clock()
+    req_program = None if program is None else _ap(program)
+    report_ap = None if reuse is None else _ap(reuse)
     with _reader_room(store, room) as reader:
-        home = None if program is None else room_data(reader.program(_ap(program), live=False))
+        prior_home = None
+        if report_ap is not None:
+            prior_read = room_data(reader.report(report_ap))
+            prior_home = prior_read["home_program"]
+            if prior_home is not None and req_program is not None and req_program != prior_home:
+                raise Refused(f"home_program_conflict: {report_ap} belongs to {prior_home}, not {req_program}")
+        effective_program = req_program if req_program is not None else (prior_home if report_ap is not None else None)
+        if trigger in ("stop", "wave") and effective_program is None:
+            raise Refused(f"invalid_argument: trigger {trigger!r} is a program report and requires --program [ap:CORE]")
+        home = None if effective_program is None else room_data(reader.program(effective_program, live=False))
         if home is not None and home["lifecycle"] == "sealed":
-            raise Refused(f"sealed: {program}")
-        kind = None if program is None else room_data(reader.program_kind(_ap(program)))["kind"]
-    repo = oc_export.open_repo(oc_export.load_settings(), create=False) if repo is None else repo
-    parent = under or program or about
+            raise Refused(f"sealed: {effective_program}")
+        kind = None if effective_program is None else room_data(reader.program_kind(effective_program))["kind"]
+    parent = under or effective_program or about
+    active_settings = (
+        oc_export.load_settings()
+        if (settings is None and (repo is None or effective_program is None))
+        else settings
+    )
+    repo = oc_export.open_repo(active_settings, create=False) if repo is None else repo
+    matched_dock = None if effective_program is not None else oc_export.match_opted_in_dock(active_settings, parent)
+    if report_ap is None or oc_export.artifact_dir(repo.path, core_of(report_ap)) is None:
+        oc_export.resolve_report_parent(repo, program=home, program_kind=kind, dock=matched_dock, now=now)
     quoted = []
     for handle in words:
         quoted.append(f"### {handle}\n\n" + await oc_seal.read_note(wf, handle))
     humans, also_pages = [_ap(p) for p in human], [_ap(p) for p in also]
-    report_ap = None if reuse is None else _ap(reuse)
     with _writable_store(store) as active:
         reports = ReportsStore(active, clock=clock)
         prior = None if report_ap is None else _typed_report(active, report_ap)
@@ -266,7 +270,7 @@ async def open_report(wf, *, about, name, trigger, brief, program=None, words=()
                 raise Refused(str(error))
         row = reports.open_report(
             report_ap, caller=caller, opened_by=caller, title=name if prior is None else prior["title"],
-            home_program=None if program is None else _ap(program), about_ref=about, trigger_kind=trigger,
+            home_program=effective_program, about_ref=about, trigger_kind=trigger,
             state="open" if prior is None else "writing", brief_text=brief.strip() or NO_BRIEF.format(trigger=trigger),
             now=now, expected_version=None if prior is None else prior["version"])
         for target in humans:
@@ -275,7 +279,7 @@ async def open_report(wf, *, about, name, trigger, brief, program=None, words=()
             reports.add_link(report_ap, target, caller=caller, link_kind="also_program")
         row = _typed_report(active, report_ap)
     ident = core_of(report_ap)
-    folder = _report_folder(repo, ident, program=home, kind=kind, now=now)
+    folder = oc_export.report_folder(repo, ident, program=home, program_kind=kind, dock=matched_dock, now=now)
     address = phone_links_server.address(ident)
     head = head_block(_report_head(row, brief=_latest_brief(row["briefs"]), human=humans,
                                    also=also_pages, address=address),
@@ -283,7 +287,7 @@ async def open_report(wf, *, about, name, trigger, brief, program=None, words=()
     warnings = []
     try:
         if reuse is None:
-            body = "\n\n".join([*quoted, _brief_blocks(row["briefs"]), briefing(ident, None if home is None else core_of(program))])
+            body = "\n\n".join([*quoted, _brief_blocks(row["briefs"]), briefing(ident, None if home is None else core_of(effective_program))])
             await _call(wf, "node", "edit", dict(node_handle=report_ap, note=head + "\n\n" + body, diff="none"))
         else:
             await _replace_head(wf, report_ap, head)
@@ -291,15 +295,21 @@ async def open_report(wf, *, about, name, trigger, brief, program=None, words=()
             await _call(wf, "node", "append_note", dict(node_handle=report_ap, text=tail, separator="\n\n"))
     except Exception as error:
         warnings.append(f"⚠️ report_page_write_failed: {report_ap}: {getattr(error, 'cls', '')}: {error}")
-    programs = ([] if program is None else [_ap(program)]) + also_pages
+    programs = ([] if effective_program is None else [effective_program]) + also_pages
     warnings += await _refresh_cards(wf, programs, caller, cards_sync=cards_sync, store=store)
     seat_sh, oc_sh = stable_entry("scripts/oc_seat.sh", origin=__file__), stable_entry("scripts/oc.sh", origin=__file__)
-    start = ["bash", str(seat_sh), "quick", "--ladder", WRITER_LADDER, "--socket", report_ap]
-    if program is not None:
-        start += ["--program", _ap(program), "--no-map"]
+    brief_seq = _latest_brief(row["briefs"])["seq"]
+    start = [
+        "bash", str(seat_sh), "quick",
+        "--ladder", WRITER_LADDER,
+        "--socket", report_ap,
+        "--key", f"html-report:{ident}:brief:{brief_seq}",
+    ]
+    if effective_program is not None:
+        start += ["--program", effective_program, "--no-map"]
     start += ["--row", "RESEARCH.explain", "--no-wait"]
     if receipt_out is not None:
-        receipt_out.update(root=program, socket=report_ap, report=dict(id=report_ap, folder=str(folder), start=start))
+        receipt_out.update(root=effective_program, socket=report_ap, report=dict(id=report_ap, folder=str(folder), start=start))
     return [f"🖼️ report {report_ap} · {row['title']} · being written", f"folder   {folder}", f"address  {address}",
             "start    " + " ".join(start), f'land     bash {oc_sh} html land "{report_ap}"', *warnings]
 

@@ -441,6 +441,67 @@ through `oc.sh room` (`Room` / `I-4`). The old Workflowy root session registry a
 retired. `oc.sh seat close ‹S›` and `oc.sh room close ‹S›` close sessions explicitly; `oc.sh seal "[ap:P]"` records
 program lifecycle and closes its exact cohort returned by the seal transaction.
 
+Dedicated administrative close (`seat close`, `room close`, App Close, Claude
+cancel, Neon close, and curated `session close NNN-x`) records the independent
+nullable `sessions.explicit_closed` fact through the existing Core stop act.
+It never replaces the last covering outcome, time, note or sequence.
+Closing cards (`card --done|--partial|--handoff --close`), `close_on_done`,
+handoff, seal and idle/cleanup stops do not set that marker. A closed sub-session
+leaves Manager pills permanently for its identity, but exact-id browsing, Mail,
+resume and History remain available. Page closure/badge reporting precedes any
+native self-stop; a legacy page without its exact recorded label row reports
+engine close **not recorded** and exits nonzero.
+State 17 / floors 17/17 activation follows the two-landing Manager procedure
+in [the data map](architecture/opc-data-map.md), not a worker branch push.
+
+Locked stop path [ap:4OSGL7] rev 3 (lock [ap:RHRGEO]) appends Core state step
+18 `session_stop_receipts` after Part C's step 17 (18 only if nothing else
+intervenes): writer floor 18, reader floor 17; no new sessions/messages
+column, rebuild or historical backfill. Every admitted `cause='act'` stop
+inserts its immutable admission inside the existing Core transaction through
+`sessions._record_stop`: stop ID, exact target and original witness,
+`intent_kind` (`core_act` or `native_act`), actual actor, code-declared entry
+point, verified App door when present, `requester_json` where an initiating
+actor was already verified, and `finish_mode` (`immediate` or `after_turn`).
+Existing native cleanup, replacement, conflict, guard retry and named-drain
+acts use the same insertion as evidence-only `native_act`, with no invented
+agent admission. `sessions.record_stop_actuation` alone records arming
+boundary, raw native completion, actual attempts and observed results; Room
+exposes `Room.stop_receipt(stop_id)`, paged `Room.stop_receipts(session_id, ...)`
+and the exact-target pending read. `last_stop` stays the covering stop record.
+
+A self-close by the admitted session actor of that exact session (including
+its quick-seal member) is `after_turn`: closing cards, `close_on_done` and
+explicit self `seat close` return accepted/deferred instead of synchronously
+waiting for passing Mail, native end or drain. Claude's close RPC records the
+generation/spool identity and physical stdout byte boundary and requires a
+complete main-chain result starting at or after it; Neon arms the exact
+current-generation message-row set (`passed_to`, `generation`, state
+`passing`/`passed`/`not known`, `native_id` present, `replied_at` NULL) in the
+same Core stop transaction and counts raw replies before the existing
+suppression fence. Positive completion commits with the durable output cursor
+in `record_output`, returning the ready stop ID and original target descriptor
+to the independent actuator task, which settles passing Mail, sets resident
+`closing` and runs the same `stop_generation`/drain. OpenCode self-close
+records the adapter's actual no-abort disposition and lets native execution
+finish with no completion pass; external OpenCode close still aborts and
+records the actual HTTP outcome. Other targets and native-owner cleanup stay
+immediate; passing-write settlement remains for immediate stops and actual
+actuation. Native attempts and outcomes are recorded by the native owner
+through `sessions.record_stop_actuation`, not by CLI printing.
+
+The receipt step follows the same Manager maintenance route only after Part
+C's carrier/schema/feature boundary completes: quiet actual holders, verified
+backup, exclusive `oc.sh engine schema-apply state`, durable readback (`v18` /
+`[18, 18, 17]`), then publish the feature and load/verify affected residents
+before accepted work. Source publication, schema application and loaded code
+are recorded separately; no compatibility shim, feature flag or missing-table
+fallback is added. A member that never replies leaves its receipt collecting
+until existing reconcile and idle eviction; an external close during a
+deferred final turn leaves the self-close receipt uncompleted or records the
+original target already absent. Receipt evidence is not coverage, an answer,
+process-exit proof or purge permission.
+
 ## Steering: `oc.sh steer`
 
 > Operational `oc.sh steer` / `oc.sh ask` client edges (`M2`) reconcile in `10d`. Dan's cut `[ap:U2PV19]` permanently removed `steer --offer` (`oc.sh ask` offers and Desk `oc.sh desk run --offer-token` stay).
@@ -824,9 +885,14 @@ gate is not a guarantee of another successful start. The selected row is carried
 attempt, including its actual agent, model, effort, pool, pool reading, ladder and rung. A selection rung
 is not an attempt counter.
 
-`run_stage_seat` observes `Room.session` through `Room.open_state_watch`. A nonblank recorded `stop_kind`
-supplies done or attention first. Otherwise Claude or Neon process disappearance supplies gone;
-OpenCode `live_state = stopped` supplies the distinct stopped end category.
+`run_stage_seat` observes `Room.session(S, live=False)` through `Room.open_state_watch`. A nonblank recorded
+`stop_kind` other than `"waiting"` supplies `done` (for `"done"`) or `attention` (`partial`, `failed`, `halted`,
+`handoff`) first; `stop_kind = "waiting"` is an intermediate pause and never terminates the wait. Next,
+`purge_state = "purged"` supplies `gone` (`deleted`). When `ended_by_act` is true, Part C administrative close
+(`explicit_closed = 1`) supplies `stopped` (`closed`), while a non-explicit act stop (`explicit_closed IS NULL`,
+such as Rule C idle eviction) holds so Mail / `job:oc-session-recover` can wake the seat when its correlated
+answer lands. When `ended_by_act` is false, Claude or Neon I-9 process disappearance supplies `gone`
+(`process_gone`) and OpenCode `live_state = stopped` supplies `stopped` (`stopped`).
 No terminal fact means waiting for a Room state change, with no unknown-state deadline or prose-error classifier.
 After an end, the role checks only its recorded attempt-scoped deliverable: nonblank
 `answer.md` or parseable finder match/none lines. Usable output is retained with its recorded end category.
@@ -1039,7 +1105,7 @@ Its `shows` is a display projection, not a lifecycle enum: a gone process wins; 
 `prompt open` or `waiting (requires action)` turn keeps that wording, followed by `not known`,
 then `waiting on WAKE` for a recorded ring. Otherwise a known turn projects `idle`, or `no prompt open`
 on Neon; the result is null when no turn or ring supplies a shown state.
-`passing_since`, `refused`, `last_stop` and `close_requested` are separate overlays, not aliases for `shows`;
+`passing_since`, `refused`, `last_stop` and `close_requested` are separate overlays, not aliases for `shows`; `last_stop` stays the covering stop record, not the stop-receipt history (`Room.stop_receipt` / `Room.stop_receipts`);
 each session's native transcript decoder (`claude_records`, `opencode_records`, `agy_records`) supplies its messages.
 `oc.sh peek --sid cc-…` selects a live or historical branch from recorded Room facts;
 it does not fall back to History after a live read error. `--original` requests the verified full
@@ -1085,7 +1151,8 @@ reports a failed destination; exit 2 means no unique program). Script-only activ
 
 ```bash
 bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request|desk
-                             [--brief-file ‹file | -›] [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
+                             [--program "[ap:‹program›]"] [--brief-file ‹file | -›] [--words "[ap:…]" …]
+                             [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
                              [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
 bash scripts/oc.sh html land "[ap:‹ID›]" [--name "…"|--name-file F] [--human "[ap:…]" …] [--also "[ap:…]" …]
 ```
@@ -1094,29 +1161,30 @@ An HTML report is one Anchor Point with one folder and one address; `oc.sh html`
 and the truth about it is typed: one `prog_reports` row, its `prog_report_briefs` and its
 `prog_report_links`, all in `engine.sqlite3` (`ReportsStore`). The page, the card's Reports lines
 and the `For the human` lines are one-way projections of those rows; the page's own note is never
-read back as report state. **Identity comes first, meaning second:** `open` validates, then mints
-the page's AP-ID, then commits the row; nothing semantic is rendered before the row exists. Before
-the cards migration the door refuses with exit **75** (`cards_migration_pending`), before any page,
-folder or mirror. `open` finds the
-program X sits in (a sealed, archived or missing one needs `--under`), mints the report page (`🖼️ HTML report ·
-‹name›`, `#prog-html`; its AP-ID is the identifier) with its head, the brief and the writer's briefing, makes its
-folder in nexus-data (`oc.sh export dir "[ap:‹ID›]"` prints it), shows it on the program's card as being written
-(`oc.sh card`'s Reports part), and prints the writer's start command and the `land` command. The brief is what only
-the taker holds: at a stop or a wave's end it may be left out, and one standing line takes its place; at discretion
-and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update): it
-reads the committed row, appends a new brief and mints nothing; a page with no committed row is never taken
+read back as report state. **Identity comes first, meaning second:** `open` validates, preflights
+folder placement through `oc_export.resolve_report_parent` (manifest-first `manifest.json` `unit_folder`,
+`export_opt_out`, `Settings.docks`, or pure `program_folder`, with zero Workflowy ancestor walk),
+mints the page's AP-ID, then commits the row; nothing semantic is rendered before the row exists.
+Program reports (`--trigger stop|wave`) require `--program "[ap:‹program›]"` (a sealed program refuses).
+`open` mints the report page (`🖼️ HTML report · ‹name›`, `#prog-html`; its AP-ID is the identifier) under
+`--under`, `--program`, or `--about` with its head, any `--words` handles read verbatim, the brief, and the
+writer's briefing; creates its folder in nexus-data via `oc_export.report_folder` (`oc.sh export dir "[ap:‹ID›]"`
+prints it); shows it on the program's card as being written (`oc.sh card`'s Reports part); and prints the
+writer's start command and the `land` command. The brief is what only the taker holds: at a stop or a wave's
+end it may be left out, and one standing line takes its place; at discretion and on request or for `desk` it
+is required. `--reuse` takes a report up again (a dead writer's, or an update): it reads the committed row,
+preserves `home_program` when `--program` is omitted (refusing a conflicting `--program` with
+`home_program_conflict`), appends a new brief, and mints nothing; a page with no committed row is never taken
 as authority.
-The printed start and structured `report.start` both emit `oc_seat.sh quick --ladder prose_writers --socket "[ap:‹report›]"` (no
+The printed start and structured `report.start` both emit `oc_seat.sh quick --ladder prose_writers --socket "[ap:‹report›]" --key "html-report:‹ID›:brief:‹seq›"` (no
 hardcoded `--agent`), with `--row RESEARCH.explain`, `--no-wait`, and `--program <P> --no-map` when homed.
 Launch resolves writer choice strictly through `oc_seat_posture.choose_seat` over `program:<P>:prose_writers`
 or `global:*:prose_writers` (with quick-twin resolution, program exclusions, allocator closures, and
 admission-refusal walk); explicit `--model` or `--agent` overrides remain honored on `oc_seat.sh quick`.
 The selected Claude login is checked separately from its family: report support uses subscription room, never
-paid extra usage reserved for Managers. Updates through `--reuse` follow the same launch path. Nothing running is moved.
-Between the head and the brief, `open` (and each `--reuse`, afresh) lists Dan's recorded words: his `↪ Follow-up` and
-`Ruling` nodes and the recorded steers labelled `Dan rules:` / `Dan writes:` in the program, since its last report
-landed, newest first, dated, with handles, each marked when another report's brief quotes it or it was sent to another
-report's writer, and the older ones on one `Earlier` line; the briefing tells the writer to begin there.
+paid extra usage reserved for Managers. Each `--reuse` increments `prog_report_briefs.seq` and emits a fresh
+deterministic `--key html-report:‹ID›:brief:‹seq›` so retries of the same brief stay idempotent while reuse
+launches a fresh writer. Nothing running is moved.
 For card-linked reports, use `oc.sh desk explain DR-… --write-report` (without the flag it only prints the stored
 ruling): [Manager memory](memory.md#grill-me-and-explanation-reports).
 
@@ -1246,7 +1314,7 @@ It reads the actual message and answer relation rather than scraping a native tu
 **Completion of the actual fork input** (`_start_self_fork`, `dispatch_two_tx`, `oc_ring.ring_on`).
 The start prints its actual session and first-input M number and registers a `covered:<n>` Mail ring.
 Keep that actual first-input identity; no duplicate ring is needed when the start already registered it.
-The core wake evaluator follows the current input/carry and recorded coverage, return, close or native process-gone facts.
+The core wake evaluator follows the selected input/carry and recorded non-waiting coverage, return, administrative-close or native process-gone facts; intermediate waiting keeps the ring armed.
 A wake is not proof of success, a rendered report or whole-program completion. Inspect the actual Room session,
 message and committed fork report, then the receipt page; a missing fact stays not known.
 The launcher contains no final-message parser that validates the report's presentation. It returns after dispatch
@@ -1272,8 +1340,11 @@ oc.sh checkin [--until TIME] [--json]
 ```
 
 - `ring --on M-‹n›` arms a `kind='ring'` wake (`wake='covered:‹n›'`) addressed to the I-3 caller's held seat (or
-  session if unseated); covering M-‹n› via `oc.sh card --‹outcome› --covers M-‹n›` (or closing the target session) fires
-  it without holding a waiting shell open.
+  session if unseated). It stays armed across intermediate `card --waiting` pauses, then fires once on a non-waiting
+  covering outcome, carrying its `--note`. A later handled input can cover the original watched sequence.
+  Administrative close requires both the current act-ended fact and affirmative `explicit_closed`, plus the selected
+  target's recorded pass to that session; enqueue or passing alone cannot consume an earlier close. Returned, deleted
+  and qualifying gone exits remain distinct. No waiting shell or separate terminal completion steer is needed.
 - `ring --at TIME` arms a timer ring (`wake='at:‹canonical›'`, accepting `+<N><s|m|h|d>`, ISO-8601, or positive epoch
   seconds).
 - `checkin [--until TIME]` is the sole explicit `O22` supervision deadline setter and sole `last_checkin_at` writer
@@ -1359,8 +1430,8 @@ The legacy delivery-table file, Switchboard watches/housekeeping, per-runtime ma
 ## The one engine store and Room: `oc.sh room`
 
 Under Destination 2 (Database Design [ap:CQBBJZ]), all managed state lives in one SQLite store
-(`~/.local/state/opencode-companion/engine/engine.sqlite3`: core tables `programs`, `sessions`, `messages`, one-row
-`cutover`, plus module tables `prog_*`, `desk_*`, `alloc_*`, `proxy_exchanges`, `refusals_events`, `operations`,
+(`~/.local/state/opencode-companion/engine/engine.sqlite3`: core tables `programs`, `sessions`, `messages`,
+`session_stop_receipts`, one-row `cutover`, plus module tables `prog_*`, `desk_*`, `alloc_*`, `proxy_exchanges`, `refusals_events`, `operations`,
 `session_supervision`, etc., each owned by its declared module in `config/field_ownership.toml`).
 
 - **One read path (`Room` / `I-4`):** `oc.sh room` is the sole managed-state reader across programs, sessions,

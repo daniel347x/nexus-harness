@@ -337,14 +337,14 @@ def test_completion_hints_do_not_teach_retired_seat_wait(store: Store, start_sea
     elif branch == "resume":
         assert f"Input wake armed for ses_tower111111111: ring M-" in out
         assert f"-> program:{P}" in out
-        assert "single-shot on M-" in out and "covered:waiting" in out
-        assert "multi-round final Result arrives via oc.sh steer --writes" in out
+        assert "single-shot outcome for M-" in out and "waiting keeps it armed" in out
+        assert "multi-round final Result" not in out
         assert "idempotent: oc.sh ring --on M-" in out
     else:
         assert f"Input wake armed for ses_newpass1111111: ring M-15607 -> program:{P}" in out
-        assert "single-shot on M-15606 cover, incl. covered:waiting" in out
+        assert "single-shot outcome for M-15606; waiting keeps it armed" in out
         assert "idempotent: oc.sh ring --on M-15606" in out
-        assert ("multi-round final Result arrives via oc.sh steer --writes" in out) is (branch in ("tower", "veto"))
+        assert "multi-round final Result" not in out
         assert start_seams["keep_open"] is (branch in ("tower", "veto"))
 
 
@@ -588,7 +588,9 @@ def test_once_over_overdue_claude_and_antigravity_close_with_exact_generation(
 
     rc = O.cmd_once_over(store=store, now=NOW, env={}, host=FakeHost())
     assert rc == 0
-    assert host_calls == [expected_call]
+    receipt = Room.over(store).stop_receipts(sid)["items"][0]
+    assert receipt["entry_point"] == "oc_optimizer.cmd_once_over"
+    assert host_calls == [(expected_call[0], {**expected_call[1], "stop_id": receipt["stop_id"]})]
     capsys.readouterr()
 
 
@@ -960,7 +962,7 @@ def test_oc_optimizer_start_reads_contract_c_receipt_and_prints_armed_ring(store
     assert rc == 0
     assert (
         f"🛎️ Input wake armed for ses_veto_new111111: ring M-15607 -> program:{P} "
-        "(single-shot on M-15606 cover, incl. covered:waiting; multi-round final Result arrives via oc.sh steer --writes; "
+        "(single-shot outcome for M-15606; waiting keeps it armed; "
         "idempotent: oc.sh ring --on M-15606)"
     ) in out
     assert "Template only" not in out
@@ -991,7 +993,7 @@ def test_oc_optimizer_start_reads_contract_c_receipt_and_prints_armed_ring(store
     assert rc_dup == 0
     assert (
         "🛎️ Input wake for ses_tower_dup11111: oc.sh ring --on M-15606 "
-        "(single-shot on M-15606 cover, incl. covered:waiting; multi-round final Result arrives via oc.sh steer --writes)"
+        "(single-shot outcome for M-15606; waiting keeps it armed)"
     ) in out_dup
     assert "Template only" not in out_dup
 
@@ -1073,8 +1075,8 @@ def test_oc_optimizer_tower_veto_round1_done_then_warm_resume_and_atomic_ring(st
     assert ring_msg["wake"] == f"covered:{mid}"
     assert (
         f"ring M-{ring_msg['id']} -> program:{P} "
-        f"(single-shot on M-{mid} cover, incl. covered:waiting; "
-        f"multi-round final Result arrives via oc.sh steer --writes; idempotent: oc.sh ring --on M-{mid})"
+        f"(single-shot outcome for M-{mid}; waiting keeps it armed; "
+        f"idempotent: oc.sh ring --on M-{mid})"
     ) in out
 
     # 4. Retry of resume_seat and manual oc_ring.ring_on both deduplicate cleanly with zero duplicate rings!
@@ -1933,8 +1935,8 @@ def test_once_over_preserves_resolved_qualified_role_mapped_ladder(tmp_path: Pat
         ctx["store"].close()
 
 
-def test_multi_round_terminal_notice_and_truthful_waiting_ring(store: Store, tmp_path: Path):
-    """LOCKED [ap:E0312U] rev 1 ([ap:D77OPT]): Tower/veto terminal steer --writes, truthful wake/ring wording, and per-input covered:waiting."""
+def test_outcome_ring_and_prompt_contract(store: Store, tmp_path: Path):
+    """[ap:XDW0MR] rev 3 replaces the dual-notice workaround with the existing outcome ring."""
     import prompt_composer
     from engine.msg.store import Mail
     from engine.msg.worker import pass_one
@@ -1951,7 +1953,7 @@ def test_multi_round_terminal_notice_and_truthful_waiting_ring(store: Store, tmp
         "hot_list": {"handle": HOT_AP},
     }
 
-    # 1. Prompt contract: Tower and veto compose_prompt require terminal steer "<program>" --writes; clock stays unchanged.
+    # 1. Reviewer prompts finish through the covering stop and verdict note; clock stays unchanged.
     for mode in ("tower", "veto"):
         prompt = O.compose_prompt(
             program=P,
@@ -1961,10 +1963,10 @@ def test_multi_round_terminal_notice_and_truthful_waiting_ring(store: Store, tmp
             note="check rev 1",
             mode=mode,
         )
-        assert f'steer "{P}" --writes' in prompt
+        assert f'steer "{P}" --writes' not in prompt
         assert "card --done --covers" in prompt
         assert "card --waiting --covers" in prompt
-        assert "single-shot" in prompt
+        assert "--note" in prompt and "keeps the launch ring armed" in prompt
 
     clock_prompt = O.compose_prompt(
         program=P,
@@ -1981,29 +1983,27 @@ def test_multi_round_terminal_notice_and_truthful_waiting_ring(store: Store, tmp
     assert f'steer "{P}" --writes' not in clock_prompt
     assert f'oc.sh optimizer done "{P}"' in clock_prompt
 
-    # 2. CLI wake wording: single-shot per-input wording (no "Completion wake"), plus multi-round steer notice guidance.
+    # 2. One formatting policy for every outcome ring, with no multi-round option.
     armed_multi = O.format_completion_wake(
         "ses_tower111111111",
         message_id=30598,
         ring_id=30599,
         ring_to=f"program:{P}",
-        multi_round=True,
     )
     assert "Completion wake" not in armed_multi
     assert "🛎️ Input wake armed for ses_tower111111111: ring M-30599" in armed_multi
-    assert "single-shot on M-30598 cover, incl. covered:waiting" in armed_multi
-    assert "multi-round final Result arrives via oc.sh steer --writes" in armed_multi
+    assert "single-shot outcome for M-30598; waiting keeps it armed" in armed_multi
+    assert "multi-round final Result" not in armed_multi
 
     armed_single = O.format_completion_wake(
         "ses_clock111111111",
         message_id=30600,
         ring_id=30601,
         ring_to=f"program:{P}",
-        multi_round=False,
     )
     assert "Completion wake" not in armed_single
     assert "🛎️ Input wake armed for ses_clock111111111: ring M-30601" in armed_single
-    assert "single-shot on M-30600 cover, incl. covered:waiting" in armed_single
+    assert "single-shot outcome for M-30600; waiting keeps it armed" in armed_single
     assert "multi-round final Result" not in armed_single
 
     deduped_multi = O.format_completion_wake(
@@ -2011,24 +2011,22 @@ def test_multi_round_terminal_notice_and_truthful_waiting_ring(store: Store, tmp
         message_id=30598,
         ring_id=None,
         ring_to=None,
-        multi_round=True,
     )
     assert "Completion wake" not in deduped_multi
     assert "🛎️ Input wake for ses_tower111111111: oc.sh ring --on M-30598" in deduped_multi
-    assert "single-shot on M-30598 cover, incl. covered:waiting" in deduped_multi
-    assert "multi-round final Result arrives via oc.sh steer --writes" in deduped_multi
+    assert "single-shot outcome for M-30598; waiting keeps it armed" in deduped_multi
+    assert "multi-round final Result" not in deduped_multi
 
     missing_mid = O.format_completion_wake(
         "ses_tower111111111",
         message_id=None,
         ring_id=None,
         ring_to=None,
-        multi_round=True,
     )
     assert "Completion wake" not in missing_mid
     assert "🛎️ Input wake for ses_tower111111111:" in missing_mid
 
-    # 3. End-to-end [ap:IILZEM] multi-round sequence: resume_seat -> M1 covered:waiting -> pass_one -> M2 done.
+    # 3. [ap:IILZEM]: waiting retains the original ring, and the later outcome releases it.
     lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
     tower_env = {"OPENCODE_SESSION_ID": "ses_tower111111111"}
     worker_env = {"OPENCODE_SESSION_ID": "ses_worker11111111"}
@@ -2086,10 +2084,10 @@ def test_multi_round_terminal_notice_and_truthful_waiting_ring(store: Store, tmp
         now=NOW + 2.0,
     )
 
-    # evaluate_wake must STILL fire covered:waiting strictly per-input (preserving Grill Me).
+    # Waiting is intermediate, so even a real parent claim must leave the ring unspent.
     with store.write("state") as tx:
         r1_live = dict(tx.execute("SELECT * FROM messages WHERE id = ?", (r1_id,)).fetchone())
-        assert state_messages.evaluate_wake(tx, r1_live, now=NOW + 3.0) == (True, "covered:waiting", None)
+        assert state_messages.evaluate_wake(tx, r1_live, now=NOW + 3.0) == (False, None, None)
 
     delivered: list[tuple[str, str]] = []
 
@@ -2106,18 +2104,10 @@ def test_multi_round_terminal_notice_and_truthful_waiting_ring(store: Store, tmp
         catalog={"providers": {}},
         clock=lambda: NOW + 4.0,
     )
-    assert pass_res["outcome"] == "passed"
-    assert len(delivered) == 1
-    target_sid, delivered_text = delivered[0]
-    assert target_sid == "ses_lead1111111111"
-    assert "finished M-" not in delivered_text
-    assert f"session ses_tower111111111 wake on M-{m1_id}" in delivered_text
-    assert (
-        "(rang_on: covered:waiting) "
-        "(intermediate stop; this single-shot ring is spent and will not fire again)"
-    ) in delivered_text
+    assert pass_res["claimed"] is False and pass_res["reason"] == "wake_not_due"
+    assert delivered == []
 
-    # Later answer M2 arrives and Tower finishes with card --done --covers M2; spent ring R1 stays passed.
+    # The later handled input advances monotonic coverage past M1 and supplies the real note.
     m2_row, _ = Mail(store).send(
         kind="steer",
         to="ses_tower111111111",
@@ -2138,14 +2128,22 @@ def test_multi_round_terminal_notice_and_truthful_waiting_ring(store: Store, tmp
         caller="ses_tower111111111",
         covers=m2_id,
         kind="done",
+        stance_note="[ap:SOCK01] flight: cleared",
         env=tower_env,
         now=NOW + 7.0,
     )
-    r1_after = room.message(r1_id)["data"]
-    assert r1_after["state"] == "passed"
-    assert r1_after["rang_on"] == "covered:waiting"
+    assert pass_one(
+        store, r1_id, halt_lock_path=tmp_path / "no-halt.lock",
+        opencode_prompt=_fake_oc_prompt,
+        capture_self_witness=lambda _pid: {"pid": 1234, "pid_start": 5678, "boot_id": "boot-1"},
+        catalog={"providers": {}}, clock=lambda: NOW + 8.0,
+    )["outcome"] == "passed"
+    assert len(delivered) == 1 and delivered[0][0] == "ses_lead1111111111"
+    assert "(rang_on: covered:done)" in delivered[0][1]
+    assert "stop_note: [ap:SOCK01] flight: cleared" in delivered[0][1]
+    assert room.message(r1_id)["data"]["rang_on"] == "covered:done"
 
-    # 4. Repository doctrine and return-loop docs carry the single-shot / terminal steer --writes rule with zero slot drift.
+    # 4. Owned doctrine teaches retained rings, with zero prompt slot drift.
     assert prompt_composer.check_all_profiles() == []
     for rel in (
         "agents/prompts/quick_worker_doctrine.md",
@@ -2154,6 +2152,6 @@ def test_multi_round_terminal_notice_and_truthful_waiting_ring(store: Store, tmp
         "docs/conductor-return-loop.md",
     ):
         text = (ROOT / rel).read_text(encoding="utf-8")
-        assert "single-shot" in text, rel
-        assert "--writes" in text, rel
+        assert "stays armed" in text, rel
+        assert "is spent if you pause" not in text, rel
 

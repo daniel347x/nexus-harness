@@ -899,8 +899,8 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
                 assert room.session(sid, live=False)["ok"] is False
 
         # 3. OpenCode post_create_refusal_mode=True catches malformed row in X1(phase='gate') and writes a
-        #    stopped row + X12 refused outcome. Lifecycle [ap:40QKKD] rev 5 §2.2/§5.3: Room.session projects
-        #    live_state, and an OpenCode row is ended_by_act exactly when it is stopped (the retired close flag).
+        #    stopped failed-birth row + X12 refused outcome. Under [ap:MTAN2E] rev 2, prospective failed-birth
+        #    OpenCode rows keep stop_act_generation = NULL (ended_by_act == False).
         with store.write(start_write_modules()) as tx:
             res = state_sessions.start(
                 tx,
@@ -912,7 +912,9 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
         assert res["refused"] is True
         assert res["code"] == "invalid_argument"
         closed_data = room.session("ses_oc_closed_badrow", live=False)["data"]
-        assert (closed_data["live_state"], closed_data["ended_by_act"]) == ("stopped", True)
+        assert (closed_data["live_state"], closed_data["stop_act_generation"], closed_data["ended_by_act"]) == (
+            "stopped", None, False,
+        )
         assert closed_data["row"] is None
 
         # 4. Birth immutability on resume (next_generation) for Claude and Neon, and immutable existing['row'] in D5 quota gate.

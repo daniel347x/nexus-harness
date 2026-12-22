@@ -331,6 +331,12 @@ def stop_parser() -> argparse.ArgumentParser:
     return p
 
 
+# @beacon[
+#   id=oc-card@run_stop,
+#   slice_labels=opc-session-lifecycle,opc-program-core,
+#   kind=ast,
+#   comment=Execute genuine covering stops and pass each closed member's original Core receipt to its one post-commit consumer. Quick seal keeps its own cohort; exact self-close returns deferred or OpenCode no abort so final native prose is not synchronously cut off.,
+# ]
 async def run_stop(
     args: argparse.Namespace,
     *,
@@ -343,7 +349,7 @@ async def run_stop(
     engine_stop: Callable[[str, int | None], Any] | None = None,
     room: Any = None,
 ) -> int:
-    """Execute the I-7 stop verb and run at most one post-commit consumer per closed pair."""
+    """Execute I-7 and carry original stop receipts without signalling the current own turn."""
     kind = getattr(args, "stop_kind", None)
     if kind not in STOP_KINDS:
         raise ValueError(f"invalid_argument: stop kind must be one of {', '.join(STOP_KINDS)} (got {kind!r})")
@@ -421,7 +427,10 @@ async def run_stop(
                 outcome = await outcome
             warnings = list(outcome or ())
         elif closes:
-            oc_seal.stop_cohort(active_store, closes, caller=caller, engine_stop=engine_stop, room=room)
+            oc_seal.stop_cohort(
+                active_store, closes, caller=caller, engine_stop=engine_stop, room=room,
+                stop_receipts=res.get("stop_receipts", ()),
+            )
     finally:
         if owned:
             active_store.close()
@@ -435,6 +444,10 @@ async def run_stop(
         "changed": changed,
         "closes": closes,
         "seal": seal_answer,
+        "stop_receipts": (
+            seal_answer.get("stop_receipts", []) if seal_answer is not None
+            else res.get("stop_receipts", [])
+        ),
         "warnings": warnings,
     }
     if as_json:

@@ -151,7 +151,9 @@ test('Reply thinking reminders mark the Record and refine control, and the Two-B
   assert.equal(f.q('textarea').getAttribute('aria-label'), 'Your words');
   assert.equal(f.q('textarea').placeholder, 'Speak or type your reply…');
   f.input('Keep these words.');
-  assert.equal(save.textContent, 'Send · 1');
+  // Before any planner pass runs, no dummy pill is synthesized: Send is enabled without a fake pill count.
+  assert.equal(save.textContent, 'Send');
+  assert.equal(f.q('.opc-plan-pills').hidden, true);
   assert.equal(save.disabled, false);
   assert.equal(save.dataset.refineWarning, undefined);
   // The shared thinking reminder marks the dictation control; the old max preference never overrides Refine thinking.

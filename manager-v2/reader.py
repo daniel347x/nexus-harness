@@ -21,6 +21,7 @@ import json
 import re
 import sys
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,8 @@ from . import marks_bridge  # noqa: E402
 import oc_claude  # noqa: E402
 import opencode_records  # noqa: E402
 from engine.room import Room  # noqa: E402
+import phone_links_server  # noqa: E402
+from program_cards import core_of  # noqa: E402
 import seat_roles  # noqa: E402
 from .marks_bridge import MarkBridgeError  # noqa: E402
 
@@ -256,10 +259,10 @@ def _pick_recorded(candidates: list[tuple[str, Any]], *, pick: str = "max") -> t
 #   id=opc-v2@session_meta,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Project one Room session dict for /api/v2 endpoints (spec [ap:40QKKD] §2.2): carries id, runtime, parent/parent_id, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), live_state, last_activity_at, stop_act_generation, ended_by_act, purge_state, state ('closed' when live_state == 'stopped' else 'open'), process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name; context comes from session_context through format_context_status with window_tokens as effective_window, recorded_window_tokens as the recorded size, supported_window_source, and no planning_reference.,
+#   comment=Project one Room session dict for /api/v2 endpoints (spec [ap:40QKKD] §2.2): carries id, runtime, parent/parent_id, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), live_state, last_activity_at, stop_act_generation, independent raw explicit_closed (no close inference or browser population filter), ended_by_act, purge_state, state ('closed' when live_state == 'stopped' else 'open'), process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name; context comes from session_context through format_context_status with window_tokens as effective_window, recorded_window_tokens as the recorded size, supported_window_source, and no planning_reference.,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Project recorded Room facts for the App, with context projected through the one formatter."""
+    """Project independent close and covering facts from Room, keeping the one context formatter."""
     sid = str(row.get("id") or "")
     entry = marks if isinstance(marks, dict) else {}
     name = entry.get("name") if isinstance(entry.get("name"), str) and entry["name"].strip() else None
@@ -302,6 +305,7 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
         "live_state": live_state,
         "last_activity_at": last_activity_at,
         "stop_act_generation": stop_act_generation,
+        "explicit_closed": row.get("explicit_closed"),
         "ended_by_act": ended_by_act,
         "purge_state": purge_state,
         "state": "closed" if live_state == "stopped" else "open",
@@ -903,7 +907,7 @@ def _record_text(record: dict[str, Any], name: str) -> str | None:
 
 
 def history_meta(sid: str, record: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
-    """One archived session's recorded metadata; an absent fact stays null or not known, never invented."""
+    """Archived metadata has no managed close fact; absent facts stay null, never inferred from native state."""
     role = _record_text(record, "role")
     state = _record_text(record, "state") or _record_text(record, "status")
     title = _record_text(record, "title")
@@ -945,6 +949,7 @@ def history_meta(sid: str, record: dict[str, Any], marks: dict[str, Any] | None 
         "live_state": None,
         "last_activity_at": None,
         "stop_act_generation": None,
+        "explicit_closed": None,
         "ended_by_act": None,
         "purge_state": None,
         "last_recorded_at": None,
@@ -1399,6 +1404,15 @@ def program_sessions_payload(
     }
 
 
+def _project_report_item(item: Mapping[str, Any]) -> dict[str, Any]:
+    projected = dict(item)
+    if projected.get("state") == "landed":
+        projected["address"] = phone_links_server.address(core_of(projected["report_ap"]))
+    else:
+        projected["address"] = None
+    return projected
+
+
 def program_card(room: Room, handle: str) -> dict[str, Any]:
     """`GET /api/v2/programs/<P>/card`: Room.program(P) membership and Room.card(P) detail."""
     program = room.program(handle)
@@ -1420,7 +1434,7 @@ def program_card(room: Room, handle: str) -> dict[str, Any]:
             "program_row": program.get("data"),
             "card": data,
             "owed": list(owed.get("items") or []) if isinstance(owed, dict) else list(owed or []),
-            "reports": list(reports or []),
+            "reports": [_project_report_item(item) for item in (reports or [])],
         }
     error = card.get("error") if isinstance(card, dict) else None
     if str((error or {}).get("code") or "") == "not_found":
@@ -1429,9 +1443,15 @@ def program_card(room: Room, handle: str) -> dict[str, Any]:
     raise _room_failure(card, "Room.card")
 
 
+# @beacon[
+#   id=opc-v2@reports_payload,
+#   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-cards-reports,opc-html-report,
+#   kind=ast,
+#   comment=GET /api/v2/reports reader over Room.reports(include_also=...): projects address via phone_links_server.address for landed reports and None otherwise, matching program_card and program_cards.typed_card.,
+# ]
 def reports_payload(room: Room, *, home_program: str | None, program: str | None,
-                    state: str | None, limit: int) -> dict[str, Any]:
-    """`GET /api/v2/reports`: the one universal Room.reports(home_program, program, state, limit) read."""
+                    include_also: bool = False, state: str | None, limit: int) -> dict[str, Any]:
+    """`GET /api/v2/reports`: the one universal Room.reports(home_program, program, include_also, state, limit) read."""
     if state is not None and str(state).strip():
         state = str(state).strip().lower()
         if state not in REPORT_STATES:
@@ -1439,9 +1459,18 @@ def reports_payload(room: Room, *, home_program: str | None, program: str | None
     else:
         state = None
     cap = max(1, min(int(limit), 200))
-    items = answer_items(room.reports(home_program=home_program, program=program, state=state, limit=cap),
-                         "Room.reports")
-    return {"ok": True, "available": True, "count": len(items), "items": items}
+    items = answer_items(
+        room.reports(
+            home_program=home_program,
+            program=program,
+            include_also=bool(include_also),
+            state=state,
+            limit=cap,
+        ),
+        "Room.reports",
+    )
+    projected = [_project_report_item(item) for item in items]
+    return {"ok": True, "available": True, "count": len(projected), "items": projected}
 
 
 # @beacon[

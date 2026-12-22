@@ -784,3 +784,61 @@ test('Chat-turn Note uses shared Two-Box UI and deterministic mark_note_parts; S
   assert.equal(layer.querySelector('.opc-plan-pills'), null);
   env.ctx.opcNoteEditor.close();
 });
+
+test('Before any planner pass runs, Two-Box keeps pill strip and preview hidden (no pre-plan dummy pill) while Send/Save stays enabled', async () => {
+  const env = createEnv({
+    sheet: true,
+    callHandler: async req => {
+      if (req.user.includes('STRUCTURE MODE')) return { text: '[]' };
+      return {
+        text: JSON.stringify({
+          blocks: [{ id: 'b1', kind: 'words', heading: 'Direct reply', ranges: [[1, 1]], glue: [] }],
+          omit: [],
+          feedback: null,
+        }),
+      };
+    },
+  });
+
+  // Reply: typing before any plan renders zero pills and keeps strip + preview hidden, Send enabled
+  env.ctx.opcReply.open({ star: { key: 'item:claude:mgr-100@preplan' }, archived: false, who: 'assistant', text: 'Turn' });
+  let layer = env.doc.body.querySelector('.opc-note-editor');
+  let ta = layer.querySelector('.opc-note-text');
+  ta.value = 'what I am saying';
+  ta.fire('input');
+  assert.equal(layer.querySelector('.opc-plan-pills').hidden, true);
+  assert.equal(layer.querySelector('.opc-plan-preview').hidden, true);
+  assert.equal(layer.querySelectorAll('.opc-plan-pill').length, 0);
+  assert.equal(layer.querySelector('.opc-note-save').disabled, false);
+  assert.equal(layer.querySelector('.opc-note-save').textContent, 'Send');
+
+  // Once debounce triggers the real planner pass, pill strip and preview appear
+  env.timers.advance(1600);
+  await env.comp.settled();
+  assert.equal(layer.querySelector('.opc-plan-pills').hidden, false);
+  assert.equal(layer.querySelector('.opc-plan-preview').hidden, false);
+  assert.equal(layer.querySelectorAll('.opc-plan-pill').length, 1);
+  assert.equal(layer.querySelector('.opc-note-save').textContent, 'Send · 1');
+  env.ctx.opcReply.close();
+
+  // Chat-turn note: same invariant before any plan runs
+  env.ctx.opcNoteEditor.open({
+    title: '📝 Note',
+    key: 'item:claude:mgr-100@preplan-note',
+    text: '',
+    base: '',
+    context: { item: 'item:claude:mgr-100@preplan-note' },
+    message: { text: 'Message body.' },
+    save: env.noteSave,
+  });
+  layer = env.doc.body.querySelector('.opc-note-editor');
+  ta = layer.querySelector('.opc-note-text');
+  ta.value = 'Draft note words';
+  ta.fire('input');
+  assert.equal(layer.querySelector('.opc-plan-pills').hidden, true);
+  assert.equal(layer.querySelector('.opc-plan-preview').hidden, true);
+  assert.equal(layer.querySelectorAll('.opc-plan-pill').length, 0);
+  assert.equal(layer.querySelector('.opc-note-save').disabled, false);
+  assert.equal(layer.querySelector('.opc-note-save').textContent, 'Save');
+  env.ctx.opcNoteEditor.close();
+});

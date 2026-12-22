@@ -515,3 +515,153 @@ def test_served_settings_state_ineligible_is_a_confirmed_first_party_route():
     body["sources"] = [{"source": "flagSettings", "settings": {}}, {"source": "policySettings", "settings": {}}]
     ok, _model, code, _detail = host_mod._validate_settings_readback(readback)
     assert ok is False and code == "readback_ineligible"
+
+
+def test_default_host_loads_provider_catalog_for_claude_and_neon_exclusions(tmp_path, monkeypatch):
+    """Host() without model_catalog loads config/allocator-providers.json so Claude and Neon X11 admission works."""
+    from claude_headless import channels
+    from engine.state import StateRefused
+    from test_neon_gate import _fake_neon_script, _plain_scope_spawner
+    from test_u23_c1a_host_and_mcp import _offline_world
+
+    eng, h = _offline_world(tmp_path, monkeypatch)
+    _seed_protected_world(eng, prog_id="[ap:KO7962]")
+    with eng.write(start_write_modules()) as tx:
+        programs.birth(
+            tx,
+            id="[ap:EXCCLD]",
+            kind="full",
+            started_by="ses_mgr",
+            excluded_families=["claude"],
+            env={},
+            now=100.0,
+        )
+        programs.birth(
+            tx,
+            id="[ap:EXCGEM]",
+            kind="full",
+            started_by="ses_mgr",
+            excluded_families=["gemini"],
+            env={},
+            now=100.0,
+        )
+
+    neon_script = _fake_neon_script(tmp_path)
+    h.launch_builder = lambda gen_dir, **kw: {
+        "argv": [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        "env": dict(os.environ),
+    }
+    h.antigravity.builder = lambda **kw: {
+        "argv": [sys.executable, "-u", str(neon_script)],
+        "env": dict(os.environ),
+        "mcp_servers": [],
+    }
+    h.antigravity.scope_spawner = _plain_scope_spawner
+
+    async def scenario():
+        tail_task = asyncio.create_task(channels.tail_tick(h))
+        try:
+            # 1. Allowed under rule:no_chinese ([ap:KO7962] / [ap:SWSMP1]): both Claude and Neon admit.
+            claude_uid = str(uuid.uuid4())
+            claude_res = await h.launch(
+                native_uuid=claude_uid,
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-5-5",
+                effort="high",
+                system_prompt="",
+                program="[ap:KO7962]",
+                auto_initialize=False,
+            )
+            claude_sess = h.sessions[claude_uid]
+            try:
+                assert claude_res["execution_id"].startswith("cc-")
+            finally:
+                await h.stop_session(claude_res["execution_id"], 1, stop_grace_s=1.0, kill_grace_s=1.0)
+                await asyncio.wait_for(claude_sess.drained_event.wait(), timeout=5.0)
+
+            neon_res = await h.antigravity.launch(
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                cwd=str(tmp_path),
+                program="[ap:KO7962]",
+                auto_setup=True,
+            )
+            neon_sess = h.antigravity.sessions[neon_res["execution_id"].removeprefix("agy-")]
+            try:
+                assert neon_res["execution_id"].startswith("agy-")
+            finally:
+                await h.antigravity.close(session_id=neon_res["execution_id"])
+                await asyncio.wait_for(neon_sess.drained_event.wait(), timeout=5.0)
+
+            # 2. Excluded families fail closed with the loaded catalog (real enforcement, not bypass).
+            with pytest.raises(StateRefused) as claude_exc:
+                await h.launch(
+                    native_uuid=str(uuid.uuid4()),
+                    cwd=str(tmp_path),
+                    model="anthropic/claude-opus-5-5",
+                    effort="high",
+                    system_prompt="",
+                    program="[ap:EXCCLD]",
+                    auto_initialize=False,
+                )
+            assert claude_exc.value.code == "not_proved"
+            assert "claude" in claude_exc.value.message
+
+            with pytest.raises(StateRefused) as neon_exc:
+                await h.antigravity.launch(
+                    model="antigravity/gemini-4-neon",
+                    effort="xhigh",
+                    cwd=str(tmp_path),
+                    program="[ap:EXCGEM]",
+                    auto_setup=True,
+                )
+            assert neon_exc.value.code == "not_proved"
+            assert "gemini" in neon_exc.value.message
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+@pytest.mark.parametrize("kind", ["missing", "corrupt"])
+def test_default_host_fails_loudly_on_unreadable_provider_catalog(tmp_path, monkeypatch, capsys, kind):
+    """Host() and claude_host.main serve fail loudly before side effects when allocator-providers.json is unreadable."""
+    import allocator_providers
+    import claude_host
+
+    bad_path = tmp_path / ("missing-providers.json" if kind == "missing" else "corrupt-providers.json")
+    if kind == "corrupt":
+        bad_path.write_text("{not valid json", encoding="utf-8")
+
+    async def _forbid_serve(self):
+        self.close_stores()
+        raise AssertionError("Host.serve() must not run when provider catalog is unreadable")
+
+    eng = _open_engine(tmp_path)
+    monkeypatch.setattr(allocator_providers, "DATA_PATH", bad_path)
+    monkeypatch.setattr(host_mod.Host, "serve", _forbid_serve)
+    allocator_providers.load_provider_data.cache_clear()
+    unexpected_host = None
+    try:
+        host_root = tmp_path / f"host-{kind}"
+        with pytest.raises(allocator_providers.ProviderDataError):
+            unexpected_host = host_mod.Host(root=host_root, socket_path=tmp_path / f"{kind}.sock", engine_store=eng)
+        assert not host_root.exists()
+
+        serve_root = tmp_path / f"serve-{kind}"
+        rc = claude_host.main(
+            ["--state-root", str(serve_root), "--socket-path", str(tmp_path / f"serve-{kind}.sock"), "serve"]
+        )
+        assert rc == 1
+        assert "ProviderDataError" in capsys.readouterr().err
+        assert not serve_root.exists()
+    finally:
+        if unexpected_host is not None:
+            unexpected_host.close_stores()
+        allocator_providers.load_provider_data.cache_clear()
+        eng.close()

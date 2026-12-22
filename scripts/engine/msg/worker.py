@@ -965,7 +965,7 @@ def _read_covered_stop_note(
 #   id=msg@compose_delivered_text,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=Compose the delivered M-id prefix and blank line, claim-time deadline evidence and held rang_on (noting on covered:waiting that the single-shot ring is spent and will not fire again); append the covered session's current stop_note only on covered rings, never gone/closed/returned/time. Preserve Manager report handles, ask answer command and stored reply_to correlation on answers and carried answers.,
+#   comment=Compose the delivered M-id prefix and blank line, claim-time deadline evidence and ordinary held rang_on annotation; append the covered session's current stop_note only on covered rings, never gone/closed/returned/time. Preserve Manager report handles, ask answer command and stored reply_to correlation on answers and carried answers.,
 # ]
 def compose_delivered_text(
     row: Mapping[str, Any],
@@ -1004,11 +1004,6 @@ def compose_delivered_text(
     if (row["kind"] == "ring" or root["kind"] == "ring") and eff_rang_on:
         if eff_rang_on == "gone" and gone_detail:
             condition_line = f"(rang_on: gone) ({gone_detail})"
-        elif eff_rang_on == "covered:waiting":
-            condition_line = (
-                "(rang_on: covered:waiting) "
-                "(intermediate stop; this single-shot ring is spent and will not fire again)"
-            )
         else:
             condition_line = f"(rang_on: {eff_rang_on})"
         if condition_line not in text:

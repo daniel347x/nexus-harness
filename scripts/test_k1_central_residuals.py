@@ -422,7 +422,8 @@ def test_request_close_cohort_a_refuses_missing_x19_module_and_admits_close_writ
                 env={},
                 now=6000.0,
             )
-        assert res_a == {"session": "ses_inbox", "changed": True, "status": "stopped"}
+        assert res_a == {"session": "ses_inbox", "changed": True, "status": "stopped",
+                         "explicit_closed": None, "explicit_close_recorded": False}
         assert [iface for iface, _ in _CALL_LOG] == ["X19", "X22"]
 
         # Cohort B (desk-run) does not invoke X19 -> succeeds under store.write('state') without 'supervision' ([ap:40QKKD] rev 5 §3.3/§4.1).
@@ -437,7 +438,8 @@ def test_request_close_cohort_a_refuses_missing_x19_module_and_admits_close_writ
                 env={},
                 now=6000.0,
             )
-        assert res_b == {"session": "ses_deskrun", "changed": True, "status": "stopped"}
+        assert res_b == {"session": "ses_deskrun", "changed": True, "status": "stopped",
+                         "explicit_closed": None, "explicit_close_recorded": False}
         assert [iface for iface, _ in _CALL_LOG] == ["X22"]
     finally:
         store.close()

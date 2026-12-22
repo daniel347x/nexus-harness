@@ -42,6 +42,7 @@ _SCRIPTS = str(Path(__file__).resolve().parents[1])
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import allocator_providers
 from engine.room import Room
 from engine.state import StateRefused, sessions as session_writers
 from engine.state.process import BOOT_ID_PATH, PROC, _read_boot_id, capture_witness, read_process
@@ -165,6 +166,61 @@ IMPLEMENTED_VERBS: tuple[str, ...] = (
     "send",
     "use_account",
 )
+
+
+_IPC_FORBIDDEN_STOP_KEYS: frozenset[str] = frozenset({
+    "actor",
+    "origin",
+    "entry_point",
+    "requester",
+    "attested",
+    "attested_actor",
+    "attested_peer",
+    "stop_receipt",
+})
+
+
+def _forbid_ipc_stop_keys(verb: str, params: Mapping[str, Any]) -> None:
+    """Refuse caller-supplied internal provenance or attestation fields on stop/drain IPC."""
+    bad = sorted(_IPC_FORBIDDEN_STOP_KEYS & set(params))
+    if bad:
+        raise SendBusy(
+            "invalid_argument",
+            f"IPC {verb} forbids internal provenance parameters: {', '.join(bad)}",
+        )
+
+
+def _peer_requester(
+    host: Any,
+    peer_sock: Any,
+    *,
+    attested_peer: str | None = None,
+) -> dict[str, Any] | None:
+    """Capture actual kernel peer witness without failing on unreadable peer evidence or inferring session identity."""
+    if peer_sock is not None:
+        try:
+            raw = peer_sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            peer_pid, peer_uid, peer_gid = struct.unpack("3i", raw)
+        except (OSError, AttributeError, TypeError, struct.error):
+            if attested_peer is not None:
+                return {"kind": "attested_peer", "actor": attested_peer}
+            return {"kind": "rpc_peer", "witness": None}
+        proc = getattr(host, "proc", PROC) if host is not None else PROC
+        boot_id_path = getattr(host, "boot_id_path", BOOT_ID_PATH) if host is not None else BOOT_ID_PATH
+        witness = capture_witness(peer_pid, proc=proc, boot_id_path=boot_id_path)
+        info: dict[str, Any] = {
+            "kind": "rpc_peer",
+            "pid": int(peer_pid),
+            "uid": int(peer_uid),
+            "gid": int(peer_gid),
+            "witness": witness,
+        }
+        if attested_peer is not None:
+            info["attested_peer"] = attested_peer
+        return info
+    if attested_peer is not None:
+        return {"kind": "attested_peer", "actor": attested_peer}
+    return None
 
 
 def ipc_params_fit(target: Any, verb: str, params: Mapping[str, Any], **extra: Any) -> None:
@@ -1045,10 +1101,11 @@ class NativeSession:
         clear_claude_model: bool = False,
         wire_refusal: Mapping[str, Any] | None = None,
         turn_ended: bool = False,
+        native_turn_end: Mapping[str, Any] | None = None,
         activity_at: float | None = None,
     ) -> dict[str, Any]:
         if self.host.engine_store is None:
-            return {"updated": False}
+            return {"updated": False, "ready_stops": []}
         with self.host.engine_store.write("state") as tx:
             return session_writers.record_output(
                 tx,
@@ -1062,6 +1119,7 @@ class NativeSession:
                 clear_claude_model=clear_claude_model,
                 wire_refusal=wire_refusal,
                 turn_ended=turn_ended,
+                native_turn_end=native_turn_end,
                 activity_at=activity_at,
             )
 
@@ -1319,11 +1377,13 @@ class NativeSession:
     #   id=claude-headless@NativeSession._project_frame,
     #   slice_labels=opc-claude-host-sessions,opc-claude-seats,
     #   kind=ast,
-    #   comment=Share Claude frame fact classification with live two-phase _project_frame_async and process=None replay. Live control acts run once before commit-coupled fsync and record_output on host-db with typed lock retry; replay performs no control acts or activity fabrication, and token deltas remain memory-only.,
+    #   comment=Share Claude frame fact classification and start-offset geometry with live two-phase _project_frame_async and process=None replay. Live control acts run once before commit-coupled fsync and record_output on host-db with typed lock retry; positive main-chain result completion schedules the independent original-generation actuator directly from ready_stops. Replay performs no control acts or activity fabrication, and token deltas remain memory-only.,
     # ]
-    def _project_frame(self, event: Mapping[str, Any], text: str, end_offset: int) -> bool:
+    def _project_frame(
+        self, event: Mapping[str, Any], text: str, end_offset: int, *, start_offset: int | None = None,
+    ) -> bool:
         """Replay facts synchronously through the shared classifier, without live control acts."""
-        output_args, one_shot_result = self._frame_facts(event, end_offset)
+        output_args, one_shot_result = self._frame_facts(event, end_offset, start_offset=start_offset)
         committed = bool(output_args)
         if committed:
             self._record_output_commit(end_offset, **output_args)
@@ -1331,9 +1391,9 @@ class NativeSession:
         return committed
 
     async def _project_frame_async(
-        self, event: Mapping[str, Any], text: str, end_offset: int,
+        self, event: Mapping[str, Any], text: str, end_offset: int, *, start_offset: int | None = None,
     ) -> bool | None:
-        """Run Phase A once, then retry only the idempotent Phase B commit."""
+        """Run Phase A once, then retry only the idempotent Phase B commit and schedule ready stops."""
         acted = False
         if event.get("type") == "control_request":
             if self.process is not None:
@@ -1359,21 +1419,24 @@ class NativeSession:
                 self._pending_control_subtypes.pop(rid, None)
                 if fut is not None and not fut.done():
                     fut.set_result(record)
-        output_args, one_shot_result = self._frame_facts(event, end_offset)
+        output_args, one_shot_result = self._frame_facts(event, end_offset, start_offset=start_offset)
         committed = bool(output_args) or acted
         if committed:
-            completed, _ = await _run_db_step_with_lock_retry(
+            completed, committed_value = await _run_db_step_with_lock_retry(
                 self.host,
                 lambda: (self.process.stdout.retained(), self._record_output_commit(end_offset, **output_args)),
                 label=f"Claude output {self.execution_id} generation {self.generation}",
             )
             if not completed:
                 return None
+            _, commit_res = committed_value
+            for ready_receipt in (commit_res or {}).get("ready_stops", ()):
+                self.host._schedule_ready_stop(ready_receipt)
         self._resolve_one_shot_result(one_shot_result)
         return committed
 
     def _frame_facts(
-        self, event: Mapping[str, Any], end_offset: int,
+        self, event: Mapping[str, Any], end_offset: int, *, start_offset: int | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Classify one frame's writer arguments and memory effects, never controls or DB work."""
         typ = event.get("type")
@@ -1468,10 +1531,22 @@ class NativeSession:
 
         # The decision is derived from the same non-offset arguments sent to Core.
         turn_ended = typ == "result" and not is_sidechain
+        native_turn_end = (
+            {
+                "generation": self.generation,
+                "spool": self.spool_path,
+                "start_offset": int(start_offset),
+                "end_offset": int(end_offset),
+                "type": "result",
+                "subtype": event.get("subtype") if isinstance(event.get("subtype"), str) else None,
+                "is_error": bool(event.get("is_error")),
+            }
+            if turn_ended and start_offset is not None else None
+        )
         output_args = {key: value for key, value in {
             "context_tokens": context_tokens, "context_window": context_window, "context_at": context_at,
             "clear_claude_model": clear_model, "wire_refusal": wire_refusal,
-            "turn_ended": turn_ended, "activity_at": activity_at,
+            "turn_ended": turn_ended, "native_turn_end": native_turn_end, "activity_at": activity_at,
         }.items() if value is not None and value is not False}
         return output_args, one_shot_result
 
@@ -1479,13 +1554,13 @@ class NativeSession:
         if one_shot_result is not None and self.one_shot_future is not None and not self.one_shot_future.done():
             self.one_shot_future.set_result(one_shot_result)
 
-    def _project_output_frame(self, raw: bytes, end_offset: int) -> bool:
+    def _project_output_frame(self, raw: bytes, end_offset: int, *, start_offset: int | None = None) -> bool:
         """Parse one complete native JSON frame and return its projector's commit decision unchanged."""
         text = raw.decode("utf-8")
         event = json.loads(text)
         if not isinstance(event, dict):
             raise ValueError("native stdout frame is not a JSON object")
-        return self._project_frame(event, text, end_offset)
+        return self._project_frame(event, text, end_offset, start_offset=start_offset)
 
     # @beacon[
     #   id=opc@NativeSession.stdout,
@@ -1523,7 +1598,9 @@ class NativeSession:
                         event = json.loads(text)
                         if not isinstance(event, dict):
                             raise ValueError("native stdout frame is not a JSON object")
-                        committed = await self._project_frame_async(event, text, end_offset)
+                        committed = await self._project_frame_async(
+                            event, text, end_offset, start_offset=frame_start,
+                        )
                         if committed is None:
                             return
                         uncommitted = not committed
@@ -1661,7 +1738,7 @@ def _drain_spool_file_to_eof(
             if not raw.endswith(b"\n"):
                 raise ValueError("native stdout ended with an incomplete frame")
             end_offset = offset + len(raw)
-            uncommitted = not session._project_output_frame(raw, end_offset)
+            uncommitted = not session._project_output_frame(raw, end_offset, start_offset=offset)
             offset = end_offset
     if uncommitted:
         session._record_output_commit(offset)
@@ -1675,7 +1752,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Initialize the two-table host restart store and Core engine store with one max_workers=1 host-db executor, shut down before closing Core. Preserve F1 reader DI, host.lock, C7 transfer, Runtime and metrics, and signal-free I-9 adoption. Startup warm buckets distinguish adopted writable streams from input_not_known deaf streams, ended and uncertain.,
+    #   comment=Load config/allocator-providers.json via allocator_providers.load_provider_data() when model_catalog is None (failing loudly before private_dir/host.lock), then initialize the two-table host restart store and Core engine store with one max_workers=1 host-db executor, shut down before closing Core. Preserve F1 reader DI, host.lock, C7 transfer, Runtime and metrics, and signal-free I-9 adoption. Startup warm buckets distinguish adopted writable streams from input_not_known deaf streams, ended and uncertain.,
     # ]
     def __init__(
         self,
@@ -1700,13 +1777,15 @@ class Host:
     ) -> None:
         from .host_start import _identity_from_file
 
+        self.model_catalog = (
+            allocator_providers.load_provider_data() if model_catalog is None else model_catalog
+        )
         self.source = _identity_from_file(__file__)
         self.root = private_dir(root)
         self.socket_path = Path(socket_path)
         self.proc = Path(proc)
         self.boot_id_path = Path(boot_id_path)
         self.cgroup_root = Path(cgroup_root)
-        self.model_catalog = model_catalog
 
         self.host_lock = owner_lock(self.root / "host.lock", inherited_fd=host_lock_fd)
         self.start_operation = operation_id
@@ -1747,6 +1826,7 @@ class Host:
         self.adopted_starts: list[Any] = []
         self.health_parts: list[Callable[[], dict[str, Any]]] = []
         self.serve_parts: list[Any] = []
+        self._ready_stop_tasks: set[asyncio.Task[Any]] = set()
 
         from .antigravity import Runtime as AntigravityRuntime
 
@@ -2158,7 +2238,11 @@ class Host:
                 pre_exec = (not spawn_attempted) or bool(getattr(exc, "before_process_ran", False))
                 mods = engine_state.failed_start_write_modules() if pre_exec else engine_state.park_write_modules()
                 with self.engine_store.write(mods) as tx:
-                    session_writers.close_failed_start(tx, session=execution_id, before_process_ran=pre_exec)
+                    session_writers.close_failed_start(
+                        tx, session=execution_id, before_process_ran=pre_exec,
+                        entry_point="host.launch.pre_exec_failed" if pre_exec else "host.launch.spawn_failed",
+                        requester={"kind": "attested_peer", "actor": attested_peer} if attested_peer else None,
+                    )
                 raise
 
             witness_dict = process.proof
@@ -2187,6 +2271,8 @@ class Host:
                         run_scope=None,
                         recorded_boot_id=current_boot,
                         reason="close",
+                        entry_point="host.launch.stop_requested",
+                        requester={"kind": "attested_peer", "actor": attested_peer} if attested_peer else None,
                         proc=self.proc,
                         boot_id_path=self.boot_id_path,
                     )
@@ -2230,20 +2316,32 @@ class Host:
             except SendBusy:
                 raise
             except BaseException:
-                if witness_dict is not None:
-                    await close_task.stop_generation(
-                        self,
-                        execution_id,
-                        1,
-                        witness=witness_dict,
-                        run_scope=None,
-                        recorded_boot_id=current_boot,
-                        reason="close",
-                        proc=self.proc,
-                        boot_id_path=self.boot_id_path,
-                    )
-                with self.engine_store.write(engine_state.park_write_modules()) as tx:
-                    session_writers.close_failed_start(tx, session=execution_id, before_process_ran=False)
+                failed_rec: dict[str, Any] = {}
+                try:
+                    with self.engine_store.write(engine_state.park_write_modules()) as tx:
+                        session_writers.close_failed_start(
+                            tx, session=execution_id, before_process_ran=False,
+                            entry_point="host.launch.failed_cleanup",
+                            requester={"kind": "attested_peer", "actor": attested_peer} if attested_peer else None,
+                            target_witness={**witness_dict, "spool": spool_path} if witness_dict else None,
+                            receipt_out=failed_rec,
+                        )
+                finally:
+                    if witness_dict is not None:
+                        await close_task.stop_generation(
+                            self,
+                            execution_id,
+                            1,
+                            witness=witness_dict,
+                            run_scope=None,
+                            recorded_boot_id=current_boot,
+                            reason="close",
+                            stop_receipt=failed_rec.get("stop_receipt"),
+                            entry_point="host.launch.failed_cleanup",
+                            requester={"kind": "attested_peer", "actor": attested_peer} if attested_peer else None,
+                            proc=self.proc,
+                            boot_id_path=self.boot_id_path,
+                        )
                 raise
 
             launch_reply: dict[str, Any] = {
@@ -2345,7 +2443,10 @@ class Host:
             )
             frame_res = await session.one_shot_future
         finally:
-            stop_res = await self.stop_session(execution_id, 1, witness=witness_dict, reason="close")
+            stop_res = await self.stop_session(
+                execution_id, 1, witness=witness_dict, reason="close",
+                entry_point="host.one_shot_finish",
+            )
             if stop_res.get("status") in ("orphans_ended", "already_absent"):
                 await session.drained_event.wait()
 
@@ -2613,7 +2714,10 @@ class Host:
                 pre_exec = (not spawn_attempted) or bool(getattr(exc, "before_process_ran", False))
                 mods = engine_state.failed_start_write_modules() if pre_exec else engine_state.park_write_modules()
                 with self.engine_store.write(mods) as tx:
-                    session_writers.close_failed_start(tx, session=execution_id, before_process_ran=pre_exec)
+                    session_writers.close_failed_start(
+                        tx, session=execution_id, before_process_ran=pre_exec,
+                        entry_point="host.fork.pre_exec_failed" if pre_exec else "host.fork.spawn_failed",
+                    )
                 raise
 
             witness_dict = process.proof
@@ -2641,6 +2745,7 @@ class Host:
                         run_scope=None,
                         recorded_boot_id=current_boot,
                         reason="close",
+                        entry_point="host.fork.stop_requested",
                         proc=self.proc,
                         boot_id_path=self.boot_id_path,
                     )
@@ -2676,20 +2781,30 @@ class Host:
                 self.sessions[sid] = session
                 session.start()
             except BaseException:
-                if witness_dict is not None:
-                    await close_task.stop_generation(
-                        self,
-                        execution_id,
-                        1,
-                        witness=witness_dict,
-                        run_scope=None,
-                        recorded_boot_id=current_boot,
-                        reason="close",
-                        proc=self.proc,
-                        boot_id_path=self.boot_id_path,
-                    )
-                with self.engine_store.write(engine_state.park_write_modules()) as tx:
-                    session_writers.close_failed_start(tx, session=execution_id, before_process_ran=False)
+                failed_rec: dict[str, Any] = {}
+                try:
+                    with self.engine_store.write(engine_state.park_write_modules()) as tx:
+                        session_writers.close_failed_start(
+                            tx, session=execution_id, before_process_ran=False,
+                            entry_point="host.fork.failed_cleanup",
+                            target_witness={**witness_dict, "spool": spool_path} if witness_dict else None,
+                            receipt_out=failed_rec,
+                        )
+                finally:
+                    if witness_dict is not None:
+                        await close_task.stop_generation(
+                            self,
+                            execution_id,
+                            1,
+                            witness=witness_dict,
+                            run_scope=None,
+                            recorded_boot_id=current_boot,
+                            reason="close",
+                            stop_receipt=failed_rec.get("stop_receipt"),
+                            entry_point="host.fork.failed_cleanup",
+                            proc=self.proc,
+                            boot_id_path=self.boot_id_path,
+                        )
                 raise
 
             if auto_initialize and witness_dict is not None:
@@ -2765,24 +2880,35 @@ class Host:
                 except Exception:
                     session.ready = False
                     session.closing = True
-                    await close_task.stop_generation(
-                        self,
-                        session.execution_id,
-                        session.generation,
-                        witness=session.process.proof,
-                        run_scope=None,
-                        recorded_boot_id=session.boot_id,
-                        reason="close",
-                        proc=self.proc,
-                        boot_id_path=self.boot_id_path,
-                    )
-                    if is_new_start:
-                        with self.engine_store.write(engine_state.park_write_modules()) as tx:
-                            session_writers.close_failed_start(
-                                tx,
-                                session=session.execution_id,
-                                before_process_ran=False,
-                            )
+                    init_rec: dict[str, Any] = {}
+                    try:
+                        if is_new_start:
+                            with self.engine_store.write(engine_state.park_write_modules()) as tx:
+                                session_writers.close_failed_start(
+                                    tx,
+                                    session=session.execution_id,
+                                    before_process_ran=False,
+                                    entry_point="host.initialize.failed_cleanup",
+                                    target_witness=(
+                                        {**session.process.proof, "spool": session.spool_path}
+                                        if session.process is not None and session.process.proof else None
+                                    ),
+                                    receipt_out=init_rec,
+                                )
+                    finally:
+                        await close_task.stop_generation(
+                            self,
+                            session.execution_id,
+                            session.generation,
+                            witness=session.process.proof,
+                            run_scope=None,
+                            recorded_boot_id=session.boot_id,
+                            reason="close",
+                            stop_receipt=init_rec.get("stop_receipt"),
+                            entry_point="host.initialize.failed_cleanup",
+                            proc=self.proc,
+                            boot_id_path=self.boot_id_path,
+                        )
                     if raise_on_error:
                         raise
                     return None
@@ -3104,6 +3230,8 @@ class Host:
                     reason="replace",
                     stop_grace_s=stop_grace_s,
                     kill_grace_s=kill_grace_s,
+                    entry_point="host.resume.live_replace",
+                    requester={"kind": "attested_peer", "actor": attested_peer} if attested_peer else None,
                     proc=self.proc,
                     boot_id_path=self.boot_id_path,
                 )
@@ -3206,6 +3334,8 @@ class Host:
                     run_scope=None,
                     recorded_boot_id=current_boot,
                     reason="close",
+                    entry_point="host.resume.stop_requested",
+                    requester={"kind": "attested_peer", "actor": attested_peer} if attested_peer else None,
                     proc=self.proc,
                     boot_id_path=self.boot_id_path,
                 )
@@ -3264,10 +3394,71 @@ class Host:
             return resume_reply
 
     # @beacon[
-    #   id=opc@Host.stop_session,
-    #   slice_labels=opc-claude-host-sessions,opc-host-core,
+    #   id=opc@Host._schedule_ready_stop,
+    #   slice_labels=opc-claude-host-sessions,opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Pidfd-verified engine actuator delegates to close_task.stop_generation without writing live state or a drain receipt; served during host exit so drain holders can be stopped.,
+    #   comment=Schedule the independent original-generation actuator directly from record_output's ready_stops return: settle passing writes off-loop outside the stdout reader, mark only the matching original resident generation closing at actual actuation, and invoke close_task.stop_generation with the immutable original target descriptor. No subscription registry, reread, preemption or startup recovery scan exists.,
+    # ]
+    def _schedule_ready_stop(self, stop_receipt: Mapping[str, Any]) -> None:
+        """Directly start one independent actuator task for a positively completed after_turn receipt."""
+        receipt = dict(stop_receipt)
+        stop_id = str(receipt["stop_id"])
+        session_id = str(receipt["session_id"])
+        engine = str(receipt["engine"])
+        generation = int(receipt["generation"])
+        witness, run_scope, recorded_boot_id = close_task._witness_from_receipt(receipt)
+        owner: Any = self.antigravity if engine == "antigravity" else self
+        proc = getattr(owner, "proc", self.proc)
+        boot_id_path = getattr(owner, "boot_id_path", self.boot_id_path)
+        cgroup_root = getattr(owner, "cgroup_root", self.cgroup_root)
+
+        async def _actuate() -> None:
+            try:
+                if self.engine_store is not None:
+                    await asyncio.to_thread(
+                        session_writers.wait_for_no_passing, self.engine_store, session=session_id,
+                    )
+                residents = self.antigravity.sessions if engine == "antigravity" else self.sessions
+                res_key = (
+                    session_id[4:] if engine == "antigravity" and session_id.startswith("agy-")
+                    else _session_key(session_id)
+                )
+                live = residents.get(res_key)
+                if live is not None and live.generation == generation:
+                    live.closing = True
+                await close_task.stop_generation(
+                    owner,
+                    session_id,
+                    generation,
+                    witness=witness,
+                    run_scope=run_scope,
+                    recorded_boot_id=recorded_boot_id,
+                    reason="close",
+                    stop_id=stop_id,
+                    stop_receipt=receipt,
+                    proc=proc,
+                    boot_id_path=boot_id_path,
+                    cgroup_root=cgroup_root,
+                )
+            except Exception:  # noqa: BLE001 — log loudly; never leave unhandled task exception
+                logger.exception(
+                    "deferred stop_generation failed for %s generation %s stop_id %s",
+                    session_id, generation, stop_id,
+                )
+
+        task = asyncio.create_task(_actuate())
+        tasks = getattr(self, "_ready_stop_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._ready_stop_tasks = tasks
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    # @beacon[
+    #   id=opc@Host.stop_session,
+    #   slice_labels=opc-claude-host-sessions,opc-host-core,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Bind an existing Core stop receipt through Room or fall back generation-qualified on Claude; for admitted after_turn self-close record the physical append-only spool byte boundary without setting resident closing and return deferred (or not_known if the spool boundary is unavailable, never synchronously self-signalling); immediate effects mark the matching resident generation closing and delegate to close_task.stop_generation. Served during host exit without writing live state or drain.,
     # ]
     async def stop_session(
         self,
@@ -3278,10 +3469,119 @@ class Host:
         run_scope: str | None = None,
         recorded_boot_id: str | None = None,
         reason: str = "close",
+        stop_id: str | None = None,
+        stop_receipt: Mapping[str, Any] | None = None,
+        entry_point: str = "host.stop_session",
+        requester: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Stop generation ``generation`` of ``session_id`` via verified pidfd + population stop."""
-        if witness is None and self.engine_store is not None:
+        """Stop generation ``generation`` of ``session_id`` via verified pidfd + population stop, or arm deferred self-close."""
+        if self.engine_store is not None:
+            if stop_receipt is None and stop_id is not None:
+                answer = await self.run_db(lambda: Room.over(self.engine_store).stop_receipt(stop_id))
+                if not answer["ok"]:
+                    raise SendBusy("stop_receipt_not_found", f"stop receipt not found: {stop_id}")
+                stop_receipt = answer["data"]
+            if stop_receipt is not None:
+                if (stop_receipt["session_id"], stop_receipt["engine"], stop_receipt["generation"]) != (
+                    session_id, "claude", generation,
+                ):
+                    raise SendBusy(
+                        "stop_receipt_mismatch",
+                        f"stop receipt {stop_receipt['stop_id']!r} does not match ({session_id!r}, 'claude', {generation})",
+                    )
+                stop_id = stop_receipt["stop_id"]
+                if stop_receipt.get("target_witness") is not None:
+                    witness, run_scope, recorded_boot_id = close_task._witness_from_receipt(stop_receipt)
+
+        key = _session_key(session_id)
+        sess = self.sessions.get(key)
+        if stop_receipt is not None and stop_receipt["finish_mode"] == "after_turn" and reason == "close":
+            # Do not set sess.closing merely to arm deferred completion.
+            spool_path: str | None = None
+            if sess is not None and sess.generation == generation and sess.spool_path:
+                spool_path = sess.spool_path
+            elif isinstance(stop_receipt.get("target_witness"), Mapping):
+                raw_spool = stop_receipt["target_witness"].get("spool")
+                if isinstance(raw_spool, str) and raw_spool:
+                    spool_path = raw_spool
+            byte_offset: int | None = None
+            unavailable_detail: str | None = None
+            if (
+                sess is not None
+                and sess.generation == generation
+                and sess.process is not None
+                and callable(getattr(getattr(sess.process, "stdout", None), "size", None))
+            ):
+                try:
+                    byte_offset = int(sess.process.stdout.size())
+                except OSError as exc:
+                    unavailable_detail = f"spool size unreadable: {type(exc).__name__}: {exc}"
+            elif spool_path:
+                try:
+                    byte_offset = int(os.stat(spool_path).st_size)
+                except OSError as exc:
+                    unavailable_detail = f"spool path {spool_path!r} unreadable: {type(exc).__name__}: {exc}"
+            else:
+                unavailable_detail = f"Claude generation {generation} spool path is not recorded"
+
+            if byte_offset is None or not spool_path:
+                detail = unavailable_detail or f"Claude generation {generation} physical stdout boundary unavailable"
+                if self.engine_store is not None:
+                    def _record_unproved() -> dict[str, Any]:
+                        with self.engine_store.write("state") as tx:
+                            return session_writers.record_stop_actuation(
+                                tx,
+                                stop_receipt["stop_id"],
+                                boundary={
+                                    "kind": "claude",
+                                    "state": "not_known",
+                                    "generation": generation,
+                                    "spool": spool_path,
+                                    "detail": detail,
+                                },
+                            )
+
+                    await self.run_db(_record_unproved)
+                return {
+                    "status": "not_known",
+                    "code": "arm_boundary_not_known",
+                    "reason": reason,
+                    "pids": [],
+                    "scope": "identity_carrying_only",
+                    "detail": detail,
+                    "unknown_proc_entries": [],
+                    "stop_id": stop_receipt["stop_id"],
+                }
+
+            def _arm_claude() -> dict[str, Any]:
+                with self.engine_store.write("state") as tx:
+                    return session_writers.record_stop_actuation(
+                        tx,
+                        stop_receipt["stop_id"],
+                        boundary={
+                            "kind": "claude",
+                            "state": "armed",
+                            "generation": generation,
+                            "spool": spool_path,
+                            "byte_offset": byte_offset,
+                        },
+                    )
+
+            armed = await self.run_db(_arm_claude)
+            return {
+                "status": "deferred",
+                "code": None,
+                "reason": reason,
+                "pids": [],
+                "scope": "identity_carrying_only",
+                "detail": f"Claude generation {generation} self-close armed at byte {byte_offset}.",
+                "unknown_proc_entries": [],
+                "stop_id": stop_receipt["stop_id"],
+                "boundary": armed["stop_receipt"]["boundary"],
+            }
+
+        if stop_receipt is None and witness is None and self.engine_store is not None:
             with self.engine_store.read_snapshot() as snap:
                 rows = snap.read(
                     "SELECT pid, pid_start, boot_id, run_scope FROM sessions WHERE id = ? AND generation = ?",
@@ -3299,8 +3599,6 @@ class Host:
                         recorded_boot_id = r["boot_id"]
                     if run_scope is None:
                         run_scope = r["run_scope"]
-        key = _session_key(session_id)
-        sess = self.sessions.get(key)
         if sess is not None and sess.generation == generation:
             sess.closing = True
         return await close_task.stop_generation(
@@ -3311,6 +3609,10 @@ class Host:
             run_scope=run_scope,
             recorded_boot_id=recorded_boot_id,
             reason=reason,
+            stop_id=stop_id,
+            stop_receipt=stop_receipt,
+            entry_point=entry_point,
+            requester=requester,
             proc=kwargs.pop("proc", self.proc),
             boot_id_path=kwargs.pop("boot_id_path", self.boot_id_path),
             cgroup_root=kwargs.pop("cgroup_root", self.cgroup_root),
@@ -3559,9 +3861,9 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.dispatch,
-    #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
+    #   slice_labels=opc-basic,opc-host-core,opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Dispatch surviving host verbs under D-3/B2/CH-R/O1 IPC boundaries and peer attestation; after native apply_effort success record requested effort against the resolved session's canonical execution id and pre-await generation, returning native success plus any named CAS refusal. Serve health and close during host exit and answer cut verbs unknown_method.,
+    #   comment=Dispatch surviving host verbs under D-3/B2/CH-R/O1 IPC boundaries and peer attestation; construct internal stop/drain origin and kernel peer evidence from the chosen method and peer_sock while forbidding caller-supplied actor/origin/entry_point/requester/attested packet fields. After native apply_effort success record requested effort against canonical id and pre-await generation. Serve health and close during host exit and answer cut verbs unknown_method.,
     # ]
     async def dispatch(
         self,
@@ -3582,9 +3884,17 @@ class Host:
             if method == "health":
                 return self.health()
             if method == "close_session":
-                return await self.stop_session(**params)
+                _forbid_ipc_stop_keys(method, params)
+                ipc_params_fit(type(self).stop_session, method, params)
+                return await self.stop_session(
+                    **params,
+                    entry_point="host.close_session",
+                    requester=_peer_requester(self, peer_sock, attested_peer=attested_peer),
+                )
             if method == "antigravity" and params.get("operation") == "close":
-                return await self.antigravity.dispatch(**params)
+                if {"attested_peer", "peer_sock"} & set(params):
+                    raise SendBusy("invalid_argument", "internal peer parameters cannot be supplied by IPC caller")
+                return await self.antigravity.dispatch(**params, peer_sock=peer_sock, attested_peer=attested_peer)
             raise SendBusy("host_exiting", f"host is exiting; verb {method!r} refused")
 
         if method == "health":
@@ -3599,11 +3909,17 @@ class Host:
             ipc_params_fit(type(self).interrupt_all, method, params, peer_sock=peer_sock)
             return await self.interrupt_all(peer_sock=peer_sock, **params)
         if method == "antigravity":
-            if "attested_peer" in params:
+            if {"attested_peer", "peer_sock"} & set(params):
                 raise SendBusy("invalid_argument", "attested_peer cannot be supplied by IPC caller")
-            return await self.antigravity.dispatch(**params, attested_peer=attested_peer)
+            return await self.antigravity.dispatch(**params, peer_sock=peer_sock, attested_peer=attested_peer)
         if method == "drain":
-            return await self.antigravity.drain(**params)
+            _forbid_ipc_stop_keys(method, params)
+            ipc_params_fit(type(self.antigravity).drain, method, params)
+            return await self.antigravity.drain(
+                **params,
+                entry_point="host.drain",
+                requester=_peer_requester(self, peer_sock, attested_peer=attested_peer),
+            )
         if method == "launch":
             forbidden = {"auto_initialize", "attested_peer", "preflight", "account"} & set(params.keys())
             if forbidden:
@@ -3639,8 +3955,13 @@ class Host:
             sess = self._require_session(exec_id, gen)
             return await sess.send(generation=gen, **values)
         if method == "close_session":
+            _forbid_ipc_stop_keys(method, params)
             ipc_params_fit(type(self).stop_session, method, params)
-            return await self.stop_session(**params)
+            return await self.stop_session(
+                **params,
+                entry_point="host.close_session",
+                requester=_peer_requester(self, peer_sock, attested_peer=attested_peer),
+            )
         if method in CONTROL_VERBS:
             exec_id, gen, values = ipc_session_target(method, params)
             sess = self._require_session(exec_id, gen)

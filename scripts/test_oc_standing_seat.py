@@ -400,7 +400,7 @@ def test_recover_eligible_unheld_closed_gone_holds_alive_not_known(
 
     # Act-stopped OpenCode inbox holder is NOT replaced (mail wakes it: noop/stopped, §5.4).
     with store.write("state") as tx:
-        tx.execute("UPDATE sessions SET live_state = 'stopped' WHERE id = 'oc-inbox-1'")
+        tx.execute("UPDATE sessions SET live_state = 'stopped', stop_act_generation = 0 WHERE id = 'oc-inbox-1'")
     res_stopped = oc_standing.recover(
         role="inbox",
         store=store,
@@ -681,7 +681,9 @@ def test_recover_seating_writes_first_input_once_and_deadline(
     # act-stop that owes no work, so the stopped one-shot leaves no orphaned O22 alarm armed.
     stopped_dl = room.deadline("cc-recover-started-1")["data"]["message"]
     assert (stopped_dl["state"], stopped_dl["returned_why"]) == ("returned", "retired")
-    assert host_calls == [("close_session", {"session_id": "cc-recover-started-1", "generation": 1})]
+    assert host_calls == [("close_session", {
+        "session_id": "cc-recover-started-1", "generation": 1, "stop_id": close_res["stop_id"],
+    })]
 
 
 # ------------------------------------------------------------------ 4. Locked X-4 starter close on Tx 2 CAS/stand-down refusal

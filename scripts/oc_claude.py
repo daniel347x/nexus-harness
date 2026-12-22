@@ -722,7 +722,7 @@ def sessions_on_socket(socket: str, *, room: Any = None, store: Any = None) -> l
 #   id=oc-claude@cancel,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Stop a non-Manager Claude session through oc_seat.stop_session under the existing I-3 authority; retain the Manager-specific caller restriction and structured engine receipts.,
+#   comment=Explicitly close a non-Manager Claude session through oc_seat.stop_session with affirmative administrative intent, existing I-3 authority and its oc_claude.cancel provenance. Retain the Manager-specific restriction and structured native receipts; do not author coverage.,
 # ]
 def cancel(
     execution_id: str,
@@ -734,7 +734,7 @@ def cancel(
     env: Mapping[str, Any] | None = None,
     out: Callable[[str], Any] = print,
 ) -> dict[str, Any]:
-    """Stop one non-Manager Claude session through the one stop door."""
+    """Explicitly close one non-Manager Claude session through the one stop door with its oc_claude.cancel origin."""
     from engine.room import Room
     from engine.store import Store
     import oc_seat
@@ -753,7 +753,10 @@ def cancel(
             raise SeatError(f"{eid} is a Manager session; cancel refuses Manager close", EXIT_ERROR, code="manager_refused")
         conn = host if host is not None else connect(wait=True)
         try:
-            res = oc_seat.stop_session(eid, store=active_store, host=conn, env=env, by=by)
+            res = oc_seat.stop_session(
+                eid, store=active_store, host=conn, env=env, by=by, explicit_close=True,
+                entry_point="oc_claude.cancel",
+            )
         except oc_seat.EngineStopFailed as exc:
             raise SeatError(f"Claude host close_session did not stop {eid}: {exc.code}: {exc}", EXIT_ERROR, code=exc.code) from None
         out(f"🛑 {eid} closed" + (f" ({note.strip()})" if note.strip() else ""))

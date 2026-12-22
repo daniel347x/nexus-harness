@@ -100,28 +100,42 @@ def _stop_engine_process(
     *,
     generation: int | None = None,
     host: Any = None,
-) -> None:
-    """Ask the recorded engine to stop `session_id` (Core I-8 engine step)."""
-    if engine == "opencode":
-        oc_client.oc_interrupt(session_id)
-        return
-    if engine not in ("claude", "antigravity"):
+    store: Store | None = None,
+    stop_receipt: Mapping[str, Any] | None = None,
+    entry_point: str = "oc_handoff._stop_engine_process",
+) -> Any:
+    """Carry the original handoff stop receipt to the shared engine actuator (Core I-8 engine step)."""
+    if engine not in ("opencode", "claude", "antigravity"):
         raise oc_backend.SeatError(
             f"❌ invalid_argument: unsupported engine for close stop: {engine!r}",
             oc_backend.EXIT_ERROR,
             code="invalid_argument",
         )
-    if isinstance(generation, bool) or generation is None:
+    if engine in ("claude", "antigravity") and (isinstance(generation, bool) or generation is None):
         raise oc_backend.SeatError(
             f"❌ generation_not_recorded: {engine} session {session_id!r} has no closed generation to stop",
             oc_backend.EXIT_ERROR,
             code="generation_not_recorded",
         )
+    if store is not None:
+        return oc_seat._stop_session_engine(
+            engine,
+            session_id,
+            generation,
+            host=host,
+            store=store,
+            stop_receipt=stop_receipt,
+            entry_point=entry_point,
+        )
+    if engine == "opencode":
+        if stop_receipt is not None and stop_receipt.get("finish_mode") == "after_turn":
+            return {"status": "no_abort", "engine": engine}
+        return oc_client.oc_interrupt(session_id)
     conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
+    extra = {"stop_id": stop_receipt["stop_id"]} if stop_receipt is not None else {}
     if engine == "claude":
-        conn.call("close_session", session_id=session_id, generation=generation)
-    else:
-        conn.call("antigravity", operation="close", session_id=session_id, generation=generation)
+        return conn.call("close_session", session_id=session_id, generation=generation, **extra)
+    return conn.call("antigravity", operation="close", session_id=session_id, generation=generation, **extra)
 
 
 def _close_successor_on_failure(
@@ -133,10 +147,13 @@ def _close_successor_on_failure(
     env: Mapping[str, Any] | None,
     host: Any = None,
 ) -> dict[str, Any]:
-    """Stop an unseated or losing successor through the same admitted stop door."""
+    """Stop an unseated or losing successor through the same admitted stop door with its oc_handoff.close_successor_on_failure origin."""
     import oc_seat
     try:
-        oc_seat.stop_session(successor_id, store=store, host=host, by=caller_id, env=env)
+        oc_seat.stop_session(
+            successor_id, store=store, host=host, by=caller_id, env=env,
+            entry_point="oc_handoff.close_successor_on_failure",
+        )
     except (StateRefused, StoreError, oc_backend.SeatError, RuntimeError) as exc:
         return {"closed_row": False, "close_error": f"{getattr(exc, 'code', type(exc).__name__)}: {exc}"}
     return {"closed_row": True, "close_error": None}
@@ -337,7 +354,14 @@ def execute_handoff(
                     )
                 if start_res.get("refused"):
                     try:
-                        oc_client.oc_interrupt(succ_id)
+                        oc_seat._stop_session_engine(
+                            "opencode",
+                            succ_id,
+                            None,
+                            store=target_store,
+                            entry_point="oc_handoff.successor_start_refused",
+                            requester={"kind": "verified_actor", "actor": caller_id},
+                        )
                     except Exception:  # noqa: BLE001
                         pass
                     raise oc_backend.SeatError(
@@ -347,7 +371,14 @@ def execute_handoff(
                     )
             except StateRefused as exc:
                 try:
-                    oc_client.oc_interrupt(succ_id)
+                    oc_seat._stop_session_engine(
+                        "opencode",
+                        succ_id,
+                        None,
+                        store=target_store,
+                        entry_point="oc_handoff.successor_start_refused",
+                        requester={"kind": "verified_actor", "actor": caller_id},
+                    )
                 except Exception:  # noqa: BLE001
                     pass
                 raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
@@ -426,6 +457,7 @@ def execute_handoff(
                     handoff_close_outgoing=True,
                     protected_proof=protected_proof,
                     catalog=eff_catalog,
+                    entry_point="oc_handoff.execute_handoff",
                     now=now,
                 )
                 closed_out_ans = target_room.session(caller_id, tx=tx, live=False)
@@ -449,13 +481,18 @@ def execute_handoff(
             else oc_seat.await_first_input_delivery(target_room, seat_res["seat_input"], succ_id)
         )
 
-        # ---- Step 6: Stop outgoing engine via Core I-8 (wait_for_no_passing + recorded engine stop)
-        state_sessions.wait_for_no_passing(target_store, session=caller_id)
+        # ---- Step 6: Stop outgoing engine via Core I-8 carrying seat's original stop receipt
+        outgoing_receipt = seat_res.get("stop_receipt")
+        if outgoing_receipt is None or outgoing_receipt["finish_mode"] == "immediate":
+            state_sessions.wait_for_no_passing(target_store, session=caller_id)
         _stop_engine_process(
             caller_id,
             outgoing_engine,
             generation=outgoing_closed_generation,
             host=host,
+            store=target_store,
+            stop_receipt=outgoing_receipt,
+            entry_point="oc_handoff.execute_handoff",
         )
 
         return {

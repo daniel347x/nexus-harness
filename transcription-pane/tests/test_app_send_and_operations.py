@@ -409,7 +409,13 @@ def test_close_press_uses_the_attested_core_act_or_its_own_name(app, engine_stor
     assert reply["session"] == CLOSE_SID and reply["changed"] is True
     row = stored_row(engine_store, CLOSE_SID)
     assert (row["live_state"], row["stop_act_generation"]) == ("stopped", 2)  # §4.1 act-stop mark
-    assert host_calls == [("close_session", {"session_id": CLOSE_SID, "generation": 2})]
+    assert host_calls == [("close_session", {
+        "session_id": CLOSE_SID, "generation": 2, "stop_id": reply["stop_id"],
+    })]
+    receipt = Room.over(engine_store).stop_receipt(reply["stop_id"])["data"]
+    assert (receipt["actor"], receipt["entry_point"]) == ("app:oc-manager-app", "app.close_press")
+    from engine.app.pairings import is_dan_door
+    assert is_dan_door(receipt["door"])
 
 
 def test_launch_manager_route_wires_f4_launch_manager_session(app, tmp_path, monkeypatch):

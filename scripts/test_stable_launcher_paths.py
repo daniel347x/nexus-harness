@@ -277,7 +277,7 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
                 None,
                 about="[ap:PROG01]",
                 name="Demo",
-                trigger="stop",
+                trigger="request",
                 brief="Brief",
                 by="ses_1",
                 clock=lambda: 1700000000.0,

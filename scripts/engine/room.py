@@ -897,10 +897,10 @@ def _is_paused(paused_until: Any, now: float) -> bool:
 #   id=engine-room@_project_session_core,
 #   slice_labels=opc-room-api,opc-data-map,
 #   kind=ast,
-#   comment=Project non-secret current session facts, including live state, activity and the single cause helper. Omit the six retired columns and binding secret; preserve immutable birth facts and the current last-stop note without reconstructing missing data.,
+#   comment=Project current non-secret session facts and the independent raw nullable explicit_closed marker. Keep covering kind/time/note/sequence verbatim and the single cause helper; omit six retired columns and the binding secret without reconstructing missing facts.,
 # ]
 def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
-    """Project all 55 non-secret session columns, including app_act, stop_note and the park columns; omit binding_sha256."""
+    """Project 53 current non-secret stored columns and ended_by_act; omit six retired columns and the binding secret."""
     return {
         "id": row["id"],
         "engine": row["engine"],
@@ -934,6 +934,7 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
         "live_state": row["live_state"],
         "last_activity_at": row["last_activity_at"],
         "stop_act_generation": row["stop_act_generation"],
+        "explicit_closed": row["explicit_closed"],
         "ended_by_act": state_sessions.ended_by_act(row),
         "engine_session_id": row["engine_session_id"],
         "program_kind": row["program_kind"],
@@ -2099,6 +2100,70 @@ class Room:
                     data["reason"] = f"generation {msg_gen} process is {proc_state} without a recorded drain"
         return self._answer(data=data)
 
+    @staticmethod
+    def _stop_receipt_data(row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        for name in ("target_witness", "requester", "boundary", "completion", "actuation", "result"):
+            raw = data.pop(f"{name}_json")
+            data[name] = json.loads(raw) if raw is not None else ([] if name == "actuation" else None)
+        return data
+
+    # @beacon[
+    #   id=engine-room@Room.stop_receipt,
+    #   slice_labels=opc-room-api,opc-session-lifecycle,opc-data-map,
+    #   kind=ast,
+    #   comment=Read one Core stop receipt by its exact stop ID, decoding immutable admission and separate boundary, native completion, attempts and result evidence. Never reinterpret a receipt as covering outcome or process exit.,
+    # ]
+    @_query
+    def stop_receipt(self, stop_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """Read retained stop provenance and observed effects through the single Room path."""
+        key = _non_empty_str(stop_id, "stop_id")
+        rows = self._sql_read("SELECT * FROM session_stop_receipts WHERE stop_id = ?", (key,), tx=tx)
+        if not rows:
+            return self._answer(error=("not_found", f"stop receipt not found: {key}"))
+        return self._answer(data=self._stop_receipt_data(rows[0]))
+
+    # @beacon[
+    #   id=engine-room@Room.stop_receipts,
+    #   slice_labels=opc-room-api,opc-session-lifecycle,opc-data-map,
+    #   kind=ast,
+    #   comment=Keyset-page one exact target's retained Core stop history or indexed native pending cohort. Original generation witnesses survive resume and purge; pending means missing effect evidence, never successful completion.,
+    # ]
+    @_query
+    def stop_receipts(
+        self, session_id: str, *, pending: bool = False, generation: int | None = None,
+        limit: int = 200, cursor: str | None = None, tx: Any = None,
+    ) -> dict[str, Any]:
+        """Read a target's history without scanning unrelated sessions or native spools."""
+        sid = _non_empty_str(session_id, "session_id")
+        size = _limit(limit)
+        after = _uncursor("stop_receipts", cursor)
+        clauses, args = ["session_id = ?"], [sid]
+        if pending:
+            clauses += [
+                "engine IN ('claude', 'antigravity')",
+                "finish_mode = 'after_turn'", "result_json IS NULL",
+            ]
+        if generation is not None:
+            clauses.append("generation = ?")
+            args.append(generation)
+        if after is not None:
+            if not isinstance(after, list) or len(after) != 2:
+                raise ValueError("invalid stop receipt cursor")
+            clauses.append("(recorded_at, stop_id) > (?, ?)")
+            args += after
+        rows = self._sql_read(
+            "SELECT * FROM session_stop_receipts WHERE " + " AND ".join(clauses)
+            + " ORDER BY recorded_at, stop_id LIMIT ?",
+            (*args, size + 1), tx=tx,
+        )
+        more = len(rows) > size
+        rows = rows[:size]
+        next_cursor = _cursor("stop_receipts", [rows[-1]["recorded_at"], rows[-1]["stop_id"]]) if more else None
+        return self._answer(
+            items=[self._stop_receipt_data(row) for row in rows], more=more, cursor=next_cursor,
+        )
+
     # @beacon[
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,opc-opencode-sessions,
@@ -2765,13 +2830,13 @@ class Room:
     #   id=engine-room@Room.manager_pills,
     #   slice_labels=opc-room-api,opc-data-map,opc-manager,
     #   kind=ast,
-    #   comment=One snapshot selects running Manager roles, five newest non-purged stopped primary Managers and every non-purged sub-session before full projection, with one OpenCode active observation. Exact seat readers supply primary identity/number and the parent index supplies label-only sibling metadata; no inferred close or creation-time recency.,
+    #   comment=One snapshot selects R union T union U before full projection: running Manager roles, five recent non-purged stopped primary Managers and non-purged manager_sub rows with explicit_closed NULL. Exclude closed subs globally even if resumed. Preserve one OpenCode active read, exact primary facts and label-only siblings including closed rows; no inferred close or creation-time recency.,
     # ]
     @_query
     def manager_pills(
         self, *, roles: Sequence[str], tx: Any = None, live: bool = True,
     ) -> dict[str, Any]:
-        """R union T union U; until the explicit-close fact exists, U retains every non-purged sub-session."""
+        """R union T union U, excluding explicitly closed sub-sessions globally before projection."""
         if isinstance(roles, (str, bytes)):
             raise ValueError("roles must be a sequence of role names")
         selected_roles = list(dict.fromkeys(_non_empty_str(role, "role") for role in roles))
@@ -2812,9 +2877,10 @@ class Room:
                 "WHERE live_state = 'running' AND engine IN ('claude', 'opencode', 'antigravity') "
                 "AND role IN (SELECT value FROM json_each(?)) "
                 "UNION SELECT id FROM recent_primary "
-                "UNION SELECT id FROM sessions WHERE role = 'manager_sub' "
+                "UNION SELECT id FROM sessions WHERE role = 'manager_sub' AND explicit_closed IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM purges WHERE target = sessions.id AND state = 'purged')"
                 ") SELECT s.* FROM selected JOIN sessions AS s ON s.id = selected.id "
+                "WHERE (s.role IS NOT 'manager_sub' OR s.explicit_closed IS NULL) "
                 "ORDER BY (s.id = ?) DESC, s.last_activity_at DESC, s.id DESC",
                 (json.dumps(selected_roles), primary), tx=reader,
             )

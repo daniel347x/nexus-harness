@@ -1025,17 +1025,20 @@ class _LazyFactoryWF:
 
 
 def _room_close(room: Room, a: dict, *, env=None, host=None) -> dict:
+    """Declare administrative close through the shared Core stop door with its oc_room.close origin, never direct SQL."""
     import oc_backend
     import oc_seat
 
     try:
-        # The CLI close spelling uses the one idempotent stop door.
+        # This explicit CLI act opts in; automatic callers keep the door's false default.
         res = oc_seat.stop_session(
             a["target"],
             store=room.store,
             room=room,
             host=host,
             env=env,
+            explicit_close=True,
+            entry_point="oc_room.close",
         )
     except RuntimeError as exc:
         raise oc_backend.SeatError(

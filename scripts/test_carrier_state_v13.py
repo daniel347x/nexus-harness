@@ -106,14 +106,19 @@ def test_v13_preserves_all_messages_columns_indexes_rows_ids_and_four_child_keys
             table: [tuple(row) for row in store.read(f"SELECT * FROM {table}")]
             for table in ("session_supervision", "unit_notices", "backup_deadlines")
         }
-        assert state_schema.ensure(store) == 17
-        assert store_module.SCHEMA_CODE_VERSIONS["state"] == (17, "kept")
-        assert _row(store) == (17, 17, 17)
+        assert state_schema.ensure(store) == 19
+        assert store_module.SCHEMA_CODE_VERSIONS["state"] == (19, "kept")
+        assert _row(store) == (19, 19, 19)
         assert [tuple(row) for row in store.read("PRAGMA table_xinfo(messages)")] == before_columns
         assert [tuple(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == before_rows
         assert [
             row for row in _inventory(store, except_messages=True) if row[2] != "sessions"
-        ] == before_non_session_inventory
+        ] == sorted(before_non_session_inventory + [
+            ("table", "session_stop_receipts", "session_stop_receipts", state_schema.STATE_SCHEMA[17][0]),
+            ("index", "sqlite_autoindex_session_stop_receipts_1", "session_stop_receipts", None),
+            ("index", "idx_session_stop_receipts_history", "session_stop_receipts", state_schema.STATE_SCHEMA[17][1]),
+            ("index", "idx_session_stop_receipts_pending", "session_stop_receipts", state_schema.STATE_SCHEMA[17][2]),
+        ])
         assert len(before_columns) == 36
         assert len(store.read("PRAGMA index_list(messages)")) == 12
         assert sum(
@@ -127,7 +132,7 @@ def test_v13_preserves_all_messages_columns_indexes_rows_ids_and_four_child_keys
         assert store.read("PRAGMA foreign_keys")[0][0] == 1
         trace = []
         store.db.set_trace_callback(trace.append)
-        assert state_schema.ensure(store) == 17
+        assert state_schema.ensure(store) == 19
         store.db.set_trace_callback(None)
         assert trace == []
 
@@ -135,8 +140,8 @@ def test_v13_preserves_all_messages_columns_indexes_rows_ids_and_four_child_keys
 def test_fresh_store_accepts_internal_away_but_mail_sendable_kinds_do_not_change():
     assert "away" in messages.VALID_MESSAGE_KINDS
     with Store.memory() as store:
-        # Lifecycle steps 14-16 and the additive close carrier step 17 are current.
-        assert state_schema.ensure(store) == 17
+        # Preserve lifecycle, close, and receipt steps, then run step 19 backfill.
+        assert state_schema.ensure(store) == 19
         with store.write("state") as tx:
             row, inserted = messages.insert_message(
                 tx, key="carrier-kind-test", kind="away", sender="engine", to="role:primary",
@@ -154,12 +159,12 @@ def test_fresh_store_accepts_internal_away_but_mail_sendable_kinds_do_not_change
     assert "away" in entry["moment"] and "internal" in entry["moment"] and "ManagerAway" in entry["moment"]
 
 
-# State floors 17/17 retain the carrier's prior-version refusal proof.
+# State writer 19 / reader 19 floors retain the carrier's prior-version refusal proof.
 @pytest.mark.parametrize("old_version", [9, 10, 11, 12, 13, 14, 15])
 def test_v13_fences_every_pre13_reader_and_writer(tmp_path, monkeypatch, old_version):
     path = tmp_path / "private.sqlite3"
     with Store.open(path, create=True) as store:
-        assert state_schema.ensure(store) == 17
+        assert state_schema.ensure(store) == 19
     monkeypatch.setitem(store_module.SCHEMA_CODE_VERSIONS, "state", (old_version, "kept"))
     with pytest.raises(StaleBuildError):
         Store.reader(path, raise_on_stale=True)
@@ -347,7 +352,7 @@ def test_schema_apply_receipt_uses_durable_readback_not_ensure_return(tmp_path, 
         None if mode == "unreadable"
         else [12, 12, 12] if mode == "rollback"
         else [13, 13, 13] if mode == "rollback_v13"
-        else [target_version, target_version, target_version]
+        else [target_version, state_schema.MIN_WRITER_VERSION, state_schema.MIN_READER_VERSION]
     )
     assert receipt["row"] == expected_row
     assert receipt["foreign_keys"] == (None if mode == "unreadable" else 1)

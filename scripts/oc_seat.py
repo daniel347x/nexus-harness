@@ -1881,7 +1881,14 @@ def _start_engine_session(
                     failure = str(exc)
                 if failure is not None:
                     try:
-                        oc_client.oc_interrupt(new_id)
+                        _stop_session_engine(
+                            "opencode",
+                            new_id,
+                            None,
+                            store=store,
+                            entry_point="oc_seat.start_instruction_entry_failed",
+                            requester={"kind": "verified_actor", "actor": caller_id} if caller_id else None,
+                        )
                     except Exception:  # Best effort only; the native session has no managed row or M1.
                         pass
                     detail = (
@@ -1972,7 +1979,14 @@ def _start_engine_session(
                     detail=res.get("message"),
                 )
             try:
-                oc_client.oc_interrupt(new_id)
+                _stop_session_engine(
+                    "opencode",
+                    new_id,
+                    None,
+                    store=store,
+                    entry_point="oc_seat.start_refused",
+                    requester={"kind": "verified_actor", "actor": caller_id} if caller_id else None,
+                )
             except Exception:  # noqa: BLE001 — best-effort interrupt of refused OpenCode session
                 pass
             err = oc_backend.SeatError(
@@ -2152,8 +2166,10 @@ class EngineStopFailed(RuntimeError):
             self.code = "malformed_close_reply"
 
 
-def _validate_native_stop_result(engine: str, sid: str, res: Any) -> None:
-    """Require a structured `close_task.stop_generation` success reply; raise EngineStopFailed visibly otherwise."""
+def _validate_native_stop_result(
+    engine: str, sid: str, res: Any, *, stop_receipt: Mapping[str, Any] | None = None,
+) -> None:
+    """Accept real native success or this exact requested deferred receipt; preserve failures."""
     if not isinstance(res, Mapping):
         raise EngineStopFailed(
             f"{engine} engine stop failed for {sid} "
@@ -2162,6 +2178,12 @@ def _validate_native_stop_result(engine: str, sid: str, res: Any) -> None:
             detail=res,
         )
     status = res.get("status")
+    if (
+        status == "deferred" and stop_receipt is not None
+        and stop_receipt["finish_mode"] == "after_turn"
+        and res.get("stop_id") == stop_receipt["stop_id"]
+    ):
+        return
     if status in ("already_absent", "orphans_ended"):
         return
     code = res.get("code")
@@ -2179,28 +2201,90 @@ def _validate_native_stop_result(engine: str, sid: str, res: Any) -> None:
     raise error
 
 
-def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host: Any = None) -> Any:
-    """Stop the recorded engine after its act-stop mark; preserve structured stop failures without changing lifecycle facts."""
+# @beacon[
+#   id=oc-seat@_stop_session_engine,
+#   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,
+#   kind=ast,
+#   comment=The shared post-commit actuator carries the original Core stop receipt or records an existing native-only origin, then calls the engine owner once. Exact OpenCode self-close records no abort; native deferred replies are accepted only for the bound receipt ID. Native signal evidence remains host-owned.,
+# ]
+def _stop_session_engine(
+    engine: str, sid: str, generation: int | None, *, host: Any = None,
+    store: Store | None = None, stop_receipt: Mapping[str, Any] | None = None,
+    entry_point: str = "oc_seat._stop_session_engine",
+    requester: Mapping[str, Any] | None = None,
+) -> Any:
+    """Carry immutable provenance to the native owner; OpenCode self-close never aborts."""
+    if engine not in ("opencode", "claude", "antigravity"):
+        raise RuntimeError(f"cannot stop session {sid}: unsupported engine {engine!r}")
+    active_store = store if (store is not None and hasattr(store, "write")) else None
+    if active_store is not None and stop_receipt is None:
+        answer = Room.over(active_store).session(sid, live=False)
+        row = answer["data"] if answer.get("ok") else None
+        witness = (
+            {key: row[key] for key in ("pid", "pid_start", "boot_id", "run_scope", "spool")}
+            if row is not None and engine != "opencode" and row["generation"] == generation else None
+        )
+        stop_receipt = state_sessions._record_native_stop(
+            active_store, session=sid, engine=engine, generation=generation,
+            entry_point=entry_point, target_witness=witness, requester=requester,
+        )
+    return _actuate_session_engine(
+        engine, sid, generation, host=host, store=active_store, stop_receipt=stop_receipt,
+    )
+
+
+def _actuate_session_engine(
+    engine: str, sid: str, generation: int | None, *, host: Any,
+    store: Store | None, stop_receipt: Mapping[str, Any] | None,
+) -> Any:
+    """Perform the existing transport once; native signal evidence stays with the host."""
+    if stop_receipt is not None:
+        generation = stop_receipt["generation"]
     if engine == "opencode":
+        if stop_receipt is not None and stop_receipt["finish_mode"] == "after_turn":
+            result = {"status": "no_abort", "engine": engine}
+            if store is not None:
+                with store.write("state") as tx:
+                    state_sessions.record_stop_actuation(tx, stop_receipt["stop_id"], result=result)
+            return result
+        if store is not None and stop_receipt is not None:
+            with store.write("state") as tx:
+                state_sessions.record_stop_actuation(
+                    tx, stop_receipt["stop_id"],
+                    event={"kind": "http", "state": "attempted", "action": "abort", "session_id": sid},
+                )
         try:
             res = oc_client.oc_interrupt(sid)
         except Exception as exc:  # noqa: BLE001 — the act stays durable; surface stop failure without changing lifecycle facts
+            if store is not None and stop_receipt is not None:
+                with store.write("state") as tx:
+                    state_sessions.record_stop_actuation(
+                        tx, stop_receipt["stop_id"],
+                        event={"kind": "http", "state": "observed", "outcome": "not_known",
+                               "error": f"{type(exc).__name__}: {exc}"},
+                    )
             raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP error): {exc}") from exc
         if not (isinstance(res, tuple) and len(res) == 2):
             raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP invalid): {res!r}")
         status, body = res
+        if store is not None and stop_receipt is not None:
+            with store.write("state") as tx:
+                state_sessions.record_stop_actuation(
+                    tx, stop_receipt["stop_id"], result={"http_status": status, "body": body},
+                )
         if not (isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300):
             raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP {status}): {body}")
         return res
+    stop_extra = {"stop_id": stop_receipt["stop_id"]} if stop_receipt is not None else {}
     if engine == "claude":
         conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-        res = conn.call("close_session", session_id=sid, generation=generation)
-        _validate_native_stop_result("claude", sid, res)
+        res = conn.call("close_session", session_id=sid, generation=generation, **stop_extra)
+        _validate_native_stop_result("claude", sid, res, stop_receipt=stop_receipt)
         return res
     if engine == "antigravity":
         conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-        res = conn.call("antigravity", operation="close", session_id=sid, generation=generation)
-        _validate_native_stop_result("antigravity", sid, res)
+        res = conn.call("antigravity", operation="close", session_id=sid, generation=generation, **stop_extra)
+        _validate_native_stop_result("antigravity", sid, res, stop_receipt=stop_receipt)
         return res
     raise RuntimeError(f"cannot stop session {sid}: unsupported engine {engine!r}")
 
@@ -2677,6 +2761,7 @@ def dispatch_two_tx(
                                 env=env,
                                 attested_actor=True,
                                 door=door,
+                                entry_point="oc_seat.dispatch_sealed_cleanup",
                                 now=now,
                             )
                         elif attested_job_start:
@@ -2686,6 +2771,7 @@ def dispatch_two_tx(
                                 session=sealed_sid,
                                 env=env,
                                 attested_actor=True,
+                                entry_point="oc_seat.dispatch_sealed_cleanup",
                                 now=now,
                             )
                         else:
@@ -2695,6 +2781,7 @@ def dispatch_two_tx(
                                 session=sealed_sid,
                                 by=caller_id,
                                 env=env,
+                                entry_point="oc_seat.dispatch_sealed_cleanup",
                                 now=now,
                             )
                 except StateRefused as close_exc:
@@ -2953,42 +3040,55 @@ def dispatch_two_tx(
     except StateRefused as exc:
         close_note = ""
         close_gen: int | None = None
+        close_receipt: Mapping[str, Any] | None = None
         try:
             with store.write(park_write_modules()) as close_tx:
                 if attested_app_start:
-                    state_sessions.mark_stopped(
+                    closed_res = state_sessions.mark_stopped(
                         close_tx,
                         cause="act",
                         session=sid,
                         env=env,
                         attested_actor=True,
                         door=door,
+                        entry_point="oc_seat.dispatch_tx2_refusal",
                         now=now,
                     )
                 elif attested_job_start:
-                    state_sessions.mark_stopped(
+                    closed_res = state_sessions.mark_stopped(
                         close_tx,
                         cause="act",
                         session=sid,
                         env=env,
                         attested_actor=True,
+                        entry_point="oc_seat.dispatch_tx2_refusal",
                         now=now,
                     )
                 else:
-                    state_sessions.mark_stopped(
+                    closed_res = state_sessions.mark_stopped(
                         close_tx,
                         cause="act",
                         session=sid,
                         by=caller_id,
                         env=env,
+                        entry_point="oc_seat.dispatch_tx2_refusal",
                         now=now,
                     )
+                close_receipt = closed_res.get("stop_receipt")
                 closed_ans = room.session(sid, tx=close_tx, live=False)
                 if not closed_ans["ok"]:
                     raise StateRefused(closed_ans["code"], closed_ans["message"])
                 close_gen = closed_ans["data"]["generation"]
             state_sessions.wait_for_no_passing(store, session=sid)
-            _stop_session_engine(engine, sid, close_gen, host=host)
+            _stop_session_engine(
+                engine,
+                sid,
+                close_gen,
+                host=host,
+                store=store,
+                stop_receipt=close_receipt,
+                entry_point="oc_seat.dispatch_tx2_refusal",
+            )
         except (StateRefused, oc_backend.SeatError) as close_exc:
             if getattr(close_exc, "code", None) != "already_closed":
                 msg_txt = getattr(close_exc, "message", str(close_exc))
@@ -3294,20 +3394,34 @@ def launch_manager_session(
                     env=env,
                     attested_actor=True,
                     door=door,
+                    entry_point="oc_seat.launch_manager_tx2_refusal",
                 )
             else:
                 close_gen: int | None = None
+                failed_rec: dict[str, Any] = {}
                 with store.write(park_write_modules()) as close_tx:
                     state_sessions.close_failed_start(
                         close_tx,
                         session=sid,
                         before_process_ran=False,
+                        entry_point="oc_seat.launch_manager_tx2_refusal",
+                        requester={"kind": "verified_actor", "actor": sender_actor} if sender_actor else None,
+                        receipt_out=failed_rec,
                         now=now,
                     )
                     closed_ans = room.session(sid, tx=close_tx, live=False)
                     if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
                         close_gen = (closed_ans.get("data") or {}).get("generation")
-                _stop_session_engine(engine, sid, close_gen, host=host)
+                _stop_session_engine(
+                    engine,
+                    sid,
+                    close_gen,
+                    host=host,
+                    store=store,
+                    stop_receipt=failed_rec.get("stop_receipt"),
+                    entry_point="oc_seat.launch_manager_tx2_refusal",
+                    requester={"kind": "verified_actor", "actor": sender_actor} if sender_actor else None,
+                )
         except (StateRefused, oc_backend.SeatError) as close_exc:
             if getattr(close_exc, "code", None) != "already_closed":
                 msg_txt = getattr(close_exc, "message", str(close_exc))
@@ -3750,6 +3864,7 @@ def _run_opencode_self_fork(
     }
     write_mod = state_pkg.start_write_modules()
     race_refused: dict[str, Any] | None = None
+    fork_stop_receipt: Mapping[str, Any] | None = None
     open_fork_ids: list[str] = []
     with store.write(write_mod) as tx:
         # Check Manager count race inside step 4 transaction as well as inside X1 fillers.
@@ -3787,14 +3902,30 @@ def _run_opencode_self_fork(
                 env=env,
             )
             if not res_closed.get("refused"):
-                state_sessions.close_failed_start(tx, session=new_id)
+                failed_fork: dict[str, Any] = {}
+                state_sessions.close_failed_start(
+                    tx,
+                    session=new_id,
+                    entry_point="oc_seat.self_fork_authority_lost",
+                    requester={"kind": "verified_actor", "actor": caller_id},
+                    receipt_out=failed_fork,
+                )
+                fork_stop_receipt = failed_fork.get("stop_receipt")
             race_refused = {"refused": True, "code": exc.code, "message": exc.message}
         else:
             if res.get("refused"):
                 race_refused = res
             elif count_exceeded:
                 # Close the newly inserted row in the same transaction so two concurrent Manager forks cannot both stay open.
-                state_sessions.mark_stopped(tx, session=new_id, cause="act", by=caller_id, env=env)
+                limit_res = state_sessions.mark_stopped(
+                    tx,
+                    session=new_id,
+                    cause="act",
+                    by=caller_id,
+                    env=env,
+                    entry_point="oc_seat.self_fork_limit",
+                )
+                fork_stop_receipt = limit_res.get("stop_receipt")
                 race_refused = {
                     "refused": True,
                     "code": "fork_limit",
@@ -3817,7 +3948,15 @@ def _run_opencode_self_fork(
             detail=race_refused.get("message"),
         )
         try:
-            oc_client.oc_interrupt(new_id)
+            _stop_session_engine(
+                "opencode",
+                new_id,
+                None,
+                store=store,
+                stop_receipt=fork_stop_receipt,
+                entry_point="oc_seat.self_fork_refused",
+                requester={"kind": "verified_actor", "actor": caller_id},
+            )
         except Exception:  # noqa: BLE001 — best-effort interrupt of refused native fork
             pass
         raise oc_backend.SeatError(
@@ -4889,7 +5028,20 @@ def cmd_quick(
         _close_if_owned(target_store, owned)
 
 
-def _stopped_stop_guard(sid: str, sess: Mapping[str, Any], conn: Any) -> None:
+# @beacon[
+#   id=oc-seat@_stopped_stop_guard,
+#   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Retry an alive stopped native generation once before resume with its own native_act receipt (oc_seat.resume_stop_guard origin and verified resume requester, never joining an arbitrary latest receipt). Preserve immediate drain enforcement and refusal semantics.,
+# ]
+def _stopped_stop_guard(
+    sid: str,
+    sess: Mapping[str, Any],
+    conn: Any,
+    *,
+    store: Store | None = None,
+    requester: Mapping[str, Any] | None = None,
+) -> None:
     """Preserve the native drain invariant: retry an alive stopped generation once before resume."""
     engine = sess["engine"]
     process = sess.get("process")
@@ -4901,7 +5053,15 @@ def _stopped_stop_guard(sid: str, sess: Mapping[str, Any], conn: Any) -> None:
             f"stopped session {sid!r} process is {process!r}; nothing retried or resumed",
         )
     try:
-        _stop_session_engine(engine, sid, sess.get("generation"), host=conn)
+        _stop_session_engine(
+            engine,
+            sid,
+            sess.get("generation"),
+            host=conn,
+            store=store,
+            entry_point="oc_seat.resume_stop_guard",
+            requester=requester,
+        )
     except RuntimeError as exc:
         raise StateRefused(
             "session_stopped",
@@ -4918,7 +5078,7 @@ def _resume_opencode(
     host: Any,
     caller: str | None,
 ) -> dict[str, Any]:
-    """Admit a stopped OpenCode session through Core mark_running and its bound X1 resume gate."""
+    """Admit a stopped or reconciled-running act-stopped OpenCode session through Core mark_running and its bound X1 resume gate."""
     program = sess.get("program")
     if program is not None:
         prog = _require_room_program(room, program)
@@ -4941,7 +5101,7 @@ def _resume_opencode(
 #   id=oc-seat@resume_session,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Preserve the three-caller resume authority, Dan door, model admission and native drain proof. Refuse purged deletion, and login failover of a stopped row; ordinary stopped sessions resume through next_generation or OpenCode mark_running with bound cap admission. No park or close-flag wall remains.,
+#   comment=Preserve the three-caller resume authority, Dan door, model admission and native drain proof. Refuse purged deletion and login failover of a stopped row; Claude/Neon resume through next_generation, and explicit OpenCode resume admits both live_state == 'stopped' and reconciled-running ended_by_act == True rows into _resume_opencode -> mark_running(reconcile=False) clearing stop_act_generation = NULL, while ordinary running OpenCode rows still refuse not_offered.,
 # ]
 def resume_session(
     sid: str,
@@ -5161,7 +5321,7 @@ def resume_session(
             raise StateRefused("session_deleted", f"session {sid!r} is deleted")
         # Only after authority: OpenCode resumes its roster state, not a native generation.
         if engine == "opencode":
-            if not stopped:
+            if not stopped and not sess.get("ended_by_act"):
                 detail = f"session {sid!r} runs on opencode which has no generation resume"
                 _record_seat_refusal(
                     target_store,
@@ -5327,7 +5487,13 @@ def resume_session(
         exp_gen = sess.get("generation") if expect_generation is None else expect_generation
         conn = host if host is not None else oc_backend.connect(require_seats=(engine == "claude"), wait=True)
         if stopped:
-            _stopped_stop_guard(sid, sess, conn)
+            _stopped_stop_guard(
+                sid,
+                sess,
+                conn,
+                store=target_store,
+                requester={"kind": "verified_actor", "actor": caller_actor} if caller_actor else None,
+            )
         if engine == "claude":
             rpc_params: dict[str, Any] = {
                 "execution_id": sid,
@@ -5472,7 +5638,7 @@ def escalate_unsettled(
 #   id=oc-seat@stop_session,
 #   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=The one idempotent stop door: preserve close authority and the App Dan door, commit Core mark_stopped cause act with X22 and read Room.session(sid, tx=tx, live=False) in the same transaction so the committed generation is stopped after wait_for_no_passing. Structured unsettled outcomes file one keyed Desk item and return without retrying or refusing an unknown process.,
+#   comment=The one admitted stop door preserves authority, App Dan door and independent administrative intent, returning the Core receipt ID and original target. Immediate effects settle passing Mail; exact self-close registers deferred native completion or OpenCode no abort without blocking its own final turn. Preserve real unsettled Desk results and covering meanings.,
 # ]
 def stop_session(
     sid: str,
@@ -5484,8 +5650,10 @@ def stop_session(
     attested_actor: bool = False,
     door: str | None = None,
     by: str | None = None,
+    explicit_close: bool = False,
+    entry_point: str = "oc_seat.stop_session",
 ) -> dict[str, Any]:
-    """Commit one act-stop mark, then always call the engine's stop actuator."""
+    """Commit one admitted receipt; register self-close without waiting for its native end."""
     from engine.app.pairings import is_dan_door
 
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
@@ -5506,6 +5674,8 @@ def stop_session(
                 stopped = state_sessions.mark_stopped(
                     tx, session=sid, cause="act", by=by, env=env,
                     attested_actor=attested_actor, door=door,
+                    explicit_close=explicit_close,
+                    entry_point=entry_point,
                 )
                 stopped_ans = target_room.session(sid, tx=tx, live=False)
                 if (
@@ -5543,8 +5713,17 @@ def stop_session(
         except StateRefused as exc:
             raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
         engine = sess["engine"]
-        state_sessions.wait_for_no_passing(target_store, session=sid)
-        generation = sess.get("generation")
+        stop_receipt = stopped.get("stop_receipt")
+        if stop_receipt is None:
+            stop_receipt = state_sessions._record_native_stop(
+                target_store, session=sid, engine=engine, generation=sess.get("generation"),
+                entry_point=entry_point,
+                target_witness={key: sess[key] for key in ("pid", "pid_start", "boot_id", "run_scope", "spool")}
+                if engine != "opencode" else None,
+            )
+        if stop_receipt["finish_mode"] == "immediate":
+            state_sessions.wait_for_no_passing(target_store, session=sid)
+        generation = stop_receipt["generation"]
         status = (
             "already_stopped" if not stopped["changed"] and (
                 engine == "opencode" or sess.get("process") == "gone" or sess.get("purge_state") == "purged"
@@ -5552,7 +5731,10 @@ def stop_session(
         )
         desk_item = None
         try:
-            stop_result = _stop_session_engine(engine, sid, generation, host=host)
+            stop_result = _stop_session_engine(
+                engine, sid, generation, host=host, store=target_store,
+                stop_receipt=stop_receipt, entry_point=entry_point,
+            )
         except EngineStopFailed as exc:
             if exc.status not in ("close_stuck", "scope_stop_failed", "not_known"):
                 raise
@@ -5567,8 +5749,12 @@ def stop_session(
             "engine": engine,
             "generation": generation,
             "changed": stopped["changed"],
+            "explicit_closed": sess["explicit_closed"],
+            "explicit_close_recorded": stopped["explicit_close_recorded"],
             "status": status,
             "stop_result": stop_result,
+            "stop_id": stop_receipt["stop_id"],
+            "finish_mode": stop_receipt["finish_mode"],
             **({"desk_item": desk_item} if desk_item is not None else {}),
         }
     finally:
@@ -5579,7 +5765,7 @@ def stop_session(
 #   id=oc-seat@cmd_close,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=CLI close spelling delegates to the one stop_session door; an idempotent or Desk-filed unsettled stop reports its status, receipt fields and Desk key while exiting zero, and authority or transport failures remain visible.,
+#   comment=CLI close declares explicit administrative intent and its code origin at the shared stop door. Exact self-close can return a bound deferred receipt without terminating its final tool; idempotent, unsettled Desk and authority outcomes retain their meanings and coverage stays independent.,
 # ]
 def cmd_close(
     a: argparse.Namespace,
@@ -5591,7 +5777,7 @@ def cmd_close(
     attested_actor: bool = False,
     door: str | None = None,
 ) -> int:
-    """Stop session S through the one stop door."""
+    """Explicitly close session S through the one stop door without authoring coverage."""
     try:
         res = stop_session(
             a.sid,
@@ -5601,6 +5787,8 @@ def cmd_close(
             env=env,
             attested_actor=attested_actor,
             door=door,
+            explicit_close=True,
+            entry_point="oc_seat.cmd_close",
         )
     except RuntimeError as exc:
         print(f"❌ engine_stop_failed: {exc}", file=sys.stderr)
@@ -5698,7 +5886,7 @@ def cmd_state(
 #   id=oc-seat@cmd_info,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Project declared Room.session fields including current stop_note, row, live_context and last_turn_outcome for exact PK S, refusing a missing row without prefix resolution; optional tail remains live display only and is never stored.,
+#   comment=Project declared Room.session fields including independent explicit_closed, unchanged covering kind/time/note, row, live_context and last_turn_outcome for exact PK S. Refuse missing rows without prefix resolution; optional tail is live display only.,
 # ]
 def cmd_info(
     a: argparse.Namespace,
@@ -5708,7 +5896,7 @@ def cmd_info(
     host: Any = None,
     live: bool = True,
 ) -> int:
-    """Display declared Room.session(S) fields (incl. live_context and last_turn_outcome) and optional --tail N engine reply."""
+    """Display independent close and covering facts from Room.session(S), plus optional live tail."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
         sess = _require_room_session(target_room, a.sid, live=live)
@@ -5736,6 +5924,7 @@ def cmd_info(
             "stopped_at": sess.get("stopped_at"),
             "stop_note": sess.get("stop_note"),
             "covered_seq": sess.get("covered_seq"),
+            "explicit_closed": sess.get("explicit_closed"),
         }
         tail_n = int(getattr(a, "tail", 0) or 0)
         tail_text = None

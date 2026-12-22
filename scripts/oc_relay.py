@@ -2022,7 +2022,7 @@ class Runtime:
     #   id=oc-relay@Runtime.start_stage,
     #   slice_labels=opc-relay-series,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Crash-traced stage start: recover by M1 key, choose once, and obtain all six cast launch fields through prepare_launch_inputs on every engine before the admitted dispatch. Preserve explicit stage role/row, program authority and ring, authoritative M1 readback, race-loss close and CAS attachment of only M1's target.,
+    #   comment=Crash-traced stage start: recover by M1 key, choose once, and obtain all six cast launch fields through prepare_launch_inputs on every engine before the admitted dispatch. Preserve explicit stage role/row, program authority and ring, authoritative M1 readback, race-loss close using the oc_relay.start_stage stop provenance, and CAS attachment of only M1's target.,
     # ]
     def start_stage(
         self,
@@ -2040,7 +2040,7 @@ class Runtime:
         agent: str | None = None,
         row: str | None = None,
     ) -> dict[str, Any]:
-        """Start or recover one relay stage by unique M1 key and CAS-attach ONLY M1's stored target."""
+        """Start or recover one relay stage by unique M1 key and CAS-attach ONLY M1's stored target; race loss closes with oc_relay.start_stage provenance."""
         import oc_backend
         import oc_seat
         import oc_seat_posture
@@ -2138,7 +2138,10 @@ class Runtime:
 
         # Overlapping steps (15-s15:71): if our start lost the unique-key race, attach nothing and close own session.
         if not dispatched.get("deduped") and started_sid != m1_target:
-            oc_seat.stop_session(started_sid, store=store, room=room, host=self.host, env=self.env)
+            oc_seat.stop_session(
+                started_sid, store=store, room=room, host=self.host, env=self.env,
+                entry_point="oc_relay.start_stage",
+            )
             return {
                 "session": m1_target,
                 "m1_message_id": m1_id,
@@ -2292,11 +2295,14 @@ class Runtime:
         return canonical_mid
 
     def close_stage_session(self, sid: str, *, run: RelayRun | None = None) -> dict[str, Any]:
-        """Stop one stage session through the one stop door."""
+        """Stop one stage session through the one stop door with its oc_relay.close_stage_session provenance."""
         import oc_seat
 
         store, room = self._store_and_room(run)
-        return oc_seat.stop_session(sid, store=store, room=room, host=self.host, env=self.env)
+        return oc_seat.stop_session(
+            sid, store=store, room=room, host=self.host, env=self.env,
+            entry_point="oc_relay.close_stage_session",
+        )
 
     def run_claim(self, item: dict, git: Evidence, worktree: str, *, own_outputs=False, on_run=None) -> Evidence:
         if git.status != "available" or not git.value.get("head"):

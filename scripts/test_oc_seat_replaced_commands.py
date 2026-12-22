@@ -348,6 +348,7 @@ def test_info_shows_declared_fields_only(tmp_path, capsys):
             "parent",
             "model",
             "requested_model",
+            "row",
             "generation",
             "process",
             "turn",
@@ -355,10 +356,14 @@ def test_info_shows_declared_fields_only(tmp_path, capsys):
             "context_window",
             "context_at",
             "shows",
-            "close_requested_at",
+            "live_state",
+            "live_context",
+            "last_turn_outcome",
             "stop_kind",
             "stopped_at",
+            "stop_note",
             "covered_seq",
+            "explicit_closed",
         }
         assert set(payload.keys()) == expected_keys
         assert payload["id"] == "cc-info-001"
@@ -425,7 +430,10 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
             host=host,
             env=env,
         ) == 0
-        assert host.calls == [("close_session", {"session_id": "ses_actually_claude", "generation": 3})]
+        assert host.calls == [("close_session", {
+            "session_id": "ses_actually_claude", "generation": 3,
+            "stop_id": room.stop_receipts("ses_actually_claude")["items"][0]["stop_id"],
+        })]
         closed_claude = room.session("ses_actually_claude", live=False)["data"]
         assert (closed_claude["live_state"], closed_claude["ended_by_act"]) == ("stopped", True)
 
@@ -437,7 +445,10 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
             host=host,
             env=env,
         ) == 0
-        assert host.calls == [("antigravity", {"operation": "close", "session_id": "cc-actually-neon", "generation": 2})]
+        assert host.calls == [("antigravity", {
+            "operation": "close", "session_id": "cc-actually-neon", "generation": 2,
+            "stop_id": room.stop_receipts("cc-actually-neon")["items"][0]["stop_id"],
+        })]
         closed_neon = room.session("cc-actually-neon", live=False)["data"]
         assert (closed_neon["live_state"], closed_neon["ended_by_act"]) == ("stopped", True)
     finally:

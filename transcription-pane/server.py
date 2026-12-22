@@ -2904,7 +2904,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@close_press,
     #   slice_labels=opc-pane,opc-app-surface,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Dan's explicit close door (spec [ap:40QKKD] §4.1): delegates strictly to the one idempotent stop door oc_seat.stop_session with its verified Dan door and own-process attestation, returning stopped or already_stopped and surfacing SeatError refusals including 409 session_deleted.,
+    #   comment=Dan's explicit administrative close press forwards explicit_close=True and its app.close_press origin to the shared stop door with the verified Dan door, own-process attestation and injected transport seam. Return the independent close and native receipts without changing coverage, and preserve HTTP refusal mapping including 409 session_deleted.,
     # ]
     def _close_press(self, query):
         door = self._admit_write("/api/session/close")
@@ -2923,7 +2923,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = stopper(sid, store=store, room=room,
                                  host=getattr(self.server, "host", None),
                                  env=getattr(self.server, "attestation_env", None),
-                                 attested_actor=True, door=door)
+                                 attested_actor=True, door=door, explicit_close=True,
+                                 entry_point="app.close_press")
             except oc_backend.SeatError as error:
                 raise _seat_error_to_reader(error) from error
         return self._json(200, {"schemaVersion": 1, "status": "stopped", **result})

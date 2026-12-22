@@ -237,10 +237,10 @@ def oc_children(parent_sid: str, *, password: str | None = None, base_url: str |
 #   id=oc-client@oc_status,
 #   slice_labels=opc-opencode-sessions,
 #   kind=ast,
-#   comment=Read GET /api/session/active for display only, raising OpenCodeError or transport errors visibly with zero swallows or non-object coercion.,
+#   comment=Read GET /api/session/active active-roster map pinned by UP-04 (oc_upgrade_checks.py), consumed by oc_lifecycle.run_pass Phase 1 and displays, raising OpenCodeError or transport errors visibly with zero swallows or non-object coercion.,
 # ]
 def oc_status() -> tuple[bool, dict[str, str]]:
-    """(True, {session_id: "busy"}) — display only; raises visibly on HTTP, transport, or shape failure."""
+    """(True, {session_id: "busy"}) — UP-04 active-roster read (oc_lifecycle Phase 1 & displays); raises visibly on HTTP, transport, or shape failure."""
     d = oc_get("/api/session/active")
     if not isinstance(d, dict):
         raise OpenCodeError(502, "read-failure", "OpenCode /api/session/active returned non-object payload")

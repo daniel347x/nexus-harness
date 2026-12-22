@@ -292,7 +292,7 @@ def _sessions_route(handler: Any, tail: str, query: dict[str, str]) -> None:
 #   id=opc-v2@dispatch,
 #   slice_labels=opc-v2,opc-app-surface,
 #   kind=ast,
-#   comment=The V2 in-process dispatcher behind the main App handler's verified door: serves same-snapshot /v2 assets and Room-backed /api/v2 reads, including Programs view selection (24h default) and on-demand program session paging. Uses the existing response funnel and names unknown V2 paths with 404 not_found.,
+#   comment=The V2 in-process dispatcher behind the main App handler's verified door: serves same-snapshot /v2 assets and Room-backed /api/v2 reads, including Programs view selection (24h default), on-demand program session paging, and include_also boolean filtering on /api/v2/reports. Uses the existing response funnel and names unknown V2 paths with 404 not_found.,
 # ]
 def dispatch(handler: Any, path: str, query: Any = "") -> bool:
     """Answer one V2 request through the main handler; True when this namespace owns the path."""
@@ -368,11 +368,20 @@ def dispatch(handler: Any, path: str, query: Any = "") -> bool:
                 return True
             raise MarkBridgeError(404, "not_found", f"unknown program route: {tail}")
         if path == "/api/v2/reports":
+            raw_ia = fields.get("include_also")
+            norm_ia = raw_ia.strip().lower() if isinstance(raw_ia, str) else raw_ia
+            if norm_ia in (None, "", "0", "false", "no"):
+                include_also = False
+            elif norm_ia in ("1", "true", "yes"):
+                include_also = True
+            else:
+                raise MarkBridgeError(400, "schema", f"include_also must be boolean, got {raw_ia!r}")
             with _request_room(handler) as room:
                 payload = reader.reports_payload(
                     room,
                     home_program=_normalize(fields.get("home_program") or fields.get("program")),
                     program=_normalize(fields.get("program")),
+                    include_also=include_also,
                     state=fields.get("state"),
                     limit=_int_field(fields, "limit", 20),
                 )

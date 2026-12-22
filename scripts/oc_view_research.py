@@ -213,10 +213,10 @@ def read_stage_exclusions(run: dict[str, Any], *, room: Any = None) -> tuple[str
     """Re-read live exclusions before starting any Boom stage (tightening governs the next stage)."""
     if run.get("programless"):
         return _normalize_exclusions(run.get("exclusions"))
-    program = run.get("program")
+    program = run.get("programHandle")
     if not isinstance(program, str) or not program.strip():
         raise ScopeError(
-            "unknown_target_program: run carries neither a recorded program nor programless scope",
+            "unknown_target_program: run carries neither a recorded programHandle nor programless scope",
             code="unknown_target_program",
         )
     return read_program_exclusions(program.strip(), room=room)
@@ -350,11 +350,19 @@ def seat_process_state(session_row: dict[str, Any]) -> str:
 
 
 def _seat_terminal_end(session_row: dict[str, Any]) -> dict[str, Any] | None:
-    """Project a stage seat's recorded card, process and stopped-state facts."""
+    """Project a stage seat's recorded outcome, purge, close and process facts."""
     stop_kind = session_row.get("stop_kind")
-    if isinstance(stop_kind, str) and stop_kind.strip():
-        phase = "done" if stop_kind in ("done", "completed", "ended", "idle") else "attention"
-        return {"phase": phase, "category": stop_kind}
+    if isinstance(stop_kind, str):
+        stop_kind = stop_kind.strip()
+        if stop_kind and stop_kind != "waiting":
+            phase = "done" if stop_kind == "done" else "attention"
+            return {"phase": phase, "category": stop_kind}
+    if session_row.get("purge_state") == "purged":
+        return {"phase": "gone", "category": "deleted"}
+    if session_row.get("ended_by_act"):
+        if session_row.get("explicit_closed") == 1:
+            return {"phase": "stopped", "category": "closed"}
+        return None
     engine = str(session_row.get("engine") or "").strip().lower()
     if engine in ("claude", "antigravity") and seat_process_state(session_row) == "gone":
         return {"phase": "gone", "category": "process_gone"}
@@ -399,7 +407,7 @@ def await_stage_seat(sid: str, *, room: Any = None) -> dict[str, Any]:
 #   id=oc-view-research@run_stage_seat,
 #   slice_labels=opc-boom,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Record one selected Boom stage attempt with its unmodified model/pool/ladder/rung facts before start, persist the actual returned session and inspect only that attempt's deliverable after real Room completion; no second seat, nudge or native replay.,
+#   comment=Record one selected Boom stage attempt with its unmodified model/pool/ladder/rung facts before start, persist the actual returned session and inspect only that attempt's deliverable after real Room completion following Core outcome, purge, explicit-close and non-act disappearance facts while holding across stop_kind='waiting' and non-explicit idle eviction; no second seat, nudge or native replay.,
 # ]
 async def run_stage_seat(
     run: dict[str, Any],
@@ -416,7 +424,7 @@ async def run_stage_seat(
     """Run one recorded selected attempt, preserving failures rather than selecting another seat."""
 
     run_id = str(run.get("runId") or "run")
-    program = None if run.get("programless") else run.get("programHandle") or run.get("program")
+    program = None if run.get("programless") else run.get("programHandle")
     rows = run.setdefault("seats", {}).setdefault(role, [])
 
     async def save(**extra) -> None:

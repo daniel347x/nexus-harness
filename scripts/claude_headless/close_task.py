@@ -1,9 +1,9 @@
 """Single host-internal pidfd-verified generation stop actuator (U3-P7 / packet-u3i L217).
 
 Serves both admitted callers: ``reason='close'`` (I-8 permanent close) and ``reason='replace'``
-(internal admitted U2-P5 live-generation replacement). Writes neither lifecycle state,
-``host.sqlite3``, nor ``drained_generation``; never stores ``close_stuck``; never uses bare
-``os.kill`` or sleep polling.
+(internal admitted U2-P5 live-generation replacement). Retains actual stop evidence through
+the Core receipt owner, never lifecycle state, ``host.sqlite3`` or ``drained_generation``.
+The seven-key native result and verified population mechanics remain unchanged.
 """
 from __future__ import annotations
 
@@ -276,11 +276,32 @@ def _dedupe_unknown(entries: list[dict]) -> list[dict]:
     return out
 
 
+def _witness_from_receipt(
+    stop_receipt: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Extract original (witness, run_scope, recorded_boot_id) from a receipt without reading live rows."""
+    target = stop_receipt.get("target_witness")
+    if target is None:
+        return None, None, None
+    pid, pid_start, boot_id = target.get("pid"), target.get("pid_start"), target.get("boot_id")
+    if pid is not None and pid_start is not None and boot_id is not None:
+        witness: dict[str, Any] | None = {
+            "pid": int(pid),
+            "pid_start": int(pid_start),
+            "boot_id": str(boot_id),
+        }
+    elif pid is None and pid_start is None:
+        witness = None
+    else:
+        witness = {"pid": pid, "pid_start": pid_start, "boot_id": boot_id}
+    return witness, target.get("run_scope"), boot_id
+
+
 # @beacon[
 #   id=claude-headless@stop_generation,
 #   slice_labels=opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=Sole generation stop for reason='close' or 'replace', separate from warm-host drain: verify boot identity and hold frontend pidfd. For run_scope use only census.scope_emptied, SIGTERM the frontend, then escalate with one KillUnit of the recorded scope unit (final run_scope segment ending .scope) off the listener loop via asyncio.to_thread using sudo -n /usr/bin/busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager KillUnit ssi <unit> all 9, plus verified-pidfd SIGKILL of any remaining frontend; pidfd and cgroup.events waits yield via loop.add_reader with 10 s graces. After any KillUnit failure, never read busctl error text: census.scope_emptied on the recorded run_scope alone chooses the existing success path when emptied or the known refusal status=scope_stop_failed code=scope_kill_refused when populated or not_known. Unscoped Claude passes the captured witness pid_start and boot_id unchanged to both off-loop census.by_binding scans, which own the same-boot candidate floor; verified population pidfds stop exact binding members and remaining unreadable candidates yield not_known / proc_entries_unreadable. Return the seven-key stop result without writing close intent, park, host.sqlite3 or drained_generation.,
+#   comment=The one recorded generation actuator binds the original receipt or captures an existing native-owner origin, records each actual attempt and outcome through Core, then returns the unchanged seven-key native result. Its single effect body keeps verified pidfds, census scope/binding rules, off-loop KillUnit and existing graces; no lifecycle, drain, subscription, preemption or recovery state is added.,
 # ]
 async def stop_generation(
     owner: Any,
@@ -296,9 +317,69 @@ async def stop_generation(
     proc: Path = PROC,
     boot_id_path: Path = BOOT_ID_PATH,
     cgroup_root: Path = _CGROUP_ROOT,
+    stop_id: str | None = None,
+    stop_receipt: Mapping[str, Any] | None = None,
+    entry_point: str = "native.stop_generation",
+    requester: Mapping[str, Any] | None = None,
 ) -> dict:
-    """Stop via verified pidfd + KillUnit when scoped, else exact binding population with the same witness in both scans."""
-    del owner  # Preserved per locked signature; stop_generation never mutates host state or stores records.
+    """Record the existing native act without changing its authority, mechanics or result."""
+    from engine.room import Room
+    from engine.state import sessions
+
+    host = getattr(owner, "host", owner)
+    store = getattr(host, "engine_store", None)
+    engine = "antigravity" if host is not owner else "claude"
+    if store is not None:
+        if stop_receipt is None and stop_id is not None:
+            answer = await host.run_db(lambda: Room.over(store).stop_receipt(stop_id))
+            if not answer["ok"]:
+                raise ValueError(f"stop receipt not found: {stop_id}")
+            stop_receipt = answer["data"]
+        if stop_receipt is None:
+            target = dict(witness or {})
+            target.update(run_scope=run_scope, boot_id=recorded_boot_id or target.get("boot_id"))
+            stop_receipt = await host.run_db(lambda: sessions._record_native_stop(
+                store, session=session_id, engine=engine, generation=generation,
+                entry_point=entry_point, target_witness=target, requester=requester,
+            ))
+        if (stop_receipt["session_id"], stop_receipt["engine"], stop_receipt["generation"]) != (
+            session_id, engine, generation,
+        ):
+            raise ValueError("stop receipt target does not match the native invocation")
+        stop_id = stop_receipt["stop_id"]
+        if stop_receipt.get("target_witness") is not None:
+            witness, run_scope, recorded_boot_id = _witness_from_receipt(stop_receipt)
+
+    async def record(event=None, result=None):
+        if store is None:
+            return
+
+        def write():
+            with store.write("state") as tx:
+                sessions.record_stop_actuation(tx, stop_id, event=event, result=result)
+
+        try:
+            await host.run_db(write)
+        except Exception as error:
+            raise RuntimeError(f"stop receipt evidence write failed: {type(error).__name__}: {error}") from error
+
+    result = await _stop_generation_effect(
+        session_id, generation, witness=witness, run_scope=run_scope,
+        recorded_boot_id=recorded_boot_id, reason=reason, stop_grace_s=stop_grace_s,
+        kill_grace_s=kill_grace_s, proc=proc, boot_id_path=boot_id_path,
+        cgroup_root=cgroup_root, record=record,
+    )
+    await record(result=result)
+    return result
+
+
+async def _stop_generation_effect(
+    session_id: str, generation: int, *, witness: dict | None,
+    run_scope: str | None, recorded_boot_id: str | None,
+    reason: Literal["close", "replace"], stop_grace_s: float, kill_grace_s: float,
+    proc: Path, boot_id_path: Path, cgroup_root: Path, record: Any,
+) -> dict:
+    """The single verified signal body; evidence callbacks do not decide stop policy."""
     if reason not in ("close", "replace"):
         raise ValueError(f"invalid stop_generation reason: {reason!r} (expected 'close' or 'replace')")
 
@@ -355,8 +436,34 @@ async def stop_generation(
             frontend_fd = w_fd
 
     open_fds: dict[int, int] = {}
+    verified_witnesses: dict[int, dict] = {}
     if frontend_pid is not None and frontend_fd is not None:
         open_fds[frontend_pid] = frontend_fd
+        verified_witnesses[frontend_pid] = dict(witness)
+
+    async def send(fd: int, pid: int, sig: signal.Signals) -> None:
+        target = verified_witnesses[pid]
+        await record(event={
+            "kind": "signal", "state": "attempted", "signal": sig.name, "target": target,
+        })
+        try:
+            signal.pidfd_send_signal(fd, sig)
+        except ProcessLookupError:
+            await record(event={
+                "kind": "signal", "state": "observed", "signal": sig.name,
+                "target": target, "outcome": "already_absent",
+            })
+            raise
+        except OSError as error:
+            await record(event={
+                "kind": "signal", "state": "observed", "signal": sig.name,
+                "target": target, "outcome": "not_known", "error": f"{type(error).__name__}: {error}",
+            })
+            raise
+        await record(event={
+            "kind": "signal", "state": "observed", "signal": sig.name,
+            "target": target, "outcome": "sent",
+        })
 
     try:
         # Step 2a: Scoped population stop (Neon / declared run_scope).
@@ -376,7 +483,7 @@ async def stop_generation(
             frontend_alive = frontend_fd is not None
             if frontend_alive and frontend_pid is not None and frontend_fd is not None:
                 try:
-                    signal.pidfd_send_signal(frontend_fd, signal.SIGTERM)
+                    await send(frontend_fd, frontend_pid, signal.SIGTERM)
                 except ProcessLookupError:
                     frontend_alive = False
                 except OSError as exc:
@@ -421,6 +528,10 @@ async def stop_generation(
                 "all",
                 "9",
             ]
+            await record(event={
+                "kind": "scope", "state": "attempted", "action": "KillUnit",
+                "signal": "SIGKILL", "target": {"scope": run_scope, "unit": scope_dir.name},
+            })
             try:
                 completed = await asyncio.to_thread(
                     subprocess.run,
@@ -430,8 +541,19 @@ async def stop_generation(
                     check=False,
                 )
                 kill_failed = completed.returncode != 0
-            except OSError:
+                await record(event={
+                    "kind": "scope", "state": "observed", "action": "KillUnit",
+                    "target": {"scope": run_scope, "unit": scope_dir.name},
+                    "outcome": "refused" if kill_failed else "succeeded",
+                    "returncode": completed.returncode,
+                })
+            except OSError as error:
                 kill_failed = True
+                await record(event={
+                    "kind": "scope", "state": "observed", "action": "KillUnit",
+                    "target": {"scope": run_scope, "unit": scope_dir.name},
+                    "outcome": "not_known", "error": f"{type(error).__name__}: {error}",
+                })
 
             if kill_failed:
                 # The sole scope reader chooses after any bus failure; never inspect busctl error text.
@@ -452,7 +574,7 @@ async def stop_generation(
 
             if frontend_alive and frontend_pid is not None and frontend_fd is not None:
                 try:
-                    signal.pidfd_send_signal(frontend_fd, signal.SIGKILL)
+                    await send(frontend_fd, frontend_pid, signal.SIGKILL)
                 except ProcessLookupError:
                     frontend_alive = False
                 except OSError as exc:
@@ -514,6 +636,7 @@ async def stop_generation(
             )
             if m_state == "alive" and m_fd is not None:
                 open_fds[mpid] = m_fd
+                verified_witnesses[mpid] = {**member, "pid": mpid, "boot_id": current_boot}
             elif m_state == "not_known":
                 unknown_entries.append(
                     {"pid": mpid, "step": "pidfd_verify", "error": "unreadable witness during pidfd verification"}
@@ -541,7 +664,7 @@ async def stop_generation(
         signaled_set: set[int] = set()
         for pid, fd in list(open_fds.items()):
             try:
-                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                await send(fd, pid, signal.SIGTERM)
             except ProcessLookupError:
                 continue
             except OSError as exc:
@@ -564,7 +687,7 @@ async def stop_generation(
             for pid in sorted(remaining):
                 fd = live_fds[pid]
                 try:
-                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    await send(fd, pid, signal.SIGKILL)
                 except ProcessLookupError:
                     continue
                 except OSError as exc:

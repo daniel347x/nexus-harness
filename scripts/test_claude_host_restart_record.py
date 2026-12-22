@@ -847,9 +847,12 @@ def test_oc_claude_restart_close_covered_closes_only_covered_claude_host_session
             "failed": [],
         }
         assert host.calls == [
-            ("antigravity", {"operation": "close", "session_id": "agy-covered-worker", "generation": 1}),
-            ("close_session", {"session_id": "cc-covered-worker", "generation": 1}),
-            ("close_session", {"session_id": "ses_mismatched_claude_id", "generation": 1}),
+            ("antigravity", {"operation": "close", "session_id": "agy-covered-worker", "generation": 1,
+                             "stop_id": room.stop_receipts("agy-covered-worker")["items"][0]["stop_id"]}),
+            ("close_session", {"session_id": "cc-covered-worker", "generation": 1,
+                               "stop_id": room.stop_receipts("cc-covered-worker")["items"][0]["stop_id"]}),
+            ("close_session", {"session_id": "ses_mismatched_claude_id", "generation": 1,
+                               "stop_id": room.stop_receipts("ses_mismatched_claude_id")["items"][0]["stop_id"]}),
         ]
 
         # Real store mutations committed by the one stop door oc_seat.stop_session -> sessions.mark_stopped(cause='act')

@@ -1318,6 +1318,7 @@ def test_compose_delivered_text_names_every_rang_on_condition_even_with_caller_b
     for cond in all_non_gone:
         row = {"id": 101, "kind": "ring", "body": "caller supplied note", "rang_on": cond}
         text = compose_delivered_text(row, row, rang_on=cond)
+        assert "this single-shot ring is spent" not in text
         assert "[M-101]" in text
         assert "caller supplied note" in text
         assert f"(rang_on: {cond})" in text
@@ -1579,6 +1580,32 @@ def test_single_wake_evaluator_identity_and_no_duplicate_covered_logic() -> None
     assert '"covered:"' not in wake_is_due_src and "'covered:'" not in wake_is_due_src
 
 
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+@pytest.mark.parametrize("exit_kind", ["gone", "deleted"])
+def test_waiting_cover_preserves_process_and_purge_exits(tmp_path, engine, exit_kind):
+    store = _open_store_with_purge(tmp_path)
+    try:
+        with store.write(("purge", "state")) as tx:
+            _seed_session(tx, "waiting-subject", engine=engine)
+            mid = _insert_msg(tx, key="waiting-exit", to="waiting-subject")
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to='waiting-subject', passed_seq=1 WHERE id=?",
+                (mid,),
+            )
+            tx.execute(
+                "UPDATE sessions SET covered_seq=1, stop_kind='waiting' WHERE id='waiting-subject'"
+            )
+            if exit_kind == "deleted":
+                _seed_deleted(tx, "waiting-subject", engine)
+            due, rang_on, _detail = evaluate_wake(
+                tx, {"wake": f"covered:{mid}", "kind": "ring"}, now=1100.0,
+                read_proc=lambda *_args, **_kwargs: "gone",
+            )
+            assert due and rang_on == exit_kind
+    finally:
+        store.close()
+
+
 def test_single_wake_evaluator_parity_carry_of_chains(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1688,10 +1715,10 @@ def test_single_wake_evaluator_parity_carry_of_chains(
             )
         _assert_all(False, None)
 
-        # c2 covered with stop_kind='waiting' -> all agree True / covered:waiting.
+        # Waiting is intermediate even after the newest carry's sequence is covered.
         with store.write("state") as tx:
             tx.execute("UPDATE sessions SET covered_seq = 3, stop_kind = 'waiting' WHERE id = 'wk-carry'")
-        _assert_all(True, "covered:waiting")
+        _assert_all(False, None)
 
         # c2 covered with stop_kind='done' -> all agree True / covered:done.
         with store.write("state") as tx:
@@ -1830,9 +1857,12 @@ def test_single_wake_evaluator_parity_pre_pass_deletion(
 @pytest.mark.parametrize(
     ("stop_kind", "expected_rang_on"),
     [
-        ("waiting", "covered:waiting"),
+        ("waiting", None),
         ("done", "covered:done"),
         ("partial", "covered:partial"),
+        ("failed", "covered:failed"),
+        ("halted", "covered:halted"),
+        ("handoff", "covered:handoff"),
         (None, "covered:done"),
     ],
 )
@@ -1840,9 +1870,9 @@ def test_single_wake_evaluator_parity_covered_waiting_and_done(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     stop_kind: str | None,
-    expected_rang_on: str,
+    expected_rang_on: str | None,
 ) -> None:
-    """covered:waiting / covered:done (and partial / NULL fallback) agree identically across worker.evaluate_wake, _wake_is_due, and Room.recovery_work."""
+    """Waiting holds; every actual outcome and the unchanged NULL fallback share one evaluator."""
     from engine.room import Room, _SnapshotTx
 
     _seed_private_proc(tmp_path, monkeypatch, boot_id="boot-oos1-cov", live_pids={5001: 7001})
@@ -1898,19 +1928,24 @@ def test_single_wake_evaluator_parity_covered_waiting_and_done(
             assert state_messages.due_waiting_messages(rtx, ["cc-cond"], now=1100.0, limit=1) == []
         assert room.recovery_work("cc-cond")["data"] == {"session": "cc-cond", "status": "none", "message_id": None}
 
-        # After cover (covered_seq=1 >= passed_seq=1): all agree True with exact stop_kind rang_on.
+        # Coverage alone does not release an intermediate waiting stop.
         with store.write("state") as tx:
             tx.execute("UPDATE sessions SET covered_seq = 1, stop_kind = ? WHERE id = 'wk-cov'", (stop_kind,))
         with store.read_snapshot() as snap:
             rtx = _SnapshotTx(snap)
             assert evaluate_wake(rtx, {"wake": wake_str, "kind": "ring"}, now=1100.0) == (
-                True,
+                expected_rang_on is not None,
                 expected_rang_on,
                 None,
             )
-            assert state_messages._wake_is_due(rtx, wake_str, 1100.0) is True
-            assert [row["id"] for row in state_messages.due_waiting_messages(rtx, ["cc-cond"], now=1100.0, limit=1)] == [ring_id]
-        assert room.recovery_work("cc-cond")["data"] == {"session": "cc-cond", "status": "due", "message_id": ring_id}
+            assert state_messages._wake_is_due(rtx, wake_str, 1100.0) is (expected_rang_on is not None)
+            assert [row["id"] for row in state_messages.due_waiting_messages(rtx, ["cc-cond"], now=1100.0, limit=1)] == (
+                [ring_id] if expected_rang_on is not None else []
+            )
+        assert room.recovery_work("cc-cond")["data"] == {
+            "session": "cc-cond", "status": "due" if expected_rang_on is not None else "none",
+            "message_id": ring_id if expected_rang_on is not None else None,
+        }
     finally:
         store.close()
 

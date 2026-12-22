@@ -1418,7 +1418,7 @@ def _default_start_daily_seat(
 #   id=oc-engine@daily,
 #   slice_labels=opc-engine,opc-addressing,opc-engine-check,
 #   kind=ast,
-#   comment=Run the daily owner through its attested service. Read running daily rows through Room for the existing one-hour cutoff, call the shared stop door and retain the daily-cutoff notice, then delegate admission and the next birth to Core. No private session scan or second engine-stop path remains.,
+#   comment=Run the daily owner through its attested service. Read running daily rows through Room for the existing one-hour cutoff, call the shared stop door carrying the oc_engine.daily provenance and retain the daily-cutoff notice, then delegate admission and the next birth to Core. No private session scan or second engine-stop path remains.,
 # ]
 def daily(
     now: float | None = None,
@@ -1510,6 +1510,7 @@ def daily(
 
                 res = oc_seat.stop_session(
                     sid, store=target_store, room=room, env=eff_env, attested_actor=True,
+                    entry_point="oc_engine.daily",
                 )
                 stop_result = res["stop_result"]
                 notice_row, _created = Mail(target_store, clock=lambda: ts).send(
@@ -1656,10 +1657,10 @@ def windows_watch(
 #   id=oc-engine@cmd_schema_apply,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Floor activation act oc.sh engine schema-apply state: opens the live store under the exclusive maintenance hold, runs state.schema.ensure, and judges the durable engine_schema readback against SCHEMA_CODE_VERSIONS['state'] (v<target>, unchanged when matching the pre-apply row, or not_known) as the verdict.,
+#   comment=Floor activation act oc.sh engine schema-apply state: opens the live store under the exclusive maintenance hold, runs state.schema.ensure, and judges the durable readback against the Store code version and the same declared state floors used by ensure. Preserve v<target>, unchanged, store_in_use and not_known verdicts.,
 # ]
 def cmd_schema_apply(*, as_json: bool = False) -> int:
-    """Apply state under the maintenance hold; report fresh durable floors and restored foreign keys, then close."""
+    """Apply state under the maintenance hold; verify its declared version and floors from durable readback."""
     from engine.state import schema as state_schema
     from engine.store import SCHEMA_CODE_VERSIONS, Store, StoreError, default_path
 
@@ -1674,7 +1675,9 @@ def cmd_schema_apply(*, as_json: bool = False) -> int:
     ):
         raise StoreError(f"SCHEMA_CODE_VERSIONS['state'] is not a kept integer version: {state_spec!r}")
     target_version = state_spec[0]
-    expected_row = [target_version, target_version, target_version]
+    expected_row = [
+        target_version, state_schema.MIN_WRITER_VERSION, state_schema.MIN_READER_VERSION,
+    ]
     target_outcome = f"v{target_version}"
 
     receipt: dict[str, Any] = {

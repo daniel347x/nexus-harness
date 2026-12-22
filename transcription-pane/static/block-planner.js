@@ -725,7 +725,7 @@
   //   id=opc-pane@opcBlockPlanner.mountTwoBox,
   //   slice_labels=opc-composer,opc-pane,
   //   kind=ast,
-  //   comment=Shared desktop and phone /m Two-Box UI for Reply and Chat-Turn Note: horizontally scrollable planned-pill strip (default selected; tap views, 450 ms hold or right-click toggles, >12 px swipe cancels), read-only active-pill preview above one uncropped editable speaking box with 1.5 s typing debounce and structure violet flash, and only two bottom controls (Record and refine + Send/Save). No dummy pill, no R/A/B, no Short/Full, no After ---, no picker.,
+  //   comment=Shared desktop and phone /m Two-Box UI for Reply and Chat-Turn Note: horizontally scrollable planned-pill strip (hidden until a planner pass produces p.meta.plan — never fabricating a pre-plan dummy pill; default selected; tap views, 450 ms hold or right-click toggles, >12 px swipe cancels), read-only active-pill preview above one uncropped editable speaking box with 1.5 s typing debounce and structure violet flash, and only two bottom controls (Record and refine + Send/Save). No dummy pill, no R/A/B, no Short/Full, no After ---, no picker.,
   // ]
   function mountTwoBox(options) {
     const {
@@ -932,25 +932,15 @@
     let undoFaceRedo = false;
 
     const effectiveBlocks = p => {
-      if (!p) return { blocks: [], selectedById: {}, activeBlockId: null, isFallbackOnly: false };
-      if (p.meta?.plan && Array.isArray(p.meta.plan.blocks) && p.meta.plan.blocks.length) {
-        return {
-          blocks: p.meta.plan.blocks,
-          selectedById: p.meta.selectedById || {},
-          activeBlockId: p.meta.activeBlockId || p.meta.plan.blocks[0]?.id || null,
-          isFallbackOnly: false,
-        };
+      if (!p || !p.meta?.plan || !Array.isArray(p.meta.plan.blocks) || !p.meta.plan.blocks.length) {
+        return { blocks: [], selectedById: {}, activeBlockId: null, isFallbackOnly: false };
       }
-      if (p.text.trim()) {
-        const fb = fallbackPlan(p.text);
-        return {
-          blocks: fb.blocks,
-          selectedById: { __unplaced__: true },
-          activeBlockId: fb.blocks[0]?.id || null,
-          isFallbackOnly: true,
-        };
-      }
-      return { blocks: [], selectedById: {}, activeBlockId: null, isFallbackOnly: false };
+      return {
+        blocks: p.meta.plan.blocks,
+        selectedById: p.meta.selectedById || {},
+        activeBlockId: p.meta.activeBlockId || p.meta.plan.blocks[0]?.id || null,
+        isFallbackOnly: false,
+      };
     };
 
     const renderPreviewBody = block => {

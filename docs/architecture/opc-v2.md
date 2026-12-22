@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-v2`, `opc-v2-reader`, `opc-v2-toggle`, `opc-v2-programs`, `opc-v2-conversation`, `opc-v2-rounds`.
 **Related diagrams:** [App surface](opc-app-surface.md) (`opc-app-surface`), [Programs](opc-programs.md) (`opc-programs`), [Manager](opc-manager.md) (`opc-manager`), [view](opc-view.md) (`opc-view`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** Kept and replaced whole against merged `2a578068a` source (`manager-v2/{server,reader,marks_bridge}.py`, `manager-v2/static/*.js`, `scripts/{claude,agy,opencode}_records.py`, `transcription-pane/{server,claude_live,history_archive}.py`, `transcription-pane/static/{m,sessions,tag-filter,tool-inspector}.js`). Seam `pending final changed-dependency check`: `App consumer [ap:SSQI4H]`. Programs-pane provenance, recorded times, on-demand closed sessions, and closed-unpurged OpenCode `select_copy` (§3 diagram and notes) replaced in place for `[ap:8N52GQ]` rev 4 Phase A. Room-to-App Manager and session projection (§4 diagram and notes) replaced in place for Send revision 3 (`[ap:OL185V]`: `holds_seat` & `is_primary` projection in `session_meta`, honest `None` in `history_meta`, `seat`/`holds_seat` parity on `managers_payload`, and Room-backed desktop/phone consumers; `docs/architecture/opc-manager.md` §§2–3 hold the paired Send seam).
+**Status:** Kept and replaced whole against merged `2a578068a` source (`manager-v2/{server,reader,marks_bridge}.py`, `manager-v2/static/*.js`, `scripts/{claude,agy,opencode}_records.py`, `transcription-pane/{server,claude_live,history_archive}.py`, `transcription-pane/static/{m,sessions,tag-filter,tool-inspector}.js`). Seam `pending final changed-dependency check`: `App consumer [ap:SSQI4H]`. Programs-pane provenance, recorded times, on-demand closed sessions, and closed-unpurged OpenCode `select_copy` (§3 diagram and notes) replaced in place for `[ap:8N52GQ]` rev 4 Phase A. Room-to-App Manager and session projection (§4 diagram and notes) replaced in place for Send revision 3 (`[ap:OL185V]`: `holds_seat` & `is_primary` projection in `session_meta`, honest `None` in `history_meta`, `seat`/`holds_seat` parity on `managers_payload`, and Room-backed desktop/phone consumers; `docs/architecture/opc-manager.md` §§2–3 hold the paired Send seam). Before grounding (§5) replaced in place with Step 1 After (`[ap:Z1UFJ7]` rev 1.2): `GET /api/v2/reports` parses `include_also` fail-closed, `manager-v2/reader.py::_project_report_item` attaches `phone_links_server.address(core_of(report_ap))` for landed reports (`None` otherwise) across both `reports_payload` and `program_card`, and `v2-programs-pane.js` renders clickable `/r/<ID>/` links in both `openReportsPopover` and `openHoverCard`.
 
 The legacy standalone V2 daemon (`:9912`), private V2 SQLite store, updater threads, and caches are **retired**. What survives — carrying the live `opc-v2*` beacons — is an **in-process stateless dispatcher** (`manager-v2/server.py`) called directly from `transcription-pane/server.py` on `:9911` behind the same verified Dan door, answering every `/api/v2/*` request live from `Room`, the three pure engine record decoders, `history_archive.select_copy`, and `engine.mark.MarkStore`.
 
@@ -120,4 +120,18 @@ flowchart LR
     S_PAY --> CONS_P
     M_PAY --> CONS_D
     M_PAY --> CONS_P
+```
+
+## 5. Programs-pane HTML reports read & link seam (Step 1 · `[ap:Z1UFJ7]` rev 1.2)
+
+`manager-v2/server.py` parses `include_also` fail-closed on `GET /api/v2/reports` (`400 schema` on non-boolean values) and forwards it to `manager-v2/reader.py::reports_payload`. Both `reports_payload` and `program_card` project every report row through `_project_report_item`, setting `address` via `phone_links_server.address(core_of(item["report_ap"]))` when `state == "landed"` and `None` otherwise (exact parity with `program_cards.typed_card`; zero `address_error` guard). In `manager-v2/static/v2-programs-pane.js`, `openReportsPopover` fetches `/api/v2/reports?program=<handle>&include_also=1`, uses `safeReportHref(item.address)` for clickable title and `HTML ↗` link beside `Page ↗`, marks cross-program links with `also`, displays `updated_at || landed_at || created_at`, and keeps `artifact_path` as non-link metadata; `openHoverCard` renders `Reports (N)` after open `Owed` with clickable `/r/<ID>/` links for landed reports and non-clickable `(being written)` rows for unlanded reports.
+
+```mermaid
+flowchart LR
+    ROOM["Room.reports(include_also) · Room.card(include_also=True, limit=10)"] --> V2R["manager-v2/reader.py<br/>_project_report_item · reports_payload · program_card"]
+    PLS["scripts/phone_links_server.py<br/>address(ident) · /r/&lt;ID&gt;/"] -->|"address(ident) for landed, else None"| V2R
+    V2SRV["manager-v2/server.py::dispatch<br/>/api/v2/reports (strict boolean include_also)<br/>/api/v2/programs/&lt;P&gt;/card"] --> V2R
+    V2R --> POP["v2-programs-pane.js::openReportsPopover<br/>?program=&amp;include_also=1 · clickable title + HTML ↗ beside Page ↗<br/>also chip · updated_at||landed_at||created_at · non-link artifact_path"]
+    V2R --> HOV["v2-programs-pane.js::openHoverCard<br/>timestamps + open Owed + Reports (N) clickable landed links"]
+    POP & HOV -. "click /r/&lt;ID&gt;/" .-> PLS
 ```
