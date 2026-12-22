@@ -3122,7 +3122,7 @@ class Host:
     #   id=opc@Host.resume,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Resume Claude with expected generation, verified birth snapshot and host-owned F1 preflight outside launch_lock and SQLite; preserve CH-R recovery attestation and next_generation ordering, require successful resident drain or replay every nonresident spool frame under R32-1 before record_drained releases X12, delegate to truncate_superseded_stdout after nonresident drain commit and after successful successor record_process (published and not stop_requested) plus started I/O (before optional initialize waits), keeping unchanged reader/drain and stop semantics. Host-verified replace_deaf=True (requires recovery=True and a resident live generation with input_stream_known=False) forwards deaf_replacement=True to sessions.next_generation.,
+    #   comment=Resume Claude with expected generation, verified birth snapshot and host-owned F1 preflight outside launch_lock and SQLite; preserve CH-R recovery attestation and next_generation ordering, require successful resident drain or replay every nonresident spool frame under R32-1 before record_drained releases X12, delegate off-loop via run_db to truncate_superseded_stdout after nonresident drain commit and after successful successor record_process (published and not stop_requested) plus started I/O (before optional initialize waits), keeping unchanged reader/drain and stop semantics. Host-verified replace_deaf=True (requires recovery=True and a resident live generation with input_stream_known=False) forwards deaf_replacement=True to sessions.next_generation.,
     # ]
     async def resume(
         self,
@@ -3452,7 +3452,7 @@ class Host:
                         _drain_spool_file_to_eof(self, exec_id, g, g_spool, g_offset, applied_model=row["model"])
                     with self.engine_store.write(engine_state.drain_write_modules()) as tx:
                         session_writers.record_drained(tx, session=exec_id, generation=g)
-                    self.truncate_superseded_stdout(exec_id)
+                    await self.run_db(lambda: self.truncate_superseded_stdout(exec_id))
 
             # Step 5: read {requested_model, cwd, effort, run_dir} strictly from next_res & root birth snapshot.
             session_dir = Path(next_res["run_dir"])
@@ -3569,7 +3569,7 @@ class Host:
             self.sessions[sid] = session
             session.start()
             if published and not stop_requested:
-                self.truncate_superseded_stdout(exec_id)
+                await self.run_db(lambda: self.truncate_superseded_stdout(exec_id))
             if auto_initialize and witness_dict is not None:
                 if await_confirmation:
                     await self._initialize_session(session, is_new_start=False, raise_on_error=True)

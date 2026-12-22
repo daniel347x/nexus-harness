@@ -2948,7 +2948,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._attach,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Resume or load Neon through recorded generation, birth snapshot and native drain proof. Host-verified replace_deaf requires recovery and a live resident with unknown input, forwarding deaf_replacement to Core. Existing non-resident live replacement replays all frames with process=None and shares _prove_neon_drain before record_drained. Delegate to Host.truncate_superseded_stdout after nonresident drain commit and after successful successor record_process (published and not stop_requested) plus start_io (before optional setup_acp waits). Preserve Room deletion, CH-R and F3 admission, post-drain scope-clear CAS, private hooks and ACP setup.,
+    #   comment=Resume or load Neon through recorded generation, birth snapshot and native drain proof. Host-verified replace_deaf requires recovery and a live resident with unknown input, forwarding deaf_replacement to Core. Existing non-resident live replacement replays all frames with process=None and shares _prove_neon_drain before record_drained. Delegate off-loop via host.run_db to Host.truncate_superseded_stdout after nonresident drain commit and after successful successor record_process (published and not stop_requested) plus start_io (before optional setup_acp waits). Preserve Room deletion, CH-R and F3 admission, post-drain scope-clear CAS, private hooks and ACP setup.,
     # ]
     async def _attach(
         self,
@@ -3171,7 +3171,7 @@ class Runtime:
                         )
                     with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
                         session_writers.record_drained(tx, session=exec_id, generation=g)
-                    self.host.truncate_superseded_stdout(exec_id)
+                    await self.host.run_db(lambda: self.host.truncate_superseded_stdout(exec_id))
 
                 # Step 5: Core clears the old scope only after the admitted generation's drain.
                 with self.host.engine_store.write("state") as tx:
@@ -3302,7 +3302,7 @@ class Runtime:
             self.sessions[sid] = session
             await session.start_io()
             if published and not stop_requested:
-                self.host.truncate_superseded_stdout(exec_id)
+                await self.host.run_db(lambda: self.host.truncate_superseded_stdout(exec_id))
             if auto_setup and witness_dict is not None:
                 try:
                     await session.setup_acp(
