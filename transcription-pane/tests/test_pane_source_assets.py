@@ -6,6 +6,7 @@ and real Node execution of static/dictation.js — never touching live runtime o
 """
 from __future__ import annotations
 
+import ast
 import http.client
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import types
 from unittest.mock import patch
 
 import pytest
@@ -921,3 +923,154 @@ def test_companion_tool_scripts_serve_from_static_without_chrome_extension(tmp_p
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_server_python_closure_parses_c0_once_per_server_and_reads_sys_modules_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C0's static AST import closure is an immutable property of the running snapshot and must be
+    parsed once per server process across differing published commits, while sys.modules is still
+    read live on each request so newly imported modules under C0 are detected without re-parsing."""
+    harness, store, c0, n0 = _build_use_time_harness(tmp_path)
+    httpd, port = _start_server(store, c0.to_dict(), n0.to_dict())
+    parsed_files: list[str] = []
+    real_ast_parse = ast.parse
+
+    def spy_ast_parse(source, filename="<unknown>", *args, **kwargs):
+        parsed_files.append(str(filename))
+        return real_ast_parse(source, filename, *args, **kwargs)
+
+    try:
+        c1_sha = harness.commit_and_push_from_worktree(
+            {
+                "transcription-pane/static/app.js": "console.log('app-c1');\n",
+                "scripts/oc_desk.py": "def desk_only():\n    return 1\n",
+            },
+            message="browser + unimported script change (c1)",
+        )
+        with patch.object(server.ast, "parse", side_effect=spy_ast_parse):
+            # Request 1: first differing commit parses C0's static import graph once.
+            st1, _, body1 = _http_req(port, "GET", "/")
+            assert st1 == 200
+            assert f'<meta name="opc-companion-commit" content="{c1_sha}">' in body1.decode("utf-8")
+            first_parse_files = list(parsed_files)
+            assert "transcription-pane/server.py" in first_parse_files
+            assert "scripts/program_cards.py" in first_parse_files
+
+            # Request 2 (/api/pane-quiet) and Request 3 (GET /) must not re-parse C0.
+            st_q, _, body_q = _http_req(port, "GET", "/api/pane-quiet")
+            assert st_q == 200
+            q = json.loads(body_q.decode("utf-8"))
+            assert q["page_source"]["served_companion_commit"] == c1_sha
+            assert q["page_source"]["restart_required"] is False
+
+            st2, _, body2 = _http_req(port, "GET", "/")
+            assert st2 == 200
+            assert f'<meta name="opc-companion-commit" content="{c1_sha}">' in body2.decode("utf-8")
+
+            # Advance published main again to C2: still zero re-parses of immutable C0.
+            c2_sha = harness.commit_and_push_from_worktree(
+                {"transcription-pane/static/style.css": "body{color:#222}\n"},
+                message="browser css change (c2)",
+            )
+            st3, _, body3 = _http_req(port, "GET", "/")
+            assert st3 == 200
+            assert f'<meta name="opc-companion-commit" content="{c2_sha}">' in body3.decode("utf-8")
+            assert parsed_files == first_parse_files
+
+            # Simulate a module under C0 being imported lazily later in the process lifetime.
+            lazy_mod = types.ModuleType("_test_lazy_oc_desk")
+            lazy_mod.__file__ = str(c0.root / "scripts" / "oc_desk.py")
+            monkeypatch.setitem(sys.modules, "_test_lazy_oc_desk", lazy_mod)
+
+            # Next request sees the newly loaded module live without re-parsing C0.
+            st_q2, _, body_q2 = _http_req(port, "GET", "/api/pane-quiet")
+            assert st_q2 == 200
+            q2 = json.loads(body_q2.decode("utf-8"))
+            assert q2["page_source"]["served_companion_commit"] == c0.commit
+            assert q2["page_source"]["latest_companion_commit"] == c2_sha
+            assert q2["page_source"]["restart_required"] is True
+            assert q2["page_source"]["changed_server_files"] == ["scripts/oc_desk.py"]
+            assert parsed_files == first_parse_files
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_server_python_closure_concurrent_requests_parse_once_and_errors_not_cached(
+    tmp_path: Path,
+) -> None:
+    """Simultaneous first differing requests serialize C0 parsing so ast.parse runs once,
+    and unreadable/broken C0 source fails visibly without caching an empty closure."""
+    harness, store, c0, n0 = _build_use_time_harness(tmp_path)
+    c1_sha = harness.commit_and_push_from_worktree(
+        {"transcription-pane/static/app.js": "console.log('app-concurrent');\n"},
+        message="browser-only concurrent c1",
+    )
+    c1 = store.materialize("opencode-companion", c1_sha)
+    httpd, port = _start_server(store, c0.to_dict(), n0.to_dict())
+
+    parsed_files: list[str] = []
+    real_ast_parse = ast.parse
+    real_server_compat = server._server_compat
+    entered_count = 0
+    entered_lock = threading.Lock()
+    both_entered = threading.Event()
+    first_parse_started = threading.Event()
+
+    def wrapped_compat(srv, left, right):
+        nonlocal entered_count
+        with entered_lock:
+            entered_count += 1
+            if entered_count >= 2:
+                both_entered.set()
+        return real_server_compat(srv, left, right)
+
+    def gated_ast_parse(source, filename="<unknown>", *args, **kwargs):
+        if not first_parse_started.is_set():
+            first_parse_started.set()
+            both_entered.wait(timeout=5)
+        parsed_files.append(str(filename))
+        return real_ast_parse(source, filename, *args, **kwargs)
+
+    results: list[tuple[int, str]] = []
+    errors: list[BaseException] = []
+
+    def fetch_home():
+        try:
+            st, _, body = _http_req(port, "GET", "/")
+            results.append((st, body.decode("utf-8")))
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        with patch.object(server, "_server_compat", side_effect=wrapped_compat), \
+             patch.object(server.ast, "parse", side_effect=gated_ast_parse):
+            t1 = threading.Thread(target=fetch_home)
+            t2 = threading.Thread(target=fetch_home)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+        assert not errors
+        assert len(results) == 2
+        for st, html in results:
+            assert st == 200
+            assert f'<meta name="opc-companion-commit" content="{c1_sha}">' in html
+        assert parsed_files.count("transcription-pane/server.py") == 1
+        assert parsed_files.count("scripts/program_cards.py") == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # Broken C0 Python source fails visibly with ReaderError(503) and is never cached.
+    bad_root = tmp_path / "bad-c0"
+    (bad_root / "transcription-pane").mkdir(parents=True)
+    (bad_root / "transcription-pane" / "server.py").write_text("def broken(:\n", encoding="utf-8")
+    bad_httpd = types.SimpleNamespace()
+    bad_c0 = {"commit": "0" * 40, "root": str(bad_root)}
+    for _ in range(2):
+        with pytest.raises(server.ReaderError) as exc_info:
+            server._server_compat(bad_httpd, bad_c0, c1.to_dict())
+        assert exc_info.value.code == 503
+        assert exc_info.value.status == "source_read_failed"
