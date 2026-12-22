@@ -163,6 +163,9 @@
       }
       check(kind+' '+width+': actual body adapter carries captured emergency, target, words and retained id',
         body.emergency===true&&body.target==='role:primary'&&body.messageUuid==='retained-browser-id'&&body.submitted==='Full words 🌱');
+      choice.checked=true;let changes=0;choice.addEventListener('change',()=>changes++);
+      check(kind+' '+width+': one message uses the actual checkbox up, with one change event; the next is ordinary',
+        w.OCAwayMode.takeEmergency(d)===true&&!choice.checked&&changes===1&&w.OCAwayMode.takeEmergency(d)===false&&changes===1);
     }
   } catch(error) {checks.push({name:String(error.stack||error),passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks});

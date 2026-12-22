@@ -22,6 +22,21 @@
     const choice = doc.querySelector('[data-away-emergency]');
     return choice ? choice.checked === true : undefined;
   }
+  // @beacon[
+  //   id=opc-pane@takeEmergency,
+  //   slice_labels=opc-away,opc-app-surface,
+  //   kind=ast,
+  //   comment=The one-time rule both pages share: read the emergency choice for the message being sent and switch it off. Its change event lets the page repaint (the phone's lit menu button). A read that sends nothing uses captureEmergency and leaves the choice on.,
+  // ]
+  function takeEmergency(doc) {
+    const emergency = captureEmergency(doc);
+    if (emergency) {
+      const choice = doc.querySelector('[data-away-emergency]');
+      choice.checked = false;
+      choice.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    return emergency;
+  }
   function controlRequest(action, data, requestId) {
     if (!data || !['not_holding','holding','catching_up'].includes(data.mode))
       throw new Error('Away status unavailable; read the current status before changing it.');
@@ -239,7 +254,7 @@
     doc.addEventListener('visibilitychange', () => { if (doc.hidden !== true) void poll(); });
     return controller;
   }
-  root.OCAwayMode = Object.freeze({ captureEmergency, controlRequest, sendSummary, receivedSend, readingView, mountAwayMode, POLL_MS });
+  root.OCAwayMode = Object.freeze({ captureEmergency, takeEmergency, controlRequest, sendSummary, receivedSend, readingView, mountAwayMode, POLL_MS });
   if (typeof module === 'object' && module.exports) module.exports = root.OCAwayMode;
   else if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => mountAwayMode(document));

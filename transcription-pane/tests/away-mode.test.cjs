@@ -13,6 +13,13 @@ function runFunction(name, file, globals, indent = '') {
   return vm.runInNewContext('(' + functionSource(name, file, indent) + ')', globals);
 }
 
+function oneTimeChoice() {
+  const module={exports:{}}, changes=[];
+  const choice={checked:true,dispatchEvent(event){if(event.type==='change')changes.push(choice.checked);}};
+  vm.runInNewContext(source('away-mode.js'),{module,Event});
+  return {choice,changes,away:module.exports,doc:{querySelector:()=>choice}};
+}
+
 test('the shared explicit emergency choice is independent of status and is not persisted', () => {
   const module = {exports: {}};
   vm.runInNewContext(source('away-mode.js'), {module});
@@ -49,11 +56,9 @@ test('the actual phone captures the checkbox once and keeps that choice after a 
 });
 
 test('phone Send capture consumes the one-time choice, while a general capture leaves it on', () => {
-  const choice={checked:true}, more={dataset:{}}, module={exports:{}};
-  const doc={querySelector:()=>choice};
-  vm.runInNewContext(source('away-mode.js'),{module});
+  const {choice,doc,away,changes}=oneTimeChoice();
   const capture=runFunction('capturedSendTarget','m.js',{
-    document:doc,OCAwayMode:module.exports,$:()=>more,
+    document:doc,OCAwayMode:away,
     sendTargetValue:()=>'role:desk',capturedManager:()=>({id:'selected-manager'}),
   },'  ');
   assert.equal(capture().emergency,true);
@@ -63,7 +68,42 @@ test('phone Send capture consumes the one-time choice, while a general capture l
   assert.equal(choice.checked,false,'off at the Send press, without waiting for delivery');
   assert.equal(second.emergency,false,'exactly one Send is marked');
   assert.equal(first.target,'role:desk','no restriction to the primary target');
-  assert.equal(more.dataset.emergency,'false');
+  assert.deepEqual(changes,[false],'one change event tells the page to unlight its menu button');
+});
+
+test('the shared one-time rule reads the choice, switches it off and says so only when it was on', () => {
+  const {choice,doc,away,changes}=oneTimeChoice();
+  assert.equal(away.takeEmergency(doc),true);
+  assert.equal(choice.checked,false);
+  assert.equal(away.takeEmergency(doc),false,'the next message is ordinary');
+  assert.deepEqual(changes,[false]);
+  assert.equal(away.takeEmergency({querySelector:()=>null}),undefined);
+});
+
+test('desktop Send uses the choice once, at the press, before the structure gate waits', async () => {
+  const {choice,doc,away}=oneTimeChoice(), sent=[], waiting=[];
+  const sendWithStructure=runFunction('sendWithStructure','app.js',{
+    state:{},drafts:{activeId:()=>'draft-one'},document:doc,OCAwayMode:away,sendTargetValue:()=>'role:desk',
+    sendGate:{send:(_id,run)=>{waiting.push(run);}},send:(...args)=>{sent.push(args[5]);},
+  });
+  sendWithStructure();
+  assert.equal(choice.checked,false,'off at the press, while the Send still waits');
+  sendWithStructure();
+  for (const run of waiting) await run();
+  assert.deepEqual(sent.map(x=>x.emergency),[true,false],'exactly one Send is marked');
+  assert.equal(sent[0].target,'role:desk','no restriction to the primary target');
+});
+
+test('a desktop Reply is ordinary Mail and leaves the main box\'s choice for the next main Send', async () => {
+  const {choice,doc,away,changes}=oneTimeChoice(), posts=[];
+  const deliver=runFunction('deliverCoreReply','app.js',{
+    document:doc,OCAwayMode:away,replyTargetRef:()=>'session:cc-one',refreshRoomState:async()=>{},
+    postSendBody:async body=>{posts.push(body);return {message:{id:1}};},
+  });
+  await deliver({to:{emergency:true},text:'Words',sendId:'retained-reply'});
+  assert.equal(posts[0].emergency,undefined);
+  assert.equal(choice.checked,true);
+  assert.deepEqual(changes,[]);
 });
 
 test('both actual page templates load the one shared controller and offer an unchecked emergency choice', () => {
@@ -80,7 +120,7 @@ test('the actual desktop structure gate retains its press-time emergency choice 
   const choice={checked:true};
   const sendWithStructure=runFunction('sendWithStructure','app.js',{
     state:{},drafts:{activeId:()=>'draft-one'},document:{},
-    OCAwayMode:{captureEmergency:()=>choice.checked},sendTargetValue:()=>'role:primary',
+    OCAwayMode:{takeEmergency:()=>choice.checked},sendTargetValue:()=>'role:primary',
     sendGate:{send:(_id,run)=>{pending=run;}},
     send:(...args)=>{pressed=args[5];},
   });

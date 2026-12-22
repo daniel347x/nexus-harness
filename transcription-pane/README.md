@@ -3361,13 +3361,16 @@ keeps typing and Save or Send usable in memory; independent browser origins keep
 
 ### Emergency Send and Hold Manager Mail
 
-The desktop main composer keeps its unchecked **Emergency Send** checkbox. On the phone it is
-**Emergency Send next message**, a one-time checkbox in the **⋯ between Refine… and Send**,
-off by default. That ⋯ stays lit while it is on. The next main Send press captures it with
+**Emergency Send** marks one message, then switches itself off, on the desktop and the phone alike.
+The desktop's checkbox is beside the main Send. On the phone it is
+**Emergency Send next message**, in the **⋯ between Refine… and Send**, and that ⋯ stays lit
+while it is on. It is off by default. The next main Send press captures it with
 the destination and resets it immediately, before queued Refine, structure or dictation work
 and without waiting for a reply. Refine alone does not reset it. Nothing is remembered or timed.
-It is an explicit choice for the main Send, not a severity classifier or a presence signal.
-The shared `away-mode.js` reads that choice without requiring a successful away-status read.
+It is an explicit choice for the main Send, not a severity classifier or a presence signal: a
+Reply, on either page, neither uses it nor switches it off.
+The shared `away-mode.js` reads that choice (`captureEmergency`) and uses it up (`takeEmergency`)
+without requiring a successful away-status read.
 Phone capture keeps the choice with the pill's destination, so changing the checkbox while work
 is waiting does not change that captured Send. Desktop structure waits and Refine-and-Send
 likewise retain their captured choice.

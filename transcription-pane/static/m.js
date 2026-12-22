@@ -262,16 +262,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@capturedSendTarget,
   //   slice_labels=opc-pane,opc-composer,opc-away,
   //   kind=ast,
-  //   comment=Capture the main target, Refine Manager and explicit emergency choice. Only a Send press passes forSend to consume the phone's one-time checkbox immediately, before queued Refine, structure or dictation work; a general context capture never consumes it. No receipt wait or persistence.,
+  //   comment=Capture the main target, Refine Manager and explicit emergency choice. Only a Send press passes forSend to use up the one-time checkbox immediately (away-mode.js takeEmergency, shared with the desktop), before queued Refine, structure or dictation work; a general context capture never consumes it. No receipt wait or persistence.,
   // ]
   function capturedSendTarget(forSend=false) {
-    const to={target:sendTargetValue(), manager:capturedManager(), emergency:globalThis.OCAwayMode?.captureEmergency(document)};
-    if (forSend) {
-      const choice=document.querySelector('[data-away-emergency]');
-      if (choice) choice.checked=false;
-      $('more').dataset.emergency='false';
-    }
-    return to;
+    const away=globalThis.OCAwayMode;
+    return {target:sendTargetValue(), manager:capturedManager(), emergency:forSend ? away?.takeEmergency(document) : away?.captureEmergency(document)};
   }
 
   // @beacon[

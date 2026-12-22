@@ -358,16 +358,16 @@ function draftChanged() {
 //   id=opc-pane@freezeRefineTarget,
 //   slice_labels=opc-pane,opc-away,opc-app-surface,
 //   kind=ast,
-//   comment=Freeze the selected Manager, press-time Send target and explicit emergency choice with target/page/draft revisions before awaits. Context outages never imply deliberate no-context; origin-bound Refine and RA&S keep their captured destination and choice while existing draft witnesses retain ownership.,
+//   comment=Freeze the selected Manager and press-time Send target with target/page/draft revisions before awaits; forSend (Refine-then-Send) also takes the one-time emergency choice, a Refine alone leaves it on. Context outages never imply deliberate no-context; origin-bound Refine and RA&S keep their captured destination and choice while existing draft witnesses retain ownership.,
 // ]
-function freezeRefineTarget(id = drafts ? drafts.activeId() : null, origin = false) {
+function freezeRefineTarget(id = drafts ? drafts.activeId() : null, origin = false, forSend = false) {
   return Object.freeze({backend: state.backend, targetRevision: state.targetRevision,
     draftRevision: state.draftRevision, pageEpoch: state.pageEpoch,
     ...(drafts ? {draftId: id, draftRev: drafts.get(id)?.rev ?? -1, draftWitness: drafts.witnessOf?.(id) || null} : {}),
     ...(origin && drafts ? {origin: true} : {}),
     noContext: state.backend === 'claude' && ls.get(K.nativeNoContext, 'false') === 'true',
     sendTarget: sendTargetValue(),
-    emergency: globalThis.OCAwayMode?.captureEmergency(document),
+    ...(forSend ? {emergency: globalThis.OCAwayMode?.takeEmergency(document)} : {}),
     target: state.ocManagerTarget ? Object.freeze({...state.ocManagerTarget}) : state.claudeTarget ? Object.freeze({...state.claudeTarget}) : null});
 }
 
@@ -1115,7 +1115,7 @@ function replyTargetRef(to) {
 //   id=opc-pane@deliverCoreReply,
 //   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
 //   kind=ast,
-//   comment=Desktop Reply's direct retained-id adapter: one POST /api/send with exact target, messageUuid, original/submitted words, reply segments, native delivery and emergency only when captured in its context. The main checkbox does not retarget an existing Reply retry; refusal keeps words and Room is refreshed once.,
+//   comment=Desktop Reply's direct retained-id adapter: one POST /api/send with exact target, messageUuid, original/submitted words, reply segments and native delivery. The main box's Emergency Send is not a Reply's: it neither reads nor clears it, as on the phone. Refusal keeps words and Room is refreshed once.,
 // ]
 async function deliverCoreReply(context) {
   const target = replyTargetRef(context.to);
@@ -1124,7 +1124,6 @@ async function deliverCoreReply(context) {
   if (typeof context.sendId !== 'string' || !context.sendId) throw new Error('Reply needs its retained send id; words stay.');
   const reply = await postSendBody({ target, messageUuid: context.sendId, original: text, submitted: text.trim(),
     reply_segments: Array.isArray(context.replySegments) ? context.replySegments : null,
-    emergency: typeof context.emergency === 'boolean' ? context.emergency : context.to?.emergency,
     delivery: typeof context.delivery === 'string' ? context.delivery : null });
   const sid = target.slice('session:'.length);
   void refreshRoomState(sid);
@@ -1671,7 +1670,7 @@ async function refine(mode, passage, chainFocus, forDraft = null) {
   if (state.sending) return status('a Send is running', 'err');
   if (state.backend === 'claude' && (state.targetValidationAbort || state.pendingTarget) && ls.get(K.nativeNoContext,'false') !== 'true') return status('Connecting to the selected Manager · original retained','info');
   // With drafts this job is bound to the conversation selected now: a later selection never retargets or stops it.
-  const frozen = freezeRefineTarget(forDraft ? forDraft.id : undefined, true), targetRevision = frozen.targetRevision;
+  const frozen = freezeRefineTarget(forDraft ? forDraft.id : undefined, true, chained), targetRevision = frozen.targetRevision;
   if (frozen.backend === 'claude' && !frozen.target && !frozen.noContext) return status('Claude Refine unavailable: select a main history target or explicitly omit context; text retained', 'err');
   const box = $('transcript');
   const { full, a, b, usingSel, target, sinceBreak } = forDraft
@@ -1899,13 +1898,13 @@ function structureApplied(id, info) {
 //   id=opc-pane@sendWithStructure,
 //   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
 //   kind=ast,
-//   comment=Capture the main draft, explicit target and emergency checkbox synchronously before the existing structure gate waits; later checkbox changes cannot change this admitted Send.,
+//   comment=Capture the main draft and explicit target and use up the one-time emergency choice synchronously, before the existing structure gate waits; later checkbox changes cannot change this admitted Send.,
 // ]
 function sendWithStructure() {
   if (state.pendingTarget || state.targetValidationAbort) return send();
   const id = drafts ? drafts.activeId() : null;
   const target = sendTargetValue();
-  const emergency = globalThis.OCAwayMode?.captureEmergency(document);
+  const emergency = globalThis.OCAwayMode?.takeEmergency(document);
   if (!sendGate) return send(id ?? undefined, false, undefined, null, null, { target, emergency });
   return sendGate.send(id, () => send(id ?? undefined, false, undefined, null, null, { target, emergency }));
 }
@@ -3174,7 +3173,7 @@ async function controlClaude(operation,value) {
 // ]
 async function send(which, automatic = false, chainFocus, origin = null, replyCurrent = null, pressed = null) {
   const emergency = typeof origin?.emergency === 'boolean' ? origin.emergency
-    : typeof pressed?.emergency === 'boolean' ? pressed.emergency : globalThis.OCAwayMode?.captureEmergency(document);
+    : typeof pressed?.emergency === 'boolean' ? pressed.emergency : globalThis.OCAwayMode?.takeEmergency(document);
   const chained = chainFocus !== undefined;
   let focused = chained ? chainFocus : document.activeElement;
   const bound = !!(origin && drafts), waits = automatic || bound;

@@ -60,6 +60,27 @@ test('Refine, then Send refines everything, then sends exactly the refined box o
   assert.equal(f.api.state.refineAbort, null); assert.equal(f.api.state.sending, false);
 });
 
+test('Emergency Send marks one message: Refine alone keeps it, Refine, then Send and Send each use it up', async () => {
+  const f = fixture(), choice = { checked: true, dispatchEvent() {} }, module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../static/away-mode.js'), 'utf8'), { module, Event });
+  f.ctx.document.querySelector = selector => selector === '[data-away-emergency]' ? choice : null;
+  f.ctx.OCAwayMode = module.exports;
+  const later = async text => { f.box.value = text; await f.el('send-btn').onclick(); };
+  f.box.value = 'raw dictated words';
+  await f.api.refine();
+  assert.equal(choice.checked, true, 'Refine alone sends nothing');
+  let whileRefining;
+  during(f, () => { whileRefining = choice.checked; });
+  await press(f);
+  assert.equal(whileRefining, false, 'off at the press, before its Refine answers');
+  await later('the next message');
+  choice.checked = true;
+  await later('marked again');
+  await later('and ordinary again');
+  assert.deepEqual(sends(f).map(body => body.emergency), [true, false, true, false]);
+  assert.equal(choice.checked, false);
+});
+
 test('a selection is refined alone and the whole box is sent, by either choice', async () => {
   for (const passage of ['refine', 'break']) {
     const f = fixture({ schemaVersion: 1, text: 'Cleaned middle.' });
