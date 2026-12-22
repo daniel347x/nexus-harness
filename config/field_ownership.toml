@@ -3417,6 +3417,17 @@ column = "export_opt_out"
 owner_script = "engine.state.programs.set_export_opt_out; oc_room._program_meta_set"
 moment = "explicitly declared by role:primary or program:[ap:CORE] holder inside Store.write('state') (NULL/0 exportable, 1 excluded from oc.sh export; NULL at birth and C7)"
 
+# --- programs Option C-lite additive column (1 row, STATE_SCHEMA step 20, [ap:T97NBK] rev 2) ---
+
+[[fields]]
+block = "engine.state.programs"
+field = "folder_name"
+plane = "managed"
+table = "programs"
+column = "folder_name"
+owner_script = "engine.state.programs.birth; engine.state.programs.ensure_folder_name"
+moment = "immutable <CORE>--<birth-slug> written once at birth when title is non-empty, or frozen once via CAS WHERE folder_name IS NULL on first --kind program report (NULL on pre-v20 rows until first program report; never mutated by promote or declare_title)"
+
 # --- F1 login module single-owner tables (Design §3.8, Store.write("login")) ---
 
 [[fields]]

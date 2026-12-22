@@ -482,7 +482,17 @@ def _seed_card_owner_world():
         )
         tx.execute("UPDATE sessions SET live_state='running', last_activity_at=COALESCE(stopped_at, started_at)")
 
-    reports.open_report(r1, caller=s1, title="Card Owner Report", home_program=p1, state="writing", now=now - 1500)
+    reports.open_report(
+        r1,
+        caller=s1,
+        title="Card Owner Report",
+        home_program=p1,
+        state="writing",
+        report_kind="program",
+        repository="nexus-data",
+        artifact_path="programs/2026/12/18--HALT01--card-owner-repair/artifacts/RPT001/index.html",
+        now=now - 1500,
+    )
     reports.land_report(
         r1,
         caller=s1,
@@ -534,7 +544,17 @@ def _seed_card_owner_world():
         updated_at=now - 1000,
     )
 
-    reports.open_report(r2, caller=s2, title="Shipped Quick Report", home_program=p2, state="writing", now=now - 900)
+    reports.open_report(
+        r2,
+        caller=s2,
+        title="Shipped Quick Report",
+        home_program=p2,
+        state="writing",
+        report_kind="program",
+        repository="nexus-data",
+        artifact_path="programs/2026/12/quick/18--DONE02--completed/artifacts/RPT002/index.html",
+        now=now - 900,
+    )
     reports.land_report(
         r2,
         caller=s2,
@@ -548,6 +568,9 @@ def _seed_card_owner_world():
         title="Follow-up Draft Report",
         home_program=p2,
         state="writing",
+        report_kind="program",
+        repository="nexus-data",
+        artifact_path="reports/programs/DONE02--completed/202612/RPT003/index.html",
         brief_text="Drafting follow-up notes.",
         now=now - 650,
     )

@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-memory`, `opc-memory-time`, `opc-desk-rulings`.
 **Related diagrams:** [memory event dates](opc-memory-time.md) (`opc-memory-time`), [Desk rulings](opc-desk-rulings.md) (`opc-desk-rulings`), [Desk flow](opc-desk.md) (`opc-desk-delivery`), [nexus-data export](opc-export.md) (`opc-export`), [trim and History](opc-trim.md) (`opc-history`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_mem.py`, `scripts/memory/**`, `scripts/memory/units.py`, `scripts/systemd/oc-mem-{ingest,claims}.{service,timer}`, `config/field_ownership.toml`; `U9-P5`/`U9-P7`/`U9-P11`, `J2` X-12 `check_timer_registry_for_enable` installer gate, Dan `[ap:MGS0KW]`, and Dan `[ap:ERM79I]` applied).
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_mem.py`, `scripts/memory/**`, `scripts/memory/units.py`, `scripts/systemd/oc-mem-{ingest,claims}.{service,timer}`, `config/field_ownership.toml`; `U9-P5`/`U9-P7`/`U9-P11`, `J2` X-12 `check_timer_registry_for_enable` installer gate, Dan `[ap:MGS0KW]`, and Dan `[ap:ERM79I]` applied); updated in place for Option C-lite Step 2 (`[ap:T97NBK]` rev 2: `memory/l3_nexus.py` excludes `/artifacts/*.md` attachments while retaining HTML reports and program Markdown; `memory/gitwriter.py` adds `"repo_report"` JSON `html_text` dispatch alongside `"artifact"` without weakening `_paths()`).
 
 Manager Memory builds searchable episodic and semantic indexes (`index.sqlite3`, `vectors/`, `claims.sqlite3`) strictly from first-class sources: `Room` (`engine.sqlite3`), read-only `archive.sqlite3` (reduced History), and native engine records. Both scheduled units (`oc-mem-ingest` and `oc-mem-claims`) install through `scripts/memory/units.py` gated by O9's X-12 `oc_tripwire.check_timer_registry_for_enable` (`J2`). Every retired type-label tag/title scraper, `require_live` cutover gate, and regex mid-turn classifier is deleted whole.
 
@@ -22,7 +22,7 @@ flowchart TB
     end
 
     subgraph STORES["Memory Stores · scripts/oc_mem.py + scripts/memory/**"]
-        IDX[("index.sqlite3 + vectors/<br/>L1 Manager turns (typed provenance)<br/>L2 session & program records (Room.programs)<br/>L4 claims · L5 Desk rulings & maintained docs<br/>(foreground L5 ingest after oc.sh desk rule)")]
+        IDX[("index.sqlite3 + vectors/<br/>L1 Manager turns (typed provenance)<br/>L2 session & program records (Room.programs)<br/>L3 nexus-data records & HTML reports (excludes /artifacts/*.md)<br/>L4 claims · L5 Desk rulings & maintained docs<br/>(foreground L5 ingest after oc.sh desk rule)")]
         CLM[("claims.sqlite3<br/>extracted claims · claim run rows<br/>(no pre-launch digest attribution;<br/>prunable on timed_out cutoff)")]
     end
 
@@ -43,4 +43,4 @@ flowchart TB
 ## 2. Deleted memory mechanisms (`2a578068a`, `[ap:ERM79I]`)
 
 - **Deleted type-label & title scrapers (`[ap:ERM79I]`):** `memory/labels.py` `_stored_kind` and `kind_of_title`, `memory/l2_sessions.py` `is_program_subtree`, and every Workflowy tag/title type-label fallback.
-- **Deleted cutover gates & legacy readers:** `require_live` / `CutoverNotLive` (all 5 call sites across `oc_mem.py`, `l45_files.py`, `retention.py`, `search.py`), `caller_details`, `claims_store.import_from_git` / `_stage_legacy_run`, `l1_history.live_turns` folder scans, regex mid-turn classifiers, `st_mtime` prune fallbacks, and `suppress(Exception)` swallows.
+- **Deleted `/artifacts/*.md` L3 admission (`[ap:T97NBK]` rev 2):** `memory/l3_nexus.py::_record_path` and `_unit_markdown_paths` reject any `.md` path carrying an `/artifacts/` segment while continuing to index HTML reports (`reports/programs/...`, `reports/standalone/...`, legacy `.../artifacts/<ID>/index.html`) and normal program Markdown. `memory/gitwriter.py` dispatches `"repo_report"` (`oc.sh html file`) alongside `"artifact"` inside `drain()` without altering `_APPLIERS` or `_paths()`'s `memory/`-only invariant.

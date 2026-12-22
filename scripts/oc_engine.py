@@ -1659,27 +1659,48 @@ def windows_watch(
 #   id=oc-engine@cmd_schema_apply,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Floor activation act oc.sh engine schema-apply state: opens the live store under the exclusive maintenance hold, runs state.schema.ensure, and judges the durable readback against the Store code version and the same declared state floors used by ensure. Preserve v<target>, unchanged, store_in_use and not_known verdicts.,
+#   comment=Floor activation act oc.sh engine schema-apply [state|prog.reports]: opens the live store under the exclusive maintenance hold, runs the target schema's ensure (state v20 [20, 20, 19] or prog.reports v2 [2, 2, 1]), and judges durable readback against SCHEMA_CODE_VERSIONS and the target's declared floors. Preserves v<target>, unchanged, store_in_use and not_known verdicts.,
 # ]
-def cmd_schema_apply(*, as_json: bool = False) -> int:
-    """Apply state under the maintenance hold; verify its declared version and floors from durable readback."""
+def cmd_schema_apply(schema_name: str = "state", *, as_json: bool = False) -> int:
+    """Apply state or prog.reports under the maintenance hold; verify declared version and floors from readback."""
+    from engine.prog import reports as prog_reports
     from engine.state import schema as state_schema
     from engine.store import SCHEMA_CODE_VERSIONS, Store, StoreError, default_path
 
-    state_spec = SCHEMA_CODE_VERSIONS.get("state")
+    targets = {
+        "state": (
+            state_schema.ensure,
+            len(state_schema.STATE_SCHEMA),
+            state_schema.MIN_WRITER_VERSION,
+            state_schema.MIN_READER_VERSION,
+        ),
+        "prog.reports": (
+            prog_reports.ensure,
+            len(prog_reports.REPORTS_SCHEMA),
+            prog_reports.MIN_WRITER_VERSION,
+            prog_reports.MIN_READER_VERSION,
+        ),
+    }
+    if schema_name not in targets:
+        raise StoreError(f"unsupported schema-apply target: {schema_name!r}")
+    ensure_fn, schema_len, min_writer, min_reader = targets[schema_name]
+
+    code_spec = SCHEMA_CODE_VERSIONS.get(schema_name)
     if (
-        not isinstance(state_spec, tuple)
-        or len(state_spec) != 2
-        or state_spec[1] != "kept"
-        or isinstance(state_spec[0], bool)
-        or not isinstance(state_spec[0], int)
-        or state_spec[0] < 1
+        not isinstance(code_spec, tuple)
+        or len(code_spec) != 2
+        or code_spec[1] != "kept"
+        or isinstance(code_spec[0], bool)
+        or not isinstance(code_spec[0], int)
+        or code_spec[0] < 1
     ):
-        raise StoreError(f"SCHEMA_CODE_VERSIONS['state'] is not a kept integer version: {state_spec!r}")
-    target_version = state_spec[0]
-    expected_row = [
-        target_version, state_schema.MIN_WRITER_VERSION, state_schema.MIN_READER_VERSION,
-    ]
+        raise StoreError(f"SCHEMA_CODE_VERSIONS[{schema_name!r}] is not a kept integer version: {code_spec!r}")
+    target_version = code_spec[0]
+    if target_version != schema_len:
+        raise StoreError(
+            f"SCHEMA_CODE_VERSIONS[{schema_name!r}]={target_version} disagrees with schema length {schema_len}"
+        )
+    expected_row = [target_version, min_writer, min_reader]
     target_outcome = f"v{target_version}"
 
     receipt: dict[str, Any] = {
@@ -1696,19 +1717,21 @@ def cmd_schema_apply(*, as_json: bool = False) -> int:
             before_read_ok = False
             try:
                 before_rows = store.read(
-                    "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name='state'"
+                    "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = ?",
+                    (schema_name,),
                 )
                 before_row = list(before_rows[0]) if before_rows else None
                 before_read_ok = True
             except BaseException:
                 before_read_ok = False
             try:
-                state_schema.ensure(store)
+                ensure_fn(store)
             except BaseException as error:  # The readback is required even after an interrupted or committed act.
                 receipt["error"] = f"{type(error).__name__}: {error}"
             try:
                 rows = store.read(
-                    "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name='state'"
+                    "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = ?",
+                    (schema_name,),
                 )
                 receipt["row"] = list(rows[0]) if rows else None
                 receipt["foreign_keys"] = store.read("PRAGMA foreign_keys")[0][0]
@@ -1719,7 +1742,7 @@ def cmd_schema_apply(*, as_json: bool = False) -> int:
                 elif before_read_ok and receipt["row"] == before_row:
                     receipt["outcome"] = "unchanged"
                 else:
-                    raise StoreError(f"unexpected state schema readback: {receipt['row']}")
+                    raise StoreError(f"unexpected {schema_name} schema readback: {receipt['row']}")
             except BaseException as error:
                 detail = f"{type(error).__name__}: {error}"
                 receipt["error"] = f"{receipt['error']}; readback: {detail}" if receipt["error"] else detail
@@ -1729,7 +1752,7 @@ def cmd_schema_apply(*, as_json: bool = False) -> int:
         print(json.dumps(receipt, ensure_ascii=False))
     else:
         print(
-            f"schema-apply state: {receipt['outcome']} · row={receipt['row']} "
+            f"schema-apply {schema_name}: {receipt['outcome']} · row={receipt['row']} "
             f"· foreign_keys={receipt['foreign_keys']}"
             + (f" · error={receipt['error']}" if receipt["error"] else "")
         )
@@ -1806,8 +1829,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
     status_p = verbs.add_parser("status", help="live systemd status and loopback probes (display only)")
     status_p.add_argument("--json", action="store_true")
 
-    schema_p = verbs.add_parser("schema-apply", help="apply state schema under an exclusive maintenance hold")
-    schema_p.add_argument("schema", choices=("state",))
+    schema_p = verbs.add_parser("schema-apply", help="apply state or prog.reports schema under an exclusive maintenance hold")
+    schema_p.add_argument("schema", choices=("state", "prog.reports"), nargs="?", default="state")
     schema_p.add_argument("--json", action="store_true")
 
     capture_p = verbs.add_parser("capture", help="capture live keeper stacks via engine.capture")
@@ -1881,7 +1904,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
         return status(as_json=args.json)
 
     if args.verb == "schema-apply":
-        return cmd_schema_apply(as_json=args.json)
+        return cmd_schema_apply(schema_name=args.schema, as_json=args.json)
 
     if args.verb in ("capture", "restart"):
         from engine.capture import CAPTURED, PARTIAL

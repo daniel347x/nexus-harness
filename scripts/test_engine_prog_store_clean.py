@@ -538,7 +538,7 @@ def test_no_mail_or_has_table_in_prog_store(tmp_path):
             "prog.records": 3,
             "prog.boom": 4,
             "prog.cards": 2,
-            "prog.reports": 1,
+            "prog.reports": 2,
         }
         # Idempotent re-call hits Store.schema's WO-2 no-op fast path.
         assert prog_pkg.ensure(fresh) == versions

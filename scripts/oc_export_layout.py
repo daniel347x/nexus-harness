@@ -160,11 +160,26 @@ def subfolder_name(node_id: str, name: str) -> str:
     return f"{words}--{ident(node_id, name)}"
 
 
+def program_report_folder_name(core: str, title: str) -> str:
+    """Immutable report folder segment `<CORE>--<birth-slug>` for programs.folder_name."""
+    if not isinstance(core, str) or not re.fullmatch(r"[A-Z0-9]{3,}", core):
+        raise ValueError(f"program core must match ^[A-Z0-9]{{3,}}$, got {core!r}")
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError(f"program title must be a non-empty string, got {title!r}")
+    return f"{core}--{slug(short_title(title), TITLE_CUT) or 'program'}"
+
+
 def artifact_globs(token: str) -> tuple[str, ...]:
-    """The patterns, relative to the repository, under which the artifact folder named `token` may sit: a full
-    program's, a quick program's, an opted-in Dock's, or reports/ for a page in no unit."""
-    return (f"programs/*/*/*/artifacts/{token}", f"programs/*/*/quick/*/artifacts/{token}",
-            f"docks/*/artifacts/{token}", f"reports/*/*/{token}")
+    """The patterns, relative to the repository, under which the artifact folder named `token` may sit:
+    Option C-lite program/standalone folders plus the four legacy layout patterns."""
+    return (
+        f"reports/programs/*/*/{token}",
+        f"reports/standalone/*/{token}",
+        f"programs/*/*/*/artifacts/{token}",
+        f"programs/*/*/quick/*/artifacts/{token}",
+        f"docks/*/artifacts/{token}",
+        f"reports/*/*/{token}",
+    )
 
 
 # @beacon[

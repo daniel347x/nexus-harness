@@ -508,21 +508,32 @@ async def stream_roots(args, cfg, *, wf=None, room=None):
             owned_room.store.close()
 
 
+def _in_artifacts_dir(norm: str) -> bool:
+    return "/artifacts/" in f"/{norm}"
+
+
 def _record_path(path: str) -> bool:
-    """An L3 record source: Markdown or an HTML report, never a manifest."""
+    """An L3 record source: HTML reports or Markdown outside /artifacts/, never a manifest."""
+    if is_manifest_path(path):
+        return False
+    if _structural_kind(path) == "html-report":
+        return True
     norm = str(path or "").replace("\\", "/").casefold()
-    return not is_manifest_path(path) and (
-        norm.endswith(".md") or _structural_kind(path) == "html-report"
-    )
+    return norm.endswith(".md") and not _in_artifacts_dir(norm)
 
 
 def _unit_markdown_paths(unit_manifest, indexed_paths=()):
-    """All manifest-named and prefetched indexed Markdown paths for a full unit refresh."""
+    """All manifest-named and prefetched indexed Markdown paths (excluding /artifacts/*.md) for a full unit refresh."""
     named = [unit_manifest.get(name) for name in ("card_path", "book_path", "index_path")]
     named.extend(record.get("path") for record in unit_manifest.get("records") or ())
     named.extend(indexed_paths)
-    return sorted({str(path) for path in named
-                   if path and str(path).endswith(".md") and not is_manifest_path(str(path))})
+    return sorted({
+        str(path) for path in named
+        if path
+        and str(path).endswith(".md")
+        and not is_manifest_path(str(path))
+        and not _in_artifacts_dir(str(path).replace("\\", "/").casefold())
+    })
 
 
 def _manifest_changed_paths(old, new, indexed_paths=()):
@@ -578,7 +589,7 @@ def _manifest_added(reader, previous):
 #   id=opc-memory@l3_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads manifest-authoritative L3 records at one pinned commit and fails closed without root or advertised unit manifests. Diffs prior manifests to expand only changed records unless unit-wide metadata changed or the manifest is new; ignores updated_at noise. Prefetches indexed paths and dates once, then reconciles unit-grouped 64-file / 16 MiB batches with explicit commits; oversized blobs travel alone, source text is released before writing chunks and large commits best-effort trim the glibc heap. Publishes the Git watermark only after every batch and Manager stream succeeds, so interrupted backfills retain completed batches without claiming full coverage.,
+#   comment=Reads manifest-authoritative L3 records at one pinned commit and fails closed without root or advertised unit manifests (excluding artifacts/ Markdown attachments while keeping HTML reports and program Markdown). Diffs prior manifests to expand only changed records unless unit-wide metadata changed or the manifest is new; ignores updated_at noise. Prefetches indexed paths and dates once, then reconciles unit-grouped 64-file / 16 MiB batches with explicit commits; oversized blobs travel alone, source text is released before writing chunks and large commits best-effort trim the glibc heap. Publishes the Git watermark only after every batch and Manager stream succeeds, so interrupted backfills retain completed batches without claiming full coverage.,
 # ]
 def ingest(args, cfg, *, wf=None, repo=None, room=None):
     """Stream resumable L3 batches with early text release and heap trim; publish only complete coverage."""

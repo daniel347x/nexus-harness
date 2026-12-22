@@ -2,9 +2,9 @@
 """Static file server for links Dan opens on his phone (tailnet only, via Tailscale Serve :8505).
 
 Serves oc-scratch/opencode-companion/phone-links/ on 127.0.0.1:8505, read-only, no caching, with text MIME types for
-Mermaid/JSON sources so the phone shows them instead of downloading; and every HTML report at /r/‹ID›/, from the
-folder in nexus-data named by the report's own Anchor Point, wherever its program's folder has moved
-(oc_export.artifact_dir). Only a report's own folder is reachable under /r/: no program record is.
+Mermaid/JSON sources so the phone shows them instead of downloading; and every tracked HTML report at /r/‹ID›/,
+resolved strictly per request from Room.report(ident).artifact_path and report_taxonomy.resolve_repo(repository).
+Only a report's own folder is reachable under /r/: no program record is.
 
 address(ident) is the one place a report's address is composed: the origin of config/pane-remote.json (its live
 copy in ~/.config/opencode-companion/ when there is one) and this server's port.
@@ -32,8 +32,11 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+from engine.room import Room  # noqa: E402
+from engine.store import StaleBuildError, Store, StoreError  # noqa: E402
 import oc_export  # noqa: E402 — after the path line above (the unit runs python -I)
 from published_source import identity_from_file, stable_entry  # noqa: E402
+import report_taxonomy  # noqa: E402
 
 ROOT = "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/phone-links"
 PORT = 8505
@@ -79,24 +82,49 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         return super().send_head()
 
     def report_head(self, route: str):
-        """/r/‹ID›/[path]: a file of that report's folder (its index.html for a folder); /r/‹ID› redirects to /r/‹ID›/;
-        anything else under /r/, an unknown identifier, and a path that leaves the folder (.., a symlink) are 404."""
+        """/r/‹ID›/[path]: a file of that report's folder resolved strictly via Room.report(ident).artifact_path +
+        report_taxonomy.resolve_repo; /r/‹ID› redirects to /r/‹ID›/; unknown identifiers, unrowed files, NULL paths,
+        and escapes (.., symlinks) are 404; unavailable or stale store/repository returns 503."""
         match = REPORT_PATH.match(route)
         if not match or not oc_export.ARTIFACT_IDENT.fullmatch(match[1]):
             self.send_error(404, "No such report")
             return None
+        ident = match[1]
         try:
-            folder = oc_export.artifact_dir(oc_export.load_settings().repository, match[1])
-        except (OSError, ValueError, RuntimeError) as error:
-            self.send_error(503, f"nexus-data is not available: {error}")
+            with Store.reader(raise_on_stale=True) as store:
+                res = Room.over(store).report(f"[ap:{ident}]")
+        except (StaleBuildError, StoreError, OSError) as error:
+            self.send_error(503, f"engine store unavailable: {error}")
             return None
-        if folder is None:
+        if not res.get("ok"):
+            code = res.get("code")
+            if code in ("not_found", "invalid_argument"):
+                self.send_error(404, "No such report")
+            else:
+                self.send_error(503, f"engine store unavailable: {code}")
+            return None
+        data = res.get("data") or {}
+        artifact_path = data.get("artifact_path")
+        if not artifact_path:
+            self.send_error(404, "No such report")
+            return None
+        repo_name = data.get("repository") or report_taxonomy.DEFAULT_REPO
+        try:
+            repo_root = report_taxonomy.resolve_repo(repo_name)
+        except (ValueError, OSError) as error:
+            self.send_error(503, f"report repository unavailable: {error}")
+            return None
+        try:
+            base = report_taxonomy.resolve_artifact_folder(repo_root, artifact_path)
+        except ValueError:
+            self.send_error(404, "No such report")
+            return None
+        if not base.is_dir():
             self.send_error(404, "No such report")
             return None
         if match[2] is None:
-            return self.redirect(f"/r/{match[1]}/")
+            return self.redirect(f"/r/{ident}/")
         try:
-            base = folder.resolve()
             target = (base / urllib.parse.unquote(match[2][1:])).resolve()
         except (OSError, ValueError):
             target = None
@@ -135,7 +163,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 #   id=phone-links@serve,
 #   slice_labels=opc-export,opc-html-report,opc-runtime-code,
 #   kind=ast,
-#   comment=Runs the resident phone-links server on 127.0.0.1:8505 from its startup-bound published snapshot launched via source_entry.sh, logging startup source while resolving /r/<ID>/ report folders per request from the configured nexus-data repository (~/nexus-data on Linux ext4 after S10.5).,
+#   comment=Runs the resident phone-links server on 127.0.0.1:8505 from its startup-bound published snapshot launched via source_entry.sh, logging startup source while resolving /r/<ID>/ report folders strictly per request via Store.reader -> Room.report(ident).artifact_path and report_taxonomy.resolve_repo (zero fallback).,
 # ]
 def serve(root: str = ROOT, port: int = PORT) -> None:
     """Serve until killed: the old files from `root`, the reports from nexus-data, the startup source said once."""

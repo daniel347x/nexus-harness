@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import hashlib
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -24,14 +25,16 @@ from engine import identity
 from engine.prog.cards import anchor_point
 from engine.prog.reports import ReportsStore
 from engine.room import Room
-from engine.state import StateRefused
+from engine.state import StateRefused, programs as state_programs
 from engine.store import Store, StoreError
 import oc_export
+from oc_export_git import Repo
 import oc_export_layout as L
 import oc_seal
 import phone_links_server
 from program_cards import ProgramCards, core_of, room_data
 from published_source import stable_entry
+import report_taxonomy
 from workflowy_invocation import tool_error, tool_error_code
 
 NAME_CHARS = 60
@@ -184,8 +187,8 @@ def page_name(name):
     return TITLE + name
 
 
-def _file_line(repository, folder, ident):
-    return (folder.relative_to(repository) / "index.html").as_posix() + ", in nexus-data"
+def _file_line(repository, folder, ident=None, *, repo_name=report_taxonomy.DEFAULT_REPO):
+    return (folder.relative_to(repository) / "index.html").as_posix() + f", in {repo_name}"
 
 
 async def _replace_head(wf, report_ap, new_head):
@@ -215,11 +218,12 @@ async def _refresh_cards(wf, programs, caller, *, cards_sync=None, store=None):
 #   id=oc-html@open_report,
 #   slice_labels=opc-html-report,opc-basic,opc-addressing,opc-cards-reports,
 #   kind=ast,
-#   comment=Open or reuse a retained report with an explicit Room home and I-3 actor (stop/wave require --program; --reuse preserves home_program and refuses conflict), preflight and resolve folders via oc_export.report_folder (manifest-first, export_opt_out, Settings.docks; zero ancestor walk), read only named word handles, commit report facts before mirrors, preserve a reused writer body by editing only its head and appending the new brief, refresh cards without a seat, and emit oc_seat.sh quick --ladder prose_writers --key html-report:<ID>:brief:<seq>.,
+#   comment=Open or reuse a tracked HTML report (--kind program|standalone required on new reports; --repo optional defaulting to nexus-data and inherited on --reuse), freezing immutable programs.folder_name via ensure_folder_name before capture, resolving Option C-lite folders via oc_export.report_folder, committing report_kind/repository/socket_ap/session_id/artifact_path at open before mkdir/mirrors, refreshing cards without a seat, and emitting oc_seat.sh quick --ladder prose_writers --key html-report:<ID>:brief:<seq>.,
 # ]
-async def open_report(wf, *, about, name, trigger, brief, program=None, words=(), human=(), also=(),
-                      under=None, reuse=None, by=None, clock=time.time, receipt_out=None,
-                      store=None, room=None, repo=None, settings=None, cards_sync=None):
+async def open_report(wf, *, about, name, trigger, brief, kind=None, program=None, repo_name=None,
+                      words=(), human=(), also=(), under=None, reuse=None, by=None, clock=time.time,
+                      receipt_out=None, store=None, room=None, repo=None, settings=None, taxonomy=None,
+                      cards_sync=None):
     name = " ".join(name.split())
     if not name or len(name) > NAME_CHARS:
         raise Refused(f"invalid_argument: name needs 1 to {NAME_CHARS} characters")
@@ -232,29 +236,98 @@ async def open_report(wf, *, about, name, trigger, brief, program=None, words=()
     req_program = None if program is None else _ap(program)
     report_ap = None if reuse is None else _ap(reuse)
     with _reader_room(store, room) as reader:
-        prior_home = None
-        if report_ap is not None:
+        prior_read = None
+        if report_ap is None:
+            if kind is None:
+                raise Refused("invalid_argument: --kind (program|standalone) is required for new reports")
+            if kind not in report_taxonomy.TRACKED_KINDS:
+                try:
+                    tax = taxonomy if taxonomy is not None else report_taxonomy.load_report_taxonomy()
+                except ValueError as err:
+                    raise Refused(str(err)) from None
+                if kind in tax.repo_kinds:
+                    raise Refused(
+                        f"invalid_argument: --kind {kind!r} is a repository-scope report; "
+                        "use oc.sh html file instead"
+                    )
+                raise Refused(
+                    f"invalid_argument: unknown --kind {kind!r}; expected program or standalone"
+                )
+            if kind == "program" and req_program is None:
+                raise Refused("invalid_argument: --kind program requires --program [ap:CORE]")
+            if kind == "standalone":
+                if req_program is not None:
+                    raise Refused("invalid_argument: --kind standalone forbids --program")
+                if trigger in ("stop", "wave"):
+                    raise Refused(
+                        f"invalid_argument: trigger {trigger!r} is a program report and cannot use --kind standalone"
+                    )
+            effective_kind = kind
+            effective_program = req_program
+            effective_repo_name = report_taxonomy.DEFAULT_REPO if repo_name is None else repo_name
+            prior_repo_sql = effective_repo_name
+            prior_artifact_path = None
+        else:
             prior_read = room_data(reader.report(report_ap))
             prior_home = prior_read["home_program"]
-            if prior_home is not None and req_program is not None and req_program != prior_home:
-                raise Refused(f"home_program_conflict: {report_ap} belongs to {prior_home}, not {req_program}")
-        effective_program = req_program if req_program is not None else (prior_home if report_ap is not None else None)
+            raw_prior_kind = prior_read.get("report_kind")
+            prior_kind = None if raw_prior_kind in (None, "not_recorded") else raw_prior_kind
+            prior_repo_raw = prior_read.get("repository")
+            prior_repo = prior_repo_raw or report_taxonomy.DEFAULT_REPO
+            prior_artifact_path = prior_read.get("artifact_path")
+            if req_program is not None and req_program != prior_home:
+                if prior_home is not None:
+                    raise Refused(f"home_program_conflict: {report_ap} belongs to {prior_home}, not {req_program}")
+                raise Refused(f"home_program_conflict: {report_ap} has no home program, cannot bind {req_program}")
+            if kind is not None and kind != prior_kind:
+                raise Refused(f"report_kind_conflict: {report_ap} has report_kind={prior_kind!r}, not {kind!r}")
+            if repo_name is not None and repo_name != prior_repo:
+                raise Refused(f"repository_conflict: {report_ap} belongs to {prior_repo!r}, not {repo_name!r}")
+            effective_kind = prior_kind
+            effective_program = prior_home
+            effective_repo_name = prior_repo
+            prior_repo_sql = prior_repo_raw
+
         if trigger in ("stop", "wave") and effective_program is None:
             raise Refused(f"invalid_argument: trigger {trigger!r} is a program report and requires --program [ap:CORE]")
         home = None if effective_program is None else room_data(reader.program(effective_program, live=False))
         if home is not None and home["lifecycle"] == "sealed":
             raise Refused(f"sealed: {effective_program}")
-        kind = None if effective_program is None else room_data(reader.program_kind(effective_program))["kind"]
+
     parent = under or effective_program or about
-    active_settings = (
-        oc_export.load_settings()
-        if (settings is None and (repo is None or effective_program is None))
-        else settings
-    )
-    repo = oc_export.open_repo(active_settings, create=False) if repo is None else repo
-    matched_dock = None if effective_program is not None else oc_export.match_opted_in_dock(active_settings, parent)
-    if report_ap is None or oc_export.artifact_dir(repo.path, core_of(report_ap)) is None:
-        oc_export.resolve_report_parent(repo, program=home, program_kind=kind, dock=matched_dock, now=now)
+    active_settings = settings
+    if repo is None:
+        if active_settings is None and effective_repo_name == report_taxonomy.DEFAULT_REPO:
+            active_settings = oc_export.load_settings()
+        try:
+            repo_root = report_taxonomy.resolve_repo(
+                effective_repo_name, taxonomy=taxonomy, settings=active_settings
+            )
+        except ValueError as err:
+            raise Refused(str(err)) from None
+        repo = (
+            oc_export.open_repo(active_settings, create=False)
+            if effective_repo_name == report_taxonomy.DEFAULT_REPO
+            else Repo(repo_root)
+        )
+    elif effective_repo_name != report_taxonomy.DEFAULT_REPO:
+        try:
+            report_taxonomy.resolve_repo(effective_repo_name, taxonomy=taxonomy, settings=active_settings)
+        except ValueError as err:
+            raise Refused(str(err)) from None
+
+    folder_name = None
+    if effective_kind == "program":
+        folder_name = home.get("folder_name")
+        if folder_name is None:
+            with _writable_store(store) as active:
+                with active.write("state") as tx:
+                    folder_name = state_programs.ensure_folder_name(
+                        tx, id=effective_program, caller=caller
+                    )["folder_name"]
+    elif report_ap is not None and prior_artifact_path is None:
+        oc_export.report_folder(repo, core_of(report_ap), report_kind=None, existing_artifact_path=None, create=False)
+
     quoted = []
     for handle in words:
         quoted.append(f"### {handle}\n\n" + await oc_seal.read_note(wf, handle))
@@ -268,22 +341,38 @@ async def open_report(wf, *, about, name, trigger, brief, program=None, words=()
             report_ap, error = await oc_seal.capture(wf, parent, page_name(name), "")
             if error:
                 raise Refused(str(error))
+        ident = core_of(report_ap)
+        folder = oc_export.report_folder(
+            repo,
+            ident,
+            report_kind=effective_kind,
+            folder_name=folder_name,
+            existing_artifact_path=prior_artifact_path,
+            now=now,
+            create=False,
+        )
+        rel_artifact_path = (
+            None
+            if (prior is not None and prior_artifact_path is None)
+            else (folder / "index.html").relative_to(repo.path).as_posix()
+        )
         row = reports.open_report(
             report_ap, caller=caller, opened_by=caller, title=name if prior is None else prior["title"],
             home_program=effective_program, about_ref=about, trigger_kind=trigger,
-            state="open" if prior is None else "writing", brief_text=brief.strip() or NO_BRIEF.format(trigger=trigger),
+            state="open" if prior is None else "writing",
+            report_kind=effective_kind, repository=prior_repo_sql, artifact_path=rel_artifact_path,
+            brief_text=brief.strip() or NO_BRIEF.format(trigger=trigger),
             now=now, expected_version=None if prior is None else prior["version"])
         for target in humans:
             reports.add_link(report_ap, target, caller=caller, link_kind="human_page")
         for target in also_pages:
             reports.add_link(report_ap, target, caller=caller, link_kind="also_program")
         row = _typed_report(active, report_ap)
-    ident = core_of(report_ap)
-    folder = oc_export.report_folder(repo, ident, program=home, program_kind=kind, dock=matched_dock, now=now)
+    folder.mkdir(parents=True, exist_ok=True)
     address = phone_links_server.address(ident)
     head = head_block(_report_head(row, brief=_latest_brief(row["briefs"]), human=humans,
                                    also=also_pages, address=address),
-                      ident=ident, file_line=_file_line(repo.path, folder, ident))
+                      ident=ident, file_line=_file_line(repo.path, folder, ident, repo_name=effective_repo_name))
     warnings = []
     try:
         if reuse is None:
@@ -559,14 +648,43 @@ async def _project_human_link(wf, page, line, ident):
     return f"linked   For the human {page}"
 
 
+def _commit_other_repo_folder(repo: Repo, folder: Path, *, ident: str, title: str, reason: str) -> str | None:
+    """Commit one tracked report folder inside a declared non-nexus-data repo (zero manifest.json writes)."""
+    rel = folder.resolve().relative_to(repo.path.resolve())
+    paths: list[str] = []
+    for dirpath, _, filenames in os.walk(folder):
+        for fname in filenames:
+            full = Path(dirpath, fname)
+            if not fname.endswith(".nexus-tmp") and full.stat().st_size <= L.ARTIFACT_LIMIT:
+                paths.append((rel / full.relative_to(folder)).as_posix())
+    with repo.foreground():
+        if repo.staged():
+            repo.reset_index()
+        try:
+            repo.add(sorted(paths))
+            repo.remove([
+                path for path in repo.ls_files(rel.as_posix() + "/")
+                if not (repo.path / path).exists()
+            ])
+            if not repo.staged():
+                return None
+            clean_title = " ".join(str(title).split())
+            clean_reason = " ".join(str(reason).split())
+            return repo.commit(f"{ident} · HTML report · {clean_title}\n\nReason: {clean_reason}\n")
+        except Exception:
+            repo.reset_index()
+            raise
+
+
 # @beacon[
 #   id=oc-html@land_report,
 #   slice_labels=opc-html-report,opc-basic,opc-export,opc-cards-reports,
 #   kind=ast,
-#   comment=Land the checked artifact using the recorded home's export opt-out or explicit no-commit option, commit report provenance through the caller-checked store, then replace only the page head and generated human lines and refresh cards without writing their prose.,
+#   comment=Land the checked artifact resolving repository and folder strictly via Room.report + report_taxonomy (falling back to artifact_dir only on historical NULL artifact_path), committing via MemoryWriter for nexus-data or Repo.foreground() for another declared repo, committing provenance through ReportsStore, then updating only the page head, cards, and generated human lines.,
 # ]
 async def land_report(wf, ident, *, name=None, human=(), also=(), no_commit=False, by=None,
-                      clock=time.time, state_dir=None, store=None, room=None, repo=None, cards_sync=None):
+                      clock=time.time, state_dir=None, store=None, room=None, repo=None,
+                      settings=None, taxonomy=None, cards_sync=None):
     report_ap = _ap(ident)
     ident = core_of(report_ap)
     caller = identity.session_identity() if by is None else by
@@ -579,10 +697,33 @@ async def land_report(wf, ident, *, name=None, human=(), also=(), no_commit=Fals
     title = report["title"] if name is None else " ".join(name.split())
     if not title or len(title) > NAME_CHARS:
         raise Refused(f"invalid_argument: name needs 1 to {NAME_CHARS} characters")
-    repo = oc_export.open_repo(oc_export.load_settings(), create=False) if repo is None else repo
-    folder = oc_export.artifact_dir(repo.path, ident)
-    if folder is None:
-        raise Refused(f"not_found: no report folder for {report_ap}")
+    repo_name = report.get("repository") or report_taxonomy.DEFAULT_REPO
+    if repo is None:
+        active_settings = (
+            settings
+            if settings is not None
+            else (oc_export.load_settings() if repo_name == report_taxonomy.DEFAULT_REPO else None)
+        )
+        try:
+            repo_root = report_taxonomy.resolve_repo(repo_name, taxonomy=taxonomy, settings=active_settings)
+        except ValueError as err:
+            raise Refused(str(err)) from None
+        repo = (
+            oc_export.open_repo(active_settings, create=False)
+            if repo_name == report_taxonomy.DEFAULT_REPO
+            else Repo(repo_root)
+        )
+    if report.get("artifact_path"):
+        try:
+            folder = report_taxonomy.resolve_artifact_folder(repo.path, report["artifact_path"])
+        except ValueError as err:
+            raise Refused(str(err)) from None
+        if not folder.is_dir():
+            raise Refused(f"not_found: no report folder for {report_ap}")
+    else:
+        folder = oc_export.artifact_dir(repo.path, ident)
+        if folder is None:
+            raise Refused(f"not_found: no report folder for {report_ap}")
     errors, warnings = check_page(folder, ident)
     if errors:
         raise Refused("\n".join(errors))
@@ -602,7 +743,7 @@ async def land_report(wf, ident, *, name=None, human=(), also=(), no_commit=Fals
             (folder / "lead.json").unlink(missing_ok=True)
         else:
             repo.write((folder / "lead.json").relative_to(repo.path).as_posix(), lead.encode("utf-8"))
-    else:
+    elif repo_name == report_taxonomy.DEFAULT_REPO:
         from memory.gitwriter import MemoryWriter
         from memory.config import load
         memory_state = Path(load()["state_dir"]) if state_dir is None else Path(state_dir)
@@ -613,6 +754,14 @@ async def land_report(wf, ident, *, name=None, human=(), also=(), no_commit=Fals
             lead_bytes=lead, lead_sha256=digest if lead else None, lead_markdown=markdown))
         committed = writer.complete(request["id"])
         commit = committed["commit"]
+    else:
+        if lead is None:
+            (folder / "lead.json").unlink(missing_ok=True)
+        else:
+            repo.write((folder / "lead.json").relative_to(repo.path).as_posix(), lead.encode("utf-8"))
+        commit = _commit_other_repo_folder(
+            repo, folder, ident=ident, title=title, reason=f"oc.sh html land {report_ap}"
+        )
     humans = _merge(_links(report, "human_page"), [_ap(p) for p in human])
     also_pages = _merge(_links(report, "also_program"), [_ap(p) for p in also])
     with _writable_store(store) as active:
@@ -627,7 +776,7 @@ async def land_report(wf, ident, *, name=None, human=(), also=(), no_commit=Fals
     out = [line, *(f"⚠️ {w}" for w in warnings),
            f"commit   {commit}" if commit else "commit   none"]
     head = head_block(_report_head(landed, brief=None, human=humans, also=also_pages, address=address),
-                      ident=ident, file_line=_file_line(repo.path, folder, ident))
+                      ident=ident, file_line=_file_line(repo.path, folder, ident, repo_name=repo_name))
     try:
         await _replace_head(wf, report_ap, head)
     except Exception as error:
@@ -642,13 +791,112 @@ async def land_report(wf, ident, *, name=None, human=(), also=(), no_commit=Fals
     return out
 
 
+# @beacon[
+#   id=oc-html@file_report,
+#   slice_labels=opc-html-report,opc-export,
+#   kind=ast,
+#   comment=Zero-DB, zero-Workflowy filing verb oc.sh html file for repository-scope reports (beacon_slice, etc.): resolves path via report_taxonomy, enforces strict UTF-8 and 5 MiB limit, and commits through MemoryWriter (repo_report JSON html_text) for nexus-data or Repo.foreground() for another declared repo.,
+# ]
+def file_report(*, kind, file_path, source=None, repo_name=report_taxonomy.DEFAULT_REPO,
+                reason=None, no_commit=False, state_dir=None, settings=None, taxonomy=None,
+                receipt_out=None):
+    """File a repository-scope HTML report (zero engine.sqlite3 rows, zero Workflowy pages)."""
+    try:
+        repo_root, rel_path = report_taxonomy.resolve_repo_report_path(
+            kind, file_path, repo_name=repo_name, taxonomy=taxonomy, settings=settings
+        )
+    except ValueError as err:
+        raise Refused(str(err)) from None
+
+    if source is None:
+        target = repo_root / rel_path
+        if not target.is_file():
+            raise Refused(f"source_missing: {target} does not exist and --source was not provided")
+        raw = target.read_bytes()
+    elif source == "-":
+        if hasattr(sys.stdin, "buffer"):
+            raw = sys.stdin.buffer.read()
+        else:
+            raw = sys.stdin.read().encode("utf-8")
+    else:
+        src_path = Path(source)
+        if not src_path.is_file():
+            raise Refused(f"source_missing: {src_path}")
+        raw = src_path.read_bytes()
+
+    if not raw or len(raw) > L.ARTIFACT_LIMIT:
+        raise Refused(f"invalid_argument: HTML source must be 1..{L.ARTIFACT_LIMIT} bytes, got {len(raw)}")
+    try:
+        html_text = raw.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise Refused(f"invalid_utf8: HTML source must be valid UTF-8: {err}") from None
+
+    clean_reason = (
+        " ".join(str(reason).split())
+        if reason is not None and str(reason).strip()
+        else f"oc.sh html file {kind} {rel_path}"
+    )
+    commit = None
+    if no_commit:
+        if source is not None:
+            Repo(repo_root).write(rel_path, raw)
+    elif repo_name == report_taxonomy.DEFAULT_REPO:
+        from memory.gitwriter import MemoryWriter
+        from memory.config import load
+        memory_state = Path(load()["state_dir"]) if state_dir is None else Path(state_dir)
+        writer = MemoryWriter(repo_root, memory_state)
+        request = writer.submit(
+            "repo_report",
+            f"repo_report:{kind}:{rel_path}",
+            {
+                "report_kind": kind,
+                "rel_path": rel_path,
+                "html_text": html_text,
+                "reason": clean_reason,
+            },
+        )
+        committed = writer.complete(request["id"])
+        commit = committed["commit"]
+    else:
+        other = Repo(repo_root)
+        with other.foreground():
+            if other.staged():
+                other.reset_index()
+            try:
+                other.write(rel_path, raw)
+                other.add([rel_path])
+                if other.staged():
+                    commit = other.commit(f"{kind} · HTML report · {rel_path}\n\nReason: {clean_reason}\n")
+            except Exception:
+                other.reset_index()
+                raise
+
+    full_path = repo_root / rel_path
+    if receipt_out is not None:
+        receipt_out.update(
+            kind=kind,
+            repo=repo_name,
+            rel_path=rel_path,
+            path=str(full_path),
+            commit=commit,
+            bytes=len(raw),
+        )
+    return [
+        f"📄 repo report ({kind}) · {rel_path}, in {repo_name}",
+        f"path     {full_path}",
+        f"commit   {commit}" if commit else "commit   none",
+    ]
+
+
 def parser():
     from oc_common import prose_flag
     p = argparse.ArgumentParser(prog="oc.sh html", description=__doc__)
     sub = p.add_subparsers(dest="verb", required=True)
     opened = sub.add_parser("open")
     opened.add_argument("--about", required=True)
+    opened.add_argument("--kind", default=None)
     opened.add_argument("--program")
+    opened.add_argument("--repo", default=None)
     prose_flag(opened, "--name", required=True)
     opened.add_argument("--trigger", required=True, choices=TRIGGERS)
     opened.add_argument("--brief-file")
@@ -663,6 +911,14 @@ def parser():
         cmd.add_argument("--human", action="append", default=[])
         cmd.add_argument("--also", action="append", default=[])
         cmd.add_argument("--json", action="store_true")
+    filed = sub.add_parser("file")
+    filed.add_argument("--kind", required=True)
+    filed.add_argument("--file", dest="file_path", required=True)
+    filed.add_argument("--source", default=None)
+    filed.add_argument("--repo", default=report_taxonomy.DEFAULT_REPO)
+    prose_flag(filed, "--reason", required=False)
+    filed.add_argument("--no-commit", action="store_true")
+    filed.add_argument("--json", action="store_true")
     return p
 
 
@@ -672,7 +928,8 @@ async def _run(args, receipt_out=None):
         if args.verb == "open":
             brief = "" if args.brief_file is None else read_text_source(args.brief_file, strip=False, allow_empty=True)
             return await open_report(wf, about=args.about, name=args.name, trigger=args.trigger, brief=brief,
-                                     program=args.program, words=args.words, under=args.under, reuse=args.reuse,
+                                     kind=args.kind, program=args.program, repo_name=args.repo,
+                                     words=args.words, under=args.under, reuse=args.reuse,
                                      human=args.human, also=args.also, receipt_out=receipt_out)
         return await land_report(wf, args.report, name=args.name, human=args.human, also=args.also,
                                  no_commit=args.no_commit)
@@ -684,7 +941,18 @@ def main(argv=None):
     args = parser().parse_args(argv)
     receipt = {}
     try:
-        lines = asyncio.run(_run(args, receipt_out=receipt))
+        if args.verb == "file":
+            lines = file_report(
+                kind=args.kind,
+                file_path=args.file_path,
+                source=args.source,
+                repo_name=args.repo,
+                reason=args.reason,
+                no_commit=args.no_commit,
+                receipt_out=receipt,
+            )
+        else:
+            lines = asyncio.run(_run(args, receipt_out=receipt))
     except Queued as error:
         print(f"queued · {error.identity}")
         if args.json:

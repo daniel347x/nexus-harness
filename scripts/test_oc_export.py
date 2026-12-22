@@ -1097,105 +1097,67 @@ def test_unit_folder_and_index_manifest_fail_closed_and_read_manifest(world):
         E.unit_folder(repo, kind="program", core="LEG001", now=T0)
 
 
-def test_match_opted_in_dock_exact_ap_and_uuid_matching(tmp_path):
-    dock_uuid = uid(92)
-    settings = E.Settings(
-        repository=tmp_path / "nexus-data",
-        configured=True,
-        docks=[{"core": "DOCK01", "root_id": dock_uuid}],
-    )
-    assert E.match_opted_in_dock(settings, "[ap:DOCK01]") == {"core": "DOCK01", "root_id": dock_uuid}
-    assert E.match_opted_in_dock(settings, " [ap:dock01] ") == {"core": "DOCK01", "root_id": dock_uuid}
-    assert E.match_opted_in_dock(settings, f" {dock_uuid} ") == {"core": "DOCK01", "root_id": dock_uuid}
-    assert E.match_opted_in_dock(settings, "[ap:OTHER1]") is None
-    assert E.match_opted_in_dock(settings, "DOCK01") is None
-    assert E.match_opted_in_dock(settings, None) is None
-    assert E.match_opted_in_dock(None, "[ap:DOCK01]") is None
-
-
-def test_resolve_report_parent_and_report_folder_manifest_first_opt_out_and_docks(world):
+def test_step2_deletes_pre_taxonomy_helpers_and_routes_report_folder_under_reports(world):
+    """Step 2 ([ap:T97NBK] rev 2 R2): deletes match_opted_in_dock/resolve_report_parent; report_folder uses C-lite paths."""
     repo = world["repo"]
-    _seed_manifest_unit(
-        repo,
-        kind="program",
-        core="LEG001",
-        folder="programs/2026/10/28--LEG001--sample-swarm",
-        node_uuid=uid(93),
-        profile="full",
-        title="Sample Swarm",
+    assert not hasattr(E, "match_opted_in_dock")
+    assert not hasattr(E, "resolve_report_parent")
+
+    # 1. Program report resolves under reports/programs/<folder_name>/<YYYYMM>/<ID> respecting create=False/True.
+    no_create = E.report_folder(
+        repo, "RPT101", report_kind="program", folder_name="LEG001--sample-swarm", now=T0, create=False
     )
-    _seed_manifest_unit(
-        repo,
-        kind="dock",
-        core="DOCK01",
-        folder="docks/DOCK01--standing-docs",
-        node_uuid=uid(94),
-        title="Standing docs",
-    )
-
-    # 1. Manifested program wins even with NULL started_at and NULL title.
-    legacy = {"id": "[ap:LEG001]", "title": None, "started_at": None, "export_opt_out": None}
-    assert E.resolve_report_parent(repo, program=legacy, program_kind="full", now=T0) == (
-        repo.path / "programs/2026/10/28--LEG001--sample-swarm/artifacts"
-    )
-
-    # 2. Opted-out program routes to reports/YYYY/MM even if manifested or NULL started_at.
-    opted_out = {"id": "[ap:LEG001]", "title": None, "started_at": None, "export_opt_out": 1}
-    assert E.resolve_report_parent(repo, program=opted_out, program_kind="full", now=T0) == (
-        repo.path / "reports/2026/11"
-    )
-
-    # 3. Unexported program with valid started_at, title, and kind computes L.program_folder.
-    fresh = {"id": "[ap:NEW001]", "title": "Fresh Program", "started_at": T0, "export_opt_out": 0}
-    assert E.resolve_report_parent(repo, program=fresh, program_kind="quick", now=T0) == (
-        repo.path / "programs/2026/11/quick/28--NEW001--fresh-program/artifacts"
-    )
-
-    # 4. Unexported program missing started_at, bool started_at, empty title, or bad kind raises program_folder_not_recorded.
-    for bad_prog, bad_kind in (
-        ({"id": "[ap:BAD001]", "title": "No start", "started_at": None, "export_opt_out": 0}, "full"),
-        ({"id": "[ap:BAD001]", "title": "Bool start", "started_at": True, "export_opt_out": 0}, "full"),
-        ({"id": "[ap:BAD001]", "title": "NaN start", "started_at": float("nan"), "export_opt_out": 0}, "full"),
-        ({"id": "[ap:BAD001]", "title": "  ", "started_at": T0, "export_opt_out": 0}, "full"),
-        ({"id": "[ap:BAD001]", "title": "Bad kind", "started_at": T0, "export_opt_out": 0}, "other"),
-    ):
-        with pytest.raises(E.ExportFailed) as exc_info:
-            E.resolve_report_parent(repo, program=bad_prog, program_kind=bad_kind, now=T0)
-        assert exc_info.value.code == "program_folder_not_recorded"
-
-    # 5. Opted-in Dock resolves via manifest; unexported Dock fails closed with dock_not_exported.
-    assert E.resolve_report_parent(repo, dock={"core": "DOCK01", "root_id": uid(94)}, now=T0) == (
-        repo.path / "docks/DOCK01--standing-docs/artifacts"
-    )
-    with pytest.raises(E.ExportFailed) as dock_exc:
-        E.resolve_report_parent(repo, dock={"core": "DOCK99", "root_id": uid(95)}, now=T0)
-    assert dock_exc.value.code == "dock_not_exported"
-
-    # 6. Standalone resolves to reports/YYYY/MM.
-    assert E.resolve_report_parent(repo, now=T0) == repo.path / "reports/2026/11"
-
-    # 7. report_folder respects create=False, creates on create=True, and prefers existing artifact_dir first.
-    no_create = E.report_folder(repo, "RPT101", program=legacy, program_kind="full", now=T0, create=False)
-    assert no_create == repo.path / "programs/2026/10/28--LEG001--sample-swarm/artifacts/RPT101"
+    assert no_create == repo.path / "reports/programs/LEG001--sample-swarm/202611/RPT101"
     assert not no_create.exists()
-
-    created = E.report_folder(repo, "RPT101", program=legacy, program_kind="full", now=T0, create=True)
+    created = E.report_folder(
+        repo, "RPT101", report_kind="program", folder_name="LEG001--sample-swarm", now=T0, create=True
+    )
     assert created == no_create and created.is_dir()
 
-    # Existing artifact_dir wins even when program is now opted out or changed.
-    assert E.report_folder(repo, "RPT101", program=opted_out, program_kind="full", now=T0, create=True) == created
+    # 2. Standalone report resolves under reports/standalone/<YYYYMM>/<ID>.
+    standalone = E.report_folder(repo, "RPT102", report_kind="standalone", now=T0, create=True)
+    assert standalone == repo.path / "reports/standalone/202611/RPT102" and standalone.is_dir()
+
+    # 3. Missing or invalid folder_name on program kind fails closed with program_folder_not_recorded.
+    for bad in (None, "", "bad/slash", "bad..dots", "bad space", "tiny"):
+        with pytest.raises(E.ExportFailed) as exc_info:
+            E.report_folder(repo, "RPT103", report_kind="program", folder_name=bad, now=T0, create=False)
+        assert exc_info.value.code == "program_folder_not_recorded"
+
+    # 4. Existing recorded artifact_path is preserved unconditionally (even across month boundaries).
+    existing = E.report_folder(
+        repo,
+        "RPT101",
+        report_kind="program",
+        folder_name="LEG001--sample-swarm",
+        existing_artifact_path="reports/programs/LEG001--sample-swarm/202611/RPT101/index.html",
+        now=T0 + 86400 * 40,
+        create=False,
+    )
+    assert existing == created
+
+    # 5. Historical NULL report_kind falls back to existing artifact_dir and refuses if absent.
+    legacy_dir = repo.path / "reports/2026/10/OLD001"
+    legacy_dir.mkdir(parents=True)
+    assert E.report_folder(repo, "OLD001", report_kind=None, create=False) == legacy_dir
+    with pytest.raises(E.ExportFailed) as miss_exc:
+        E.report_folder(repo, "MISS01", report_kind=None, create=False)
+    assert miss_exc.value.code == "report_folder_not_found"
 
 
 def test_p7_repo_move_drops_dash_k_and_fails_closed_on_conflict(world):
     """P7 ([ap:T97NBK] §4): Repo.move drops -k so move collisions raise GitError instead of silently skipping."""
+    import inspect
     from oc_export_git import GitError
 
+    assert '"-k"' not in inspect.getsource(Repo.move) and "'-k'" not in inspect.getsource(Repo.move)
+
     repo = world["repo"]
-    src = "programs/2026/12/quick/18--P--s"
-    dst = "programs/2026/12/18--P--s"
-    repo.write(f"{src}/PROGRAM.md", b"# quick program\n")
-    repo.write(f"{dst}/PROGRAM.md", b"# colliding destination\n")
-    repo.add([f"{src}/PROGRAM.md", f"{dst}/PROGRAM.md"])
+    src = "programs/2026/12/quick/18--P--s/PROGRAM.md"
+    dst = "programs/2026/12/18--P--s/PROGRAM.md"
+    repo.write(src, b"# quick program\n")
+    repo.write(dst, b"# colliding destination\n")
+    repo.add([src, dst])
     repo.commit("Seed colliding src and dst\n")
 
     with pytest.raises(GitError):

@@ -91,7 +91,7 @@ def _load_extensions_for_operations(interface: str) -> CoreExtensions:
 #   id=engine.state.programs@birth,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Writes a new open programs row at program birth with caller attestation, optional title and display pointers, and unexpanded excluded_families; refuses duplicate PK.,
+#   comment=Writes a new open programs row at program birth with caller attestation, optional title, immutable birth folder_name when title is non-empty, display pointers, and unexpanded excluded_families; refuses duplicate PK.,
 # ]
 def birth(
     tx: Any,
@@ -109,6 +109,7 @@ def birth(
     now: float | None = None,
 ) -> dict[str, Any]:
     """Insert a new open `programs` row at birth; composes with `sessions.seat` case 3."""
+    import oc_export_layout as L
     from . import sessions
 
     caller_row = sessions.check_caller(tx, started_by, env)
@@ -124,12 +125,17 @@ def birth(
     if tx.execute("SELECT 1 FROM programs WHERE id = ?", (prog_id,)).fetchone() is not None:
         raise StateRefused("already_exists", f"program {prog_id} already exists")
 
+    folder_name = (
+        L.program_report_folder_name(prog_id[4:-1].upper(), title)
+        if isinstance(title, str) and title.strip()
+        else None
+    )
     ts = time.time() if now is None else float(now)
     tx.execute(
         """INSERT INTO programs (
             id, kind, title, started_at, started_by, excluded_families,
-            lifecycle, notes_ap, skyview, brief, project_map
-        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)""",
+            lifecycle, notes_ap, skyview, brief, project_map, folder_name
+        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)""",
         (
             prog_id,
             kind,
@@ -141,10 +147,50 @@ def birth(
             valid_skyview,
             valid_brief,
             valid_map,
+            folder_name,
         ),
     )
     row = tx.execute("SELECT * FROM programs WHERE id = ?", (prog_id,)).fetchone()
     return dict(row)
+
+
+# @beacon[
+#   id=engine.state.programs@ensure_folder_name,
+#   slice_labels=opc-data-map,opc-program-core,opc-html-report,
+#   kind=ast,
+#   comment=Freeze programs.folder_name once via CAS WHERE folder_name IS NULL from programs.title for pre-v20 or null-title programs; idempotent when already set, refuses title_not_recorded when title is NULL, never mutated by promote or declare_title.,
+# ]
+def ensure_folder_name(
+    tx: Any,
+    *,
+    id: str,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Freeze `programs.folder_name` once via CAS from `programs.title`; strictly immutable once set."""
+    import oc_export_layout as L
+    from . import sessions
+
+    sessions.check_caller(tx, caller, env)
+    prog_id = _validate_ap_id(id, field="id")
+    row = tx.execute("SELECT title, folder_name FROM programs WHERE id = ?", (prog_id,)).fetchone()
+    if row is None:
+        raise StateRefused("not_found", f"{prog_id} has no program row")
+    if row["folder_name"] is not None:
+        return {"id": prog_id, "folder_name": row["folder_name"], "created": False}
+    title = row["title"]
+    if not isinstance(title, str) or not title.strip():
+        raise StateRefused(
+            "title_not_recorded",
+            f"cannot freeze folder_name for {prog_id}: programs.title is NULL; "
+            f"declare title first with oc.sh room program-meta set {prog_id} --title ...",
+        )
+    folder_name = L.program_report_folder_name(prog_id[4:-1].upper(), title)
+    cur = tx.execute(
+        "UPDATE programs SET folder_name = ? WHERE id = ? AND folder_name IS NULL",
+        (folder_name, prog_id),
+    )
+    return {"id": prog_id, "folder_name": folder_name, "created": cur.rowcount == 1}
 
 
 # @beacon[

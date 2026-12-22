@@ -22,18 +22,47 @@ INDEX = "<!doctype html><title>The design</title><p>[ap:RPT001]</p>"
 
 @pytest.fixture
 def server(tmp_path, monkeypatch):
+    from engine.prog.reports import ReportsStore
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
     repo = tmp_path / "nexus-data"
-    report = repo / PROGRAM / "artifacts" / "RPT001"
+    (repo / ".git").mkdir(parents=True)
+    report = repo / "reports/programs/EU5RD2--program-data-on-disk/202611/RPT001"
     (report / "pictures").mkdir(parents=True)
     (report / "index.html").write_text(INDEX, encoding="utf-8")
     (report / "pictures" / "map.svg").write_text("<svg/>", encoding="utf-8")
+    (repo / PROGRAM).mkdir(parents=True)
     (repo / PROGRAM / "CARD.md").write_text("a program record, never served", encoding="utf-8")
     (report / "leak.md").symlink_to(repo / PROGRAM / "CARD.md")
-    (repo / "reports/2026/11/LOOSE1").mkdir(parents=True)
-    (repo / "reports/2026/11/LOOSE1/index.html").write_text("<title>loose</title>", encoding="utf-8")
+    (repo / "reports/standalone/202611/LOOSE1").mkdir(parents=True)
+    (repo / "reports/standalone/202611/LOOSE1/index.html").write_text("<title>loose</title>", encoding="utf-8")
     settings = tmp_path / "export.json"
     settings.write_text(json.dumps({"repository": str(repo)}), encoding="utf-8")
     monkeypatch.setattr(S.oc_export, "DEFAULT_SETTINGS_PATH", settings)
+
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    monkeypatch.setenv("OC_ENGINE_DIR", str(engine_dir))
+    with Store.open(engine_dir / "engine.sqlite3", create=True) as store:
+        state_schema.ensure(store)
+        ReportsStore(store)
+        with store.write("prog") as tx:
+            tx.execute(
+                "INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, artifact_path, "
+                "created_at, landed_at, version, report_kind, repository) "
+                "VALUES ('[ap:RPT001]', 'The design', '[ap:EU5RD2]', 'stop', 'landed', "
+                "'reports/programs/EU5RD2--program-data-on-disk/202611/RPT001/index.html', "
+                "1795904842.0, 1795904900.0, 1, 'program', 'nexus-data')"
+            )
+            tx.execute(
+                "INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, artifact_path, "
+                "created_at, landed_at, version, report_kind, repository) "
+                "VALUES ('[ap:LOOSE1]', 'Loose', NULL, 'request', 'landed', "
+                "'reports/standalone/202611/LOOSE1/index.html', "
+                "1795904842.0, 1795904900.0, 1, 'standalone', 'nexus-data')"
+            )
+
     old = tmp_path / "phone-links"
     old.mkdir()
     (old / "safe-archiving-gap-2.html").write_text("<title>old page</title>", encoding="utf-8")
@@ -100,7 +129,7 @@ def test_the_old_files_still_answer_at_their_old_addresses(server):
     assert status == 200 and headers["Content-type"] == "text/plain; charset=utf-8"
 
 
-def test_the_folder_is_found_at_each_request_so_a_promotion_moves_nothing(server):
+def test_a_program_promotion_under_programs_never_moves_the_clite_report(server):
     repo = server["repo"]
     moved = repo / PROGRAM.replace("/quick/", "/")
     os.rename(repo / PROGRAM, moved)

@@ -1155,32 +1155,33 @@ reports a failed destination; exit 2 means no unique program). Script-only activ
 ## HTML reports: `oc.sh html`
 
 ```bash
-bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request|desk
-                             [--program "[ap:‹program›]"] [--brief-file ‹file | -›] [--words "[ap:…]" …]
-                             [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
-                             [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
-bash scripts/oc.sh html land "[ap:‹ID›]" [--name "…"|--name-file F] [--human "[ap:…]" …] [--also "[ap:…]" …]
+bash scripts/oc.sh html open --kind program|standalone --about "[ap:X]" --name "‹60 characters at most›"|--name-file F
+                             --trigger stop|wave|discretion|request|desk [--program "[ap:‹program›]"]
+                             [--repo ‹nexus-data | declared repo›] [--brief-file ‹file | -›]
+                             [--words "[ap:…]" …] [--human "[ap:‹For the human page›]" …]
+                             [--also "[ap:‹program›]" …] [--under "[ap:‹page›]"]
+                             [--reuse "[ap:‹a report to take up again›]"]
+bash scripts/oc.sh html land "[ap:‹ID›]" [--name "…"|--name-file F] [--human "[ap:…]" …] [--also "[ap:…]" …] [--no-commit]
+bash scripts/oc.sh html file --kind beacon_slice --file ‹relpath.html› [--source ‹path | -›]
+                             [--repo ‹nexus-data | declared repo›] [--reason "…"|--reason-file F] [--no-commit]
 ```
 
-An HTML report is one Anchor Point with one folder and one address; `oc.sh html` is its one door,
-and the truth about it is typed: one `prog_reports` row, its `prog_report_briefs` and its
-`prog_report_links`, all in `engine.sqlite3` (`ReportsStore`). The page, the card's Reports lines
-and the `For the human` lines are one-way projections of those rows; the page's own note is never
-read back as report state. **Identity comes first, meaning second:** `open` validates, preflights
-folder placement through `oc_export.resolve_report_parent` (manifest-first `manifest.json` `unit_folder`,
-`export_opt_out`, `Settings.docks`, or pure `program_folder`, with zero Workflowy ancestor walk),
-mints the page's AP-ID, then commits the row; nothing semantic is rendered before the row exists.
-Program reports (`--trigger stop|wave`) require `--program "[ap:‹program›]"` (a sealed program refuses).
-`open` mints the report page (`🖼️ HTML report · ‹name›`, `#prog-html`; its AP-ID is the identifier) under
-`--under`, `--program`, or `--about` with its head, any `--words` handles read verbatim, the brief, and the
-writer's briefing; creates its folder in nexus-data via `oc_export.report_folder` (`oc.sh export dir "[ap:‹ID›]"`
-prints it); shows it on the program's card as being written (`oc.sh card`'s Reports part); and prints the
-writer's start command and the `land` command. The brief is what only the taker holds: at a stop or a wave's
-end it may be left out, and one standing line takes its place; at discretion and on request or for `desk` it
-is required. `--reuse` takes a report up again (a dead writer's, or an update): it reads the committed row,
-preserves `home_program` when `--program` is omitted (refusing a conflicting `--program` with
-`home_program_conflict`), appends a new brief, and mints nothing; a page with no committed row is never taken
-as authority.
+An HTML report is either a **tracked report** (`--kind program | standalone` via `oc.sh html open` / `land`, carrying
+one `prog_reports` row, its `prog_report_briefs` and its `prog_report_links` in `engine.sqlite3`, and a `/r/<ID>/`
+URL) or a **repository-scope report** (`--kind beacon_slice`, extensible via `config/report_taxonomy.toml`, filed via
+zero-DB/zero-Workflowy `oc.sh html file`). The page, the card's Reports lines and the `For the human` lines are
+one-way projections of `prog_reports`; the page's own note is never read back as report state. **Identity comes first,
+meaning second:** `open` validates `--kind`, `--program`, `--trigger`, and `--repo` (resolved through
+`scripts/report_taxonomy.py`), freezes immutable `programs.folder_name` (`<CORE>--<birth-slug>`, `state` v20 `[20/19]`,
+never moved by `promote`) via `programs.ensure_folder_name` when needed, mints the page's AP-ID, then commits the
+`prog_reports` v2 row (`report_kind`, `repository`, `socket_ap`, `session_id` from `check_caller`, and immutable
+`artifact_path`) before creating the folder (`reports/programs/<folder_name>/<YYYYMM>/<ID>/` or
+`reports/standalone/<YYYYMM>/<ID>/`, leaving `programs/` and `docks/` exclusively to `oc_export` Markdown).
+`--kind program` requires `--program "[ap:‹program›]"` (a sealed program refuses); `--kind standalone` forbids
+`--program` and `stop`/`wave` triggers. `--reuse` reads the committed row, preserves `home_program`, `report_kind`
+(including `NULL` on pre-v2 historical rows — zero backfill), `repository`, and `artifact_path` (refusing conflicts
+with `home_program_conflict`, `report_kind_conflict`, or `repository_conflict`), appends a new brief, and mints nothing.
+`ReportsStore` enforces column immutability directly inside `Store.write('prog')`.
 The printed start and structured `report.start` both emit `oc_seat.sh quick --ladder prose_writers --socket "[ap:‹report›]" --key "html-report:‹ID›:brief:‹seq›"` (no
 hardcoded `--agent`), with `--row RESEARCH.explain`, `--no-wait`, and `--program <P> --no-map` when homed.
 Launch resolves writer choice strictly through `oc_seat_posture.choose_seat` over `program:<P>:prose_writers`
@@ -1197,19 +1198,30 @@ On every landing, `land` copies a usable `<section id="lead">` to `lead.json` be
 (keys: `schema`, `markdown`, `chars`, `sha256`, `at`). A `desk` page without a usable lead is refused;
 other reports without one land with a warning and no lead.
 
-`land` checks `index.html` (there, not empty, nothing over 5 MB, its own `[ap:‹ID›]` and a `<title>`; Mermaid
-without `deterministicIds` warns) and publishes nothing when a check fails. Its two outcomes are separate facts.
-First the artifact: `lead.json` rides one durable `MemoryWriter` artifact request, committed only under
-`writer.lock`; a request still `Queued` after the wait exits **4** with nothing landed in the engine. Then the
-metadata: one CAS transaction in `prog_reports` records the artifact path, its SHA-256, the landing provenance,
-any new title and every `human_page` / `also_program` link; a conflict or a store error there is a refusal
-(exit 1) naming the artifact step that already finished, and running `land` again repairs it without bumping the
-artifact or a metadata version that already committed. Only then is the page rendered from the landed row (its head
-plus the one-way body, and a one-line Result only when the page carries none), the landed line put first on the card
-and above `Full record →` on each `For the human` page that can still be written, and the address checked,
-`https://workstation1.tailnet42a.ts.net:8505/r/‹ID›/`, served by `scripts/phone_links_server.py`. A repeated landing
-whose committed row already holds exactly this artifact, title, links and writer result writes nothing and repeats
-nothing. Exit 0 done (warnings included), 1 refused or a failed check, 2 bad use, 4 artifact queued, 75 pre-migration.
+`land` resolves the report's repository and folder strictly from `Room.report` + `report_taxonomy` (falling back to
+`artifact_dir` only on historical rows with `artifact_path IS NULL`), checks `index.html` (there, not empty, nothing
+over 5 MB, its own `[ap:‹ID›]` and a `<title>`; Mermaid without `deterministicIds` warns), and publishes nothing when
+a check fails. Its two outcomes are separate facts. First the artifact: for `nexus-data`, `lead.json` rides one durable
+`MemoryWriter` `"artifact"` request committed under `writer.lock` (a request still `Queued` after the wait exits **4**
+with nothing landed in the engine); for another declared `[repos]` checkout in `config/report_taxonomy.toml`, `land`
+commits only that report folder under `Repo.foreground()` with zero `manifest.json` writes. Then the metadata: one CAS
+transaction in `prog_reports` records the immutable artifact path (stamping historical `NULL` once via `COALESCE`,
+refusing `ProgConflict` on disagreement), its SHA-256, the landing provenance, any new title and every `human_page` /
+`also_program` link. Only then is the page head updated, the card refreshed, and each writable `For the human` page
+updated with the `/r/‹ID›/` address served by `scripts/phone_links_server.py` (which resolves strictly through
+per-request `Store.reader` → `Room.report(ident).artifact_path` + `report_taxonomy.resolve_repo`, zero `artifact_dir`
+fallback). `oc.sh export dir "[ap:‹ID›]"` uses the exact same `Room.report` + `report_taxonomy` reader contract, and
+`oc.sh room reports list --kind program|standalone` filters by `report_kind`. Exit 0 done (warnings included), 1
+refused or a failed check, 2 bad use, 4 artifact queued, 75 pre-migration.
+
+`oc.sh html file --kind <repo_kind> --file <relpath.html> [--source <path|->] [--repo <name>]` validates `<repo_kind>`
+and `<name>` fail-closed against `config/report_taxonomy.toml`, enforces strict UTF-8 and the 5 MiB limit, and commits
+only `<root>/<relpath.html>` (`MemoryWriter` `"repo_report"` JSON `html_text` for `nexus-data`, `Repo.foreground()`
+for another declared repo) with **zero `engine.sqlite3` access and zero Workflowy calls**.
+
+Schema activation: `oc.sh engine schema-apply state --json` applies `state` step 20 (`outcome="v20"`, `row=[20, 20, 19]`,
+`foreign_keys=1`) and `oc.sh engine schema-apply prog.reports --json` applies `prog.reports` step 2 (`outcome="v2"`,
+`row=[2, 2, 1]`, `foreign_keys=1`) under the exclusive maintenance hold.
 
 A done stop names its report: `oc.sh card "[ap:ROOT]" --result-file F --report "[ap:‹ID›]"`, or says why there is
 none, `--no-report-file W`; while `program_cards.DONE_NEEDS_REPORT` is on, a done Result with neither is refused and

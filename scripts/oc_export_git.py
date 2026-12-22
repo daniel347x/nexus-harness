@@ -610,7 +610,7 @@ class Repo:
 
     def move(self, src: str, dst: str) -> None:
         (self.path / dst).parent.mkdir(parents=True, exist_ok=True)
-        self.git("mv", "-k", "--", src, dst)
+        self.git("mv", "--", src, dst)
 
     def staged(self) -> bool:
         code, _ = self.git("diff", "--cached", "--quiet", check=False)

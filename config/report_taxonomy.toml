@@ -1,0 +1,8 @@
+schema_version = 1
+
+[repo_kinds]
+beacon_slice = "beacon-slices"
+
+[repos]
+# "nexus-data" is reserved and resolved solely via oc_export.load_settings().repository.
+# Add other named target Git repositories here as: name = "/absolute/path/to/repo"

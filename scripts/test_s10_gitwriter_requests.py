@@ -30,10 +30,10 @@ def test_retired_desk_request_helpers_are_gone_from_the_memory_writer(name):
 
 def test_the_memory_writer_keeps_only_the_non_desk_kinds():
     assert gitwriter.VALID_KINDS == ("claim", "horizon", "render_topics", "render_horizon",
-                                     "seed", "artifact")
+                                     "seed", "artifact", "repo_report")
     assert gitwriter.PURE_GIT_KINDS == frozenset(gitwriter.VALID_KINDS)
     assert gitwriter.PURE_GIT_KINDS == frozenset(("claim", "horizon", "render_topics",
-                                                  "render_horizon", "seed", "artifact"))
+                                                  "render_horizon", "seed", "artifact", "repo_report"))
 
 
 def test_the_cli_carries_no_s10_request_or_projection_helper():

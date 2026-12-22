@@ -28,11 +28,19 @@ class FakeRoom:
     """Contract-faithful Room stand-in emitting SQLite int|None export_opt_out and has_more/next_cursor paging."""
 
     def __init__(self, programs: dict[str, dict] | None = None, *, cards: dict[str, dict] | None = None,
-                 stars: set[str] | None = None, pins: set[str] | None = None):
+                 stars: set[str] | None = None, pins: set[str] | None = None,
+                 reports: dict[str, dict] | None = None):
         self._programs = dict(programs or {})
         self._cards = dict(cards or {})
         self._stars = set(stars or ())
         self._pins = set(pins or ())
+        self._reports = dict(reports or {})
+
+    def report(self, handle: str):
+        core = L.ap_of(handle) or handle
+        if core not in self._reports:
+            return {"ok": False, "code": "not_found", "message": f"report not found: {handle}"}
+        return {"ok": True, "data": dict(self._reports[core])}
 
     def add_program(self, core: str, *, kind: str | None = "quick", export_opt_out: int | None | object = 0,
                     lifecycle: str = "open"):

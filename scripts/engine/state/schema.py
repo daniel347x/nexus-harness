@@ -48,7 +48,7 @@ RUNNING_PREDICATE: str = "live_state = 'running'"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=State DDL preserves steps 1-16, step 17 (explicit_closed, floors 17/17), and step 18 (session_stop_receipts, floors 18/17), then appends data-only step 19 backfilling stop_act_generation = 0 on stopped OpenCode rows (zero DDL/index change) with floors 19/19.,
+#   comment=State DDL preserves steps 1-19 and appends step 20 (nullable immutable programs.folder_name + idx_programs_folder_name) with floors 20/19.,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...] | RebuildTable, ...] = (
     (
@@ -467,18 +467,36 @@ STATE_SCHEMA += (
 )
 
 
+STATE_SCHEMA += (
+    (
+        "ALTER TABLE programs ADD COLUMN folder_name TEXT "
+        "CHECK ("
+        "folder_name IS NULL OR ("
+        "length(folder_name) >= 5 "
+        "AND folder_name = trim(folder_name) "
+        "AND instr(folder_name, '/') = 0 "
+        "AND instr(folder_name, '\\') = 0 "
+        "AND instr(folder_name, '..') = 0 "
+        "AND instr(folder_name, ' ') = 0"
+        "))",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_programs_folder_name "
+        "ON programs(folder_name) WHERE folder_name IS NOT NULL",
+    ),
+)
+
+
 MIN_WRITER_VERSION = len(STATE_SCHEMA)
-MIN_READER_VERSION = len(STATE_SCHEMA)
+MIN_READER_VERSION = 19
 
 
 # @beacon[
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Apply preserved steps 1-16, step 17 (explicit_closed, 17/17), step 18 (session_stop_receipts, 18/17), and data-only step 19 backfilling stop_act_generation = 0 on stopped OpenCode rows with writer and reader floors 19/19; source publication is not schema or resident activation.,
+#   comment=Apply preserved steps 1-19 and additive step 20 (programs.folder_name + idx_programs_folder_name) with writer/reader floors 20/19; source publication is not schema or resident activation.,
 # ]
 def ensure(store: Store) -> int:
-    """Install steps through data-only step 19 (OpenCode stop_act_generation=0 backfill) with floors 19/19."""
+    """Install steps through step 20 (programs.folder_name) with writer/reader floors 20/19."""
     return store.schema(
         SCHEMA_NAME,
         STATE_SCHEMA,

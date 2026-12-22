@@ -172,11 +172,19 @@ def world(tmp_path, monkeypatch):
         store.close()
 
 
+_UNSET = object()
+
+
 def opened(world, *, about='[ap:SUBJ01]', name='The design', trigger='stop', brief='What the page is about.',
-           program='[ap:PROGAA]', by='ses_taker', **kw):
+           program='[ap:PROGAA]', kind=_UNSET, by='ses_taker', **kw):
+    if kind is _UNSET:
+        eff_kind = None if kw.get('reuse') is not None else ('program' if program is not None else 'standalone')
+    else:
+        eff_kind = kind
     return run(H.open_report(
-        world['pages'], about=about, name=name, trigger=trigger, brief=brief, program=program, by=by,
-        clock=lambda: world['clock']['now'], store=world['store'], repo=world['repo'], **kw))
+        world['pages'], about=about, name=name, trigger=trigger, brief=brief, kind=eff_kind,
+        program=program, by=by, clock=lambda: world['clock']['now'], store=world['store'],
+        repo=world['repo'], **kw))
 
 
 def landed(world, ident='RPT001', by='ses_writer', **kw):
@@ -323,10 +331,10 @@ def _set_program_policy(store, program, *, closed_families, version=1):
 
 def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
     lines = opened(world, human=['[ap:HUMAN1]'])
-    quick = 'programs/2026/11/quick/28--PROGAA--a-scratch-program/artifacts/RPT001'
+    expected_rel = 'reports/programs/PROGAA--a-scratch-program/202611/RPT001'
     assert lines == [
         '🖼️ report [ap:RPT001] · The design · being written',
-        f"folder   {world['repo'].path / quick}",
+        f"folder   {world['repo'].path / expected_rel}",
         f"address  {ADDRESS.format('RPT001')}",
         f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --ladder prose_writers '
         '--socket [ap:RPT001] --key html-report:RPT001:brief:1 --program [ap:PROGAA] --no-map --row RESEARCH.explain --no-wait',
@@ -342,13 +350,13 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
         'Home → [ap:PROGAA]',
         'For the human → [ap:HUMAN1]',
         f"Address → {ADDRESS.format('RPT001')}",
-        f'File → {quick}/index.html, in nexus-data',
+        f'File → {expected_rel}/index.html, in nexus-data',
         H.FOR_AGENT.format(id='RPT001', address=ADDRESS.format('RPT001')),
     ]
     assert rest.startswith('## Brief\n\nWhat the page is about.\n\n## How this page is written and landed\n\n')
     assert 'oc.sh ask "[ap:PROGAA]"' in rest
     assert 'oc.sh html land "[ap:RPT001]"' in rest
-    assert (world['repo'].path / quick).is_dir()
+    assert (world['repo'].path / expected_rel).is_dir()
     assert report_row(world)['created_at'] == world['created_at']
     assert 'The design' in pages.notes['[ap:CARD01]']
 
@@ -881,8 +889,8 @@ def test_sealed_program_refuses_and_home_free_report_uses_under_or_about(world):
     assert '--program' not in lines[3] and '--no-map' not in lines[3]
     head = note(world, '[ap:RPT001]').split('\n\n', 1)[0]
     assert 'Home → no home program' in head
-    assert 'File → reports/2026/11/RPT001/index.html, in nexus-data' in head
-    assert folder(world) == world['repo'].path / 'reports/2026/11/RPT001'
+    assert 'File → reports/standalone/202611/RPT001/index.html, in nexus-data' in head
+    assert folder(world) == world['repo'].path / 'reports/standalone/202611/RPT001'
     assert 'oc.sh ask "[ap:' not in note(world, '[ap:RPT001]')
 
 
@@ -1152,12 +1160,12 @@ def test_the_cli_refuses_with_exit_1_bad_use_is_2_queued_is_4_and_ok_is_0(world,
     assert 'needs its brief' in capsys.readouterr().err
     assert not world['pages'].writes()
 
-    assert H.main(['open', '--about', '[ap:SUBJ01]', '--program', '[ap:PROGAA]', '--name', 'The design', '--trigger', 'stop']) == 0
+    assert H.main(['open', '--kind', 'program', '--about', '[ap:SUBJ01]', '--program', '[ap:PROGAA]', '--name', 'The design', '--trigger', 'stop']) == 0
     assert capsys.readouterr().out.split('\n', 1)[0] == '🖼️ report [ap:RPT001] · The design · being written'
     assert f"## Brief\n\n{H.NO_BRIEF.format(trigger='stop')}" in note(world, '[ap:RPT001]')
 
     monkeypatch.setattr('sys.stdin', io.StringIO('Explain the question on this Desk card.'))
-    assert H.main(['open', '--about', '[ap:SUBJ01]', '--name', 'The question', '--trigger', 'desk', '--brief-file', '-']) == 0
+    assert H.main(['open', '--kind', 'standalone', '--about', '[ap:SUBJ01]', '--name', 'The question', '--trigger', 'desk', '--brief-file', '-']) == 0
     assert capsys.readouterr().out.split('\n', 1)[0] == '🖼️ report [ap:RPT002] · The question · being written'
 
     # Queued from MemoryWriter exits 4 and prints the queued identity line.
@@ -1507,7 +1515,7 @@ def test_proof6_stop_and_wave_require_program_and_reuse_preserves_home_program(w
     """Proof 6 ([ap:Z1UFJ7] §1.6): stop/wave require --program; --reuse preserves home_program and refuses conflict."""
     for trig in ('stop', 'wave'):
         world['pages'].calls.clear()
-        with pytest.raises(H.Refused, match=r'requires --program'):
+        with pytest.raises(H.Refused, match=r'requires --program|cannot use --kind standalone'):
             opened(world, program=None, trigger=trig, brief='')
         assert not world['pages'].writes()
         assert world['store'].read('SELECT COUNT(*) FROM prog_reports')[0][0] == 0
@@ -1632,6 +1640,7 @@ def test_p3_kind_program_path_provenance_and_promotion_immunity(world):
 
     store = world['store']
     repo = world['repo']
+    purge_schema.ensure(store)
     with store.write('state') as tx:
         tx.execute("UPDATE sessions SET socket = '[ap:SOCK01]' WHERE id = 'ses_taker'")
         tx.execute(

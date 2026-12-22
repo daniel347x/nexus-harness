@@ -883,7 +883,8 @@ def _real_view_consumers(world, monkeypatch):
             )
     reports.open_report(
         "[ap:RPT001]", caller="ses_boom_caller", title="An actual HTML report", home_program=PROGRAM,
-        state="writing", now=NOW - 10,
+        state="writing", report_kind="program", repository="nexus-data",
+        artifact_path="reports/programs/BOOM01--boom/202612/RPT001/index.html", now=NOW - 10,
     )
     assert len(world.room.reports(program=PROGRAM)["items"]) == 1
     assert world.room.session_by_prefix("cc-")["error"]["code"] == "ambiguous_prefix"

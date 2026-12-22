@@ -279,6 +279,7 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
                 name="Demo",
                 trigger="request",
                 brief="Brief",
+                kind="standalone",
                 by="ses_1",
                 clock=lambda: 1700000000.0,
                 receipt_out=receipt,

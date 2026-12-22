@@ -430,7 +430,7 @@ def parser():
     p_reports = verbs.add_parser("reports", parents=[common])
     reports_sub = p_reports.add_subparsers(dest="reports_verb", required=True, parser_class=_Parser)
     reports_list = reports_sub.add_parser("list", parents=[common])
-    for name in ("program", "home-program", "state"):
+    for name in ("program", "home-program", "state", "kind"):
         reports_list.add_argument("--" + name)
     reports_list.add_argument("--include-also", action="store_true")
     reports_list.add_argument("--include-briefs", action="store_true")
@@ -2518,6 +2518,7 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
             include_also=a.get("include_also", False),
             include_briefs=a.get("include_briefs", False),
             state=a.get("state"),
+            report_kind=a.get("kind"),
             limit=page["limit"],
             cursor=page["cursor"],
         )

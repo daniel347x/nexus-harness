@@ -55,6 +55,7 @@ import oc_export_manifest as M
 import oc_tripwire
 from oc_export_git import Busy, GitError, Repo
 from published_source import stable_entry
+import report_taxonomy
 from workflowy_invocation import tool_error, tool_error_code
 
 METRICS_WINDOW_S = 86400.0
@@ -277,97 +278,80 @@ def unit_folder(repo: Repo, *, kind: str, core: str, now: float | None = None) -
     return entry.get("folder") if entry and entry.get("unit_kind") == kind else None
 
 
-def match_opted_in_dock(settings: Settings | None, handle: str | None) -> dict[str, str] | None:
-    """Pure exact match of an explicit handle (canonical AP core or exact root_id) against Settings.docks."""
-    if settings is None or not isinstance(handle, str):
-        return None
-    raw = handle.strip()
-    if not raw:
-        return None
-    core = L.ap_of(raw)
-    for dock in settings.docks:
-        if (core is not None and dock["core"] == core) or raw == dock["root_id"]:
-            return dict(dock)
-    return None
-
-
-def resolve_report_parent(
-    repo: Repo,
-    *,
-    program: Mapping[str, Any] | None = None,
-    program_kind: str | None = None,
-    dock: Mapping[str, str] | None = None,
-    now: float | None = None,
-) -> Path:
-    """Resolve the parent directory for a new report folder (manifest-first, zero Workflowy calls)."""
-    stamp = time.time() if now is None else now
-    if program is not None:
-        pid = str(program.get("id") or "")
-        if _require_export_opt_out(program, pid):
-            day = L.eastern(stamp)
-            return repo.path / "reports" / f"{day:%Y}" / f"{day:%m}"
-        core = L.ap_of(pid)
-        if core is not None:
-            existing = unit_folder(repo, kind="program", core=core, now=stamp)
-            if existing is not None:
-                return repo.path / existing / "artifacts"
-        started = program.get("started_at")
-        title = program.get("title")
-        started_ok = (
-            isinstance(started, (int, float))
-            and not isinstance(started, bool)
-            and math.isfinite(float(started))
-        )
-        title_ok = isinstance(title, str) and bool(title.strip())
-        if core is not None and started_ok and title_ok and program_kind in ("quick", "full"):
-            return repo.path / L.program_folder(float(started), core, title, program_kind == "quick") / "artifacts"
-        raise ExportFailed(
-            f"program {pid}: cannot determine report folder "
-            "(not in manifest.json and missing recorded started_at/title/kind)",
-            code="program_folder_not_recorded",
-        )
-    if dock is not None:
-        dock_core = str(dock.get("core") or "").strip()
-        existing = unit_folder(repo, kind="dock", core=dock_core, now=stamp) if dock_core else None
-        if existing is not None:
-            return repo.path / existing / "artifacts"
-        raise ExportFailed(
-            f"dock [ap:{dock_core}]: opted-in Dock is not exported in manifest.json "
-            "(run oc.sh export dock add / export now first)",
-            code="dock_not_exported",
-        )
-    day = L.eastern(stamp)
-    return repo.path / "reports" / f"{day:%Y}" / f"{day:%m}"
+def _tracked_report_dir(room, ident: str, *, settings: Settings, taxonomy=None) -> Path | None:
+    """Resolve a tracked report's folder from Room.report(ident) + report_taxonomy (one reader contract)."""
+    if not isinstance(ident, str) or not ARTIFACT_IDENT.fullmatch(ident):
+        raise ValueError(f"not a report identifier (six of A-Z0-9, or eight hex): {ident!r}")
+    res = room.report(f"[ap:{ident}]")
+    if not res.get("ok"):
+        code = res.get("code")
+        if code in ("not_found", "invalid_argument"):
+            return None
+        raise ExportFailed(f"Room.report([ap:{ident}]): {res.get('message') or code}", code=code)
+    report = res["data"]
+    repo_name = report.get("repository") or report_taxonomy.DEFAULT_REPO
+    repo_root = report_taxonomy.resolve_repo(repo_name, settings=settings, taxonomy=taxonomy)
+    if report.get("artifact_path"):
+        return report_taxonomy.resolve_artifact_folder(repo_root, report["artifact_path"])
+    found = artifact_dir(repo_root, ident)
+    if found is None:
+        raise ExportFailed(f"report [ap:{ident}]: historical report folder not found", code="report_folder_not_found")
+    return found
 
 
 # @beacon[
 #   id=oc-export@report_folder,
 #   slice_labels=opc-export,opc-html-report,
 #   kind=ast,
-#   comment=Single manifest-first report folder locator shared with oc_html: checks artifact_dir first (preserving existing folders and /r/<ID>/ URLs), then resolves via export_opt_out, manifest.json unit_folder, Settings.docks, or pure L.program_folder with zero Workflowy calls.,
+#   comment=Single Option C-lite report folder locator shared with oc_html: honors existing_artifact_path via report_taxonomy.resolve_artifact_folder, historical NULL-kind reuse via artifact_dir, and new tracked reports under reports/programs/<folder_name>/<YYYYMM>/<ID> or reports/standalone/<YYYYMM>/<ID> (keeping programs/ and docks/ exclusively for oc_export Markdown).,
 # ]
 def report_folder(
     repo: Repo,
     ident: str,
     *,
-    program: Mapping[str, Any] | None = None,
-    program_kind: str | None = None,
-    dock: Mapping[str, str] | None = None,
+    report_kind: str | None = None,
+    folder_name: str | None = None,
+    existing_artifact_path: str | None = None,
     now: float | None = None,
     create: bool = True,
 ) -> Path:
-    """Existing artifact_dir(ident) first, else resolve_report_parent(...) / ident (mkdir when create=True)."""
-    found = artifact_dir(repo.path, ident)
-    if found is not None:
+    """Compute a report's Option C-lite folder (or preserve an existing recorded/historical folder)."""
+    if not isinstance(ident, str) or not ARTIFACT_IDENT.fullmatch(ident):
+        raise ValueError(f"not a report identifier (six of A-Z0-9, or eight hex): {ident!r}")
+    if existing_artifact_path is not None:
+        folder = report_taxonomy.resolve_artifact_folder(repo.path, existing_artifact_path)
+        if create:
+            folder.mkdir(parents=True, exist_ok=True)
+        return folder
+    if report_kind is None:
+        found = artifact_dir(repo.path, ident)
+        if found is None:
+            raise ExportFailed(
+                f"report [ap:{ident}]: historical report folder not found",
+                code="report_folder_not_found",
+            )
         return found
-    parent = resolve_report_parent(
-        repo,
-        program=program,
-        program_kind=program_kind,
-        dock=dock,
-        now=now,
-    )
-    folder = parent / ident
+    stamp = time.time() if now is None else float(now)
+    ym = f"{L.eastern(stamp):%Y%m}"
+    if report_kind == "program":
+        if (
+            not isinstance(folder_name, str)
+            or len(folder_name) < 5
+            or folder_name != folder_name.strip()
+            or "/" in folder_name
+            or "\\" in folder_name
+            or ".." in folder_name
+            or " " in folder_name
+        ):
+            raise ExportFailed(
+                f"report [ap:{ident}]: invalid or missing program folder_name {folder_name!r}",
+                code="program_folder_not_recorded",
+            )
+        folder = repo.path / "reports" / "programs" / folder_name / ym / ident
+    elif report_kind == "standalone":
+        folder = repo.path / "reports" / "standalone" / ym / ident
+    else:
+        raise ValueError(f"unsupported tracked report_kind: {report_kind!r}")
     if create:
         folder.mkdir(parents=True, exist_ok=True)
     return folder
@@ -708,7 +692,8 @@ class PreparedUnit:
 # ]
 class Exporter:
     def __init__(self, repo: Repo, source, settings: Settings, *, room=None, store=None, clock=time.time,
-                 log=print, memory_state_dir: Path | None = None, cut_ledger_path: Path | None = None):
+                 log=print, memory_state_dir: Path | None = None, cut_ledger_path: Path | None = None,
+                 taxonomy=None):
         self.repo = repo
         self.source = source
         self.settings = settings
@@ -719,6 +704,7 @@ class Exporter:
         self.log = log
         self.memory_state_dir = Path(memory_state_dir) if memory_state_dir is not None else None
         self.cut_ledger_path = Path(cut_ledger_path) if cut_ledger_path is not None else None
+        self.taxonomy = taxonomy
         self._dirs = None
         self._housekeeping_due = False
 
@@ -1746,21 +1732,35 @@ class Exporter:
     #   id=oc-export@folder_for,
     #   slice_labels=opc-export,opc-html-report,
     #   kind=ast,
-    #   comment=oc.sh export dir path: finds an existing identifier folder first without a daemon call when token is given; otherwise walks ancestors innermost-first over ALL Room programs (stopping immediately to reports/yyyy/mm on export_opt_out) and Settings.docks. oc_html delegates to report_folder sharing unit_folder and artifact_dir. Nothing is committed here; identifier-named report folders are committed only by commit_artifact through html land.,
+    #   comment=oc.sh export dir path: checks Room.report + report_taxonomy.resolve_repo/resolve_artifact_folder first (O(1) across nexus-data and declared [repos], zero daemon call on AP handle or token), then legacy artifact_dir, then non-report unit ancestor walk over Room programs and Settings.docks. Nothing is committed here; commit_artifact commits report folders through html land.,
     # ]
     async def folder_for(self, handle: str, *, token: str | None = None) -> Path:
-        """oc.sh export dir: the folder for a page's artifacts, named by `token` when given, else its AP-ID/uuid8."""
-        if token is not None and (found := artifact_dir(self.repo.path, token)) is not None:
-            return found
+        """oc.sh export dir: resolve tracked reports via Room.report + report_taxonomy first, else legacy/unit folder."""
+        room = self._room()
+        if token is not None:
+            tracked = _tracked_report_dir(room, token, settings=self.settings, taxonomy=self.taxonomy)
+            if tracked is not None:
+                return tracked
+            if (found := artifact_dir(self.repo.path, token)) is not None:
+                return found
+        else:
+            handle_core = L.ap_of(handle)
+            if handle_core is not None and ARTIFACT_IDENT.fullmatch(handle_core):
+                tracked = _tracked_report_dir(room, handle_core, settings=self.settings, taxonomy=self.taxonomy)
+                if tracked is not None:
+                    return tracked
         rows = [r for r in await self.source.ancestors(handle) if r.get("id")]
         if not rows:
             raise ExportFailed(f"{handle}: not found", code="not_found")
         target = rows[-1]
         if token is None:
             token = L.ap_of(target.get("name")) or target["id"].replace("-", "")[:8]
-            if ARTIFACT_IDENT.fullmatch(token) and (found := artifact_dir(self.repo.path, token)) is not None:
-                return found
-        room = self._room()
+            if ARTIFACT_IDENT.fullmatch(token):
+                tracked = _tracked_report_dir(room, token, settings=self.settings, taxonomy=self.taxonomy)
+                if tracked is not None:
+                    return tracked
+                if (found := artifact_dir(self.repo.path, token)) is not None:
+                    return found
         programs = _room_all_programs(room)
         docks_by_id = {dock["root_id"]: dock["core"] for dock in self.settings.docks}
         for row in reversed(rows):
@@ -1838,7 +1838,7 @@ class Exporter:
     #   id=oc-export@commit_artifact,
     #   slice_labels=opc-export,opc-html-report,
     #   kind=ast,
-    #   comment=Commit one artifact folder now, including tracked files gone from that folder, in a commit of its own under the caller's writer lock, carrying the folder into <unit>/manifest.json and the root manifest. Request-driven commits carry Request: <id>. Every existing file up to the 5 MB limit, never a .nexus-tmp; nothing staged, no commit (None). No other folder is staged.,
+    #   comment=Commit one artifact folder matching L.artifact_globs (incl. Option C-lite reports/programs/<folder>/<YYYYMM>/<ID> and reports/standalone/<YYYYMM>/<ID>) under the caller's writer lock, upserting root manifest.json (unit_core=None for reports/) and <unit>/manifest.json for legacy unit artifacts. Request-driven commits carry Request: <id>; nothing staged -> None.,
     # ]
     def commit_artifact(self, folder: Path, *, title: str, reason: str,
                         request_id: str | None = None) -> str | None:
@@ -2415,12 +2415,14 @@ def print_outcomes(outcomes: list[Outcome]) -> None:
 
 
 async def with_source(repo: Repo, settings: Settings, body, *, store=None, room=None,
-                      memory_state_dir: Path | None = None, cut_ledger_path: Path | None = None):
+                      memory_state_dir: Path | None = None, cut_ledger_path: Path | None = None,
+                      taxonomy=None):
     from oc_view import Workflowy
     async with Workflowy() as wf:
         source = Source(wf, render_scratch_dir(repo))
         with Exporter(repo, source, settings, room=room, store=store,
-                      memory_state_dir=memory_state_dir, cut_ledger_path=cut_ledger_path) as exporter:
+                      memory_state_dir=memory_state_dir, cut_ledger_path=cut_ledger_path,
+                      taxonomy=taxonomy) as exporter:
             return await body(exporter)
 
 
@@ -2516,12 +2518,38 @@ def cmd_now(args, *, settings_file: Path | None = None, store=None, room=None,
         return 0
 
 
-def cmd_dir(args, *, settings_file: Path | None = None, store=None, room=None) -> int:
+def cmd_dir(args, *, settings_file: Path | None = None, store=None, room=None, taxonomy=None) -> int:
     settings = load_settings(settings_file)
-    repo = open_repo(settings, create=False, settings_file=settings_file)
-    path = asyncio.run(with_source(repo, settings, lambda e: e.folder_for(args.handle), store=store, room=room))
-    print(path)
-    return 0
+    handle_core = L.ap_of(args.handle)
+
+    def _run_with_room(active_room) -> int:
+        if handle_core is not None and ARTIFACT_IDENT.fullmatch(handle_core):
+            found = _tracked_report_dir(active_room, handle_core, settings=settings, taxonomy=taxonomy)
+            if found is not None:
+                print(found)
+                return 0
+        repo = open_repo(settings, create=False, settings_file=settings_file)
+        path = asyncio.run(
+            with_source(
+                repo,
+                settings,
+                lambda e: e.folder_for(args.handle),
+                store=store,
+                room=active_room,
+                taxonomy=taxonomy,
+            )
+        )
+        print(path)
+        return 0
+
+    if room is not None:
+        return _run_with_room(room)
+    from engine.room import Room
+    if store is not None:
+        return _run_with_room(Room.over(store))
+    from engine.store import Store
+    with Store.reader() as reader_store:
+        return _run_with_room(Room.over(reader_store))
 
 
 def cmd_dock(args, *, settings_file: Path | None = None, store=None, room=None,

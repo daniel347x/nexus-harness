@@ -108,6 +108,9 @@ def test_p1_state_v20_and_immutable_programs_folder_name(tmp_path):
 
     db_path = tmp_path / "engine.sqlite3"
     with Store.open(db_path, create=True) as store:
+        from engine.purge import schema as purge_schema
+
+        purge_schema.ensure(store)
         # Seed pre-v20 state (v19) with an existing legacy program (started_at=NULL, title='Legacy prog') and a null-title one.
         assert store.schema("state", state_schema.STATE_SCHEMA[:19], min_writer_version=19, min_reader_version=19) == 19
         with store.write("state") as tx:
@@ -313,9 +316,9 @@ def test_p5_beacon_slice_memory_writer_json_dispatch_and_zero_db_rows(tmp_path, 
         assert rc == 4
         assert "queued" in capsys.readouterr().out
 
-    active_reqs = gitwriter.list_requests(mem_state)["active"]
-    assert len(active_reqs) == 1
-    req = active_reqs[0]
+    active_files = sorted(gitwriter.active_dir(mem_state).glob("*.json"))
+    assert len(active_files) == 1
+    req = json.loads(active_files[0].read_text(encoding="utf-8"))
     assert req["kind"] == "repo_report"
     assert req["payload"]["html_text"] == src_html.read_text(encoding="utf-8")
     assert req["payload"]["rel_path"] == "beacon-slices/sub/slice.html"
@@ -329,7 +332,8 @@ def test_p5_beacon_slice_memory_writer_json_dispatch_and_zero_db_rows(tmp_path, 
     assert not (nexus.path / "manifest.json").exists()
     assert f"Request: {req['id']}" in nexus.head_message()
     assert nexus.git("show", "--format=", "--name-only", sha).splitlines() == ["beacon-slices/sub/slice.html"]
-    done_reqs = gitwriter.list_requests(mem_state)["done"]
+    done_files = sorted(gitwriter.done_dir(mem_state).glob("*.json"))
+    done_reqs = [json.loads(p.read_text(encoding="utf-8")) for p in done_files]
     assert any(r["id"] == req["id"] and r["state"] == "done" for r in done_reqs)
 
     # 2. Ancestry idempotency: re-injecting the same req_id as pending does not double-commit.
@@ -376,7 +380,7 @@ def test_p5_beacon_slice_memory_writer_json_dispatch_and_zero_db_rows(tmp_path, 
     )
     monkeypatch.setattr(report_taxonomy, "DEFAULT_PATH", custom_toml)
     nexus_head_before = nexus.head()
-    mem_done_before = len(gitwriter.list_requests(mem_state)["done"])
+    mem_done_before = len(list(gitwriter.done_dir(mem_state).glob("*.json")))
     rc_other = H.main([
         "file", "--kind", "arch", "--repo", "other", "--file", "map.html",
         "--source", str(src_html), "--reason", "Other repo arch map",
@@ -386,7 +390,7 @@ def test_p5_beacon_slice_memory_writer_json_dispatch_and_zero_db_rows(tmp_path, 
     assert (other.path / "arch-reports/map.html").read_text(encoding="utf-8") == src_html.read_text(encoding="utf-8")
     assert other.git("show", "--format=", "--name-only", other.head()).splitlines() == ["arch-reports/map.html"]
     assert nexus.head() == nexus_head_before
-    assert len(gitwriter.list_requests(mem_state)["done"]) == mem_done_before
+    assert len(list(gitwriter.done_dir(mem_state).glob("*.json"))) == mem_done_before
 
 
 # ----------------------------------------------------------------------------- P9: floor-aware oc.sh engine schema-apply

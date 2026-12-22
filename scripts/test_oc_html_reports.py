@@ -76,6 +76,8 @@ async def no_card_write(wf, program, *, caller):
 def opened(world, **extra):
     store, repo, wf = world
     extra.setdefault("trigger", "request" if extra.get("program") is None else "stop")
+    if "kind" not in extra:
+        extra["kind"] = None if extra.get("reuse") is not None else ("standalone" if extra.get("program") is None else "program")
     return asyncio.run(H.open_report(wf, about="[ap:ABOUT1]", name="Report words", brief="The brief",
                                      by=S, store=store, repo=repo, cards_sync=no_card_write, **extra))
 
@@ -275,9 +277,23 @@ def test_reports_mutators_check_caller_in_transaction(world, monkeypatch):
         calls.append(caller)
         return check(tx, caller)
     monkeypatch.setattr(module, "check_caller", checked)
-    reports.open_report(R, caller=S, title="Retained", opened_by="not the caller")
+    reports.open_report(
+        R,
+        caller=S,
+        title="Retained",
+        opened_by="not the caller",
+        report_kind="standalone",
+        repository="nexus-data",
+        artifact_path="reports/standalone/202612/REPT01/index.html",
+    )
     reports.add_link(R, HUMAN, caller=S, link_kind="human_page")
-    reports.land_report(R, caller=S, artifact_path="index.html", html_sha256="a" * 64, landed_by="not the caller")
+    reports.land_report(
+        R,
+        caller=S,
+        artifact_path="reports/standalone/202612/REPT01/index.html",
+        html_sha256="a" * 64,
+        landed_by="not the caller",
+    )
     assert calls == [S, S, S]
     assert reports.get_report(store, R)["landed_by"] == S
     before = reports.get_report(store, R)
@@ -285,20 +301,27 @@ def test_reports_mutators_check_caller_in_transaction(world, monkeypatch):
     # prove every mutator enforces check_caller inside its transaction via an unrecorded caller (no_session_row).
     missing_caller = "ses_missing_report_writer"
     for act in (
-        lambda: reports.open_report("[ap:OTHER1]", caller=missing_caller, title="No"),
+        lambda: reports.open_report(
+            "[ap:OTHER1]",
+            caller=missing_caller,
+            title="No",
+            report_kind="standalone",
+            repository="nexus-data",
+            artifact_path="reports/standalone/202612/OTHER1/index.html",
+        ),
         lambda: reports.add_link(R, "[ap:OTHER1]", caller=missing_caller, link_kind="human_page"),
-        lambda: reports.land_report(R, caller=missing_caller, artifact_path="changed.html", html_sha256="b" * 64),
+        lambda: reports.land_report(
+            R,
+            caller=missing_caller,
+            artifact_path="reports/standalone/202612/REPT01/index.html",
+            html_sha256="b" * 64,
+        ),
     ):
         with pytest.raises(StateRefused, match="no_session_row"):
             act()
     assert calls == [S, S, S, missing_caller, missing_caller, missing_caller]
     assert reports.get_report(store, R) == before
     assert reports.get_report(store, "[ap:OTHER1]") is None
-
-
-def test_reports_schema_has_no_report_kind(world):
-    store, _, _ = world
-    assert "report_kind" not in {r["name"] for r in store.read("PRAGMA table_info(prog_reports)")}
 
 
 def test_open_and_land_default_cards_sync_uses_explicit_store(world, tmp_path, monkeypatch):
@@ -356,6 +379,7 @@ def test_open_and_land_default_cards_sync_uses_explicit_store(world, tmp_path, m
             name="Store A report",
             trigger="stop",
             brief="The brief",
+            kind="program",
             program=P,
             by=S,
             store=store_a,
@@ -389,6 +413,7 @@ def test_open_and_land_default_cards_sync_uses_explicit_store(world, tmp_path, m
             name="Also report",
             trigger="request",
             brief="Also brief",
+            kind="standalone",
             also=[P],
             by=S,
             store=store_a,
@@ -459,8 +484,8 @@ def _commit_unit_manifest(repo: Repo, *, kind: str, core: str, folder: str, node
         repo.commit(f"Seed manifest for {kind} {core}\n")
 
 
-def test_proof1_legacy_null_started_at_program_resolves_from_manifest(world):
-    """Proof 1 ([ap:Z1UFJ7] §1.6): legacy program with started_at=NULL resolves via manifest.json."""
+def test_proof1_legacy_null_started_at_program_freezes_folder_name_without_type_error(world):
+    """Step 2 evolution of Proof 1: legacy program with started_at=NULL freezes folder_name once -> reports/programs/."""
     store, repo, wf = world
     leg = "[ap:LEG001]"
     with store.write("state") as tx:
@@ -469,15 +494,6 @@ def test_proof1_legacy_null_started_at_program_resolves_from_manifest(world):
             "VALUES (?, 'full', 'Sample Swarm', NULL, NULL, NULL)",
             (leg,),
         )
-    _commit_unit_manifest(
-        repo,
-        kind="program",
-        core="LEG001",
-        folder="programs/2026/10/28--LEG001--sample-swarm",
-        node_uuid="11111111-1111-4111-8111-111111111111",
-        profile="full",
-        title="Sample Swarm",
-    )
     out = asyncio.run(
         H.open_report(
             wf,
@@ -485,36 +501,31 @@ def test_proof1_legacy_null_started_at_program_resolves_from_manifest(world):
             name="Legacy report",
             trigger="stop",
             brief="Legacy brief",
+            kind="program",
             program=leg,
             by=S,
+            clock=lambda: 1795904842.0,
             store=store,
             repo=repo,
             cards_sync=no_card_write,
         )
     )
-    expected = repo.path / "programs/2026/10/28--LEG001--sample-swarm/artifacts/REPT01"
+    expected = repo.path / "reports/programs/LEG001--sample-swarm/202611/REPT01"
     assert expected.is_dir()
     assert f"folder   {expected}" in out
+    assert not (repo.path / "programs").exists()
     assert all(v not in ("ancestors", "scry") for _, v, _ in wf.calls)
 
 
-def test_proof2_retitle_and_promotion_keep_manifest_recorded_folder(world):
-    """Proof 2 ([ap:Z1UFJ7] §1.6): manifest.json folder wins over retitled/re-dated Room program."""
+def test_proof2_retitle_and_promotion_keep_immutable_birth_folder_name(world):
+    """Step 2 evolution of Proof 2: programs.folder_name survives retitle and promotion."""
     store, repo, wf = world
     with store.write("state") as tx:
         tx.execute(
-            "UPDATE programs SET title = 'Retitled later', started_at = 1795904842.0, kind = 'full' WHERE id = ?",
+            "UPDATE programs SET folder_name = 'HTML01--original-birth-name', "
+            "title = 'Retitled later', started_at = 1795904842.0, kind = 'full' WHERE id = ?",
             (P,),
         )
-    _commit_unit_manifest(
-        repo,
-        kind="program",
-        core="HTML01",
-        folder="programs/2026/10/15--HTML01--original-birth-name",
-        node_uuid="22222222-2222-4222-8222-222222222222",
-        profile="full",
-        title="Original birth name",
-    )
     asyncio.run(
         H.open_report(
             wf,
@@ -522,21 +533,23 @@ def test_proof2_retitle_and_promotion_keep_manifest_recorded_folder(world):
             name="After retitle",
             trigger="stop",
             brief="Stable path",
+            kind="program",
             program=P,
             by=S,
+            clock=lambda: 1795904842.0,
             store=store,
             repo=repo,
             cards_sync=no_card_write,
         )
     )
-    expected = repo.path / "programs/2026/10/15--HTML01--original-birth-name/artifacts/REPT01"
+    expected = repo.path / "reports/programs/HTML01--original-birth-name/202611/REPT01"
     assert expected.is_dir()
-    assert H.oc_export.artifact_dir(repo.path, "REPT01") == expected
-    assert not list((repo.path / "programs").glob("2026/11/*HTML01*"))
+    assert ReportsStore.get_report(store, R)["artifact_path"] == "reports/programs/HTML01--original-birth-name/202611/REPT01/index.html"
+    assert not (repo.path / "programs").exists()
 
 
-def test_proof3_unexported_null_started_at_program_fails_closed_before_capture(world):
-    """Proof 3 ([ap:Z1UFJ7] §1.6): unexported program with started_at=NULL refuses before capture or DB write."""
+def test_proof3_null_title_program_fails_closed_before_capture(world):
+    """Step 2 evolution of Proof 3: program with title=NULL refuses title_not_recorded before capture or DB write."""
     store, repo, wf = world
     unexp = "[ap:UNEX01]"
     with store.write("state") as tx:
@@ -546,7 +559,7 @@ def test_proof3_unexported_null_started_at_program_fails_closed_before_capture(w
             (unexp,),
         )
     wf.calls.clear()
-    with pytest.raises(H.oc_export.ExportFailed) as exc_info:
+    with pytest.raises(StateRefused) as exc_info:
         asyncio.run(
             H.open_report(
                 wf,
@@ -554,6 +567,7 @@ def test_proof3_unexported_null_started_at_program_fails_closed_before_capture(w
                 name="Should refuse",
                 trigger="stop",
                 brief="Refuse before capture",
+                kind="program",
                 program=unexp,
                 by=S,
                 store=store,
@@ -561,13 +575,13 @@ def test_proof3_unexported_null_started_at_program_fails_closed_before_capture(w
                 cards_sync=no_card_write,
             )
         )
-    assert exc_info.value.code == "program_folder_not_recorded"
+    assert exc_info.value.code == "title_not_recorded"
     assert not any(v == "point.capture" for _, v, _ in wf.calls)
     assert store.read("SELECT COUNT(*) FROM prog_reports")[0][0] == 0
 
 
-def test_proof4_opted_out_program_opens_in_reports_folder_and_skips_commit(world):
-    """Proof 4 ([ap:Z1UFJ7] §1.6): export_opt_out=1 opens in reports/YYYY/MM/<ID> even with started_at=NULL."""
+def test_proof4_opted_out_program_opens_in_reports_programs_and_skips_commit(world):
+    """Step 2 evolution of Proof 4: export_opt_out=1 with --kind program opens in reports/programs/ and skips commit."""
     store, repo, wf = world
     opt = "[ap:OPTO01]"
     with store.write("state") as tx:
@@ -583,6 +597,7 @@ def test_proof4_opted_out_program_opens_in_reports_folder_and_skips_commit(world
             name="Opted out report",
             trigger="stop",
             brief="Opted out brief",
+            kind="program",
             program=opt,
             by=S,
             clock=lambda: 1795904842.0,
@@ -591,9 +606,9 @@ def test_proof4_opted_out_program_opens_in_reports_folder_and_skips_commit(world
             cards_sync=no_card_write,
         )
     )
-    expected = repo.path / "reports/2026/11/REPT01"
+    expected = repo.path / "reports/programs/OPTO01--opted-out/202611/REPT01"
     assert expected.is_dir()
-    assert not list(repo.path.glob("programs/**/REPT01"))
+    assert not (repo.path / "programs").exists()
     folder = html_file(repo)
     assert folder == expected
     out = asyncio.run(
@@ -602,28 +617,11 @@ def test_proof4_opted_out_program_opens_in_reports_folder_and_skips_commit(world
     assert "commit   none" in out
 
 
-def test_proof5_opted_in_dock_places_report_under_docks_and_refuses_unexported_dock(world, monkeypatch):
-    """Proof 5 ([ap:Z1UFJ7] §1.6): Settings.docks places report under docks/<AP>--<slug>/artifacts/<ID> and refuses unexported Dock."""
+def test_proof5_standalone_under_dock_uses_reports_standalone_leaving_docks_to_export(world, monkeypatch):
+    """Step 2 evolution of Proof 5: docks/ stays exclusively oc_export's Markdown tree; standalone goes to reports/standalone/."""
     store, repo, wf = world
-    dock_uuid = "33333333-3333-4333-8333-333333333333"
-    unexp_dock_uuid = "44444444-4444-4444-8444-444444444444"
-    _commit_unit_manifest(
-        repo,
-        kind="dock",
-        core="DOCK01",
-        folder="docks/DOCK01--standing-docs",
-        node_uuid=dock_uuid,
-        title="Standing docs",
-    )
-    dock_settings = H.oc_export.Settings(
-        repository=repo.path,
-        configured=True,
-        docks=[
-            {"core": "DOCK01", "root_id": dock_uuid},
-            {"core": "DOCK99", "root_id": unexp_dock_uuid},
-        ],
-    )
-    monkeypatch.setattr(H.oc_export, "load_settings", lambda *_a, **_kw: dock_settings)
+    assert not hasattr(H.oc_export, "match_opted_in_dock")
+    assert not hasattr(H.oc_export, "resolve_report_parent")
 
     asyncio.run(
         H.open_report(
@@ -633,6 +631,7 @@ def test_proof5_opted_in_dock_places_report_under_docks_and_refuses_unexported_d
             name="Dock report",
             trigger="request",
             brief="Explain standing docs.",
+            kind="standalone",
             program=None,
             by=S,
             clock=lambda: 1795904842.0,
@@ -641,32 +640,9 @@ def test_proof5_opted_in_dock_places_report_under_docks_and_refuses_unexported_d
             cards_sync=no_card_write,
         )
     )
-    expected = repo.path / "docks/DOCK01--standing-docs/artifacts/REPT01"
+    expected = repo.path / "reports/standalone/202611/REPT01"
     assert expected.is_dir()
-    assert H.oc_export.artifact_dir(repo.path, "REPT01") == expected
+    assert not (repo.path / "docks").exists()
+    assert ReportsStore.get_report(store, R)["artifact_path"] == "reports/standalone/202611/REPT01/index.html"
     assert all(v not in ("ancestors", "scry") for _, v, _ in wf.calls)
-
-    # Unexported opted-in Dock refuses dock_not_exported BEFORE capture.
-    wf.calls.clear()
-    rows_before = store.read("SELECT COUNT(*) FROM prog_reports")[0][0]
-    with pytest.raises(H.oc_export.ExportFailed) as exc_info:
-        asyncio.run(
-            H.open_report(
-                wf,
-                about="[ap:DOCK99]",
-                under="[ap:DOCK99]",
-                name="Unexported dock report",
-                trigger="request",
-                brief="Must refuse before capture.",
-                program=None,
-                by=S,
-                clock=lambda: 1795904842.0,
-                store=store,
-                repo=repo,
-                cards_sync=no_card_write,
-            )
-        )
-    assert exc_info.value.code == "dock_not_exported"
-    assert not any(v == "point.capture" for _, v, _ in wf.calls)
-    assert store.read("SELECT COUNT(*) FROM prog_reports")[0][0] == rows_before
 

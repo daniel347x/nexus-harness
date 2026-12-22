@@ -1,12 +1,12 @@
-# Program Core: managed vs. unmanaged plane, `state` v16, `prog.*`, `Room`, and `C0`/`C1`/`K1`/`K2`
+# Program Core: managed vs. unmanaged plane, `state` v20, `prog.*`, `Room`, and `C0`/`C1`/`K1`/`K2`
 
 **Beacon tags:** `opc-program-core`, `opc-room-api`.
 **Related diagrams:** [data map](opc-data-map.md) (`opc-data-map`), [program cards and reports](opc-cards-reports.md) (`opc-cards-reports`), [return loop](opc-return-loop.md) (`opc-mail`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Workflowy archiving](opc-archive.md) (`opc-archive`).
-**Status:** Updated in place for Authority Track 2 (`[ap:5PS34L]` rev 6, Pieces 2 & 5) over `state` v10 (`c6e0b45c9` `sessions.app_act`, 51 cols; `Room.session` 50 non-secret cols): adds indexed `Room.desk_open_run_for_session` (`UNIQUE desk_runs_open_session`), ONE core Desk-run/program authority owner (`sessions.{active_desk_run, holds_program_authority, check_program_authority_snapshot, caller_can_seat_program_case2}`) across `sessions.seat` program Case 2 + `handoff_close_outgoing` (Option 3A; standing `role:*` seats unchanged), `oc_launch.resume_program` pre-effect check, optimizer (`_require_holder`, `record_pass_event`, `resume_seat`), `CardsStore._authorize_write`, and `Allocator.commit_directive_and_notify`, plus ONE core wake-destination owner `sessions.waiter_address_for` shared by `oc_ring`, `oc_seat` (`dispatch_two_tx`, `_run_opencode_self_fork`, `_start_self_fork`), and `oc_optimizer.resume_seat`.
+**Status:** Updated in place for Authority Track 2 (`[ap:5PS34L]` rev 6, Pieces 2 & 5) and Option C-lite Step 2 (`[ap:T97NBK]` rev 2: `state` v20 `[20/19]` immutable `programs.folder_name` + `programs.ensure_folder_name` CAS, `prog.reports` v2 `[2/1]` `report_kind`/`repository`/`socket_ap`/`session_id` + owner-enforced immutability, `Room.reports(report_kind=...)`, and `oc.sh html open --kind` / `oc.sh html file`).
 
-By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (briefs, specs, working notes, results) remain **unmanaged** so programs run on their own; everything needed to **manage** programs externally has **one** ground truth in `engine.sqlite3` (`state` v16 + `prog` + feature modules) opened under U8-P9's shared `<store>.maintenance.lock` flock (`C0`) and read strictly through `Room` (`I-4`). Per Dan `[ap:ERM79I]`, there is **zero** `records` table and **zero** record-type metadata parameter on Workflowy calls.
+By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (briefs, specs, working notes, results) remain **unmanaged** so programs run on their own; everything needed to **manage** programs externally has **one** ground truth in `engine.sqlite3` (`state` v20 + `prog` + feature modules) opened under U8-P9's shared `<store>.maintenance.lock` flock (`C0`) and read strictly through `Room` (`I-4`). Per Dan `[ap:ERM79I]`, there is **zero** `records` table and **zero** record-type metadata parameter on Workflowy calls.
 
-## 1. Core `state` v16 writers, `C0`/`C1`/`K1`/`K2` callers, `prog.*` stores, `G1` archiving, and `Room` (`I-4`)
+## 1. Core `state` v20 writers, `C0`/`C1`/`K1`/`K2` callers, `prog.*` stores, `G1` archiving, and `Room` (`I-4`)
 
 ```mermaid
 flowchart TB
@@ -17,16 +17,16 @@ flowchart TB
         CUT["One-Time C7 Cutover · scripts/engine/state/cutover.py<br/>apply_7a · apply_7b · apply_7c (count_remaining_baton_rows)"]
     end
 
-    subgraph CORE["Core state Module (v16 · C0 opener flock) · scripts/engine/state/{programs,sessions,messages}.py"]
-        W_PROG["programs.py (I-11)<br/>birth · declare_kind · declare_title · promote · set_exclusions · set_pause ·<br/>declare_notes_ap · set_pointers · set_stance · seal · reopen · set_export_opt_out"]
+    subgraph CORE["Core state Module (v20 · C0 opener flock) · scripts/engine/state/{programs,sessions,messages}.py"]
+        W_PROG["programs.py (I-11)<br/>birth (+folder_name) · ensure_folder_name (CAS) · declare_kind · declare_title · promote (keeps folder_name) · set_exclusions · set_pause ·<br/>declare_notes_ap · set_pointers · set_stance · seal · reopen · set_export_opt_out"]
         W_SESS["sessions.py (I-3 / I-7 / I-8 / X11)<br/>check_caller · holds · active_desk_run · holds_program_authority · check_program_authority_snapshot ·<br/>caller_can_seat_program_case2 · waiter_address_for · owes_work · pre_effect_start · start ·<br/>seat (program:P case 2 & handoff_close_outgoing: role:primary | role:desk Option 3A | active open desk-run | allocator on gone/closing; role:* standing unchanged)<br/>declare_socket · declare_program_kind · declare_transcript_path (-> record_transcript_path) · declare_label · stop · mark_stopped · ended_by_act · recovery_work · next_generation · clear_run_scope_after_drain"]
         W_MSG["messages.py (I-5)<br/>insert_message · send_message · root_of · carry · notice ·<br/>mark_restored · drop_body · withdraw_waiting · resolve_not_known"]
-        T_CORE[("engine.sqlite3 · state tables (schema v16)<br/>programs · sessions · messages · cutover<br/>session identity and attribution plus live_state, last_activity_at and stop_act_generation<br/>indexes include idx_messages_to_wake_id, idx_messages_ref, idx_messages_sender_id,<br/>idx_sessions_parent_id, idx_sessions_daily_counted and stopped-activity indexes (ZERO records table [ap:ERM79I])")]
+        T_CORE[("engine.sqlite3 · state tables (schema v20 · floors 20/19)<br/>programs (+immutable folder_name + idx_programs_folder_name) · sessions · messages · cutover · session_stop_receipts<br/>session identity and attribution plus live_state, last_activity_at, stop_act_generation and explicit_closed<br/>(ZERO records table [ap:ERM79I])")]
     end
 
     subgraph PROG["Kept prog & operations Archive Modules"]
         T_REC[("prog.records (v3 · floors 3/3 · prog_records)<br/>strictly 7 EXTENDED_KINDS:<br/>archive_cut · dev_artifact · dev_artifact_cleanup ·<br/>curation_checkpoint · tether · carry_container · launch_clearance<br/>(8 cut control-plane kinds & prog_meta dropped)")]
-        T_CRD[("prog.cards (v2): prog_cards · prog_owed · prog_owed_owners<br/>prog.reports (v1): prog_reports · prog_report_{briefs,links}<br/>prog.boom (v4 · floors 4/4): 8 prog_boom_* tables<br/>operations (v1 · G1): archive_targets · program_archives")]
+        T_CRD[("prog.cards (v2): prog_cards · prog_owed · prog_owed_owners<br/>prog.reports (v2 · floors 2/1): prog_reports (+report_kind, repository, socket_ap, session_id) · prog_report_{briefs,links}<br/>prog.boom (v4 · floors 4/4): 8 prog_boom_* tables<br/>operations (v3 · G1): archive_targets · program_archives · lifecycle_dispositions · flood_holds")]
     end
 
     subgraph READ["One Read Path & Unmanaged Workflowy Boundary"]

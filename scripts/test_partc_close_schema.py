@@ -87,20 +87,23 @@ def test_c08_additive_migration_preserves_all_geometry_values_references_and_ind
                     for table in ("session_supervision", "recovered_generations",
                                   "opencode_restart_requests", "standing_stand_downs", "program_waits",
                                   "delete_guard_mode", "halt_recovery_sessions", "lifecycle_dispositions")}
-        assert schema.ensure(store) == 19
+        assert schema.ensure(store) == 20
         assert tuple(store.read("SELECT version, min_writer_version, min_reader_version "
-                                "FROM engine_schema WHERE name = 'state'")[0]) == (19, 19, 19)
+                                "FROM engine_schema WHERE name = 'state'")[0]) == (20, 20, 19)
         after = [tuple(r) for r in store.read("PRAGMA table_xinfo(sessions)")]
         assert after[:-1] == geometry
         assert after[-1] == (59, "explicit_closed", "INTEGER", 0, None, 0, 0)
         after_inventory = _inventory(store)
-        assert [r for r in after_inventory if r[2] != "session_stop_receipts"] == inventory
+        assert [r for r in after_inventory if r[2] not in ("session_stop_receipts", "programs")] == [
+            r for r in inventory if r[2] != "programs"
+        ]
         assert {(r[0], r[1]) for r in after_inventory if r[2] == "session_stop_receipts"} == {
             ("table", "session_stop_receipts"),
             ("index", "sqlite_autoindex_session_stop_receipts_1"),
             ("index", "idx_session_stop_receipts_history"),
             ("index", "idx_session_stop_receipts_pending"),
         }
+        assert any(r[0] == "index" and r[1] == "idx_programs_folder_name" and r[2] == "programs" for r in after_inventory)
         assert store.read("SELECT count(*) FROM session_stop_receipts")[0][0] == 0
         assert _values_and_types(store, columns) == values
         assert store.read("SELECT count(*) FROM sessions WHERE explicit_closed IS NOT NULL")[0][0] == 0
@@ -110,7 +113,7 @@ def test_c08_additive_migration_preserves_all_geometry_values_references_and_ind
         assert store._run("PRAGMA integrity_check").fetchone()[0] == "ok"
         changes = store.read("SELECT total_changes()")[0][0]
         schema_row = tuple(store.read("SELECT * FROM engine_schema WHERE name = 'state'")[0])
-        assert schema.ensure(store) == 19
+        assert schema.ensure(store) == 20
         assert store.read("SELECT total_changes()")[0][0] == changes
         assert tuple(store.read("SELECT * FROM engine_schema WHERE name = 'state'")[0]) == schema_row
 
@@ -199,8 +202,8 @@ def test_c09_carrier_backup_verify_then_exclusive_schema_act_on_private_v16(tmp_
     monkeypatch.setattr(store_module, "default_path", lambda: path)
     assert oc_engine.cmd_schema_apply(as_json=True) == 0
     verdict = json.loads(capsys.readouterr().out)
-    assert verdict["outcome"] == "v19"
-    assert verdict["row"] == [19, 19, 19]
+    assert verdict["outcome"] == "v20"
+    assert verdict["row"] == [20, 20, 19]
     assert verdict["foreign_keys"] == 1
     with Store.reader(path) as reader:
         assert reader.read("SELECT explicit_closed FROM sessions")[0][0] is None

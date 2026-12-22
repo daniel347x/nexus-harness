@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Mapping
+from pathlib import PurePosixPath
 from typing import Any, Callable, Sequence
 
 from ..store import ProgConflict, ProgInvalidRecord, ProgNotFound, Store, WriteRefused
@@ -25,7 +26,9 @@ from ..state.sessions import check_caller
 from .cards import _optional_epoch, _optional_text, _positive_limit, _required_text, _row, anchor_point
 
 SCHEMA_NAME = "prog.reports"
+_UNSET: Any = object()
 
+TRACKED_REPORT_KINDS: tuple[str, ...] = ("program", "standalone")
 TRIGGER_KINDS: tuple[str, ...] = ("stop", "wave", "discretion", "request", "desk")
 REPORT_STATES: tuple[str, ...] = ("open", "writing", "landed", "archived")
 LINK_KINDS: tuple[str, ...] = ("human_page", "also_program", "card_result")
@@ -73,9 +76,45 @@ REPORTS_SCHEMA: tuple = (
         "writer_result_text TEXT, "
         "PRIMARY KEY(report_ap, seq))",
     ),
+    (
+        "ALTER TABLE prog_reports ADD COLUMN report_kind TEXT NULL "
+        "CHECK (report_kind IS NULL "
+        "OR (report_kind = 'program' AND home_program IS NOT NULL) "
+        "OR (report_kind = 'standalone' AND home_program IS NULL))",
+        "ALTER TABLE prog_reports ADD COLUMN repository TEXT NULL "
+        "CHECK (repository IS NULL OR (length(trim(repository)) > 0 AND repository = trim(repository)))",
+        "ALTER TABLE prog_reports ADD COLUMN socket_ap TEXT NULL "
+        "CHECK (socket_ap IS NULL OR (" + _AP_CHECK.format(column="socket_ap") + "))",
+        "ALTER TABLE prog_reports ADD COLUMN session_id TEXT NULL "
+        "CHECK (session_id IS NULL OR length(trim(session_id)) > 0)",
+        "CREATE INDEX IF NOT EXISTS prog_reports_kind_idx "
+        "ON prog_reports(report_kind, created_at DESC) WHERE report_kind IS NOT NULL",
+    ),
 )
 
+MIN_WRITER_VERSION = 2
+MIN_READER_VERSION = 1
+
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _relative_posix_path(value: Any, field: str = "artifact_path") -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ProgInvalidRecord(f"{field} must be a non-empty trimmed relative POSIX path, got {value!r}")
+    if "\\" in value or "\x00" in value or value.startswith("/") or value.endswith("/"):
+        raise ProgInvalidRecord(f"{field} must be a normalized relative POSIX path, got {value!r}")
+    parts = value.split("/")
+    if len(parts) < 2 or any(not p or p in (".", "..") for p in parts):
+        raise ProgInvalidRecord(f"{field} must have at least 2 safe POSIX segments, got {value!r}")
+    if len(PurePosixPath(value).parts) < 2:
+        raise ProgInvalidRecord(f"{field} must sit inside a report folder, got {value!r}")
+    return value
+
+
+def _required_token(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip() or any(ch.isspace() for ch in value):
+        raise ProgInvalidRecord(f"{field} must be a non-empty token without whitespace, got {value!r}")
+    return value
 
 
 def _choice(value: Any, field: str, allowed: Sequence[str]) -> str:
@@ -114,20 +153,25 @@ def _link_pairs(links: Sequence[tuple[str, str] | Mapping[str, str]] | None) -> 
 
 
 def ensure(store: Store) -> int:
-    """Apply ``prog.reports``; on a ``Store.reader()`` verify the version and never write."""
+    """Apply ``prog.reports`` (step 2, floors 2/1); on a ``Store.reader()`` verify the version and never write."""
     if getattr(store, "read_only", False):
         rows = store.read("SELECT version FROM engine_schema WHERE name = ?", (SCHEMA_NAME,))
         if rows and int(rows[0][0]) >= len(REPORTS_SCHEMA):
             return int(rows[0][0])
         raise WriteRefused(f"{SCHEMA_NAME} is not applied and a read-only store cannot apply it")
-    return store.schema(SCHEMA_NAME, REPORTS_SCHEMA)
+    return store.schema(
+        SCHEMA_NAME,
+        REPORTS_SCHEMA,
+        min_writer_version=MIN_WRITER_VERSION,
+        min_reader_version=MIN_READER_VERSION,
+    )
 
 
 # @beacon[
 #   id=engine-prog@ReportsStore,
 #   slice_labels=opc-cards-reports,opc-engine,opc-html-report,
 #   kind=ast,
-#   comment=Own reports links and brief history with I-3 checked inside each mutator's prog transaction; landing provenance and links commit together while readers have no migration gate and no page supplies report facts.,
+#   comment=Own prog_reports (v2: report_kind, repository, socket_ap, session_id; NULL on history), links, and brief history with I-3 check_caller inside each prog transaction; INSERT requires report_kind/repository/artifact_path and records session_id+socket_ap from check_caller; reuse and land enforce owner-level immutability (ProgConflict on disagreement, COALESCE stamping historical NULL artifact_path once).,
 # ]
 class ReportsStore:
     """One retained report authority with caller-checked mutations and SQL-only readers."""
@@ -145,17 +189,22 @@ class ReportsStore:
 
     # ------------------------------------------------------------------ writers
 
-    def open_report(self, report_ap: str, *, caller: str, title: str, home_program: str | None = None,
+    def open_report(self, report_ap: str, *, caller: str, title: str, home_program: Any = _UNSET,
                     about_ref: str | None = None, trigger_kind: str = "stop", state: str = "open",
-                    brief_text: str | None = None, opened_by: str | None = None,
-                    words_since_at: float | None = None, now: float | None = None,
-                    expected_version: int | None = None) -> dict[str, Any]:
-        """Create a report and optional first brief, or append a reuse brief while preserving landing provenance."""
+                    report_kind: str | None = None, repository: str | None = None,
+                    artifact_path: str | None = None, brief_text: str | None = None,
+                    opened_by: str | None = None, words_since_at: float | None = None,
+                    now: float | None = None, expected_version: int | None = None) -> dict[str, Any]:
+        """Create a report and optional first brief, or append a reuse brief while enforcing immutability."""
         handle = anchor_point(report_ap, "report_ap")
         title = _required_text(title, "title")
-        program = None if home_program is None else anchor_point(home_program, "home_program")
+        home_supplied = home_program is not _UNSET
+        program = None if (not home_supplied or home_program is None) else anchor_point(home_program, "home_program")
         trigger_kind = _choice(trigger_kind, "trigger_kind", TRIGGER_KINDS)
         state = _choice(state, "state", REPORT_STATES)
+        kind_val = None if report_kind is None else _choice(report_kind, "report_kind", TRACKED_REPORT_KINDS)
+        repo_val = None if repository is None else _required_token(repository, "repository")
+        path_val = None if artifact_path is None else _relative_posix_path(artifact_path, "artifact_path")
         reference = _optional_text(about_ref, "about_ref")
         opened = _required_text(caller, "caller")
         brief = _optional_text(brief_text, "brief_text")
@@ -163,29 +212,80 @@ class ReportsStore:
         stamp = float(self.clock()) if now is None else _optional_epoch(now, "now")
 
         with self.store.write("prog") as tx:
-            check_caller(tx, caller)
+            caller_row = check_caller(tx, caller)
+            caller_session_id = _required_text(caller_row["id"], "session_id")
+            raw_socket = caller_row["socket"] if "socket" in caller_row.keys() else None
+            caller_socket_ap = anchor_point(raw_socket, "socket_ap") if raw_socket is not None else None
+
             existing = _row(tx.execute("SELECT * FROM prog_reports WHERE report_ap = ?", (handle,)).fetchone())
             if existing is None:
                 if expected_version is not None:
                     raise ProgConflict(f"no report {handle} at version {int(expected_version)}")
+                if kind_val is None:
+                    raise ProgInvalidRecord(f"report_kind is required for new report {handle}")
+                if kind_val == "program" and program is None:
+                    raise ProgInvalidRecord(f"report_kind 'program' requires home_program for {handle}")
+                if kind_val == "standalone" and program is not None:
+                    raise ProgInvalidRecord(f"report_kind 'standalone' forbids home_program for {handle}")
+                if repo_val is None:
+                    raise ProgInvalidRecord(f"repository is required for new report {handle}")
+                if path_val is None:
+                    raise ProgInvalidRecord(f"artifact_path is required for new report {handle}")
                 tx.execute(
                     "INSERT INTO prog_reports(report_ap, title, home_program, about_ref, trigger_kind, state, "
-                    "created_at, version) VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
-                    (handle, title, program, reference, trigger_kind, state, stamp),
+                    "artifact_path, created_at, version, report_kind, repository, socket_ap, session_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+                    (handle, title, program, reference, trigger_kind, state, path_val, stamp,
+                     kind_val, repo_val, caller_socket_ap, caller_session_id),
                 )
-                version = 1
             else:
                 current = int(existing["version"])
                 if expected_version is None or int(expected_version) != current:
                     raise ProgConflict(
                         f"report {handle} already exists at version {current}; pass expected_version={current} "
                         "to update it")
+                existing_kind = existing["report_kind"]
+                existing_repo = existing["repository"]
+                existing_path = existing["artifact_path"]
+                existing_home = existing["home_program"]
+
+                if home_supplied and program != existing_home:
+                    raise ProgConflict(
+                        f"home_program_immutable: {handle} belongs to {existing_home!r}, not {program!r}"
+                    )
+                if existing_kind is None:
+                    if kind_val is not None:
+                        raise ProgConflict(
+                            f"report_kind_immutable: historical report {handle} has NULL report_kind (zero backfill)"
+                        )
+                elif kind_val is not None and kind_val != existing_kind:
+                    raise ProgConflict(
+                        f"report_kind_immutable: {handle} has report_kind={existing_kind!r}, not {kind_val!r}"
+                    )
+                if existing_repo is None:
+                    if repo_val is not None and repo_val != "nexus-data":
+                        raise ProgConflict(
+                            f"repository_immutable: historical report {handle} belongs to nexus-data, not {repo_val!r}"
+                        )
+                elif repo_val is not None and repo_val != existing_repo:
+                    raise ProgConflict(
+                        f"repository_immutable: {handle} belongs to {existing_repo!r}, not {repo_val!r}"
+                    )
+                if existing_path is None:
+                    if path_val is not None:
+                        raise ProgConflict(
+                            f"artifact_path_immutable: historical open report {handle} has NULL artifact_path"
+                        )
+                elif path_val is not None and path_val != existing_path:
+                    raise ProgConflict(
+                        f"artifact_path_immutable: {handle} is at {existing_path!r}, not {path_val!r}"
+                    )
+
                 tx.execute(
-                    "UPDATE prog_reports SET title = ?, home_program = ?, about_ref = ?, trigger_kind = ?, "
+                    "UPDATE prog_reports SET title = ?, about_ref = ?, trigger_kind = ?, "
                     "state = ?, version = version + 1 WHERE report_ap = ? AND version = ?",
-                    (title, program, reference, trigger_kind, state, handle, current),
+                    (title, reference, trigger_kind, state, handle, current),
                 )
-                version = current + 1
             if brief is not None or opened is not None or (existing is not None and state == "writing"):
                 seq = int(tx.execute(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM prog_report_briefs WHERE report_ap = ?",
@@ -214,16 +314,15 @@ class ReportsStore:
         return {"report_ap": handle, "target_ap": target, "link_kind": link_kind,
                 "inserted": bool(cursor.rowcount), "version": int(report["version"])}
 
-    def land_report(self, report_ap: str, *, caller: str, artifact_path: str, html_sha256: str,
-                    landed_by: str | None = None, title: str | None = None,
+    def land_report(self, report_ap: str, *, caller: str, artifact_path: str | None = None,
+                    html_sha256: str, landed_by: str | None = None, title: str | None = None,
                     links: Sequence[tuple[str, str] | Mapping[str, str]] | None = None,
                     writer_result_text: str | None = None, now: float | None = None,
                     expected_version: int | None = None) -> dict[str, Any]:
-        """Land one report in one caller-checked CAS transaction with artifact, digest, provenance and links.
-        The first landing stamps ``landed_at``; a relanding preserves it and stamps
-        ``updated_at``."""
+        """Land one report in one caller-checked CAS transaction with owner-enforced artifact_path immutability.
+        The first landing stamps ``landed_at``; a relanding preserves it and stamps ``updated_at``."""
         handle = anchor_point(report_ap, "report_ap")
-        path = _required_text(artifact_path, "artifact_path")
+        path = None if artifact_path is None else _relative_posix_path(artifact_path, "artifact_path")
         digest = _required_text(html_sha256, "html_sha256")
         if not _SHA256.fullmatch(digest):
             raise ProgInvalidRecord(f"html_sha256 must be 64 lowercase hex characters, not {html_sha256!r}")
@@ -240,9 +339,19 @@ class ReportsStore:
             if expected_version is not None and int(expected_version) != current:
                 raise ProgConflict(
                     f"report version conflict for {handle}: expected {int(expected_version)}, found {current}")
+            existing_path = report["artifact_path"]
+            if existing_path is None:
+                if path is None:
+                    raise ProgInvalidRecord(
+                        f"artifact_path is required to land historical report {handle} with NULL artifact_path"
+                    )
+            elif path is not None and path != existing_path:
+                raise ProgConflict(
+                    f"artifact_path_immutable: {handle} is recorded at {existing_path!r}, not {path!r}"
+                )
             tx.execute(
-                "UPDATE prog_reports SET state = 'landed', artifact_path = ?, html_sha256 = ?, "
-                "title = COALESCE(?, title), landed_at = COALESCE(landed_at, ?), "
+                "UPDATE prog_reports SET state = 'landed', artifact_path = COALESCE(artifact_path, ?), "
+                "html_sha256 = ?, title = COALESCE(?, title), landed_at = COALESCE(landed_at, ?), "
                 "updated_at = CASE WHEN landed_at IS NULL THEN NULL ELSE ? END, "
                 "landed_by = COALESCE(?, landed_by), version = version + 1 "
                 "WHERE report_ap = ? AND version = ?",

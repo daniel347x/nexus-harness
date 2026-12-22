@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-export`, `opc-memory`, `opc-html-report`.
 **Related diagrams:** [Workflowy archiving](opc-archive.md) (`opc-archive`), [Workflowy size](opc-workflowy-size.md) (`opc-workflowy-size`), [memory stores](opc-memory.md) (`opc-memory`), [program cards and reports](opc-cards-reports.md) (`opc-cards-reports`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_export.py`, `scripts/oc_export_layout.py`, `scripts/systemd/oc-export.{service,timer}`, `config/field_ownership.toml`; `U9-P4`, `J2` X-12 `check_timer_registry_for_enable` installer gate, and Dan `[ap:ERM79I]` applied). Before grounding (§3) replaced in place with Step 1 After (`[ap:Z1UFJ7]` rev 1.2): unified manifest-first report-folder locator (`_index_manifest`, `unit_folder`, `match_opted_in_dock`, `resolve_report_parent`, `report_folder`) shared with `oc_html.open_report` and `Exporter.folder_for`.
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_export.py`, `scripts/oc_export_layout.py`, `scripts/systemd/oc-export.{service,timer}`, `config/field_ownership.toml`; `U9-P4`, `J2` X-12 `check_timer_registry_for_enable` installer gate, and Dan `[ap:ERM79I]` applied). Report placement, reader resolution, promotion move, and `/r/<ID>/` serving (§3) replaced in place with Step 2 Option C-lite After (`[ap:T97NBK]` rev 2): deleted `resolve_report_parent` and `match_opted_in_dock`; `oc_export.report_folder` places tracked reports strictly under `reports/programs/<folder_name>/<YYYYMM>/<ID>` or `reports/standalone/<YYYYMM>/<ID>`; `oc.sh export dir` and `/r/<ID>/` share `Room.report` + `report_taxonomy.resolve_repo`; `Repo.move` drops `-k`.
 
 `oc.sh export` renders selected programs and Docks from Workflowy into Git (`nexus-data`) using `Room.programs` and explicit `export_opt_out` — with zero Workflowy tag discovery (`#prog-root`/`#git--nexus`/`#git--none`), zero Workflowy write-log `Journal` reading, and zero retired record-type metadata (`[ap:ERM79I]`). Its scheduled timer unit (`oc-export.{service,timer}`) installs strictly through O9's X-12 `oc_tripwire.check_timer_registry_for_enable` gate (`J2`).
 
@@ -51,17 +51,20 @@ flowchart TB
 - **Deleted Workflowy write-log & git-message scrapers (`[ap:ERM79I]`):** `oc_export.Journal` / `journal_folder` / `journaled_removals` (zero Workflowy write-log reading), `oc_export_git.latest_export_message`, `oc_export.earlier_index` / `earlier_unit`, and `oc_export_relocate.wait_for_no_unverified_holders` / `_rename_dir_retry_eacces`.
 - **Fail-closed error handling:** zero `suppress(Exception)` swallows (failed status writes or subtree reads exit non-zero and send a keyed `job:oc-export` act-2 notice to `role:inbox` / `role:primary`).
 
-## 3. Unified report-folder locator, HTML placement, and `/r/<ID>/` reader (Step 1 · `[ap:Z1UFJ7]` rev 1.2)
+## 3. Option C-lite report taxonomy, shared `report_taxonomy` reader contract, and fail-closed promotion move (Step 2 · `[ap:T97NBK]` rev 2)
 
-`scripts/oc_export.py` is the single owner of `nexus-data` report-folder lookup and placement. `artifact_dir` serves read-only `/r/<ID>/` lookup (`phone_links_server.Handler.report_head`), `oc.sh html land`, `Exporter.folder_for`, and `report_folder` alike. Module-level `_index_manifest` and `unit_folder` read root `manifest.json` (failing closed with `ManifestMissingError` beside committed export content), backing both `Exporter.find_folder` / `Exporter.folder_for` (`oc.sh export dir`) and `resolve_report_parent` / `report_folder` (`oc_html.open_report`, with `export_opt_out`, `match_opted_in_dock` over `Settings.docks`, and pure `L.program_folder` fallback for unexported programs with recorded `started_at`/`title`/`kind`). `oc_html._report_folder` is deleted.
+`programs/` and `docks/` stay exclusively `oc_export`'s Markdown tree alone (`resolve_report_parent` and `match_opted_in_dock` are deleted; `_index_manifest` and `unit_folder` stay for unit export). New tracked HTML reports place under `reports/programs/<programs.folder_name>/<YYYYMM>/<ID>/index.html` or `reports/standalone/<YYYYMM>/<ID>/index.html` via `scripts/oc_export.py::report_folder`, and `L.artifact_globs` admits both alongside legacy paths so `Exporter.commit_artifact` upserts root `manifest.json` (`unit_core=None`) without touching `<unit>/manifest.json`. Every tracked-report reader (`oc.sh export dir` via `cmd_dir`/`Exporter.folder_for`, `oc.sh html open --reuse`/`land`, and `phone_links_server.Handler.report_head`) reads `(repository, artifact_path)` from `Room.report` and resolves the repository and folder through ONE pure module `scripts/report_taxonomy.py` (`config/report_taxonomy.toml`); `phone_links_server.py` drops `oc_export.artifact_dir` completely. Zero-row repository reports (`--kind beacon_slice`, etc.) file through `oc.sh html file` → `MemoryWriter` (`"repo_report"`, JSON `html_text`, zero `manifest.json`) or `Repo.foreground()` on declared `[repos]`. `scripts/oc_export_git.py::Repo.move` drops `-k` (`git mv -- src dst`) so promotion moves fail closed on collisions.
 
 ```mermaid
 flowchart LR
-    DIR["oc.sh export dir HANDLE"] -->|"Exporter.folder_for"| LOC["scripts/oc_export.py<br/>_index_manifest · unit_folder -> manifest.json<br/>match_opted_in_dock -> Settings.docks<br/>resolve_report_parent · report_folder · artifact_dir"]
-    OH["scripts/oc_html.py::open_report<br/>(zero _report_folder · zero ancestors)"] -->|"preflight resolve_report_parent<br/>then report_folder (manifest-first)"| LOC
-    LAND["scripts/oc_html.py::land_report"] -->|"MemoryWriter -> commit_artifact<br/>(skipped on export_opt_out / --no-commit)"| ND[("nexus-data + manifest.json<br/>programs/YYYY/MM/[quick/]DD--AP--slug/artifacts/&lt;ID&gt;/<br/>docks/&lt;AP&gt;--slug/artifacts/&lt;ID&gt;/ · reports/YYYY/MM/&lt;ID&gt;/")]
-    PROM["oc_export.Exporter.promote<br/>git mv -k (oc_export_git.py) + manifest remap"] --> ND
-    LOC -. "read-only manifest.json" .-> ND
-    LOC -->|"artifact_dir / mkdir"| ND
-    PLS["scripts/phone_links_server.py<br/>address(ident) · GET /r/&lt;ID&gt;/"] -->|"oc_export.artifact_dir"| ND
+    DIR["oc.sh export dir [ap:&lt;ID&gt;]<br/>cmd_dir (Store.reader) / Exporter.folder_for"] -->|"Room.report -&gt; (repository, artifact_path)"| ROOM["Room.report / Room.program"]
+    PLS["scripts/phone_links_server.py<br/>/r/&lt;ID&gt;/ (per-request Store.reader · ZERO artifact_dir)"] -->|"Room.report -&gt; (repository, artifact_path)"| ROOM
+    OH["scripts/oc_html.py<br/>open_report / land_report"] -->|"report_folder (reports/programs/... | reports/standalone/...)"| LOC["scripts/oc_export.py<br/>report_folder · commit_artifact"]
+    OHF["scripts/oc_html.py::file_report<br/>(ZERO DB · ZERO Workflowy)"] -->|"nexus-data: MemoryWriter('repo_report')<br/>other repo: Repo.foreground()"| GW["scripts/memory/gitwriter.py<br/>VALID_KINDS += 'repo_report' -> _apply_repo_report"]
+    TAX["config/report_taxonomy.toml + scripts/report_taxonomy.py<br/>resolve_repo · resolve_artifact_folder · resolve_repo_report_path"]
+    DIR & PLS & OH & OHF & GW --> TAX
+    OH -->|"nexus-data: MemoryWriter('artifact') -> commit_artifact<br/>other repo: Repo.foreground()"| REPOS[("nexus-data OR declared [repos] Git repo<br/>reports/programs/&lt;folder_name&gt;/&lt;YYYYMM&gt;/&lt;ID&gt;/<br/>reports/standalone/&lt;YYYYMM&gt;/&lt;ID&gt;/<br/>&lt;repo_kind_root&gt;/&lt;relpath&gt;")]
+    GW --> REPOS
+    PROM["oc_export.Exporter.promote<br/>Repo.move: git mv -- (NO -k)"] --> REPOS
+    L3["memory/l3_nexus.py<br/>_record_path excludes /artifacts/*.md"] -. "reads programs/, reports/, docks/" .-> REPOS
 ```

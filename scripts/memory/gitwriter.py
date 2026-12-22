@@ -35,7 +35,7 @@ REQUESTS_LOCK = "requests.lock"
 DONE_RETENTION_S = 24 * 3600
 FAILED_RETENTION_S = 7 * 24 * 3600
 
-VALID_KINDS = ("claim", "horizon", "render_topics", "render_horizon", "seed", "artifact")
+VALID_KINDS = ("claim", "horizon", "render_topics", "render_horizon", "seed", "artifact", "repo_report")
 PURE_GIT_KINDS = frozenset(VALID_KINDS)
 STATES = ("pending", "committed", "delivering", "delivered", "uncertain", "done", "failed")
 TERMINAL_STATES = frozenset(("done", "failed"))
@@ -466,6 +466,33 @@ def _apply_artifact(repo: Repo, payload: dict, *, request_id: str) -> tuple[str 
     return sha, {"folder": rel_folder, "ident": payload.get("ident")}
 
 
+def _apply_repo_report(repo: Repo, payload: dict, *, request_id: str) -> tuple[str | None, dict | None]:
+    import oc_export_layout as L
+    import report_taxonomy
+
+    report_kind = payload["report_kind"]
+    rel_path = payload["rel_path"]
+    html_text = payload["html_text"]
+    reason = payload.get("reason") or f"oc.sh html file {report_kind} {rel_path}"
+    if not isinstance(html_text, str):
+        raise ValueError("repo_report payload html_text must be a UTF-8 string")
+    raw = html_text.encode("utf-8")
+    if not raw or len(raw) > L.ARTIFACT_LIMIT:
+        raise ValueError(f"repo_report html_text size {len(raw)} out of bounds (1..{L.ARTIFACT_LIMIT})")
+    clean_rel = report_taxonomy.validate_repo_report_rel_path(report_kind, rel_path, repo_root=repo.path)
+    repo.write(clean_rel, raw)
+    if repo.staged():
+        repo.reset_index()
+    repo.add([clean_rel])
+    clean_reason = " ".join(str(reason).split())
+    sha = _commit(
+        repo,
+        f"{report_kind} · HTML report · {clean_rel}\n\nReason: {clean_reason}\n",
+        request_id=request_id,
+    )
+    return sha, {"report_kind": report_kind, "rel_path": clean_rel, "bytes": len(raw)}
+
+
 _APPLIERS = {
     "claim": _apply_claim,
     "horizon": _apply_horizon,
@@ -505,7 +532,7 @@ def _record_s10_commit(payload: dict, kind: str, request_id: str,
 #   id=memory-gitwriter@drain,
 #   slice_labels=opc-memory,opc-export,
 #   kind=ast,
-#   comment=Under the caller's writer.lock: prunes expired done requests, then drains pending requests in sequence order (up to max_requests, yielding immediately to live waiting marks when requested). Checks base-to-HEAD ancestry via Request trailer so replays never overwrite newer effects, runs one pure HEAD applier per kind (claims and horizon render strictly one-way from ClaimsStore), records each render's real commit SHA in mem_s10_applied_requests, and persists each state transition under requests.lock before the next request applies.,
+#   comment=Under the caller's writer.lock: prunes expired done requests, then drains pending requests in sequence order (up to max_requests, yielding immediately to live waiting marks when requested). Checks base-to-HEAD ancestry via Request trailer so replays never overwrite newer effects, dispatches artifact and repo_report (JSON html_text, zero manifest) alongside _APPLIERS (leaving _paths memory-only invariant untouched), records S10 render SHAs in mem_s10_applied_requests, and persists each state transition under requests.lock before the next request applies.,
 # ]
 def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waiters: bool = False,
           stop_after_id: str | None = None, engine_store=None, now: float | None = None) -> list[dict]:
@@ -573,6 +600,8 @@ def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waite
                     repo.reset_index()
                 if kind == "artifact":
                     sha, apply_result = _apply_artifact(repo, payload, request_id=req_id)
+                elif kind == "repo_report":
+                    sha, apply_result = _apply_repo_report(repo, payload, request_id=req_id)
                 else:
                     applier = _APPLIERS[kind]
                     files, message, apply_result = applier(repo, payload)
@@ -640,7 +669,7 @@ def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waite
 #   id=memory-gitwriter@MemoryWriter,
 #   slice_labels=opc-memory,opc-export,opc-data-map,
 #   kind=ast,
-#   comment=The one writer of nexus-data/memory/ and HTML artifacts: submit persists one durable JSON request atomically into requests/active/ under requests.lock before any wait (deduplicating against active requests); complete and drain_now acquire writer.lock strictly via Repo.foreground() (waiting mark plus blocking flock) and drain pending requests in sequence order with Request trailer ancestry idempotency, rendering claims and horizon one-way from ClaimsStore and logging each real commit SHA. Wait expiry raises Queued (exit 4) leaving the request standing; never drops a request.,
+#   comment=The one writer of nexus-data/memory/, tracked HTML artifacts, and repo_report files: submit persists one durable JSON request atomically into requests/active/ under requests.lock before any wait (deduplicating against active requests); complete and drain_now acquire writer.lock strictly via Repo.foreground() and drain pending requests in sequence order with Request trailer ancestry idempotency, dispatching artifact and repo_report (JSON html_text) beside _APPLIERS without weakening _paths(). Wait expiry raises Queued (exit 4) leaving the request standing; never drops a request.,
 # ]
 class MemoryWriter:
     """Durable request submitter and foreground drainer for nexus-data/memory/ and HTML artifacts."""

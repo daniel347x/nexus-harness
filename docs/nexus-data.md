@@ -44,13 +44,15 @@ nexus-data/
     PROGRAM.md
     README.md
     created--AP-or-uuid8--first-title.md
-    artifacts/AP/index.html
   docks/AP--first-title/
     manifest.json
-  reports/YYYY/MM/AP/
+  reports/
+    programs/<CORE>--<birth-slug>/<YYYYMM>/<ID>/index.html
+    standalone/<YYYYMM>/<ID>/index.html
+  beacon-slices/<relpath>.html
 ```
 
-Small roots are books (`PROGRAM.md`); larger or independently nested roots use chapters and an index (`README.md`). Names are fixed at birth and found again by identity, so retitling changes headings rather than breaking artifact paths. A recorded quick-to-full promotion moves its folder out of `quick/`.
+Small roots are books (`PROGRAM.md`); larger or independently nested roots use chapters and an index (`README.md`). Names are fixed at birth and found again by identity, so retitling changes headings. A recorded quick-to-full promotion moves the program's Markdown folder out of `quick/` via fail-closed `git mv --` (without `-k`); new `--kind program` HTML reports sit under `reports/programs/<programs.folder_name>/<YYYYMM>/<ID>/` and never move on promotion (`programs/` and `docks/` stay exclusively `oc_export`'s Markdown tree alone; historical pre-C-lite `artifacts/` folders remain untouched in place).
 
 `CARD.md` comes from `Room.card(P)`. Manifests describe exported identities, paths, frozen state and archival destinations. A readable exported page is not automatically classified as a decision or ruling by its title.
 
@@ -67,7 +69,7 @@ oc.sh export relocate [--to PATH] [--apply]
 oc.sh export timer --install|--on|--off|--status
 ```
 
-`run` visits the selected roots. `now` checkpoints the innermost enclosing Room program or declared Dock; an opted-out innermost program selects nothing. With no enclosing unit, it selects non-opted-out programs, declared Docks and cut-ledger earlier-record Docks beneath the handle. `dir` finds the artifact folder by identity; an opted-out inner program cannot leak into an enclosing program's folder. Without an eligible enclosing unit, a standalone report uses `reports/YYYY/MM/AP`.
+`run` visits the selected roots. `now` checkpoints the innermost enclosing Room program or declared Dock; an opted-out innermost program selects nothing. With no enclosing unit, it selects non-opted-out programs, declared Docks and cut-ledger earlier-record Docks beneath the handle. `dir` resolves tracked reports first through `Room.report` + `report_taxonomy.resolve_repo` (returning the folder in `nexus-data` or the report's declared `--repo` checkout with zero daemon calls on AP handles); non-report handles fall through to unit lookup without leaking an opted-out inner program into an enclosing program's folder.
 
 The exporter commits exact changed paths. A unit's promotion and content update can be separate commits; an archive checkpoint may commit even when content is unchanged. Earlier commits may remain after a later failure. `job:oc-export` reports its own work or failure with an act-2 notice. An admitted run records `last_run_at`, `last_ok_at`, `outcome` and `error` in `status.json` when it reaches status finalization; setup or memory-configuration failure before that path can leave no new run record. A busy scheduled admission returns exit 0 without writing a new run-status record. A failed status write is a loud failure, not a successful run with stale status. An unreadable status file is reported as `status_unreadable`.
 
@@ -83,11 +85,11 @@ A complete, error-free subtree read is required before removing a manifested, un
 
 ## HTML reports and memory
 
-`oc.sh html open` gives the report its AP identity, folder and address. `html land` commits its artifact request and records the typed landing through the report owner; a queued artifact request is not a landed report. Card and human-page links are projections of those recorded results.
+`oc.sh html open --kind program|standalone [--repo NAME]` gives a tracked report its AP identity, Option C-lite folder (`reports/programs/<programs.folder_name>/<YYYYMM>/<ID>/` or `reports/standalone/<YYYYMM>/<ID>/`), immutable `prog_reports` row (`report_kind`, `repository`, `socket_ap`, `session_id`, `artifact_path`), and `/r/<ID>/` address. `oc.sh html land` commits the folder (via `MemoryWriter` `"artifact"` for `nexus-data` or `Repo.foreground()` for another declared `[repos]` checkout in `config/report_taxonomy.toml`) and records the typed landing through `ReportsStore`; a queued artifact request is not a landed report. Card and human-page links are projections of those recorded results. Zero-DB repository-scope reports (`--kind beacon_slice`, extensible via `config/report_taxonomy.toml`) file directly through `oc.sh html file --kind <kind> --file <relpath>` with zero database rows and zero Workflowy pages.
 
-`phone_links_server.address` composes `/r/‹AP›/` links from the configured HTTPS origin; the report server resolves the artifact folder at the request. `oc-phone-links.service` uses the published source through the canonical launcher. Read `oc.sh source status --json` for publication; a pushed branch alone does not activate a resident service.
+`phone_links_server.address` composes `/r/‹AP›/` links from the configured HTTPS origin; `oc-phone-links.service` resolves every `/r/‹AP›/` request strictly through per-request `Store.reader` → `Room.report(ident).artifact_path` + `report_taxonomy.resolve_repo` (zero `artifact_dir` fallback; pre-`prog_reports` unrowed legacy files stay in Git and return 404). `oc-phone-links.service` uses the published source through the canonical launcher. Read `oc.sh source status --json` for publication; a pushed branch alone does not activate a resident service.
 
-`MemoryWriter` does not export current Desk rulings or modes; those facts live in Core `engine.sqlite3` and are read through Room. It submits retained claim, horizon, seed and artifact requests under the shared writer lock. `claims.sqlite3` is authoritative; claim topic files and `horizon.md` are one-way renders of its rows. Existing `memory/rulings/` and `desk-modes.yaml` remain historical records, not a second current writer. See [memory](memory.md).
+`MemoryWriter` does not export current Desk rulings or modes; those facts live in Core `engine.sqlite3` and are read through Room. It submits retained `claim`, `horizon`, `seed`, `artifact`, and `repo_report` requests under the shared writer lock (leaving `_paths()`'s `memory/`-only invariant untouched for memory appliers). `claims.sqlite3` is authoritative; claim topic files and `horizon.md` are one-way renders of its rows. Existing `memory/rulings/` and `desk-modes.yaml` remain historical records, not a second current writer. See [memory](memory.md).
 
 ## Read and recover
 

@@ -271,7 +271,15 @@ def test_report_flags_and_seal_request(env, capsys):
         assert "--report and --no-report accompany --result" in capsys.readouterr().err
 
     reports = ReportsStore(store)
-    reports.open_report("[ap:RPT001]", caller=CALLER, title="The design", home_program=ROOT)
+    reports.open_report(
+        "[ap:RPT001]",
+        caller=CALLER,
+        title="The design",
+        home_program=ROOT,
+        report_kind="program",
+        repository="nexus-data",
+        artifact_path="reports/RPT001.html",
+    )
     reports.land_report("[ap:RPT001]", caller=CALLER, artifact_path="reports/RPT001.html",
                         html_sha256="a" * 64, landed_by="oc.sh html")
     capsys.readouterr()

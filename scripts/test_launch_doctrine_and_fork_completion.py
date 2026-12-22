@@ -601,10 +601,10 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
 
     # Step 10 (app_act) stays verbatim at index 9; Step 11 appends stop_note TEXT.
     # [ap:40QKKD] rev 5 §2.1: lifecycle appends SQL/rebuild/SQL after carrier step 13.
-    assert len(state_schema.STATE_SCHEMA) == 19
+    assert len(state_schema.STATE_SCHEMA) == 20
     assert state_schema.STATE_SCHEMA[9] == ("ALTER TABLE sessions ADD COLUMN app_act TEXT",)
     assert state_schema.STATE_SCHEMA[10] == ("ALTER TABLE sessions ADD COLUMN stop_note TEXT",)
-    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (19, "kept")
+    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (20, "kept")
 
     db_path = tmp_path / "phase_a_upgrade.sqlite3"
     with Store.open(db_path, create=True) as store:
@@ -618,13 +618,13 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
         assert "app_act" in pre_cols
         assert "stop_note" not in pre_cols
 
-        # [ap:40QKKD] rev 5 §2.1 + [ap:MTAN2E] rev 2: all state steps and final floors commit together.
-        assert state_schema.ensure(store) == 19
-        assert state_schema.ensure(store) == 19  # idempotent
+        # [ap:40QKKD] rev 5 §2.1 + [ap:MTAN2E] rev 2 + [ap:T97NBK] rev 2: all state steps and final floors commit together.
+        assert state_schema.ensure(store) == 20
+        assert state_schema.ensure(store) == 20  # idempotent
         row = store.read(
             "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'"
         )[0]
-        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (19, 19, 19)
+        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (20, 20, 19)
 
         # Verify stop_note column metadata (nullable TEXT, zero SQL default, zero new index).
         info = {r["name"]: r for r in store.read("PRAGMA table_info(sessions)")}
@@ -657,11 +657,11 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
     # 4. Monotonic floor preservation: ensure() never lowers recorded floors.
     # Only the current writer performs the supported migration.
     # [ap:40QKKD] rev 5 §2.1: only the lifecycle writer performs this migration.
-    monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (19, "kept"))
+    monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (20, "kept"))
     with Store.memory() as mem:
         mem.schema("state", state_schema.STATE_SCHEMA[:11], min_writer_version=11, min_reader_version=11)
-        assert state_schema.ensure(mem) == 19
+        assert state_schema.ensure(mem) == 20
         floor_row = mem.read(
             "SELECT min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'"
         )[0]
-        assert (floor_row["min_writer_version"], floor_row["min_reader_version"]) == (19, 19)
+        assert (floor_row["min_writer_version"], floor_row["min_reader_version"]) == (20, 19)

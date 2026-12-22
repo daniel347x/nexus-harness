@@ -1741,6 +1741,7 @@ class Room:
             "brief": row["brief"],
             "project_map": row["project_map"],
             "export_opt_out": row["export_opt_out"],
+            "folder_name": row["folder_name"] if "folder_name" in row.keys() else None,
             "lead": lead_id,
             "lead_state": lead_state,
             "lifecycle_not_recorded": row["lifecycle"] is None,
@@ -1753,11 +1754,11 @@ class Room:
     #   id=engine-room@Room.program,
     #   slice_labels=opc-room-api,opc-data-map,opc-program-core,
     #   kind=ast,
-    #   comment=Read one program by PK programs(id) with its held program:<id> lead via idx_sessions_seat_held, projecting all 22 columns (21 core + F4 export_opt_out, excluded_families JSON-decoded), lead, lead_state, lifecycle_not_recorded, and first-match shows; refuses not_found when absent and skips live reads when tx is supplied or live is False.,
+    #   comment=Read one program by PK programs(id) with its held program:<id> lead via idx_sessions_seat_held, projecting all 23 columns (21 core + F4 export_opt_out + Option C-lite folder_name, excluded_families JSON-decoded), lead, lead_state, lifecycle_not_recorded, and first-match shows; refuses not_found when absent and skips live reads when tx is supplied or live is False.,
     # ]
     @_query
     def program(self, handle: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
-        """One program row (22 columns incl. export_opt_out), its held lead, and §2.3 first-match shows."""
+        """One program row (23 columns incl. export_opt_out and folder_name), its held lead, and §2.3 first-match shows."""
         pid = _ap_handle(handle)
         now = float(self.clock())
         live_enabled = bool(live and tx is None)
@@ -7063,6 +7064,7 @@ class Room:
         home_program: str | None = None,
         include_also: bool = False,
         state: str | None = None,
+        report_kind: str | None = None,
         limit: int = 20,
         after: tuple[float, str] | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
@@ -7086,6 +7088,11 @@ class Room:
                 raise ValueError(f"state must be one of {', '.join(_REPORT_STATES)}")
             where.append("state = ?")
             args.append(state)
+        if report_kind is not None:
+            if report_kind not in ("program", "standalone"):
+                raise ValueError("report_kind must be one of program, standalone")
+            where.append("report_kind = ?")
+            args.append(report_kind)
         if after is not None:
             where.append("(created_at < ? OR (created_at = ? AND report_ap > ?))")
             args.extend((after[0], after[0], after[1]))
@@ -7306,6 +7313,7 @@ class Room:
         include_also: bool = False,
         include_briefs: bool = False,
         state: str | None = None,
+        report_kind: str | None = None,
         limit: int = 20,
         cursor: str | None = None,
     ) -> dict[str, Any]:
@@ -7318,6 +7326,7 @@ class Room:
                 home_program=target,
                 include_also=include_also,
                 state=state,
+                report_kind=report_kind,
                 limit=limit,
                 after=after,
             )

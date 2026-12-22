@@ -68,7 +68,7 @@ def test_app_act_migration_keeps_old_rows_null():
         store.schema("state", STATE_SCHEMA[:9], min_writer_version=9, min_reader_version=9)
         with store.write("state") as tx:
             _insert_session(tx, "old-writer", role="worker")
-        assert ensure(store) == 19
+        assert ensure(store) == 20
         row = store.read("SELECT app_act, stop_note FROM sessions WHERE id = 'old-writer'")[0]
         assert row["app_act"] is None
         assert row["stop_note"] is None
@@ -81,7 +81,7 @@ def test_stop_note_migration_from_step_10_preserves_app_act_and_keeps_old_rows_n
         with store.write("state") as tx:
             _insert_session(tx, "prior-act", role="worker", app_act="note_writer")
             _insert_session(tx, "prior-plain", role="worker")
-        assert ensure(store) == 19
+        assert ensure(store) == 20
         rows = store.read("SELECT id, app_act, stop_note FROM sessions ORDER BY id")
         assert [(r["id"], r["app_act"], r["stop_note"]) for r in rows] == [
             ("prior-act", "note_writer", None),
@@ -119,9 +119,9 @@ def test_core_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 19
-        assert ensure(store) == 19
-        assert ensure(store) == 19  # idempotent
+        assert len(STATE_SCHEMA) == 20
+        assert ensure(store) == 20
+        assert ensure(store) == 20  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -133,7 +133,7 @@ def test_core_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 19, 19, 19)
+        ) == ("state", 20, 20, 19)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -150,6 +150,7 @@ def test_core_tables_and_their_indexes():
                 "paused_until", "stance", "stance_note", "stance_until", "stance_at",
                 "stance_by", "lifecycle", "sealed_at", "sealed_by", "pause_why",
                 "pause_ref", "notes_ap", "skyview", "brief", "project_map", "export_opt_out",
+                "folder_name",
             ],
             "sessions": [
                 "id", "engine", "program", "socket", "parent", "role", "model",
@@ -185,7 +186,7 @@ def test_core_tables_and_their_indexes():
             ],
         }
         assert (len(expected_columns["programs"]), len(expected_columns["sessions"]),
-                 len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 60, 36, 3)
+                 len(expected_columns["messages"]), len(expected_columns["cutover"])) == (23, 60, 36, 3)
 
         for table, want_cols in expected_columns.items():
             info = store.read(f"PRAGMA table_info({table})")
@@ -288,7 +289,17 @@ def test_core_tables_and_their_indexes():
             "idx_sessions_parent_id": (0, 1, ["parent", "id"]),
             "idx_sessions_daily_counted": (0, 1, ["started_by_job", "id"]),
         }
-        assert [r for r in store.read("PRAGMA index_list(programs)") if r["origin"] == "c"] == []
+        prog_indexes = {
+            r["name"]: (
+                r["unique"],
+                r["partial"],
+                [c["name"] for c in store.read(f"PRAGMA index_info({r['name']})")],
+            )
+            for r in store.read("PRAGMA index_list(programs)") if r["origin"] == "c"
+        }
+        assert prog_indexes == {
+            "idx_programs_folder_name": (1, 1, ["folder_name"]),
+        }
         assert store.read("PRAGMA index_list(cutover)") == []
 
         master_indexes = {
@@ -306,7 +317,7 @@ def test_core_tables_and_their_indexes():
             "idx_session_stop_receipts_history": (0, 0, ["session_id", "recorded_at", "stop_id"]),
             "idx_session_stop_receipts_pending": (0, 1, ["session_id", "generation", "stop_id"]),
         }
-        assert set(master_indexes) == set(msg_indexes) | set(sess_indexes) | set(receipt_indexes)
+        assert set(master_indexes) == set(msg_indexes) | set(sess_indexes) | set(prog_indexes) | set(receipt_indexes)
 
         # Valid and invalid CHECKs on programs.
         with store.write("state") as tx:
@@ -555,7 +566,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=20, min_writer_version=20, min_reader_version=20 WHERE name='state'"
+            "UPDATE engine_schema SET version=21, min_writer_version=21, min_reader_version=21 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -563,7 +574,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 20 and open_exc.value.code_version == 19
+        assert open_exc.value.disk_floor == 21 and open_exc.value.code_version == 20
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)
@@ -902,7 +913,7 @@ def test_field_rows_name_each_column_once():
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
     fields = [row for row in fields if row["block"].startswith("engine.state.")]
-    assert len(fields) == 137
+    assert len(fields) == 138
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen: list[tuple[str, str]] = []
@@ -922,7 +933,7 @@ def test_field_rows_name_each_column_once():
         by_pair[pair] = row
 
     assert by_table == {
-        "programs": 22, "sessions": 60, "messages": 36, "cutover": 2, "session_stop_receipts": 17,
+        "programs": 23, "sessions": 60, "messages": 36, "cutover": 2, "session_stop_receipts": 17,
     }
     assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
     seen_set = set(seen)
