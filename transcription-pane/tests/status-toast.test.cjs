@@ -81,6 +81,22 @@ test('Copy writes full message text synchronously in its click, shows pending/su
     assert.equal(f.status.textContent,text,'feedback is beside the message, never a new status note');
   }
 });
+test('tap-only status copy has no button and reveals feedback only after tapping its text',async()=>{
+  const f=fixture(),source=f.doc.createElement('div'),calls=[];
+  source.textContent='First message unavailable: fixture reason.';
+  f.win.navigator={clipboard:{writeText:text=>{calls.push(text);return Promise.resolve();}}};
+  const control=f.api.copyControl(()=>source.textContent,f.doc,source,true);
+  assert.equal(control.element.childNodes.length,1,'only feedback, no button');
+  assert.equal(control.element.hidden,true);
+  source.fire('click',{target:source,preventDefault(){},stopPropagation(){}});
+  assert.deepEqual(calls,[source.textContent]);
+  assert.equal(control.element.hidden,false);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(control.element.childNodes[0].textContent,'Copied');
+  f.win.navigator.clipboard.writeText=()=>{throw Error('Denied');};
+  source.fire('click',{target:source,preventDefault(){},stopPropagation(){}});
+  assert.match(control.element.textContent,/Clipboard unavailable.*Select/);
+});
 test('a native selection remains selectable, and an appended note does not scroll the selected or scrolled-up log',()=>{
   const f=fixture(),entries=f.log.childNodes[1];entries.scrollHeight=1000;entries.scrollTop=0;entries.clientHeight=100;
   f.set('First complete message.');f.recall.fire('click',{detail:1});

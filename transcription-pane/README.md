@@ -3361,7 +3361,11 @@ keeps typing and Save or Send usable in memory; independent browser origins keep
 
 ### Emergency Send and Hold Manager Mail
 
-The desktop and phone main composer have an unchecked **Emergency Send** checkbox.
+The desktop main composer keeps its unchecked **Emergency Send** checkbox. On the phone it is
+**Emergency Send next message**, a one-time checkbox in the **⋯ between Refine… and Send**,
+off by default. That ⋯ stays lit while it is on. The next main Send press captures it with
+the destination and resets it immediately, before queued Refine, structure or dictation work
+and without waiting for a reply. Refine alone does not reset it. Nothing is remembered or timed.
 It is an explicit choice for the main Send, not a severity classifier or a presence signal.
 The shared `away-mode.js` reads that choice without requiring a successful away-status read.
 Phone capture keeps the choice with the pill's destination, so changing the checkbox while work
@@ -3423,6 +3427,8 @@ Mini sizes, in Chat, Programs and View, keyboard shell off and on: the top row o
 action, the Hold pop-up opening and acting, and View's Expand / Contract; its receipt records the row's and the reading
 area's heights (`geometry`). It is not real catch-up production, native Mail delivery,
 physical iPhone or WebKit acceptance.
+`--suite phone-space-savers` uses that actual-page fixture for the moved controls, all main
+Send paths, launch success and failures, tap-to-copy, and Chat reading heights at 428×926 and 390×844.
 
 ### Send integrity and evidence boundaries
 
@@ -5419,6 +5425,22 @@ conversation's title, and the line under it says *Live · idle*, *Working* or *S
 conversation filling the middle, and the text box with its five buttons at the bottom, under every view
 (*The text box under every view* below). One scroll below, **Refine setup** and **Last original** share one
 row of toggles; each opens its panel below the row.
+
+**Send to** and its unchanged dropdown are inside **Refine setup**, not the text box's footer.
+The Refine setup toggle names the target only when it is not `role:primary`; no extra row is added.
+The **⋯ in the Chat row**, beside the Manager pills, holds **New Manager**, **New sub-session**,
+**Reconnect**, then **Close session** last. Reconnect and Close keep their existing confirmation
+and action; their separate row under the pills is gone. Emergency Send is in the different
+**⋯ beside Send**, as described above, not in this Chat menu or the page's top-row menu.
+
+A successful Manager or sub-session start clears its temporary **Starting…** line, without a
+started / first-message-sent announcement. Failed starts, unavailable first messages, missing
+model or thinking choices, and first-message save failures still say so under the Chat row.
+An unavailable first message remains visible even if the Manager starts with only Dan's own
+paragraphs. Closing a launch form clears its non-error hint. Empty launch lines, including their
+wrappers, take no height. Tap any such line to copy its full text; there is no Copy button.
+The phone's setup and model-sheet status lines use the same tap-only copy; desktop controls
+and Status messages keep their existing Copy buttons.
 
 **Close** records that independent fact through the admitted Core stop door,
 then stops the committed native generation. The reply keeps separate first-close

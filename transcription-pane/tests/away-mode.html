@@ -116,7 +116,9 @@
         check(kind+' '+width+': the pop-up fits the screen and Close ends it, giving the page back',controller.box.open&&controller.box.getBoundingClientRect().left>=0&&
           controller.box.getBoundingClientRect().right<=width+1&&(d.querySelector('[data-titlebar-sheet-close]').click(),!controller.box.open));
       }
-      choice.scrollIntoView({block:'center'});
+       // This fixture mounts the shared control, not m.js: open the phone's existing menu directly.
+       if(kind==='phone')d.getElementById('m-more-menu').hidden=false;
+       choice.scrollIntoView({block:'center'});
       const rect=choice.getBoundingClientRect();
       check(kind+' '+width+': checkbox is contained and hit-test reachable',rect.width>0&&rect.left>=0&&rect.right<=width+1&&d.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)===choice);
       const reads=fx.reads;

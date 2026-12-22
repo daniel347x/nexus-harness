@@ -7,6 +7,11 @@
 // check, so the same file run over an older tree reports that tree's row and reading heights (results.geometry).
 (async()=>{
   const checks=[],geometry=[],check=(name,passed,detail)=>checks.push({name,passed:!!passed,...(passed?{}:{detail})});
+  const finish=()=>{
+    const results={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,geometry,errors:fx.errors};
+    document.getElementById('results').textContent=JSON.stringify(results,null,2);
+    document.body.dataset.testPassed=String(results.failed===0&&checks.length>0);
+  };
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const until=async(fn,name)=>{for(let i=0;i<600;i++){if(fn())return;await sleep(10);}throw Error(name+' did not settle');};
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
@@ -16,7 +21,7 @@
     engine:'claude',session_id:sid,reply_source:{archived:false,title:'Manager-Session-185'},tools:[],thinking:null};
   const manager={id:sid,engine:'claude',role:'manager',is_manager:true,is_primary:true,seat:'role:primary',state:'open',title:'Manager-Session-185',
     display_name:'Manager-Session-185',generation:1,turn_live:false,model:'claude-opus-5-5',context:{state:'unknown'},created_at:1792300000};
-  const fx=window.phoneFixture={errors:[],store:new Map(),awayPosts:[],awayReads:0,
+   const fx=window.phoneFixture={errors:[],store:new Map(),awayPosts:[],awayReads:0,managers:[manager],sends:[],controls:[],launches:[],copies:[],refines:0,
     away:{mode:'not_holding',revision:4,report:null,held_count:0,unit:{ok:true,active_state:'inactive'},writers:{ok:true,data:[]},report_message:null}};
   const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
   try{
@@ -25,9 +30,28 @@
     fx.transport=async(url,options={})=>{
       const u=new URL(String(url),location.href),body=options.body?JSON.parse(options.body):null;
       if(u.pathname==='/api/app/metadata')return json(fx.metadata);
-      if(u.pathname==='/api/v2/managers')return json({ok:true,available:true,managers:[manager]});
-      if(u.pathname==='/api/v2/sessions/'+sid)return json({ok:true,session:manager});
-      if(u.pathname==='/api/v2/sessions/'+sid+'/turns')return json({ok:true,session:manager,engine:'claude',copy:'live',turns:[turn],turn_count:1,rev:1,reset_epoch:0});
+       if(u.pathname==='/api/v2/managers')return json({ok:true,available:true,primary_seat_number:185,sub_session_labels:[],managers:fx.managers});
+       if(u.pathname.startsWith('/api/v2/sessions/')){
+         const id=decodeURIComponent(u.pathname.split('/')[4]),row=fx.managers.find(m=>m.id===id)||manager;
+         if(u.pathname.endsWith('/turns'))return json({ok:true,session:row,engine:'claude',copy:'live',turns:[turn],turn_count:1,rev:1,reset_epoch:0});
+         return json({ok:true,session:row});
+       }
+       if(u.pathname==='/api/claude/launch-defaults')return json({name:'Manager-Session-186',managerSession:'186'});
+       if(u.pathname==='/api/claude/first-messages')return fx.firstMessageError ? json({ok:false,error:fx.firstMessageError},404) :
+         json({manager:'Greetings, Manager-Session-{N}.',subSession:'Greetings, sub-session {N}-{letter}.\n\nReason: '});
+       if(u.pathname==='/api/launch-manager'){
+         fx.launches.push(body);
+         if(fx.launchError)return json({ok:false,error:fx.launchError},409);
+         const id='cc-22222222-2222-4222-8222-'+String(fx.launches.length).padStart(12,'0');
+         fx.managers=[{...manager,id,title:body.name,display_name:body.name},...fx.managers.map(m=>({...m,is_primary:false}))];
+         return json({schemaVersion:1,sid:id,message_id:42});
+       }
+       if(u.pathname==='/api/send'){
+         fx.sends.push(body);if(fx.sendGate)await fx.sendGate;
+         return json({schemaVersion:1,message:{id:100+fx.sends.length}});
+       }
+       if(u.pathname==='/api/claude/reconnect'||u.pathname==='/api/session/close'){fx.controls.push([u.pathname,body]);return json({ok:true,status:'stopped'});}
+       if(u.pathname==='/api/note-writer'){fx.refines++;return json({schemaVersion:1,text:fx.refineText||'Refined fixture words.',usage:{}});}
       if(u.pathname==='/api/v2/programs')return json({ok:true,programs:[],recent_sessions:[manager],freestanding_sessions:[]});
       if(u.pathname==='/api/v2/marks')return json({ok:true,sessions:{},session_id:null,session:{},turns:{},tag_defs:[]});
       if(u.pathname==='/api/v2/rounds')return json({ok:true,rounds:[],tag_defs:[]});
@@ -65,7 +89,8 @@
       addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
       addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.message||e.reason)));
       window.Audio=class{constructor(){this.readyState=1;this.duration=3;this.currentTime=0;this.paused=true;this.src='';}addEventListener(){}removeEventListener(){}
-        play(){this.paused=false;return Promise.resolve();}pause(){this.paused=true;}removeAttribute(){}load(){}};
+         play(){this.paused=false;return Promise.resolve();}pause(){this.paused=true;}removeAttribute(){}load(){}};
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:text=>{fixture.copies.push(text);return Promise.resolve();}}});
       const viewport=new EventTarget();Object.defineProperty(viewport,'height',{get:()=>fixture.keyboard?innerHeight-fixture.keyboard:innerHeight});
       Object.defineProperty(viewport,'width',{get:()=>innerWidth});viewport.offsetTop=0;viewport.offsetLeft=0;
       Object.defineProperty(window,'visualViewport',{value:viewport});fixture.viewport=viewport;
@@ -76,7 +101,7 @@
     const omit=new Set(['claude-renewal.js','backup-warning.js','native-warning.js','tokens-open.js']);
     const page=local(html.replace(/<script src="\/([^"]+)"><\/script>/g,(tag,name)=>omit.has(name)?'':tag))
       .replace('<template data-opc-defer>',()=>'<script>'+safe(mock)+'<\/script><template data-opc-defer>')
-      .replace('<script src="/transcription-pane/static/m.js"><\/script>',()=>'<script src="/transcription-pane/static/m.js"><\/script><script>top.phoneFixture.api=phoneManager;<\/script>')
+       .replace('<script src="/transcription-pane/static/m.js"><\/script>',()=>'<script>if(new URLSearchParams(top.location.search).has("space"))globalThis.opcDictation={...opcDictation,engine:()=>({start:async()=>{},pause:async()=>{},resume:async()=>{},stop:async()=>{},hasAudio:()=>false,release(){}})};<\/script><script src="/transcription-pane/static/m.js"><\/script><script>top.phoneFixture.api=phoneManager;<\/script>')
       .replace('<head>',()=>'<head><script>'+safe('const store=top.phoneFixture.store;window.fetch=(...args)=>top.phoneFixture.transport(...args);'+storage)+'<\/script>');
     const frame=document.getElementById('phone'),size=(width,height)=>{frame.style.width=width+'px';frame.style.height=height+'px';};
     size(428,926);frame.srcdoc=page;await new Promise(r=>frame.onload=r);
@@ -93,6 +118,79 @@
     type('A draft that every change keeps 雪');
     const SIZES=[[428,926,'iPhone Pro Max'],[390,844,'iPhone'],[375,667,'small iPhone'],[744,1133,'iPad Mini'],[1133,744,'iPad Mini sideways']];
     const go=async view=>{const b=el('view-'+view);b.click();await sleep(30);if(view==='glimpse')await until(()=>el('glimpse-frame').contentWindow?.opcGlimpseView,'View');};
+
+    if(new URLSearchParams(location.search).has('space')){
+      const core=w.opcComposer.get();
+      const status=el('new-status'),subStatus=el('sub-status'),chatMenu=el('chat-menu'),moreMenu=el('more-menu');
+      const measure=async phase=>{
+        for(const [width,height] of [[428,926],[390,844]]){size(width,height);await sleep(60);
+          geometry.push({size:width+'×'+height,phase,reading:rect(el('conversation')).height,
+            footer:rect(d.querySelector('.m-compose-footer')).height,
+            startLine:rect(status.parentElement).height,subLine:rect(subStatus.parentElement).height,
+            controls:el('manager-controls')?rect(el('manager-controls')).height:0});}
+      };
+      await measure('ordinary Chat');
+      check('Send to lives in Refine setup, not the footer',el('setup').contains(el('send-target'))&&!d.querySelector('.m-compose-footer').contains(el('send-target')));
+      check('empty launch lines take no height, including their wrappers',!shown(status.parentElement)&&!shown(subStatus.parentElement));
+      const emergency=d.querySelector('[data-away-emergency]');
+      check('one unchecked Emergency Send choice lives in the menu beside Send',d.querySelectorAll('[data-away-emergency]').length===1&&!emergency.checked&&moreMenu.contains(emergency)&&!chatMenu.contains(emergency));
+      check('Reconnect and Close are in the Chat menu, Close last',chatMenu.contains(el('reconnect-btn'))&&chatMenu.contains(el('close-session-btn'))&&
+        chatMenu.lastElementChild===el('close-session-btn')&&!el('manager-controls'));
+      const toggle=()=>{el('more').click();emergency.click();el('more').click();};
+      toggle();
+      check('⋯ beside Send stays lit after arming and closing its menu',emergency.checked&&moreMenu.hidden&&el('more').dataset.emergency==='true'&&w.getComputedStyle(el('more')).backgroundColor==='rgb(40, 61, 91)');
+      // Use the real Refine owner with inert inference, without conversation context.
+      el('no-context').checked=true;el('no-context').dispatchEvent(new w.Event('change',{bubbles:true}));
+      await api.refine();await until(()=>fx.refines>0&&!core.state().pills[core.state().shown.main]?.work.length,'Refine alone');
+      check('Refine alone does not consume Emergency Send',emergency.checked);
+      el('send-target').value='role:desk';el('send-target').dispatchEvent(new w.Event('change',{bubbles:true}));
+      check('Refine setup names a non-primary Send target without a new row',el('setup-toggle').textContent.includes('role:desk'));
+      let release;fx.sendGate=new Promise(r=>release=r);
+      el('send').click();await until(()=>fx.sends.length===1,'first Send');
+      check('the first Send keeps the chosen target and emergency choice; the toggle is already off before its reply',fx.sends[0].target==='role:desk'&&fx.sends[0].emergency===true&&!emergency.checked&&el('more').dataset.emergency==='false');
+      release();fx.sendGate=null;await until(()=>!Object.values(core.state().pills).some(p=>p.phase==='sending'),'first Send reply');
+      type('The next ordinary message.');await api.send();
+      check('the next Send is ordinary, to the same moved target',fx.sends.length===2&&fx.sends[1].emergency===false&&fx.sends[1].target==='role:desk');
+      // Every main Send path captures at the press, before queued work.
+      for(const [id,label] of [['ras-refine','Refine then Send'],['ras-break','After break then Send'],['structure-send','Structure then Send']]){
+        type('Words for '+label);fx.refineText=id==='structure-send'?'[]':'Clean words for '+label;toggle();
+        el('refine-menu').click();el(id).click();
+        await until(()=>fx.sends.length>=3&&fx.sends.at(-1).submitted.includes(label),'queued '+label);
+        check(label+' carries Emergency Send once and leaves it off',fx.sends.at(-1).emergency===true&&!emergency.checked);
+        await until(()=>!Object.values(core.state().pills).some(p=>p.phase==='sending'),'queued Send reply');
+      }
+      // The existing recorder's finish-and-send uses the same capture port.
+      type('A dictated Send.');toggle();fx.refineText='[]';
+      core.dispatch({type:'record'});core.dispatch({type:'pause'});core.finish({send:true});
+      await until(()=>fx.sends.at(-1)?.submitted==='A dictated Send.','dictated Send');
+      check('dictated finish-and-send consumes the same one-time choice',fx.sends.at(-1).emergency===true&&!emergency.checked);
+      await until(()=>!Object.values(core.state().pills).some(p=>p.phase==='sending'),'dictated Send reply');
+      const confirms=[];let accept=false;w.confirm=text=>{confirms.push(text);return accept;};
+      for(const [id,route] of [['reconnect-btn','/api/claude/reconnect'],['close-session-btn','/api/session/close']]){
+        el('chat-more').click();const before=fx.controls.length;el(id).click();await sleep(30);
+        check(id+': asks first, closes its own menu and cancel sends nothing',confirms.at(-1)?.includes('Manager-Session-185')&&chatMenu.hidden&&fx.controls.length===before);
+        accept=true;el('chat-more').click();el(id).click();await until(()=>fx.controls.length===before+1,id+' act');
+        check(id+': confirmation reaches its original action and target',fx.controls.at(-1)[0]===route&&fx.controls.at(-1)[1].targetRef===sid&&chatMenu.hidden);
+        accept=false;
+      }
+      await api.openNewManager();await api.launchManager();await sleep(30);
+      check('successful start leaves no started line or Copy button below the pills',status.textContent===''&&!shown(status.parentElement)&&!status.parentElement.querySelector('button'));
+      await measure('after a successful start');
+      await api.openNewManager();el('new-close').click();await sleep(20);
+      check('closing New Manager clears its form hint',status.textContent===''&&!shown(status.parentElement));
+      await api.openNewSub();el('sub-close').click();await sleep(20);
+      check('closing New sub-session clears its form hint',subStatus.textContent===''&&!shown(subStatus.parentElement));
+      fx.launchError='fixture start refused';await api.openNewManager();await api.launchManager();await sleep(20);
+      check('failed start still says why under the pills',/not started.*fixture start refused/.test(status.textContent)&&status.dataset.error==='true'&&shown(status));
+      const failed=status.textContent;status.click();await sleep(20);
+      check('tapping the failure copies its full text without a Copy button',fx.copies.at(-1)===failed&&!status.parentElement.querySelector('button'));
+      fx.launchError=null;fx.firstMessageError='fixture first message missing';await api.openNewManager();await api.launchManager();await sleep(20);
+      check('successful start with a missing first message keeps that error',/First message unavailable.*fixture first message missing/.test(status.textContent)&&status.dataset.error==='true'&&shown(status));
+      status.click();await sleep(20);
+      check('tapping the missing-message error copies it',fx.copies.at(-1)===status.textContent&&!status.parentElement.querySelector('button'));
+      check('no script errors on the phone',fx.errors.length===0,fx.errors);
+      finish();return;
+    }
 
     // ---- the geometry, on any tree
     for(const [width,height,name] of SIZES){size(width,height);await sleep(60);
@@ -211,8 +309,6 @@
     d.querySelector('.ra-close').click();press(expand);
     check('no script error on the page',fx.errors.length===0,fx.errors);
   }catch(e){checks.push({name:'Fixture completion: '+e.message,passed:false,detail:String(e.stack)});}
-  const results={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,geometry,errors:fx.errors};
-  document.getElementById('results').textContent=JSON.stringify(results,null,2);
-  document.body.dataset.testPassed=String(results.failed===0&&checks.length>0);
+   finish();
 })();
 </script>

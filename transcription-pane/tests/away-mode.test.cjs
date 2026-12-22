@@ -48,6 +48,24 @@ test('the actual phone captures the checkbox once and keeps that choice after a 
   assert.equal(body.submitted,'Full words');
 });
 
+test('phone Send capture consumes the one-time choice, while a general capture leaves it on', () => {
+  const choice={checked:true}, more={dataset:{}}, module={exports:{}};
+  const doc={querySelector:()=>choice};
+  vm.runInNewContext(source('away-mode.js'),{module});
+  const capture=runFunction('capturedSendTarget','m.js',{
+    document:doc,OCAwayMode:module.exports,$:()=>more,
+    sendTargetValue:()=>'role:desk',capturedManager:()=>({id:'selected-manager'}),
+  },'  ');
+  assert.equal(capture().emergency,true);
+  assert.equal(choice.checked,true,'Refine context capture does not consume a Send choice');
+  const first=capture(true),second=capture(true);
+  assert.equal(first.emergency,true);
+  assert.equal(choice.checked,false,'off at the Send press, without waiting for delivery');
+  assert.equal(second.emergency,false,'exactly one Send is marked');
+  assert.equal(first.target,'role:desk','no restriction to the primary target');
+  assert.equal(more.dataset.emergency,'false');
+});
+
 test('both actual page templates load the one shared controller and offer an unchecked emergency choice', () => {
   for (const file of ['index.html','m.html']) {
     const text = source(file);

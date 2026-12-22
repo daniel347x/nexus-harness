@@ -258,9 +258,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (body.target.startsWith('session:')) await refreshRoomState(body.target.slice('session:'.length));
     return {acknowledged:true, sendId:context.sendId, reply};
   }
-  // The main box captures the explicit Send target and the selected Manager (for Refine context).
-  function capturedSendTarget() {
-    return {target:sendTargetValue(), manager:capturedManager(), emergency:globalThis.OCAwayMode?.captureEmergency(document)};
+  // @beacon[
+  //   id=opc-pane@capturedSendTarget,
+  //   slice_labels=opc-pane,opc-composer,opc-away,
+  //   kind=ast,
+  //   comment=Capture the main target, Refine Manager and explicit emergency choice. Only a Send press passes forSend to consume the phone's one-time checkbox immediately, before queued Refine, structure or dictation work; a general context capture never consumes it. No receipt wait or persistence.,
+  // ]
+  function capturedSendTarget(forSend=false) {
+    const to={target:sendTargetValue(), manager:capturedManager(), emergency:globalThis.OCAwayMode?.captureEmergency(document)};
+    if (forSend) {
+      const choice=document.querySelector('[data-away-emergency]');
+      if (choice) choice.checked=false;
+      $('more').dataset.emergency='false';
+    }
+    return to;
   }
 
   // @beacon[
@@ -301,12 +312,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@registerPhoneComposers,
   //   slice_labels=opc-pane,opc-composer,opc-away,opc-app-surface,
   //   kind=ast,
-  //   comment=Bind the phone context, delivery and launch adapters once. Main Send capture keeps the explicit target and emergency checkbox with its pill before queued work; launch boxes keep their runtime, model, thinking and opening text. Existing core structure and retained-id ownership remain unchanged; no second queue or word store.,
+  //   comment=Bind the phone context, delivery and launch adapters once. Main Send and dictated finish capture the target and one-time emergency choice at the press, resetting the checkbox before queued work; Refine alone does not use this Send capture port. Launch boxes keep their runtime, model, thinking and opening text. Existing core structure and retained-id ownership remain unchanged; no second queue or word store.,
   // ]
   function registerPhoneComposers() {
     const ports=phoneComposerPorts();
     // Dan, 2026-12-13: structure while no chunk is en route; later chunks follow its completion.
-    composer.register('main',{...ports,capture:capturedSendTarget,backgroundStructure:true,
+    composer.register('main',{...ports,capture:()=>capturedSendTarget(true),backgroundStructure:true,
       refine:ports.refine,structure:ports.structure,send:phoneSendDelivery});
     for (const which of Object.keys(ADDED)) composer.register(which,{...ports,capture:()=>captureLaunch(which),
       refine:ports.refine,structure:ports.structure,
@@ -328,7 +339,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     });
   }
   function coreStructure(send=false) {
-    return composer.dispatch({type:'structure',pill:mainPill(),send,...(send ? {to:capturedSendTarget()} : {})});
+    return composer.dispatch({type:'structure',pill:mainPill(),send,...(send ? {to:capturedSendTarget(true)} : {})});
   }
 
     // @beacon[
@@ -652,10 +663,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRenderTarget,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The target chip at the right end of the draft chips: displays the selected Manager (state.target: gauge, Manager-Session index, elided name via markManager) outside Chat and in Chat while viewing another session; its tooltip reports the exact active Send target (sendTargetLabel()) beside the selected Refine context Manager and any distinct recorded engine size. Tap goes to Chat or leaves read-only viewer; display only.,
+  //   comment=Show a non-primary Send target on the existing Refine setup toggle, with the full label on hover. The draft-row target chip displays the selected Manager outside Chat or while viewing another session; its tooltip keeps the exact Send target, Refine Manager and recorded engine size. Tap goes to Chat or leaves the viewer; display only.,
   // ]
   function renderTarget() {
     renderOlder();
+    const target=sendTargetValue(), label=sendTargetLabel(), setup=$('setup-toggle');
+    if (setup) {
+      text(setup,'Refine setup'+(target === 'role:primary' ? '' : ' · '+label));
+      setup.title='Refine setup · Send to '+label;
+    }
     const chip=$('target'); if (!chip) return;
     const row=!state.selected ? null : state.managers.find(t=>mid(t) === state.selected) || (state.target && mid(state.target) === state.selected ? state.target : null);
     chip.hidden=!row || (state.view === 'chat' && !state.viewing);
@@ -1903,7 +1919,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@setChatMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The chat row's ⋯ (between ⤒ First and maximize): a drop-down holding ＋ New Manager and ↳ New sub-session; it closes as either form opens, and on an outside tap, Escape, a view change or the model sheet.,
+  //   comment=The chat row's ⋯ between ⤒ First and maximize: New Manager, New sub-session, Reconnect and Close session last. Launches and confirmed controls close this menu; outside tap, Escape, a view change or the model sheet close it too.,
   // ]
   function setChatMenu(open) {
     $('chat-menu').hidden=!open; $('chat-more').setAttribute('aria-expanded',String(open));
@@ -2023,12 +2039,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function setNewForm(open) {
     $('new-form').hidden=!open; $('new').setAttribute('aria-expanded',String(open));
+    if (!open && $('new-status').dataset.error !== 'true') notice('',false,'new-status');
     if (open) composer.openBox('new','new',null);
     else if (composer.state().stack.includes('new')) composer.closeBox('new');
   }
   function setSubForm(open) {
     if (!$('sub-form')) return;
     $('sub-form').hidden=!open; $('new-sub')?.setAttribute('aria-expanded',String(open));
+    if (!open && $('sub-status').dataset.error !== 'true') subStatus('');
     if (open) composer.openBox('sub','sub',null);
     else if (composer.state().stack.includes('sub')) composer.closeBox('sub');
   }
@@ -2117,7 +2135,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=New Manager and ↳ New sub-session send one POST /api/launch-manager with retained operationId, explicit engine/model/effort (omitting model/effort for OpenCode), non-empty name, and non-empty rendered opening delivered once as M1 with zero follow-up POST /api/send, forwarding original and quote/dan reply_segments whenever Dan supplied his own words so L1 records only Dan's words; ↳ carries only the captured Room primary seat number in given.subSessionOf (or the open form), never a parsed display title or managerSession. Accepted primary launches clear m-new-name and dataset.managerSession so the next open takes the fresh Room suggestion; live Room reads follow; refusals reopen the form with name and words kept and no launch journal, watch timer or automatic retry.,
+  //   comment=New Manager and sub-session use one POST /api/launch-manager with retained operationId, explicit runtime choices, name, opening as M1 and Dan's original/reply segments. Sub-session parent is the captured Room seat number, never a parsed name. Accepted launches select the returned session and refresh Room, clearing the temporary status on success; an unavailable or absent first message remains explicit. Refusals reopen the form with name and words kept. No follow-up Send, launch journal, watch timer or automatic retry.,
   // ]
   async function phoneLaunchManager(given={}) {
     const isSub=!!given.sub;
@@ -2136,7 +2154,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (runtime !== 'opencode' && !effort) { sayStatus('Nothing started: no thinking level is chosen and the model catalog gave no default.',true); throw new Error('no effort'); }
     const operationId=typeof given.sendId === 'string' && given.sendId ? given.sendId : crypto.randomUUID();
     const added=typeof given.added === 'string' ? given.added : '';
-    let parts={text:'',original:null,replySegments:null};
+    let parts={text:'',original:null,replySegments:null}, firstMessageWarning='';
     if (isSub) {
       const tpl=typeof given.opening === 'string' ? given.opening : ($('sub-text')?.value || '');
       parts=firstOpeningParts(tpl, added, true);
@@ -2149,7 +2167,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         const template=order.opening((await loadFirstMessages()).manager, name);
         parts=firstOpeningParts(template, added);
       } catch (e) {
-        newStatus('First message unavailable ('+e.message+'); '+(name || 'the new Manager')+' starts '+(added.trim() ? 'with your paragraphs alone.' : 'without one.'),true);
+        firstMessageWarning='First message unavailable ('+e.message+'); '+(name || 'the new Manager')+
+          (added.trim() ? ' received your paragraphs alone.' : ' has no opening message.');
         parts=firstOpeningParts('', added);
       }
     }
@@ -2203,7 +2222,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     await phoneLoadManagers();
     await refreshRoomState(sid);
     state.launch=null; renderNewManager();
-    sayStatus((name || label)+' started · '+sid+(opening ? ' · first message sent' : ' · no opening message')+'.');
+    sayStatus(firstMessageWarning || (opening ? '' : 'No first message was sent to '+(name || label)+'.'),!!firstMessageWarning || !opening);
     notice((name || label)+' is selected'+(opening ? ' · its first message was sent.' : '.'),false,'status');
     return {acknowledged:true, sid};
   }
@@ -2420,10 +2439,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneReconnect,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Explicit Reconnect press: a native confirm() names the selected Manager first (Reconnect sits beside Close session, and a phone tap gives no feedback), then one synchronous POST /api/claude/reconnect with the selected targetRef and recorded generation, then live Room reads from GET /api/v2/sessions/<sid> and GET /api/v2/managers. No browser polling or automatic retry; a refusal is surfaced visibly.,
+  //   comment=Reconnect from the Chat row's menu closes that menu, then a native confirm names the selected Manager before one POST /api/claude/reconnect with its targetRef and recorded generation. Live Room reads follow. No browser polling or automatic retry; a refusal is surfaced visibly.,
   // ]
   async function phoneReconnect() {
-    setMoreMenu(false);
+    setChatMenu(false);
     const t=state.target;
     if (!t || !mid(t)) return notice('Choose a Manager to reconnect.',true);
     const ref=mid(t);
@@ -2439,10 +2458,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneCloseSession,
   //   slice_labels=opc-pane,opc-session-lifecycle,
   //   kind=ast,
-  //   comment=Close session press (spec [ap:40QKKD] §4.1): a native confirm() names the selected session first (Close sits beside Reconnect, and a phone tap gives no feedback), then one synchronous POST /api/session/close with the selected targetRef, then live Room reads from GET /api/v2/sessions/<sid> and GET /api/v2/managers. Refusals and already_stopped answers surface visibly; no journal, poll or retry.,
+  //   comment=Close session, last in the Chat row's menu, closes that menu and keeps the native confirm naming the selected session before one POST /api/session/close with its targetRef. Live Room reads follow; refusals and already_stopped answers surface visibly. No journal, poll or retry.,
   // ]
   async function phoneCloseSession() {
-    setMoreMenu(false);
+    setChatMenu(false);
     const t=state.target;
     if (!t || !mid(t)) return notice('Choose a Manager to close.',true);
     const ref=mid(t);
@@ -3848,7 +3867,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Start main and New Manager on one composer recorder and Send slot, mounting the shared V2 views and the one live Room read loop. The stored selection, draft and settings restore; the one metadata read fills the dynamic model lists; Reply delivers through the same explicit-target phone Send. The top row's ⋯ menu (setTopMenu) and View's expand button (setViewExpanded) are wired here. Conversation and keyboard owners stay unchanged.,
+  //   comment=Start the phone's one composer, shared V2 views and live Room loop. Restore selection, draft and settings; fill models from metadata. Wire the existing menus and View expansion, with the native emergency checkbox change projecting its armed state on the Send row's ⋯. Reply keeps its explicit-target delivery; conversation and keyboard owners stay unchanged.,
   // ]
   async function phoneStart() {
     const problemCopy=globalThis.opcStatusToast?.copyControl(phoneFailureDiagnostics,document);
@@ -3919,6 +3938,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('structure-pass').addEventListener('click',()=>coreStructure());
     $('structure-send').addEventListener('click',()=>coreStructure(true));
     $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
+    document.querySelector('[data-away-emergency]')?.addEventListener('change',event=>{
+      $('more').dataset.emergency=String(event.target.checked);
+    });
     // ⋯ → ★ Rounds & Starred opens the unified V2 Rounds+Starred bottom sheet at All scope.
     $('stars-open')?.addEventListener('click',()=>phoneStarred('all'));
     // The Edit Note window (note-editor.js; the Programs frame and V2 Conversation/Rounds open it here).

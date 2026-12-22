@@ -151,7 +151,7 @@ function jsonResp(status, data) {
   return { ok: status >= 200 && status < 300, status, headers: {}, text: async () => raw, json: async () => JSON.parse(raw) };
 }
 
-function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Session-318', closed = false, launchError = null, launchDefaults = null} = {}) {
+function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Session-318', closed = false, launchError = null, launchDefaults = null, firstMessageError = null} = {}) {
   const { doc, byId } = makeDoc();
   const storage = new Storage();
   const requests = [];
@@ -196,6 +196,7 @@ function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Sessio
         return jsonResp(200, { schemaVersion: 1, backend: 'claude', name: 'Manager-Session-319', managerSession: '319', model: 'claude-opus-5-5', effort: 'high', ...(reply || {}) });
       }
       if (u === '/api/claude/first-messages') {
+        if (firstMessageError) return jsonResp(404,{ok:false,error:firstMessageError});
         return jsonResp(200, {
           schemaVersion: 1, backend: 'claude',
           manager: 'Greetings · Manager-Session-{N}.',
@@ -248,6 +249,35 @@ function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Sessio
   vm.runInContext(stripped + '\nglobalThis.__phone = phoneManager;', ctx);
   return { api: ctx.__phone, byId, requests, launches, sends, managersPayload, getProgramsOptions: () => programsOptions, setLaunchError: err => { currentLaunchError = err; } };
 }
+
+test('a successful phone launch clears the line under the pills for both Manager and sub-session', async () => {
+  for (const sub of [false,true]) {
+    const env=createPhoneEnv();
+    await env.api.start();
+    await (sub ? env.api.openNewSub() : env.api.openNewManager());
+    const result=await (sub ? env.api.launchNewSub() : env.api.launchManager());
+    assert.equal(result.acknowledged,true);
+    assert.equal(env.byId.get(sub ? 'm-sub-status' : 'm-new-status').textContent,'');
+  }
+});
+
+test('an unavailable first message remains visible after a successful launch, with or without own paragraphs', async () => {
+  for (const added of ['', 'My own opening.']) {
+    const env=createPhoneEnv({firstMessageError:'first message fixture unavailable'});
+    await env.api.start();
+    await env.api.openNewManager();
+    if (added) {
+      env.byId.get('m-new-added').value=added;
+      env.byId.get('m-new-added').dispatchEvent({type:'input'});
+    }
+    const result=await env.api.launchManager();
+    assert.equal(result.acknowledged,true);
+    const line=env.byId.get('m-new-status');
+    assert.match(line.textContent,/First message unavailable.*first message fixture unavailable/);
+    assert.equal(line.dataset.error,'true');
+    assert.equal(env.launches[0].opening,added || undefined);
+  }
+});
 
 test('phone m.html and m.js restore ↳ New sub-session and post subSessionOf + opening without duplicate /api/send', async () => {
   assert.ok(M_HTML.includes('id="m-new-sub"'), 'm-new-sub menu entry restored');

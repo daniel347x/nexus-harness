@@ -251,8 +251,11 @@ test('app.js binds Claude and Neon Room Managers via GET /api/v2/sessions/<sid>,
   }
 });
 
-test('m.html and m.css stack .m-send-target-row above .m-actions-row and keep the phone top row on one line', () => {
-  assert.match(M_HTML, /<div class="m-compose-footer">[\s\S]*?<div class="m-send-target-row">[\s\S]*?id="m-send-target"[\s\S]*?<\/div>[\s\S]*?<div class="m-actions-row">[\s\S]*?id="m-actions"[\s\S]*?id="m-send"[\s\S]*?id="m-draft-max"[\s\S]*?<\/div>/);
+test('m.html keeps Send to inside Refine setup, not above the actions, and keeps the phone top row on one line', () => {
+  const footer = M_HTML.slice(M_HTML.indexOf('<div class="m-compose-footer">'), M_HTML.indexOf('<div id="m-status"'));
+  assert.doesNotMatch(footer, /id="m-send-target"/);
+  assert.match(M_HTML, /<div id="m-setup"[^>]*>[\s\S]*?<div class="m-send-target-row">[\s\S]*?for="m-send-target">Send to<\/label>[\s\S]*?id="m-send-target"/);
+  assert.match(footer, /class="m-actions-row"[\s\S]*?id="m-actions"[\s\S]*?id="m-send"[\s\S]*?id="m-draft-max"/);
   assert.match(M_CSS, /\.m-compose-footer \{[^}]*flex-direction: column;/);
   assert.match(M_CSS, /\.m-send-target-row \{[^}]*display: flex;/);
   assert.match(M_CSS, /\.m-actions-row \{[^}]*display: flex;/);

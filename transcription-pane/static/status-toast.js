@@ -5,19 +5,21 @@
 //   id=opc-pane@createStatusCopy,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Display-only Copy for status messages and unreadable journal records: write the full caller-owned text synchronously in the click then show Copying Copied or a manual-selection fallback beside that same message. Later attempts own their feedback; no draft focus text or transport changes.,
+//   comment=Display-only copy for status messages and unreadable records: write the full caller-owned text inside the tap and show inline clipboard feedback. Explicit tap-only lines omit the button and show feedback only after a tap; default desktop and log controls retain their buttons. Later attempts own feedback; no draft or transport changes.,
 // ]
-function createStatusCopy(read, doc = document, source = null) {
+function createStatusCopy(read, doc = document, source = null, tapOnly = false) {
   const element=doc.createElement('span'), button=doc.createElement('button'), feedback=doc.createElement('span');
   element.className='pane-copy-actions'; element.setAttribute('data-opc-no-handles','');
   button.type='button'; button.className='pane-copy-button'; button.textContent='Copy';
   button.title='Copy the full message; nothing is sent or pasted into your draft';
   feedback.className='pane-copy-feedback'; feedback.setAttribute('role','status');
-  element.append(button,feedback);
+  element.append(...(tapOnly ? [] : [button]),feedback);
+  if (tapOnly) element.hidden=true;
   let attempt=0;
   function copy(event) {
     event?.preventDefault(); event?.stopPropagation();
     const own=++attempt;
+    element.hidden=false;
     feedback.textContent='Copying…'; feedback.dataset.error='false';
     const failed=()=>{if (own === attempt) {
       feedback.textContent='Clipboard unavailable. Select the text and copy it by hand.'; feedback.dataset.error='true';
@@ -43,10 +45,20 @@ function createStatusCopy(read, doc = document, source = null) {
   return {element,copy};
 }
 // Only explicitly marked, non-credential message lines opt in. Controls live beside the text, never inside a node notice() replaces.
+// @beacon[
+//   id=opc-pane@wireStatusCopyLine,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Wire explicitly marked status lines to the existing copy owner. Phone tap-only lines omit Copy and hide their whole wrapper when empty, taking no flex gap; default desktop lines keep their existing buttons and layout.,
+// ]
 function wireStatusCopyLine(node, doc = node.ownerDocument) {
-  const control=createStatusCopy(()=>node.textContent,doc,node);
+  const tapOnly=node.dataset.statusCopy === 'tap', control=createStatusCopy(()=>node.textContent,doc,node,tapOnly);
   node.after(control.element);
-  const update=()=>{control.element.hidden=!node.textContent.trim();};
+  const update=()=>{
+    const empty=!node.textContent.trim();
+    control.element.hidden=tapOnly || empty;
+    if (tapOnly) node.parentNode.hidden=empty;
+  };
   new doc.defaultView.MutationObserver(update).observe(node,{childList:true,subtree:true,characterData:true});
   update();
 }

@@ -69,12 +69,14 @@
             <div class="m-bar">
               <nav aria-label="Managers"><div id="m-managers"></div></nav>
               <button id="m-first" type="button" aria-pressed="false" aria-label="First message" title="⤒ First: show this conversation's very first message and the ones after it (one page; ↓ Latest returns to the newest)">⤒</button>
-              <button id="m-chat-more" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="m-chat-menu" aria-label="More: New Manager, new sub-session" title="More: ＋ New Manager · ↳ new sub-session"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
+              <button id="m-chat-more" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="m-chat-menu" aria-label="More: New Manager, new sub-session, Reconnect, Close session" title="More: ＋ New Manager · ↳ New sub-session · Reconnect · Close session"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
               <button id="m-chat-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize chat" title="Maximize chat"></button>
-              <!-- ⋯ (m.js setChatMenu): the launches, so the row keeps only ⤒ First and maximize. -->
+              <!-- ⋯ (m.js setChatMenu): launches and rare session controls, with Close session last. -->
               <div id="m-chat-menu" role="group" aria-label="Conversation options" hidden>
                 <button id="m-new" type="button" aria-expanded="false" aria-controls="m-new-form" aria-label="New Manager" title="New Manager: start a fresh, named Manager conversation and select it; its default first message goes out as soon as it is ready. The current Manager keeps running."><span class="m-menu-icon m-launch" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span><span class="m-menu-label">New Manager</span><small>A fresh, named Manager conversation</small></button>
                 <button id="m-new-sub" type="button" aria-expanded="false" aria-controls="m-sub-form" aria-label="New sub-session" title="New sub-session of the newest Manager-Session (the next letter): its first message, with room for the reason, then Send starts it"><span class="m-menu-icon m-launch" aria-hidden="true">↳</span><span class="m-menu-label">New sub-session</span><small>The newest Manager-Session's next letter</small></button>
+                <button id="m-reconnect-btn" type="button" title="Reconnect (asks to confirm): POST /api/claude/reconnect with the selected targetRef and generation, then refresh live Room state"><span class="m-menu-icon" aria-hidden="true">⟳</span><span class="m-menu-label">Reconnect</span><small>Reconnect the selected Manager</small></button>
+                <button id="m-close-session-btn" type="button" title="Close the selected session (asks to confirm): POST /api/session/close with the selected targetRef"><span class="m-menu-icon" aria-hidden="true">✕</span><span class="m-menu-label">Close session</span><small>Stop the selected session</small></button>
               </div>
               <form id="m-new-form" aria-label="New Manager" hidden>
                 <div class="m-new-head"><strong>New Manager</strong><button id="m-new-close" type="button" class="m-small">Close</button></div>
@@ -130,17 +132,13 @@
                 <button id="m-sub-send" type="submit" title="Start this sub-session on the runtime, model and thinking chosen here (the same choices as ＋ New Manager) and send this text as its first message">Send</button>
               </form>
             </div>
-            <div class="pane-copy-line"><div id="m-new-status" role="status" data-status-copy></div></div>
-            <div class="pane-copy-line"><div id="m-sub-status" role="status" data-status-copy></div></div>
+            <div class="pane-copy-line" hidden><div id="m-new-status" role="status" data-status-copy="tap"></div></div>
+            <div class="pane-copy-line" hidden><div id="m-sub-status" role="status" data-status-copy="tap"></div></div>
             <div class="m-lines">
               <button id="m-lines-toggle" type="button" aria-label="Conversation status" aria-expanded="false" aria-controls="m-lines-text" hidden></button>
               <div id="m-lines-text" class="m-lines-text"><span id="m-list-status" role="status">Loading Managers…</span><span id="m-state" role="status"></span><span id="m-read-status" role="status"></span></div>
             </div>
             <div id="m-halt" role="status" hidden></div>
-            <div id="m-manager-controls" class="m-manager-controls" role="group" aria-label="Manager controls">
-              <button id="m-reconnect-btn" type="button" class="m-small" title="Reconnect (asks to confirm): POST /api/claude/reconnect with the selected targetRef and generation, then refresh live Room state">Reconnect</button>
-              <button id="m-close-session-btn" type="button" class="m-small" title="Close the selected session (asks to confirm): POST /api/session/close with the selected targetRef">Close session</button>
-            </div>
             <div id="m-running-tools" class="running-tools" aria-label="Current running tools" hidden></div>
             <div id="m-conversation" tabindex="0" aria-label="Recent messages"><div id="m-messages"></div></div>
             <div id="m-pills"><button id="m-notes" type="button" hidden></button><button id="m-latest" type="button" hidden>Rounds</button></div>
@@ -261,27 +259,18 @@
               <div id="m-draft-margin" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll"></div>
             </div>
             <div class="m-compose-footer">
-              <!-- Leg 11: Send target on its own compact row above Refine… · ⋯ · Send + maximize so every control
-                   stays inside 390px and tappable. Refine…'s menu holds Refine, After --- and the structure pass,
+              <!-- Send to lives in Refine setup. Refine…'s menu holds Refine, After --- and the structure pass,
                    each also "then Send" (m.js setRefineMenu); while a Refine runs on this draft it reads Cancel. -->
-              <div class="m-send-target-row">
-                <label class="m-send-target-label" for="m-send-target">Send to</label>
-                <select id="m-send-target" aria-label="Send target" title="Explicit Send target: current primary defaults to role:primary (carries across handover); former primaries and sub-sessions default to exact session:<id>; manual choice sticks while selection is unchanged">
-                  <option value="role:primary" selected>role:primary</option>
-                  <option value="role:inbox">role:inbox</option>
-                  <option value="role:desk">role:desk</option>
-                </select>
-              </div>
-              <label style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;" title="Bypass only the away hold for this Send. Do not release the hold."><input type="checkbox" data-away-emergency> Emergency Send</label>
               <div class="m-actions-row">
                 <div id="m-actions">
                   <button id="m-refine-menu" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-refine-choices" aria-label="Refine…: Refine, After --- or the structure pass, each with or without Send" title="Refine… · After --- · Structure pass, each with or without Send">Refine…</button>
-                  <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Interrupt, Paste, what Refine sends, Re-check settings" title="More: Interrupt · Paste · what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
+                  <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Emergency Send, Interrupt, Paste, what Refine sends, Re-check settings" title="More: Emergency Send · Interrupt · Paste · What Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
                   <button id="m-send" type="button">Send</button>
                 </div>
                 <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
               </div>
               <div id="m-more-menu" role="menu" aria-label="More actions" hidden>
+                <label class="m-emergency" title="Bypass only the away hold for the next Send. Do not release the hold."><input type="checkbox" data-away-emergency><span>Emergency Send next message<small>One Send, without releasing Hold</small></span></label>
                 <button id="m-interrupt" type="button" role="menuitem" disabled>Interrupt<small id="m-interrupt-caption">Stop the Manager's current turn now</small></button>
                 <button id="m-paste" type="button" role="menuitem" title="Paste: the clipboard, selected so Refine cleans just that passage">Paste<small>The clipboard, selected for Refine</small></button>
                 <button id="m-refine-view" type="button" role="menuitem">What Refine sends<small>Its context and the full prompt</small></button>
@@ -315,6 +304,14 @@
           <button id="m-original-toggle" type="button" class="m-extra-toggle" aria-expanded="false" aria-controls="m-original-panel">Last original</button>
         </div>
         <div id="m-setup" class="m-extra-panel" hidden>
+          <div class="m-send-target-row">
+            <label class="m-send-target-label" for="m-send-target">Send to</label>
+            <select id="m-send-target" aria-label="Send target" title="Explicit Send target: current primary defaults to role:primary (carries across handover); former primaries and sub-sessions default to exact session:<id>; manual choice sticks while selection is unchanged">
+              <option value="role:primary" selected>role:primary</option>
+              <option value="role:inbox">role:inbox</option>
+              <option value="role:desk">role:desk</option>
+            </select>
+          </div>
           <p id="m-last-refine" hidden></p>
           <p>Claude Refine uses your Max login selected for new work, with no API key. Other providers use their key saved in this browser.</p>
           <label for="m-provider">Provider</label>
@@ -326,7 +323,7 @@
           <p class="m-new-hint">On: Refine sends only the passage; What Refine sends still shows the full prompt, with no history.</p>
           <!-- 🔊 Read Aloud settings (read-aloud.js settingsPanel mounts here; read only when opened). -->
           <div id="m-read-aloud-settings" data-read-aloud-settings></div>
-          <div class="pane-copy-line"><div id="m-setup-status" role="status" data-status-copy></div></div>
+          <div class="pane-copy-line" hidden><div id="m-setup-status" role="status" data-status-copy="tap"></div></div>
         </div>
         <div id="m-original-panel" class="m-extra-panel" hidden>
           <div class="m-extra-head"><span>The full original before Refine, to recover</span>
@@ -364,7 +361,7 @@
         </details>
         <button id="m-tune-apply" type="button">Nothing to apply</button>
         <div id="m-tune-note" role="status"></div>
-        <div class="pane-copy-line"><div id="m-tune-status" role="status" aria-live="polite" data-status-copy></div></div>
+        <div class="pane-copy-line" hidden><div id="m-tune-status" role="status" aria-live="polite" data-status-copy="tap"></div></div>
       </div>
     </section>
     <!-- The Rounds pill's tap: unified V2 Rounds & Starred direct-mounted in a sheet over the visible screen within thumb reach;
