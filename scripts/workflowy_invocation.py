@@ -376,6 +376,12 @@ def _leaves(exc):
     return [exc]
 
 
+# @beacon[
+#   id=workflowy-invocation@not_sent,
+#   slice_labels=opc-workflowy-recovery,
+#   kind=ast,
+#   comment=One request-specific not-sent reader requires every preserved exception leaf to carry direct connect or existing session-rejection evidence. Arbitrary private-hop RPC error data is not recognized by the current reader.,
+# ]
 def not_sent(exc):
     """Only evidence about THIS request, never a stale recovery's original send."""
     leaves = _leaves(exc)
@@ -472,7 +478,7 @@ def _report_lost_reply(client, family, verb, params, attempt, sent_at, exc):
 
 # @beacon[
 #   id=workflowy-invocation@connect_with_retry,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-workflowy-recovery,
 #   kind=ast,
 #   comment=Retry adapter initialization with inherited absolute observer checks and recovery sleeps; unbounded by default with no keeper-pass deadline.,
 # ]
@@ -496,7 +502,7 @@ async def connect_with_retry(open_once, *, client=None):
 
 # @beacon[
 #   id=workflowy-invocation@call_with_recovery,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-workflowy-recovery,
 #   kind=ast,
 #   comment=Both adapters keep one validated canonical nxi1-UUIDv4 key (caller-supplied keys fail before the wire via validate_invocation_id) and sticky recovery across structured session rejections and lost replies; wrapped typed outcomes retain precedence; observer checks bound only added recovery never in-flight work. A reply too large for the SDK clients is final (ReplyTooLarge): at once when the adapter says so, else after STREAM_ENDED_LIMIT stream-ended losses in a row. Each lost reply about to be re-sent is reported to the client's optional on_lost_reply observer, surfacing any observer error as lost_reply_unrecorded in the call's result.,
 # ]
