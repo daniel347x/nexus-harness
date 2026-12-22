@@ -3,7 +3,6 @@
 **Beacon tags:** `opc-addressing`, `opc-mail`, `opc-marks`, `opc-room-api`, `opc-engage`.
 **Related diagrams:** [data map](opc-data-map.md) (`opc-data-map`), [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`), [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [return loop](opc-return-loop.md) (`opc-mail`), [Desk](opc-desk.md) (`opc-desk-delivery`), [Boom](opc-boom.md) (`opc-boom`), [tripwire](opc-tripwire.md) (`opc-tripwire`).
 **Status:** §§1–3 replaced whole against merged `2a578068a` source (`scripts/engine/msg/vocab.py`, `scripts/engine/room.py`, `scripts/engine/identity.py`, `scripts/engine/state/{schema,sessions}.py` v10 (`sessions` 51 cols incl. step-10 `app_act`, `Room.session` 50 non-secret cols), `scripts/engine/mark/{addresses,store}.py`, `scripts/mark_files.py`, `scripts/manager_session_ids.py`, `scripts/claude_headless/{host,antigravity}.py`, `config/field_ownership.toml`; `C0`, `K1`, `O1`, `O4`, `H4 C2b`, and `H6` applied). §4 (`opc-engage` After, Track 1) updated against `scripts/oc_engage.py`, `scripts/engine/room.py` (unchanged), and `scripts/oc_view_cache.py` (`38d5b2e59` next-pause delivery and `eb3bf2071` move wording preserved; `_ask_lines_from_room` maps `Room.active_answer_for` `not_found` to `active_answer = None` while every other Room error and malformed `ok=True` non-mapping payload raises `RuntimeError`).
-**Caller-attestation baseline:** The §2 `check_caller` park refusal describes unpublished `d2/followup-close-integration` at `01c60d583`, not published main. Any park blocks a caller's act even though idle remains logically open for routing.
 
 Every address, caller identity, seat lookup, and liveness check routes through one strict syntax layer and one read path (`Room` over `engine.sqlite3`, `135` public methods). No module derives an engine from a session-id prefix (`cc-`, `agy-`, `ses_`), redirects a landed socket or retired Conductor, walks a process tree to guess the caller, or probes a shadow table.
 
@@ -53,7 +52,7 @@ flowchart TB
     subgraph AGENT["Agent Callers · engine/identity.py + engine/state/sessions.py"]
         ENV_VAR["Process env (exactly ONE non-empty):<br/>CC_CONTEXT_EXECUTION_ID |<br/>AGY_CONTEXT_EXECUTION_ID |<br/>OPENCODE_SESSION_ID"]
         SID_FN["session_identity(environ)<br/>refuses no_identity / several_identities<br/>zero fallback · zero process-tree walk"]
-        CHK["check_caller(tx, sid, env) inside write tx<br/>row exists · close_requested_at IS NULL · parked_reason IS NULL<br/>any park (idle or everyday) -> caller_parked<br/>Claude/Neon: generation + sha256(binding) == binding_sha256<br/>refuses: no_session_row | close_requested | caller_parked | stale_generation | binding_mismatch"]
+        CHK["check_caller(tx, sid, env) inside write tx<br/>resolve omitted sid; check explicit sid against supplied env<br/>row exists; live_state does not gate caller attestation<br/>Claude/Neon: generation + sha256(binding) == binding_sha256<br/>refuses: no_identity | several_identities | identity_mismatch | no_session_row | stale_generation | binding_mismatch"]
         HOLDS["holds(tx, sid, seat) inside BEGIN IMMEDIATE<br/>serializes seat-scoped acts against seating"]
     end
 

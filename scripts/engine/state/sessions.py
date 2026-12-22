@@ -176,14 +176,14 @@ def _read_effective_exclusions_for_session(tx: Any, row: Mapping[str, Any]) -> l
 #   id=engine.state.sessions@check_caller,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=In-transaction caller attestation: resolves session_identity when omitted, checks explicit session_id against env when provided, enforces an open sessions row plus Claude and Neon generation and SHA256 binding verification. Refuses a parked caller (idle or everyday) as caller_parked, like the close flag: a parked session cannot act.,
+#   comment=In-transaction caller attestation: resolves session_identity when omitted, checks explicit session_id against a supplied env, requires a recorded sessions row, and verifies Claude and Neon generation and SHA256 binding. A stopped row still attests when those identity checks pass; live_state is not an admission check here.,
 # ]
 def check_caller(
     tx: Any,
     session_id: str | None = None,
     env: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Attest a session caller inside `tx`, preserving Claude/Neon generation and binding checks."""
+    """Attest a recorded session inside `tx`, checking Claude/Neon generation and binding independently of live_state."""
     if session_id is None:
         try:
             sid = identity.session_identity(os.environ if env is None else env)
