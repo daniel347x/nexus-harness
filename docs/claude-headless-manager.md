@@ -704,7 +704,10 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 ## Conversation and process lifecycle contract
 
 **The pane targets conversations; a native process is their transport.** Selecting a registered
-ended Manager still permits archived Refine. The App's `POST /api/claude/reconnect` and
+ended Manager still permits archived Refine. For an exact session target, Send attempts the
+existing admitted resume before Mail insertion when recorded stopped (all three engines), or
+when a Claude/Neon process is gone; purged targets refuse `target_deleted`. Role-target Send
+is a separate route. The App's `POST /api/claude/reconnect` and
 `POST /api/claude/control` with `operation="resume_model"` validate the `Room.session(sid)` row's
 expected generation, non-purged state and Claude or Antigravity engine. Reconnect additionally
 requires `process == 'gone'`; `resume_model` keeps its separate model request and resume admission.
